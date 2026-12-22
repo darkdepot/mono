@@ -435,6 +435,12 @@ export const WORKBENCH_STAGE_EXTRA_OPS = Object.freeze({
   'tech-evaluation': WORKBENCH_TASK_OPS,
   handoff: Object.freeze([...WORKBENCH_TASK_OPS, 'update_project']),
 });
+export const WORKBENCH_ISSUE_OPS = Object.freeze([
+  'read_team', 'read_issue', 'list_issues', 'list_comments',
+  'read_issue_status', 'list_issue_statuses', 'list_issue_labels',
+  'read_user', 'describe_entity_types',
+  'create_issue', 'update_issue', 'post_comment', 'edit_comment',
+]);
 export const SCOUT_LINEAR_READ_OPS = Object.freeze([
   'read_issue', 'list_issues', 'list_comments', 'read_project', 'list_projects',
   'read_document', 'list_documents', 'list_issue_statuses', 'read_issue_status',
@@ -469,6 +475,7 @@ function canonicalRoleKind(role) {
 
 const ROLE_RETRIEVE_TYPES = Object.freeze({
   qa: Object.freeze(['Issue']),
+  issue: Object.freeze(['Team', 'Issue', 'WorkflowState', 'IssueLabel', 'User', 'Comment']),
   idea: Object.freeze(['Project', 'Document', 'Team', 'Initiative', 'Issue', 'Comment']),
   research: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'IssueLabel', 'ProjectUpdate', 'Comment']),
   discovery: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'IssueLabel', 'Comment']),
@@ -480,6 +487,7 @@ const ROLE_RETRIEVE_TYPES = Object.freeze({
 
 const ROLE_SEARCH_TYPES = Object.freeze({
   qa: Object.freeze([]),
+  issue: Object.freeze(['Issue', 'IssueLabel']),
   idea: Object.freeze(['Project', 'Document', 'Initiative', 'Issue']),
   research: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'ProjectUpdate']),
   discovery: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
@@ -493,6 +501,7 @@ export function allowedRetrieveTypesForRole(role, { issueOnly = false } = {}) {
   const kind = canonicalRoleKind(role);
   if (kind === 'orchestrator') return null;
   if (kind === 'qa') return new Set(ROLE_RETRIEVE_TYPES.qa);
+  if (kind === 'issue') return new Set(ROLE_RETRIEVE_TYPES.issue);
   if (issueOnly) return new Set(['Issue']);
   return new Set(ROLE_RETRIEVE_TYPES[kind] ?? []);
 }
@@ -500,6 +509,7 @@ export function allowedRetrieveTypesForRole(role, { issueOnly = false } = {}) {
 export function allowedSearchTypesForRole(role, { issueOnly = false } = {}) {
   const kind = canonicalRoleKind(role);
   if (kind === 'orchestrator') return null;
+  if (kind === 'issue') return new Set(ROLE_SEARCH_TYPES.issue);
   if (kind === 'qa' || issueOnly) return new Set();
   return new Set(ROLE_SEARCH_TYPES[kind] ?? []);
 }
@@ -509,6 +519,7 @@ export function roleAllowsLinearTool(role, toolName, { creating = false } = {}) 
   const kind = canonicalRoleKind(role);
   if (kind === 'orchestrator') return isLinearReadTool(bare) || isLinearWriteTool(bare);
   if (kind === 'qa') return QA_LINEAR_TOOL_NAMES.includes(bare);
+  if (kind === 'issue') return WORKBENCH_ISSUE_TOOL_NAMES.includes(bare);
   if (kind === 'scout') {
     if (SCOUT_LINEAR_READ_NAMES.includes(bare)) return true;
     return (role === 'idea-linear-scout' || creating) && ['get_team', 'ListTeams'].includes(bare);
@@ -523,6 +534,7 @@ export const WORKBENCH_LINEAR_WRITE_TOOLS = Object.freeze(
   ALL_LINEAR_WRITE_TOOLS.map(name => LINEAR_PREFIX + name)
 );
 export const QA_LINEAR_TOOL_NAMES = toolsForOps(QA_LINEAR_OPS);
+export const WORKBENCH_ISSUE_TOOL_NAMES = toolsForOps(WORKBENCH_ISSUE_OPS);
 export const SCOUT_LINEAR_READ_NAMES = toolsForOps(SCOUT_LINEAR_READ_OPS);
 export const WORKER_LINEAR_TOOL_NAMES = toolsForOps(WORKER_LINEAR_OPS);
 export const WORKER_WRITE_TOOL_NAMES = toolsForOps(WORKER_WRITE_OPS);

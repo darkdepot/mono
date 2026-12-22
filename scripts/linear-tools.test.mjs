@@ -20,6 +20,8 @@ import {
   SCOUT_LINEAR_READ_NAMES,
   SCOUT_LINEAR_READ_OPS,
   STAGE_UPDATE_ISSUE_ALLOWED_FIELDS,
+  WORKBENCH_ISSUE_OPS,
+  WORKBENCH_ISSUE_TOOL_NAMES,
   WORKBENCH_STAGE_EXTRA_OPS,
   WORKER_LINEAR_TOOL_NAMES,
   WORKER_OTHER_LINEAR_TOOL_NAMES,
@@ -138,6 +140,28 @@ test('registry partitions read and write tools cleanly and never widens role rig
     assert.equal(QA_LINEAR_TOOL_NAMES.includes(forbidden), false, `QA must not have ${forbidden}`);
   }
 
+  // Standalone issue role has team/issue reads + CreateIssue/UpdateIssue/PostComment/EditComment (old/new parity), never project/doc/label-create/upload/delete writes.
+  assert.equal(toolsForOps(WORKBENCH_ISSUE_OPS).length, WORKBENCH_ISSUE_TOOL_NAMES.length);
+  for (const required of ['get_team', 'get_issue', 'save_issue', 'save_comment', 'RetrieveEntities', 'ListTeams', 'CreateIssue', 'UpdateIssue', 'PostComment', 'EditComment']) {
+    assert.ok(WORKBENCH_ISSUE_TOOL_NAMES.includes(required), `issue role must include ${required}`);
+  }
+  for (const forbidden of [
+    'save_project', 'CreateProject', 'UpdateProject', 'get_project', 'list_projects', 'ListProjects',
+    'save_document', 'CreateDocument', 'UpdateDocument', 'get_document', 'list_documents', 'ListDocuments',
+    'DeleteComment', 'DeleteIssue',
+    'create_issue_label', 'CreateIssueLabel',
+    'prepare_attachment_upload', 'PrepareFileUpload', 'create_attachment_from_upload', 'CreateAttachmentFromUpload',
+    'save_status_update', 'CreateProjectUpdate', 'UpdateProjectUpdate',
+  ]) {
+    assert.equal(WORKBENCH_ISSUE_TOOL_NAMES.includes(forbidden), false, `issue role must not have ${forbidden}`);
+  }
+  assert.deepEqual([...allowedRetrieveTypesForRole('issue', { issueOnly: true })].sort(), ['Comment', 'Issue', 'IssueLabel', 'Team', 'User', 'WorkflowState']);
+  assert.deepEqual([...allowedSearchTypesForRole('issue', { issueOnly: true })].sort(), ['Issue', 'IssueLabel']);
+  assert.equal(roleAllowsLinearTool('issue', 'CreateIssue', { creating: true }), true);
+  assert.equal(roleAllowsLinearTool('issue', 'EditComment'), true);
+  assert.equal(roleAllowsLinearTool('issue', 'CreateProject', { creating: true }), false);
+  assert.equal(roleAllowsLinearTool('issue', 'CreateDocument'), false);
+
   // Only idea stage has CreateProject; research/discovery/handoff have UpdateProject only; design/tech-evaluation have neither.
   for (const [stage, ops] of Object.entries(WORKBENCH_STAGE_EXTRA_OPS)) {
     const tools = toolsForOps(ops);
@@ -213,6 +237,21 @@ test('missingLinearTools accepts old-only, new-only, and complete dual catalogs 
     missingLinearTools(workerReq, ['RetrieveEntities', 'PostComment', 'EditComment'].map(t => 'mcp__claude_ai_Linear__' + t)),
     ['mcp__claude_ai_Linear__UpdateIssue'],
   );
+
+  // Workbench issue role accepts old-only, new-only (with/without DescribeEntityTypes), and dual catalogs; fails closed on missing write/read tools.
+  const issueReq = toolsForOps(WORKBENCH_ISSUE_OPS, { prefix: LINEAR_PREFIX });
+  const issueOld = toolsForOps(WORKBENCH_ISSUE_OPS, { set: 'old', prefix: LINEAR_PREFIX });
+  const issueNew = toolsForOps(WORKBENCH_ISSUE_OPS, { set: 'new', prefix: LINEAR_PREFIX });
+  const issueNewNoAux = issueNew.filter(t => !t.endsWith('__DescribeEntityTypes'));
+  assert.deepEqual(missingLinearTools(issueReq, issueOld), []);
+  assert.deepEqual(missingLinearTools(issueReq, issueNew), []);
+  assert.deepEqual(missingLinearTools(issueReq, issueNewNoAux), []);
+  assert.deepEqual(missingLinearTools(issueReq, [...issueOld, ...issueNew]), []);
+  assert.deepEqual(missingLinearTools(issueReq, issueOld.filter(t => !t.endsWith('__save_issue'))), ['mcp__linear__save_issue']);
+  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__CreateIssue'))), ['mcp__linear__CreateIssue']);
+  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__PostComment'))), ['mcp__linear__PostComment']);
+  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__EditComment'))), ['mcp__linear__EditComment']);
+  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__RetrieveEntities'))), ['mcp__linear__RetrieveEntities']);
 });
 
 test('entity unwrapping and normalizers handle live RetrieveEntities shapes and keep nested relations intact', () => {

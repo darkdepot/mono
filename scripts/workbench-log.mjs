@@ -807,8 +807,16 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     }
     const { name, input } = event;
     if (!started) {
-      if (target.create && ((name === linear + 'save_project' && !Object.hasOwn(input, 'id')) || name === linear + 'CreateProject')) {
-        throw new Error('создание уже запрошено. Сначала сверьте состояние без повтора');
+      if (target.create) {
+        const creatingIssue = target.projectId === null;
+        const priorProjectCreate = !creatingIssue && ((name === linear + 'save_project' && !Object.hasOwn(input, 'id')) || name === linear + 'CreateProject');
+        const priorIssueCreate = creatingIssue && (
+          (name === linear + 'save_issue' && !Object.hasOwn(input, 'id') && !input?.project) ||
+          (name === linear + 'CreateIssue' && !input?.project)
+        );
+        if (priorProjectCreate || priorIssueCreate) {
+          throw new Error('создание уже запрошено. Сначала сверьте состояние без повтора');
+        }
       }
       if (event.id !== read) {
         if (name.startsWith(linear)) earlier.set(event.id, event);

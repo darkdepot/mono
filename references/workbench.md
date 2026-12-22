@@ -111,10 +111,18 @@ the initiative after the search, add its UUID to the same target, keep
 the original read, repeat both checks and send the new order line to
 that assistant. Use this target for the final check. Never spawn a second Idea to continue creation.
 
-For approved issue-only work with no project, use `projectId:null`, the
+Before creating a new standalone issue with no project, only `mono:issue` (`--role issue`, launch check `--role stage-handoff`) can take `target='{"create":true,"projectId":null}'`.
+The parent reads the registered team (`get_team({"query":"Q"})`, `RetrieveEntities` with `{"entities":[{"type":"Team","id":"Q"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}`, or `ListTeams({"query":"Q"})`) and confirms both key and UUID.
+`mono:issue` waits for its own successful `ToolSearch({"query":"select:mcp__linear__get_team"})` (or `select:mcp__linear__RetrieveEntities` / `select:mcp__linear__ListTeams`), reads the registered team with the same `selectByType`, creates exactly one standalone issue (`save_issue` without `id` / `CreateIssue`) with that registered team UUID and no project (another team, any project, or a second create is refused), and immediately reads it back (`get_issue` or `RetrieveEntities` with `{"entities":[{"type":"Issue","id":"<uuid>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}`) by the returned **UUID**, verifying key, UUID, team, workspace and null project before any further write or handback (and repeats that UUID read-back if an `UpdateIssue` response omits `identifier`, `url` or `project`).
+To read team workflow states or issue comments in the new tool set, `mono:issue` passes `selectByType: {"Team":{"issueStates":true,"key":true,"name":true}}` or `{"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}}`.
+Within that same session (including `--caller` continuation of the same `issue` agent), `mono:issue` may write its own stage comments and record updates on that newly created issue; never spawn a second `issue` agent for the same creation.
+`mono:issue` prints the created issue key and UUID explicitly, and `workbench.mjs after` returns them under `created` (`{"issue":"<KEY>","issueId":"<UUID>","projectId":null}`), so the orchestrator can hand them to the operator to register the UUID in `targets.standaloneIssueIds` in `products.json`.
+Until that UUID is registered in `targets.standaloneIssueIds`, Delivery (`dispatch.mjs`) and every other role still refuse the issue («цель не зарегистрирована за продуктом»).
+
+For approved issue-only work with no project after registration, use `projectId:null`, the
 assigned `issue` key and `issueId` UUID. The parent reads the issue (`get_issue` or `RetrieveEntities` with `{"entities":[{"type":"Issue","id":"<key>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}`) with
 the assigned key, checking a null project, UUID, team and workspace.
-This permits scoped issue work and QA only.
+This permits scoped issue work (`orchestrator`, `issue`) and QA only.
 
 ## Before every write and delegation
 
@@ -225,8 +233,9 @@ node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" \
 
 For a shared team, check the [registered targets](install.md#register-products-outside-chats)
 before assigning an existing project or standalone issue. After creating
-and verifying a new project, register its UUID outside the chat before
-the next assignment. An exact read of a sibling project cannot authorize it.
+and verifying a new project or standalone issue, register its UUID outside the chat
+(`targets.projectIds` or `targets.standaloneIssueIds`) before the next assignment or dispatch.
+An exact read of a sibling project or unregistered standalone issue cannot authorize it.
 
 For `orchestrator/dispatch.mjs` in Workbench, add `issue` and `issueId` from
 the assignment to the expected project target. Read the project, then call

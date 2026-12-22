@@ -2945,7 +2945,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
     const configDir = path.join(isolated, '.' + profile);
     const agents = path.join(configDir, 'agents');
     const names = fs.readdirSync(agents);
-    assert.equal(names.length, 105);
+    assert.equal(names.length, 108);
     for (const name of names.filter(n => !n.startsWith('mono-demo-wb-'))) fs.utimesSync(path.join(agents, name), 1, 1);
     for (const { profiles } of ready.products)
       fs.utimesSync(path.join(path.dirname(pointer), '..', 'hooks', profiles[profile], 'stage-helper-hook.mjs'), 1, 1);
@@ -2988,8 +2988,8 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   ok(manage('cleanup'));
   fs.unlinkSync(alias);
   assert.equal(fs.existsSync(pointer), false);
-  assert.equal(fs.readdirSync(agents).length, 36);
-  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 35);
+  assert.equal(fs.readdirSync(agents).length, 37);
+  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 36);
   assert.equal(fs.readFileSync(modified, 'utf8'), 'my change');
   assert.deepEqual(fs.readFileSync(original.pointer), work);
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
@@ -3402,7 +3402,7 @@ test('compaction preserves earlier authorization, denied actions, conflicting ob
 test('MONO-858: losing a Linear tool during auto-compaction stops a running helper just like explicit removal', t => {
   const f = fixture(t, 'claude');
   const allRoles = Object.values(f.roles).map(entry => entry.name);
-  assert.equal(allRoles.length, 35);
+  assert.equal(allRoles.length, 36);
   const fullTools = f.parent[1].attachment.addedNames;
   assert.ok(fullTools.includes(linear + 'get_project') && fullTools.includes(linear + 'save_issue'));
   const withoutGetProject = fullTools.filter(name => name !== linear + 'get_project');
@@ -3975,7 +3975,7 @@ test('only the parent can return from a physical subdirectory between two automa
   const parse = list => timeline(list, session, f.cwd);
   const history = [...first, ...visit, ...returned];
   const log = parse(history);
-  assert.equal(log.agents.size, 35);
+  assert.equal(log.agents.size, 36);
   assert.deepEqual(log.events.map(e => e.id ?? e.tool_use_id), ['read', 'read', 'local', 'local']);
   assert.throws(() => parse([...first, ...visit]), /папку запуска/);
   assert.throws(() => timeline(history.map(row => ({ ...row, agentId: f.agent })), session, f.cwd, f.agent), /папка/);
@@ -5561,4 +5561,268 @@ test('new Linear MCP tool set end-to-end: before/hook/after with RetrieveEntitie
   midFlip.child.push(afterFlip);
   midFlip.sync();
   refused(midFlip.hookRun(afterFlip), /изменились инструменты Linear/);
+});
+
+test('mono:issue standalone Issue creation from Workbench (old & new tool sets), continuation, refusal before registration, and dispatch gate', t => {
+  const newUuid = '00000000-0000-4000-b000-000000000099';
+  const commentId = '00000000-0000-4000-b000-000000000098';
+  const createTarget = { create: true, projectId: null };
+  const createdTarget = { issue: 'Q-99', issueId: newUuid, projectId: null };
+  const unregisteredTargets = { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] };
+  const registeredTargets = { projectIds: [project], standaloneIssueIds: [newUuid], initiativeIds: [] };
+  const newOnlyTools = role => role.tools.filter(name => name.startsWith('mcp__') && (!name.startsWith(linear) || /^mcp__linear__[A-Z]/.test(name)));
+  const oldOnlyTools = role => role.tools.filter(name => name.startsWith('mcp__') && (!name.startsWith(linear) || /^mcp__linear__[a-z]/.test(name)));
+  const newStandalone = {
+    id: newUuid, type: 'Issue', entityName: 'Issue', identifier: 'Q-99',
+    url: 'https://linear.app/test-space/issue/Q-99',
+    title: 'Standalone fix', description: 'Standalone body',
+    project: null, team: { id: team }, trashed: false,
+  };
+  const oldStandalone = {
+    id: 'Q-99', uuid: newUuid, url: 'https://linear.app/test-space/issue/Q-99',
+    title: 'Standalone fix', description: 'Standalone body',
+    projectId: null, teamId: team,
+  };
+
+  // 1. Old tool set end-to-end: team read -> before(--role issue) -> agent-launch check -> create once -> UUID read-back -> own comment/update -> after(created) -> Turn 2 continuation.
+  {
+    const f = fixture(t, 'claude', 'issue', 'work', true, 'demo', unregisteredTargets);
+    const oldTools = oldOnlyTools(f.role);
+    const allParentOldTools = [...new Set([
+      ...oldOnlyTools(f.role), ...oldOnlyTools(f.roles.idea), ...oldOnlyTools(f.roles.handoff), ...oldOnlyTools(f.roles.qa),
+    ])];
+    const order = { target: createTarget, read: 'read' };
+    const beforeArgs = ['--session', session, '--target', JSON.stringify(createTarget), '--read', 'read'];
+    f.parent.splice(0, f.parent.length,
+      listing([f.role.name, f.roles.idea.name, f.roles.handoff.name, f.roles.qa.name]),
+      delta(allParentOldTools),
+      use('read', linear + 'get_team', { query: 'Q' }),
+      answer('read', { id: team, key: 'Q' }),
+    );
+    f.call.input.prompt = 'mono-workbench ' + JSON.stringify(order);
+    f.child.splice(0, f.child.length,
+      original(f.call.input.prompt),
+      delta(oldTools),
+      delta([]),
+      listing([]),
+      ...loadLinear('get_team'),
+    );
+    f.sync();
+
+    // Role isolation on creating targets.
+    refused(f.run([wb, 'before', ...beforeArgs, '--role', 'idea']), /создание самостоятельной задачи доступно только Issue/, 1);
+    refused(f.run([wb, 'before', ...beforeArgs, '--role', 'handoff']), /создание самостоятельной задачи доступно только Issue/, 1);
+    refused(f.run([wb, 'before', '--session', session, '--target', JSON.stringify({ create: true }), '--read', 'read', '--role', 'issue']), /создание доступно только Idea/, 1);
+
+    const started = ok(f.run([wb, 'before', ...beforeArgs, '--role', 'issue']));
+    assert.equal(started.name, f.role.name);
+    assert.deepEqual(started.helpers, []);
+    // agent-launch.mjs check passes with stage-handoff route role.
+    assert.equal(ok(f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
+      '--config', f.file, '--name', started.name, '--definition', started.definition,
+      '--session-started', started.started, ...beforeArgs])).mode, 'claude-agent');
+
+    f.parent.push(f.call);
+    f.action(use('c-team', linear + 'get_team', { query: 'Q' }), { id: team, key: 'Q' });
+    // Refused: wrong team, with project, forbidden project read.
+    f.action(use('bad-team', linear + 'save_issue', { team: other, title: 'Wrong team' }), null, /цель Linear/);
+    f.action(use('bad-proj', linear + 'save_issue', { team, project, title: 'With project' }), null, /цель Linear/);
+    f.action(use('bad-read', linear + 'get_project', { query: record.id }), null, /вне разрешений/);
+    // Allowed once in own team without project.
+    f.action(use('c-create', linear + 'save_issue', { team, title: 'Standalone fix', description: 'Standalone body' }), oldStandalone);
+    // Refused: second create, early comment, key-only read-back.
+    f.action(use('bad-dup', linear + 'save_issue', { team, title: 'Second' }), null, /создание не подтверждено или уже начато|Перечитайте созданную задачу/);
+    f.action(use('bad-early', linear + 'save_comment', { issueId: newUuid, body: 'too early' }), null, /Перечитайте созданную задачу/);
+    f.action(use('bad-key', linear + 'get_issue', { id: 'Q-99' }), null, /цель Linear/);
+    // Load get_issue schema while pendingIssues is non-empty, then read back by returned UUID.
+    f.action(use('ts-gi', 'ToolSearch', { query: 'select:' + linear + 'get_issue' }), {});
+    f.action(use('c-readback', linear + 'get_issue', { id: newUuid }), oldStandalone);
+    // Post-readback stage comment & label update on newUuid allowed; second create and foreign writes refused.
+    f.action(use('c-comment', linear + 'save_comment', { issueId: newUuid, body: 'Draft ready' }), { id: commentId, issueId: newUuid, parentId: null });
+    f.action(use('c-label', linear + 'save_issue', { id: newUuid, addLabels: ['issue-only'] }), oldStandalone);
+    f.action(use('bad-dup2', linear + 'save_issue', { team, title: 'Second after confirm' }), null, /создание не подтверждено или уже начато/);
+    f.action(use('bad-foreign', linear + 'save_comment', { issueId: issue, body: 'Foreign' }), null, /цель Linear/);
+    f.finish();
+
+    const done1 = ok(f.run([wb, 'after', ...beforeArgs, '--agent', f.agent, '--name', f.role.name, '--call', 'launch']));
+    assert.deepEqual(done1.created, createdTarget);
+
+    // Cannot spawn a second issue agent or perform a direct parent write under {create:true, projectId:null}.
+    refused(f.run([wb, 'before', ...beforeArgs, '--role', 'issue']), /уже поручено/, 1);
+    refused(f.run([wb, 'before', ...beforeArgs, '--tool', linear + 'save_issue'], { team, title: 'Parent dup' }), /уже поручено/, 1);
+
+    // Turn 2 continuation (--caller) of the SAME issue agent works for recording owner approval/marker.
+    ok(f.run([wb, 'before', ...beforeArgs, '--role', 'issue', '--caller', f.agent]));
+    ok(f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
+      '--config', f.file, '--name', started.name, '--definition', started.definition,
+      '--session-started', started.started, '--caller', f.agent, ...beforeArgs]));
+    const replyText = 'Владелец утвердил: записывай маркер.';
+    f.parent.push(
+      use('send-2', 'SendMessage', { to: f.agent, message: replyText }),
+      answer('send-2', { success: true, resumedAgentId: f.agent }),
+    );
+    f.child.push({ type: 'user', message: { content: replyText } });
+    f.sync();
+    f.action(use('c-reread-2', linear + 'get_issue', { id: newUuid }), oldStandalone);
+    f.action(use('c-approve-2', linear + 'save_comment', { issueId: newUuid, body: 'mono-issue-only marker' }),
+      { id: '00000000-0000-4000-b000-000000000097', issueId: newUuid, parentId: null });
+    f.action(use('bad-dup-t2', linear + 'save_issue', { team, title: 'Second in turn 2' }), null, /создание не подтверждено или уже начато/);
+    f.child.push(use('done-2', 'SubagentHandback', { summary: 'ok' }), answer('done-2', { delivered: true }));
+    f.sync();
+    const done2 = ok(f.run([wb, 'after', ...beforeArgs, '--agent', f.agent, '--name', f.role.name, '--call', 'launch']));
+    assert.deepEqual(done2.created, createdTarget);
+
+    // Post-create refusal by other roles BEFORE registration in targets.standaloneIssueIds.
+    f.parent.push(use('p-issue', linear + 'get_issue', { id: 'Q-99' }), answer('p-issue', oldStandalone));
+    f.sync();
+    const postArgs = ['--session', session, '--target', JSON.stringify(createdTarget), '--read', 'p-issue'];
+    for (const role of ['qa', 'handoff', 'issue']) {
+      refused(f.run([wb, 'before', ...postArgs, '--role', role]), /цель не зарегистрирована за продуктом|цель Linear/, 1);
+    }
+    refused(f.run([wb, 'before', ...postArgs, '--tool', linear + 'save_comment'], { issueId: newUuid, body: 'unregistered' }),
+      /цель не зарегистрирована за продуктом/, 1);
+  }
+
+  // 2. New tool set end-to-end (pure new-only tools, auto-discovered parent read): RetrieveEntities(Team) -> CreateIssue -> RetrieveEntities(Issue UUID) -> PostComment / UpdateIssue.
+  {
+    const f = fixture(t, 'claude', 'issue', 'work', true, 'demo', unregisteredTargets);
+    const newTools = newOnlyTools(f.role);
+    const allParentNewTools = [...new Set([
+      ...newOnlyTools(f.role), ...newOnlyTools(f.roles.handoff), ...newOnlyTools(f.roles.qa),
+    ])];
+    const order = { target: createTarget, read: 'read' };
+    const beforeNoRead = ['--session', session, '--target', JSON.stringify(createTarget)];
+    const beforeArgs = [...beforeNoRead, '--read', 'read'];
+    f.parent.splice(0, f.parent.length,
+      listing([f.role.name, f.roles.qa.name, f.roles.handoff.name]),
+      delta(allParentNewTools),
+      use('read', linear + 'RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }] }),
+      answer('read', { entities: [{ id: team, key: 'Q', name: 'Q Team', entityName: 'Team' }] }),
+    );
+    f.call.input.prompt = 'mono-workbench ' + JSON.stringify(order);
+    f.child.splice(0, f.child.length,
+      original(f.call.input.prompt),
+      delta(newTools),
+      delta([]),
+      listing([]),
+      ...loadLinear('RetrieveEntities'),
+    );
+    f.sync();
+
+    // Auto-discovery without --read matches RetrieveEntities(Team) cleanly.
+    const started = ok(f.run([wb, 'before', ...beforeNoRead, '--role', 'issue']));
+    assert.equal(started.name, f.role.name);
+    assert.equal(started.read, 'read');
+
+    f.parent.push(f.call);
+    f.action(use('n-team', linear + 'RetrieveEntities', {
+      entities: [{ type: 'Team', id: 'Q' }],
+      selectByType: { Team: { key: true, name: true, url: true, retired: true } },
+    }), { entities: [{ id: team, key: 'Q', name: 'Q Team', entityName: 'Team' }] });
+    // Generic read restrictions & create guards in PreToolUse hook.
+    f.action(use('n-bad-notif', linear + 'RetrieveEntities', { entities: [{ type: 'Notification', id: other }] }), null, /тип сущности Linear не разрешён/);
+    f.action(use('n-bad-comb', linear + 'SearchEntities', { entityType: 'Combined', queries: ['q'] }), null, /тип сущности Linear не разрешён|сначала подтвердите/);
+    f.action(use('n-bad-team', linear + 'CreateIssue', { title: 'Wrong team', team: { id: other } }), null, /цель Linear/);
+    f.action(use('n-bad-proj', linear + 'CreateIssue', { title: 'With project', team: { id: team }, project: { id: project } }), null, /цель Linear/);
+    // Valid CreateIssue once (even minimal response without identifier/url/project enters pending until UUID read-back).
+    f.action(use('n-create', linear + 'CreateIssue', { title: 'Standalone fix', description: 'Standalone body', team: { id: team } }),
+      { id: newUuid });
+    // Refused: second create, early PostComment, key-only read-back.
+    f.action(use('n-dup', linear + 'CreateIssue', { title: 'Second', team: { id: team } }), null, /создание не подтверждено или уже начато|Перечитайте созданную задачу/);
+    f.action(use('n-early', linear + 'PostComment', { body: 'early', target: { type: 'Issue', id: newUuid } }), null, /Перечитайте созданную задачу/);
+    f.action(use('n-key', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: 'Q-99' }] }), null, /цель Linear/);
+    // UUID read-back with selectByType confirms standalone Issue.
+    const issueSelect = { Issue: { identifier: true, title: true, project: true, team: true, url: true, description: true } };
+    f.action(use('n-readback', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: newUuid }], selectByType: issueSelect }),
+      { entities: [newStandalone] });
+    // Stage PostComment, read-backed EditComment (parity with save_comment), and UpdateIssue allowed; unread EditComment, CreateProject, and second CreateIssue refused.
+    f.action(use('n-post', linear + 'PostComment', { body: 'Draft ready', target: { type: 'Issue', id: newUuid } }),
+      { comment: { id: commentId, issueId: newUuid, parentId: null, body: 'Draft ready' } });
+    f.action(use('n-edit-unread', linear + 'EditComment', { comment: { id: commentId }, body: 'before read' }), null, /цель Linear/);
+    f.action(use('n-read-comments', linear + 'RetrieveEntities', {
+      entities: [{ type: 'Issue', id: newUuid }],
+      selectByType: { Issue: { identifier: true, project: true, team: true, url: true, comments: true } },
+    }), { entities: [{ ...newStandalone, comments: [{ id: commentId, body: 'Draft ready', parentId: null }] }] });
+    f.action(use('n-edit-read', linear + 'EditComment', { comment: { id: commentId }, body: 'Draft updated' }),
+      { id: commentId, body: 'Draft updated' });
+    f.action(use('n-upd', linear + 'UpdateIssue', { issue: { id: newUuid }, labels: [{ type: 'add', labels: [{ name: 'issue-only' }] }] }),
+      { issue: newStandalone });
+    f.action(use('n-bad-doc', linear + 'CreateDocument', { title: 'no', content: 'no', parent: { type: 'Issue', id: newUuid } }), null, /вне разрешений/);
+    f.action(use('n-dup2', linear + 'CreateIssue', { title: 'Second', team: { id: team } }), null, /создание не подтверждено или уже начато/);
+    f.finish();
+
+    const done = ok(f.run([wb, 'after', ...beforeArgs, '--agent', f.agent, '--name', f.role.name, '--call', 'launch']));
+    assert.deepEqual(done.created, createdTarget);
+
+    // Post-create refusal by other roles BEFORE registration with RetrieveEntities parent read.
+    f.parent.push(
+      use('p-new-issue', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: 'Q-99' }] }),
+      answer('p-new-issue', { entities: [newStandalone] }),
+    );
+    f.sync();
+    const postArgs = ['--session', session, '--target', JSON.stringify(createdTarget), '--read', 'p-new-issue'];
+    for (const role of ['qa', 'handoff', 'issue']) {
+      refused(f.run([wb, 'before', ...postArgs, '--role', role]), /цель не зарегистрирована за продуктом|цель Linear/, 1);
+    }
+    refused(f.run([wb, 'before', ...postArgs, '--tool', linear + 'PostComment'], { body: 'unreg', target: { type: 'Issue', id: newUuid } }),
+      /цель не зарегистрирована за продуктом/, 1);
+  }
+
+  // 3. Dispatch gate: refused BEFORE registration in targets.standaloneIssueIds and allowed past Workbench gate AFTER registration (both old & new tool sets).
+  for (const toolSet of ['old', 'new']) {
+    for (const isRegistered of [false, true]) {
+      const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', isRegistered ? registeredTargets : unregisteredTargets);
+      f.env.TMPDIR = fs.mkdtempSync(path.join(f.env.HOME, 'tmp-'));
+      processTable(f, [{ host: oldWorker }]);
+      const parentRead = toolSet === 'old'
+        ? [use('iread', linear + 'get_issue', { id: 'Q-99' }), answer('iread', oldStandalone)]
+        : [use('iread', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: 'Q-99' }] }), answer('iread', { entities: [newStandalone] })];
+      const qaTools = toolSet === 'old' ? oldOnlyTools(f.role) : newOnlyTools(f.role);
+      const issueTools = toolSet === 'old' ? oldOnlyTools(f.roles.issue) : newOnlyTools(f.roles.issue);
+      const handoffTools = toolSet === 'old' ? oldOnlyTools(f.roles.handoff) : newOnlyTools(f.roles.handoff);
+      f.parent.splice(0, f.parent.length,
+        listing([f.role.name, f.roles.issue.name, f.roles.handoff.name]),
+        delta([...new Set([linear + (toolSet === 'old' ? 'get_issue' : 'RetrieveEntities'), ...qaTools, ...issueTools, ...handoffTools])]),
+        ...parentRead,
+      );
+      f.sync();
+      const postArgs = ['--session', session, '--target', JSON.stringify(createdTarget), '--read', 'iread'];
+
+      // Role admission check before vs after registration.
+      if (isRegistered) {
+        assert.equal(ok(f.run([wb, 'before', ...postArgs, '--role', 'qa'])).name, f.role.name);
+        assert.equal(ok(f.run([wb, 'before', ...postArgs, '--role', 'issue'])).name, f.roles.issue.name);
+        refused(f.run([wb, 'before', ...postArgs, '--role', 'handoff']), /самостоятельная задача без проекта доступна только Issue и QA/, 1);
+      } else {
+        refused(f.run([wb, 'before', ...postArgs, '--role', 'qa']), /цель не зарегистрирована за продуктом/, 1);
+        refused(f.run([wb, 'before', ...postArgs, '--role', 'issue']), /цель не зарегистрирована за продуктом/, 1);
+      }
+
+      // dispatch.mjs standalone issue gate.
+      const snapshot = path.join(f.env.HOME, 'snapshot');
+      const laneDigest = createHash('sha256').update('Standalone body').digest('hex');
+      write(path.join(snapshot, 'approval.md'), 'approved');
+      write(path.join(snapshot, 'issue-Q-99.md'), 'Standalone body');
+      write(path.join(snapshot, 'issue-only.json'), {
+        marker: 'mono-issue-approval', label: 'issue-only', fingerprint: laneDigest,
+        config: 'enabled=true', ownerApproval: { id: commentId, body: 'Старт: сейчас' },
+        seam: { package_kind: 'issue-only', lifecycle_state_entity: 'issue', behavioral_oracle: 'fixture',
+          risk_class: 'standard', approval_status: 'approved-fresh' },
+      });
+      const commentsFile = write(path.join(f.env.HOME, '.mono-agent-workflow/decisions', `q99-${toolSet}-${isRegistered}.json`), {
+        issueId: newUuid, issueKey: 'Q-99',
+        comments: [{ id: commentId, url: 'https://linear.app/test-space/issue/Q-99#comment-' + commentId, body: 'Старт: сейчас ' + laneDigest }],
+      });
+      const res = f.run([path.join(pack, 'scripts/orchestrator/dispatch.mjs'),
+        '--root', f.root, '--config', f.file, '--issue', 'Q-99',
+        '--snapshot', snapshot, '--owner-comments', commentsFile, ...postArgs]);
+      if (!isRegistered) {
+        refused(res, /цель не зарегистрирована за продуктом/, 1);
+      } else {
+        // Passes Workbench dispatchTarget + checkSnapshot; fails only later on non-Workbench git/config prerequisites.
+        assert.equal(res.status, 1);
+        assert.doesNotMatch(res.stderr, /Workbench, dispatch/);
+      }
+    }
+  }
 });
