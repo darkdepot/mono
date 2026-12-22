@@ -414,6 +414,75 @@ function escapeXml(value) {
     .replaceAll("'", '&apos;');
 }
 
+export function renderLaunchdPlist({
+  label,
+  args,
+  env = buildAgentEnv(),
+  logFile,
+  workingDir = null,
+  keepAlive = true,
+  runAtLoad = true,
+  throttleInterval = AGENT_THROTTLE_INTERVAL_S,
+}) {
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(env ?? buildAgentEnv())) {
+    if (FORBIDDEN_ENV_KEYS.has(k)) continue;
+    if (!['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'PATH'].includes(k)) continue;
+    cleanEnv[k] = String(v);
+  }
+  const argsXml = args.map(a => `    <string>${escapeXml(a)}</string>`).join('\n');
+  const envXml = Object.entries(cleanEnv)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
+    .join('\n');
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>Label</key>',
+    `  <string>${escapeXml(label)}</string>`,
+    '  <key>ProgramArguments</key>',
+    '  <array>',
+    argsXml,
+    '  </array>',
+  ];
+  if (workingDir) {
+    lines.push('  <key>WorkingDirectory</key>', `  <string>${escapeXml(workingDir)}</string>`);
+  }
+  if (keepAlive) {
+    lines.push(
+      '  <key>KeepAlive</key>',
+      '  <dict>',
+      '    <key>SuccessfulExit</key>',
+      '    <false/>',
+      '  </dict>',
+      '  <key>ThrottleInterval</key>',
+      `  <integer>${throttleInterval}</integer>`,
+    );
+  }
+  lines.push(
+    '  <key>ProcessType</key>',
+    '  <string>Interactive</string>',
+    '  <key>LegacyTimers</key>',
+    '  <true/>',
+    '  <key>RunAtLoad</key>',
+    `  <${runAtLoad ? 'true' : 'false'}/>`,
+    '  <key>EnvironmentVariables</key>',
+    '  <dict>',
+    envXml,
+    '  </dict>',
+    '  <key>StandardOutPath</key>',
+    `  <string>${escapeXml(logFile)}</string>`,
+    '  <key>StandardErrorPath</key>',
+    `  <string>${escapeXml(logFile)}</string>`,
+    '</dict>',
+    '</plist>',
+    '',
+  );
+  return lines.join('\n');
+}
+
 // Build Apple launchd XML plist stored ONLY in opDir (mode 0o600, NEVER ~/Library/LaunchAgents).
 // KeepAlive.SuccessfulExit=false, ThrottleInterval=1, ProcessType=Interactive, LegacyTimers=true,
 // RunAtLoad=true, NO AbandonProcessGroup.
@@ -429,62 +498,15 @@ export function buildAgentPlist({
   env,
   logFile,
 }) {
-  const cleanEnv = {};
-  for (const [k, v] of Object.entries(env ?? buildAgentEnv())) {
-    if (FORBIDDEN_ENV_KEYS.has(k)) continue;
-    if (!['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'PATH'].includes(k)) continue;
-    cleanEnv[k] = String(v);
-  }
-  const args = [
-    nodeBin,
-    agentScript,
-    '--root', root,
-    '--op-id', opId,
-    '--pub', String(pubNumber),
-    '--op-dir', opDir,
-    '--manifest', manifestFile,
-  ];
-  const argsXml = args.map(a => `    <string>${escapeXml(a)}</string>`).join('\n');
-  const envXml = Object.entries(cleanEnv)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
-    .join('\n');
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    `  <key>Label</key>`,
-    `  <string>${escapeXml(label)}</string>`,
-    `  <key>ProgramArguments</key>`,
-    `  <array>`,
-    argsXml,
-    `  </array>`,
-    `  <key>KeepAlive</key>`,
-    `  <dict>`,
-    `    <key>SuccessfulExit</key>`,
-    `    <false/>`,
-    `  </dict>`,
-    `  <key>ThrottleInterval</key>`,
-    `  <integer>${AGENT_THROTTLE_INTERVAL_S}</integer>`,
-    `  <key>ProcessType</key>`,
-    `  <string>Interactive</string>`,
-    `  <key>LegacyTimers</key>`,
-    `  <true/>`,
-    `  <key>RunAtLoad</key>`,
-    `  <true/>`,
-    `  <key>EnvironmentVariables</key>`,
-    `  <dict>`,
-    envXml,
-    `  </dict>`,
-    `  <key>StandardOutPath</key>`,
-    `  <string>${escapeXml(logFile)}</string>`,
-    `  <key>StandardErrorPath</key>`,
-    `  <string>${escapeXml(logFile)}</string>`,
-    '</dict>',
-    '</plist>',
-    '',
-  ].join('\n');
+  return renderLaunchdPlist({
+    label,
+    args: [nodeBin, agentScript, '--root', root, '--op-id', opId, '--pub', String(pubNumber), '--op-dir', opDir, '--manifest', manifestFile],
+    env,
+    logFile,
+    keepAlive: true,
+    runAtLoad: true,
+    throttleInterval: AGENT_THROTTLE_INTERVAL_S,
+  });
 }
 
 function copyDirClean(src, dest, relBase, filesAcc) {
@@ -1264,33 +1286,53 @@ export function cleanupAgent({
   try { if (stat(opDir)) fs.rmSync(opDir, { recursive: true, force: true }); } catch { /* ignore */ }
 
   // Step 3 (LAST): launchctl bootout gui/<uid>/<label> — max 3 attempts, never infinite loop.
+  const boot = bootoutLaunchdLabel(realRoot, { label, opId, uid, launchctl, maxAttempts: maxBootoutAttempts });
+  if (boot.bootoutFailed) {
+    atomicJson(outcomeFile, {
+      ...outcomeRecord,
+      bootoutFailed: true,
+      bootoutAttempts: boot.attempts,
+      bootoutError: boot.reason,
+    });
+    return {
+      cleaned: false,
+      bootoutFailed: true,
+      attempts: boot.attempts,
+      reason: boot.reason,
+      outcomeFile,
+      exitCode: 0,
+    };
+  }
+
+  return {
+    cleaned: true,
+    bootoutFailed: false,
+    attempts: boot.attempts,
+    outcomeFile,
+    exitCode: 0,
+  };
+}
+
+export function bootoutLaunchdLabel(root, {
+  label,
+  opId = null,
+  uid = process.getuid?.() ?? 0,
+  launchctl = defaultLaunchctl,
+  maxAttempts = AGENT_MAX_BOOTOUT_ATTEMPTS,
+} = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  if (!label) return { cleaned: true, bootoutFailed: false, attempts: 0 };
   let bootoutOk = false;
   let attempts = 0;
   let lastError = null;
-  if (label) {
-    for (let i = 1; i <= maxBootoutAttempts; i++) {
-      attempts = i;
-      const res = launchctl(['bootout', `gui/${uid}/${label}`]);
-      const notFound = /Could not find service|No such process/i.test(`${res?.stdout ?? ''}\n${res?.stderr ?? ''}`);
-      if (res?.ok || notFound) {
-        bootoutOk = true;
-        break;
-      }
-      lastError = res?.stderr || `launchctl bootout exit ${res?.status}`;
-    }
-  } else {
-    bootoutOk = true;
+  for (let i = 1; i <= maxAttempts; i++) {
+    attempts = i;
+    const res = launchctl(['bootout', `gui/${uid}/${label}`]);
+    const notFound = /Could not find service|No such process/i.test(`${res?.stdout ?? ''}\n${res?.stderr ?? ''}`);
+    if (res?.ok || notFound) { bootoutOk = true; break; }
+    lastError = res?.stderr || `launchctl bootout exit ${res?.status}`;
   }
-
   if (!bootoutOk) {
-    const updatedOutcome = {
-      ...outcomeRecord,
-      bootoutFailed: true,
-      bootoutAttempts: attempts,
-      bootoutError: lastError,
-    };
-    atomicJson(outcomeFile, updatedOutcome);
-    // Record leftover label so next installer run cleans it before its own preparation.
     const leftoversFile = agentLeftoversPath(realRoot);
     let leftovers = [];
     const rawLeft = readRegularFile(leftoversFile);
@@ -1301,23 +1343,9 @@ export function cleanupAgent({
       leftovers.push({ label, opId, uid, recordedAt: new Date().toISOString(), reason: lastError });
       atomicJson(leftoversFile, leftovers);
     }
-    return {
-      cleaned: false,
-      bootoutFailed: true,
-      attempts,
-      reason: lastError,
-      outcomeFile,
-      exitCode: 0,
-    };
+    return { cleaned: false, bootoutFailed: true, attempts, reason: lastError };
   }
-
-  return {
-    cleaned: true,
-    bootoutFailed: false,
-    attempts,
-    outcomeFile,
-    exitCode: 0,
-  };
+  return { cleaned: true, bootoutFailed: false, attempts };
 }
 
 // Clean any leftover agent registrations from prior failed bootout before next installer prep.

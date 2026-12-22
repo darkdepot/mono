@@ -243,3 +243,52 @@ export function verifyClaudeMarketplace(settings, known, tag, workbench) {
     if (source.source !== 'github' || source.repo !== 'darkdepot/mono') throw new Error('Claude marketplace source differs');
   if (settings.extraKnownMarketplaces[marketplace].autoUpdate === true || known[marketplace].autoUpdate === true) throw new Error('Claude automatic updates are enabled');
 }
+
+export function isChatGptOrCodexProcess(command) {
+  const text = String(command ?? '');
+  if (!text) return false;
+  return /(?:^|[\s/])codex(?:\.(?:js|mjs))?(?:\s|$)/.test(text) ||
+    /(?:^|\/)ChatGPT\.app(?:\/|$)/.test(text) ||
+    /(?:^|[\s/])ChatGPT(?:\s|$)/.test(text);
+}
+
+// Read-only local inspection of Codex config ref and version cache without invoking `codex plugin list`.
+export function inspectCodexLocalState(codexHome) {
+  const place = path.resolve(codexHome);
+  let ref = null;
+  try { ref = codexRef({ place }); } catch { ref = null; }
+  const cacheRoot = path.join(place, 'plugins/cache/mono-marketplace/mono');
+  const cachedVersions = [];
+  const cachePaths = [];
+  try {
+    const info = fs.lstatSync(cacheRoot, { throwIfNoEntry: false });
+    if (info?.isDirectory()) {
+      for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(cacheRoot, entry.name);
+        let version = entry.name;
+        const verFile = path.join(dir, 'VERSION');
+        try {
+          if (fs.lstatSync(verFile, { throwIfNoEntry: false })?.isFile()) {
+            const text = fs.readFileSync(verFile, 'utf8').trim();
+            if (text) version = text;
+          }
+        } catch { /* fallback to directory name */ }
+        cachedVersions.push(version);
+        cachePaths.push(dir);
+      }
+    }
+  } catch { /* cache directory absent or unreadable */ }
+  const refVersion = typeof ref === 'string' && ref.startsWith('v') ? ref.slice(1) : null;
+  const activeVersion = (refVersion && cachedVersions.includes(refVersion))
+    ? refVersion
+    : (cachedVersions.length === 1 ? cachedVersions[0] : (refVersion ?? cachedVersions.at(-1) ?? null));
+  return {
+    place,
+    ref,
+    cachedVersions,
+    activeVersion,
+    cachePaths,
+    cacheIntact: cachePaths.length > 0 && cachePaths.every(dir => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()),
+  };
+}
