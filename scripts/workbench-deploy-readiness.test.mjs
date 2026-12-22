@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test, { after, before } from 'node:test';
+import test, { after, before } from './test-fixtures/shard.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   atomicJson,
@@ -896,7 +896,7 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
   assert.equal(pollCheck.holding, true, 'Probe 21 negative: chat actively polling outcome holds U5');
 });
 
-test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-collection add fail, Deploy --detach/--operation-status, П4 inherit on --operation-id rollback, П5 preserved across rollback, and default CLI checkLogin', async t => {
+test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-collection add fail and list fail', async t => {
   // --- Blocker #1: Post-collection Codex marketplace add failure after remove ---
   const f1 = makeFakeWorkbenchEnv(t, 'mono-t7-b1-');
   assert.equal((await f1.runInstall('v1.1.0')).outcome, 'installed');
@@ -926,7 +926,9 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
   assert.equal(r1c.outcome, 'stopped', 'Round-2 #1: failed list + failed add must NOT return installed: ' + JSON.stringify(r1c));
   assert.equal(r1c.codexStatus, 'broken');
   assert.match(fs.readFileSync(path.join(f1c.codex, 'config.toml'), 'utf8'), /ref = "v1\.1\.0"/, 'Round-2 #1: prior config.toml registration MUST be restored even when initial list failed');
+});
 
+test('T7.6b: Astra round-1/2 regression (#2) — Deploy accepts --detach, --operation-status, broken Codex, and not-installed', async t => {
   // --- Blocker #2: Deploy accepts --detach (`outcome: 'started'`) and --operation-status (no `places`, or `not-installed`) ---
   const d2 = makeDeployPackFixture(t);
   await d2.call('merge');
@@ -988,7 +990,9 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
   });
   assert.equal(d2niOut.state, 'stopped', 'Round-2 #2: Deploy must accept not-installed from --operation-status and return stopped: ' + JSON.stringify(d2niOut));
   assert.equal(d2niOut.open, true);
+});
 
+test('T7.6c: Astra round-1 regression (#4) — П4 inherited on --operation-id rollback without repeating flag', async t => {
   // --- Blocker #4: Agent/caller resuming П4 rollback via --operation-id WITHOUT repeating flag ---
   const f4 = makeFakeWorkbenchEnv(t, 'mono-t7-b4-');
   assert.equal((await f4.runInstall('v1.1.0')).outcome, 'installed');
@@ -1014,7 +1018,9 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
     checkLogin: () => ({ ok: true }),
   });
   assert.equal(r4Resume.outcome, 'rolled-back', 'Blocker #4: --operation-id rollback must inherit П4 without re-adding Codex: ' + JSON.stringify(r4Resume));
+});
 
+test('T7.6d: Astra round-1/2 regression (#5) — П5 incompatibility preserved/cleared accurately across rollback', async t => {
   // --- Blocker #5: Rollback 1.3 -> 1.2 preserves 1.2's П5 incompatibility against deferred Codex 1.1 ---
   const f5 = makeFakeWorkbenchEnv(t, 'mono-t7-b5-');
   assert.equal((await f5.runInstall('v1.1.0')).outcome, 'installed');
@@ -1064,7 +1070,9 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
     true,
     'Round-2 #5: Codex 1.1 must be ALLOWED after rollback to compatible 1.2!',
   );
+});
 
+test('T7.6e: Astra round-1/2 regression (#6) — default CLI checkLogin runs automatically without options.checkLogin', async t => {
   // --- Blocker #6: Default CLI checkLogin runs automatically without options.checkLogin ---
   const f6 = makeFakeWorkbenchEnv(t, 'mono-t7-b6-');
   assert.equal((await f6.runInstall('v1.1.0')).outcome, 'installed');

@@ -95,7 +95,7 @@ export function mergeBaseOnLaunch({ worktree, branch, base, issue, attempt }) {
   const originalHead = git(worktree, "rev-parse", "HEAD");
   requireAuthor(worktree);
   try { requireCleanTree(worktree); } catch (error) { refuse(error.message); }
-  const state = { originalHead, commit: null, ignored: [] };
+  const state = { originalHead, commit: null, ignored: [], deferred: false, conflicts: [], conflictDetail: null };
   if (run(worktree, ["merge-base", "--is-ancestor", base, "HEAD"]).status === 0) return state;
   refuseExecutableSettings(worktree);
   // Paths of ignored files, one by one, without reading them: the same paths after the merge do not stop a rollback.
@@ -106,7 +106,10 @@ export function mergeBaseOnLaunch({ worktree, branch, base, issue, attempt }) {
   const [tree, ...conflicts] = nulList(head);
   const treeOk = /^[0-9a-f]{40,64}$/u.test(tree ?? "");
   const said = messages.join("\n").replace(/\0/gu, " ").trim();
-  if (merged.status === 1 && treeOk) refuse(conflicts.length ? `conflict with main in: ${[...new Set(conflicts)].join(", ")}` : `conflict with main: ${said || "no file named by git"}`);
+  // MONO-738: on conflict with main, leave the branch clean at originalHead and let the worker merge and resolve it.
+  if (merged.status === 1 && treeOk) {
+    return { ...state, deferred: true, conflicts: [...new Set(conflicts)], conflictDetail: said || null };
+  }
   if (merged.status !== 0 || !treeOk) refuse(`git merge-tree failed: ${(merged.stderr || said || "").trim()}`);
   const tracked = revision => new Set(nulList(raw(worktree, "ls-tree", "-r", "-z", "--name-only", revision)));
   const before = tracked("HEAD"), after = tracked(tree);

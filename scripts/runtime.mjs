@@ -10,6 +10,17 @@ export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
 // Collection receipts: the review round on the head; the worker runs the verification (exitCode null).
 export const REVIEW_PRODUCER = "gate-review-v3";
+export const BOUND_PACK_ENV = "MONO_BOUND_PACK_ROOT";
+export function boundPackRoot(env = process.env) {
+  const value = env?.[BOUND_PACK_ENV];
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return null;
+  try {
+    const info = fs.lstatSync(value, { throwIfNoEntry: false });
+    return info?.isDirectory() ? fs.realpathSync(value) : null;
+  } catch {
+    return null;
+  }
+}
 export function runtimePackRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 }
@@ -781,13 +792,43 @@ export function createLockFileAtomically(file, payload) {
   }
 }
 
+const normalizeLockProcStart = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+const sameLockProcStart = (row, record) => {
+  if (Number.isFinite(record?.procStartEpoch) && Number.isFinite(row?.procStartEpoch)) {
+    return row.procStartEpoch === record.procStartEpoch;
+  }
+  const a = normalizeLockProcStart(row?.procStart), b = normalizeLockProcStart(record?.procStart);
+  return Boolean(a && b && a === b);
+};
+
 export function lockTreeDead(holder, { processes = null } = {}) {
   const rows = (processes ?? processTable({ commands: false, epochs: false })).filter(row => !row.state.startsWith("Z"));
-  const dead = record => Number.isInteger(record?.pid) && record.pid > 0 && record.procStart &&
-    Number.isInteger(record.processGroup) && record.processGroup > 0 &&
-    !rows.some(row => (row.pid === record.pid && row.procStart === record.procStart) ||
-      (row.group === record.processGroup && row.pid !== record.pid)) &&
-    (!record.gate || dead(record.gate));
+  const dead = record => {
+    if (!Number.isInteger(record?.pid) || record.pid <= 0 || !record.procStart ||
+        !Number.isInteger(record.processGroup) || record.processGroup <= 0) return false;
+    const leaderRow = rows.find(row => row.pid === record.pid);
+    if (leaderRow && sameLockProcStart(leaderRow, record)) return false;
+    // If record led its own process group (pid === processGroup) and a live process now occupies
+    // that PID with a different start time, the kernel could only reuse the PID once the original
+    // group emptied; any current members of that PGID belong to the new process.
+    const leaderReused = Boolean(leaderRow && record.processGroup === record.pid &&
+      (Number.isFinite(record.procStartEpoch) && Number.isFinite(leaderRow.procStartEpoch)
+        ? leaderRow.procStartEpoch !== record.procStartEpoch
+        : Boolean(normalizeLockProcStart(leaderRow.procStart) &&
+            normalizeLockProcStart(leaderRow.procStart) !== normalizeLockProcStart(record.procStart))));
+    const startSecond = Number.isFinite(record.procStartEpoch) ? Math.floor(record.procStartEpoch / 1000) * 1000 : null;
+    const stoppedSecond = Number.isFinite(record.stoppedEpoch) ? Math.floor(record.stoppedEpoch / 1000) * 1000 : null;
+    const possibleGroupMember = row => {
+      if (row.group !== record.processGroup || row.pid === record.pid) return false;
+      if (Number.isFinite(row.procStartEpoch)) {
+        if (startSecond !== null && row.procStartEpoch < startSecond) return false;
+        if (stoppedSecond !== null && row.procStartEpoch > stoppedSecond) return false;
+      }
+      return true;
+    };
+    if (!leaderReused && rows.some(possibleGroupMember)) return false;
+    return !record.gate || dead(record.gate);
+  };
   return Boolean(dead(holder));
 }
 

@@ -273,14 +273,66 @@ async function fixture(run, { auth, config, missingTool = false, shortWindow = f
     const secret = crypto.randomBytes(30).toString("hex");
     for (const [name, target] of [["node", process.execPath], ["git", "/usr/bin/git"], ["date", "/bin/date"]]) fs.symlinkSync(target, path.join(bin, name));
     // Process metadata is also a stub: worker sandboxes may deny the real ps.
-    // A distinct PID still gives a distinct incarnation in launch/resume tests.
-    write(path.join(bin, "ps"), `#!/bin/bash
-while (( $# )); do
-  if [[ "$1" == -p ]]; then echo "fixture-start-\${2-undefined}"; exit 0; fi
-  shift
-done
-# Without -p, the previous Node fixture used process.argv[0].
-echo 'fixture-start-${process.execPath.replaceAll("'", "'\\''")}'
+    // A distinct PID still gives a distinct incarnation in launch/resume tests,
+    // and table queries (-axo ...) answer synthetically in processTable()'s exact format (MONO-713).
+    write(path.join(bin, "ps"), `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const stateFile = path.join(__dirname, "ps-pids.json");
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const pad2 = n => String(n).padStart(2, "0");
+const lstartFor = pid => {
+  const n = Number.isSafeInteger(pid) && pid > 0 ? pid : 1;
+  const d = new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + (n % (365 * 86400)) * 1000);
+  return \`\${DAYS[d.getUTCDay()]} \${MONTHS[d.getUTCMonth()]} \${String(d.getUTCDate()).padStart(2, " ")} \${pad2(d.getUTCHours())}:\${pad2(d.getUTCMinutes())}:\${pad2(d.getUTCSeconds())} \${d.getUTCFullYear()}\`;
+};
+const loadPids = () => {
+  try { return new Set(JSON.parse(fs.readFileSync(stateFile, "utf8")).filter(n => Number.isSafeInteger(n) && n > 0)); }
+  catch { return new Set(); }
+};
+const recordPid = pid => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  const pids = loadPids();
+  if (pids.has(pid)) return;
+  pids.add(pid);
+  const tmp = \`\${stateFile}.\${process.pid}.tmp\`;
+  try { fs.writeFileSync(tmp, JSON.stringify([...pids])); fs.renameSync(tmp, stateFile); } catch {}
+};
+const alive = pid => {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === "EPERM"; }
+};
+const pIndex = args.indexOf("-p");
+const oIndex = args.indexOf("-o");
+const axoIndex = args.indexOf("-axo");
+const format = oIndex >= 0 ? (args[oIndex + 1] ?? "") : (axoIndex >= 0 ? (args[axoIndex + 1] ?? "") : "");
+if (pIndex >= 0) {
+  const pid = Number(args[pIndex + 1]);
+  recordPid(pid);
+  if (format === "pgid=") { console.log(String(Number.isSafeInteger(pid) && pid > 0 ? pid : 1)); process.exit(0); }
+  if (format.includes("ruid=")) { console.log(\`\${process.getuid?.() ?? 0} node\`); process.exit(0); }
+  console.log(lstartFor(pid));
+  process.exit(0);
+}
+if (axoIndex >= 0) {
+  const uid = process.getuid?.() ?? 0;
+  const pids = [...new Set([...loadPids(), process.ppid])].filter(pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && alive(pid));
+  if (format === "pid=,ppid=,pgid=,stat=,uid=,lstart=") {
+    for (const pid of pids) console.log(\`\${pid} 1 \${pid} S \${uid} \${lstartFor(pid)}\`);
+    process.exit(0);
+  }
+  if (format === "pid=,lstart=") {
+    for (const pid of pids) console.log(\`\${pid} \${lstartFor(pid)}\`);
+    process.exit(0);
+  }
+  if (format === "pid=,command=") {
+    for (const pid of pids) console.log(\`\${pid} node\`);
+    process.exit(0);
+  }
+}
+console.log(lstartFor(process.ppid));
 `);
     fs.chmodSync(path.join(bin, "ps"), 0o700);
     const home = path.join(scratch, "home");

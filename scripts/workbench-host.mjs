@@ -109,6 +109,16 @@ export function executable(pid, comm, run = execFileSync) {
   const file = lines?.find(line => line.startsWith('n'))?.slice(1);
   if (lines?.[0] === 'p' + pid && file && path.isAbsolute(file) &&
       (path.basename(file) === comm || (comm === 'tmux: server' && path.basename(file) === 'tmux'))) return file;
+  // On macOS Terminal sessions run under setuid-root /usr/bin/login; non-root lsof cannot inspect root processes.
+  if (comm === 'login') {
+    try {
+      const uid = run('/bin/ps', ['-p', String(pid), '-o', 'uid='],
+        { encoding: 'utf8', timeout: PROCESS_COMMAND_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (uid === '0') return '/usr/bin/login';
+    } catch (error) {
+      if (error instanceof ProcessTimeout) throw error;
+    }
+  }
   throw new Error('не подтверждён путь процесса Workbench');
 }
 

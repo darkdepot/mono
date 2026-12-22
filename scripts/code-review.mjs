@@ -553,7 +553,7 @@ async function markReviewerStopped(file, reviewer, readProcessTable) {
     atomicJson(file, started);
   });
 }
-export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeoutMs / 1000, readProcessTable = () => processTable({ commands: false }) } = {}) {
+export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeoutMs / 1000, readProcessTable = () => processTable({ commands: false }), signal = null } = {}) {
   return new Promise((resolve, reject) => {
       // MONO-542: under a collector's check the role starts behind a release token, like the gate itself: the group
       // leader waits for "go" and only then starts the role executable, so a reviewer runs only once it is recorded.
@@ -587,8 +587,10 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       };
       const interrupt = () => { interrupted = true; kill(); };
       process.once('SIGINT', interrupt); process.once('SIGTERM', interrupt);
+      if (signal?.aborted) interrupt();
+      else signal?.addEventListener?.('abort', interrupt, { once: true });
       let drain;
-      const cleanup = () => { clearTimeout(timer); clearTimeout(drain); process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); };
+      const cleanup = () => { clearTimeout(timer); clearTimeout(drain); process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); signal?.removeEventListener?.('abort', interrupt); };
       const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
       // A helper outside the role's group may keep its pipes open after it exits: close them shortly after exit.
       // Check once on exit whether the group is already empty/reused so a later drain never touches a reused PGID,
@@ -640,7 +642,8 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stdin.end(prompt);
     });
 }
-async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants) }) {
+async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants), signal = null }) {
+  if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
   // A Claude role first gets a fresh login: on the host an expiring one is refreshed, in the worker sandbox it is only read.
   // A relaunch after a forced refresh reuses that refresh's result instead of checking again.
   const login = route.engine === 'claude' ? checked ?? await ensureLogin() : null;
@@ -663,7 +666,8 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
       else if (!authResult.error && /not logged in/i.test(`${authResult.stdout}\n${authResult.stderr}`)) error.codexLoginMissing = true;
       throw error;
     }
-    const result = await runInvocation(invocation, prompt, timeoutMs, { limitSec });
+    if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
+    const result = await runInvocation(invocation, prompt, timeoutMs, { limitSec, signal });
     captured = result.stdout; capturedErr = result.stderr;
     const rejected = modelFallbackError(role, route, observeServedModels(boundary, captured));
     if (rejected) throw rejected;
@@ -1060,12 +1064,12 @@ const roleTimeout = secondMs => ({ timeoutMs: ROLE_TIMEOUT_SEC * secondMs, limit
 // MONO-507: every role launch first takes a machine-wide host slot. The wait comes before the role's timer, its
 // duration and its sleep check, so it never counts toward a timeout, a role's time or host-slept; a stopping signal
 // during the wait rejects it as interrupted, so a queued role never launches after Ctrl-C.
-const inHostSlot = async (role, secondMs, launch) => {
-  const slot = await acquireHostSlot({ label: `review ${role}`, pollMs: Math.max(20, SLOT_POLL_MS * secondMs / 1000) });
+const inHostSlot = async (role, secondMs, launch, signal = null) => {
+  const slot = await acquireHostSlot({ label: `review ${role}`, pollMs: Math.max(20, SLOT_POLL_MS * secondMs / 1000), ...(signal ? { signal } : {}) });
   try { return await launch(); } finally { slot.release(); }
 };
 // The only round boundary. Callers persist/sign the returned record; manual mode only prints it.
-export async function runReviewRound(input, { runRole = executeRole, ensureLogin: baseLogin = ensureClaudeLogin, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor } = {}) {
+export async function runReviewRound(input, { runRole = executeRole, ensureLogin: baseLogin = ensureClaudeLogin, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor, signal = null } = {}) {
   const { worktree, head, base, contract, risk = 'standard', config = {}, packRoot = runtimePackRoot(), ownFragment = null } = input;
   // MONO-518: the task's own release fragment is always inside its scope: a finding there is never out of contract.
   const ownScope = finding => !!ownFragment && finding?.file === ownFragment;
@@ -1276,10 +1280,12 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       for (let attempt = 1; attempt <= 2; attempt++) {
         let started, wall, mono, result, answered = false;
         try {
+          if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
           result = await inHostSlot(role, secondMs, () => {
+            if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
             started = Date.now(); wall = clock.wall(); mono = clock.mono();
-            return runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants });
-          });
+            return runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants, ...(signal ? { signal } : {}) });
+          }, signal);
           answered = true;
           costs.push({ ...cost, attempt, elapsedMs: result?.elapsedMs ?? null, usage: result?.usage ?? null, boundary: result?.boundary ?? null });
           const parsed = parse(result?.response, attempt);

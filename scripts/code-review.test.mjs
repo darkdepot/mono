@@ -2322,35 +2322,79 @@ test('a detached verification child surviving the gate cannot turn a blocking re
   t.after(guardVerificationRoot(root));
   if (!usableHostVerificationSandbox(t, f.worktree, root, undefined, { darwinUserTemp: true })) return;
   const channel = fs.mkdtempSync(path.join(darwinUserTemp([root]), 'swift-child-'));
-  t.after(() => fs.rmSync(channel, { recursive: true, force: true }));
-  const signal = path.join(channel, 'ready'), reply = path.join(channel, 'result');
+  const signal = path.join(channel, 'ready'), reply = path.join(channel, 'result'), pidFile = path.join(channel, 'child.pid');
+  t.after(() => {
+    try {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL');
+    } catch {}
+    fs.rmSync(channel, { recursive: true, force: true });
+  });
   const child = `
     const fs = require('node:fs');
-    const until = Date.now() + 15000;
-    const wait = setInterval(() => {
-      if (Date.now() >= until) process.exit(1);
-      if (!fs.existsSync(process.argv[1])) return;
-      clearInterval(wait);
-      const file = fs.readFileSync(process.argv[1], 'utf8');
+    const path = require('node:path');
+    const [signal, reply, pidFile] = process.argv.slice(1);
+    const dir = path.dirname(signal);
+    const writeAtomic = (target, text) => {
+      const tmp = target + '.' + process.pid + '.tmp';
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, target);
+    };
+    writeAtomic(pidFile, String(process.pid));
+    let done = false, watcher = null, timer = null;
+    const finish = code => {
+      if (done) return;
+      done = true;
+      try { watcher?.close(); } catch {}
+      if (timer) clearTimeout(timer);
+      process.exit(code);
+    };
+    const tryRun = () => {
+      if (done) return;
+      if (!fs.existsSync(dir)) return finish(1);
+      if (!fs.existsSync(signal)) return;
+      const file = fs.readFileSync(signal, 'utf8');
       let result = 'changed';
       try { fs.chmodSync(file, 0o600); fs.writeFileSync(file, 'return 0;'); } catch (error) { result = error.code; }
-      fs.writeFileSync(process.argv[2], result);
-    }, 30);
+      writeAtomic(reply, result);
+      finish(0);
+    };
+    timer = setTimeout(() => finish(1), 180_000);
+    watcher = fs.watch(dir, tryRun);
+    watcher.on('error', () => finish(1));
+    tryRun();
   `;
   await verifyFixture(root, f.worktree, { command: process.execPath, args: ['-e', `
     const env = { ...process.env };
     for (const key of ['TMPDIR', 'TMP', 'TEMP', 'CLAUDE_CODE_TMPDIR']) delete env[key];
     require('node:child_process').spawn(process.execPath, ['-e', ...process.argv.slice(1)],
       { cwd: '/', detached: true, stdio: 'ignore', env }).unref();
-  `, child, signal, reply] }, { darwinUserTemp: true });
+  `, child, signal, reply, pidFile] }, { darwinUserTemp: true });
+  const waitForReply = () => new Promise((resolve, reject) => {
+    let settled = false, watcher = null, timer = null;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      try { watcher?.close(); } catch {}
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
+    const check = () => { if (fs.existsSync(reply)) settle(resolve); };
+    timer = setTimeout(() => settle(reject, new Error('detached verification child did not reply before deadline')), 30_000);
+    watcher = fs.watch(channel, check);
+    watcher.on('error', error => settle(reject, error));
+    check();
+  });
   let attempted = false;
   const review = await runReviewRound(f.request, { runRole: async call => {
     const file = path.join(call.worktree, 'input.mjs');
     if (!attempted) {
       attempted = true;
-      fs.writeFileSync(signal, file);
-      const until = Date.now() + 10000;
-      while (!fs.existsSync(reply) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 40));
+      const replied = waitForReply();
+      const tmp = `${signal}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, file);
+      fs.renameSync(tmp, signal);
+      await replied;
     }
     const findings = fs.readFileSync(file, 'utf8').includes('return n;') ? [sample] : [];
     return responder({ findings }).runRole(call);

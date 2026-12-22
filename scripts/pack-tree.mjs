@@ -5,18 +5,22 @@ import { execFileSync } from 'node:child_process';
 
 const RELEASE_TAG_RE = /^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
 
-export function readReleaseTree(repo, tag, env = process.env) {
-  if (!RELEASE_TAG_RE.test(tag ?? '')) throw new Error('release tag v<VERSION> required');
-  if (typeof repo !== 'string' || !repo || !fs.existsSync(repo) || !fs.statSync(repo).isDirectory())
-    throw new Error(`release repository missing: ${repo}`);
+export function cleanGitEnv(env = process.env) {
   const gitEnv = Object.fromEntries(Object.entries(env ?? process.env).filter(([key]) => !key.startsWith('GIT_')));
-  Object.assign(gitEnv, {
+  return Object.assign(gitEnv, {
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_GRAFT_FILE: '/dev/null',
     GIT_NO_LAZY_FETCH: '1',
   });
+}
+
+export function readReleaseTree(repo, tag, env = process.env) {
+  if (!RELEASE_TAG_RE.test(tag ?? '')) throw new Error('release tag v<VERSION> required');
+  if (typeof repo !== 'string' || !repo || !fs.existsSync(repo) || !fs.statSync(repo).isDirectory())
+    throw new Error(`release repository missing: ${repo}`);
+  const gitEnv = cleanGitEnv(env);
   const gitRaw = (...args) => execFileSync(
     'git',
     ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args],
@@ -27,6 +31,7 @@ export function readReleaseTree(repo, tag, env = process.env) {
   const prefix = gitRaw('rev-parse', '--show-prefix').replace(/\r?\n$/, '');
   if (isBare !== 'true' && prefix !== '') throw new Error(`release repository must be the repository root: ${repo}`);
   const sha = git('rev-parse', '--verify', `refs/tags/${tag}^{commit}`);
+  const treeSha = git('rev-parse', '--verify', `${sha}^{tree}`);
   const version = git('show', `${sha}:VERSION`);
   if (tag !== `v${version}`) throw new Error(`tag and VERSION differ: ${tag}`);
   const tree = new Map();
@@ -39,7 +44,30 @@ export function readReleaseTree(repo, tag, env = process.env) {
       tree.set(parent, { mode: '040000' });
   }
   if (!tree.has('VERSION')) throw new Error(`release tree missing VERSION: ${tag}`);
-  return { tag, sha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
+  return { tag, sha, treeSha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
+}
+
+export function extractReleaseTree(repo, sha, destDir, archiveFile, env = process.env) {
+  execFileSync(
+    'git',
+    ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', 'archive', '--output', archiveFile, sha],
+    { env: cleanGitEnv(env), stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  execFileSync('tar', ['-xf', archiveFile, '-C', destDir], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+export function verifyManifestFiles(dir, files, algorithm = 'sha1') {
+  for (const [rel, meta] of Object.entries(files)) {
+    const full = path.join(dir, rel);
+    const info = fs.lstatSync(full, { throwIfNoEntry: false });
+    if (!info) return { ok: false, reason: `отсутствует файл выпуска: ${rel}` };
+    const mode = info.isSymbolicLink() ? '120000' : info.isFile() ? (Number(info.mode) & 0o100 ? '100755' : '100644') : 'unsupported';
+    if (mode !== meta.mode) return { ok: false, reason: `изменился тип/режим файла ${rel}` };
+    const bytes = mode === '120000' ? Buffer.from(fs.readlinkSync(full)) : fs.readFileSync(full);
+    const hash = crypto.createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    if (hash !== meta.hash) return { ok: false, reason: `изменилось содержимое файла ${rel}` };
+  }
+  return { ok: true };
 }
 
 // Only a previous full install can supply a hit. Include the expected

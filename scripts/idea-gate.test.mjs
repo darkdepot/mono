@@ -696,3 +696,72 @@ test('regression(astra-r1 #8): idea-gate verifies comment parent type+UUID on ea
   assert.notEqual(techTrashedSpec.status, 0);
   assert.match(techTrashedSpec.stdout + techTrashedSpec.stderr, /bad-record/);
 });
+
+test('MONO-1083: short-package start record passes checkIdea without mono-idea, and legacy-migrate accepts both old and new start formats', () => {
+  const shortStart = (by = 'owner', proj = projectId, extra = 'mode=short ') => [
+    'Старт короткого пакета записан.',
+    '',
+    'Решение владельца: запускаем.',
+    '',
+    '```text',
+    `mono-package: start project=${proj} ${extra}issues=T1:MONO-999 by=${by}`,
+    'approval_status=approved',
+    '```',
+  ].join('\n');
+
+  // 1. Post-cutoff short package with NO mono-idea comment passes checkIdea (both owner and delegated orchestrator).
+  for (const by of ['owner', 'orchestrator']) {
+    const body = shortStart(by);
+    const startComment = { id: `short-${by}`, createdAt: '2026-12-22T01:00:00Z', body };
+    const options = {
+      mode: 'approved',
+      project: { id: projectId, createdAt: '2026-12-22T00:00:00Z', status: 'Ready', body: idea(), language: 'ru' },
+      records: { complete: true, comments: [startComment] },
+      approval: { commentId: startComment.id, createdAt: startComment.createdAt, bodySha256: hash(body), body },
+    };
+    const res = expectCode(options, 'pass');
+    assert.equal(res.recordId, startComment.id);
+  }
+
+  // Foreign project in short start fails closed with other-project.
+  const foreignBody = shortStart('owner', otherId);
+  const foreignComment = { id: 'short-foreign', createdAt: '2026-12-22T01:00:00Z', body: foreignBody };
+  expectCode({
+    mode: 'approved',
+    project: { id: projectId, createdAt: '2026-12-22T00:00:00Z', status: 'Ready', body: idea(), language: 'ru' },
+    records: { complete: true, comments: [foreignComment] },
+    approval: { commentId: foreignComment.id, createdAt: foreignComment.createdAt, bodySha256: hash(foreignBody), body: foreignBody },
+  }, 'other-project');
+
+  // 2. Existing pre-cutoff (legacy-migrate) project: BOTH old mono-idea-snapshot format AND new owner start format pass.
+  const legacyProject = { id: projectId, createdAt: '2026-10-01T00:00:00Z', status: 'Ready', body: idea(), language: 'ru' };
+  const oldBody = `${record().body}\n\n\`\`\`text\nmono-package: start project=${projectId} record=r1 sha256=${'a'.repeat(64)} issues=T1:MONO-999 by=owner\napproval_status=approved\n\`\`\``;
+  const oldComment = { id: 'legacy-old', createdAt: '2026-12-22T01:00:00Z', body: oldBody };
+  expectCode({
+    mode: 'approved',
+    project: legacyProject,
+    records: { complete: true, comments: [oldComment] },
+    approval: { commentId: oldComment.id, createdAt: oldComment.createdAt, bodySha256: hash(oldBody), body: oldBody },
+  }, 'pass');
+
+  for (const extra of ['mode=short ', `record=r1 sha256=${'a'.repeat(64)} `]) {
+    const newBody = shortStart('owner', projectId, extra);
+    const newComment = { id: 'legacy-new', createdAt: '2026-12-22T01:00:00Z', body: newBody };
+    expectCode({
+      mode: 'approved',
+      project: legacyProject,
+      records: { complete: true, comments: [newComment] },
+      approval: { commentId: newComment.id, createdAt: newComment.createdAt, bodySha256: hash(newBody), body: newBody },
+    }, 'pass');
+  }
+
+  // Legacy-migrate still refuses orchestrator-only start without owner approval.
+  const orchLegacyBody = shortStart('orchestrator');
+  const orchLegacyComment = { id: 'legacy-orch', createdAt: '2026-12-22T01:00:00Z', body: orchLegacyBody };
+  expectCode({
+    mode: 'approved',
+    project: legacyProject,
+    records: { complete: true, comments: [orchLegacyComment] },
+    approval: { commentId: orchLegacyComment.id, createdAt: orchLegacyComment.createdAt, bodySha256: hash(orchLegacyBody), body: orchLegacyBody },
+  }, 'no-record');
+});

@@ -78,16 +78,58 @@ function codexMarketplace(place) {
   if (sections.length !== 1) throw new Error('ambiguous Codex marketplace table');
   return sections[0][1];
 }
+function stripTomlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+function parseTomlStringLiteral(raw) {
+  const value = raw.trim();
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    try { return JSON.parse(value); } catch { return null; }
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2 && !value.slice(1, -1).includes("'")) {
+    return value.slice(1, -1);
+  }
+  return null;
+}
+function parseTomlKvStrings(sectionBody) {
+  const entries = new Map();
+  for (const rawLine of sectionBody.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    const match = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(line);
+    if (!match) continue;
+    const [, key, rawVal] = match;
+    const parsed = parseTomlStringLiteral(rawVal);
+    if (!entries.has(key)) entries.set(key, []);
+    entries.get(key).push(parsed);
+  }
+  return entries;
+}
 export function codexRef(place) {
   const source = codexMarketplace(place);
   if (source === null) return null;
-  const refs = [...source.matchAll(/^ref\s*=\s*("[^"\n]+")\s*$/gm)];
-  if (refs.length !== 1) throw new Error('Codex marketplace requires a literal ref');
+  const kv = parseTomlKvStrings(source);
+  const refs = kv.get('ref') ?? [];
+  if (refs.length !== 1 || typeof refs[0] !== 'string' || !refs[0]) throw new Error('Codex marketplace requires a literal ref');
   for (const [key, wanted] of [['source_type', 'git'], ['source', 'https://github.com/darkdepot/mono.git']]) {
-    const values = [...source.matchAll(new RegExp('^' + key + '\\s*=\\s*("[^"\\n]+")\\s*$', 'gm'))];
-    if (values.length !== 1 || JSON.parse(values[0][1]) !== wanted) throw new Error('Codex marketplace source differs');
+    const values = kv.get(key) ?? [];
+    if (values.length !== 1 || values[0] !== wanted) throw new Error('Codex marketplace source differs');
   }
-  return JSON.parse(refs[0][1]);
+  return refs[0];
 }
 export const CODEX_LIST_TIMEOUT_MS = 300_000;
 function isTimeoutError(error) {
@@ -242,4 +284,53 @@ export function verifyClaudeMarketplace(settings, known, tag, workbench) {
   for (const source of [settings.extraKnownMarketplaces[marketplace].source, known[marketplace].source])
     if (source.source !== 'github' || source.repo !== 'darkdepot/mono') throw new Error('Claude marketplace source differs');
   if (settings.extraKnownMarketplaces[marketplace].autoUpdate === true || known[marketplace].autoUpdate === true) throw new Error('Claude automatic updates are enabled');
+}
+
+export function isChatGptOrCodexProcess(command) {
+  const text = String(command ?? '');
+  if (!text) return false;
+  return /(?:^|[\s/])codex(?:\.(?:js|mjs))?(?:\s|$)/.test(text) ||
+    /(?:^|\/)ChatGPT\.app(?:\/|$)/.test(text) ||
+    /(?:^|[\s/])ChatGPT(?:\s|$)/.test(text);
+}
+
+// Read-only local inspection of Codex config ref and version cache without invoking `codex plugin list`.
+export function inspectCodexLocalState(codexHome) {
+  const place = path.resolve(codexHome);
+  let ref = null;
+  try { ref = codexRef({ place }); } catch { ref = null; }
+  const cacheRoot = path.join(place, 'plugins/cache/mono-marketplace/mono');
+  const cachedVersions = [];
+  const cachePaths = [];
+  try {
+    const info = fs.lstatSync(cacheRoot, { throwIfNoEntry: false });
+    if (info?.isDirectory()) {
+      for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(cacheRoot, entry.name);
+        let version = entry.name;
+        const verFile = path.join(dir, 'VERSION');
+        try {
+          if (fs.lstatSync(verFile, { throwIfNoEntry: false })?.isFile()) {
+            const text = fs.readFileSync(verFile, 'utf8').trim();
+            if (text) version = text;
+          }
+        } catch { /* fallback to directory name */ }
+        cachedVersions.push(version);
+        cachePaths.push(dir);
+      }
+    }
+  } catch { /* cache directory absent or unreadable */ }
+  const refVersion = typeof ref === 'string' && ref.startsWith('v') ? ref.slice(1) : null;
+  const activeVersion = (refVersion && cachedVersions.includes(refVersion))
+    ? refVersion
+    : (cachedVersions.length === 1 ? cachedVersions[0] : (refVersion ?? cachedVersions.at(-1) ?? null));
+  return {
+    place,
+    ref,
+    cachedVersions,
+    activeVersion,
+    cachePaths,
+    cacheIntact: cachePaths.length > 0 && cachePaths.every(dir => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()),
+  };
 }

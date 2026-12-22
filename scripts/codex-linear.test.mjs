@@ -77,6 +77,7 @@ test('shared pins admit only matching configured servers and force the headless 
   assert.deepEqual(record.disabledMcpServers, ['context7', 'node_repl']);
   assert.ok(invocation.args.includes('mcp_servers.playwright={command="npx",args=["-y","@playwright/mcp@0.0.86","--isolated","--headless","--browser","chromium"],default_tools_approval_mode="approve",startup_timeout_sec=120}'));
   assert.ok(invocation.args.includes('--disable') && invocation.args.includes('apps'));
+  assert.ok(!invocation.args.some(arg => arg.includes('sandbox_mode=')), 'codex-cli must inherit host sandbox_mode instead of forcing workspace-write');
   assert.ok(invocation.args.includes('sandbox_workspace_write.network_access=true'));
   const metadata = JSON.parse(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).models.find(model => model.slug === 'm');
   assert.equal(metadata.node_repl_disabled, true);

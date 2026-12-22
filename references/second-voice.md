@@ -1,19 +1,13 @@
 # Second Voice launch
 
-Use [role:second-voice](model-policy.md#roles) for an orchestrator countercheck,
-a Handoff package review or an owner-led stage. Pass the actual host and the
-family of the content author. For a package this is the Handoff author. For an
-approval check it is the author of the exact version under review. In an
-owner-led stage with one model it is the family of the stage session.
+Use [role:second-voice](model-policy.md#roles) on request or for a contested
+decision (an optional orchestrator countercheck, package review or stage check).
+Second Voice is opt-in, never mandatory before writing a package, approving a
+stage or starting work. Pass the actual host and the family of the content
+author (the Handoff author for a package, the version author for an approval,
+or the stage session family).
 
-For [approval counterchecks](orchestration-stages.md#approval-countercheck) and
-pre-write package review, count every round first with
-`node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<orchestrator-root>" --subject "<project-uuid>:<stage|package>"`
-(hard limit: 2 rounds per subject; a new text version does not reset the count;
-round 3 refuses). Use round 2 only to check first-round objections or targeted
-blocker fixes; route new topics to open questions or a follow-up. After round 2
-with `block`, the stage lead decides and records the reason and reviewer
-disagreement (owner-list disputes go to the owner).
+When invoked for an optional [approval countercheck](orchestration-stages.md#approval-countercheck) or pre-write package review, count every round first with `node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<orchestrator-root>" --subject "<project-uuid>:<stage|package>"` (hard limit: 2 rounds per subject; a new text version does not reset the count; round 3 refuses). One pass is usually enough; use round 2 only to check first-round objections. After round 2 with `block`, the stage lead decides and records the reason and reviewer disagreement (owner-list disputes go to the owner).
 
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
@@ -52,20 +46,20 @@ The JSON carries the `verdict`, objections in `conclusion`, model and session
 evidence. Exit 0 accompanies `approve`. A `block` returns exit 1 and names the
 role, model and blocker on stderr. A launch refusal or incomplete answer
 returns nonzero with a reason on stderr and empty stdout.
+Inside a read-only Codex check, finished commands exiting nonzero — including
+`diff` exit 1 ("differences found") and empty searches — are normal results,
+not tool failures; only real tool failures (such as `diff` exit > 1, launch
+failure, an unfinished command or a broken tool call) fail the check.
 An observed Codex helper call, including an unfinished call, returns
-«второе мнение вызвало помощника» with empty stdout. The call leaves the
-mandatory check without a conclusion.
+«второе мнение вызвало помощника» with empty stdout.
 
 Keep `recordNote`, when present, for either verdict. Add it verbatim as the
 visible line «противовес той же семьи» in the stage document, approval
 comment or package record, as directed by the stage. Confirm the line during
 read-back.
 
-For a mandatory approval countercheck or pre-write package review, a missing
-conclusion holds approval or the write. After round 2 with `block`, the stage
-lead decides and records the reason and the reviewer's disagreement (owner-list
-disputes go to the owner).
-
-For advisory checks, identify the check as advisory in the stage record and
-explain how each blocker was addressed or remains a limit on the recommendation.
-The stage or orchestrator owns the record and read-back.
+Second Voice is opt-in and advisory: an unavailable route, missing conclusion or
+`block` does not force repeat rounds or stop writing unless the owner explicitly
+asked to wait for it. After round 2 with `block` (hard limit), the stage lead
+decides and records its reason and the reviewer's disagreement (owner-list
+disputes go to the owner). Keep the record owned by the stage or orchestrator.

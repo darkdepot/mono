@@ -124,7 +124,7 @@ a replacement request from the error text.
 - Delivery skill body: {{delivery_skill}}; read fully before work for codex-cli; invoke installed skill for other transports
 - Project config: `.agents/mono-workflow.config.json`
 - Pack identity gate: {{identity_command}}; all present identity pins, single-quoted paths/values; require exit 0 and pack-state: identity verified; never substitute checkout SURFACE_REVISION
-- Sandbox: workspace-write, network ON, {{writable_roots}}; phase authority still limits writes
+- Sandbox: host-native (Codex inherits host sandbox_mode; workspace-write fallback grants {{writable_roots}}, network ON); phase authority still limits writes
   codex 0.153.4 protects the metadata directory of an explicitly listed linked worktree.
 - Report delivery: {{mailbox}}; fallback {{fallback}}
 

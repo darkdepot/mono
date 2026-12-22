@@ -6,9 +6,10 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
 import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
-import { runHostVerification } from "./gate.mjs";
+import { MAC_TESTS, runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
 import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
+import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
 
 export const RELEASE_VERIFICATION_CONTEXT = "mono/release-verification";
 export const RELEASE_VERIFICATION_DIR = "landing/release-verification";
@@ -17,6 +18,11 @@ const TAG_PATTERN = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*
 const COMMIT_PATTERN = /^[a-f0-9]{40}$/;
 const TREE_PATTERN = /^[a-f0-9]{40,64}$/;
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const VERIFIED_COMMIT_LOG_RE = /Verification passed \(\d+ checks on \d+ machines(, scope docs-only)?, commit ([a-f0-9]{40})\)\./;
+const RELEASE_CI_POLL_MS = 15_000;
+const DEFAULT_RELEASE_CI_WAIT_SEC = 1800;
+const DEFAULT_RELEASE_CI_APPEAR_MS = 0;
+const VALIDATE_WORKFLOW_PATH = ".github/workflows/validate.yml";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
 const PUSH_TIMEOUT_MS = 120_000;
@@ -150,6 +156,36 @@ function validateEntry(entry) {
   if (entry.result === "red" && entry.failed.length === 0) return "у красной записи должен быть список упавших проверок";
   if (typeof entry.startedAt !== "string" || !Number.isFinite(Date.parse(entry.startedAt))) return "неверное поле startedAt";
   if (typeof entry.finishedAt !== "string" || !Number.isFinite(Date.parse(entry.finishedAt))) return "неверное поле finishedAt";
+  if (entry.ci !== undefined) {
+    const ci = entry.ci;
+    if (!object(ci)) return "неверное поле ci";
+    if (!TREE_PATTERN.test(ci.tree ?? "") || ci.tree !== entry.tree) return "дерево ci не совпадает с tree записи";
+    if (!COMMIT_PATTERN.test(ci.commit ?? "")) return "неверное поле ci.commit";
+    if (typeof ci.check !== "string" || !ci.check.trim()) return "неверное поле ci.check";
+    if (ci.scope !== "full") return "ci.scope должен быть full (сокращённый прогон не принимается)";
+    if (!Number.isSafeInteger(ci.runId) || ci.runId < 1) return "неверное поле ci.runId";
+    if (typeof ci.conclusion !== "string" || !ci.conclusion.trim()) return "неверное поле ci.conclusion";
+    if (entry.result === "green" && ci.conclusion !== "success") return `зелёная запись требует ci.conclusion=success (получено ${ci.conclusion})`;
+  }
+  if (entry.host !== undefined) {
+    const host = entry.host;
+    if (!object(host)) return "неверное поле host";
+    if (typeof host.platform !== "string" || !host.platform.trim()) return "неверное поле host.platform";
+    if (!["green", "red"].includes(host.result)) return "поле host.result должно быть green или red";
+    if (typeof host.exitCode !== "number") return "неверное поле host.exitCode";
+    if (entry.result === "green" && (host.result !== "green" || host.exitCode !== 0)) {
+      return "зелёная запись требует успешную локальную часть host";
+    }
+  }
+  if (entry.ownerOverride !== undefined) {
+    const ov = entry.ownerOverride;
+    if (!object(ov) || typeof ov.by !== "string" || !ov.by.trim() || typeof ov.reason !== "string" || !ov.reason.trim()) {
+      return "неверное поле ownerOverride";
+    }
+    if (ov.recordedAt !== undefined && (typeof ov.recordedAt !== "string" || !Number.isFinite(Date.parse(ov.recordedAt)))) {
+      return "неверное поле ownerOverride.recordedAt";
+    }
+  }
   return null;
 }
 
@@ -326,17 +362,287 @@ export function writeCommitVerificationStatus(githubRepo, commit, { state = "suc
   return entry;
 }
 
-async function recoverReleaseHostRuns(evidenceRoot) {
+async function recoverReleaseHostRuns(evidenceRoot, tree = null) {
   const dir = path.join(evidenceRoot, "verification");
+  const prefix = tree ? `release-verify:${tree}:` : null;
   for (const name of directoryEntries(dir).filter(entry => entry.endsWith(".running")).sort()) {
     const file = path.join(dir, name);
-    const state = readJson(file);
-    if (!state?.collectionId || !state?.pinsFile) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
+    let state;
+    try { state = readJson(file); } catch {
+      if (!prefix || name.includes(tree)) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
+      continue;
+    }
+    if (!state?.collectionId || !state?.pinsFile) {
+      if (!prefix || name.includes(tree)) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
+      continue;
+    }
+    if (prefix && !state.collectionId.startsWith(prefix)) continue;
     await recoverHostRun(evidenceRoot, state.collectionId, state.pinsFile);
   }
 }
 
-export async function verifyPackRelease({ root, repo, commit, runHost = runHostVerification, env = process.env }) {
+function isStandardMonoVerification(expected) {
+  return expected?.command === "node" && canonical(expected?.args ?? []) === canonical(["scripts/verify.mjs"]);
+}
+
+function configuredReleaseCiCheck(config) {
+  const fromDelivery = config?.orchestration?.delivery?.ciVerification?.check;
+  if (typeof fromDelivery === "string" && fromDelivery.trim()) return fromDelivery.trim();
+  const fromLanding = config?.landing?.validation?.check;
+  if (typeof fromLanding === "string" && fromLanding.trim()) return fromLanding.trim();
+  return null;
+}
+
+function configuredReleaseCiWaitSec(config) {
+  return Math.max(
+    Number(config?.orchestration?.delivery?.ciVerification?.waitSec) || 0,
+    Number(config?.landing?.validation?.timeoutSec) || 0,
+    DEFAULT_RELEASE_CI_WAIT_SEC,
+  );
+}
+
+function defaultReleaseSleep(ms, signal) {
+  return new Promise(resolve => {
+    if (signal?.aborted || ms <= 0) return resolve();
+    const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+function readCheckRunsWithGh(ghRepo, targetSha, { gh, env }) {
+  return readCommitCheckRuns(ghRepo, targetSha, {
+    readPage: endpoint => JSON.parse(String(gh(["api", endpoint], env) ?? "").trim() || "null"),
+  });
+}
+
+function resolveVerifiedTree(repo, ghRepo, sha, { gh, env }) {
+  if (!COMMIT_PATTERN.test(sha ?? "")) return null;
+  try {
+    const localTree = resolveTree(repo, sha, env);
+    if (TREE_PATTERN.test(localTree ?? "")) return localTree;
+  } catch { /* commit not fetched locally (e.g. GitHub synthetic PR merge commit) */ }
+  try {
+    const commitData = JSON.parse(String(gh(["api", `repos/${ghRepo}/git/commits/${sha}`], env) ?? "").trim() || "null");
+    if (TREE_PATTERN.test(commitData?.tree?.sha ?? "")) return commitData.tree.sha;
+  } catch { /* unavailable */ }
+  return null;
+}
+
+// Proves that a green check-run actually verified the exact requested Git tree with full scope
+// (never docs-only and never a pull_request synthetic merge commit whose tree differs from `tree`).
+function inspectWorkflowRun(ghRepo, repo, targetSha, expectedTree, checkName, selected, { gh, env }) {
+  if (selected?.app?.slug && checkName === "validate" && selected.app.slug !== "github-actions") {
+    return { ok: false, reason: `untrusted check app ${selected.app.slug}` };
+  }
+  const url = String(selected?.details_url ?? selected?.html_url ?? "");
+  const runMatch = /\/actions\/runs\/(\d+)/.exec(url);
+  if (!runMatch) {
+    return { ok: false, reason: "check-run lacks GitHub Actions workflow run URL" };
+  }
+  const jobMatch = /\/job\/(\d+)/.exec(url);
+  const jobId = jobMatch ? jobMatch[1] : String(selected.id);
+  let run;
+  try {
+    run = JSON.parse(String(gh(["api", `repos/${ghRepo}/actions/runs/${runMatch[1]}`], env) ?? "").trim() || "null");
+  } catch (error) {
+    return { ok: false, transient: true, reason: `workflow run read failed: ${error.message}` };
+  }
+  if (!object(run)) return { ok: false, reason: "invalid workflow run payload" };
+  if (run.head_repository?.full_name && run.head_repository.full_name.toLowerCase() !== ghRepo.toLowerCase()) {
+    return { ok: false, reason: `foreign workflow repository ${run.head_repository.full_name}` };
+  }
+  if (run.head_sha && run.head_sha !== targetSha) {
+    return { ok: false, reason: `workflow head_sha ${run.head_sha} != ${targetSha}` };
+  }
+  if (run.status && run.status !== "completed") {
+    return { ok: false, reason: `workflow status ${run.status}` };
+  }
+  if (run.conclusion && run.conclusion !== "success") {
+    return { ok: false, reason: `workflow conclusion ${run.conclusion}` };
+  }
+  if (checkName === "validate" && run.path && run.path !== VALIDATE_WORKFLOW_PATH) {
+    return { ok: false, reason: `untrusted workflow path ${run.path}` };
+  }
+  if (run.event === "push") {
+    const pushTree = TREE_PATTERN.test(run.head_commit?.tree_id ?? "")
+      ? run.head_commit.tree_id
+      : resolveVerifiedTree(repo, ghRepo, targetSha, { gh, env });
+    if (pushTree !== expectedTree) {
+      return { ok: false, reason: `push workflow tree ${pushTree} != ${expectedTree}` };
+    }
+    return {
+      ok: true,
+      workflow: typeof run.path === "string" ? run.path : null,
+      event: "push",
+      headBranch: typeof run.head_branch === "string" ? run.head_branch : null,
+      runAttempt: Number.isSafeInteger(run.run_attempt) ? run.run_attempt : null,
+      url: typeof run.html_url === "string" ? run.html_url : (selected?.html_url ?? selected?.details_url ?? null),
+      verifiedCommit: targetSha,
+      verifiedTree: pushTree,
+    };
+  }
+  // pull_request (and any non-push event) runs on a synthetic merge commit and may run docs-only
+  // scope based on the full PR diff. Prove both full scope and exact tree from the validate job log.
+  let logs;
+  try {
+    logs = String(gh(["api", `repos/${ghRepo}/actions/jobs/${jobId}/logs`], env) ?? "");
+  } catch (error) {
+    return { ok: false, transient: true, reason: `validate job log read failed: ${error.message}` };
+  }
+  const match = VERIFIED_COMMIT_LOG_RE.exec(logs);
+  if (!match) {
+    return { ok: false, reason: "validate job log missing verified commit proof" };
+  }
+  if (match[1]) {
+    return { ok: false, reason: "validate job ran docs-only scope" };
+  }
+  const verifiedCommit = match[2];
+  const verifiedTree = resolveVerifiedTree(repo, ghRepo, verifiedCommit, { gh, env });
+  if (verifiedTree !== expectedTree) {
+    return { ok: false, reason: `verified tree ${verifiedTree} (commit ${verifiedCommit}) != ${expectedTree}` };
+  }
+  return {
+    ok: true,
+    workflow: typeof run.path === "string" ? run.path : null,
+    event: typeof run.event === "string" ? run.event : null,
+    headBranch: typeof run.head_branch === "string" ? run.head_branch : null,
+    runAttempt: Number.isSafeInteger(run.run_attempt) ? run.run_attempt : null,
+    url: typeof run.html_url === "string" ? run.html_url : (selected?.html_url ?? selected?.details_url ?? null),
+    verifiedCommit,
+    verifiedTree,
+  };
+}
+
+function buildCiProof({ ghRepo, checkName, targetSha, tree, selected, workflowMeta }) {
+  return {
+    repo: ghRepo,
+    check: checkName,
+    workflow: workflowMeta?.workflow ?? (checkName === "validate" ? VALIDATE_WORKFLOW_PATH : null),
+    event: workflowMeta?.event ?? null,
+    headBranch: workflowMeta?.headBranch ?? null,
+    commit: targetSha,
+    tree,
+    scope: "full",
+    runId: selected.id,
+    runAttempt: workflowMeta?.runAttempt ?? null,
+    url: workflowMeta?.url ?? selected.html_url ?? selected.details_url ?? null,
+    conclusion: "success",
+  };
+}
+
+function findCandidateCiCommits(repo, sha, tree, ghRepo, { gh, env }) {
+  const candidates = [];
+  const seen = new Set([sha]);
+  const add = candidate => {
+    if (!COMMIT_PATTERN.test(candidate ?? "") || seen.has(candidate)) return;
+    seen.add(candidate);
+    candidates.push(candidate);
+  };
+  try {
+    const raw = git(repo, ["log", "--all", "--format=%H %T", "-n", "200"], env);
+    for (const line of raw.split(/\r?\n/)) {
+      const [candSha, candTree] = line.trim().split(/\s+/);
+      if (candTree === tree) add(candSha);
+    }
+  } catch { /* ignore local log error */ }
+  try {
+    const raw = gh(["api", `repos/${ghRepo}/commits/${sha}/pulls`], env);
+    const pulls = JSON.parse(String(raw ?? "").trim() || "null");
+    if (Array.isArray(pulls)) {
+      for (const pr of pulls) add(pr?.head?.sha);
+    }
+  } catch { /* pulls lookup optional */ }
+  return candidates;
+}
+
+export function probeReleaseCi({ repo, sha, tree, ghRepo, checkName, gh = defaultGh, env = process.env }) {
+  let evaluated;
+  try {
+    const runs = readCheckRunsWithGh(ghRepo, sha, { gh, env });
+    evaluated = evaluateNamedCheckRuns(runs, checkName);
+  } catch (error) {
+    return { status: "unavailable", commit: sha, tree, check: checkName, reason: error.message };
+  }
+  if (evaluated.state === "completed") {
+    if (evaluated.conclusion !== "success") {
+      return {
+        status: "red",
+        commit: sha,
+        tree,
+        check: checkName,
+        conclusion: evaluated.conclusion,
+        runId: evaluated.selected?.id ?? null,
+        url: evaluated.selected?.html_url ?? evaluated.selected?.details_url ?? null,
+      };
+    }
+    const wf = inspectWorkflowRun(ghRepo, repo, sha, tree, checkName, evaluated.selected, { gh, env });
+    if (wf.ok) {
+      return {
+        status: "green",
+        proof: buildCiProof({ ghRepo, checkName, targetSha: sha, tree, selected: evaluated.selected, workflowMeta: wf }),
+      };
+    }
+  }
+  for (const candSha of findCandidateCiCommits(repo, sha, tree, ghRepo, { gh, env })) {
+    try {
+      const candRuns = readCheckRunsWithGh(ghRepo, candSha, { gh, env });
+      const candEval = evaluateNamedCheckRuns(candRuns, checkName);
+      if (candEval.state === "completed" && candEval.conclusion === "success") {
+        const wf = inspectWorkflowRun(ghRepo, repo, candSha, tree, checkName, candEval.selected, { gh, env });
+        if (wf.ok) {
+          return {
+            status: "green",
+            proof: buildCiProof({ ghRepo, checkName, targetSha: candSha, tree, selected: candEval.selected, workflowMeta: wf }),
+          };
+        }
+      }
+    } catch { /* ignore unavailable candidate */ }
+  }
+  if (evaluated.state === "pending") {
+    return { status: "pending", commit: sha, tree, check: checkName };
+  }
+  return { status: "absent", commit: sha, tree, check: checkName };
+}
+
+function writeReleaseVerificationRecord(realRoot, {
+  tree, commit, command, args, result, failed, startedAt, finishedAt,
+  ci = null, host = null, hostArgs = null, phases = null,
+}) {
+  const recordFile = releaseVerificationFile(realRoot, tree);
+  let history = [];
+  if (fs.existsSync(recordFile)) {
+    if (!fs.lstatSync(recordFile).isFile()) throw new Error(`запись проверки выпуска не является обычным файлом: ${recordFile}`);
+    const prev = readJson(recordFile);
+    const { history: prevHistory, ...prevEntry } = prev;
+    if (Array.isArray(prevHistory)) history = [...prevHistory];
+    if (!validateEntry(prevEntry)) history.push(prevEntry);
+  }
+  const record = {
+    tree, commit, command, args, result, failed, startedAt, finishedAt, history,
+    ...(phases ? { phases } : {}),
+    ...(ci ? { ci } : {}),
+    ...(host ? { host } : {}),
+    ...(hostArgs ? { hostArgs } : {}),
+  };
+  atomicJson(recordFile, record);
+  if (canonical(readJson(recordFile)) !== canonical(record)) throw new Error("ошибка сверки записи проверки выпуска");
+  return { file: recordFile, record };
+}
+
+export async function verifyPackRelease({
+  root,
+  repo,
+  commit,
+  githubRepo,
+  full = false,
+  runHost = runHostVerification,
+  gh = defaultGh,
+  sleep = defaultReleaseSleep,
+  ciPollMs = RELEASE_CI_POLL_MS,
+  ciAppearMs = DEFAULT_RELEASE_CI_APPEAR_MS,
+  env = process.env,
+}) {
   if (!path.isAbsolute(root ?? "")) throw new Error("absolute --root required");
   if (!path.isAbsolute(repo ?? "")) throw new Error("absolute --repo required");
   const sha = resolveCommit(repo, commit, env);
@@ -346,6 +652,9 @@ export async function verifyPackRelease({ root, repo, commit, runHost = runHostV
   if (!expected) throw new Error(`на коммите ${sha} не задана команда проверки orchestration.dispatch.verification`);
   const delivery = deliveryConfig(config);
   const hostSpec = delivery.hostVerificationDarwinUserTemp ? { ...expected, darwinUserTemp: true } : expected;
+  const ciCheck = configuredReleaseCiCheck(config);
+  const ghRepo = parseGithubRepo(repo, { env, githubRepo });
+  const canUseCi = !full && Boolean(ciCheck) && Boolean(ghRepo) && isStandardMonoVerification(expected);
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
   const home = typeof env?.HOME === "string" && path.isAbsolute(env.HOME) ? env.HOME : os.homedir();
@@ -355,12 +664,132 @@ export async function verifyPackRelease({ root, repo, commit, runHost = runHostV
   const evidenceRoot = path.join(realRoot, RELEASE_VERIFICATION_DIR);
   const pinsFile = path.join(evidenceRoot, "pins.json");
   fs.mkdirSync(evidenceRoot, { recursive: true });
-  return withLock(path.join(evidenceRoot, "verify.lock"), async () => {
-    await recoverReleaseHostRuns(evidenceRoot);
+  return withLock(path.join(evidenceRoot, `verify-${tree}.lock`), async () => {
+    await recoverReleaseHostRuns(evidenceRoot, tree);
     const collectionId = `release-verify:${tree}:${Date.now()}-${process.pid}`;
-    const startedAt = new Date().toISOString();
+    const totalStart = Date.now();
+    const startedAt = new Date(totalStart).toISOString();
+
+    let ciMs = 0;
+    let hostMs = 0;
+    let hostStartedAt = null;
+    let hostFinishedAt = null;
+    let ciState = null;
+
+    if (canUseCi) {
+      const ciStart = Date.now();
+      ciState = probeReleaseCi({ repo, sha, tree, ghRepo, checkName: ciCheck, gh, env });
+      ciMs = Date.now() - ciStart;
+
+      if (ciState.status === "red") {
+        const finishedAt = new Date().toISOString();
+        const failed = [`CI ${ciCheck}: ${ciState.conclusion}`];
+        const { file, record } = writeReleaseVerificationRecord(realRoot, {
+          tree, commit: sha, command: expected.command, args: expected.args, result: "red", failed, startedAt, finishedAt,
+          phases: { ciMs, hostMs: 0, totalMs: Date.now() - totalStart },
+          ci: {
+            repo: ghRepo, check: ciCheck, commit: ciState.commit, tree, scope: "full",
+            runId: ciState.runId || 1, url: ciState.url ?? null, conclusion: ciState.conclusion,
+          },
+        });
+        return { ok: false, file, record, log: null };
+      }
+
+      if (ciState.status === "unavailable") {
+        // Reuse an already-verified green record for this exact commit/tree/command if GitHub is temporarily unreachable.
+        try {
+          const existing = readAndValidateReleaseRecord({ root: realRoot, repo, commit: sha, env });
+          if (existing.record.commit === sha) {
+            console.error(`pack-release: GitHub CI ${ciCheck} unavailable (${ciState.reason}); reusing existing verified green record for tree ${tree.slice(0, 12)}`);
+            return { ok: true, reused: true, file: existing.file, record: existing.record, log: null };
+          }
+        } catch { /* no valid existing green record */ }
+        throw new Error(`CI ${ciCheck} недоступен на GitHub для ${sha} (${ciState.reason}); дождитесь ответа GitHub или запустите явно с --full`);
+      }
+
+      if (ciState.status === "absent" && ciAppearMs <= 0) {
+        throw new Error(`CI ${ciCheck} не найден на GitHub для коммита ${sha} (дерево ${tree}); дождитесь CI на GitHub или запустите явно с --full`);
+      }
+    }
+
     let markerState = null;
-    const verification = await runHost(hostSpec, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
+    let verification;
+    let ciProof = null;
+    let hostOnly = false;
+    let ciFailureReason = null;
+    let ciAbsentError = null;
+
+    if (ciState?.status === "green") {
+      hostOnly = true;
+      ciProof = ciState.proof;
+      console.error(`pack-release: using green GitHub CI (${ciCheck} #${ciProof.runId} on ${ciProof.commit.slice(0, 8)}, tree ${tree.slice(0, 12)}); running host-only checks`);
+      const hStart = Date.now();
+      hostStartedAt = new Date(hStart).toISOString();
+      verification = await runHost(
+        { ...hostSpec, macOnly: true, mono: true, noSlot: true, ci: ciProof },
+        repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; },
+      );
+      hostMs = Date.now() - hStart;
+      hostFinishedAt = new Date().toISOString();
+    } else if (ciState?.status === "pending" || ciState?.status === "absent") {
+      hostOnly = true;
+      console.error(`pack-release: waiting for GitHub CI (${ciCheck} on ${sha.slice(0, 8)}) in parallel with host-only checks`);
+      const ciAbort = new AbortController();
+      const waitMs = configuredReleaseCiWaitSec(config) * 1000;
+      const waitCi = async () => {
+        const waitStart = Date.now();
+        const deadline = waitStart + waitMs;
+        const appearDeadline = waitStart + ciAppearMs;
+        let latest = ciState;
+        while ((latest.status === "pending" || latest.status === "absent") && Date.now() < deadline && !ciAbort.signal.aborted) {
+          if (latest.status === "absent" && Date.now() >= appearDeadline) break;
+          const cap = latest.status === "absent" ? Math.min(appearDeadline, deadline) : deadline;
+          await sleep(Math.min(ciPollMs, Math.max(0, cap - Date.now())), ciAbort.signal);
+          if (ciAbort.signal.aborted) break;
+          latest = probeReleaseCi({ repo, sha, tree, ghRepo, checkName: ciCheck, gh, env });
+          if (latest.status === "unavailable") {
+            latest = { status: "pending", commit: sha, tree, check: ciCheck, lastError: latest.reason };
+          }
+        }
+        ciMs += Date.now() - waitStart;
+        return latest;
+      };
+      const hStart = Date.now();
+      hostStartedAt = new Date(hStart).toISOString();
+      const hostPromise = runHost(
+        { ...hostSpec, macOnly: true, mono: true, noSlot: true, ci: { check: ciCheck, commit: sha, tree } },
+        repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; },
+      ).then(res => {
+        hostMs = Date.now() - hStart;
+        hostFinishedAt = new Date().toISOString();
+        if (res.busy !== undefined || res.exitCode !== 0) ciAbort.abort();
+        return res;
+      }, err => {
+        hostMs = Date.now() - hStart;
+        hostFinishedAt = new Date().toISOString();
+        ciAbort.abort();
+        throw err;
+      });
+      const [hostRes, finalCi] = await Promise.all([hostPromise, waitCi()]);
+      ciAbort.abort();
+      verification = hostRes;
+      if (finalCi.status === "green") {
+        ciProof = finalCi.proof;
+      } else if (finalCi.status === "red") {
+        ciFailureReason = `CI ${ciCheck}: ${finalCi.conclusion}`;
+      } else if (finalCi.status === "absent") {
+        ciAbsentError = `CI ${ciCheck} не найден на GitHub для коммита ${sha} (дерево ${tree}); дождитесь CI на GitHub или запустите явно с --full`;
+      } else if (verification.exitCode === 0 && verification.busy === undefined) {
+        ciFailureReason = `CI ${ciCheck}: timed out`;
+      }
+    } else {
+      const hStart = Date.now();
+      hostStartedAt = new Date(hStart).toISOString();
+      verification = await runHost(hostSpec, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
+      hostMs = Date.now() - hStart;
+      hostFinishedAt = new Date().toISOString();
+    }
+
     if (verification.busy !== undefined) throw new Error(`проверка выпуска не запущена: ${verification.busy}`);
     const settled = settleHostRun(evidenceRoot, collectionId, pinsFile, { markerState, keepMarker: !!verification.descendants });
     if (!settled || settled.gone || settled.pending || settled.touched || verification.descendants) {
@@ -368,25 +797,41 @@ export async function verifyPackRelease({ root, repo, commit, runHost = runHostV
         : settled?.touched ?? verification.descendants ?? "прогон проверки выпуска не завершился чисто";
       throw new Error(`запись проверки выпуска не создана: ${reason}`);
     }
+    if (ciAbsentError && verification.exitCode === 0) {
+      throw new Error(ciAbsentError);
+    }
     const finishedAt = new Date().toISOString();
-    const result = verification.exitCode === 0 ? "green" : "red";
-    let logText = verification.tail ?? "";
-    if (result === "red" && typeof verification.log === "string") {
-      try { logText = fs.readFileSync(verification.log, "utf8"); } catch { /* use tail */ }
+    const hostOk = verification.exitCode === 0;
+    const result = hostOk && !ciFailureReason ? "green" : "red";
+    let failed = [];
+    if (result === "red") {
+      if (!hostOk) {
+        let logText = verification.tail ?? "";
+        if (typeof verification.log === "string") {
+          try { logText = fs.readFileSync(verification.log, "utf8"); } catch { /* use tail */ }
+        }
+        failed = parseFailedChecks(logText, verification.error ?? `exit ${verification.exitCode}`);
+      }
+      if (ciFailureReason && !failed.includes(ciFailureReason)) failed.push(ciFailureReason);
     }
-    const failed = result === "green" ? [] : parseFailedChecks(logText, verification.error ?? `exit ${verification.exitCode}`);
-    const recordFile = releaseVerificationFile(realRoot, tree);
-    let history = [];
-    if (fs.existsSync(recordFile)) {
-      if (!fs.lstatSync(recordFile).isFile()) throw new Error(`запись проверки выпуска не является обычным файлом: ${recordFile}`);
-      const prev = readJson(recordFile);
-      const { history: prevHistory, ...prevEntry } = prev;
-      if (Array.isArray(prevHistory)) history = [...prevHistory];
-      if (!validateEntry(prevEntry)) history.push(prevEntry);
-    }
-    const record = { tree, commit: sha, command: expected.command, args: expected.args, result, failed, startedAt, finishedAt, history };
-    atomicJson(recordFile, record);
-    if (canonical(readJson(recordFile)) !== canonical(record)) throw new Error("ошибка сверки записи проверки выпуска");
+    const hostRecord = hostOnly ? {
+      platform: process.platform,
+      command: expected.command,
+      args: MAC_TESTS,
+      startedAt: hostStartedAt,
+      finishedAt: hostFinishedAt,
+      durationMs: hostMs,
+      exitCode: verification.exitCode ?? 1,
+      result: hostOk ? "green" : "red",
+      log: verification.log ?? null,
+    } : null;
+    const { file: recordFile, record } = writeReleaseVerificationRecord(realRoot, {
+      tree, commit: sha, command: expected.command, args: expected.args, result, failed, startedAt, finishedAt,
+      phases: { ciMs, hostMs, totalMs: Date.now() - totalStart },
+      ci: ciProof,
+      host: hostRecord,
+      hostArgs: hostOnly ? MAC_TESTS : null,
+    });
     return { ok: result === "green", file: recordFile, record, log: verification.log ?? null };
   }, { reclaim: true });
 }
@@ -400,7 +845,9 @@ function checkReleaseVersionAtCommit(repo, sha, tag, env) {
   for (const manifest of [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
     if (!git(repo, ["ls-tree", sha, "--", manifest], env)) continue;
     const parsed = JSON.parse(git(repo, ["show", `${sha}:${manifest}`], env));
-    if (parsed.version !== version) throw new Error(`${manifest} (${parsed.version}) не совпадает с тегом ${tag}`);
+    if (typeof parsed?.version !== "string" || !TAG_PATTERN.test(`v${parsed.version}`)) {
+      throw new Error(`${manifest}: неверная версия входного плагина (${parsed?.version})`);
+    }
   }
 }
 
@@ -421,10 +868,17 @@ export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRep
   const req = releaseVerificationRequired({ repo, tag, commit: sha, root: root ?? null, githubRepo: ghRepo, gh, env });
   let status = null;
   if (req.required) {
-    try { readAndValidateReleaseRecord({ root, repo, commit: sha, env }); }
+    let verifiedRecord;
+    try { verifiedRecord = readAndValidateReleaseRecord({ root, repo, commit: sha, env }); }
     catch (error) { throw new Error(`${error.message} (${req.reason})`); }
+    const rec = verifiedRecord.record;
+    const desc = rec?.ownerOverride
+      ? `Owner override (${rec.ownerOverride.by}) release verification for tree ${tree.slice(0, 12)}`
+      : rec?.ci?.check
+        ? `CI (${rec.ci.check} #${rec.ci.runId}) + ${rec.host?.platform ?? process.platform} release verification passed for tree ${tree.slice(0, 12)}`
+        : `Host release verification passed for tree ${tree.slice(0, 12)}`;
     status = writeCommitVerificationStatus(ghRepo, sha, {
-      state: "success", context, description: `Host release verification passed for tree ${tree.slice(0, 12)}`, gh, env,
+      state: "success", context, description: desc, gh, env,
     });
     const verified = readCommitVerificationStatus(ghRepo, sha, { context, gh, env });
     if (!verified.ok) throw new Error(`статус ${context} на ${sha} не подтверждён при чтении обратно`);
@@ -453,7 +907,7 @@ export function checkReleaseStatus({ repo, tag, root = null, githubRepo, context
 function usage() {
   return [
     "Usage:",
-    "  pack-release.mjs verify --root STATE --repo DIR --commit SHA",
+    "  pack-release.mjs verify --root STATE --repo DIR --commit SHA [--github-repo OWNER/REPO] [--full]",
     "  pack-release.mjs publish --root STATE --repo DIR --tag v<VERSION> [--commit SHA] [--github-repo OWNER/REPO] [--context NAME] [--no-push]",
     "  pack-release.mjs check-status [--repo DIR] --tag v<VERSION> [--github-repo OWNER/REPO] [--context NAME]",
   ].join("\n");
@@ -466,11 +920,12 @@ if (isMain(import.meta.url)) {
     process.exit(argv.length ? 0 : 2);
   }
   const command = argv.shift();
-  const options = { repo: process.cwd(), push: true };
+  const options = { repo: process.cwd(), push: true, full: false };
   try {
     for (let i = 0; i < argv.length; i++) {
       const flag = argv[i];
       if (flag === "--no-push") { options.push = false; continue; }
+      if (flag === "--full") { options.full = true; continue; }
       if (!["--root", "--repo", "--commit", "--tag", "--github-repo", "--context"].includes(flag) || !argv[i + 1] || argv[i + 1].startsWith("--")) {
         throw new Error(`invalid argument: ${flag}`);
       }

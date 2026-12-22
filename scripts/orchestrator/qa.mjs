@@ -147,9 +147,9 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
   });
 }
 
-if (isMain(import.meta.url)) {
+export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
-    const [command, ...argv] = process.argv.slice(2);
+    const [command, ...argv] = argvInput;
     if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'publish-gpt'].includes(command)) {
       assertDirectLaunchAllowed();
     }
@@ -341,3 +341,5 @@ if (isMain(import.meta.url)) {
     process.exitCode = interruption ? (interruption === 'SIGINT' ? 130 : 143) : 1;
   }
 }
+
+if (isMain(import.meta.url)) await runQaCli();

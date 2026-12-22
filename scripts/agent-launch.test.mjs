@@ -547,11 +547,16 @@ test('Codex second voice accepts finished commands that exited nonzero and still
   const verifyVoice = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows],
     { ...codexScoutRoute, role: 'second-voice' }, { turn: testTurn });
   const command = functionCall('exec_command');
+  const diffCommand = functionCall('exec_command', 'diff-call', { cmd: 'diff -u a.md b.md' });
   const item = { type: 'CommandExecution', id: 'search' };
-  // An empty rg/grep exits 1; the review answer must survive it.
+  const diffItem = { type: 'CommandExecution', id: 'diff-check' };
+  // An empty rg/grep or a `diff` that finds differences exits 1; the review answer must survive it.
   assert.deepEqual(verifyVoice(command, functionOutput(commandOutput(1))), expectedCodexProof);
+  assert.deepEqual(verifyVoice(diffCommand, functionOutput(commandOutput(1, '--- a.md\n+++ b.md\n@@ -1 +1 @@\n-old\n+new\n'), 'diff-call')), expectedCodexProof);
   assert.deepEqual(verifyVoice(codexEvent('item_started', { item }),
     codexEvent('item_completed', { item: { ...item, status: 'failed', exit_code: 1 } })), expectedCodexProof);
+  assert.deepEqual(verifyVoice(codexEvent('item_started', { item: diffItem }),
+    codexEvent('item_completed', { item: { ...diffItem, status: 'failed', exit_code: 1 } })), expectedCodexProof);
   assert.throws(() => verifyVoice(command, functionOutput(runningCommand)), /команда не завершилась/);
   assert.throws(() => verifyVoice(codexEvent('item_completed', { item: { type: 'McpToolCall', status: 'failed', result: {} } })),
     /McpToolCall завершился ошибкой/);
@@ -943,7 +948,7 @@ test('second voice CLI publishes verified blockers and clears them only on a fre
     const spawn = childProcess.spawnSync;
     childProcess.spawnSync = (command, args, options) => {
       if (args.includes('-p') || args[0] === 'exec') {
-        fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options.timeout, line: options.input.split("\\n")[0] }) + '\\n');
+        fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options.timeout, line: options.input.split("\\n")[0], hasDiffExitRule: /Код выхода 1 у diff/u.test(options.input) }) + '\\n');
       }
       return spawn(command, args, options);
     };
@@ -1151,7 +1156,8 @@ if (engine === 'claude') {
     'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
   const clocks = fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(clocks.map(({ line, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: 600_000 })));
+  assert.deepEqual(clocks.map(({ line, hasDiffExitRule, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: 600_000 })));
+  assert.ok(clocks.every(clock => clock.hasDiffExitRule === true));
   assert.match(clocks[0].line, /начало .*Z, срок 600 с.*2026-01-01T00:00:00.000Z, прошло [1-9]\d* мин, попытки нет, круг 2 из 3/u);
   assert.match(clocks.at(-1).line, /срок 600 с.*прошло 0 мин, попытки нет.*начало дела не передано/u);
   assert.ok(calls[0].args.includes('--strict-mcp-config'));

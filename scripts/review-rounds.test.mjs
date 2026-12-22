@@ -1764,10 +1764,13 @@ test("MONO-716 stopHostGroup never signals reused, foreign-leaderless, or unconf
     assert.ok(reaped.some(row => row.pid === leaked.pid), "leaked host-verify detached child must be reaped");
     assert.ok(!reaped.some(row => row.pid === inspector.pid), "independent process inspecting tempRoot must never match");
     assert.ok(!reaped.some(row => row.pid === sibling.pid), "sibling-prefix TMPDIR process must never match");
+    let exitTimer;
     const exitInfo = await Promise.race([
       leakedExited,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("leaked process did not exit after SIGKILL")), 30_000)),
-    ]);
+      new Promise((_, reject) => {
+        exitTimer = setTimeout(() => reject(new Error("leaked process did not exit after SIGKILL")), 30_000);
+      }),
+    ]).finally(() => clearTimeout(exitTimer));
     assert.equal(exitInfo.sig, "SIGKILL");
     assert.throws(() => process.kill(leaked.pid, 0), { code: "ESRCH" });
     assert.doesNotThrow(() => process.kill(inspector.pid, 0), "independent inspector (`tail -f` style) must stay alive");

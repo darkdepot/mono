@@ -5,8 +5,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import test from './test-fixtures/shard.mjs';
+import {
+  DEFAULT_CHILD_EMERGENCY_MS,
+  createSyntheticClock,
+  spawnManagedChild,
+  waitForFileState,
+  waitForPromise,
+} from './test-fixtures/ready-barrier.mjs';
 import { atomicJson, digest, readJson, runtimePackRoot } from './runtime.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
@@ -18,6 +25,7 @@ import {
   checkedRemarks,
   collectRemarksOnce,
   proposalFile,
+  readRegularJson,
   submitRemarks,
   withRemarkLock,
 } from './remark-check.mjs';
@@ -209,34 +217,38 @@ test('U16 collector waiting: dead grace threshold, gate updates, empty/foreign r
   // Dead collector below grace keeps waiting; reaching grace refuses with exact Russian reason (even with live gate in lock).
   {
     f.writeCollectorFiles({ counter: 5, gate: { pid: process.pid, procStart: 'live-gate', processGroup: process.pid } });
+    const clock = createSyntheticClock(1_000);
     let pauses = 0;
     await assert.rejects(
       submitRemarks({
         pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
         input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 10_000,
-      }, async () => { pauses += 1; return 10_000; }),
+      }, async (_box, ms) => { pauses += 1; return clock.sleep(ms); }),
       new RegExp(COLLECTOR_ALIVE_STALL_REASON),
     );
     assert.equal(pauses, 6, 'refuses once accumulated unchanged-counter pauses reach 60_000ms');
+    assert.equal(clock.elapsed, 60_000, 'synthetic clock advances exactly to graceMs without real sleeps');
   }
 
   // Below threshold (50s dead) then counter ticks -> resets sum and continues past original 60s mark to succeed.
   {
     f.writeCollectorFiles({ counter: 1 });
+    const clock = createSyntheticClock(1_000);
     let step = 0;
     const res = await submitRemarks({
       pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
       input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 10_000,
-    }, async () => {
+    }, async (_box, ms) => {
       step += 1;
       // 5 pauses = 50s (< 60s) unchanged, then counter increments with null/foreign requestId and gate add/remove.
       if (step === 5) f.writeCollectorFiles({ counter: 2, requestId: null, gate: { pid: 99999, procStart: 'g', processGroup: 99999 } });
       if (step === 8) f.writeCollectorFiles({ counter: 3, requestId: randomUUID() }); // foreign requestId + gate cleared
       if (step === 12) await collectRemarksOnce(f.binding, () => f.context, async () => f.okResult('confirmed'));
-      return 10_000;
+      return clock.sleep(ms);
     });
     assert.equal(res.verdicts[0].verdict, 'confirmed');
     assert.equal(step, 12, 'waited past 120s total simulated pauses while counter kept ticking');
+    assert.equal(clock.elapsed, 120_000);
   }
 
   // Receipt published AND requestId cleared between two reads (including mid-poll race after seenOwnRequest=true) -> accepted!
@@ -367,13 +379,13 @@ test('U16 collector waiting: dead grace threshold, gate updates, empty/foreign r
   }
 });
 
-test('collector-alive worker thread: ticks while main loop is synchronously blocked past grace, respawns on crash, unrefs cleanly, and orders requestId after receipt', async t => {
+test('collector-alive worker thread: ticks while main loop is synchronously blocked past synthetic grace, respawns on crash, unrefs cleanly, and orders requestId after receipt', async t => {
   const f = makeAttemptFixture(t);
   let respawns = 0;
   const alive = await startCollectorAlive({
     root: f.root, issue: 'TEST-1', attempt: 2,
     pid: process.pid, procStart: 'worker-thread-test', lockId: f.lockId,
-    packRoot: f.pins.packRoot, intervalMs: 40,
+    packRoot: f.pins.packRoot, intervalMs: 30,
     onRespawn: () => { respawns += 1; },
   });
   t.after(() => alive.stop());
@@ -388,73 +400,150 @@ test('collector-alive worker thread: ticks while main loop is synchronously bloc
   atomicJson(f.collectorJsonFile, { remarkProtocol: 1, packRoot: f.pins.packRoot, lockId: f.lockId, pid: process.pid, procStart: 'worker-thread-test' });
   atomicJson(f.collectorLockFile, { pid: process.pid, procStart: 'worker-thread-test', lockId: f.lockId, ready: true });
 
-  // 2. Main event loop synchronously blocked (Atomics.wait) while worker thread keeps incrementing counter!
+  // 2. Main event loop synchronously blocked (zero event-loop yield) while real worker thread keeps incrementing counter.
+  // Also prove concurrent readRegularJson never fails with nlink=0 while the worker thread atomically renames collector-alive.json.
   const counterBeforeBlock = readJson(f.collectorAliveFile).counter;
   const sab = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(sab, 0, 0, 350);
-  const counterAfterBlock = readJson(f.collectorAliveFile).counter;
-  assert.ok(counterAfterBlock > counterBeforeBlock + 1, `worker thread must tick while main loop is blocked (${counterBeforeBlock} -> ${counterAfterBlock})`);
+  const blockDeadline = Date.now() + DEFAULT_CHILD_EMERGENCY_MS;
+  let counterWhileBlocked = counterBeforeBlock;
+  while (counterWhileBlocked < counterBeforeBlock + 2 && Date.now() < blockDeadline) {
+    Atomics.wait(sab, 0, 0, 20);
+    const snap = readRegularJson(f.collectorAliveFile, 'collector-alive.json');
+    if (snap.counter > counterWhileBlocked) counterWhileBlocked = snap.counter;
+  }
+  assert.ok(
+    counterWhileBlocked >= counterBeforeBlock + 2,
+    `worker thread must tick while main loop is synchronously blocked (${counterBeforeBlock} -> ${counterWhileBlocked})`,
+  );
 
-  // Also prove submitRemarks stays alive during a blocking synchronous call in a separate collector child process!
+  // Also prove submitRemarks stays alive across synthetic graceMs while a real collector child process
+  // has its main event loop synchronously blocked: synchronized strictly via ready/state handshakes,
+  // file-change events, and a synthetic clock (no fixed sleeps, 60s emergency child ceiling, finally cleanup).
   const workerScript = path.join(f.dir, 'blocked-collector.mjs');
   fs.writeFileSync(workerScript, `
-    import fs from 'node:fs';
+    import readline from 'node:readline';
     import { startCollectorAlive } from ${JSON.stringify(path.resolve('scripts/orchestrator/collector.mjs'))};
     import { collectRemarksOnce } from ${JSON.stringify(path.resolve('scripts/remark-check.mjs'))};
-    import { atomicJson } from ${JSON.stringify(path.resolve('scripts/runtime.mjs'))};
+    import { atomicJson, readJson } from ${JSON.stringify(path.resolve('scripts/runtime.mjs'))};
     const cfg = JSON.parse(process.argv[2]);
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const queued = [];
+    const waiters = [];
+    rl.on('line', line => {
+      const next = waiters.shift();
+      if (next) next(line.trim());
+      else queued.push(line.trim());
+    });
+    const nextCommand = () => queued.length ? Promise.resolve(queued.shift()) : new Promise(resolve => waiters.push(resolve));
+
     const alive = await startCollectorAlive({
       root: cfg.root, issue: 'TEST-1', attempt: 2,
       pid: process.pid, procStart: 'blocked-child', lockId: cfg.lockId,
-      packRoot: cfg.packRoot, intervalMs: 50,
+      packRoot: cfg.packRoot, intervalMs: 25,
     });
-    atomicJson(cfg.collectorJsonFile, { remarkProtocol: 1, packRoot: cfg.packRoot, lockId: cfg.lockId, pid: process.pid, procStart: 'blocked-child' });
-    atomicJson(cfg.collectorLockFile, { pid: process.pid, procStart: 'blocked-child', lockId: cfg.lockId, ready: true });
-    while (!fs.existsSync(cfg.signal)) await new Promise(r => setTimeout(r, 15));
-    // Synchronously block the collector main loop for 900ms (> 600ms graceMs).
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900);
-    await collectRemarksOnce(cfg.binding, () => cfg.context, async () => cfg.okResult, {
-      onStart: id => alive.setRequest(id),
-      onFinish: () => alive.setRequest(null),
-    });
-    await new Promise(r => setTimeout(r, 120));
-    await alive.stop();
+    try {
+      atomicJson(cfg.collectorJsonFile, { remarkProtocol: 1, packRoot: cfg.packRoot, lockId: cfg.lockId, pid: process.pid, procStart: 'blocked-child' });
+      atomicJson(cfg.collectorLockFile, { pid: process.pid, procStart: 'blocked-child', lockId: cfg.lockId, ready: true });
+      process.stdout.write('READY\\n');
+
+      const blockCmd = await nextCommand();
+      if (blockCmd !== 'BLOCK') throw new Error('expected BLOCK, got ' + blockCmd);
+      const startCounter = readJson(alive.file).counter;
+      process.stdout.write('BLOCKING ' + startCounter + '\\n');
+      const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+      const emergencyDeadline = Date.now() + ${DEFAULT_CHILD_EMERGENCY_MS};
+      let currentCounter = startCounter;
+      while (currentCounter < startCounter + 3 && Date.now() < emergencyDeadline) {
+        Atomics.wait(waitBuf, 0, 0, 20);
+        try {
+          const disk = readJson(alive.file);
+          if (disk.counter > currentCounter) currentCounter = disk.counter;
+        } catch {}
+      }
+      process.stdout.write('UNBLOCKED ' + currentCounter + '\\n');
+
+      const collectCmd = await nextCommand();
+      if (collectCmd !== 'COLLECT') throw new Error('expected COLLECT, got ' + collectCmd);
+      await collectRemarksOnce(cfg.binding, () => cfg.context, async () => cfg.okResult, {
+        onStart: id => alive.setRequest(id),
+        onFinish: () => alive.setRequest(null),
+      });
+      process.stdout.write('COLLECTED\\n');
+
+      const stopCmd = await nextCommand();
+      if (stopCmd !== 'STOP') throw new Error('expected STOP, got ' + stopCmd);
+    } finally {
+      rl.close();
+      await alive.stop();
+    }
+    process.stdout.write('STOPPED\\n');
   `);
   await alive.stop();
-  let childErr = '';
-  const child = spawn(process.execPath, [workerScript, JSON.stringify({
-    root: f.root, lockId: f.lockId, packRoot: f.pins.packRoot,
-    collectorJsonFile: f.collectorJsonFile, collectorLockFile: f.collectorLockFile,
-    signal: f.box.signal, binding: f.binding, context: f.context, okResult: f.okResult('confirmed'),
-  })], { stdio: 'pipe' });
-  child.stderr.on('data', chunk => { childErr += chunk; });
-  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-  // Wait for child to publish lock ready=true with procStart='blocked-child'.
-  const waitReadyDeadline = Date.now() + 10_000;
-  let childReady = false;
-  while (Date.now() < waitReadyDeadline) {
-    try { if (readJson(f.collectorLockFile).procStart === 'blocked-child') { childReady = true; break; } } catch {}
-    await new Promise(r => setTimeout(r, 20));
-  }
-  assert.equal(childReady, true, `blocked-collector child did not become ready: ${childErr}`);
-  let blockedRes;
+
+  const child = await spawnManagedChild(
+    process.execPath,
+    [workerScript, JSON.stringify({
+      root: f.root, lockId: f.lockId, packRoot: f.pins.packRoot,
+      collectorJsonFile: f.collectorJsonFile, collectorLockFile: f.collectorLockFile,
+      binding: f.binding, context: f.context, okResult: f.okResult('confirmed'),
+    })],
+    { readyMarker: 'READY', emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'blocked-collector' },
+  );
   try {
-    blockedRes = await submitRemarks({
+    assert.equal(readJson(f.collectorLockFile).procStart, 'blocked-child');
+    const clock = createSyntheticClock(0);
+    let waitStep = 0;
+    let observedCounter = readJson(f.collectorAliveFile).counter;
+    const waitForCounterAdvance = async () => {
+      const next = await waitForFileState(
+        f.collectorAliveFile,
+        file => {
+          const disk = readRegularJson(file, 'collector-alive.json');
+          return disk.procStart === 'blocked-child' && disk.counter > observedCounter ? disk.counter : false;
+        },
+        { child: child.child, label: 'collector-alive counter advance', getDiagnostics: () => child.stderr.output },
+      );
+      observedCounter = next;
+    };
+
+    const blockedRes = await submitRemarks({
       pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-      input: f.input, state: f.state, remarks: f.remarks, graceMs: 600, pollMs: 40,
+      input: f.input, state: f.state, remarks: f.remarks, graceMs: 600, pollMs: 300,
+    }, async (_box, ms) => {
+      waitStep += 1;
+      if (waitStep === 1) {
+        child.sendLine('BLOCK');
+        await child.stdout.waitFor('BLOCKING ', { child: child.child, getDiagnostics: () => child.stderr.output });
+        await waitForCounterAdvance();
+      } else if (waitStep === 2) {
+        await waitForCounterAdvance();
+      } else if (waitStep === 3) {
+        await child.stdout.waitFor('UNBLOCKED ', { child: child.child, getDiagnostics: () => child.stderr.output });
+        await waitForCounterAdvance();
+        child.sendLine('COLLECT');
+        await child.stdout.waitFor('COLLECTED', { child: child.child, getDiagnostics: () => child.stderr.output });
+      }
+      // Synthetic elapsed wait exceeds graceMs (3 * 300ms = 900ms > 600ms), proving real worker ticks reset stall tracking.
+      return clock.sleep(ms);
     });
-  } catch (err) {
-    throw new Error(`${err.message} | childErr=${childErr}`);
+    assert.equal(blockedRes.verdicts[0].verdict, 'confirmed');
+    assert.equal(clock.elapsed, 900);
+    child.sendLine('STOP');
+    await child.stdout.waitFor('STOPPED', { child: child.child, getDiagnostics: () => child.stderr.output });
+    const childExit = await child.waitForExit({ timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    assert.equal(childExit.code, 0, `blocked-collector exited with ${childExit.code}: ${child.stderr.output}`);
+  } finally {
+    await child.stop();
   }
-  assert.equal(blockedRes.verdicts[0].verdict, 'confirmed');
-  await new Promise(resolve => child.once('exit', resolve));
 
   // 3. Worker thread crash -> collector automatically respawns with strictly monotonic counter and preserved requestId.
+  let resolveRespawn;
+  const respawned = new Promise(resolve => { resolveRespawn = resolve; });
   const alive2 = await startCollectorAlive({
     root: f.root, issue: 'TEST-1', attempt: 2,
     pid: process.pid, procStart: 'respawn-test', lockId: f.lockId,
     packRoot: f.pins.packRoot, intervalMs: 30,
-    onRespawn: () => { respawns += 1; },
+    onRespawn: () => { respawns += 1; resolveRespawn(); },
   });
   t.after(() => alive2.stop());
   const reqId = randomUUID();
@@ -462,8 +551,7 @@ test('collector-alive worker thread: ticks while main loop is synchronously bloc
   const beforeCrash = readJson(f.collectorAliveFile);
   assert.equal(beforeCrash.requestId, reqId);
   await alive2.worker.terminate();
-  const deadline = Date.now() + 5000;
-  while (respawns === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+  await waitForPromise(respawned, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'collector-alive worker respawn' });
   assert.ok(respawns >= 1, 'crashed worker thread must be respawned');
   const afterRespawn = readJson(f.collectorAliveFile);
   assert.ok(afterRespawn.counter > beforeCrash.counter, 'counter stays strictly monotonic across respawn');
@@ -501,8 +589,17 @@ test('collector-alive worker thread: ticks while main loop is synchronously bloc
       packRoot: ${JSON.stringify(f.pins.packRoot)}, intervalMs: 5000,
     });
   `);
-  const unrefExit = spawnSync(process.execPath, [unrefScript], { encoding: 'utf8', timeout: 5000 });
-  assert.equal(unrefExit.status, 0, `unref'd worker thread must not keep process alive: ${unrefExit.stderr}`);
+  const unrefChild = await spawnManagedChild(process.execPath, [unrefScript], {
+    emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS,
+    label: 'collector-alive-unref',
+  });
+  try {
+    const unrefExit = await unrefChild.waitForExit({ timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    assert.equal(unrefExit.code, 0, `unref'd worker thread must not keep process alive: ${unrefChild.stderr.output}`);
+    assert.equal(readJson(f.collectorAliveFile).procStart, 'unref-test');
+  } finally {
+    await unrefChild.stop();
+  }
 });
 
 test('AE9 refusals: forged proposal fields, wrong model/commit/attempt/pack, mid-check mutations, symlink/hardlink/FIFO, malformed model answers, and S9 agy-cli', async t => {
@@ -648,6 +745,32 @@ test('AE9 refusals: forged proposal fields, wrong model/commit/attempt/pack, mid
     execFileSync('mkfifo', [f.box.signal]);
     await assert.rejects(runCollect(() => f.context, async () => f.okResult('confirmed')), /invalid proposal file/);
     fs.unlinkSync(f.box.signal);
+  }
+
+  // 8b. MONO-1086 regression: concurrent atomic rename between openSync and fstatSync (nlink === 0 on the
+  // superseded inode) retries and reads the replacement file cleanly, while nlink > 1 hardlinks stay rejected.
+  {
+    const pulseTarget = path.join(f.dir, 'atomic-rename-race.json');
+    atomicJson(pulseTarget, { counter: 1 });
+    const origOpen = fs.openSync;
+    const origFstat = fs.fstatSync;
+    let firstOpen = true;
+    try {
+      fs.fstatSync = fd => {
+        const stat = origFstat(fd);
+        if (firstOpen) {
+          firstOpen = false;
+          // Simulate atomicJson renaming a fresh inode over pulseTarget right between openSync and fstatSync.
+          atomicJson(pulseTarget, { counter: 2 });
+          return { ...stat, isFile: () => stat.isFile(), nlink: 0, size: stat.size };
+        }
+        return stat;
+      };
+      assert.deepEqual(readRegularJson(pulseTarget, 'collector-alive.json'), { counter: 2 });
+    } finally {
+      fs.openSync = origOpen;
+      fs.fstatSync = origFstat;
+    }
   }
 
   // 9. S9 #4 (agy-cli): evidenceRoot overlapping ~/.gemini or ANTIGRAVITY_CLI_HOME is rejected by channel().

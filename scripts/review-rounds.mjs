@@ -14,6 +14,17 @@ import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDet
 import { withTaskMutexes } from "./qa-mutex.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
+const MONO_CI_REPO = "darkdepot/mono";
+// MONO-1078: Mono attempts with ciVerification watch GitHub validate in parallel with review
+// and never reserve a host-run or fall back to full host verification before review.
+export function isMonoCiReview(pins) {
+  return Boolean(
+    pins?.ciVerification &&
+    pins.shipRepo === MONO_CI_REPO &&
+    pins.verification?.command === "node" &&
+    canonical(pins.verification?.args) === canonical(["scripts/verify.mjs"]),
+  );
+}
 export const roundRequestName = (issue, attempt) => `${issue}-round-a${attempt}.json`;
 export const roundsDirectory = (root, issue, attempt) => path.join(root, "consumed", `${issue}-a${attempt}`, "rounds");
 export const collectorLock = (root, issue, attempt) => path.join(root, "reports", `${issue}-collector-a${attempt}.lock`);

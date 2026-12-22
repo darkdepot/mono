@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
@@ -24,7 +24,7 @@ import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
 import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
-const packRoot = path.resolve(import.meta.dirname, '..');
+const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
 const hosts = ['claude-code', 'codex'];
 const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
@@ -397,8 +397,9 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
       reject(route.role, route, route.role === 'qa' ? 'тестировщик вызвал помощника' : 'второе мнение вызвало помощника');
     }
     const qa = route.role === 'qa';
-    // A finished read-only command may exit nonzero (an empty search exits 1); QA and the
-    // second voice judge from command output, so only unfinished or broken tool calls reject.
+    // A finished read-only command may exit nonzero (an empty search or `diff` finding
+    // differences exits 1); QA and the second voice judge from command output, so only
+    // unfinished or broken tool calls reject.
     const allowNonzero = qa || route.role === 'second-voice';
     const failure = (qa && qaCodexToolRefusal(scoped, codexStream)) || codexTurnFailure(scoped, turn, { allowNonzero });
     if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
@@ -527,6 +528,7 @@ function claudePrintFailure(result, launchArgs) {
 function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   assertDirectLaunchAllowed({ packRoot });
   const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+  env[BOUND_PACK_ENV] = boundPackRoot() ?? packRoot;
   if (permissions && options.kind === 'code' && process.env.GH_CONFIG_DIR) env.GH_CONFIG_DIR = process.env.GH_CONFIG_DIR;
   if (permissions?.server) {
     // The scout has no ToolSearch permission. Load its one connector at startup.
@@ -628,6 +630,7 @@ const conclusionSchema = {
 const conclusionInstructions = [
   'Ты проверяешь черновик в отдельной сессии. Только чтение, без изменений, подключений и помощников.',
   'Дай заключение по заданию. Вердикт block при любом оставшемся блокере, approve при их отсутствии.',
+  'Код выхода 1 у diff означает «есть различия» (обычный результат, не ошибка инструмента); ошибкой сравнения считай только код больше 1 или сбой запуска.',
   'В conclusion запиши вывод, возражения и их основания. Если проверку завершить нельзя, укажи причину и verdict block.',
 ].join('\n') + '\n\n';
 
@@ -665,7 +668,7 @@ function runCodexVoice(route, options) {
   if (path.dirname(log) !== decisionRoots(grants).service)
     throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
   protectedLocation(log, 'second-voice --log', grants);
-  const env = isolatedCodexEnvironment(cwd);
+  const env = { ...isolatedCodexEnvironment(cwd), [BOUND_PACK_ENV]: boundPackRoot() ?? packRoot };
   const schema = path.join(cwd, 'conclusion.json');
   fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
   const catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd, env });
@@ -745,6 +748,7 @@ export function runCodexQa(route, { env, catalogFile, output, temp, log, prompt,
 
 function codexPublicationEnvironment(temp) {
   const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+  env[BOUND_PACK_ENV] = boundPackRoot() ?? packRoot;
   env.CODEX_HOME = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
   if (temp) Object.assign(env, { TMPDIR: temp, TMP: temp, TEMP: temp });
   return env;

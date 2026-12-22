@@ -18,7 +18,7 @@ import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs
 import { spawnWorker, approachChange, checkWorkerVolumes, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
-import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
+import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, parsePackageStart } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
@@ -147,9 +147,16 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
     const context = readJson(issueOnly ? commentsPath(args["owner-comments"], "--owner-comments", inputGrants) : path.join(args.snapshot, "issue-context.json"));
     workbench = checkSnapshot(body, context?.issueId, issueOnly ? null : context?.projectId, context);
   }
-  const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
-  const prd = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "prd.md");
-  const spec = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "tech-spec.md");
+  let shortStart = null;
+  try { shortStart = !issueOnly ? parsePackageStart(approval) : null; } catch {}
+  const isShortPackage = shortStart?.mode === "short";
+  const optionalDoc = name => fs.existsSync(path.join(args.snapshot, name)) ? read(args.snapshot, name) : null;
+  const briefFile = issueOnly ? null : (isShortPackage ? optionalDoc("project-brief.md") : read(args.snapshot, "project-brief.md"));
+  const prdFile = issueOnly ? null : (isShortPackage ? optionalDoc("prd.md") : read(args.snapshot, "prd.md"));
+  const specFile = issueOnly ? null : (isShortPackage ? optionalDoc("tech-spec.md") : read(args.snapshot, "tech-spec.md"));
+  const brief = issueOnly ? "n/a (issue-only)" : (briefFile ?? "n/a (short package)");
+  const prd = issueOnly ? "n/a (issue-only)" : (prdFile ?? "n/a (short package)");
+  const spec = issueOnly ? "n/a (issue-only)" : (specFile ?? "n/a (short package)");
   const manifest = preapplyManifest(body, prd, spec, issueOnly), mandate = preapplyMandate(config);
   if (manifest && !mandate) throw new Error("preapply section requires orchestration.preapply.mandate");
   if (manifest && !args.preapply) throw new Error("preapply section requires --preapply before spawn");
@@ -170,7 +177,8 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   const handshake = args.handshake ?? "resume";
   if (!["wait", "resume"].includes(handshake) || !["short", "full"].includes(profile)) throw new Error("invalid handshake/profile");
   if (profile === "short" && (!["tiny", "standard"].includes(risk) || critical !== null || !afk || openDecisions !== 0)) throw new Error("short requires tiny/standard, critical null, afk true, openDecisions 0");
-  const extracts = !issueOnly && profile === "short" && !args["full-snapshot"] ? extractSnapshot(body, prd, spec) : { full: profile === "full", prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : "Full snapshot requested." };
+  const canExtract = !issueOnly && profile === "short" && !args["full-snapshot"] && prdFile !== null && specFile !== null;
+  const extracts = canExtract ? extractSnapshot(body, prd, spec) : { full: profile === "full" || (isShortPackage && (prdFile === null || specFile === null)), prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : isShortPackage ? "Short package snapshot: Issue, short decision and approval." : "Full snapshot requested." };
   if (args["full-snapshot"] || extracts.full) profile = "full";
   const moves = args.moves ? control("moves") : settings.lifecycle_moves;
   if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves required (empty array for no moves)");
@@ -267,7 +275,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   try {
     designSnapshot = copyDesignSnapshot(args.snapshot, preparedSnapshot, issue, body, args.config, ideaResult.projectId);
     chainSnapshot = copyChainSnapshot(args.snapshot, preparedSnapshot, issue, approval, worktree, base);
-    for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
+    for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) {
+      if (isShortPackage && !fs.existsSync(path.join(args.snapshot, name))) continue;
+      fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
+    }
     if (!issueOnly) {
       fs.cpSync(path.join(args.snapshot, 'idea'), path.join(preparedSnapshot, 'idea'), { recursive: true });
       for (const name of ['approval.json', 'issue-context.json']) fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
@@ -352,8 +363,13 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   const ledgerFile = path.join(args.root, "ledger.md");
   const beforeStart = () => {
     // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
+    // MONO-738: on conflict with main, defer the merge to the worker instead of refusing launch.
     launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
     if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
+    else if (launchMerge.deferred) {
+      const detail = launchMerge.conflicts.length ? launchMerge.conflicts.join(", ") : (launchMerge.conflictDetail || "см. git merge");
+      appendDispatch(`\n## Слияние main (конфликт)\n\nАвтослияние базы ${base} в ветку ${branch} дало конфликт (${detail}). Ветка оставлена на ${launchMerge.originalHead}: влей \`git merge ${base}\` сам, разреши конфликты (включая файлы в \`.agents/\`, если main их обновил), закоммить слияние и продолжай работу.\n`);
+    }
     originalHead = git(worktree, "rev-parse", "HEAD");
     if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
     preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
@@ -366,7 +382,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
     if (preapplied) appendDispatch(`\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
     const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
     if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
-    if (workbench && (launchMerge.commit || preapplied)) {
+    if (workbench && (launchMerge.commit || launchMerge.deferred || preapplied)) {
       request.workbenchDispatch = digest(prompt);
       request.workbenchAppliedHead = git(worktree, "rev-parse", "HEAD");
       if (preapplyLine) request.workbenchPreapply = preapplyLine;
@@ -397,7 +413,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
   const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
   const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : launchMerge?.deferred ? `; main ${base} merge deferred to worker (conflict in ${launchMerge.conflicts.join(", ") || "git merge"})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   return { ...launched, pins: request.pins, gateFile, dispatchFile, spawnFile, snapshot };
 }
 

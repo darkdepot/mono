@@ -4,12 +4,13 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test from './test-fixtures/shard.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   atomicJson,
   createLockFileAtomically,
   currentBootUuid,
+  lockTreeDead,
   processGroupOf,
   processStart,
   readJson,
@@ -45,6 +46,9 @@ import {
   findReviewRoundHolders,
   finishPostDecisionFinalization,
   hasInFlightReviewRound,
+  inspectAttemptReviewRound,
+  isAttemptClosed,
+  isRecordedProcessLive,
   processReferencesFolders,
   recordOperationDecision,
   releaseBansInOrder,
@@ -1203,4 +1207,391 @@ test('T6.7: Astra round-1 regressions (#1-#4): real relative-path Node holder, m
   });
   assert.equal(fakePeerHolders.some(h => h.pid === 99441 && h.source === 'pack-dir:process'), true,
     'Blocker #3 negative: unrelated PID running pack-install.mjs from $PACK must still be detected as a holder');
+});
+
+test('MONO-1074: retired/closed attempts are never review holders and reused PIDs/PGIDs never false-positive', async t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1074-unit-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const productsRoot = path.join(tmp, 'orchestrator');
+  const prod = path.join(productsRoot, 'mono-agent-workflow');
+  const replacedPack = path.join(tmp, 'cache/mono/0.75.8');
+  fs.mkdirSync(path.join(prod, 'consumed'), { recursive: true });
+  fs.mkdirSync(path.join(replacedPack, 'scripts'), { recursive: true });
+  atomicJson(path.join(prod, 'workers.json'), {});
+  atomicJson(path.join(prod, 'attempts.json'), { 'MONO-100': 2 });
+
+  const seedAttempt = (attemptName, files = {}) => {
+    const attDir = path.join(prod, 'consumed', attemptName);
+    const dispDir = path.join(prod, 'dispatch', attemptName);
+    fs.mkdirSync(path.join(attDir, 'collections'), { recursive: true });
+    fs.mkdirSync(dispDir, { recursive: true });
+    atomicJson(path.join(dispDir, 'pins.json'), { packRoot: replacedPack });
+    for (const [rel, val] of Object.entries(files)) {
+      const target = path.join(attDir, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      if (typeof val === 'string') fs.writeFileSync(target, val);
+      else atomicJson(target, val);
+    }
+    return attDir;
+  };
+
+  // Live unrelated apps reusing old reviewer/gate PIDs and process groups (with child helpers!).
+  const unrelatedRows = [
+    { pid: 41001, ppid: 1, group: 41001, state: 'S', procStart: 'Tue Dec 22 09:00:00 2026', procStartEpoch: Date.UTC(2026, 11, 22, 1, 0, 0), command: '/Applications/Notion Calendar.app/Contents/MacOS/Notion Calendar' },
+    { pid: 41002, ppid: 41001, group: 41001, state: 'S', procStart: 'Tue Dec 22 09:00:01 2026', procStartEpoch: Date.UTC(2026, 11, 22, 1, 0, 1), command: '/Applications/Notion Calendar.app/Contents/Frameworks/Helper' },
+    { pid: 41010, ppid: 1, group: 41010, state: 'S', procStart: 'Tue Dec 22 09:05:00 2026', procStartEpoch: Date.UTC(2026, 11, 22, 1, 5, 0), command: '/Applications/1Password.app/Contents/MacOS/1Password' },
+    { pid: 41011, ppid: 41010, group: 41010, state: 'S', procStart: 'Tue Dec 22 09:05:01 2026', procStartEpoch: Date.UTC(2026, 11, 22, 1, 5, 1), command: '/Applications/1Password.app/Contents/Frameworks/Helper' },
+    { pid: 41020, ppid: 1, group: 41020, state: 'S', procStart: 'Tue Dec 22 09:10:00 2026', procStartEpoch: Date.UTC(2026, 11, 22, 1, 10, 0), command: '/opt/homebrew/bin/uv tool run foo' },
+    // Leaderless PGID reuse: 41030 already exited, unrelated helper 41031 still sits in group 41030.
+    { pid: 41031, ppid: 1, group: 41030, state: 'S', procStart: 'Tue Dec 22 09:15:00 2026', procStartEpoch: Date.UTC(2026, 11, 22, 1, 15, 0), command: '/usr/local/bin/xcodebuildmcp' },
+    // A genuinely live process for testing that retired attempts still ignore even matching PID+start.
+    { pid: 41099, ppid: 1, group: 41099, state: 'S', procStart: 'Tue Dec 22 09:20:00 2026', procStartEpoch: Date.UTC(2026, 11, 22, 1, 20, 0), command: 'node /pack/scripts/code-review.mjs' },
+  ];
+
+  // 1. Retired attempt (retired.json) — even with matching live PID or corrupt collection JSON, NEVER a holder.
+  seedAttempt('MONO-101-a1', {
+    'retired.json': { issue: 'MONO-101', attempt: 1, mode: 'closeout', retiredAt: '2026-12-20T00:00:00Z' },
+    'collection-running.json': { owner: { pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', processGroup: 41099 } },
+    'collections/preflight-collect-aaa-1.json': {
+      collectionId: 'preflight-collect-aaa:1',
+      gate: { pid: 41001, procStart: 'Mon Dec 15 10:00:00 2026', processGroup: 41001 },
+      reviewers: [{ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', group: 41099, engine: 'claude' }],
+    },
+    'collections/corrupt.json': '{not-json',
+  });
+
+  // 2. Archive directory (retired/) without retired.json -> closed.
+  const archDir = seedAttempt('MONO-102-a1', {
+    'collections/round.json': { reviewers: [{ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', group: 41099 }] },
+  });
+  fs.mkdirSync(path.join(archDir, 'retired'), { recursive: true });
+
+  // 3. Completed retire-plan.json -> closed.
+  seedAttempt('MONO-103-a1', {
+    'retire-plan.json': { issue: 'MONO-103', attempt: 1, completedAt: '2026-12-20T01:00:00Z' },
+    'collections/round.json': { reviewers: [{ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', group: 41099 }] },
+  });
+
+  // 4. Superseded attempt (attempts.json has MONO-100: 2) -> closed.
+  seedAttempt('MONO-100-a1', {
+    'collections/round.json': { reviewers: [{ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', group: 41099 }] },
+  });
+
+  // 5. Landed attempt (recorded in landing/installed/*.json) -> closed.
+  atomicJson(path.join(prod, 'landing/installed/abc123.json'), { records: [{ issue: 'MONO-104', attempt: 1 }] });
+  seedAttempt('MONO-104-a1', {
+    'collections/round.json': { reviewers: [{ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', group: 41099 }] },
+  });
+
+  // 6. Unregistered consumed attempt whose rounds are all terminal and collection-running.json is absent -> closed.
+  seedAttempt('MONO-105-a1', {
+    'rounds/1-admit.json': { ordinal: 1, collectionId: 'preflight-collect-105:1' },
+    'rounds/1-result.json': { ordinal: 1, status: 'done' },
+    'collections/round.json': { reviewers: [{ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', group: 41099 }] },
+  });
+
+  for (const name of ['MONO-101-a1', 'MONO-102-a1', 'MONO-103-a1', 'MONO-100-a1', 'MONO-104-a1', 'MONO-105-a1']) {
+    assert.equal(isAttemptClosed(prod, name), true, `${name} must be classified as closed`);
+    assert.deepEqual(
+      inspectAttemptReviewRound(prod, name, { readProcessTable: () => unrelatedRows }),
+      [],
+      `${name} must produce zero holders`,
+    );
+  }
+
+  // 7. Unretired attempt whose recorded gate and reviewer PIDs/PGIDs were reused by unrelated apps -> ZERO holders!
+  seedAttempt('MONO-200-a1', {
+    'collections/preflight-collect-200-1.json': {
+      collectionId: 'preflight-collect-200:1',
+      gate: { pid: 41001, procStart: 'Mon Dec 15 10:00:00 2026', processGroup: 41001 },
+      reviewers: [
+        // Reused PID + helper in same PGID (no stoppedAt)
+        { pid: 41010, procStart: 'Mon Dec 15 10:00:05 2026', procStartEpoch: Date.UTC(2026, 11, 15, 2, 0, 5), group: 41010, engine: 'claude' },
+        // Reused PID with stoppedAt
+        { pid: 41020, procStart: 'Mon Dec 15 10:00:06 2026', group: 41020, engine: 'codex', stoppedAt: '2026-12-15T02:05:00Z' },
+        // Dead leader PID with unrelated survivor in same PGID
+        { pid: 41030, procStart: 'Mon Dec 15 10:00:07 2026', group: 41030, engine: 'claude' },
+        // Legacy record missing both procStart and command -> not a holder
+        { pid: 41001, group: 41001, engine: 'claude' },
+        // Legacy record missing procStart with non-matching command -> not a holder
+        { pid: 41010, group: 41010, command: 'node /pack/scripts/code-review.mjs', engine: 'claude' },
+      ],
+    },
+  });
+  assert.equal(isAttemptClosed(prod, 'MONO-200-a1'), false);
+  assert.deepEqual(
+    findReviewRoundHolders({
+      productsRoot,
+      replacedFolders: [replacedPack],
+      readProcessTable: () => unrelatedRows,
+    }),
+    [],
+    'MONO-1074: retired attempts and reused PIDs/PGIDs must produce zero review holders',
+  );
+
+  // 8. Genuine liveness positive & negative checks in isRecordedProcessLive + findReviewRoundHolders:
+  assert.equal(isRecordedProcessLive({ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026' }, unrelatedRows), true);
+  assert.equal(isRecordedProcessLive({ pid: 41099, procStart: 'Tue Dec  22  09:20:00 2026' }, unrelatedRows), true, 'whitespace-normalized start matches');
+  assert.equal(isRecordedProcessLive({ pid: 41099, procStart: 'DIFFERENT TZ TEXT', procStartEpoch: Date.UTC(2026, 11, 22, 1, 20, 0) }, unrelatedRows), true, 'epoch matches across TZ change');
+  assert.equal(isRecordedProcessLive({ pid: 41099, command: 'node /pack/scripts/code-review.mjs' }, unrelatedRows), true, 'command fallback matches when start absent');
+  assert.equal(isRecordedProcessLive({ pid: 41099, procStart: 'Mon Dec 15 10:00:00 2026', command: 'node /pack/scripts/code-review.mjs' }, unrelatedRows), false, 'mismatched start rejects even when command matches');
+  assert.equal(isRecordedProcessLive({ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026' }, [{ ...unrelatedRows.at(-1), state: 'Z+' }]), false, 'zombie is not live');
+
+  // Unretired attempt with a genuinely live reviewer (matching PID + procStart) IS still detected!
+  seedAttempt('MONO-201-a1', {
+    'collections/live-round.json': {
+      collectionId: 'live-round',
+      reviewers: [{ pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', group: 41099, engine: 'claude' }],
+    },
+  });
+  const liveFound = findReviewRoundHolders({
+    productsRoot,
+    replacedFolders: [replacedPack],
+    readProcessTable: () => unrelatedRows,
+  });
+  assert.equal(liveFound.length, 1);
+  assert.equal(liveFound[0].pid, 41099);
+  assert.equal(liveFound[0].attempt, 'MONO-201-a1');
+  fs.rmSync(path.join(prod, 'consumed/MONO-201-a1'), { recursive: true, force: true });
+
+  // 9. lockTreeDead directly recognizes leader PID+PGID reuse as dead, while preserving live & orphan-child semantics.
+  assert.equal(
+    lockTreeDead(
+      { pid: 41001, procStart: 'Mon Dec 15 10:00:00 2026', processGroup: 41001 },
+      { processes: unrelatedRows },
+    ),
+    true,
+    'lockTreeDead: reused leader PID (different procStart) proves original group dead even with new helper in same PGID',
+  );
+  assert.equal(
+    lockTreeDead(
+      { pid: 41099, procStart: 'Tue Dec 22 09:20:00 2026', processGroup: 41099 },
+      { processes: unrelatedRows },
+    ),
+    false,
+    'lockTreeDead: live matching leader is not dead',
+  );
+  assert.equal(
+    lockTreeDead(
+      { pid: 41030, procStart: 'Tue Dec 22 09:14:59 2026', processGroup: 41030 },
+      { processes: unrelatedRows },
+    ),
+    false,
+    'lockTreeDead: absent leader with surviving child in same PGID stays alive',
+  );
+
+  // 10. Real OS process test (no process-table mock): reused PID vs exact match vs retired.json!
+  const realChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(-realChild.pid, 'SIGKILL'); } catch {} });
+  const realStart = processStart(realChild.pid);
+  assert.ok(realStart, 'expected real OS procStart for spawned child');
+  const realAttDir = seedAttempt('MONO-202-a1', {
+    'collections/real-reused.json': {
+      collectionId: 'real-reused',
+      gate: { pid: realChild.pid, procStart: 'Mon Jan  1 00:00:00 2020', processGroup: realChild.pid },
+      reviewers: [{ pid: realChild.pid, procStart: 'Mon Jan  1 00:00:00 2020', group: realChild.pid, engine: 'claude' }],
+    },
+  });
+  assert.deepEqual(
+    findReviewRoundHolders({ productsRoot, replacedFolders: [replacedPack] }),
+    [],
+    'real OS scan: live PID with mismatched procStart must NOT be a holder',
+  );
+  atomicJson(path.join(realAttDir, 'collections/real-reused.json'), {
+    collectionId: 'real-reused',
+    reviewers: [{ pid: realChild.pid, procStart: realStart, group: realChild.pid, engine: 'claude' }],
+  });
+  const realLive = findReviewRoundHolders({ productsRoot, replacedFolders: [replacedPack] });
+  assert.equal(realLive.length, 1, 'real OS scan: live PID with matching procStart on unretired attempt IS a holder');
+  assert.equal(realLive[0].pid, realChild.pid);
+  atomicJson(path.join(realAttDir, 'retired.json'), { issue: 'MONO-202', attempt: 1, mode: 'closeout', retiredAt: new Date().toISOString() });
+  assert.deepEqual(
+    findReviewRoundHolders({ productsRoot, replacedFolders: [replacedPack] }),
+    [],
+    'real OS scan: retired attempt is NEVER a holder even if recorded PID+start is live',
+  );
+  try { process.kill(-realChild.pid, 'SIGKILL'); } catch {}
+});
+
+test('MONO-1074: pack-install completes without waiting when old retired/consumed collections have reused PIDs in place', async t => {
+  const f = makeFakeInstallEnv(t, 'mono-1074-e2e-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  const installed110 = path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.1.0');
+
+  // Seed retired and unretired historical attempts under prodB/consumed/ with collections/ left in place,
+  // pinned to the replaced 1.1.0 pack folder, whose recorded gate/reviewer PIDs are reused by unrelated apps.
+  const retiredAtt = path.join(f.prodB, 'consumed/PRODB-990-a1');
+  const retiredDisp = path.join(f.prodB, 'dispatch/PRODB-990-a1');
+  fs.mkdirSync(path.join(retiredAtt, 'collections'), { recursive: true });
+  fs.mkdirSync(retiredDisp, { recursive: true });
+  atomicJson(path.join(retiredDisp, 'pins.json'), { packRoot: installed110 });
+  atomicJson(path.join(retiredAtt, 'retired.json'), { issue: 'PRODB-990', attempt: 1, mode: 'closeout', retiredAt: '2026-12-20T00:00:00Z' });
+  atomicJson(path.join(retiredAtt, 'collections/preflight-collect-old-1.json'), {
+    collectionId: 'preflight-collect-old:1',
+    gate: { pid: 52001, procStart: 'Mon Dec 15 10:00:00 2026', processGroup: 52001 },
+    reviewers: [
+      { pid: 52010, procStart: 'Mon Dec 15 10:00:05 2026', group: 52010, engine: 'claude' },
+      { pid: 52020, procStart: 'Mon Dec 15 10:00:06 2026', group: 52020, engine: 'codex' },
+    ],
+  });
+  atomicJson(path.join(retiredAtt, 'collections/remarks.json'), {
+    reviewers: [{ pid: 52030, procStart: 'Mon Dec 15 11:00:00 2026', group: 52030, engine: 'claude' }],
+  });
+
+  const staleUnretiredAtt = path.join(f.prodB, 'consumed/PRODB-991-a1');
+  const staleUnretiredDisp = path.join(f.prodB, 'dispatch/PRODB-991-a1');
+  fs.mkdirSync(path.join(staleUnretiredAtt, 'collections'), { recursive: true });
+  fs.mkdirSync(staleUnretiredDisp, { recursive: true });
+  atomicJson(path.join(staleUnretiredDisp, 'pins.json'), { packRoot: installed110 });
+  atomicJson(path.join(staleUnretiredAtt, 'collections/preflight-collect-old-2.json'), {
+    collectionId: 'preflight-collect-old:2',
+    gate: { pid: 52001, procStart: 'Mon Dec 15 12:00:00 2026', processGroup: 52001 },
+    reviewers: [
+      { pid: 52010, procStart: 'Mon Dec 15 12:00:05 2026', group: 52010, engine: 'claude' },
+      { pid: 52030, procStart: 'Mon Dec 15 12:00:06 2026', group: 52030, engine: 'codex' },
+    ],
+  });
+
+  // Astra round-1 regression: after a merge is written to landing/pending-install.json while the attempt
+  // remains in workers.json, its idle collector.mjs MUST keep its M2 exemption and NOT block install!
+  const pendingAtt = path.join(f.prodB, 'consumed/PRODB-993-a1');
+  const pendingDisp = path.join(f.prodB, 'dispatch/PRODB-993-a1');
+  fs.mkdirSync(pendingAtt, { recursive: true });
+  fs.mkdirSync(pendingDisp, { recursive: true });
+  atomicJson(path.join(pendingDisp, 'pins.json'), { packRoot: installed110 });
+  atomicJson(path.join(f.prodB, 'workers.json'), {
+    'PRODB-993': { issue: 'PRODB-993', attempt: 1, stage: 'mono-deliver', pid: 999999, procStart: 'Mon Dec 15 09:00:00 2026', packRoot: installed110 },
+  });
+  atomicJson(path.join(f.prodB, 'landing/pending-install.json'), [{ issue: 'PRODB-993', attempt: 1, mergeSha: 'a'.repeat(40), mergedAt: '2026-12-22T08:00:00Z' }]);
+  const idleCollectorScript = path.join(installed110, 'scripts/orchestrator/collector.mjs');
+  atomicJson(path.join(pendingAtt, 'collector.json'), {
+    pid: 52090,
+    procStart: 'Tue Dec 22 08:20:00 2026',
+    packRoot: installed110,
+  });
+
+  // Unrelated programs occupying old PIDs/PGIDs + the live idle collector for PRODB-993-a1.
+  f.setHostProcesses(() => [
+    { pid: 52001, ppid: 1, group: 52001, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 08:00:00 2026', command: '/Applications/Notion Calendar.app/Contents/MacOS/Notion Calendar', argv: ['/Applications/Notion Calendar.app/Contents/MacOS/Notion Calendar'] },
+    { pid: 52002, ppid: 52001, group: 52001, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 08:00:01 2026', command: '/Applications/Notion Calendar.app/Contents/Frameworks/Helper', argv: ['/Applications/Notion Calendar.app/Contents/Frameworks/Helper'] },
+    { pid: 52010, ppid: 1, group: 52010, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 08:05:00 2026', command: '/Applications/1Password.app/Contents/MacOS/1Password', argv: ['/Applications/1Password.app/Contents/MacOS/1Password'] },
+    { pid: 52011, ppid: 52010, group: 52010, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 08:05:01 2026', command: '/Applications/1Password.app/Contents/Frameworks/Helper', argv: ['/Applications/1Password.app/Contents/Frameworks/Helper'] },
+    { pid: 52020, ppid: 1, group: 52020, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 08:10:00 2026', command: '/opt/homebrew/bin/uv', argv: ['/opt/homebrew/bin/uv', 'run', 'server'] },
+    { pid: 52031, ppid: 1, group: 52030, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 08:15:00 2026', command: '/usr/local/bin/xcodebuildmcp', argv: ['/usr/local/bin/xcodebuildmcp'] },
+    { pid: 52090, ppid: 1, group: 52090, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 08:20:00 2026', command: `${process.execPath} ${idleCollectorScript} start --root ${f.prodB}`, argv: [process.execPath, idleCollectorScript, 'start', '--root', f.prodB] },
+  ]);
+
+  const r2 = await f.runInstall('v1.2.0');
+  assert.equal(r2.outcome, 'installed', 'MONO-1074: install must proceed without waiting on reused PIDs, retired collections, or pending-install idle collector: ' + JSON.stringify(r2));
+  assert.equal(fs.existsSync(path.join(retiredAtt, 'collections/preflight-collect-old-1.json')), true, 'old collections stay untouched in place');
+  assert.equal(fs.existsSync(path.join(staleUnretiredAtt, 'collections/preflight-collect-old-2.json')), true, 'stale collections stay untouched in place');
+  atomicJson(path.join(f.prodB, 'workers.json'), {});
+
+  // Also verify preLockFolders narrowing: an unretired active review pinned to an OLDER untouched version (1.0.0)
+  // does NOT block installing 1.2.0 -> 1.1.0, while a live workerless review pinned to the replaced version (1.2.0) DOES!
+  const untouched100 = path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.0.0');
+  const installed120 = path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.2.0');
+  fs.mkdirSync(untouched100, { recursive: true });
+  const oldVerAtt = path.join(f.prodB, 'consumed/PRODB-992-a1');
+  const oldVerDisp = path.join(f.prodB, 'dispatch/PRODB-992-a1');
+  fs.mkdirSync(path.join(oldVerAtt, 'collections'), { recursive: true });
+  fs.mkdirSync(oldVerDisp, { recursive: true });
+  atomicJson(path.join(oldVerDisp, 'pins.json'), { packRoot: untouched100 });
+  atomicJson(path.join(oldVerAtt, 'collections/round-old-ver.json'), {
+    collectionId: 'round-old-ver',
+    reviewers: [{ pid: 53001, procStart: 'Tue Dec 22 09:30:00 2026', group: 53001, engine: 'claude' }],
+  });
+  f.setHostProcesses(() => [
+    { pid: 53001, ppid: 1, group: 53001, uid: process.getuid(), state: 'S', procStart: 'Tue Dec 22 09:30:00 2026', command: 'node /other/reviewer.mjs', argv: ['node', '/other/reviewer.mjs'] },
+  ]);
+  // Downgrade 1.2.0 -> 1.1.0: untouched 1.0.0 is NOT in preLockFolders or folders, so install succeeds!
+  const r3 = await f.runInstall('v1.1.0');
+  assert.equal(r3.outcome, 'installed', 'MONO-1074: untouched older Claude cache version must not be in preLockFolders: ' + JSON.stringify(r3));
+
+  // Now pin an unretired attempt (no worker in workers.json) to the currently installed 1.1.0 with a genuinely live reviewer -> MUST wait!
+  atomicJson(path.join(oldVerDisp, 'pins.json'), { packRoot: installed110 });
+  const r4 = await f.runInstall('v1.2.0');
+  assert.equal(r4.outcome, 'waiting', 'MONO-1074: genuinely live workerless review on replaced pack must still hold: ' + JSON.stringify(r4));
+  assert.ok(r4.holders.some(h => h.pid === 53001 && h.attempt === 'PRODB-992-a1'));
+  // Ensure 1.2.0 directory is untouched while waiting:
+  assert.equal(fs.existsSync(installed120), true);
+});
+
+test('MONO-1074: reproduces anonymized 7 (0.75.8) + 13 (0.75.9) historical archive cases without deleting collections', async t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1074-cases-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const productsRoot = path.join(tmp, 'orchestrator');
+  const prod = path.join(productsRoot, 'mono-agent-workflow');
+  const replacedPack = path.join(tmp, 'cache/mono/0.75.8');
+  fs.mkdirSync(path.join(prod, 'consumed'), { recursive: true });
+  fs.mkdirSync(replacedPack, { recursive: true });
+  atomicJson(path.join(prod, 'workers.json'), {});
+
+  const rows = [];
+  const oldStart = 'Sun Dec  6 10:00:00 2026';
+  const oldEpoch = Date.UTC(2026, 11, 6, 2, 0, 0);
+  const newStart = 'Tue Dec 22 06:43:00 2026';
+  const newEpoch = Date.UTC(2026, 11, 22, 6, 43, 0);
+  const makeRec = (pid, extra = {}) => ({ pid, procStart: oldStart, procStartEpoch: oldEpoch, group: pid, engine: 'claude', ...extra });
+  const pushForeignGroup = (pgid, cmd, childCmd = null) => {
+    rows.push({ pid: pgid, ppid: 1, group: pgid, state: 'S', procStart: newStart, procStartEpoch: newEpoch, command: cmd });
+    if (childCmd) rows.push({ pid: pgid + 1, ppid: pgid, group: pgid, state: 'S', procStart: newStart, procStartEpoch: newEpoch + 1000, command: childCmd });
+  };
+  const seedHistory = (issue, col, { retiredAt = null } = {}) => {
+    const attemptName = `${issue}-a1`;
+    const attDir = path.join(prod, 'consumed', attemptName);
+    const dispDir = path.join(prod, 'dispatch', attemptName);
+    fs.mkdirSync(path.join(attDir, 'collections'), { recursive: true });
+    fs.mkdirSync(dispDir, { recursive: true });
+    atomicJson(path.join(dispDir, 'pins.json'), { packRoot: replacedPack });
+    if (retiredAt) {
+      atomicJson(path.join(attDir, 'retired.json'), { issue, attempt: 1, mode: 'closeout', retiredAt });
+      atomicJson(path.join(attDir, 'retire-plan.json'), { issue, attempt: 1, completedAt: retiredAt });
+    }
+    atomicJson(path.join(attDir, 'collections/preflight-collect-1.json'), col);
+    return attDir;
+  };
+
+  // 7 cases from 21.12 (0.75.8): retired attempts with reused PIDs/PGIDs.
+  for (let i = 1; i <= 7; i++) {
+    const pgid = 38000 + i * 10;
+    seedHistory(`MONO-${800 + i}`, { collectionId: `c8-${i}`, reviewers: [makeRec(pgid)] }, { retiredAt: '2026-12-20T00:00:00Z' });
+    pushForeignGroup(pgid, '/Applications/1Password.app/Contents/MacOS/1Password', '/Applications/1Password.app/Contents/Frameworks/Helper');
+  }
+
+  // 13 cases across 11 attempts from 22.12 (0.75.9): 10 retired attempts (incl. PGID 39158 with XcodeBuildMCP + child node,
+  // gate + extra reviewer, and empty PGID 46707) + 1 manual-close attempt without retired.json (like MONO-291).
+  for (let i = 1; i <= 10; i++) {
+    const pgid = i === 1 ? 39158 : i === 10 ? 46707 : 39200 + i * 10;
+    seedHistory(`MONO-${900 + i}`, {
+      collectionId: `c9-${i}`,
+      ...(i === 1 ? { gate: { pid: pgid + 2, procStart: oldStart, procStartEpoch: oldEpoch, processGroup: pgid + 2 } } : {}),
+      reviewers: [makeRec(pgid), ...(i === 2 ? [makeRec(pgid + 4, { engine: 'codex' })] : [])],
+    }, { retiredAt: '2026-12-21T00:00:00Z' });
+    if (pgid !== 46707) pushForeignGroup(pgid, i === 1 ? '/usr/local/bin/xcodebuildmcp' : '/opt/homebrew/bin/uv', 'node /unrelated/child.mjs');
+    if (i === 1) rows.push({ pid: pgid + 3, ppid: 1, group: pgid + 2, state: 'S', procStart: newStart, procStartEpoch: newEpoch, command: '/Applications/Notion Calendar.app/Contents/MacOS/Notion Calendar' });
+    if (i === 2) rows.push({ pid: pgid + 5, ppid: 1, group: pgid + 4, state: 'S', procStart: newStart, procStartEpoch: newEpoch, command: '/Applications/Notion Calendar.app/Contents/Frameworks/Helper' });
+  }
+  const manualAtt = seedHistory('MONO-291', {
+    collectionId: 'preflight-collect-291',
+    reviewers: [makeRec(39990, { procStart: 'Tue Nov 10 10:00:00 2026', procStartEpoch: Date.UTC(2026, 10, 10, 2, 0, 0) })],
+  });
+  rows.push({ pid: 39991, ppid: 1, group: 39990, state: 'S', procStart: newStart, procStartEpoch: newEpoch, command: 'node /unrelated/xcodebuildmcp-child.mjs' });
+
+  // All 7 + 13 historical cases yield ZERO holders without deleting any collections directory.
+  assert.deepEqual(
+    findReviewRoundHolders({ productsRoot, replacedFolders: [replacedPack], readProcessTable: () => rows }),
+    [],
+    'all 7 + 13 anonymized cases (including manual-close without retired.json and reused PGIDs) must yield zero holders',
+  );
+  assert.equal(
+    lockTreeDead(
+      { pid: 39990, procStart: 'Tue Nov 10 10:00:00 2026', procStartEpoch: Date.UTC(2026, 10, 10, 2, 0, 0), stoppedEpoch: Date.UTC(2026, 10, 10, 2, 5, 0), processGroup: 39990 },
+      { processes: rows },
+    ),
+    true,
+    'lockTreeDead: leaderless PGID member started after stoppedEpoch is proven foreign',
+  );
+  assert.equal(fs.existsSync(path.join(manualAtt, 'collections/preflight-collect-1.json')), true, 'historical collections left untouched');
 });

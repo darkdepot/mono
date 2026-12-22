@@ -108,11 +108,21 @@ export const startPackCli = () => startCli(undefined, 'pack');
 async function startCli(shipFile, mode = 'deploy') {
   const fallback = mode === 'pack' ? standaloneCli(undefined, 'pack') : shipFile ? standaloneCli(shipFile) : standalone;
   if (!fs.existsSync('/usr/bin/perl')) return fallback;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-cli-'));
-  const socket = path.join(dir, 'cli.sock');
+  const makeDir = base => fs.mkdtempSync(path.join(base, 'mc-'));
+  let dir = makeDir(os.tmpdir());
+  let socket = path.join(dir, 's');
   if (Buffer.byteLength(socket) >= 100) {
     fs.rmdirSync(dir);
-    return fallback;
+    try {
+      dir = makeDir('/tmp');
+      socket = path.join(dir, 's');
+    } catch {
+      return fallback;
+    }
+    if (Buffer.byteLength(socket) >= 100) {
+      fs.rmdirSync(dir);
+      return fallback;
+    }
   }
   // Ask the host Perl for its native constants and sockaddr once per server.
   // Every client still gets a separate process, without reloading Socket.

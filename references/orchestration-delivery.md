@@ -552,6 +552,13 @@ appearing (`never-appeared`), ceiling expiry (`waitSec`, 60 min on Mono), or
 2 min of check-runs API silence (while Git remains reachable) takes host
 fallback (with red-CI recheck overriding local pass) or worker fallback via
 `ci-fallback/<head>.json` refusal and a follow-up `workerVerification` request.
+For Mono with `ciVerification`, `collector.mjs` and `gate.mjs` start the selected
+review immediately in parallel with `watchPinnedCiCheck` on the latest GitHub run
+for the requested head without reserving a host-run or falling back to full host
+verification before review: green CI (`push` matching `head^{tree}` or
+`pull_request` verifying `head` merged with a base-branch commit) records
+`source: "ci"`, any red/mismatched terminal check aborts review and refuses without
+spending a round, and absent/missing CI responses keep waiting.
 At draft exit under a `ciVerification` pin, `ship-pr.mjs ready` waits up to 60
 minutes while required checks (pinned check plus Ship required checks) are
 queued or running, stops after 10 minutes with a distinct `never appeared`

@@ -349,3 +349,43 @@ test('research-draft CLI prints JSON and exits 1 only on findings or read errors
 });
 
 function fileURLToPathSafe(name) { return fileURLToPath(new URL(`./fixtures/research-draft/${name}`, import.meta.url)); }
+
+test('MONO-1083: short-package start record passes checkResearch without a Research document, while foreign project still fails', () => {
+  const shortBody = (proj = projectId) => [
+    'Старт короткого пакета записан.',
+    '',
+    '```text',
+    `mono-package: start project=${proj} mode=short issues=T1:MONO-999 by=owner`,
+    'approval_status=approved',
+    '```',
+  ].join('\n');
+  const options = input();
+  delete options.document;
+  options.approval.createdAt = '2026-12-22T01:00:00Z';
+  options.approvalBody = shortBody();
+  expectCode(options, 'not-required');
+  expectCode({ ...options, approvalBody: shortBody(otherId) }, 'research-other-project');
+
+  // Snapshot CLI also passes for short package without research/ folder (with or without mono-idea).
+  snapshot(({ root, cli }) => {
+    const body = shortBody(ideaProjectId);
+    ideaDispatchFixture(root, 'MONO-999', i => {
+      i.project.createdAt = '2026-12-22T00:00:00Z';
+      i.approval.createdAt = '2026-12-22T01:00:00Z';
+      i.body = body;
+      i.records.comments = i.records.comments.filter(c => c.id !== 'idea-1');
+    });
+    const noIdea = cli(false);
+    assert.equal(noIdea.status, 0, noIdea.stdout + noIdea.stderr);
+    assert.equal(noIdea.stdout.trim(), `research-gate: pass: not-required project=${ideaProjectId}`);
+
+    // With an approved idea and short start, missing Research still passes.
+    ideaDispatchFixture(root, 'MONO-999', i => {
+      i.approval.createdAt = '2026-12-22T01:00:00Z';
+      i.body = body;
+    });
+    const withIdea = cli(false);
+    assert.equal(withIdea.status, 0, withIdea.stdout + withIdea.stderr);
+    assert.equal(withIdea.stdout.trim(), `research-gate: pass: not-required project=${ideaProjectId}`);
+  });
+});

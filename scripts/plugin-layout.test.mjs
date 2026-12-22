@@ -81,8 +81,11 @@ test('plugin checks reject version drift, a root manifest and any missing skill 
     write('references/shared.md', 'shared'); write('scripts/worker.mjs', '');
     assert.deepEqual(checkPlugin(root), []);
     for (const tool of ['claude', 'codex']) {
-      write(`.${tool}-plugin/plugin.json`, JSON.stringify({ ...valid, version: '0.23.0' }));
-      assert.match(checkPlugin(root).join('\n'), /version must equal VERSION/);
+      // Plugin entrypoint version is decoupled from bundle VERSION (MONO-1089); any valid semver passes.
+      write(`.${tool}-plugin/plugin.json`, JSON.stringify({ ...valid, version: '1.0.0' }));
+      assert.deepEqual(checkPlugin(root), []);
+      write(`.${tool}-plugin/plugin.json`, JSON.stringify({ ...valid, version: 'not-semver' }));
+      assert.match(checkPlugin(root).join('\n'), /version must be valid semver/);
       write(`.${tool}-plugin/plugin.json`, JSON.stringify({ ...valid, name: undefined }));
       assert.match(checkPlugin(root).join('\n'), /name must be mono/);
       write(`.${tool}-plugin/plugin.json`, JSON.stringify({ ...valid, skills: './absent/' }));

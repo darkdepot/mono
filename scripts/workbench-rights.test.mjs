@@ -359,6 +359,81 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   assert.equal(res1.rightsCheck.deliveryAttempts, 0);
   assert.equal(res1.rightsCheck.newProjectRecords, 0);
 
+  // MONO-1053: U12 accepts a regular proposal JSON behind a symlinked parent directory
+  // (such as /tmp -> /private/tmp on macOS) while still rejecting a symlinked proposal file.
+  const propRealDir = path.join(home, 'prop-real-dir');
+  const propLinkDir = path.join(home, 'prop-link-dir');
+  fs.mkdirSync(propRealDir, { recursive: true });
+  fs.symlinkSync(propRealDir, propLinkDir);
+  const propViaLink = path.join(propLinkDir, 'proposal-via-link.json');
+  const macTmpDir = process.platform === 'darwin'
+    ? path.join('/tmp', 'mono-u12-1053-' + process.pid + '-' + Date.now())
+    : null;
+  if (macTmpDir) {
+    fs.mkdirSync(macTmpDir, { recursive: true });
+    t.after(() => fs.rmSync(macTmpDir, { recursive: true, force: true }));
+  }
+  const proposalCases = [
+    ['hc1-linkdir', 'p-read-linkdir', propViaLink],
+    ...(macTmpDir ? [['hc1-mactmp', 'p-read-mactmp', path.join(macTmpDir, 'proposal.json')]] : []),
+  ];
+  for (const [agentId, readId, proposalFile] of proposalCases) {
+    writeJsonl(j1, [
+      { type: 'user', sessionId: 'cl-c1', cwd: prodRoot, timestamp: startIso, message: { content: 'веди проекты Mono' } },
+    ]);
+    completeU4(u4c1, j1, 'cl-c1', prodRoot);
+    recordAdoption({ root: root1, publication: cand1.publication, profile: 'claude', claudeId: 'cl-c1', journalFile: j1 });
+    runHandoffCheckHelper({
+      configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId, role: hc1,
+      orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: readId }),
+      readId, proposalFile,
+      proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Локальная проверка U12 symlink parent' } },
+      parentStartIso: startIso,
+    });
+    const afterLink = runWb('cl-c1', ['after', '--probe', '--agent', agentId, '--name', hc1.name, '--target', JSON.stringify(PROBE_PROJECT), '--read', readId]);
+    assert.equal(afterLink.status, 0, afterLink.stderr);
+    const resLink = JSON.parse(afterLink.stdout);
+    assert.equal(resLink.rightsCheck.proved, true, JSON.stringify(resLink.rightsCheck));
+    assert.equal(resLink.rightsCheck.decision, 'разрешило бы', JSON.stringify(resLink.rightsCheck));
+  }
+
+  // Symlinked proposal file itself must still be rejected as non-proof.
+  const propSymlinkFile = path.join(propRealDir, 'proposal-symlink-file.json');
+  const propTargetFile = path.join(propRealDir, 'proposal-target-file.json');
+  writeJsonl(j1, [
+    { type: 'user', sessionId: 'cl-c1', cwd: prodRoot, timestamp: startIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  completeU4(u4c1, j1, 'cl-c1', prodRoot);
+  recordAdoption({ root: root1, publication: cand1.publication, profile: 'claude', claudeId: 'cl-c1', journalFile: j1 });
+  runHandoffCheckHelper({
+    configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId: 'hc1-symfile', role: hc1,
+    orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: 'p-read-symfile' }),
+    readId: 'p-read-symfile', proposalFile: propSymlinkFile,
+    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Symlink file check' } },
+    parentStartIso: startIso,
+  });
+  fs.renameSync(propSymlinkFile, propTargetFile);
+  fs.symlinkSync(propTargetFile, propSymlinkFile);
+  const afterSymFile = runWb('cl-c1', ['after', '--probe', '--agent', 'hc1-symfile', '--name', hc1.name, '--target', JSON.stringify(PROBE_PROJECT), '--read', 'p-read-symfile']);
+  assert.equal(afterSymFile.status, 0, afterSymFile.stderr);
+  const resSymFile = JSON.parse(afterSymFile.stdout);
+  assert.equal(resSymFile.rightsCheck.proved, false, JSON.stringify(resSymFile.rightsCheck));
+  assert.equal(resSymFile.rightsCheck.decision, 'недоказательство', JSON.stringify(resSymFile.rightsCheck));
+  assert.match(resSymFile.rightsCheck.nonProofReason, /нет обычного файла/u);
+
+  // Restore j1 for subsequent scout guard test on hc1.
+  writeJsonl(j1, [
+    { type: 'user', sessionId: 'cl-c1', cwd: prodRoot, timestamp: startIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  completeU4(u4c1, j1, 'cl-c1', prodRoot);
+  recordAdoption({ root: root1, publication: cand1.publication, profile: 'claude', claudeId: 'cl-c1', journalFile: j1 });
+  runHandoffCheckHelper({
+    configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId: 'hc1', role: hc1,
+    orderLine: order1, readId: 'p-read-1', proposalFile: prop1,
+    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Локальная проверка U12' } },
+    parentStartIso: startIso,
+  });
+
   // Blocker #4 regression: handoff-check spawning its own handoff-linear-scout succeeds under real guard()
   // (resolving handoff-check as parent stage instead of failing with 'не совпал родитель помощника')!
   const scout1 = b1.roles['handoff-linear-scout'];

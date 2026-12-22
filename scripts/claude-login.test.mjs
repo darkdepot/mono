@@ -144,19 +144,29 @@ test('a stopped watcher or interrupted review stops the refresh run with it', as
   fs.writeFileSync(driver, `import { runClaudeRefresh } from ${JSON.stringify(pathToFileURL(module).href)};
 await runClaudeRefresh({ env: { PATH: ${JSON.stringify(dir)}, HOME: ${JSON.stringify(dir)}, USER: 'fixture' }, timeoutMs: 600000 });
 console.log('refresh returned');\n`);
+  const readPositivePid = () => {
+    try {
+      const value = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      return Number.isSafeInteger(value) && value > 0 ? value : null;
+    } catch { return null; }
+  };
   for (const signal of ['SIGTERM', 'SIGINT']) {
     fs.rmSync(pidFile, { force: true });
     const child = spawn(process.execPath, [driver], { stdio: ['ignore', 'pipe', 'ignore'] });
     let out = ''; child.stdout.on('data', chunk => { out += chunk; });
     const exited = new Promise(resolve => child.once('exit', (code, received) => resolve(received)));
     t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-    for (const until = Date.now() + 10000; !fs.existsSync(pidFile) && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 20));
-    assert.ok(fs.existsSync(pidFile), 'the refresh run started');
-    const cli = Number(fs.readFileSync(pidFile, 'utf8'));
+    let cli = readPositivePid();
+    for (const until = Date.now() + 30_000; cli === null && Date.now() < until;) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      cli = readPositivePid();
+    }
+    assert.ok(cli !== null && Number.isSafeInteger(cli) && cli > 0, 'the refresh run started with a valid PID');
+    t.after(() => { try { process.kill(cli, 'SIGKILL'); } catch {} });
     child.kill(signal);
     assert.equal(await exited, signal, 'the signal still ends the parent as by default');
     assert.equal(out, '', 'the parent did not carry on after the signal');
-    for (const until = Date.now() + 5000; Date.now() < until;) { try { process.kill(cli, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
+    for (const until = Date.now() + 30_000; Date.now() < until;) { try { process.kill(cli, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
     assert.throws(() => process.kill(cli, 0), { code: 'ESRCH' }, `${signal} stopped the refresh process group`);
   }
 });

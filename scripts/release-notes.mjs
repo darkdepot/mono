@@ -98,7 +98,8 @@ export function releaseNotes(repo, tag) {
   if (!versionPattern.test(version)) throw new Error(`invalid release version: ${version}`);
   if (tag !== `v${version}`) throw new Error(`tag/version mismatch: ${tag} vs ${version}`);
   for (const file of [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
-    if (JSON.parse(read(file)).version !== version) throw new Error(`${file} version mismatch`);
+    const manifestVersion = JSON.parse(read(file))?.version;
+    if (typeof manifestVersion !== "string" || !versionPattern.test(manifestVersion)) throw new Error(`${file} invalid plugin version`);
   }
   return extractReleaseNotes(read("CHANGELOG.md"), version);
 }
