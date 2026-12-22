@@ -153,6 +153,30 @@ function resolveCollectProfileDirs(realRoot, home, profiles, publication) {
   return dirs;
 }
 
+const defaultCollectJournalCache = new Map();
+
+function collectJournalSignature(journalFile, u4) {
+  const info = fs.lstatSync(journalFile, { throwIfNoEntry: false, bigint: true });
+  if (!info?.isFile()) return null;
+  const manifestKey = `${u4?.list?.sha256 ?? ''}:${u4?.role?.sha256 ?? ''}:${Array.isArray(u4?.rules) ? u4.rules.map(r => r?.sha256 ?? '').join(',') : ''}`;
+  return `${journalFile}\0${info.dev}\0${info.ino}\0${info.size}\0${info.mtimeNs}\0${info.ctimeNs}\0${manifestKey}`;
+}
+
+function cachedVerifyU4Chain(cache, cacheKey, u4, journalFile, claudeId) {
+  const sig = cache ? collectJournalSignature(journalFile, u4) : null;
+  const cached = sig ? cache.get(cacheKey) : null;
+  if (cached && cached.sig === sig) return cached.chain;
+  const chain = verifyU4Chain(u4, journalFile, claudeId);
+  if (cache) {
+    if (sig && !(chain.failed && /^отсутствует файл U4:/u.test(chain.reason ?? ''))) {
+      cache.set(cacheKey, { sig, chain });
+    } else {
+      cache.delete(cacheKey);
+    }
+  }
+  return chain;
+}
+
 // Verify completed U4 read chains during Mode 3 (`collect`) and record verified adoptions
 // through the same `verifyU4Chain` + `recordAdoption` path as `workbench-probe.mjs adopt --work`.
 // Broken or incomplete chains stay refused; operation.json closes only once every selected
@@ -165,6 +189,7 @@ export function collectPublicationAdoptions({
   readClock = null,
   logFile = null,
   loggedKeys = null,
+  journalCache = defaultCollectJournalCache,
 }) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
   const currentOp = op ?? (() => { try { return readOperation(realRoot); } catch { return null; } })();
@@ -223,9 +248,22 @@ export function collectPublicationAdoptions({
   const adopted = [];
   const failed = [];
   const pending = [];
+  const cachePrefix = `${realRoot}\0${publication.number}\0`;
+  const activeCacheKeys = new Set();
   const journalFor = (profile, claudeId) => {
     const dir = profileDirs.get(profile);
     return dir ? locateSessionJournal(dir, claudeId) : null;
+  };
+  const hasCachedValidAdoption = (profile, claudeId, journalFile) => {
+    if (!hasValidAdoption({ root: realRoot, publication, profile, claudeId })) return false;
+    if (!journalFile) return true;
+    let u4 = null;
+    try { u4 = readU4Bundle(realRoot, publication.number, profile, claudeId); }
+    catch { return false; }
+    if (!u4) return false;
+    const cacheKey = `${cachePrefix}${profile}\0${claudeId}`;
+    activeCacheKeys.add(cacheKey);
+    return cachedVerifyU4Chain(journalCache, cacheKey, u4, journalFile, claudeId).complete === true;
   };
   for (const cand of candidates) {
     const { profile, claudeId, selected } = cand;
@@ -241,7 +279,7 @@ export function collectPublicationAdoptions({
       if (selected) pending.push({ profile, claudeId, reason: 'отсутствует журнал главного чата' });
       continue;
     }
-    if (hasValidAdoption({ root: realRoot, publication, profile, claudeId, journalFile })) continue;
+    if (hasCachedValidAdoption(profile, claudeId, journalFile)) continue;
     let u4 = null;
     try {
       u4 = readU4Bundle(realRoot, publication.number, profile, claudeId);
@@ -258,7 +296,9 @@ export function collectPublicationAdoptions({
       }
       continue;
     }
-    const chain = verifyU4Chain(u4, journalFile, claudeId);
+    const cacheKey = `${cachePrefix}${profile}\0${claudeId}`;
+    activeCacheKeys.add(cacheKey);
+    const chain = cachedVerifyU4Chain(journalCache, cacheKey, u4, journalFile, claudeId);
     if (chain.complete) {
       const clk = readMonotonicClock({ readClock });
       try {
@@ -294,9 +334,9 @@ export function collectPublicationAdoptions({
       ? latest.selected.sessionIds
       : null;
     const allAdopted = selectedSessions
-      ? selectedSessions.every(s => hasValidAdoption({ root: realRoot, publication, profile: s.profile, claudeId: s.claudeId, journalFile: journalFor(s.profile, s.claudeId) }))
+      ? selectedSessions.every(s => hasCachedValidAdoption(s.profile, s.claudeId, journalFor(s.profile, s.claudeId)))
       : selectedIds
-        ? selectedIds.every(id => (publication.profiles ?? []).some(prof => hasValidAdoption({ root: realRoot, publication, profile: prof, claudeId: id, journalFile: journalFor(prof, id) })))
+        ? selectedIds.every(id => (publication.profiles ?? []).some(prof => hasCachedValidAdoption(prof, id, journalFor(prof, id))))
         : false;
     if (allAdopted) {
       closeOperation(realRoot, latest.id, {
@@ -308,8 +348,16 @@ export function collectPublicationAdoptions({
       latest = (() => { try { return readOperation(realRoot); } catch { return null; } })();
     }
   }
+  const done = !latest || latest.open === false || latest.collected === true;
+  if (journalCache) {
+    for (const key of journalCache.keys()) {
+      if (key.startsWith(cachePrefix) && (done || !activeCacheKeys.has(key))) {
+        journalCache.delete(key);
+      }
+    }
+  }
   return {
-    collected: !latest || latest.open === false || latest.collected === true,
+    collected: done,
     adopted,
     failed,
     pending,
@@ -1310,6 +1358,7 @@ export async function runAgentRecoveryStep({
   home = null,
   profiles = null,
   loggedCollectKeys = null,
+  journalCache = defaultCollectJournalCache,
   countRestart = true,
   keepLockForCollect = false,
   readClock = null,
@@ -1882,6 +1931,7 @@ export async function runAgentRecoveryStep({
         readClock,
         logFile,
         loggedKeys: loggedCollectKeys,
+        journalCache,
       })
       : { collected: true, adopted: [], failed: [], pending: [] };
     const latest = (() => { try { return readOperation(realRoot); } catch { return null; } })();
@@ -2020,6 +2070,7 @@ if (isMain(import.meta.url)) {
       let firstTick = true;
       let terminalExit = false;
       const loggedCollectKeys = new Set();
+      const collectJournalCache = new Map();
       const resolvedProductsRoot = ctx.productsRoot ?? path.dirname(root);
       const daemonInstallLock = path.join(resolvedProductsRoot, 'pack-install.lock');
       try {
@@ -2037,6 +2088,7 @@ if (isMain(import.meta.url)) {
             home: ctx.home ?? os.homedir(),
             profiles: ctx.profiles ?? [],
             loggedCollectKeys,
+            journalCache: collectJournalCache,
             countRestart: firstTick,
             keepLockForCollect: true,
           });
