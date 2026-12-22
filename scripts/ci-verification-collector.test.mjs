@@ -5,13 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import test, { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
-import { digest, REVIEW_PRODUCER } from "./runtime.mjs";
+import { digest, resolveModelRoutes, REVIEW_PRODUCER } from "./runtime.mjs";
+import { installReviewClis } from "./test-fixtures/review-clis.mjs";
 import { effectivePins, sha256File } from "./orchestrator/command-state.mjs";
 import {
   admitRound,
   hostRunMarker,
   hostRunsInProgress,
   inFlight,
+  isMonoCiReview,
   openHostRun,
   readCiFallback,
   readCiVerified,
@@ -32,8 +34,10 @@ import {
   waitCiBeforeCollection,
 } from "./orchestrator/collector.mjs";
 import {
+  judgeHeadVerification,
   validatePreflight,
   verifyPreflight,
+  watchPinnedCiCheck,
 } from "./gate.mjs";
 import {
   READY_APPEAR_MS,
@@ -1119,4 +1123,365 @@ test("MONO-1037: collector waits 25m while CI is queued/running, stops immediate
   assert.match(hostLog, new RegExp(`ci wait end ${hNoPr} fallback-host-never-appeared`));
   assert.match(hostLog, new RegExp(`ci wait end ${hCeiling} fallback-host-deadline`));
   assert.match(workerEnv.readLog(), new RegExp(`ci wait end ${hAbsentWorker} fallback-worker-never-appeared`));
+});
+
+function makeMonoParallelEnv(t, { issue = "MONO-1078", waitSec = 3600, hostVerification = true } = {}) {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-1078-parallel-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
+  const repo = path.join(scratch, "repo");
+  const root = path.join(scratch, "orchestrator");
+  const evidenceRoot = path.join(scratch, "evidence");
+  const reportsDir = path.join(root, "reports");
+  const skillsRoot = PACK_ROOT;
+  for (const dir of [repo, root, evidenceRoot, reportsDir]) fs.mkdirSync(dir, { recursive: true });
+
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+  git("init", "-q", "-b", `mono/${issue.toLowerCase()}`);
+  git("remote", "add", "origin", "https://github.com/darkdepot/mono.git");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".orchestrator/\n");
+  fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "scripts/verify.mjs"), 'throw new Error("FULL_VERIFY_RAN_UNEXPECTEDLY");\n');
+  const verification = { command: "node", args: ["scripts/verify.mjs"] };
+  const ciVerification = { check: "validate", waitSec };
+  atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), {
+    schemaVersion: 1,
+    projectName: "Mono Parallel CI Fixture",
+    linearTeam: "Mono",
+    languages: { linear: "Russian", repo: "English" },
+    deploy: { targets: [{ kind: "pack" }] },
+    orchestration: {
+      dispatch: { verification },
+      delivery: {
+        hostVerification,
+        releaseVerification: true,
+        ciVerification,
+      },
+    },
+    qa: { beforeMerge: false },
+  });
+  git("add", ".");
+  git(...author, "commit", "-q", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  git("branch", "review-base");
+
+  const commit = (file, text) => {
+    const target = path.join(repo, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text);
+    git("add", file);
+    git(...author, "commit", "-q", "-m", `edit ${file}`);
+    return git("rev-parse", "HEAD");
+  };
+
+  const dispatchDir = path.join(root, "dispatch", `${issue}-a1`);
+  const snapshotDir = path.join(dispatchDir, "snapshot");
+  fs.mkdirSync(snapshotDir, { recursive: true });
+  fs.writeFileSync(path.join(snapshotDir, `issue-${issue}.md`), `# ${issue}\n\nParallel CI and review without host-run reservation.\n`);
+
+  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: PACK_ROOT, skillsRoot });
+  const pinsFile = path.join(dispatchDir, "pins.json");
+  const pins = {
+    product: "mono",
+    root,
+    worktree: repo,
+    branch: `mono/${issue.toLowerCase()}`,
+    base,
+    baseRef: "review-base",
+    packRoot: PACK_ROOT,
+    skillsRoot,
+    ...FIXTURE_IDENTITY,
+    evidenceRoot,
+    verification,
+    risk: "standard",
+    critical: null,
+    modelRoutes,
+    shipRepo: "darkdepot/mono",
+    workerWritableRoots: [repo],
+    ...(hostVerification ? { hostVerification: true } : {}),
+    ciVerification,
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  const entry = {
+    issue,
+    attempt: 1,
+    stage: "mono-deliver",
+    worktree: repo,
+    branch: pins.branch,
+    packRoot: PACK_ROOT,
+    skillsRoot,
+    ...FIXTURE_IDENTITY,
+    workerWritableRoots: [repo],
+    pins: binding,
+    pinsVersion: 0,
+  };
+  atomicJson(path.join(root, "workers.json"), { [issue]: entry });
+  const options = { root, issue, attempt: 1, ciPollMs: 0 };
+  const makeRequest = (head, { n = 1, collect = false } = {}) => ({
+    product: pins.product,
+    collectionId: `preflight-collect:${head}:${n}`,
+    root,
+    worktree: repo,
+    head,
+    packRoot: PACK_ROOT,
+    skillsRoot,
+    ...FIXTURE_IDENTITY,
+    baseRef: "review-base",
+    evidenceRoot,
+    verification,
+    risk: "standard",
+    critical: null,
+    modelRoutes,
+    workerWritableRoots: [repo],
+    pins: binding,
+    collect,
+  });
+  return { scratch, repo, root, evidenceRoot, base, commit, entry, pins: effectivePins(entry), binding, options, modelRoutes, makeRequest, verification };
+}
+
+test("MONO-1078: Mono ciVerification runs review in parallel with validate events without reserving host-run, refuses red CI, and waits on missing responses", async t => {
+  const env = makeMonoParallelEnv(t);
+  assert.equal(isMonoCiReview(env.pins), true);
+
+  let hostCalls = 0;
+  const forbidHost = async () => {
+    hostCalls += 1;
+    throw new Error("host verification must never run before review on Mono ciVerification");
+  };
+  const cleanReviewRecord = { outcome: "clean", findings: [], failures: [], unreviewedFiles: [], costs: [] };
+
+  // 1. Fast green CI via event push overlaps with review even when scripts/verify.mjs changed;
+  // foreign-commit events are ignored and collection-running.json never reserves hostVerification.
+  const h1 = env.commit("scripts/verify.mjs", 'throw new Error("FULL_VERIFY_RAN_ON_H1");\n');
+  const req1 = env.makeRequest(h1, { n: 1 });
+  const adm1 = admitRound(env.root, "MONO-1078", 1, req1);
+  const collectionRunFile = path.join(env.root, "consumed", "MONO-1078-a1", "collection-running.json");
+  const observedEvents = [];
+  let emitCi;
+  let reviewStartedWhileCiOpen = false;
+  let hostReservationDuringReview = null;
+  let hostMarkersDuringReview = null;
+  let ciResolved = false;
+
+  const res1 = await verifyPreflight({ ...req1, collect: true }, null, false, {
+    runHostVerification: forbidHost,
+    onCiEvent: event => observedEvents.push(event),
+    subscribeCiEvents: ({ emit }) => {
+      emitCi = emit;
+      return () => {};
+    },
+    runReviewRound: async () => {
+      reviewStartedWhileCiOpen = !ciResolved;
+      hostReservationDuringReview = JSON.parse(fs.readFileSync(collectionRunFile, "utf8")).hostVerification;
+      hostMarkersDuringReview = hostRunsInProgress(env.root);
+      // Event for another commit must be ignored.
+      emitCi({ head: env.base, check: "validate", status: "completed", conclusion: "failure", runId: 999 });
+      // Fast green event for exact head resolves CI while review is active.
+      emitCi({ head: h1, check: "validate", status: "completed", conclusion: "success", runId: 10781 });
+      ciResolved = true;
+      return cleanReviewRecord;
+    },
+  });
+  recordResult(env.root, "MONO-1078", 1, adm1, { status: "done" });
+
+  assert.equal(hostCalls, 0, "host verification must never run");
+  assert.equal(reviewStartedWhileCiOpen, true, "review must start immediately while CI is still open");
+  assert.equal(hostReservationDuringReview, false, "collection-running.json must not reserve hostVerification");
+  assert.deepEqual(hostMarkersDuringReview, [], "no host-run marker may be opened");
+  assert.match(res1.reason, /review clean \(round 1 of 1\) and CI \(validate #10781\) verification verified on head/);
+  const rec1 = JSON.parse(fs.readFileSync(res1.receipt.path, "utf8")).receipt;
+  assert.equal(rec1.verification.source, "ci");
+  assert.equal(rec1.verification.host, undefined);
+  assert.deepEqual(rec1.verification.ci, { check: "validate", head: h1, runId: 10781 });
+  assert.equal(judgeHeadVerification(rec1, { head: h1, base: env.base, pins: env.pins, binding: env.binding, expectedVerification: env.verification }).ok, true);
+  assert.equal(observedEvents.some(e => e.type === "completed" && e.state === "green" && e.runId === 10781), true);
+
+  // 2. Red CI (failure, cancelled, skipped) is NEVER counted green even when parallel review returns clean;
+  // spends no round and never runs host verification.
+  for (const [idx, conclusion] of ["failure", "cancelled", "skipped"].entries()) {
+    const redEnv = makeMonoParallelEnv(t, { issue: `MONO-${1080 + idx}` });
+    const hRed = redEnv.commit(`red-${idx}.txt`, `${conclusion}\n`);
+    const reqRed = redEnv.makeRequest(hRed, { n: 1 });
+    const admRed = admitRound(redEnv.root, `MONO-${1080 + idx}`, 1, reqRed);
+    let reviewRuns = 0;
+    await assert.rejects(
+      () => verifyPreflight({ ...reqRed, collect: true }, null, false, {
+        runHostVerification: forbidHost,
+        readPrHead: () => hRed,
+        readCiChecks: () => [makeRun({ id: 2000 + idx, name: "validate", head: hRed, conclusion })],
+        runReviewRound: async () => { reviewRuns += 1; return cleanReviewRecord; },
+      }),
+      new RegExp(`CI check validate on ${hRed} concluded ${conclusion}`),
+    );
+    recordResult(redEnv.root, `MONO-${1080 + idx}`, 1, admRed, { status: "done" });
+    const redReceipt = JSON.parse(fs.readFileSync(path.join(redEnv.evidenceRoot, `${hRed}.json`), "utf8")).receipt;
+    assert.equal(redReceipt.review.outcome, "refused", `${conclusion} must refuse`);
+    assert.equal(redReceipt.review.spent, false, `${conclusion} must spend no round`);
+    assert.equal(redReceipt.verification.host, undefined);
+    assert.equal(readCiVerified(hRed, "validate", redEnv.binding), null);
+    assert.equal(reviewRuns, 1, "parallel review started without waiting for CI, yet red CI still won");
+  }
+  assert.equal(hostCalls, 0);
+
+  // 3. Missing / unavailable / absent CI responses keep waiting by event/poll without host fallback,
+  // then accept once validate turns green, reusing the already-completed parallel review (called once).
+  const missingEnv = makeMonoParallelEnv(t, { issue: "MONO-1089" });
+  const hMissing = missingEnv.commit("missing-recover.txt", "recover\n");
+  const reqMissing = missingEnv.makeRequest(hMissing, { n: 1 });
+  const admMissing = admitRound(missingEnv.root, "MONO-1089", 1, reqMissing);
+  const missingEvents = [];
+  let pollCount = 0;
+  let reviewCount = 0;
+  let clock = Date.parse("2026-12-22T08:00:00.000Z");
+  const resRecovered = await verifyPreflight({ ...reqMissing, collect: true }, null, false, {
+    runHostVerification: forbidHost,
+    ciPollMs: 15_000,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+    onCiEvent: event => missingEvents.push(event),
+    readPrHead: () => {
+      if (pollCount === 1) throw new Error("HTTP 502 Bad Gateway");
+      return hMissing;
+    },
+    readCiChecks: () => {
+      pollCount += 1;
+      if (pollCount === 1) throw new Error("HTTP 502 Bad Gateway");
+      if (pollCount === 2) return [];
+      if (pollCount === 3) return [makeRun({ id: 10782, name: "validate", head: hMissing, status: "in_progress", conclusion: null })];
+      return [makeRun({ id: 10782, name: "validate", head: hMissing, status: "completed", conclusion: "success" })];
+    },
+    runReviewRound: async () => {
+      reviewCount += 1;
+      return cleanReviewRecord;
+    },
+  });
+  recordResult(missingEnv.root, "MONO-1089", 1, admMissing, { status: "done" });
+  assert.equal(hostCalls, 0, "missing CI responses must not fall back to host verification");
+  assert.equal(reviewCount, 1, "completed parallel review must be reused once CI recovers");
+  assert.equal(pollCount, 4);
+  assert.equal(missingEvents.some(e => e.type === "waiting" && e.state === "unavailable"), true);
+  assert.equal(missingEvents.some(e => e.type === "waiting" && e.state === "absent"), true);
+  assert.equal(missingEvents.some(e => e.type === "pending"), true);
+  assert.equal(missingEvents.some(e => e.type === "completed" && e.state === "green"), true);
+  assert.match(resRecovered.reason, /CI \(validate #10782\) verification verified on head/);
+
+  // 4. Permanently missing CI response until waitSec ceiling refuses cleanly (never green, never host verify).
+  let timeoutClock = Date.parse("2026-12-22T09:00:00.000Z");
+  const timeoutRes = await watchPinnedCiCheck({
+    pins: missingEnv.pins,
+    repo: missingEnv.repo,
+    head: hMissing,
+    waitSec: 60,
+    pollMs: 20_000,
+    now: () => timeoutClock,
+    sleep: async ms => { timeoutClock += ms; },
+    readPrHead: () => hMissing,
+    readChecks: () => [],
+  });
+  assert.equal(timeoutRes.status, "timeout");
+  assert.match(timeoutRes.reason, /did not complete within 60s/);
+  assert.deepEqual(hostRunsInProgress(missingEnv.root), []);
+});
+
+test("MONO-1078 e2e: collector.mjs launches gate immediately with hostVerification=false and overlaps gh check-runs with review CLI", async t => {
+  const env = makeMonoParallelEnv(t, { issue: "MONO-1078", waitSec: 3600, hostVerification: true });
+  const bin = path.join(env.scratch, "bin");
+  fs.mkdirSync(bin);
+  installReviewClis(bin, { packRoot: PACK_ROOT, model: env.modelRoutes.roles["code-review"].model });
+
+  const traceFile = path.join(env.scratch, "trace.jsonl");
+  const reviewStartedFile = path.join(env.scratch, "review-started");
+  const ghCounterFile = path.join(env.scratch, "gh-calls.txt");
+  const reviewExe = env.modelRoutes.roles["code-review"].engine === "codex" ? "codex" : "claude";
+  const realReview = path.join(bin, `${reviewExe}.real`);
+  fs.renameSync(path.join(bin, reviewExe), realReview);
+  fs.writeFileSync(path.join(bin, reviewExe), `#!${process.execPath}
+const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+const isReview = process.argv.includes('exec') || process.argv.includes('-p');
+const start = Date.now();
+if (isReview) fs.writeFileSync(${JSON.stringify(reviewStartedFile)}, String(start));
+const r = spawnSync(${JSON.stringify(realReview)}, process.argv.slice(2), { stdio: 'inherit' });
+if (isReview) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+const end = Date.now();
+if (isReview) fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({ who: 'review', start, end }) + '\\n');
+process.exit(r.status ?? 1);
+`, { mode: 0o700 });
+
+  const head = env.commit("app.txt", "mono 1078 e2e\n");
+  fs.writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'pr' && args[1] === 'list') {
+  console.log(JSON.stringify([{ number: 777, headRefOid: ${JSON.stringify(head)}, isCrossRepository: false }]));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1] || '').includes('/check-runs')) {
+  const start = Date.now();
+  const count = (fs.existsSync(${JSON.stringify(ghCounterFile)}) ? Number(fs.readFileSync(${JSON.stringify(ghCounterFile)}, 'utf8')) : 0) + 1;
+  fs.writeFileSync(${JSON.stringify(ghCounterFile)}, String(count));
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && !fs.existsSync(${JSON.stringify(reviewStartedFile)})) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  const sawReview = fs.existsSync(${JSON.stringify(reviewStartedFile)});
+  if (sawReview) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+  const end = Date.now();
+  fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({ who: 'ci', count, start, end, sawReview }) + '\\n');
+  console.log(JSON.stringify({
+    total_count: 1,
+    check_runs: [{
+      id: 10789,
+      name: 'validate',
+      head_sha: ${JSON.stringify(head)},
+      status: 'completed',
+      conclusion: 'success',
+      completed_at: '2026-12-22T08:10:00Z',
+    }],
+  }));
+  process.exit(0);
+}
+console.error('unexpected gh call: ' + args.join(' '));
+process.exit(1);
+`, { mode: 0o700 });
+
+  const savedEnv = {
+    PATH: process.env.PATH,
+    MONO_HOST_SLOTS_DIR: process.env.MONO_HOST_SLOTS_DIR,
+    MONO_CLAUDE_LOGIN_CHECK: process.env.MONO_CLAUDE_LOGIN_CHECK,
+    MONO_LOGIN_PROBE_BIN: process.env.MONO_LOGIN_PROBE_BIN,
+  };
+  process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+  process.env.MONO_HOST_SLOTS_DIR = path.join(env.scratch, "slots");
+  process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
+  process.env.MONO_LOGIN_PROBE_BIN = path.join(process.cwd(), "scripts/test-fixtures/fake-login-probe.mjs");
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const req = env.makeRequest(head, { n: 1 });
+  admitRound(env.root, "MONO-1078", 1, req);
+  await collectOnce(env.options);
+
+  const ledger = readLedger(env.root, "MONO-1078", 1);
+  assert.equal(ledger.at(-1).result.status, "done", `expected done, got ${JSON.stringify(ledger.at(-1).result)}`);
+  const receipt = JSON.parse(fs.readFileSync(ledger.at(-1).result.receipt, "utf8")).receipt;
+  assert.equal(receipt.verification.source, "ci");
+  assert.equal(receipt.verification.host, undefined, "scripts/verify.mjs must not have run on host");
+  assert.deepEqual(receipt.verification.ci, { check: "validate", head, runId: 10789 });
+  assert.equal(receipt.review.outcome, "clean");
+  assert.deepEqual(hostRunsInProgress(env.root), []);
+
+  const events = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const ciEv = events.find(e => e.who === "ci");
+  const revEv = events.find(e => e.who === "review");
+  assert.ok(ciEv && revEv, `expected both ci and review trace entries, got ${JSON.stringify(events)}`);
+  assert.equal(ciEv.sawReview, true, "CI poll observed concurrent reviewer start before returning");
+  assert.ok(Math.max(ciEv.start, revEv.start) < Math.min(ciEv.end, revEv.end),
+    `CI (${ciEv.start}-${ciEv.end}) and review (${revEv.start}-${revEv.end}) must overlap concurrently`);
 });
