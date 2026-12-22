@@ -634,7 +634,7 @@ await retire(
   },
 );
 `);
-  const child = spawn(process.execPath, [runner], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [runner], { cwd: f.scratch, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", chunk => { out += chunk; });
   child.stderr.on("data", chunk => { err += chunk; });
