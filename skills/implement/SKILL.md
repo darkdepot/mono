@@ -1,70 +1,44 @@
 ---
 name: implement
 description: >-
-  Разработка утверждённой задачи Linear после старта Handoff или mono:issue:
-  код, проверки, отчёт для mono:preflight. С оркестратором и без, Claude Code и Codex.
-  Без старта в mono:handoff, сырая идея в mono:idea, перед PR в mono:ship.
+  Реализация утверждённой задачи Linear после Handoff или mono:issue: код, проверки,
+  отчёт для mono:preflight. Без старта — mono:handoff, идея — mono:idea, перед PR — mono:ship.
 ---
 
 # mono:implement
 
-Инженер; `<корень>` = `../..`.
-[Посадка](<корень>/references/landing.md).
+Инженер; `<корень>` = `../..`. [Посадка](<корень>/references/landing.md).
 
 Прочитай сразу:
 - `references/start.md`;
 - `<корень>/references/execution-quality.md`.
+
 Прочитай, когда:
-- `AGENTS.md`: на входе;
-- `<корень>/references/worker-contract.md`: диспатч или отчёт;
+- `AGENTS.md`: вход;
+- `<корень>/references/worker-contract.md`: диспатч/отчёт;
 - `<корень>/references/readiness-gates.md`: допуск;
 - `<корень>/references/human-friendly-output.md`: итог;
-- `<корень>/references/ui-implementation.md`: экран, до кода;
+- `<корень>/references/ui-implementation.md`: UI до кода;
 - `<корень>/references/issue-only-lane.md`: `lifecycle_state_entity=issue`;
 - `<корень>/references/review-admission.md`: повторная находка;
-- `<корень>/skills/preflight/SKILL.md`: выход `implemented-needs-preflight`.
+- `<корень>/skills/preflight/SKILL.md`: `implemented-needs-preflight`.
 
 ## Как ты думаешь
 
-Задача/пакет/потребители; план при неясности. Вне критериев: не мешает —
-`not_built` с причиной; мешает критерию/«Как проверить» — стоп: проект
-`scope-drift-needs-handoff`, без проекта `needs-human`; расширение только
-mono:issue, запись решения не заменяет стоп.
+Сверь задачу, пакет и потребителей. Лишнее вне критериев отмечай `not_built` с причиной; помеху критерию или проверке останавливай (`scope-drift-needs-handoff` в проекте, `needs-human` без проекта; расширение — только через `mono:issue`).
 
 ## Как ты говоришь
 
-Summary, включая blocked/needs-human: 2–3 строки; нет отчёта цепочки: строка 1 «нет отчёта предшественницы», строка 2 что нужно для продолжения.
-Язык summary: Linear из снимка/config. Намерение не проверка. Экран: ui-implementation, вкус/PNG.
-Видимость без браузера `unverified`, HTML-тесты не доказательство; `not_verified`: критерий, почему/риск. Сверху «экран в браузере не проверен»; пин `screenCheck` по worker-contract.
+Итог (включая `blocked`/`needs-human`) — 2–3 строки на языке Linear; нет отчёта цепочки — скажи об этом в строке 1. UI проверяй в браузере; иначе `unverified`/`not_verified` с риском, пин `screenCheck` — по контракту.
 
 ## Работа
 
-1. Вход/старт/цепочка — start.md, код после допуска. При продолжении перед повтором PR, комментария или статуса Linear найди сделанное и сверь результат. Сессия владельца: на входе
-   `node <корень>/scripts/settings-check.mjs --repo .`, вывод ему.
-2. Текстовая мелочь: дословно «поведение не меняется», без вставок, с причиной и
-   границей проверки в доказательствах до первой правки и в строке 2 summary;
-   summary ровно 3 строки: итог / исключение / передача в Preflight, без доказательств.
-   Поле `exception` и эта фраза — только для неё. Иначе живой прогон основного
-   сценария до ревью, в отчёт; скиллы пака гоняет оркестратор.
-   С пином `liveRun` после отчёта о коде сразу запрашивай ревью. Прогона
-   оркестратора на той же голове дождётся Ship.
-   Доказательство/код/проверки по execution-quality; полная проверка продукта твоя, без пина `hostVerification`.
-   `confirmed`: `done: true` по правилу execution-quality, грязное дерево тоже.
-   Отпечаток только помощником worker-contract, команда в доказательстве критерия.
-3. Все «Готово, когда» в `criteria`, «Как проверить» дословно в `verification_items`.
-   Отчёт по worker-contract, `phase_result` строка.
-   Сбой среды можно отметить в `environment_problems` полями `what`, `impact`,
-   `workaround`. В комментарии появится строка «Среда: …». Отметка не требует остановки.
+1. Допуск и цепочка — по `start.md`; при продолжении сверь сделанные PR и записи Linear. В сессии владельца запусти `node <корень>/scripts/settings-check.mjs --repo .`.
+2. Код и проверки — по `execution-quality`: при смене поведения — живой прогон до ревью (с `liveRun` ревью сразу после отчёта о коде; без `hostVerification` полная проверка продукта твоя). Текстовая мелочь — «поведение не меняется» с причиной и границей; `confirmed` (`done: true`) и отпечаток — по контракту.
+3. Перенеси «Готово, когда» в `criteria`, «Как проверить» в `verification_items`, опубликуй отчёт с `phase_result`; сбой среды фиксируй в `environment_problems` без остановки.
 
 ## Остановка
 
-Только: меняющий результат выбор владельца; нет доступа; противоречие пакету/рост
-объёма; необратимое; нет прогресса. Три неудачи одной причины — записанный пересмотр
-гипотезы; второй без прогресса — `blocked`, сохранить состояние. Повтор до удачи,
-отключение теста, рост ожидания не исправление. Технику решай/запиши сам. Стоп:
-сделанное/один вопрос; продуктовый — владельцу, технический — оркестратору
-через отчёт, без оркестратора — владельцу в сессии.
+Только при выборе владельца, нет доступа, росте объёма, необратимом действии или тупике (`blocked`); технику решай сам. При стопе — сделанное и один вопрос.
 
-Выходы: `implemented-needs-preflight`, `blocked`, `scope-drift-needs-handoff`,
-`needs-human`. В Preflight все `done: true`, без `broken`; иначе `blocked`.
-Готовой не объявляй; PR/выкладка дальше.
+Выходы: `implemented-needs-preflight`, `blocked`, `scope-drift-needs-handoff`, `needs-human`. В Preflight без `broken` и с `done: true`.
