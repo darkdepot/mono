@@ -30,7 +30,7 @@ import {
   autoMergeStateFile,
   tryAutoMergeAttempt,
 } from './orchestrator/auto-merge.mjs';
-import { collectOnce } from './orchestrator/collector.mjs';
+import { collectOnce, collectorStart, collectorStop } from './orchestrator/collector.mjs';
 import { digest, resolveModelRoutes } from './runtime.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { deliveryConfig } from './settings.mjs';
@@ -830,4 +830,37 @@ test('MONO-1101 step 2: single-pass risky review (no checker pass), 700 KB / 8 c
   assert.equal(receiptRed.review.outcome, 'refused');
   assert.equal(receiptRed.review.spent, false, 'red CI refusal still spends 0 review rounds');
   assert.equal(receiptRed.review.record.findings[0].title, 'Wrong 500 constant', 'review findings are preserved in receipt for one-turn fix');
+});
+
+test('MONO-1101 regression: live foreground collector dynamically imports auto-merge.mjs on ship report without ESM top-level-await deadlock', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-col-tla-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, 'wt');
+  fs.mkdirSync(worktree, { recursive: true });
+  const issue = 'MONO-1109';
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: {
+      issue,
+      attempt: 1,
+      worktree,
+      stage: 'mono-deliver',
+      packRoot: PACK_ROOT,
+      skillsRoot: PACK_ROOT,
+      ...FIXTURE_IDENTITY,
+      workerWritableRoots: [worktree, path.join(root, 'reports')],
+    },
+  });
+  // Presence of a ship phase report forces the very first collectOnce() tick to dynamically import auto-merge.mjs
+  // (which statically imports deploy.mjs -> retire.mjs -> collector.mjs).
+  atomicJson(path.join(root, 'reports', `${issue}-phase-ship.json`), { phase: 'ship', result: 'not-green' });
+  const holder = await collectorStart({ root, issue, attempt: 1 });
+  t.after(() => {
+    try { collectorStop({ root, issue, attempt: 1 }, 'SIGKILL'); } catch {}
+  });
+  assert.equal(holder.ready, true);
+  // Wait long enough for the first collectOnce() tick (including dynamic import of auto-merge.mjs) to finish.
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.doesNotThrow(() => process.kill(holder.pid, 0), 'collector must stay alive after importing auto-merge.mjs');
+  const stop = collectorStop({ root, issue, attempt: 1 }, 'SIGTERM');
+  assert.equal(stop.status, 'stopping');
 });
