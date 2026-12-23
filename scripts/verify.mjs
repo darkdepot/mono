@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { DOCS_ONLY_PATH, isDocsOnlyDiff, isMain, verificationEnvironment } from "./runtime.mjs";
+import { DOCS_ONLY_PATH, disableGitAutoMaintenance, isDocsOnlyDiff, isMain, verificationEnvironment } from "./runtime.mjs";
 export { DOCS_ONLY_PATH, isDocsOnlyDiff };
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -182,7 +182,7 @@ function parseArgs(argv) {
   return options;
 }
 
-const verificationEnv = verificationEnvironment();
+const verificationEnv = disableGitAutoMaintenance(verificationEnvironment());
 
 // In CI (GITHUB_BASE_REF set, base ref fetched) the working tree is clean, so a
 // bare `git diff --check` is a no-op; check the committed PR range instead.

@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { currentBootUuid, processStart, processStartEpoch, readJson, withLock } from "./runtime.mjs";
+import { currentBootUuid, disableGitAutoMaintenance, processStart, processStartEpoch, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
 import { checkStandaloneWorktree, groupState, isRepoWorktree, stopAttempt } from "./orchestrator/retire.mjs";
 import { workersLockFile } from "./orchestrator/launch.mjs";
@@ -409,7 +409,7 @@ test("collectorStop with a verified identity refuses a lock that names another p
 test("MONO-862 isRepoWorktree distinguishes own linked worktrees from foreign repos, plain dirs, symlinks and forged gitfiles", t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-iswt-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const gitEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" };
+  const gitEnv = disableGitAutoMaintenance({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" });
   const git = (cwd, ...args) => {
     const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { env: gitEnv, encoding: "utf8" });
     assert.equal(res.status, 0, res.stderr + res.stdout);
@@ -496,7 +496,7 @@ test("MONO-862 standalone retire checks Git worktree ownership before using fall
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-wt-")));
   guardScratch(scratch);
   t.after(async () => { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); });
-  const gitEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" };
+  const gitEnv = disableGitAutoMaintenance({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" });
   const git = (cwd, ...args) => {
     const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { env: gitEnv, encoding: "utf8" });
     assert.equal(res.status, 0, res.stderr + res.stdout);

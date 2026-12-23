@@ -1654,6 +1654,27 @@ export function stateRoot(env = process.env) {
 }
 // Verification gets its own workspace and temp. Drop live orchestration paths
 // and attempt identity at both the gate and the pack's verification runner.
+export const NO_GIT_AUTO_MAINTENANCE_ARGS = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+export function disableGitAutoMaintenance(env = {}) {
+  const next = { ...env };
+  const raw = Number(next.GIT_CONFIG_COUNT);
+  let count = Number.isInteger(raw) && raw > 0 ? raw : 0;
+  const lastValue = target => {
+    let found;
+    for (let i = 0; i < count; i += 1) if (next[`GIT_CONFIG_KEY_${i}`] === target) found = next[`GIT_CONFIG_VALUE_${i}`];
+    return found;
+  };
+  for (const [key, value] of [["maintenance.auto", "false"], ["gc.auto", "0"]]) {
+    if (lastValue(key) === value) continue;
+    next[`GIT_CONFIG_KEY_${count}`] = key;
+    next[`GIT_CONFIG_VALUE_${count}`] = value;
+    count += 1;
+  }
+  next.GIT_CONFIG_COUNT = String(count);
+  return next;
+}
+
 export function verificationEnvironment(env = process.env) {
   const isolated = { ...env };
   for (const key of [
