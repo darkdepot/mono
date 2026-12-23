@@ -156,27 +156,35 @@ function needsLeadingNewline(file) {
   }
 }
 
-export function appendEvent(root, { event, target = "-", detail = "", nowMs = Date.now() }) {
+export function appendEvents(root, entries, { nonBlocking = false } = {}) {
   requireRoot(root);
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const lockOpts = nonBlocking ? { waitMs: 0 } : {};
   return withWaitLock(eventsLockFile(root), () => {
     const file = eventsFile(root);
-    const { lastSeq } = readEvents(root, { since: 0 });
-    const seq = lastSeq + 1;
-    const at = new Date(nowMs).toISOString();
-    const line = `${at} EVENT:${event} ${target} ${detail}`.trimEnd();
-    const record = { seq, at, event, target, detail, line };
+    let { lastSeq } = readEvents(root, { since: 0 });
+    const records = entries.map(({ event, target = "-", detail = "", nowMs = Date.now() }) => {
+      lastSeq += 1;
+      const at = new Date(nowMs).toISOString();
+      const line = `${at} EVENT:${event} ${target} ${detail}`.trimEnd();
+      return { seq: lastSeq, at, event, target, detail, line };
+    });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const prefix = needsLeadingNewline(file) ? "\n" : "";
     const fd = fs.openSync(file, "a", 0o600);
     try {
-      fs.writeSync(fd, prefix + JSON.stringify(record) + "\n");
+      fs.writeSync(fd, prefix + records.map(record => JSON.stringify(record)).join("\n") + "\n");
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
     try { syncDir(path.dirname(file)); } catch {}
-    return record;
-  });
+    return records;
+  }, lockOpts);
+}
+
+export function appendEvent(root, entry) {
+  return appendEvents(root, [entry])[0];
 }
 
 // Advisory watcher pulse check (AGENTS.md: no new refusal gate; warn only).

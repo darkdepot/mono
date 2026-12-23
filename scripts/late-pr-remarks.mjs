@@ -461,13 +461,17 @@ export function clipRemark(value, limit) {
 export const DEFAULT_LATE_REMARK_INTERVAL_SEC = 600;
 export const LATE_REMARK_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 export const DEFAULT_LATE_REMARK_GH_TIMEOUT_MS = 15_000;
+export const MAX_LATE_REMARK_EMITS_PER_TICK = 20;
 
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const ISSUE_RE = /^[A-Z][A-Z0-9]*-[1-9]\d*$/;
 const REMARK_ID_RE = /^[^\s\r\n]{1,256}$/;
+const VERSION_RE = /^[^\s\r\n]{1,128}$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const PR_SETTLE_MS = 5_000;
 const execFileAsync = promisify(execFile);
+
+export const remarkVersion = (updatedAt, bodyDigest = '') => digest(`${updatedAt}\n${bodyDigest ?? ''}`).slice(0, 16);
 
 const MERGED_PRS_QUERY =
   'query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number mergedAt updatedAt} pageInfo{hasNextPage endCursor}}}}';
@@ -516,12 +520,24 @@ function normalizeRepoState(raw) {
       state.prs[num] = { mergedAt, updatedAt: isoOrNull(entry.updatedAt), seen };
     }
   }
-  for (const bucket of ['pending', 'acked']) {
-    if (!plainObject(raw[bucket])) continue;
-    for (const [k, item] of Object.entries(raw[bucket])) {
+  if (plainObject(raw.pending)) {
+    for (const [k, item] of Object.entries(raw.pending)) {
       const id = cleanRemarkId(item?.id ?? k), updatedAt = isoOrNull(item?.updatedAt);
       if (!id || !updatedAt) continue;
-      state[bucket][id] = { ...item, id, updatedAt, ...(bucket === 'pending' ? { emittedAt: isoOrNull(item.emittedAt) } : {}) };
+      const version = typeof item.version === 'string' && VERSION_RE.test(item.version)
+        ? item.version : remarkVersion(updatedAt, item.bodyDigest ?? '');
+      state.pending[id] = { ...item, id, updatedAt, version, emittedAt: isoOrNull(item.emittedAt) };
+    }
+  }
+  if (plainObject(raw.acked)) {
+    for (const [k, item] of Object.entries(raw.acked)) {
+      const id = cleanRemarkId(item?.id ?? k);
+      const updatedAt = isoOrNull(item?.updatedAt);
+      const hasVersions = plainObject(item?.versions) && Object.keys(item.versions).length > 0;
+      if (!id || (!updatedAt && !hasVersions)) continue;
+      const version = typeof item.version === 'string' && VERSION_RE.test(item.version)
+        ? item.version : (updatedAt ? remarkVersion(updatedAt, item.bodyDigest ?? '') : null);
+      state.acked[id] = { ...item, id, updatedAt, version };
     }
   }
   return state;
@@ -530,7 +546,7 @@ function normalizeRepoState(raw) {
 export function readLateRemarksJournal(root) {
   need(path.isAbsolute(root ?? ''), 'absolute --root required');
   const file = lateRemarksFile(root);
-  if (!fs.existsSync(file)) return { schemaVersion: 2, repos: {} };
+  if (!fs.existsSync(file)) return { schemaVersion: 2, firstStartedAt: null, repos: {} };
   need(fs.lstatSync(file).isFile(), 'late-remarks.json must be a regular file');
   const parsed = readJson(file);
   need(plainObject(parsed), 'late-remarks.json must be a JSON object');
@@ -541,7 +557,22 @@ export function readLateRemarksJournal(root) {
   for (const [repo, state] of Object.entries(rawRepos)) {
     if (REPO_RE.test(repo)) repos[repo] = normalizeRepoState(state);
   }
-  return { schemaVersion: 2, repos };
+  return { schemaVersion: 2, firstStartedAt: isoOrNull(parsed.firstStartedAt), repos };
+}
+
+export function ensureLateRemarksStarted(root, { nowMs = Date.now(), journal = null } = {}) {
+  need(path.isAbsolute(root ?? ''), 'absolute --root required');
+  const snapshot = journal ?? readLateRemarksJournal(root);
+  if (snapshot.firstStartedAt) return { locked: true, journal: snapshot };
+  const res = tryLockLateRemarks(root, () => {
+    const fresh = readLateRemarksJournal(root);
+    if (!fresh.firstStartedAt) {
+      fresh.firstStartedAt = new Date(nowMs).toISOString();
+      atomicJson(lateRemarksFile(root), fresh);
+    }
+    return fresh;
+  });
+  return { locked: res.locked, journal: res.locked ? res.value : snapshot };
 }
 
 export function resolveConfigGithubRepo(configPath) {
@@ -580,11 +611,11 @@ export function isLateRemarkRepoDue(repoState, nowMs, intervalSec = DEFAULT_LATE
   return awakeWindow(lastScanMs, nowMs, events).ms >= intervalMs;
 }
 
-export function pendingRemarksToEmit(journal, { includeAlreadyEmitted = false } = {}) {
+export function pendingRemarksToEmit(journal) {
   const out = [];
   for (const [repo, state] of Object.entries(journal?.repos ?? {})) {
     for (const item of Object.values(state?.pending ?? {})) {
-      if (includeAlreadyEmitted || !item.emittedAt) out.push({ ...item, repo });
+      if (!item.emittedAt) out.push({ ...item, repo });
     }
   }
   return out.sort((a, b) => (Date.parse(a.updatedAt) - Date.parse(b.updatedAt)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -610,7 +641,7 @@ export function markLateRemarksEmitted(root, emitted, { nowMs = Date.now() } = {
     for (const item of emitted) {
       const key = findRepoKey(journal.repos, item.repo);
       const pending = key ? own(journal.repos[key].pending, item.id) : null;
-      if (!pending || pending.updatedAt !== item.updatedAt || pending.bodyDigest !== item.bodyDigest) continue;
+      if (!pending || pending.version !== item.version) continue;
       if (!pending.emittedAt) {
         pending.emittedAt = nowIso;
         updated += 1;
@@ -673,12 +704,12 @@ async function fetchRestComments(endpoint, runGhJson) {
 }
 
 function isRemarkChanged(prior, updatedMs, bodyDigest) {
-  if (!prior) return true;
+  if (!prior || (!prior.bodyDigest && !prior.updatedAt)) return true;
   if (prior.bodyDigest && prior.bodyDigest !== bodyDigest) return true;
   return Number.isFinite(updatedMs) && updatedMs > (Date.parse(prior.updatedAt) || 0);
 }
 
-function extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState) {
+function extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState, firstStartedMs) {
   const prKey = String(pr.number);
   const priorSeen = own(repoState.prs, prKey)?.seen ?? {};
   const candidates = [
@@ -698,7 +729,8 @@ function extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, 
     seenInPr.add(id);
 
     const bodyDigest = digest(body);
-    const prior = own(repoState.pending, id) ?? own(repoState.acked, id) ?? own(priorSeen, id);
+    const ackedPrior = own(repoState.acked, id);
+    const prior = own(repoState.pending, id) ?? (ackedPrior?.updatedAt || ackedPrior?.bodyDigest ? ackedPrior : null) ?? own(priorSeen, id);
     const hasExplicitUpdatedAt = Number.isFinite(Date.parse(item.updated_at ?? item.updatedAt ?? item.lastEditedAt ?? ''));
     const bodyEdited = Boolean(prior?.bodyDigest && prior.bodyDigest !== bodyDigest);
     let effectiveMs = updated(item);
@@ -710,12 +742,15 @@ function extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, 
 
     const updatedAt = new Date(effectiveMs).toISOString();
     seen[id] = { updatedAt, bodyDigest };
+    // Remarks older than firstStartedAt are stored as seen (so future edits catch) without flooding.
+    if (Number.isFinite(firstStartedMs) && effectiveMs < firstStartedMs && !bodyEdited) continue;
     if (!isRemarkChanged(prior, effectiveMs, bodyDigest)) continue;
     remarks.push({
       repo,
       pr: pr.number,
       mergedAt: pr.mergedAt,
       id,
+      version: remarkVersion(updatedAt, bodyDigest),
       kind,
       author: login(item) ?? 'bot',
       updatedAt,
@@ -731,8 +766,12 @@ function pruneWindow(state, windowStartMs) {
   for (const [num, pr] of Object.entries(state.prs)) {
     if (Date.parse(pr.mergedAt) < windowStartMs) delete state.prs[num];
   }
+  for (const [id, item] of Object.entries(state.pending)) {
+    const refMs = Date.parse(item.mergedAt ?? item.updatedAt);
+    if (Number.isFinite(refMs) && refMs < windowStartMs) delete state.pending[id];
+  }
   for (const [id, ack] of Object.entries(state.acked)) {
-    const refMs = Date.parse(ack.mergedAt ?? ack.updatedAt);
+    const refMs = Date.parse(ack.mergedAt ?? ack.updatedAt ?? ack.ackedAt);
     if (Number.isFinite(refMs) && refMs < windowStartMs) delete state.acked[id];
   }
 }
@@ -750,12 +789,16 @@ export async function scanLateRemarks({
   ghJson: runGhJson = null,
 } = {}) {
   need(path.isAbsolute(root ?? ''), 'absolute --root required');
-  // Non-blocking lock probe: skip pass immediately if another holder owns late-remarks.lock.
+  // Record firstStartedAt (and probe lock non-blocking) before any gh call.
+  const started = ensureLateRemarksStarted(root, { nowMs, journal });
+  if (!started.locked) {
+    return { busy: true, scanned: [], skipped: [], errors: [], journal: null };
+  }
   if (!tryLockLateRemarks(root, () => true).locked) {
     return { busy: true, scanned: [], skipped: [], errors: [], journal: null };
   }
 
-  const snapshot = journal ?? readLateRemarksJournal(root);
+  const snapshot = started.journal;
   const candidateRepos = reposFromJournal(snapshot, repos);
   if (candidateRepos.length === 0) {
     return { busy: false, scanned: [], skipped: [], errors: [], journal: snapshot };
@@ -765,6 +808,8 @@ export async function scanLateRemarks({
   let cachedPower;
   const getPower = () => (cachedPower === undefined ? (cachedPower = typeof power === 'function' ? power() : power) : cachedPower);
   const windowStartMs = nowMs - windowMs;
+  const firstStartedMs = Date.parse(snapshot.firstStartedAt ?? '');
+  const nowIso = new Date(nowMs).toISOString();
   const scanned = [], skipped = [], errors = [];
   let latestJournal = snapshot;
 
@@ -778,6 +823,7 @@ export async function scanLateRemarks({
 
     const [owner, name] = repo.split('/');
     const windowPrs = [];
+    let listFailed = false;
     try {
       const cursors = new Set();
       let after = null;
@@ -806,30 +852,33 @@ export async function scanLateRemarks({
         after = next;
       }
     } catch (error) {
+      listFailed = true;
       errors.push({ repo, error: error?.message ?? String(error) });
-      continue;
     }
 
     const succeededPrs = [];
     let repoFailedPrs = 0;
-    for (const pr of windowPrs) {
-      const prKey = String(pr.number);
-      if (own(repoState.prs, prKey)?.updatedAt === pr.updatedAt) continue;
-      try {
-        const [issueComments, reviewComments, reviews] = await Promise.all([
-          fetchRestComments(`repos/${repo}/issues/${pr.number}/comments`, ghCall),
-          fetchRestComments(`repos/${repo}/pulls/${pr.number}/comments`, ghCall),
-          fetchPrReviews(repo, pr.number, ghCall),
-        ]);
-        succeededPrs.push({ pr, ...extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState) });
-      } catch (error) {
-        repoFailedPrs += 1;
-        errors.push({ repo, pr: pr.number, error: error?.message ?? String(error) });
+    if (!listFailed) {
+      for (const pr of windowPrs) {
+        const prKey = String(pr.number);
+        if (own(repoState.prs, prKey)?.updatedAt === pr.updatedAt) continue;
+        try {
+          const [issueComments, reviewComments, reviews] = await Promise.all([
+            fetchRestComments(`repos/${repo}/issues/${pr.number}/comments`, ghCall),
+            fetchRestComments(`repos/${repo}/pulls/${pr.number}/comments`, ghCall),
+            fetchPrReviews(repo, pr.number, ghCall),
+          ]);
+          succeededPrs.push({ pr, ...extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState, firstStartedMs) });
+        } catch (error) {
+          repoFailedPrs += 1;
+          errors.push({ repo, pr: pr.number, error: error?.message ?? String(error) });
+        }
       }
     }
 
     const commit = tryLockLateRemarks(root, () => {
       const fresh = readLateRemarksJournal(root);
+      if (!fresh.firstStartedAt) fresh.firstStartedAt = snapshot.firstStartedAt ?? nowIso;
       const key = findRepoKey(fresh.repos, repo) ?? repo;
       const state = fresh.repos[key] ?? emptyRepoState();
       fresh.repos[key] = state;
@@ -846,12 +895,13 @@ export async function scanLateRemarks({
           const acked = own(state.acked, remark.id);
           const pending = own(state.pending, remark.id);
           const ms = Date.parse(remark.updatedAt);
-          if (acked && !isRemarkChanged(acked, ms, remark.bodyDigest)) continue;
+          if (acked && (own(acked.versions, remark.version) || !isRemarkChanged(acked, ms, remark.bodyDigest))) continue;
           if (pending && !isRemarkChanged(pending, ms, remark.bodyDigest)) continue;
           state.pending[remark.id] = {
             pr: remark.pr,
             mergedAt: remark.mergedAt,
             id: remark.id,
+            version: remark.version,
             kind: remark.kind,
             author: remark.author,
             updatedAt: remark.updatedAt,
@@ -864,7 +914,8 @@ export async function scanLateRemarks({
       }
 
       pruneWindow(state, windowStartMs);
-      if (repoFailedPrs === 0) state.lastScanAt = new Date(nowMs).toISOString();
+      // Always advance lastScanAt (success or failure) so retries follow the 10-awake-minute cadence.
+      state.lastScanAt = nowIso;
       atomicJson(lateRemarksFile(root), fresh);
       return fresh;
     });
@@ -873,20 +924,25 @@ export async function scanLateRemarks({
       return { busy: true, scanned, skipped, errors, journal: latestJournal };
     }
     latestJournal = commit.value;
-    if (repoFailedPrs === 0) scanned.push(repo);
+    if (!listFailed && repoFailedPrs === 0) scanned.push(repo);
   }
 
   return { busy: false, scanned, skipped, errors, journal: latestJournal };
 }
 
-export function ackLateRemark({ root, remarkId, issue, repo = null, nowMs = Date.now() } = {}) {
+export function ackLateRemark({ root, remarkId, issue, version = null, repo = null, nowMs = Date.now() } = {}) {
   need(path.isAbsolute(root ?? ''), 'absolute --root required');
   const id = cleanRemarkId(remarkId);
   need(id, 'valid --remark <id> required');
   need(ISSUE_RE.test(issue ?? ''), 'valid Linear issue key --issue <KEY> required');
+  if (version !== null && version !== undefined) {
+    need(typeof version === 'string' && VERSION_RE.test(version.trim()), `invalid --version: ${version}`);
+    version = version.trim();
+  }
   if (repo !== null && repo !== undefined) need(REPO_RE.test(repo), `invalid --repo: ${repo}`);
 
   const file = lateRemarksFile(root);
+  const nowIso = new Date(nowMs).toISOString();
   return withLockSync(lateRemarksLockFile(root), () => {
     need(fs.existsSync(file), `late-remarks.json not found at ${file}`);
     const journal = readLateRemarksJournal(root);
@@ -906,34 +962,65 @@ export function ackLateRemark({ root, remarkId, issue, repo = null, nowMs = Date
     const state = journal.repos[key];
     const pending = own(state.pending, id);
     const existing = own(state.acked, id);
-    let alreadyAcked = false, record;
+    const versions = { ...(plainObject(existing?.versions) ? existing.versions : {}) };
+    if (existing?.version && !own(versions, existing.version)) {
+      versions[existing.version] = { issue: existing.issue, ackedAt: existing.ackedAt ?? nowIso };
+    }
 
-    if (pending) {
-      record = {
-        id, pr: pending.pr ?? null, mergedAt: pending.mergedAt ?? null, issue,
-        updatedAt: pending.updatedAt, bodyDigest: pending.bodyDigest ?? null,
-        ackedAt: new Date(nowMs).toISOString(),
-      };
+    const targetVersion = version ?? pending?.version ?? existing?.version ?? null;
+    need(targetVersion, `remark ${id} not found in pending late remarks for ${key}`);
+
+    let alreadyAcked = false, pendingKept = false, pr = pending?.pr ?? existing?.pr ?? null;
+    const priorVersionAck = own(versions, targetVersion);
+
+    if (pending && pending.version === targetVersion) {
+      if (priorVersionAck) {
+        need(priorVersionAck.issue === issue, `remark ${id} (version ${targetVersion}) already acknowledged for ${priorVersionAck.issue}, not ${issue}`);
+      }
+      versions[targetVersion] = { issue, ackedAt: nowIso };
       delete state.pending[id];
-      state.acked[id] = record;
+      state.acked[id] = {
+        id, pr: pending.pr ?? null, mergedAt: pending.mergedAt ?? null, issue,
+        version: targetVersion, updatedAt: pending.updatedAt, bodyDigest: pending.bodyDigest ?? null,
+        ackedAt: nowIso, versions,
+      };
       if (pending.pr && own(state.prs, String(pending.pr))) {
         state.prs[String(pending.pr)].seen[id] = { updatedAt: pending.updatedAt, ...(pending.bodyDigest ? { bodyDigest: pending.bodyDigest } : {}) };
       }
-    } else if (existing) {
-      need(existing.issue === issue, `remark ${id} already acknowledged for ${existing.issue}, not ${issue}`);
+    } else if (pending && version && pending.version !== version) {
+      // Pending holds a newer edit B while orchestrator acks older version A: keep B pending intact!
+      pendingKept = true;
+      if (priorVersionAck) {
+        need(priorVersionAck.issue === issue, `remark ${id} (version ${version}) already acknowledged for ${priorVersionAck.issue}, not ${issue}`);
+        alreadyAcked = true;
+      } else {
+        versions[version] = { issue, ackedAt: nowIso };
+        state.acked[id] = {
+          ...(existing ?? { id, pr: pending.pr ?? null, mergedAt: pending.mergedAt ?? null, issue: null, version: null, updatedAt: null, bodyDigest: null, ackedAt: nowIso }),
+          versions,
+        };
+      }
+    } else if (priorVersionAck) {
+      need(priorVersionAck.issue === issue, `remark ${id} (version ${targetVersion}) already acknowledged for ${priorVersionAck.issue}, not ${issue}`);
       alreadyAcked = true;
-      record = existing;
     } else {
-      throw new Error(`remark ${id} not found in pending late remarks for ${key}`);
+      throw new Error(`remark ${id} (version ${targetVersion}) not found in pending late remarks for ${key}`);
     }
 
     atomicJson(file, journal);
     const verified = readLateRemarksJournal(root).repos[key];
-    need(verified && own(verified.acked, id)?.issue === issue && !Object.hasOwn(verified.pending, id),
+    const verifiedAck = verified && own(verified.acked, id);
+    need(verifiedAck && (own(verifiedAck.versions, targetVersion)?.issue === issue || (verifiedAck.version === targetVersion && verifiedAck.issue === issue)),
       'late-remarks.json ack read-back mismatch');
+    if (pendingKept) {
+      need(own(verified.pending, id)?.version === pending.version, 'late-remarks.json pending version preservation read-back mismatch');
+    } else {
+      need(!Object.hasOwn(verified.pending, id), 'late-remarks.json ack read-back mismatch');
+    }
 
     return {
-      ok: true, repo: key, remark: id, pr: record.pr ?? null, issue,
+      ok: true, repo: key, remark: id, version: targetVersion, pr, issue,
+      pendingKept, ...(pendingKept ? { pendingVersion: pending.version } : {}),
       pendingCount: Object.keys(verified.pending).length, alreadyAcked, file,
     };
   }, { reclaimDead: true, waitMs: 5_000 });
@@ -941,11 +1028,11 @@ export function ackLateRemark({ root, remarkId, issue, repo = null, nowMs = Date
 
 const CLI_USAGE = [
   'Usage:',
-  '  node scripts/late-pr-remarks.mjs ack --remark <id> --issue <KEY> [--root <dir>] [--repo <owner/repo>]',
+  '  node scripts/late-pr-remarks.mjs ack --remark <id> --issue <KEY> [--version <ver>] [--root <dir>] [--repo <owner/repo>]',
   '  node scripts/late-pr-remarks.mjs status [--root <dir>]',
   '',
-  'Moves a pending post-merge remark to acked in <root>/late-remarks.json and reads it back.',
-  'If --root is omitted, falls back to MONO_ORCHESTRATOR_ROOT.',
+  'Acknowledges a specific pending post-merge remark version in <root>/late-remarks.json and reads it back.',
+  'If pending holds a newer edit, it is kept pending. Falls back to MONO_ORCHESTRATOR_ROOT if --root is omitted.',
 ].join('\n');
 
 function parseCliArgs(argv) {
@@ -961,6 +1048,7 @@ function parseCliArgs(argv) {
     };
     if (token === '--root') opts.root = path.resolve(expandHomePath(next()));
     else if (token === '--remark') opts.remark = next();
+    else if (token === '--version') opts.version = next();
     else if (token === '--issue') opts.issue = next();
     else if (token === '--repo') opts.repo = next();
     else throw new Error(`unknown argument: ${token}`);
@@ -974,7 +1062,9 @@ function main() {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) { console.log(CLI_USAGE); return; }
     if (opts.command === 'ack') {
-      console.log(JSON.stringify(ackLateRemark({ root: opts.root, remarkId: opts.remark, issue: opts.issue, repo: opts.repo ?? null })));
+      console.log(JSON.stringify(ackLateRemark({
+        root: opts.root, remarkId: opts.remark, version: opts.version ?? null, issue: opts.issue, repo: opts.repo ?? null,
+      })));
     } else if (opts.command === 'status') {
       const journal = readLateRemarksJournal(opts.root);
       console.log(JSON.stringify({ file: lateRemarksFile(opts.root), ...journal }));

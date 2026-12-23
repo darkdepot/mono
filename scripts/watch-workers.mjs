@@ -60,10 +60,12 @@ import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
-import { appendEvent, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
+import { appendEvent, appendEvents, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import {
   DEFAULT_LATE_REMARK_INTERVAL_SEC,
+  MAX_LATE_REMARK_EMITS_PER_TICK,
+  ensureLateRemarksStarted,
   isLateRemarkRepoDue,
   markLateRemarksEmitted,
   pendingRemarksToEmit,
@@ -240,7 +242,6 @@ const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-f
 const configuredGithubRepo = args.config ? resolveConfigGithubRepo(args.config) : null;
 const configuredRepos = [...args.repos, ...(configuredGithubRepo ? [configuredGithubRepo] : [])];
 const emittedLateRemarks = new Set();
-let lateRemarksStartupEmitted = false;
 let lateRemarkScanInFlight = false;
 const emittedAt = new Map();
 const wakeReportedFailed = new Set();
@@ -1510,18 +1511,41 @@ function checkWake(registry, latestLogs, reportsDir, nowMs, getPower) {
   }
 }
 
-function emitPendingLateRemarks(journal, nowMs, { includeAlreadyEmitted = false } = {}) {
-  const pending = pendingRemarksToEmit(journal, { includeAlreadyEmitted });
+function emitPendingLateRemarks(journal, nowMs) {
+  const pending = pendingRemarksToEmit(journal);
+  const batch = [];
   const needStamp = [];
   for (const remark of pending) {
-    const versionKey = `${remark.repo.toLowerCase()}:${remark.id}:${remark.updatedAt}:${remark.bodyDigest ?? ""}`;
-    if (!remark.emittedAt) needStamp.push(remark);
-    if (emittedLateRemarks.has(versionKey)) continue;
-    emittedLateRemarks.add(versionKey);
-    const parts = [String(remark.pr), remark.id, `author=${remark.author}`, `updatedAt=${remark.updatedAt}`];
+    const versionKey = `${remark.repo.toLowerCase()}:${remark.id}:${remark.version}`;
+    if (emittedLateRemarks.has(versionKey)) {
+      needStamp.push(remark);
+      continue;
+    }
+    if (batch.length >= MAX_LATE_REMARK_EMITS_PER_TICK) continue;
+    const parts = [String(remark.pr), remark.id, `version=${remark.version}`, `author=${remark.author}`, `updatedAt=${remark.updatedAt}`];
     if (remark.urgent) parts.push("urgent=true");
     if (remark.url) parts.push(`url=${remark.url}`);
-    emitEvent("late-remark", remark.repo, parts.join(" "), `late-remark:${versionKey}`, nowMs, Infinity);
+    const detail = parts.join(" ");
+    batch.push({ remark, versionKey, entry: { event: "late-remark", target: remark.repo, detail, nowMs } });
+  }
+  if (batch.length > 0) {
+    try {
+      appendEvents(args.root, batch.map(item => item.entry), { nonBlocking: true });
+    } catch (error) {
+      if (error?.code === "ELOCKED") {
+        if (needStamp.length > 0) {
+          try { markLateRemarksEmitted(args.root, needStamp, { nowMs }); } catch {}
+        }
+        return;
+      }
+    }
+    for (const item of batch) {
+      emittedLateRemarks.add(item.versionKey);
+      emittedAt.set(`late-remark:${item.versionKey}`, nowMs);
+      lastEventAtMs = nowMs;
+      console.log(`${new Date(nowMs).toISOString()} EVENT:late-remark ${item.remark.repo} ${item.entry.detail}`);
+      needStamp.push(item.remark);
+    }
   }
   if (needStamp.length > 0) {
     try { markLateRemarksEmitted(args.root, needStamp, { nowMs }); } catch {}
@@ -1534,20 +1558,24 @@ function emitCombinedLateRemarkFailure(summary, nowMs) {
   emitEvent("warning", "-", `late-remark check failed: ${truncateForDetail(summary)}; will retry`, errKey, nowMs, Infinity);
 }
 
-// MONO-854: In persistent mode, read late-remarks.json once per tick, emit unacked
-// pending remarks (at-least-once on startup), and crawl merged PRs (14-day window)
-// asynchronously on the 10-awake-minute cadence. Never runs a network crawl in --once
-// and never blocks on late-remarks.lock.
+// MONO-854: In persistent mode, read late-remarks.json once per tick, record
+// firstStartedAt before any gh call, emit only pending remarks missing emittedAt
+// (capped per tick and appended to events.jsonl in one write), and crawl merged PRs
+// (14-day window) asynchronously on the 10-awake-minute cadence.
 function checkLateRemarks(nowMs, getPower) {
   if (args.once) return;
-  const journal = readLateRemarksJournal(args.root);
-  const startup = !lateRemarksStartupEmitted;
-  lateRemarksStartupEmitted = true;
-  emitPendingLateRemarks(journal, nowMs, { includeAlreadyEmitted: startup });
+  let journal = readLateRemarksJournal(args.root);
+  emitPendingLateRemarks(journal, nowMs);
 
-  if (lateRemarkScanInFlight) return;
   const repos = reposFromJournal(journal, configuredRepos);
   if (repos.length === 0) return;
+  if (!journal.firstStartedAt) {
+    const started = ensureLateRemarksStarted(args.root, { nowMs, journal });
+    if (!started.locked) return;
+    journal = started.journal;
+  }
+
+  if (lateRemarkScanInFlight) return;
   const dueRepos = repos.filter(repo => isLateRemarkRepoDue(journal.repos[repo], nowMs, args.lateRemarkIntervalSec, getPower));
   if (dueRepos.length === 0) return;
 

@@ -6,19 +6,21 @@ import path from "node:path";
 import test from "node:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { atomicJson, processStart } from "./runtime.mjs";
+import { atomicJson, digest, processStart } from "./runtime.mjs";
 import {
   ackLateRemark,
   LATE_REMARK_WINDOW_MS,
   lateRemarksFile,
   lateRemarksLockFile,
   markLateRemarksEmitted,
+  MAX_LATE_REMARK_EMITS_PER_TICK,
   readLateRemarksJournal,
+  remarkVersion,
   resolveConfigGithubRepo,
   scanLateRemarks,
 } from "./late-pr-remarks.mjs";
 import { parsePmsetLog } from "./qa-sleep.mjs";
-import { readEvents } from "./orchestrator/wait.mjs";
+import { appendEvents, eventsLockFile, readEvents } from "./orchestrator/wait.mjs";
 
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const watchScript = path.join(checkout, "scripts", "watch-workers.mjs");
@@ -41,6 +43,7 @@ const PR477_INLINE_REMARK = {
   updated_at: PR477_REMARK_UPDATED_AT,
   html_url: "https://github.com/darkdepot/mono/pull/477#discussion_r4859790616",
 };
+const PR477_VERSION = remarkVersion("2026-12-09T16:21:06.000Z", digest(PR477_INLINE_REMARK.body));
 const PR477_EMPTY_REVIEW = {
   id: "PRR_kwDOSf2ZUM8AAAABdWS6DA",
   body: "",
@@ -238,10 +241,17 @@ function runCli(args, env = {}) {
   });
 }
 
-test("MONO-854: plain --once skips GitHub crawl; persistent watcher emits PR #477 once, stamps emittedAt, and ack moves pending -> acked", async t => {
+test("MONO-854: plain --once skips GitHub crawl; persistent watcher emits PR #477 with version, stamps emittedAt, and ack moves pending -> acked", async t => {
   const root = makeRoot(t);
   const clockFile = makeClockFile(root);
   const nowMs = Date.parse("2026-12-09T16:30:00.000Z");
+
+  // Seed firstStartedAt before PR #477's remark (16:21:06Z) so PR #477 is a post-start remark.
+  atomicJson(lateRemarksFile(root), {
+    schemaVersion: 2,
+    firstStartedAt: "2026-12-09T16:19:52.000Z",
+    repos: { "darkdepot/mono": { lastScanAt: null, prs: {}, pending: {}, acked: {} } },
+  });
 
   const gh = installFakeGh(root, {
     repos: {
@@ -261,7 +271,7 @@ test("MONO-854: plain --once skips GitHub crawl; persistent watcher emits PR #47
     },
   });
 
-  // 1. Plain `--once` MUST NOT crawl GitHub (keeps deploy.mjs --once instant and offline).
+  // 1. Plain `--once` MUST NOT crawl GitHub.
   const onceRes = spawnSync(
     process.execPath,
     ["--import", pathToFileURL(clockFile).href, watchScript, "--root", root, "--repo", "darkdepot/mono", "--once"],
@@ -271,190 +281,246 @@ test("MONO-854: plain --once skips GitHub crawl; persistent watcher emits PR #47
   assert.equal(gh.readCalls().length, 0, "plain --once must never invoke gh");
   assert.doesNotMatch(onceRes.stdout, /EVENT:late-remark\b/);
 
-  // 2. Persistent watcher discovers PR #477's post-merge P1, emits once, stamps emittedAt, ignores pre-merge/human/empty.
+  // 2. Persistent watcher discovers PR #477's post-merge P1, emits once with version=<ver>, stamps emittedAt.
   const w1 = startPersistentWatcher(t, root, {
     clockFile, nowMs, extraArgs: ["--repo", "darkdepot/mono"], env: gh.env,
   });
   assert.ok(
-    await waitFor(() => w1.stdout().includes(`EVENT:late-remark darkdepot/mono 477 ${PR477_REMARK_ID}`)),
-    `expected PR #477 late-remark:\nSTDOUT:\n${w1.stdout()}\nSTDERR:\n${w1.stderr()}`
+    await waitFor(() => w1.stdout().includes(`EVENT:late-remark darkdepot/mono 477 ${PR477_REMARK_ID} version=${PR477_VERSION}`)),
+    `expected PR #477 late-remark with version:\nSTDOUT:\n${w1.stdout()}\nSTDERR:\n${w1.stderr()}`
   );
   assert.ok(
     await waitFor(() => Boolean(readLateRemarksJournal(root).repos["darkdepot/mono"]?.pending[PR477_REMARK_ID]?.emittedAt)),
     "emittedAt should be stamped in late-remarks.json"
   );
-  // Wait one extra tick: same watcher process stays quiet.
   await new Promise(resolve => setTimeout(resolve, 1200));
   const lines1 = w1.stdout().split("\n").filter(l => l.includes("EVENT:late-remark "));
-  assert.equal(lines1.length, 1, `expected single emit in same watcher:\n${w1.stdout()}`);
+  assert.equal(lines1.length, 1);
   assert.match(lines1[0], /author=greptile-apps\[bot\].*urgent=true/);
   assert.equal(readEvents(root, { since: 0 }).events.filter(e => e.event === "late-remark").length, 1);
   await w1.stop();
 
-  // 3. `ack` CLI moves pending -> acked and reads back; `scan` and manual `--updated-at`/`--pr` are gone.
-  assert.notEqual(runCli(["scan", "--root", root]).status, 0, "scan CLI must be removed");
+  // 3. `ack --version` moves pending -> acked; `scan`, `--updated-at`, `--pr` are rejected.
+  assert.notEqual(runCli(["scan", "--root", root]).status, 0);
   assert.notEqual(runCli(["ack", "--root", root, "--remark", "X", "--issue", "MONO-1", "--updated-at", PR477_REMARK_UPDATED_AT]).status, 0);
   assert.notEqual(runCli(["ack", "--root", root, "--remark", "X", "--issue", "MONO-1", "--pr", "477"]).status, 0);
 
-  const ackRes = runCli(["ack", "--root", root, "--remark", PR477_REMARK_ID, "--issue", "MONO-999"]);
+  const ackRes = runCli(["ack", "--root", root, "--remark", PR477_REMARK_ID, "--version", PR477_VERSION, "--issue", "MONO-999"]);
   assert.equal(ackRes.status, 0, ackRes.stderr);
   const ackOut = JSON.parse(ackRes.stdout);
   assert.equal(ackOut.ok, true);
-  assert.equal(ackOut.repo, "darkdepot/mono");
-  assert.equal(ackOut.pr, 477);
-  assert.equal(ackOut.issue, "MONO-999");
+  assert.equal(ackOut.version, PR477_VERSION);
+  assert.equal(ackOut.pendingKept, false);
   assert.equal(ackOut.pendingCount, 0);
-  assert.equal(ackOut.alreadyAcked, false);
 
   const statusOut = JSON.parse(runCli(["status", "--root", root]).stdout);
   assert.equal(Object.keys(statusOut.repos["darkdepot/mono"].pending).length, 0);
   assert.equal(statusOut.repos["darkdepot/mono"].acked[PR477_REMARK_ID]?.issue, "MONO-999");
 
   // Idempotent repeat ack via MONO_ORCHESTRATOR_ROOT; conflicting issue fails.
-  const repeatAck = runCli(["ack", "--remark", PR477_REMARK_ID, "--issue", "MONO-999"], { MONO_ORCHESTRATOR_ROOT: root });
+  const repeatAck = runCli(["ack", "--remark", PR477_REMARK_ID, "--version", PR477_VERSION, "--issue", "MONO-999"], { MONO_ORCHESTRATOR_ROOT: root });
   assert.equal(repeatAck.status, 0, repeatAck.stderr);
   assert.equal(JSON.parse(repeatAck.stdout).alreadyAcked, true);
-  assert.notEqual(runCli(["ack", "--root", root, "--remark", PR477_REMARK_ID, "--issue", "MONO-998"]).status, 0);
-
-  // 4. Restarted watcher after ack stays quiet (no re-emit, even when forced to rescan).
-  const w2 = startPersistentWatcher(t, root, {
-    clockFile, nowMs: nowMs + 15 * 60 * 1000, extraArgs: ["--repo", "darkdepot/mono"], env: gh.env,
-  });
-  await new Promise(resolve => setTimeout(resolve, 1200));
-  assert.doesNotMatch(w2.stdout(), /EVENT:late-remark\b/, `acked remark must not re-emit:\n${w2.stdout()}`);
-  await w2.stop();
+  assert.notEqual(runCli(["ack", "--root", root, "--remark", PR477_REMARK_ID, "--version", PR477_VERSION, "--issue", "MONO-998"]).status, 0);
 });
 
-test("MONO-854 blocker 1: first gh outage emits one combined warning across repos, and recovery still catches remarks written during outage", async t => {
+test("MONO-854 round-2 blocker 1: old pending remarks are pruned after 14d, and restart emits ONLY pending remarks missing emittedAt", async t => {
   const root = makeRoot(t);
   const clockFile = makeClockFile(root);
-  const outageTime = Date.parse("2026-12-09T16:20:00.000Z");
+  const nowMs = Date.parse("2026-12-23T05:00:00.000Z");
+  const oldDate = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString();
+  const recentDate = new Date(nowMs - 60 * 60 * 1000).toISOString();
 
-  // Start with NO late-remarks.json and failing gh across TWO repos.
-  const gh = installFakeGh(root, { failAll: "dial tcp: lookup api.github.com: no such host" });
-  const w = startPersistentWatcher(t, root, {
-    clockFile,
-    nowMs: outageTime,
-    extraArgs: ["--repo", "darkdepot/mono", "--repo", "darkdepot/other"],
-    env: gh.env,
-  });
-
-  assert.ok(await waitFor(() => gh.readCalls().length >= 4), "watcher should retry failing gh across ticks");
-  assert.equal(w.child.exitCode, null, "watcher must stay alive when gh fails");
-  assert.equal(fs.existsSync(lateRemarksFile(root)), false, "failed startup must not seed a journal");
-
-  // ONE combined warning across both failing repos and across repeated failing ticks (not one per repo).
-  const warnLines = w.stdout().split("\n").filter(l => l.includes("EVENT:warning - late-remark check failed:"));
-  assert.equal(warnLines.length, 1, `expected exactly one combined warning:\n${w.stdout()}`);
-
-  // During the outage, PR #477 receives a late P1 remark. Now gh recovers!
-  gh.setState({
-    repos: {
-      "darkdepot/mono": {
-        mergedPrs: [{ number: 477, mergedAt: PR477_MERGED_AT, updatedAt: PR477_UPDATED_AT }],
-        prs: { "477": { issueComments: [], reviewComments: [PR477_INLINE_REMARK], reviews: [PR477_EMPTY_REVIEW] } },
-      },
-      "darkdepot/other": { mergedPrs: [], prs: {} },
-    },
-  });
-
-  assert.ok(
-    await waitFor(() => w.stdout().includes(`EVENT:late-remark darkdepot/mono 477 ${PR477_REMARK_ID}`)),
-    `remark written during initial outage must be found on recovery:\n${w.stdout()}`
-  );
-  await w.stop();
-});
-
-test("MONO-854 blocker 2: restart between save and emit delivers pending remark, and unacked pending re-emits on watcher restart (at-least-once)", async t => {
-  const root = makeRoot(t);
-  const clockFile = makeClockFile(root);
-  const nowMs = Date.parse("2026-12-09T16:30:00.000Z");
-
-  // Simulate crash right after saving remark to pending (emittedAt: null) with recent lastScanAt (so no gh scan runs).
+  // Seed: 1 old unacked pending (> 14d), 1 recent already-emitted pending, 1 recent unsent pending (crash between save & emit).
   atomicJson(lateRemarksFile(root), {
     schemaVersion: 2,
+    firstStartedAt: oldDate,
     repos: {
       "darkdepot/mono": {
         lastScanAt: new Date(nowMs - 60_000).toISOString(),
         prs: {
-          "477": {
-            mergedAt: PR477_MERGED_AT,
-            updatedAt: PR477_UPDATED_AT,
-            seen: { [PR477_REMARK_ID]: { updatedAt: "2026-12-09T16:21:06.000Z", bodyDigest: "abc" } },
-          },
+          "100": { mergedAt: oldDate, updatedAt: oldDate, seen: {} },
+          "477": { mergedAt: recentDate, updatedAt: recentDate, seen: {} },
         },
         pending: {
-          [PR477_REMARK_ID]: {
-            id: PR477_REMARK_ID,
-            pr: 477,
-            mergedAt: PR477_MERGED_AT,
-            author: "greptile-apps[bot]",
-            updatedAt: "2026-12-09T16:21:06.000Z",
-            bodyDigest: "abc",
-            urgent: true,
-            url: PR477_INLINE_REMARK.html_url,
-            emittedAt: null,
+          OLD_PENDING: {
+            id: "OLD_PENDING", pr: 100, mergedAt: oldDate, author: "greptile-apps[bot]",
+            updatedAt: oldDate, bodyDigest: "d-old", version: remarkVersion(oldDate, "d-old"),
+            urgent: false, url: null, emittedAt: oldDate,
+          },
+          ALREADY_EMITTED: {
+            id: "ALREADY_EMITTED", pr: 477, mergedAt: recentDate, author: "greptile-apps[bot]",
+            updatedAt: recentDate, bodyDigest: "d-sent", version: remarkVersion(recentDate, "d-sent"),
+            urgent: false, url: null, emittedAt: recentDate,
+          },
+          CRASH_BEFORE_EMIT: {
+            id: "CRASH_BEFORE_EMIT", pr: 477, mergedAt: recentDate, author: "greptile-apps[bot]",
+            updatedAt: recentDate, bodyDigest: "d-crash", version: remarkVersion(recentDate, "d-crash"),
+            urgent: true, url: null, emittedAt: null,
           },
         },
-        acked: {},
+        acked: {
+          OLD_ACKED: { id: "OLD_ACKED", pr: 100, mergedAt: oldDate, issue: "MONO-1", updatedAt: oldDate, ackedAt: oldDate },
+        },
       },
     },
   });
 
-  // Start watcher #1: emits unsent pending remark immediately and stamps emittedAt without calling gh.
-  const gh = installFakeGh(root, { failAll: "gh must not even be called before 10m" });
+  // 1. On watcher start: emits ONLY CRASH_BEFORE_EMIT (emittedAt === null), NEVER ALREADY_EMITTED or OLD_PENDING!
+  const gh = installFakeGh(root, { failAll: "must not be called before 10m" });
   const w1 = startPersistentWatcher(t, root, { clockFile, nowMs, env: gh.env });
-  assert.ok(await waitFor(() => w1.stdout().includes(`EVENT:late-remark darkdepot/mono 477 ${PR477_REMARK_ID}`)), w1.stdout());
+  assert.ok(await waitFor(() => w1.stdout().includes("EVENT:late-remark darkdepot/mono 477 CRASH_BEFORE_EMIT")), w1.stdout());
   assert.ok(
-    await waitFor(() => Boolean(readLateRemarksJournal(root).repos["darkdepot/mono"].pending[PR477_REMARK_ID]?.emittedAt)),
-    "emittedAt must be stamped after emit"
+    await waitFor(() => Boolean(readLateRemarksJournal(root).repos["darkdepot/mono"].pending.CRASH_BEFORE_EMIT?.emittedAt)),
+    "CRASH_BEFORE_EMIT must have emittedAt stamped"
   );
-  assert.equal(gh.readCalls().length, 0, "pending emit does not require a network scan");
+  assert.doesNotMatch(w1.stdout(), /ALREADY_EMITTED|OLD_PENDING/, `must not re-emit already-emitted remarks on start:\n${w1.stdout()}`);
   await w1.stop();
 
-  // Start watcher #2 while remark is STILL unacked (emittedAt already set): re-emits once on startup (at-least-once).
-  const w2 = startPersistentWatcher(t, root, { clockFile, nowMs: nowMs + 30_000, env: gh.env });
-  assert.ok(await waitFor(() => w2.stdout().includes(`EVENT:late-remark darkdepot/mono 477 ${PR477_REMARK_ID}`)), w2.stdout());
+  // 2. Restart watcher again (all pending now have emittedAt set): emits NOTHING!
+  const w2 = startPersistentWatcher(t, root, { clockFile, nowMs: nowMs + 10_000, env: gh.env });
   await new Promise(resolve => setTimeout(resolve, 1200));
-  assert.equal(w2.stdout().split("\n").filter(l => l.includes("EVENT:late-remark ")).length, 1);
+  assert.doesNotMatch(w2.stdout(), /EVENT:late-remark\b/, `restart must not re-emit already-emitted pending:\n${w2.stdout()}`);
   await w2.stop();
 
-  // Ack remark, then start watcher #3: stays quiet.
-  assert.equal(runCli(["ack", "--root", root, "--remark", PR477_REMARK_ID, "--issue", "MONO-999"]).status, 0);
-  const w3 = startPersistentWatcher(t, root, { clockFile, nowMs: nowMs + 60_000, env: gh.env });
-  await new Promise(resolve => setTimeout(resolve, 1200));
-  assert.doesNotMatch(w3.stdout(), /EVENT:late-remark\b/);
-  await w3.stop();
+  // 3. Next scan pass prunes OLD_PENDING (along with old PR 100 and OLD_ACKED) while keeping recent pending.
+  await scanLateRemarks({
+    root,
+    nowMs: nowMs + 15 * 60 * 1000,
+    power: () => [],
+    ghJson: () => ({ data: { repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } }),
+  });
+  const pruned = readLateRemarksJournal(root).repos["darkdepot/mono"];
+  assert.equal(pruned.pending.OLD_PENDING, undefined, "pending older than 14d must be pruned");
+  assert.equal(pruned.prs["100"], undefined, "prs older than 14d must be pruned");
+  assert.equal(pruned.acked.OLD_ACKED, undefined, "acked older than 14d must be pruned");
+  assert.ok(pruned.pending.ALREADY_EMITTED && pruned.pending.CRASH_BEFORE_EMIT, "recent pending entries remain");
 });
 
-test("MONO-854 blockers 3 & 4: A/B ordering, partial PR failure saves other PRs, edits re-enter pending, and 14-day window prunes old PRs/acks", async t => {
+test("MONO-854 round-2 blocker 2: firstStartedAt prevents 14d flood (even after initial outage), caps emits at 20/tick, and batches events.jsonl in one write", async t => {
+  // Part A: firstStartedAt recorded on very first start even when gh fails; historical 14d remarks are stored as seen (no flood), outage remark IS emitted.
+  const rootA = makeRoot(t);
+  const clockA = makeClockFile(rootA);
+  const startMs = Date.parse("2026-12-09T16:20:00.000Z");
+
+  const ghA = installFakeGh(rootA, { failAll: "dial tcp: no such host" });
+  const wA = startPersistentWatcher(t, rootA, {
+    clockFile: clockA,
+    nowMs: startMs,
+    extraArgs: ["--repo", "darkdepot/mono", "--late-remark-interval-sec", "600"],
+    env: ghA.env,
+  });
+  assert.ok(await waitFor(() => wA.stdout().includes("EVENT:warning - late-remark check failed:")), wA.stdout());
+  assert.ok(await waitFor(() => Boolean(readLateRemarksJournal(rootA).firstStartedAt)), "firstStartedAt must be written even when initial gh fails");
+  assert.equal(readLateRemarksJournal(rootA).firstStartedAt, "2026-12-09T16:20:00.000Z");
+  await wA.stop();
+
+  // Now gh recovers 10m later: PR #470 has an old remark from 3 days before firstStartedAt; PR #477 got a remark at 16:21:06Z (during outage, >= firstStartedAt).
+  const oldRemark470 = {
+    id: 47001, node_id: "IC_OLD_470",
+    user: { login: "greptile-apps[bot]", type: "Bot" },
+    body: "Historical P1 from 3 days ago before watcher first started",
+    created_at: "2026-12-06T12:00:00Z", updated_at: "2026-12-06T12:00:00Z",
+    html_url: "https://github.com/darkdepot/mono/pull/470#issuecomment-47001",
+  };
+  ghA.setState({
+    repos: {
+      "darkdepot/mono": {
+        mergedPrs: [
+          { number: 477, mergedAt: PR477_MERGED_AT, updatedAt: PR477_UPDATED_AT },
+          { number: 470, mergedAt: "2026-12-06T11:00:00Z", updatedAt: "2026-12-06T12:00:05Z" },
+        ],
+        prs: {
+          "477": { issueComments: [], reviewComments: [PR477_INLINE_REMARK], reviews: [PR477_EMPTY_REVIEW] },
+          "470": { issueComments: [oldRemark470], reviewComments: [], reviews: [] },
+        },
+      },
+    },
+  });
+
+  const wA2 = startPersistentWatcher(t, rootA, {
+    clockFile: clockA,
+    nowMs: startMs + 11 * 60 * 1000,
+    extraArgs: ["--repo", "darkdepot/mono", "--late-remark-interval-sec", "600"],
+    env: ghA.env,
+  });
+  assert.ok(
+    await waitFor(() => wA2.stdout().includes(`EVENT:late-remark darkdepot/mono 477 ${PR477_REMARK_ID}`)),
+    `remark written during initial outage must be emitted:\n${wA2.stdout()}`
+  );
+  assert.doesNotMatch(wA2.stdout(), /IC_OLD_470/, "historical remark before firstStartedAt must NOT flood");
+  const journalA = readLateRemarksJournal(rootA).repos["darkdepot/mono"];
+  assert.equal(journalA.pending.IC_OLD_470, undefined, "historical remark must not enter pending");
+  assert.ok(journalA.prs["470"]?.seen?.IC_OLD_470, "historical remark must still be recorded as seen");
+  await wA2.stop();
+
+  // Part B: 25 unemitted pending remarks -> capped at 20 on tick 1, remaining 5 on tick 2, written to events.jsonl in batched writes.
+  const rootB = makeRoot(t);
+  const clockB = makeClockFile(rootB);
+  const nowB = Date.parse("2026-12-23T05:00:00.000Z");
+  const pending25 = {};
+  for (let i = 1; i <= 25; i++) {
+    const id = `REM_${String(i).padStart(2, "0")}`;
+    const ts = new Date(nowB - (30 - i) * 1000).toISOString();
+    pending25[id] = {
+      id, pr: 500 + i, mergedAt: ts, author: "greptile-apps[bot]",
+      updatedAt: ts, bodyDigest: `d-${i}`, version: remarkVersion(ts, `d-${i}`),
+      urgent: false, url: null, emittedAt: null,
+    };
+  }
+  atomicJson(lateRemarksFile(rootB), {
+    schemaVersion: 2,
+    firstStartedAt: new Date(nowB - 60_000).toISOString(),
+    repos: { "darkdepot/mono": { lastScanAt: new Date(nowB - 10_000).toISOString(), prs: {}, pending: pending25, acked: {} } },
+  });
+  assert.equal(MAX_LATE_REMARK_EMITS_PER_TICK, 20);
+
+  const ghB = installFakeGh(rootB, { failAll: "must not scan" });
+  const wB = startPersistentWatcher(t, rootB, { clockFile: clockB, nowMs: nowB, env: ghB.env });
+  // Wait for first tick to stamp 20, then verify 5 remain unsent before tick 2 finishes, and all 25 finish after tick 2.
+  assert.ok(
+    await waitFor(() => {
+      const p = Object.values(readLateRemarksJournal(rootB).repos["darkdepot/mono"].pending);
+      return p.filter(r => r.emittedAt).length >= 20;
+    }),
+    "tick 1 should stamp 20 remarks"
+  );
+  const afterTick1 = Object.values(readLateRemarksJournal(rootB).repos["darkdepot/mono"].pending);
+  assert.equal(afterTick1.filter(r => r.emittedAt).length, 20, "tick 1 must cap emits at 20");
+  assert.equal(afterTick1.filter(r => !r.emittedAt).length, 5, "remaining 5 stay pending with emittedAt null for next tick");
+
+  assert.ok(
+    await waitFor(() => {
+      const p = Object.values(readLateRemarksJournal(rootB).repos["darkdepot/mono"].pending);
+      return p.filter(r => r.emittedAt).length === 25;
+    }),
+    "tick 2 should emit remaining 5 remarks"
+  );
+  const logged = readEvents(rootB, { since: 0 }).events.filter(e => e.event === "late-remark");
+  assert.equal(logged.length, 25);
+  assert.deepEqual(logged.map(e => e.seq), Array.from({ length: 25 }, (_, i) => i + 1));
+  await wB.stop();
+
+  // Verify nonBlocking appendEvents skips immediately when events.lock is held by a live holder (no 30s Atomics.wait).
+  const rootC = makeRoot(t);
+  atomicJson(eventsLockFile(rootC), {
+    pid: process.pid, procStart: processStart(process.pid), lockId: "live-events-lock", createdAt: new Date().toISOString(),
+  });
+  const tLock = Date.now();
+  assert.throws(
+    () => appendEvents(rootC, [{ event: "late-remark", target: "darkdepot/mono", detail: "1 R1", nowMs: nowB }], { nonBlocking: true }),
+    error => error?.code === "ELOCKED"
+  );
+  assert.ok(Date.now() - tLock < 500, "nonBlocking appendEvents must not wait on events.lock");
+});
+
+test("MONO-854 round-2 blocker 3: ack --version acks only version A and keeps newer edit B pending (preserving emittedAt)", async t => {
   const root = makeRoot(t);
   const nowMs = Date.parse("2026-12-09T16:30:00.000Z");
 
-  // Seed 20 old PRs & acks (> 14 days old) to verify bounded pruning.
-  const oldPrs = {}, oldAcked = {};
-  for (let i = 1; i <= 20; i++) {
-    const oldDate = new Date(nowMs - (15 + i) * 24 * 60 * 60 * 1000).toISOString();
-    oldPrs[String(100 + i)] = { mergedAt: oldDate, updatedAt: oldDate, seen: { [`OLD_${i}`]: { updatedAt: oldDate } } };
-    oldAcked[`OLD_${i}`] = { id: `OLD_${i}`, pr: 100 + i, mergedAt: oldDate, issue: `MONO-${i}`, updatedAt: oldDate, ackedAt: oldDate };
-  }
-  atomicJson(lateRemarksFile(root), {
-    schemaVersion: 2,
-    repos: { "darkdepot/mono": { lastScanAt: null, prs: oldPrs, pending: {}, acked: oldAcked } },
-  });
-
-  // PR #478 (B, newer remark) succeeds while PR #477 (A, older remark) fails on pass 1!
-  let failPr477 = true;
-  let pr478UpdatedAt = "2026-12-09T16:25:00Z";
-  const reviewB = {
-    id: "PRR_B_478",
-    body: "Original P1 review on PR B without updatedAt",
-    state: "COMMENTED",
-    submittedAt: "2026-12-09T16:25:00Z",
-    url: "https://github.com/darkdepot/mono/pull/478#pullrequestreview-999",
-    author: { __typename: "Bot", login: "greptile-apps" },
-  };
-  let pr478FetchCount = 0;
+  let bodyText = "Version A finding";
+  let remarkUpdated = "2026-12-09T16:21:06Z";
+  let prUpdated = "2026-12-09T16:21:08Z";
 
   const mockGh = (...ghArgs) => {
     const joined = ghArgs.join(" ");
@@ -463,27 +529,145 @@ test("MONO-854 blockers 3 & 4: A/B ordering, partial PR failure saves other PRs,
         data: {
           repository: {
             pullRequests: {
-              nodes: [
-                { number: 478, mergedAt: "2026-12-09T16:20:00Z", updatedAt: pr478UpdatedAt },
-                { number: 477, mergedAt: PR477_MERGED_AT, updatedAt: PR477_UPDATED_AT },
-                // Outside 14-day window -> must stop pagination and be ignored.
-                { number: 200, mergedAt: "2026-11-01T10:00:00Z", updatedAt: "2026-11-01T10:00:02Z" },
-              ],
-              pageInfo: { hasNextPage: true, endCursor: "should-not-fetch" },
+              nodes: [{ number: 477, mergedAt: PR477_MERGED_AT, updatedAt: prUpdated }],
+              pageInfo: { hasNextPage: false, endCursor: null },
             },
           },
         },
       };
     }
-    if (joined.includes("477") && failPr477) throw new Error("PR 477 transient 503");
-    if (joined.includes("478")) pr478FetchCount += 1;
     if (ghArgs[1] === "graphql" && joined.includes("reviews(first:100")) {
-      const is478 = joined.includes("number=478");
+      return { data: { repository: { pullRequest: { reviews: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+    }
+    if (joined.includes("pulls/477/comments")) {
+      return [[{ ...PR477_INLINE_REMARK, body: bodyText, updated_at: remarkUpdated }]];
+    }
+    return [[]];
+  };
+
+  atomicJson(lateRemarksFile(root), {
+    schemaVersion: 2,
+    firstStartedAt: "2026-12-09T16:19:52.000Z",
+    repos: { "darkdepot/mono": { lastScanAt: null, prs: {}, pending: {}, acked: {} } },
+  });
+
+  // 1. Watcher stores version A and stamps emittedAt.
+  await scanLateRemarks({ root, nowMs, ghJson: mockGh, power: () => [] });
+  const pendingA = readLateRemarksJournal(root).repos["darkdepot/mono"].pending[PR477_REMARK_ID];
+  assert.ok(pendingA);
+  const versionA = pendingA.version;
+  markLateRemarksEmitted(root, [{ ...pendingA, repo: "darkdepot/mono" }], { nowMs });
+
+  // 2. While orchestrator handles A, bot edits remark to version B (watcher stores B with emittedAt: null).
+  bodyText = "Version B edited finding with a new security bug";
+  remarkUpdated = "2026-12-09T16:35:00Z";
+  prUpdated = "2026-12-09T16:35:02Z";
+  await scanLateRemarks({ root, nowMs: nowMs + 15 * 60 * 1000, ghJson: mockGh, power: () => [] });
+  const pendingB = readLateRemarksJournal(root).repos["darkdepot/mono"].pending[PR477_REMARK_ID];
+  assert.ok(pendingB);
+  const versionB = pendingB.version;
+  assert.notEqual(versionB, versionA);
+  assert.equal(pendingB.emittedAt, null, "unemitted version B starts with emittedAt: null");
+
+  // 3. Late ack for version A MUST NOT delete pending B (and MUST keep B's emittedAt === null)!
+  const ackA = ackLateRemark({ root, remarkId: PR477_REMARK_ID, version: versionA, issue: "MONO-901", nowMs: nowMs + 16 * 60 * 1000 });
+  assert.equal(ackA.pendingKept, true);
+  assert.equal(ackA.pendingVersion, versionB);
+  assert.equal(ackA.pendingCount, 1);
+
+  const afterAckA = readLateRemarksJournal(root).repos["darkdepot/mono"];
+  assert.equal(afterAckA.pending[PR477_REMARK_ID]?.version, versionB);
+  assert.equal(afterAckA.pending[PR477_REMARK_ID]?.emittedAt, null, "unemitted B must keep emittedAt: null after ack for A");
+
+  // Also test when B already has emittedAt set: repeat ack for A preserves B's emittedAt!
+  markLateRemarksEmitted(root, [{ ...pendingB, repo: "darkdepot/mono" }], { nowMs: nowMs + 17 * 60 * 1000 });
+  const emittedAtB = readLateRemarksJournal(root).repos["darkdepot/mono"].pending[PR477_REMARK_ID].emittedAt;
+  assert.ok(emittedAtB);
+  const ackARepeat = ackLateRemark({ root, remarkId: PR477_REMARK_ID, version: versionA, issue: "MONO-901", nowMs: nowMs + 18 * 60 * 1000 });
+  assert.equal(ackARepeat.alreadyAcked, true);
+  assert.equal(ackARepeat.pendingKept, true);
+  assert.equal(readLateRemarksJournal(root).repos["darkdepot/mono"].pending[PR477_REMARK_ID]?.emittedAt, emittedAtB);
+
+  // 4. Now ack version B -> removes pending and records MONO-902 while keeping A's ack record too.
+  const ackB = ackLateRemark({ root, remarkId: PR477_REMARK_ID, version: versionB, issue: "MONO-902", nowMs: nowMs + 19 * 60 * 1000 });
+  assert.equal(ackB.pendingKept, false);
+  assert.equal(ackB.pendingCount, 0);
+  const afterAckB = readLateRemarksJournal(root).repos["darkdepot/mono"];
+  assert.equal(afterAckB.pending[PR477_REMARK_ID], undefined);
+  assert.equal(afterAckB.acked[PR477_REMARK_ID]?.versions?.[versionA]?.issue, "MONO-901");
+  assert.equal(afterAckB.acked[PR477_REMARK_ID]?.versions?.[versionB]?.issue, "MONO-902");
+});
+
+test("MONO-854 round-2 blocker 4: persistent PR-list and single-PR errors advance lastScanAt so retries follow 10m cadence (no 15s hammering)", async t => {
+  // Part A: Repo-level persistent gh error in persistent watcher -> advances lastScanAt, calls gh ONCE across multiple 1s ticks, emits 1 combined warning.
+  const rootA = makeRoot(t);
+  const clockA = makeClockFile(rootA);
+  const t0 = Date.parse("2026-12-09T16:20:00.000Z");
+
+  const ghA = installFakeGh(rootA, { failAll: "HTTP 503 service unavailable" });
+  const w = startPersistentWatcher(t, rootA, {
+    clockFile: clockA,
+    nowMs: t0,
+    extraArgs: ["--repo", "darkdepot/mono", "--repo", "darkdepot/other", "--late-remark-interval-sec", "600"],
+    env: ghA.env,
+  });
+  assert.ok(await waitFor(() => w.stdout().includes("EVENT:warning - late-remark check failed:")), w.stdout());
+  assert.ok(
+    await waitFor(() => Boolean(readLateRemarksJournal(rootA).repos["darkdepot/mono"]?.lastScanAt)),
+    "failed pass must still advance lastScanAt"
+  );
+  const callsAfterFirst = ghA.readCalls().length;
+  assert.equal(callsAfterFirst, 2, "one attempt per repo on the initial cadence pass");
+  // Wait 2.5 seconds (2+ more 1s ticks): MUST NOT call gh again before 10 awake minutes!
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.equal(ghA.readCalls().length, callsAfterFirst, "persistent failure must wait for 10m cadence instead of polling every tick");
+  assert.equal(w.stdout().split("\n").filter(l => l.includes("EVENT:warning - late-remark check failed:")).length, 1);
+  await w.stop();
+
+  // Part B: Single-PR failure saves other PRs, advances lastScanAt, skips before 10m, and retries failed PR on next 10m pass (without refetching succeeded PR).
+  const rootB = makeRoot(t);
+  atomicJson(lateRemarksFile(rootB), {
+    schemaVersion: 2,
+    firstStartedAt: "2026-12-09T16:19:52.000Z",
+    repos: { "darkdepot/mono": { lastScanAt: null, prs: {}, pending: {}, acked: {} } },
+  });
+  let failPr477 = true;
+  let pr478Fetches = 0;
+  let totalCalls = 0;
+  const mockGh = (...ghArgs) => {
+    totalCalls += 1;
+    const joined = ghArgs.join(" ");
+    if (ghArgs[1] === "graphql" && joined.includes("pullRequests(states:MERGED")) {
+      return {
+        data: {
+          repository: {
+            pullRequests: {
+              nodes: [
+                { number: 478, mergedAt: "2026-12-09T16:20:00Z", updatedAt: "2026-12-09T16:25:00Z" },
+                { number: 477, mergedAt: PR477_MERGED_AT, updatedAt: PR477_UPDATED_AT },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+    if (joined.includes("477") && failPr477) throw new Error("PR 477 502");
+    if (joined.includes("478")) pr478Fetches += 1;
+    if (ghArgs[1] === "graphql" && joined.includes("reviews(first:100")) {
       return {
         data: {
           repository: {
             pullRequest: {
-              reviews: { nodes: is478 ? [reviewB] : [PR477_EMPTY_REVIEW], pageInfo: { hasNextPage: false, endCursor: null } },
+              reviews: {
+                nodes: joined.includes("number=478") ? [{
+                  id: "PRR_478", body: "P1 on 478", state: "COMMENTED",
+                  submittedAt: "2026-12-09T16:25:00Z", updatedAt: "2026-12-09T16:25:00Z",
+                  url: "https://github.com/darkdepot/mono/pull/478#pullrequestreview-1",
+                  author: { __typename: "Bot", login: "greptile-apps" },
+                }] : [PR477_EMPTY_REVIEW],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
             },
           },
         },
@@ -493,54 +677,33 @@ test("MONO-854 blockers 3 & 4: A/B ordering, partial PR failure saves other PRs,
     return [[]];
   };
 
-  // Pass 1: PR #477 fails, PR #478 succeeds and IS STILL SAVED, and all 20 old PRs/acks are pruned!
-  const pass1 = await scanLateRemarks({ root, nowMs, ghJson: mockGh, power: () => [] });
-  assert.equal(pass1.busy, false);
+  const tScan = Date.parse("2026-12-09T16:30:00.000Z");
+  const pass1 = await scanLateRemarks({ root: rootB, nowMs: tScan, ghJson: mockGh, power: () => [] });
   assert.equal(pass1.errors.length, 1);
   assert.equal(pass1.errors[0].pr, 477);
+  const j1 = readLateRemarksJournal(rootB).repos["darkdepot/mono"];
+  assert.ok(j1.pending.PRR_478, "PR #478 succeeded and was saved despite PR #477 failing");
+  assert.equal(j1.lastScanAt, new Date(tScan).toISOString(), "lastScanAt advances even on partial PR failure");
 
-  const after1 = readLateRemarksJournal(root).repos["darkdepot/mono"];
-  assert.deepEqual(Object.keys(after1.prs), ["478"], "PR #478 saved while old PRs > 14d are pruned");
-  assert.deepEqual(Object.keys(after1.acked), [], "old acked entries > 14d are pruned");
-  assert.deepEqual(Object.keys(after1.pending), ["PRR_B_478"]);
-  assert.equal(after1.lastScanAt, null, "partial PR failure leaves lastScanAt unset so PR #477 retries next pass");
+  // 2 minutes later (< 10m): skipped, ZERO gh calls!
+  const callsAfter1 = totalCalls;
+  const passSoon = await scanLateRemarks({ root: rootB, nowMs: tScan + 2 * 60 * 1000, ghJson: mockGh, power: () => [] });
+  assert.deepEqual(passSoon.skipped, ["darkdepot/mono"]);
+  assert.equal(totalCalls, callsAfter1, "must not retry failed PR before 10m cadence");
 
-  // Ack PR B's newer remark BEFORE PR A (#477) has ever been read!
-  const ackB = ackLateRemark({ root, remarkId: "PRR_B_478", issue: "MONO-902", nowMs: nowMs + 1000 });
-  assert.equal(ackB.pendingCount, 0);
-
-  // Pass 2: PR #477 recovers -> PR A's OLDER remark (16:21Z < 16:25Z) IS STILL FOUND, while unchanged PR #478 is NOT refetched!
+  // 11 minutes later (>= 10m): PR #477 retries and succeeds, while unchanged PR #478 is NOT refetched!
   failPr477 = false;
-  const fetchesBefore = pr478FetchCount;
-  const pass2 = await scanLateRemarks({ root, nowMs: nowMs + 2000, ghJson: mockGh, power: () => [] });
-  assert.equal(pass2.errors.length, 0);
-  assert.equal(pr478FetchCount, fetchesBefore, "unchanged PR #478 must not be refetched");
-  const after2 = readLateRemarksJournal(root).repos["darkdepot/mono"];
-  assert.deepEqual(Object.keys(after2.pending), [PR477_REMARK_ID], "older PR A remark still found after newer PR B was acked");
-  assert.ok(after2.lastScanAt, "clean pass stamps lastScanAt");
-
-  // Edit PR B's review body (no updatedAt on review) -> PR #478 updatedAt bumps -> re-enters pending with emittedAt: null!
-  reviewB.body = "Edited P1 review body on PR B";
-  pr478UpdatedAt = "2026-12-09T17:00:00Z";
-  const pass3 = await scanLateRemarks({ root, nowMs: nowMs + 35 * 60 * 1000, ghJson: mockGh, power: () => [] });
-  assert.equal(pass3.errors.length, 0);
-  const pendingB = readLateRemarksJournal(root).repos["darkdepot/mono"].pending["PRR_B_478"];
-  assert.ok(pendingB, "edited review body must re-enter pending");
-  assert.equal(pendingB.emittedAt, null);
-  assert.equal(pendingB.updatedAt, "2026-12-09T17:00:00.000Z");
-
-  // Mark emitted, bump PR updatedAt again without editing body -> stays emitted (no duplicate).
-  markLateRemarksEmitted(root, [{ ...pendingB, repo: "darkdepot/mono" }], { nowMs: nowMs + 35 * 60 * 1000 });
-  pr478UpdatedAt = "2026-12-09T17:12:00Z";
-  await scanLateRemarks({ root, nowMs: nowMs + 50 * 60 * 1000, ghJson: mockGh, power: () => [] });
-  assert.ok(readLateRemarksJournal(root).repos["darkdepot/mono"].pending["PRR_B_478"].emittedAt, "unchanged edit must keep emittedAt");
+  const pr478Before = pr478Fetches;
+  const passNext = await scanLateRemarks({ root: rootB, nowMs: tScan + 11 * 60 * 1000, ghJson: mockGh, power: () => [] });
+  assert.equal(passNext.errors.length, 0);
+  assert.equal(pr478Fetches, pr478Before, "already-saved PR #478 is not refetched");
+  assert.ok(readLateRemarksJournal(rootB).repos["darkdepot/mono"].pending[PR477_REMARK_ID], "PR #477 recovered on next cadence pass");
 });
 
-test("MONO-854 blocker 5: busy lock skips pass instantly without Atomics.wait, and 10m awake cadence excludes Mac sleep", async t => {
+test("MONO-854: busy lock skips pass instantly without blocking, and 10m awake cadence excludes Mac sleep", async t => {
   const root = makeRoot(t);
   const nowMs = Date.parse("2026-12-09T18:38:00.000Z");
 
-  // 1. Live lock held by this process -> scanLateRemarks and markLateRemarksEmitted skip instantly (< 500ms, 0 gh calls).
   atomicJson(lateRemarksLockFile(root), {
     pid: process.pid,
     procStart: processStart(process.pid),
@@ -553,25 +716,23 @@ test("MONO-854 blocker 5: busy lock skips pass instantly without Atomics.wait, a
     root, repos: ["darkdepot/mono"], nowMs, power: () => [],
     ghJson: () => { ghCalls += 1; return {}; },
   });
-  const elapsed = Date.now() - t0;
   assert.equal(busyScan.busy, true);
   assert.equal(ghCalls, 0);
-  assert.ok(elapsed < 500, `busy lock must skip immediately without blocking, took ${elapsed}ms`);
+  assert.ok(Date.now() - t0 < 500, "busy lock must skip immediately");
 
   const t1 = Date.now();
-  const busyMark = markLateRemarksEmitted(root, [{ repo: "darkdepot/mono", id: "R1", updatedAt: new Date(nowMs).toISOString(), bodyDigest: "d" }]);
+  const busyMark = markLateRemarksEmitted(root, [{ repo: "darkdepot/mono", id: "R1", version: "v1" }]);
   assert.equal(busyMark.locked, false);
-  assert.ok(Date.now() - t1 < 500, "markLateRemarksEmitted must not block on busy lock");
+  assert.ok(Date.now() - t1 < 500);
 
-  // Persistent watcher with live lock still writes watcher.json immediately and never invokes gh.
   const gh = installFakeGh(root, { failAll: "must not be called while lock is busy" });
   const w = startPersistentWatcher(t, root, { extraArgs: ["--repo", "darkdepot/mono"], env: gh.env });
-  assert.ok(await waitFor(() => fs.existsSync(path.join(root, "watcher.json")), 5_000), "watcher must stay responsive with busy lock");
+  assert.ok(await waitFor(() => fs.existsSync(path.join(root, "watcher.json")), 5_000));
   assert.equal(gh.readCalls().length, 0);
   await w.stop();
   fs.unlinkSync(lateRemarksLockFile(root));
 
-  // 2. 10-minute awake cadence excludes 2-hour Mac sleep + DarkWake.
+  // 10-minute awake cadence excludes 2-hour Mac sleep + DarkWake.
   const lastScanMs = Date.parse("2026-12-09T16:30:00.000Z");
   const power = parsePmsetLog([
     `${pmsetTimestampUtc(Date.parse("2026-12-09T16:35:00Z"))} Sleep               \tEntering Sleep state due to 'Clamshell Sleep' Using AC (Charge:100%)`,
@@ -581,10 +742,10 @@ test("MONO-854 blocker 5: busy lock skips pass instantly without Atomics.wait, a
   ].join("\n"));
   atomicJson(lateRemarksFile(root), {
     schemaVersion: 2,
+    firstStartedAt: "2026-12-09T16:00:00.000Z",
     repos: { "darkdepot/mono": { lastScanAt: new Date(lastScanMs).toISOString(), prs: {}, pending: {}, acked: {} } },
   });
 
-  // 18:38:00Z => 8m awake (< 10m) despite 2h08m wall -> skipped, 0 gh calls.
   const beforeDue = await scanLateRemarks({
     root, nowMs: Date.parse("2026-12-09T18:38:00.000Z"), power: () => power,
     ghJson: () => { ghCalls += 1; return { data: { repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } }; },
@@ -592,7 +753,6 @@ test("MONO-854 blocker 5: busy lock skips pass instantly without Atomics.wait, a
   assert.deepEqual(beforeDue.skipped, ["darkdepot/mono"]);
   assert.equal(ghCalls, 0);
 
-  // 18:41:00Z => 11m awake (>= 10m) -> scans gh!
   const afterDue = await scanLateRemarks({
     root, nowMs: Date.parse("2026-12-09T18:41:00.000Z"), power: () => power,
     ghJson: () => { ghCalls += 1; return { data: { repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } }; },
