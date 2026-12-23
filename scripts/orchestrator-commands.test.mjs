@@ -199,6 +199,7 @@ async function reviewSmallFixFixture(root, scratch, { blocker = false } = {}) {
     const [, mergeKey, , dangerCase = null] = row;
     if (mergeKey !== item.title) item.mergeKey = mergeKey;
     if (dangerCase) item.dangerCase = dangerCase;
+    if (item.title === "unknown-danger") item.dangerMaximum = null;
     if (item.title === "closed") { item.status = "closed"; item.outcome = "rejected"; item.closed = true; }
     if (item.title === "rejected") { item.status = "rejected"; item.outcome = "rejected"; }
   }
