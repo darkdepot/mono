@@ -18,7 +18,7 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Предприменённые файлы
 
-Файлы предприменения (`git show <sha>`) оставляй как пришли. При расхождении: `blocked` с байтами замены; владелец артефакта (`mono:handoff` / `mono:issue`) чинит и делает новый диспатч, не возобновление.
+На старте сверь файлы (`git show <sha>` из базового или предприменённого коммита) с путями, хешами задания и манифестом задачи; оставляй их как пришли. При расхождении: `blocked` с точными байтами замены; владелец артефакта (`mono:handoff` / `mono:issue`) чинит и делает новый диспатч, не возобновление.
 
 ## Прямой старт
 
@@ -26,7 +26,7 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Песочница и сеть
 
-Сеть включена; на запись открыты рабочая копия, каталог Git и `<root>/reports` (скопируй в `capsule.writable_roots`). До первого запроса круга ревью не делай `push` и PR; черновик и пуши идут через `scripts/ship-pr.mjs open|push` после проверки секретов. При отказе записи в `<root>/reports` пиши тот же незакоммиченный JSON в `<worktree>/.orchestrator/`.
+Сеть включена; на запись открыты рабочая копия, каталог Git и `<root>/reports` (скопируй абсолютными путями в `capsule.writable_roots`). До подготовки первого круга ревью не делай `push` и PR. После проверки секретов и коммита открой или обнови черновик через `scripts/ship-pr.mjs open|push`, затем отправь первый запрос круга. При отказе записи в `<root>/reports` пиши тот же незакоммиченный JSON в `<worktree>/.orchestrator/`.
 
 ## Проба PR в Claude
 
@@ -34,26 +34,30 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Контекстный шов
 
-До проверок цикла зафиксируй снимок задачи, маркер, конфиг, метку, согласие и отпечаток (не угадывай путь и оракул). Для `issue-only` требуется `approval_status=approved-fresh` и совпадение отпечатков. Старт проекта требует `by=owner` («Согласие наперёд:» тоже годится) либо делегированный `by=orchestrator` с причиной по `PC-016`/`PC-019` (не «до Handoff»); одни документы старт не дают.
+До проверок цикла зафиксируй снимок задачи, маркер, конфиг, метку, согласие и отпечаток (не угадывай путь и оракул). Для `issue-only` требуется `approval_status=approved-fresh`, совпадение отпечатков, владельца, допустимый риск и оракул; без документов проекта. Первый старт `issue-only` допускается из `triage`, `backlog` или `unstarted`. При продолжении и обратном чтении нужен настроенный `started`. Завершённую или отменённую задачу не запускай.
+
+Старт проекта: согласие на идею (`mono-idea: approved`, `consent=start` или прежнее) через `mono-package: start ... by=idea` (либо прямое согласие идеи для короткого пакета), а также `by=owner`, `by=orchestrator` с причиной или `mono-forward: granted` («Согласие наперёд:»). Устаревшая или `legacy-migrate` идея требует нового согласия владельца; одни документы старт не дают ([PC-016/PC-019](contracts/project.md)).
 
 ## Записи в Linear
 
-Исполнитель единственный пишет свою задачу в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением (`RetrieveEntities` с `selectByType.Issue.{identifier,url,status,comments}`). Оркестратор пишет старые старты, «Изменение задачи», «Живой прогон: …» и подтверждения QA. Сразу после старта сделай одно чтение Linear (сбой -> `blocked`); перед записью проверь существующее, пиши только недостающее, комментарий реализации бери дословно из `delivery-state.mjs comment --report <файл>`, при парковке оставь комментарий. Машинный блок ставь в `>>> **Для агента**` внизу; маркеры читай из последнего комментария с маркером.
+Исполнитель единственный пишет свою задачу в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением (`RetrieveEntities` с `selectByType.Issue.{identifier,url,status,comments}`). Продолжай только при совпадении обратного чтения с записью, иначе `write-unconfirmed`. Оркестратор пишет старые старты, «Изменение задачи», «Живой прогон: …» и подтверждения QA. Сразу после старта сделай одно чтение Linear (сбой -> `blocked`); перед записью проверь существующее, пиши только недостающее, комментарий реализации бери дословно из `delivery-state.mjs comment --report <файл>`, при парковке оставь комментарий. Машинный блок ставь в `>>> **Для агента**` внизу; маркеры читай из последнего комментария с маркером.
 
 ## Отчёты доставки и капсула
 
-Фазовые отчёты (`code|preflight|ship`) пиши через `delivery-state.mjs` в `reports/<ISSUE-KEY>-phase-<phase>.json` (или `.orchestrator/`) с растущим `sequence`, `kind: "phase"`, `head`, `phase_result` и совпадающей `capsule`. При возобновлении сохраняй сделанное и чужие правки без `git reset` и повтора записей; по «Изменению задачи» поправь и запроси круг.
+Фазовые отчёты (`code|preflight|ship`) пиши через `delivery-state.mjs` в `reports/<ISSUE-KEY>-phase-<phase>.json` (или `.orchestrator/`, не оба) с растущим `sequence` (>= 1), `kind: "phase"`, `head` (40 hex), `phase_result` (`implemented-needs-preflight`|`blocked`|`scope-drift-needs-handoff`|`needs-human`|`in-progress`) и совпадающей `capsule` (`phase`, `head`, `decisions: []`, непустые абсолютные `writable_roots`). `linear_mutations_pending` и `capsule.open_queue` всегда пустые `[]` (очереди записей больше нет), старые поля `review_dispositions`, `behaviour_matrices`, `checkpoint`, `progress_claim` запрещены. При возобновлении сохраняй сделанное и чужие правки без `git reset` и повтора записей; по «Изменению задачи» поправь и запроси круг. Принятый дрейф синхронизируй до `ready`, задачу переводи в `In Review` после `ready`.
 
 `evidenceRoot` (`~/.mono-agent-workflow/evidence/<product>/`) вне прав записи исполнителя: коллектор запускает `collect:true`, исполнитель `collect:false`. При коде 2 запиши `{"issue","attempt","request":<publishRequest>}` в `reports/<ISSUE-KEY>-round-a<N>.json` (`preflight-collect:<head>:<n>`) и один раз запусти на переднем плане `delivery-state.mjs wait-round --request <файл>` (так же одиночно `ship-pr.mjs ready`: Codex с пустым stdin и 30m, Claude чистым Bash, agy ждёт уведомления; таймаут `evidenceLimitSec+waitSec` или смерть коллектора >60 с). Затем подтверди `collect:false`. Прогоняй проверку сам, если нет `hostVerification`/`ciVerification` (при одном `ciVerification` передавай `workerVerification` только после отказа по `fallback`). На Ship `gate.mjs ship` идёт одним проходом; до Ship и автослияния подтверди квитанцию ревью на точном `head`.
 
 ## Доказательства на выходе из реализации
 
-Любой выход из реализации включает `criteria`, `summary` (2–3 строки про продукт), `not_built`, `not_verified`, `phase_result`. После допуска `capture-criteria` замораживает «Готово, когда:» в `reports/<KEY>-criteria-a<N>.json` (порядок и текст неизменны). Для каждого пункта: `done`, `outcome` (`confirmed`|`unverified`|`broken`), `proof`, `result`, `head` (40 hex), `worktree_fingerprint` (64 hex от `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree> --delivery-root <delivery-root>`).
+Любой выход из реализации включает `criteria`, `summary` (2–3 строки про продукт), `not_built`, `not_verified`, `phase_result`. После допуска `capture-criteria` замораживает «Готово, когда:» в `<root>/reports/<KEY>-criteria-a<N>.json` (автономно в незакоммиченный `.orchestrator/`, порядок и текст неизменны). Для каждого пункта: `done` (boolean), `outcome` (`confirmed`|`unverified`|`broken`), `proof`, `result`, `head` (40 hex), `worktree_fingerprint` (64 hex от `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree> --delivery-root <delivery-root>`). Для `confirmed` обязательны `done: true` и `item.head === report.head`.
 
-- `not_verified`: запись `[{what, why, risk}]` на каждый `unverified` (`broken` никогда не `unverified`). Экран без браузера: «экран в браузере не проверен»; при `screenCheck` в `why` пиши «сверка экранов на хосте».
+- `not_built: [{what, reason}]`.
+- `not_verified: [{what, why, risk}]`: для каждого `unverified` поле `what` дословно равно `criterion`. Реализовано без проверки: `done: true`, не закончено: `done: false`; `broken` никогда не `unverified`. Экран без браузера: «экран в браузере не проверен»; при `screenCheck` в `why` пиши «сверка экранов на хосте» (подтверждается только отчётом хоста на том же `head`).
 - Текстовая мелочь без смены поведения: 3 строки `summary` с дословным «поведение не меняется», причиной и границей проверки.
-- `environment_problems`: однострочные `{what, impact, workaround}` (не меняют вердикт).
-- `implemented-needs-preflight`: все `done: true` и нет `broken`; иначе `blocked`. Пустой `criteria` допустим только при `pre_capture_stop` (`capture-refused`/`start-refused`); критерии не выдумывай.
+- `environment_problems`: однострочные непустые `{what, impact, workaround}` (выводятся как «Среда: что случилось; чем мешало; как обошли»; битые записи предупреждают и не меняют вердикт).
+- `implemented-needs-preflight`: все `done: true` и нет `broken`; иначе `blocked`.
+- Пустой `criteria` допустим только при отказе до захвата критериев (`pre_capture_stop`): `pre_capture_stop` содержит `kind`, `command`, `exit`, `reason`. Для `capture-refused` добавь абсолютный `issue_file` и ставь `blocked`, для `start-refused` добавь `verdict` и ставь `blocked` или `needs-human` (`exit: 0` и `verdict: "pass"` отказом не считаются). Критерии не выдумывай.
 
 ## Отчёт исполнителя
 

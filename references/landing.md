@@ -34,7 +34,7 @@ node scripts/changelog-assemble.mjs --worktree . --config .agents/mono-workflow.
 node scripts/changelog-assemble.mjs --worktree . --config .agents/mono-workflow.config.json
 ```
 
-В установленном паке путь `<pack-root>/scripts/changelog-assemble.mjs`. `--check` печатает итог без записи. Записи помечаются `<!-- fragment: <KEY> sha256:<digest> -->` под первым `heading`, файл заменяется атомарно до удаления фрагментов (повтор после сбоя безопасен). После сборки перенеси записи в раздел версии (оставив пустой `## [Unreleased]`) и обнови `VERSION`; тег публикует `mono:deploy`.
+В установленном паке путь `<pack-root>/scripts/changelog-assemble.mjs` (также `--issues <VERSION>` возвращает задачи версии; без `landing.changelog` выводит `not configured` с кодом 0). `--check` печатает итог без записи. Имена фрагментов: `<PREFIX>-<NUM>.md` (`MONO-107.md`); записи помечаются `<!-- fragment: <KEY> sha256:<digest> -->` под первым `heading`, файл заменяется атомарно до удаления фрагментов (повтор после сбоя безопасен). После сборки перенеси записи в раздел версии (оставив пустой `## [Unreleased]`) и обнови `VERSION`; тег публикует `mono:deploy`.
 
 ## Проверка слияния
 
@@ -44,7 +44,7 @@ node scripts/changelog-assemble.mjs --worktree . --config .agents/mono-workflow.
 node scripts/orchestrator/landing-guard.mjs check --repo OWNER/NAME --sha FULL_SHA --root ORCHESTRATOR_ROOT --config PRODUCT_CONFIG --json
 ```
 
-Читает чеки точного 40-значного `--sha` с `filter=all`. Коды: `0` (успех), `2` (ждём до дедлайна: повторяй, не удаляй `landing/guard/<sha>.json`), `1` (провал или таймаут на дедлайне). После кода `1` обойти красный коммит может только одна исправляющая задача:
+Читает чеки точного 40-значного `--sha` с `filter=all` (без `landing.validation` возвращает `not configured` и код 0). Коды: `0` (успех), `2` (ждём до дедлайна: повторяй, не удаляй `landing/guard/<sha>.json`), `1` (провал или таймаут на дедлайне). После кода `1` обойти красный коммит может только одна исправляющая задача:
 
 ```bash
 node scripts/orchestrator/landing-guard.mjs corrective --issue ISSUE_KEY --red-sha FULL_SHA --reason 'Причина' --root ORCHESTRATOR_ROOT

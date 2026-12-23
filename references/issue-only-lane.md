@@ -31,11 +31,11 @@ JSON для `--verify-owner` и `--verify-owner-identity` сохраняй на�
 
 ## Делегированная мелкая починка
 
-При `orchestration.smallFixes.permission` оркестратор утверждает `tiny`/`standard` починку после QA или ревью в прежнем объёме без новых доступов, необратимых действий и продуктовых решений ([порядок решений](../skills/issue/references/decisions.md), `by=orchestrator`). Источники: QA (`--source-comments` с ID и обоими дайджестами) или код-ревью (квитанция `gate-review-v3` `history/<runId>.json` в `evidenceRoot`, находка в `receipt.review.successors`, `dangerMaximum: false`). `--owner-comments` и `--source-comments` храни в `~/.mono-agent-workflow/decisions` вне прав исполнителя, удаляй после использования.
+При `orchestration.smallFixes.permission` оркестратор утверждает `tiny`/`standard` починку после QA или ревью в прежнем объёме без новых доступов, необратимых действий и продуктовых решений ([порядок решений](../skills/issue/references/decisions.md); сохраняй отпечаток, `Старт: сейчас`, `Owner principal:`, `by=orchestrator` и делегированные строки). Источники: QA (`--source-comments` с ID комментария и обоими дайджестами QA) или код-ревью (квитанция `gate-review-v3` `history/<runId>.json` в `evidenceRoot` от `--root`, `pins.file` и согласованность проходят, находка в `receipt.review.successors`, `dangerMaximum: false`, в комментарии `Источник: <KEY> a<N> квитанция <runId> находка <finding key>` и `Находка: <title> (<file>)`). `--owner-comments` и `--source-comments` храни новыми файлами с одной ссылкой напрямую в `~/.mono-agent-workflow/decisions` вне прав исполнителя, удаляй после использования. Поздний стоп или отзыв владельца всегда сильнее.
 
 ## Делегированный выпуск
 
-При `orchestration.releases.permission` оркестратор утверждает `tiny`/`standard` выпуск (`--release true`), если все коммиты и фрагменты `changelog.d` в `<prevTag>..<candidate>` от одобренных владельцем задач (мелкие починки только при `orchestration.releases.includeSmallFixes: true`). Запуск перепроверяет разрешение, `origin/main` и одобрения задач; `releaseVerification` не меняется.
+При `orchestration.releases.permission` оркестратор утверждает `tiny`/`standard` выпуск (`--release true`), если все коммиты и фрагменты `changelog.d` в `<prevTag>..<candidate>` от одобренных владельцем задач (мелкие починки только при `orchestration.releases.includeSmallFixes: true`). Сохраняй запись «создать, затем утвердить» (`by=orchestrator`, `Разрешение:`, `База выпуска: <prevTag>..<sha>`, `Задачи выпуска:`, `Причина:`). Запуск перепроверяет разрешение, `origin/main`, коммиты/фрагменты и одобрения задач (`dispatch/` или `--source-comments`); `releaseVerification` не меняется.
 
 ## Контекстный контракт (шов)
 
@@ -51,11 +51,11 @@ JSON для `--verify-owner` и `--verify-owner-identity` сохраняй на�
 
 ## Резолвер
 
-`<pack-root>/scripts/resolve-issue-context.mjs`: `--issue <path>`, `--marker <path>`, `--config <path>` (`ownerPrincipal`), `--label <names>`, `--approval-verified <fingerprint>`, `--emit-fingerprint` (хэш вручную не считай). Выдаёт 5-польный JSON (код 0); битый или устаревший маркер даёт код 1. Любая правка тела требует нового согласия.
+`<pack-root>/scripts/resolve-issue-context.mjs`: `--issue <path>`, `--marker <path>`, `--config <path>` (`ownerPrincipal`), `--label <names>`, `--approval-verified <fingerprint>`, `--emit-fingerprint` (хэш вручную не считай). Выдаёт 5-польный JSON (код 0); битый или устаревший маркер даёт код 1 с префиксом stderr `issue-only-lane: broken marker`, `issue-only-lane: stale marker` или `issue-only-lane: invalid config`. Любая правка тела требует нового согласия.
 
 ## Тематический проект
 
-В `Связи` указывай `Тематический проект: <имя>` или `Тематический проект: нет, <причина>` для апдейта в `mono:deploy` (покрывается отпечатком; у старых задач `n/a`).
+В `Связи` указывай `Тематический проект: <имя>` или `Тематический проект: нет — <причина>` для апдейта в `mono:deploy` (простой текст без чипа и связи с проектом, покрывается отпечатком; у старых задач `n/a`).
 
 ## Переход на путь проекта
 
