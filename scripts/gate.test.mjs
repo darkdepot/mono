@@ -1737,7 +1737,6 @@ test("Mono review runs CI wait, focused macOS tests and model review concurrentl
   for (const name of validationFiles) write(path.join(repo, name), name === "scripts/verify.mjs"
     ? 'console.log("FULL_VERIFY_RAN");\n' : "trusted\n");
   write(path.join(repo, "scripts/delivery-runtime.test.mjs"), 'import test from "node:test"; test("watcher shares configured clocks", () => {});\n');
-  write(path.join(repo, "scripts/claude-worker.test.mjs"), 'import test from "node:test"; test("Claude refuses a write grant", () => {});\n');
   write(path.join(repo, "scripts/skills-process.test.mjs"), 'import test from "node:test"; test("cleanup after parent exit", () => {}); test("MONO-585: recipe leaves", () => {});\n');
   write(path.join(repo, "scripts/qa-gpt-launch.test.mjs"), 'import test from "node:test"; test("MONO-666", () => {});\n');
   write(path.join(repo, "app.mjs"), "export const v = 0;\n");
