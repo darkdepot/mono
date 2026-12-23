@@ -1628,11 +1628,11 @@ export async function reconcile(opts = {}) {
 
   const finish = ({ ok, skipped = false, reason = null }) => {
     const logLine = `linear-sync reconcile (${formatDateRu(nowMs)}): done=${counts.done} stale=${counts.stale} updates=${counts.updates} dates=${counts.dates} completed=${counts.completed} warnings=${warnings.length}`;
-    if (!skipped && opts.root && opts.persistState !== false) {
-      writeReconcileState(opts.root, { lastRunAt: new Date(nowMs).toISOString(), lastSummary: logLine, lastCounts: counts });
-    }
     if (!skipped && opts.root && opts.writeLedger !== false) {
       appendReconcileLedger(opts.root, logLine, nowMs);
+    }
+    if (!skipped && opts.root && opts.persistState !== false) {
+      writeReconcileState(opts.root, { lastRunAt: new Date(nowMs).toISOString(), lastSummary: logLine, lastCounts: counts });
     }
     return {
       ok,

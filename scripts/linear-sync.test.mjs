@@ -1021,16 +1021,21 @@ test("wired integration: watch-workers runs daily reconcile on awake cadence wit
   t.after(() => { try { child.kill("SIGTERM"); } catch {} });
 
   const stateFile = path.join(root, "linear-reconcile.json");
+  const ledgerFile = path.join(root, "ledger.md");
   const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline && !fs.existsSync(stateFile)) {
+  while (
+    Date.now() < deadline &&
+    (!fs.existsSync(stateFile) || !fs.existsSync(ledgerFile) || !/watch-workers: linear-sync reconcile/.test(stderr))
+  ) {
     await new Promise((r) => setTimeout(r, 100));
   }
   child.kill("SIGTERM");
   await new Promise((resolve) => child.once("exit", resolve));
 
   assert.ok(fs.existsSync(stateFile), `expected linear-reconcile.json to be written; stderr=${stderr}`);
+  assert.ok(fs.existsSync(ledgerFile), `expected ledger.md to be written; stderr=${stderr}`);
   assert.equal(linear.getProject("p-watch").targetDate, "2026-12-22");
-  const ledger = fs.readFileSync(path.join(root, "ledger.md"), "utf8");
+  const ledger = fs.readFileSync(ledgerFile, "utf8");
   assert.match(ledger, /LINEAR_RECONCILE/);
   assert.match(stderr, /watch-workers: linear-sync reconcile/);
 });
