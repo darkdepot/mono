@@ -2209,6 +2209,7 @@ test('MONO-1144: explicit data-loss finding blocks merge until fixed on a later 
   for (const [label, extra] of [
     ['explicit danger=true + data class', { class: 'data', danger: true }],
     ['data class alone', { class: 'data', danger: false }],
+    ['data class with trailing space', { class: 'data ', danger: null }],
   ]) {
     await t.test(label, async t => {
       const f = fixture(t);
@@ -2238,6 +2239,15 @@ test('MONO-1144: explicit data-loss finding blocks merge until fixed on a later 
       assert.equal(roundOutcome(fixed, 2, true).outcome, 'clean');
     });
   }
+});
+
+test('MONO-1144: a legacy record with unknown danger but a known danger case stays open on the same head', async t => {
+  const f = fixture(t);
+  const first = await runReviewRound(f.request, responder({ findings: [{ ...sample, weight: 'P1' }] }));
+  const stageRecord = { ...first, findings: [{ ...first.findings[0], danger: true, dangerMaximum: null, dangerCase: 'data' }] };
+  const second = await runReviewRound({ ...f.request, stageRecord }, responder({ findings: [] }));
+  assert.equal(second.outcome, 'not-converged');
+  assert.equal(second.findings[0].status, 'unresolved');
 });
 
 test('MONO-1144: empty commit with refusal reason passes the round and closes prior findings including explicit danger', async t => {

@@ -34,7 +34,8 @@ const heaviest = (...weights) => weights.filter(weight => WEIGHTS.includes(weigh
 // an unweighted report counting as P1; the checker never lowers it. A serious finding is P0/P1 by that weight.
 const gateWeightOf = finding => heaviest(finding.gateWeight, finding.weight ?? 'P1');
 const serious = finding => ['P0', 'P1'].includes(gateWeightOf(finding));
-const savedDanger = finding => (Object.hasOwn(finding, 'dangerMaximum') ? finding.dangerMaximum : finding.danger) === true;
+const savedDanger = finding => (Object.hasOwn(finding, 'dangerMaximum') ? finding.dangerMaximum : finding.danger) === true
+  || (finding.dangerCase !== 'unknown' && DANGER_CASES.includes(finding.dangerCase));
 // Size bounds: one role answer, and what a failed attempt may keep in the record.
 export const MAX_ANSWER_BYTES = 2 * 1024 * 1024;
 const MAX_KEPT_BYTES = 8188;
@@ -304,7 +305,7 @@ function validateFinding(finding, { requireWhyNeeded = false } = {}) {
   requireValue(!path.isAbsolute(finding.file) && !finding.file.split('/').includes('..') && Number.isSafeInteger(finding.line) && finding.line > 0, 'invalid finding location');
   // MONO-512: the reviewer's own origin mark (default task) decides only where no checker runs.
   const { origin, ...rest } = finding;
-  return { ...rest, ...(origin ? { reviewerOrigin: origin } : {}), danger: finding.danger === true, key: findingKey(finding) };
+  return { ...rest, class: finding.class.trim(), ...(origin ? { reviewerOrigin: origin } : {}), danger: finding.danger === true, key: findingKey(finding) };
 }
 function validateSimplification(item) {
   exact(item, ['file', 'line', 'title', 'suggestion']);
