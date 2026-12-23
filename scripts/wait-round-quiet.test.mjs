@@ -397,7 +397,22 @@ test("MONO-888: wait-round timeout equals evidenceLimitSec + waitSec (with and w
 
 test("MONO-888: collector foreground loop publishes collector-heartbeat.json and wait-round CLI exits with refused reason", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-888-collector-beat-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let holder = null;
+  const waitCollectorExit = async (identity, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (lockTreeDead(identity)) return true;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return lockTreeDead(identity);
+  };
+  t.after(async () => {
+    if (holder) {
+      try { collectorStop({ root, issue: "MONO-888", attempt: 1 }, "SIGKILL"); } catch {}
+      await waitCollectorExit(holder, 15_000);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   const worktree = path.join(root, "worktree");
   fs.mkdirSync(worktree, { recursive: true });
   atomicJson(path.join(root, "workers.json"), {
@@ -410,10 +425,7 @@ test("MONO-888: collector foreground loop publishes collector-heartbeat.json and
       workerWritableRoots: [worktree, path.join(root, "reports")],
     },
   });
-  const holder = await collectorStart({ root, issue: "MONO-888", attempt: 1 });
-  t.after(() => {
-    try { collectorStop({ root, issue: "MONO-888", attempt: 1 }, "SIGKILL"); } catch {}
-  });
+  holder = await collectorStart({ root, issue: "MONO-888", attempt: 1 });
   assert.ok(fs.existsSync(collectorHeartbeatFile(root, "MONO-888", 1)), "collector writes collector-heartbeat.json before ready");
   const first = readCollectorHeartbeat(root, "MONO-888", 1);
   assert.ok(first, "collector heartbeat is readable immediately after collectorStart");
@@ -421,6 +433,13 @@ test("MONO-888: collector foreground loop publishes collector-heartbeat.json and
   assert.equal(first.procStart, holder.procStart);
   assert.equal(first.issue, "MONO-888");
   assert.equal(first.attempt, 1);
+
+  // Stop the live collector and wait for it to exit before seeding a synthetic
+  // ledger entry; otherwise its background loop can pick up the in-flight
+  // admission between admitRound and recordResult and fail it on missing pins.
+  collectorStop({ root, issue: "MONO-888", attempt: 1 }, "SIGTERM");
+  assert.equal(await waitCollectorExit(holder), true, "collector exits after SIGTERM before seeding synthetic round");
+  holder = null;
 
   // Also check wait-round returns refused/failed reason cleanly via CLI.
   const roundFile = path.join(root, "reports", roundRequestName("MONO-888", 1));
@@ -431,8 +450,6 @@ test("MONO-888: collector foreground loop publishes collector-heartbeat.json and
   const cli = spawnSync(process.execPath, [path.join(scriptsDir, "delivery-state.mjs"), "wait-round", "--request", roundFile], { encoding: "utf8" });
   assert.notEqual(cli.status, 0);
   assert.match(cli.stderr, /review round refused: CI failed on head: validate/);
-
-  collectorStop({ root, issue: "MONO-888", attempt: 1 }, "SIGTERM");
 });
 
 test("MONO-1085 / MONO-888: draft-exit check (checkReadyChecks) evaluates latest HEAD event once without polling", () => {
