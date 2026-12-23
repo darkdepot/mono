@@ -6,6 +6,17 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.83.0] - 2026-12-24
+
+<!-- fragment: MONO-1124 sha256:efba8c9daf09a9f1bf66bcf168e435efdd70b8ed4b76ec324b4e44c3bec0ec0e -->
+- Пропуск Tech Evaluation по умолчанию (`next=handoff` с одной строкой причины; запуск только при открытом техническом выборе, необратимом изменении или явном запросе), быстрый повторный вход в Design и Tech Evaluation после правки PRD, перевод проверки длины и формулировок `research-draft` в предупреждения (`warnings`, выход `0`) и очистка остатков обязательной перепроверки `by=orchestrator` (MONO-1124).
+
+<!-- fragment: MONO-1133 sha256:3ed4d6c8275a6c9ca05f938d1768b22abc908eeaeb0b0ccfc760e4d1ae530314 -->
+- Справки доставки (`worker-contract`, `review-admission`, `readiness-gates`, `landing`, `execution-quality`, `human-friendly-output`, `model-policy`, `issue-only-lane`) переведены на русский язык и сокращены без потери правил, `ui-implementation.md` влит в `skills/implementation/SKILL.md`, обязательное чтение `mono:delivery` уменьшилось с 17 до 5 файлов; удалена неиспользуемая папка `references/rationale/` и сокращён до короткого русского оглавления `references/artifact-contracts.md`; односкилловые справки и шаблоны `review`, `ship` и `qa` переведены, сокращены и перенесены в папки своих скиллов (MONO-1133).
+
+<!-- fragment: MONO-1136 sha256:e9fb2f4e2fa521fc3b76099c9a7e8a4a75e4a46acf0c8a9cb2fc0b44083a0d9d -->
+- Отключён фоновый `git maintenance run --auto` и `gc.auto` в `verificationEnv` (`scripts/verify.mjs`) и изолированных git-помощниках тестов, чтобы фоновые записи в `.git` не сбивали проверки свежести и удаление временных каталогов в CI (MONO-1136).
+
 ## [0.82.0] - 2026-12-23
 
 <!-- fragment: MONO-1120 sha256:72ffbf6788a33ae64efc068b2a56c16ac03e7ba5b60d1f2fa55fc205fdbcdc15 -->
