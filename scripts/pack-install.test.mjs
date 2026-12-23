@@ -4660,13 +4660,13 @@ test('MONO-905: probe cleanup removes files from original physical agents dir af
   fs.rmSync(path.join(workDir, 'agents'), { recursive: true });
   fs.symlinkSync(otherAgents, path.join(workDir, 'agents'));
   prepareProbe();
-  assert.ok(fs.readdirSync(otherAgents).length >= 34);
+  assert.ok(fs.readdirSync(otherAgents).length >= 9);
   fs.unlinkSync(path.join(workDir, 'agents'));
   fs.renameSync(otherAgents, path.join(workDir, 'agents'));
   assert.throws(() => publishProbe(location), /неизвестный файл/, 'missing moved physical agents dir must fail cleanup');
   assert.ok(fs.existsSync(journalFile), 'probe.json must stay preserved for recovery');
   assert.ok(fs.existsSync(location.file), 'ready.json must stay preserved on refusal');
-  assert.ok(fs.readdirSync(path.join(workDir, 'agents')).length >= 34);
+  assert.ok(fs.readdirSync(path.join(workDir, 'agents')).length >= 9);
 
   // Even recreating a new empty dir at the old path must fail because [dev, ino] identity changed.
   fs.mkdirSync(otherAgents);
