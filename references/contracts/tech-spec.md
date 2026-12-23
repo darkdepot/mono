@@ -25,8 +25,10 @@ Only these stage owners write Tech Specs; no direct artifact door.
 
 ## TS-004 — Targeted-use eligibility
 
-An approved page authorizes the new Spec. Route by PRD record per
-`references/lifecycle.md`: ordinary/large via Tech Evaluation; tiny/old path skip.
+Tech Evaluation is skipped by default (`next=handoff` with a one-line reason) per
+`references/lifecycle.md`, and runs (`next=tech-evaluation`) only on an open
+technical choice, irreversible change, or explicit request. When it runs, its
+checked page authorizes the new Spec. Old path without `next=` keeps its recorded route.
 Activation in T2.
 
 ## TS-005 — Linear-facing language
@@ -96,8 +98,9 @@ failures/release/rollback reviewable, without review mechanics.
 
 ## TS-018 — Narrow no-spec exception
 
-Tech Evaluation requires its Spec and effective `mono-tech`. Tiny/old-path HOW stays
-in `U` units (deep/risky: at least one); legacy no-spec follows TS-019.
+When the route includes Tech Evaluation, it requires its Spec and effective
+`mono-tech`. When Tech Evaluation is skipped (`next=handoff`) or on the old path,
+HOW stays in package `U` units (deep/risky: at least one); legacy no-spec follows TS-019.
 
 ## TS-019 — Forbidden no-spec domains
 

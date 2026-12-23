@@ -44,16 +44,20 @@ without asking a start question, unless Research sets `outcome=hold`.
 
 `mono:discovery` (`skills/discovery/SKILL.md`): turns the approved idea and
 Research into a PRD with one `mono-prd: approved` (`by=idea`) route record
-without a separate PRD consent, asking the owner only on uninferable
-product/business/legal forks (or closes/defers the Project). The old path is
-decided by records, never dates; product `discoveryGate.since` no longer changes
-routing. Optional diagnostic: `skills/review/SKILL.md`, mode `discovery`.
+without a separate PRD consent, skipping Tech Evaluation by default
+(`next=handoff` with a one-line reason; `next=tech-evaluation` only on an open
+technical choice, irreversible change, or explicit request) and asking the owner
+only on uninferable product/business/legal forks (or closes/defers the Project).
+The old path is decided by records, never dates; product `discoveryGate.since`
+no longer changes routing. Optional diagnostic: `skills/review/SKILL.md`, mode `discovery`.
 
 ## Design
 
 `mono:design` (`skills/design/SKILL.md`): mockups for a PRD with
 `design=needed next=design`, then one `mono-design: approved` (`by=idea`)
-record routing onward. Only first-product exemplars, new taste rules and
+record routing onward (`next=handoff` with a one-line reason by default;
+`next=tech-evaluation` only on an open technical choice, irreversible change, or
+explicit request). Only first-product exemplars, new taste rules and
 uninferable product choices ask the owner. Optional check: `mono:review design`.
 
 ### Record chain
@@ -87,7 +91,7 @@ consent rules live in `references/brief.md`.
 
 ## Tech Evaluation
 
-`mono:tech-evaluation` (`skills/tech-evaluation/SKILL.md`): when complex/risky architecture needs an explicit choice (`next=tech-evaluation` or explicit request), chooses one technical solution and writes the Tech Spec and `mono-tech: approved` (`mono-tech-page`, `by=idea`) directly under Idea consent without separate page approval (asking the owner only on owner-list choices). Optional check: `mono:review tech`.
+`mono:tech-evaluation` (`skills/tech-evaluation/SKILL.md`): skipped by default (`next=handoff` with a one-line reason); runs only on an open technical choice, irreversible change (`next=tech-evaluation`), or explicit request. Chooses one technical solution and writes the Tech Spec and `mono-tech: approved` (`mono-tech-page`, `by=idea`) directly under Idea consent without separate page approval (asking the owner only on owner-list choices). On PRD edit re-entry, checks whether page lines change first and re-records the same page immediately if unchanged. Optional check: `mono:review tech`.
 
 ## Задачи этапов
 
