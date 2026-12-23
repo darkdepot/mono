@@ -121,7 +121,10 @@ Handoff идёт дальше с одной строкой причины про
 плагинные роли без копий на продукт и без хэша в имени. В режиме `probe` рабочие записи и команды недоступны.
 [Проверка сессии](references/workbench.md) сверяет рабочую папку, роль,
 модель, усилие и цель записи. При несовпадении она останавливает
-затронутый запуск и подсказывает, что проверить. Desktop и терминал используют те же плагинные роли.
+затронутый запуск и подсказывает, что проверить. После первой установки откройте
+новый чат; после обычного обновления открытый чат оркестратора в Claude сам
+перечитывает свой скилл в том же чате в начале хода (для Codex и Antigravity
+перечитывание в открытой сессии не проверено). Desktop и терминал используют те же плагинные роли.
 
 В Workbench этап и его разведчик Linear используют `RetrieveEntities` (до создания
 проекта в Idea `RetrieveEntities` или `ListTeams`; при отложенной загрузке схемы
@@ -1932,8 +1935,12 @@ from a staged `git archive v<VERSION>` (skipped cleanly on machines without
 `agy`), records tag and tree digest in `.mono-agy-install.json`, checks a fresh
 `agy -p --no-server` session, and rolls back only its own verified copy on
 failure. It compares every version cache with `git archive v<VERSION>` and
-checks that a fresh `claude -p` and `codex exec` load the new version; restart
-running sessions to load new rules. Exact commands and allowed service files:
+checks that a fresh `claude -p` and `codex exec` load the new version; in Claude,
+an open orchestrator chat checks `pack-releases.mjs current` at turn start and
+re-reads `mono:orchestrator` in the same chat without opening a new one (live
+workers stay on their bound version), while in Codex and Antigravity in-session
+reload is unverified so running sessions there need a restart to load new rules.
+Exact commands and allowed service files:
 [Plugin Updates](references/install.md#plugin-updates).
 
 `scripts/pack-update.mjs` provides on-demand background pack updates via macOS
@@ -2999,8 +3006,8 @@ and the monotonically growing `testIds` set carried in every publication record.
 Probe roots isolate their pointers, publications and hooks from the work root and
 from each other, and out-of-process cleanup removes only its own probe artifacts
 (including any leftover legacy labeled hook entry). Acceptance
-sessions linked to a candidate root (U25) keep their candidate manifest until
-handover and adopt a ready work publication directly without transferring
+sessions linked to a candidate root (U25) keep their candidate manifest
+and adopt a ready work publication directly without transferring
 candidate adoption or triggering work rollback on link errors.
 Installation and release verify all products. At runtime
 `scripts/workbench-install.mjs` verifies all caches and the selected

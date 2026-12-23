@@ -29,6 +29,24 @@ export function directoryEntries(directory) {
 // re-parsing tens of MB of JSON every tick while still checking nlink/stat on every call).
 const receiptHistoryCache = new Map();
 const MAX_HISTORY_ROOT_CACHES = 32;
+const HISTORY_FLOOR_SLACK_NS = 60_000n * 1_000_000n;
+
+// Lower bound for history receipt timestamps belonging to one or more attempt pins.json files.
+// Uses min(birthtime, mtime) minus 60s skew; returns null (full scan) if any pins file is absent.
+export function pinsHistoryFloorNs(pinsFile) {
+  const files = Array.isArray(pinsFile) ? pinsFile : [pinsFile];
+  if (!files.length) return null;
+  let minFloor = null;
+  for (const file of files) {
+    if (typeof file !== "string" || !file) return null;
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+    if (!stat?.isFile()) return null;
+    const birth = stat.birthtimeNs > 0n && stat.birthtimeNs < stat.mtimeNs ? stat.birthtimeNs : stat.mtimeNs;
+    const floor = birth > HISTORY_FLOOR_SLACK_NS ? birth - HISTORY_FLOOR_SLACK_NS : 0n;
+    if (minFloor === null || floor < minFloor) minFloor = floor;
+  }
+  return minFloor;
+}
 
 function getHistoryCache(historyDir) {
   let cache = receiptHistoryCache.get(historyDir);
@@ -42,7 +60,7 @@ function getHistoryCache(historyDir) {
   return cache;
 }
 
-function scanHistoryEntries(evidenceRoot, { rejectHardLinks = true } = {}) {
+function scanHistoryEntries(evidenceRoot, { rejectHardLinks = true, sinceNs = null } = {}) {
   const history = path.join(evidenceRoot, "history");
   const names = directoryEntries(history).filter(name => name.endsWith(".json"));
   const cache = getHistoryCache(history);
@@ -72,6 +90,11 @@ function scanHistoryEntries(evidenceRoot, { rejectHardLinks = true } = {}) {
       if (cached.receipt) entries.push({ file, receipt: cached.receipt });
       continue;
     }
+    if (sinceNs !== null) {
+      // POSIX updates ctime on every creation, write, link or utimes call, so backdating mtime cannot hide a receipt.
+      const latestNs = stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs;
+      if (latestNs < sinceNs) continue;
+    }
     try {
       const receipt = readJson(file)?.receipt ?? null;
       cache.set(file, {
@@ -90,11 +113,12 @@ function scanHistoryEntries(evidenceRoot, { rejectHardLinks = true } = {}) {
   return entries;
 }
 
-export function receiptHistoryEntries(evidenceRoot) {
-  return scanHistoryEntries(evidenceRoot, { rejectHardLinks: true });
+export function receiptHistoryEntries(evidenceRoot, { sinceNs = null, rejectHardLinks = true } = {}) {
+  return scanHistoryEntries(evidenceRoot, { rejectHardLinks, sinceNs });
 }
 export function collectionReceiptFiles(evidenceRoot, collectionId, pins) {
-  return receiptHistoryEntries(evidenceRoot).filter(({ receipt }) => receiptMatchesCollection(receipt, collectionId, pins))
+  const sinceNs = pinsHistoryFloorNs(pins?.file);
+  return receiptHistoryEntries(evidenceRoot, { sinceNs }).filter(({ receipt }) => receiptMatchesCollection(receipt, collectionId, pins))
     .map(({ file }) => file);
 }
 // Host verification (pinned hostVerification): the marker exists while the collection's host run may still
@@ -1761,7 +1785,7 @@ export function clearCiVerified(head, binding) {
 
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {
-  return scanHistoryEntries(evidenceRoot, { rejectHardLinks: false }).filter(({ receipt }) =>
+  return scanHistoryEntries(evidenceRoot, { rejectHardLinks: false, sinceNs: pinsHistoryFloorNs(pinsFile) }).filter(({ receipt }) =>
     receipt?.producer === REVIEW_PRODUCER && attemptOf(receipt.pins?.file, pinsFile) && receipt.review?.spent === true,
   ).length;
 }
