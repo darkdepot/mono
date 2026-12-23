@@ -13,6 +13,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+export const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const PROJECT_OR_INIT_PREFIX_RE = /\b(?:P-[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*|I-[1-9][0-9]*)\b/gi;
 const ISSUE_KEY_RE = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*)(?![A-Za-z0-9])/;
@@ -353,7 +354,7 @@ export function normalizeLinearApiKey(apiKey) {
   return /^(?:Bearer )?[\x21-\x7e]+$/.test(trimmed) ? trimmed : null;
 }
 
-function formatSafeLinearError(err, ...secrets) {
+export function formatSafeLinearError(err, ...secrets) {
   const raw = String(err?.message || "");
   if (raw === "LINEAR_API_KEY invalid" || /\bheaders?\b|authorization|bearer|invalid header/i.test(raw)) {
     return "LINEAR_API_KEY invalid";
@@ -542,6 +543,35 @@ export function filterLinearProjectsByTeam(projects, teamScope) {
   });
 }
 
+export async function linearGraphql({
+  query,
+  variables = {},
+  apiKey,
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  apiUrl = LINEAR_GRAPHQL_URL,
+}) {
+  const cleanKey = normalizeLinearApiKey(apiKey);
+  if (!cleanKey) throw new Error("LINEAR_API_KEY invalid");
+  let resp;
+  try {
+    resp = await fetchImpl(apiUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: cleanKey },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    throw new Error(formatSafeLinearError(err, apiKey, cleanKey));
+  }
+  if (!resp.ok) throw new Error(`Linear API HTTP ${resp.status}`);
+  const payload = await resp.json();
+  if (payload?.errors?.length) {
+    throw new Error(formatSafeLinearError(new Error(payload.errors.map((e) => e.message).join("; ")), apiKey, cleanKey));
+  }
+  return payload;
+}
+
 export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch, teamScope = null) {
   const cleanKey = normalizeLinearApiKey(apiKey);
   if (!cleanKey) throw new Error("LINEAR_API_KEY invalid");
@@ -592,22 +622,7 @@ export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch
       }
     }
   `;
-  let resp;
-  try {
-    resp = await fetchImpl("https://api.linear.app/graphql", {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: cleanKey },
-      body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-    });
-  } catch (err) {
-    throw new Error(formatSafeLinearError(err, apiKey, cleanKey));
-  }
-  if (!resp.ok) throw new Error(`Linear API HTTP ${resp.status}`);
-  const payload = await resp.json();
-  if (payload?.errors?.length) {
-    throw new Error(formatSafeLinearError(new Error(payload.errors.map((e) => e.message).join("; ")), apiKey, cleanKey));
-  }
+  const payload = await linearGraphql({ query, variables, apiKey, fetchImpl });
   return filterLinearProjectsByTeam(normalizeLinearProjects(payload), scope);
 }
 

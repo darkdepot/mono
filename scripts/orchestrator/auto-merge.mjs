@@ -29,6 +29,8 @@ import { requestFromAttempt, runDeploy } from '../deploy.mjs';
 import { shipBinding } from '../ship-certificate.mjs';
 import { inFlight, readLedger } from '../review-rounds.mjs';
 import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
+import { issueMerged as syncIssueMerged } from '../linear-sync.mjs';
+import { extractIssueKey } from '../speed-report.mjs';
 
 const SHA40 = /^[a-f0-9]{40}$/;
 export const AUTO_MERGE_POLL_CI_MS = 15_000;
@@ -699,6 +701,22 @@ export async function tryAutoMergeAttempt(options, io = {}) {
           mergeSha: merged.merge,
         }, nowMs);
       }
+      if (io.issueMerged || io.runDeploy) {
+        try {
+          await (io.issueMerged ?? syncIssueMerged)({
+            issueKey: issue,
+            root,
+            config,
+            configPath: request.config,
+            repo: request.repo,
+            pr: binding.pr,
+            mergeSha: merged.merge,
+            nowMs,
+          });
+        } catch (error) {
+          console.error(`linear-sync: warning: issueMerged(${issue}) failed: ${error?.message ?? error}`);
+        }
+      }
       if (merged.closed === true) {
         saveState({ status: 'closed', merge: merged.merge, outcome: merged.outcome ?? null });
         return { action: 'merged', closed: true, merge: merged.merge, outcome: merged.outcome ?? null };
@@ -900,6 +918,23 @@ export async function autoMergePr(
       try {
         mergeCommitSha = execGhJson('api', `repos/${repo}/pulls/${pr}`)?.merge_commit_sha ?? null;
       } catch {}
+      const mergedIssueKey = issue ?? extractIssueKey(snapshot?.headRefName) ?? extractIssueKey(snapshot?.title);
+      if (mergedIssueKey) {
+        try {
+          await (io.issueMerged ?? syncIssueMerged)({
+            issueKey: mergedIssueKey,
+            root,
+            config,
+            configPath,
+            repo,
+            pr,
+            mergeSha: mergeCommitSha,
+            nowMs: now(),
+          });
+        } catch (error) {
+          console.error(`linear-sync: warning: issueMerged(${mergedIssueKey}) failed: ${error?.message ?? error}`);
+        }
+      }
       return { merged: true, head: finalApproval.approvedHead, approvalSource: finalApproval.source, ...(mergeCommitSha ? { mergeCommitSha } : {}) };
     }
 

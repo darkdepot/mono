@@ -18,6 +18,7 @@ import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
 import { evaluateProcessReturn } from "../workbench-operation.mjs";
 import { readPublication } from "../workbench-publication.mjs";
+import { issueStarted as syncIssueStarted } from "../linear-sync.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -668,7 +669,22 @@ export async function spawnWorker(request, preparation = {}) {
 }
 export async function finishSpawn(request, launched, sameFamily = null) {
   const started = await confirmStartup(request.root, launched.entry, launched);
-  return { attempt: launched.entry.attempt, ...started, ...(sameFamily ? { sameFamilyReview: sameFamily } : {}), collector: await startCollector(request.root, launched.entry) };
+  const collector = await startCollector(request.root, launched.entry);
+  let pins = null;
+  try { pins = request.pins?.file ? readJson(request.pins.file) : null; } catch {}
+  try {
+    await syncIssueStarted({
+      issueKey: request.issue,
+      root: request.root,
+      configPath: typeof request.config === "string" ? request.config : null,
+      sizeForecast: pins?.sizeForecast ?? null,
+      projectId: pins?.idea?.projectId ?? null,
+      repo: pins?.shipRepo ?? null,
+    });
+  } catch (error) {
+    console.error(`linear-sync: warning: issueStarted(${request.issue}) failed: ${error?.message ?? error}`);
+  }
+  return { attempt: launched.entry.attempt, ...started, ...(sameFamily ? { sameFamilyReview: sameFamily } : {}), collector };
 }
 // The collector starts with the attempt, without an orchestrator turn, and waits for round requests.
 // A failure is reported, not fatal: the worker's wait-round names a stopped collector.

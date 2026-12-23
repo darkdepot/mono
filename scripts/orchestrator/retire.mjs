@@ -14,6 +14,7 @@ import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
 import { spawnHousekeepBackground } from "../housekeep.mjs";
+import { issueCanceled as syncIssueCanceled } from "../linear-sync.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
@@ -29,15 +30,17 @@ const waits = () => {
 
 export function parseRetireArgs(argv) {
   const args = commandFlags(argv, ["inner"]);
-  allowedFlags(args, ["root", "issue", "attempt", "mode", "closeout", "repair", "inner"]);
+  allowedFlags(args, ["root", "issue", "attempt", "mode", "closeout", "repair", "reason", "inner"]);
   const attempt = Number(args.attempt);
   if (!path.isAbsolute(args.root ?? "") || !KEY.test(args.issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1)
     throw new Error("absolute --root, --issue KEY and positive --attempt N required");
-  if (!["retry", "closeout"].includes(args.mode)) throw new Error("--mode retry|closeout required");
+  if (!["retry", "closeout", "cancel"].includes(args.mode)) throw new Error("--mode retry|closeout|cancel required");
   if (args.mode === "closeout" ? !LINEAR_URL.test(args.closeout ?? "") : args.closeout !== undefined)
     throw new Error("--closeout <Linear link> is required with --mode closeout and only there");
   if (args.repair !== undefined && !KEY.test(args.repair)) throw new Error("--repair takes an Issue key");
-  return { root: args.root, issue: args.issue, attempt, mode: args.mode, closeout: args.closeout ?? null, repair: args.repair ?? null, inner: !!args.inner };
+  if (args.reason !== undefined && (typeof args.reason !== "string" || !args.reason.trim()))
+    throw new Error("--reason requires non-empty text");
+  return { root: args.root, issue: args.issue, attempt, mode: args.mode, closeout: args.closeout ?? null, repair: args.repair ?? null, reason: args.reason ? args.reason.trim() : null, inner: !!args.inner };
 }
 
 // ---- mode (U4) -------------------------------------------------------------------------------------------
@@ -93,9 +96,9 @@ export function checkMode(options, entry) {
   const { root, issue, mode, repair } = options;
   if (installWave(root, issue, options.attempt)) refuse(`a${options.attempt} is in a started installation wave; retire after the wave closes`);
   const runs = deployRuns(root, issue);
-  if (mode === "retry") {
+  if (mode === "retry" || mode === "cancel") {
     const blocking = runs.find(run => !run.closedAt || run.merge);
-    if (blocking) refuse(`retry: deploy run ${blocking.head} is ${blocking.merge ? "merged" : "open"}; a new attempt is possible only before the merge`);
+    if (blocking) refuse(`${mode}: deploy run ${blocking.head} is ${blocking.merge ? "merged" : "open"}; a ${mode === "cancel" ? "cancel" : "new attempt"} is possible only before the merge`);
     let head = null; try { head = confirmedShip(root, entry).report.head; } catch {}
     return { mode, head, run: null, rolledBack: [] };
   }
@@ -490,6 +493,7 @@ async function finish(options, plan, runtimeOptions = {}) {
     issue, attempt, mode: plan.mode, retiredAt: new Date().toISOString(), stopped: plan.stopped,
     moved: plan.moves.map(move => path.relative(files.archive, move.to)), left: [...plan.left, ...kept.map(name => `${name} (newer than the move)`)],
     deployHead: plan.verdict.head, deployRun: plan.verdict.run, rolledBack: plan.verdict.rolledBack, repair: plan.repair,
+    ...(plan.reason ? { reason: plan.reason } : {}),
     links: { ...(plan.closeout ? { closeout: plan.closeout } : {}) }
   };
   atomicJson(files.receipt, receipt);
@@ -569,10 +573,14 @@ export async function retire(options, runtimeOptions = {}) {
     owner = checkWorkbenchState(options, 'retire', undefined, budget);
   }
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
+  let retiredConfigPath = null;
+  let retiredReason = options.reason ?? null;
   let didRetire = false;
   const result = await underLocks(root, async () => {
     const entry = readRegistrySafe(root)[issue];
     const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+    retiredConfigPath = entry?.config ?? plan?.entry?.config ?? null;
+    if (!retiredReason && plan?.reason) retiredReason = plan.reason;
     if (owner) checkRetirement(owner, options, files, entry, plan);
     // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
     if (fs.existsSync(files.receipt)) {
@@ -606,7 +614,7 @@ export async function retire(options, runtimeOptions = {}) {
     if (owner) checkRetirement(owner, options, files, currentEntry, plan);
     else checkStandaloneWorktree(currentEntry);
     const { moves, left } = composeMoves(root, issue, attempt, currentEntry);
-    const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry: currentEntry, stopped, moves, left, createdAt: new Date().toISOString() };
+    const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, ...(retiredReason ? { reason: retiredReason } : {}), entry: currentEntry, stopped, moves, left, createdAt: new Date().toISOString() };
     atomicJson(files.plan, next);
     didRetire = true;
     return finish(options, next, runtimeOptions);
@@ -614,11 +622,23 @@ export async function retire(options, runtimeOptions = {}) {
   if (didRetire && runtimeOptions.housekeep !== false) {
     try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
   }
+  if (didRetire && options.mode === "cancel") {
+    try {
+      await (runtimeOptions.issueCanceled ?? syncIssueCanceled)({
+        issueKey: issue,
+        reason: retiredReason || "Попытка снята, задача отменена",
+        root,
+        configPath: retiredConfigPath,
+      });
+    } catch (error) {
+      console.error(`linear-sync: warning: issueCanceled(${issue}) failed: ${error?.message ?? error}`);
+    }
+  }
   return result;
 }
 
 const self = fileURLToPath(import.meta.url);
-const USAGE = "Usage: retire.mjs --root DIR --issue KEY --attempt N --mode retry|closeout [--closeout <Linear link>] [--repair KEY]\n" +
+const USAGE = "Usage: retire.mjs --root DIR --issue KEY --attempt N --mode retry|closeout|cancel [--closeout <Linear link>] [--repair KEY] [--reason TEXT]\n" +
   "Retires attempt N of KEY: stops its worker, collector, gate, reviewers and host checks, moves its reports to " +
   "consumed/KEY-aN/retired/, writes consumed/KEY-aN/retired.json and removes the registry entry last. attempts.json and logs/ stay. " +
   "Exit 0: retired, already retired or not in the registry; 2: not complete, nothing changed or the same command finishes it.";

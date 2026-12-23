@@ -16,7 +16,8 @@ import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
-import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
+import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
+import { issueMerged as syncIssueMerged, releaseUpdate as syncReleaseUpdate } from './linear-sync.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 import { commandFlags, allowedFlags, registryEntry, confirmedShip, retireState, effectivePins, attemptDeployContext } from './orchestrator/command-state.mjs';
 import { checkStandaloneWorktree } from './orchestrator/retire.mjs';
@@ -1613,6 +1614,62 @@ export async function runDeploy(command, request, clock = {}) {
     return run.landing;
   });
   const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
+  if (command === 'merge' && ['merged', 'waiting-validation'].includes(state?.state)) {
+    try {
+      await (clock.issueMerged ?? syncIssueMerged)({
+        issueKey: request.issue,
+        root: request.root,
+        config,
+        configPath: request.config,
+        repo: request.repo,
+        mergeSha: state.merge ?? null,
+        nowMs: now(),
+      });
+    } catch (error) {
+      console.error(`linear-sync: warning: issueMerged(${request.issue}) failed: ${error?.message ?? error}`);
+    }
+  } else if (command === 'outcome' && state?.state === 'closed') {
+    const failedOrRolledBack = ['откатили', 'выкатка упала, прод на старой версии'].includes(state.outcome);
+    if (!failedOrRolledBack) {
+      try {
+        let releaseVersion = null;
+        let releaseProofSha = null;
+        if (state.outcome === 'выкатили и проверили' && fs.existsSync(runFile)) {
+          const savedRun = readJson(runFile);
+          const packTarget = (savedRun?.targets ?? []).find(t => t?.recipe?.kind === 'pack' && t?.proof?.places?.length);
+          const placeVersion = packTarget?.proof?.places?.find(p => p?.verified && p?.expected)?.expected ?? null;
+          if (placeVersion) {
+            releaseVersion = placeVersion;
+            releaseProofSha = packTarget.proof.id ?? null;
+          }
+        }
+        if (releaseVersion) {
+          const issues = collectReleaseIssues(request.worktree, releaseProofSha || 'HEAD', `v${releaseVersion}`)
+            .filter(key => key !== request.issue);
+          await (clock.releaseUpdate ?? syncReleaseUpdate)({
+            version: releaseVersion,
+            issues,
+            releaseIssue: request.issue,
+            root: request.root,
+            config,
+            configPath: request.config,
+            repo: request.repo,
+            nowMs: now(),
+          });
+        }
+        await (clock.issueMerged ?? syncIssueMerged)({
+          issueKey: request.issue,
+          root: request.root,
+          config,
+          configPath: request.config,
+          repo: request.repo,
+          nowMs: now(),
+        });
+      } catch (error) {
+        console.error(`linear-sync: warning: deploy closeout sync(${request.issue}) failed: ${error?.message ?? error}`);
+      }
+    }
+  }
   return landing?.code === 2 ? { ...state, reason: 'проверка main ещё идёт, повтори merge' } : state;
 }
 
