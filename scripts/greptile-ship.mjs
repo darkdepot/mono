@@ -15,6 +15,7 @@ const DISABLED = /Automatic reviews are disabled/i;
 const DECISION_MARKER = /^<!-- mono:ship -->\r?\n<!-- mono:greptile decision head=([a-f0-9]{40}) action=(call|skip) scope=(manual|[a-f0-9]{64}) -->\r?\n[^\r\n]+\r?\n\r?\nПричина: ([\s\S]+)$/;
 const CALL_MARKER = /^<!-- mono:ship -->\r?\n<!-- mono:greptile call head=([a-f0-9]{40}) -->\r?\n@greptileai review \1(?:\r?\n|$)/;
 const LEGACY_CALL = /^<!-- mono:ship -->\r?\n@greptileai review ([a-f0-9]{40})(?:\r?\n|$)/i;
+const DNS_ERROR = /no such host|could not resolve host|lookup api\.github\.com/i;
 
 const need = (condition, message) => { if (!condition) throw new Error(message); };
 export const checkName = check => check.name ?? check.context;
@@ -478,9 +479,11 @@ export async function publishGreptileCall({ repo, number, head, reason, oncePerP
     try { comment = github.post(body); }
     catch (error) {
       let response;
-      try { response = JSON.parse(error.stdout); } catch {}
-      const status = Number(response?.status ?? /\(HTTP (\d{3})\)/.exec(error.stderr ?? '')?.[1]);
-      if ((status >= 400 && status < 500 && ![408, 499].includes(status)) || (error.pid === 0 && error.syscall === 'spawnSync gh')) {
+      try { response = JSON.parse(error?.stdout); } catch {}
+      const stderr = String(error?.stderr ?? '');
+      const status = Number(response?.status ?? /\(HTTP (\d{3})\)/.exec(stderr)?.[1]);
+      const dnsFailure = !(status >= 100) && DNS_ERROR.test(stderr);
+      if ((status >= 400 && status < 500 && ![408, 499].includes(status)) || (error?.pid === 0 && error?.syscall === 'spawnSync gh') || dnsFailure) {
         if (history) atomicJson(history.file, { calls: history.ownCalls });
         onRefused?.();
       }

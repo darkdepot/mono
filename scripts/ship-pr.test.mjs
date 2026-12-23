@@ -1,5 +1,5 @@
 import './test-fixtures/decision-home.mjs';
-import { atomicJson, readJson, runtimePackRoot } from './runtime.mjs';
+import { atomicJson, digest, readJson, runtimePackRoot } from './runtime.mjs';
 import { promisify } from 'node:util';
 import { channel, checkedRemarks, collectRemarksOnce, submitRemarks, withRemarkLock, aliveFile } from './remark-check.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
@@ -13,7 +13,7 @@ import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksL
 import { evaluateShip } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
-import { greptilePublications } from './greptile-ship.mjs';
+import { greptilePublications, publishGreptileCall } from './greptile-ship.mjs';
 
 const head = 'a'.repeat(40), older = 'b'.repeat(40);
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -597,4 +597,76 @@ test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non
   const follows = (from, to) => from === origin && to === fixedHead;
   assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows }), true, 'rebased Devin SHA-less P1 fix must be accepted');
   assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows: () => false }), false, 'non-following head must be rejected');
+});
+
+test('MONO-1112: DNS failure on Greptile call POST clears pending and lets retry post while post-send network error keeps pending', async t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'greptile-dns-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const evidenceRoot = path.join(dir, 'evidence');
+  fs.mkdirSync(evidenceRoot, { recursive: true });
+
+  const makeHarness = (number, firstError) => {
+    const comments = [];
+    let postAttempts = 0;
+    let refused = 0;
+    const callsFile = path.join(evidenceRoot, `greptile-calls-${digest({ repo: 'o/r', number })}.json`);
+    const gh = (...args) => {
+      if (args.includes('POST')) {
+        postAttempts++;
+        if (postAttempts === 1) throw firstError;
+        const c = {
+          id: postAttempts,
+          user: { login: 'owner', id: 7 },
+          body: args.at(-1).slice('body='.length),
+          created_at: new Date().toISOString(),
+          html_url: `https://github.com/o/r/pull/${number}#issuecomment-${postAttempts}`,
+        };
+        comments.push(c);
+        return c;
+      }
+      if (args.includes('--slurp')) return [comments];
+      if (args.includes('user')) return { login: 'owner', id: 7 };
+      return { state: 'open', draft: false, user: { login: 'owner' }, head: { sha: head } };
+    };
+    const call = () => publishGreptileCall(
+      { repo: 'o/r', number, head, reason: 'Manual review', history: { evidenceRoot }, onRefused: () => { refused++; } },
+      { json: gh },
+    );
+    return { call, callsFile, comments, getRefused: () => refused, getPostAttempts: () => postAttempts };
+  };
+
+  // AC1: DNS resolution failures mean POST never left the host -> clear pending, invoke onRefused, rethrow, retry succeeds.
+  const dnsErrors = [
+    'error connecting to api.github.com: dial tcp: lookup api.github.com: no such host',
+    'Could not resolve host: api.github.com',
+    'Post "https://api.github.com/repos/o/r/issues/3/comments": dial tcp: lookup api.github.com on 127.0.0.53:53: server misbehaving',
+  ];
+  for (const [index, stderr] of dnsErrors.entries()) {
+    const err = Object.assign(new Error('Command failed: gh api'), { stdout: '', stderr, status: 1, pid: 12345 });
+    const h = makeHarness(index + 1, err);
+    await assert.rejects(h.call(), thrown => thrown === err, `DNS failure must rethrow (${stderr})`);
+    assert.equal(h.getRefused(), 1, `onRefused must run on DNS failure (${stderr})`);
+    assert.deepEqual(readJson(h.callsFile), { calls: [] }, `pending must be cleared on DNS failure (${stderr})`);
+    const retried = await h.call();
+    assert.equal(retried.posted, true, `retry must post after DNS failure (${stderr})`);
+    assert.equal(h.comments.length, 1);
+    assert.equal(readJson(h.callsFile).pending, undefined);
+    assert.equal(readJson(h.callsFile).calls.length, 1);
+  }
+
+  // AC2: network failures after send (or HTTP 5xx carrying DNS words) keep pending so retry does not double-spend.
+  const ambiguousErrors = [
+    'error connecting to api.github.com: read tcp 10.0.0.2:54321->140.82.121.6:443: read: connection reset by peer',
+    'Post "https://api.github.com/repos/o/r/issues/11/comments": context deadline exceeded (Client.Timeout exceeded while awaiting headers)',
+    'gh: upstream lookup api.github.com failed (HTTP 502)',
+  ];
+  for (const [index, stderr] of ambiguousErrors.entries()) {
+    const err = Object.assign(new Error('Command failed: gh api'), { stdout: '', stderr, status: 1, pid: 12345 });
+    const h = makeHarness(index + 10, err);
+    await assert.rejects(h.call(), thrown => thrown === err, `ambiguous failure must rethrow (${stderr})`);
+    assert.equal(h.getRefused(), 0, `onRefused must not run on ambiguous failure (${stderr})`);
+    assert.deepEqual(readJson(h.callsFile), { calls: [], pending: { head } }, `pending must remain on ambiguous failure (${stderr})`);
+    await assert.rejects(h.call(), /Greptile call awaiting read-back/, `retry must block without read-back (${stderr})`);
+    assert.equal(h.getPostAttempts(), 1, 'second call must not POST while pending awaits read-back');
+  }
 });
