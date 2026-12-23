@@ -21,7 +21,9 @@ import {
 } from "./housekeep.mjs";
 import {
   NOINDEX_MARKER,
+  NO_GIT_AUTO_MAINTENANCE_ARGS,
   atomicJson,
+  disableGitAutoMaintenance,
   durableDirectory,
   ensureNoIndexMarker,
   mkdtempNoIndex,
@@ -84,18 +86,19 @@ function setMtimeRecursive(root, mtimeMs) {
   }
 }
 
-function gitRun(cwd, args) {
+function gitRun(cwd, args, extraEnv = {}) {
   const res = spawnSync("git", [
     "-c", "core.fsmonitor=false",
     "-c", "core.hooksPath=/dev/null",
     "-c", "commit.gpgsign=false",
     "-c", "user.name=Test",
     "-c", "user.email=test@example.invalid",
+    ...NO_GIT_AUTO_MAINTENANCE_ARGS,
     ...args,
   ], {
     cwd,
     encoding: "utf8",
-    env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    env: disableGitAutoMaintenance({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...extraEnv }),
   });
   assert.equal(res.status, 0, `git ${args.join(" ")} failed:\n${res.stderr}`);
   return res.stdout.trim();
@@ -1213,4 +1216,42 @@ test("hostcheck* variants (hostcheck-mini): cleans old subdirs and root .log/.sh
   for (const kept of [keepMd, freshHct, freshCopy, freshLog, freshSh, freshTxt, liveCwdDir, dirtyDir]) {
     assert.equal(fs.existsSync(kept), true, `must remain: ${kept}`);
   }
+});
+
+test("MONO-1136: git helpers and disableGitAutoMaintenance suppress detached git maintenance run and preserve external GIT_CONFIG_*", t => {
+  const dir = makeTempDir(t, "mono-1136-maint-");
+  const repoA = path.join(dir, "repo-a"), traceA = path.join(dir, "trace-a.log");
+  fs.mkdirSync(repoA, { recursive: true });
+  gitRun(repoA, ["init", "-b", "main"], { GIT_TRACE: traceA });
+  writeFile(path.join(repoA, "README.md"), "repo\n");
+  gitRun(repoA, ["add", "."], { GIT_TRACE: traceA });
+  gitRun(repoA, ["commit", "-m", "init"], { GIT_TRACE: traceA });
+  const logA = fs.readFileSync(traceA, "utf8");
+  assert.match(logA, /git commit/, "GIT_TRACE must record git commit");
+  assert.doesNotMatch(logA, /maintenance run/, "gitRun commit must not spawn git maintenance run");
+
+  const extended = disableGitAutoMaintenance({
+    PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "External",
+  });
+  assert.equal(extended.GIT_CONFIG_COUNT, "3");
+  assert.equal(extended.GIT_CONFIG_KEY_0, "user.name");
+  assert.equal(extended.GIT_CONFIG_VALUE_0, "External");
+  assert.equal(extended.GIT_CONFIG_KEY_1, "maintenance.auto");
+  assert.equal(extended.GIT_CONFIG_VALUE_1, "false");
+  assert.equal(extended.GIT_CONFIG_KEY_2, "gc.auto");
+  assert.equal(extended.GIT_CONFIG_VALUE_2, "0");
+  assert.equal(disableGitAutoMaintenance(extended).GIT_CONFIG_COUNT, "3");
+
+  const repoB = path.join(dir, "repo-b"), traceB = path.join(dir, "trace-b.log");
+  fs.mkdirSync(repoB, { recursive: true });
+  const envB = { ...extended, GIT_TRACE: traceB };
+  for (const args of [["init", "-b", "main"], ["add", "."], ["-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "env-check"]]) {
+    if (args[0] === "add") writeFile(path.join(repoB, "a.txt"), "x\n");
+    const r = spawnSync("git", args, { cwd: repoB, encoding: "utf8", env: envB });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const logB = fs.readFileSync(traceB, "utf8");
+  assert.match(logB, /git commit/);
+  assert.doesNotMatch(logB, /maintenance run/);
 });

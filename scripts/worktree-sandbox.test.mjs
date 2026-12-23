@@ -5,13 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { disableGitAutoMaintenance } from "./runtime.mjs";
 
 test("host Git probe: explicit linked-worktree metadata grant enables fetch, add and commit", t => {
   if (process.env.CODEX_SANDBOX || process.env.MONO_DELIVERY_SANDBOX === "1") {
     t.skip("deferred: nested sandbox; owner: orchestrator on the host, at deploy"); return;
   }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" });
+  Object.assign(env, disableGitAutoMaintenance({ GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" }));
   const run = (command, args, cwd) => spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 60_000 });
   const ok = result => { assert.equal(result.status, 0, JSON.stringify(result)); return result.stdout.trim(); };
   const version = ok(run("codex", ["--version"]));
