@@ -1363,7 +1363,10 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
   atomicJson(file, superseded);
   fs.unlinkSync(f.recordFile);
   stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
-  atomicJson(f.recordFile, { ...f.record, pr });
+  const shipCert465 = f.record.qaAdmission.shipCertificate.replace(/PR: #1\b/, `PR: #${pr}`);
+  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  atomicJson(expectedFile, { ...read(expectedFile), shipCertificate: shipCert465 });
+  atomicJson(f.recordFile, { ...f.record, pr, qaAdmission: { ...f.record.qaAdmission, shipCertificate: shipCert465 } });
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
   f.confirm();
   const result = await f.runRelease();
