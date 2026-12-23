@@ -400,8 +400,8 @@ Mono и профили вне этих папок планируем в след
 
 ### Как установить с общей папкой агентов
 
-Например, кроме основного профиля есть только `~/.claude-work`, а
-`~/.claude-work/agents` ссылается на существующую папку `~/.claude/agents`.
+Например, кроме основного профиля есть только `~/.claude-second`, а
+`~/.claude-second/agents` ссылается на существующую папку `~/.claude/agents`.
 Оставьте ссылку на месте. Сами папки профилей должны быть обычными
 каталогами. Один запуск подготовит в общей папке отдельные роли для каждого
 профиля и продукта. При первой установке [зарегистрируйте продукты вне
@@ -410,13 +410,13 @@ Mono и профили вне этих папок планируем в след
 После публикации задайте в Bash абсолютные пути `TAG_COPY` к проверенной
 копии тега и `PRODUCT_CONFIG` к файлу `.agents/mono-workflow.config.json`
 постоянной копии Mono. При обновлении сначала выполните подготовку ниже.
-Замените `~/.claude-work` в примере своей папкой или уберите параметр
+Замените `~/.claude-second` в примере своей папкой или уберите параметр
 `--profile` вместе с путём, если достаточно автоматического поиска.
 
 ```bash
 PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
 args=(--repo "$TAG_COPY" --tag v0.75.0 --root "$PRODUCT_STATE"
-      --config "$PRODUCT_CONFIG" --issue MONO-902 --profile "$HOME/.claude-work")
+      --config "$PRODUCT_CONFIG" --issue "<ISSUE-KEY>" --profile "$HOME/.claude-second")
 node "$TAG_COPY/scripts/workbench-products.mjs" "$PRODUCT_STATE/workbench/products.json" &&
   node "$TAG_COPY/scripts/pack-install.mjs" "${args[@]}" --check-admission
 ```
