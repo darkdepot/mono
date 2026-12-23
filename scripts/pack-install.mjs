@@ -21,7 +21,7 @@ import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
-import { claudeReadyDigest, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
+import { claudeReadyDigest, neutralizeLegacyCompactionHook, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, isOperationProcessDead, nextRollbackPublicationNumber, preserveRollbackOrigin, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, stageAdapterCopy, updateOperation } from './workbench-operation.mjs';
 import {
   agentLogPath,
@@ -3781,65 +3781,147 @@ export async function installAntigravity(input, overrides = {}) {
   }
 }
 
-// Removes legacy global `# mono-workbench-u3:` PreToolUse entries left by older Mono installs
-// from Claude profile settings.json files, keeping a backup copy before each edit.
-export function cleanupLegacyClaudeU3Hooks({ home = os.homedir(), profileDirs = [], exclude = () => false } = {}) {
-  const candidates = [];
-  const seen = new Set();
-  const addDir = dir => {
+// Canonicalize parent directory aliases (e.g. /var -> /private/var) without resolving a final symlink
+// on the profile entry itself, so an excluded symlink pointing to an active profile never excludes it.
+const profileEntryLocation = dir => {
+  const resolved = path.resolve(dir);
+  return path.join(resolvedLocation(path.dirname(resolved)), path.basename(resolved));
+};
+
+// Removes legacy Mono-generated `# mono-workbench-u3:` PreToolUse and `PreCompact` entries
+// from Claude profile and known product settings.json files (with byte-exact backup and
+// concurrent-write retry), and neutralizes exact released copies of `defer-auto-compaction.sh`.
+export function cleanupLegacyClaudeU3Hooks({
+  home = os.homedir(),
+  profileDirs = [],
+  productRoots = [],
+  orchestratorRoots = [],
+  productsRoot = null,
+  excludePlaces = [],
+  exclude = null,
+} = {}) {
+  const excludedSet = new Set(excludePlaces.filter(Boolean).map(profileEntryLocation));
+  const isExcluded = dir => excludedSet.has(profileEntryLocation(dir)) || Boolean(exclude?.(dir));
+  const settingsTargets = [];
+  const seenSettings = new Set();
+  const addSettingsFile = file => {
+    if (!file || typeof file !== 'string') return;
+    const resolved = path.resolve(file);
+    const key = resolvedLocation(resolved);
+    if (seenSettings.has(key)) return;
+    seenSettings.add(key);
+    settingsTargets.push(resolved);
+  };
+  const addProfileDir = dir => {
     if (!dir || typeof dir !== 'string') return;
     const resolved = path.resolve(dir);
-    if (exclude(resolved)) return;
-    const key = resolvedLocation(resolved);
-    if (seen.has(key)) return;
-    seen.add(key);
-    candidates.push(resolved);
+    if (isExcluded(resolved)) return;
+    addSettingsFile(path.join(resolved, 'settings.json'));
   };
-  for (const dir of profileDirs) addDir(dir);
+  for (const dir of profileDirs) addProfileDir(dir);
   if (home && fs.existsSync(home)) {
     try {
       for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
         if (entry.name !== '.claude' && !entry.name.startsWith('.claude-')) continue;
         if (!entry.isDirectory()) continue;
-        addDir(path.join(home, entry.name));
+        addProfileDir(path.join(home, entry.name));
       }
     } catch { /* missing or unreadable home is never fatal */ }
   }
+  for (const productRoot of productRoots) {
+    if (!productRoot || typeof productRoot !== 'string') continue;
+    addSettingsFile(path.join(path.resolve(productRoot), '.claude/settings.json'));
+  }
+
   const cleaned = [];
+  const warnings = [];
   const errors = [];
-  for (const dir of candidates) {
-    const settingsFile = path.join(dir, 'settings.json');
+  for (const settingsFile of settingsTargets) {
     try {
-      const res = removeLegacyU3Hooks(settingsFile, { tag: null, backup: true });
+      const res = removeLegacyU3Hooks(settingsFile, { tag: null, includePreCompact: true, backup: true });
       if (res.error) errors.push({ file: settingsFile, error: res.error });
-      else if (res.changed) cleaned.push(res);
+      else if (res.warning) {
+        console.warn(`warning: ${res.warning}`);
+        warnings.push({ file: settingsFile, warning: res.warning });
+      } else if (res.changed) cleaned.push(res);
     } catch (error) {
       errors.push({ file: settingsFile, error: error.message });
     }
   }
-  return { cleaned, errors };
+
+  const hookFiles = [];
+  const seenHooks = new Set();
+  const addOrchRoot = dir => {
+    if (!dir || typeof dir !== 'string') return;
+    const hookFile = path.join(path.resolve(dir), 'hooks/defer-auto-compaction.sh');
+    const key = resolvedLocation(hookFile);
+    if (seenHooks.has(key)) return;
+    seenHooks.add(key);
+    hookFiles.push(hookFile);
+  };
+  for (const dir of orchestratorRoots) addOrchRoot(dir);
+  const orchBase = productsRoot
+    ? path.resolve(productsRoot)
+    : (home ? path.join(path.resolve(home), '.mono-agent-workflow/orchestrator') : null);
+  if (orchBase && fs.existsSync(orchBase)) {
+    try {
+      for (const entry of fs.readdirSync(orchBase, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        addOrchRoot(path.join(orchBase, entry.name));
+      }
+    } catch { /* missing or unreadable orchestrator base is never fatal */ }
+  }
+
+  const neutralizedCompactionHooks = [];
+  for (const hookFile of hookFiles) {
+    try {
+      const res = neutralizeLegacyCompactionHook(hookFile);
+      if (res.warning) {
+        console.warn(`warning: ${res.warning}`);
+        warnings.push({ file: hookFile, warning: res.warning });
+      } else if (res.changed) neutralizedCompactionHooks.push(res);
+    } catch (error) {
+      errors.push({ file: hookFile, error: error.message });
+    }
+  }
+  return { cleaned, neutralizedCompactionHooks, warnings, errors };
 }
 
 export async function installPack(input, overrides = {}) {
   const outcomeResult = await installMultiPlace(input, overrides);
   if (!input?.checkAdmission && outcomeResult.outcome === 'installed') {
     const home = input?.home ?? input?.env?.HOME ?? os.homedir();
-    const removedSet = new Set(
-      [...(outcomeResult.removedPlaces ?? []), ...(input?.removePlaces ?? [])]
-        .filter(Boolean)
-        .map(dir => resolvedLocation(path.resolve(dir))),
-    );
     const claudeDirs = [
       ...(outcomeResult.places ?? []).filter(p => p.kind === 'claude').map(p => p.place),
       ...(input?.profiles ?? []),
       ...(input?.env?.CLAUDE_CONFIG_DIR ? [input.env.CLAUDE_CONFIG_DIR] : []),
     ];
+    const productRoots = [];
+    if (input?.config) productRoots.push(path.dirname(path.dirname(path.resolve(input.config))));
+    if (outcomeResult.workbench?.productRoot) productRoots.push(outcomeResult.workbench.productRoot);
+    const registryRoot = input?.root ? path.resolve(input.root) : workbenchStateRoot(home);
+    const productsFile = path.join(registryRoot, 'workbench/products.json');
+    try {
+      if (fs.lstatSync(productsFile, { throwIfNoEntry: false })?.isFile()) {
+        const rows = JSON.parse(fs.readFileSync(productsFile, 'utf8'));
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            if (typeof row?.productRoot === 'string' && row.productRoot) productRoots.push(row.productRoot);
+          }
+        }
+      }
+    } catch { /* missing or unreadable products.json is never fatal */ }
     const u3Cleanup = cleanupLegacyClaudeU3Hooks({
       home,
       profileDirs: claudeDirs,
-      exclude: dir => removedSet.has(resolvedLocation(path.resolve(dir))),
+      productRoots,
+      orchestratorRoots: input?.root ? [input.root] : [],
+      productsRoot: input?.productsRoot ?? null,
+      excludePlaces: [...(outcomeResult.removedPlaces ?? []), ...(input?.removePlaces ?? [])],
     });
     if (u3Cleanup.cleaned.length) outcomeResult.removedLegacyU3Hooks = u3Cleanup.cleaned;
+    if (u3Cleanup.neutralizedCompactionHooks.length) outcomeResult.neutralizedCompactionHooks = u3Cleanup.neutralizedCompactionHooks;
+    if (u3Cleanup.warnings.length) outcomeResult.legacyHookCleanupWarnings = u3Cleanup.warnings;
     if (u3Cleanup.errors.length) outcomeResult.removedLegacyU3HookErrors = u3Cleanup.errors;
   }
   if (input?.antigravity && !input?.checkAdmission) {

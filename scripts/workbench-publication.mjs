@@ -64,6 +64,7 @@ export function atomicJson(file, value, mode = 0o600) {
   const temp = `${file}.${crypto.randomUUID()}.tmp`;
   const fd = fs.openSync(temp, 'wx', mode);
   try {
+    fs.fchmodSync(fd, mode);
     fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n');
     fs.fsyncSync(fd);
   } finally {
@@ -444,7 +445,7 @@ function syncProbeAfterManifestEdit({ root, monoRoot, home, profile, configDir, 
 
 // Crash-safe 3-step retargeting between probe roots (U27):
 // 1. Add row to new manifest -> 2. Update root in registry -> 3. Remove row from old manifest
-// -> 4. Sync both probe publications, temporary U3 settings entries, and target U4 bundle.
+// -> 4. Sync both probe publications, U12 delivery ban entries, and target U4 bundle.
 export function retargetTestSession(monoRoot, {
   claudeId,
   fromRoot,
@@ -2126,18 +2127,94 @@ export function checkLiveClaudeVersions(profiles, { knownSessionIds = null, chec
 
 const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 
-function isU3HookCommand(hook, tag = null) {
-  const cmd = hook?.command;
-  if (typeof cmd !== 'string') return false;
-  if (tag !== null) return cmd.includes(`${U3_MARKER_PREFIX}${tag}\n`) || cmd.includes(`${U3_MARKER_PREFIX}${tag}'`);
-  return cmd.includes(U3_MARKER_PREFIX);
+// Exact command shape emitted by the only released format of buildU3HookEntry (MONO-922, c004de70):
+// `/bin/sh -c '<6 or 9 fixed lines starting with # mono-workbench-u3:<tag> and ending with workbench-boundary.mjs ... --expected-sid "$sid" || exit 2>'`
+const SHELL_SINGLE_QUOTED = "'(?:[^']|'\\\\'')+'";
+const MONO_U3_COMMAND_WRAPPER_RE = new RegExp(`^/bin/sh -c ${SHELL_SINGLE_QUOTED}$`, 'u');
+const MONO_U3_HEADER_RE = /^# mono-workbench-u3:([\w:.-]+)$/u;
+const MONO_U3_SID_RE = new RegExp(
+  `^sid=\\$\\(printf '%s' "\\$input" \\| ${SHELL_SINGLE_QUOTED} -er '\\.session_id \\| strings \\| select\\(length > 0\\)' 2>/dev/null\\) \\|\\| exit 2$`,
+  'u',
+);
+const MONO_U3_CASE_ARMS_RE = /^  '[\w-]+'(?:\|'[\w-]+')*\) ;;$/u;
+const MONO_U3_EXEC_RE = new RegExp(
+  `^printf '%s' "\\$input" \\| ${SHELL_SINGLE_QUOTED} '(?:[^']|'\\\\'')*workbench-boundary\\.mjs' --root ${SHELL_SINGLE_QUOTED} --mono-root ${SHELL_SINGLE_QUOTED} --profile ${SHELL_SINGLE_QUOTED} --config-dir ${SHELL_SINGLE_QUOTED} --mode '(?:work|probe)' --expected-sid "\\$sid" \\|\\| exit 2$`,
+  'u',
+);
+
+function isMonoU3HookCommand(hook, tag = null) {
+  if (!hook || typeof hook !== 'object') return false;
+  if (hook.type !== 'command' || typeof hook.command !== 'string') return false;
+  const cmd = hook.command;
+  if (!MONO_U3_COMMAND_WRAPPER_RE.test(cmd)) return false;
+  const body = cmd.slice("/bin/sh -c '".length, -1).replaceAll("'\\''", "'");
+  const lines = body.split('\n');
+  if (lines.length !== 6 && lines.length !== 9) return false;
+  const header = MONO_U3_HEADER_RE.exec(lines[0]);
+  if (!header) return false;
+  if (tag !== null && header[1] !== tag) return false;
+  if (lines[1] !== 'input=$(cat) || exit 2') return false;
+  if (lines[2] !== '[ -n "$input" ] || exit 2') return false;
+  if (!MONO_U3_SID_RE.test(lines[3])) return false;
+  if (lines.length === 6) {
+    if (lines[4] !== 'exit 0') return false;
+    return MONO_U3_EXEC_RE.test(lines[5]);
+  }
+  if (lines[4] !== 'case "$sid" in') return false;
+  if (!MONO_U3_CASE_ARMS_RE.test(lines[5])) return false;
+  if (lines[6] !== '  *) exit 0 ;;') return false;
+  if (lines[7] !== 'esac') return false;
+  return MONO_U3_EXEC_RE.test(lines[8]);
 }
 
 export function isTaggedU3Entry(entry, tag = null) {
   if (!entry || typeof entry !== 'object') return false;
-  if (Array.isArray(entry.hooks)) return entry.hooks.some(hook => isU3HookCommand(hook, tag));
-  return isU3HookCommand(entry, tag);
+  if (entry.matcher !== '.*' || !Array.isArray(entry.hooks)) return false;
+  return entry.hooks.some(hook => isMonoU3HookCommand(hook, tag));
 }
+
+function stripMatchingQuotes(token) {
+  if (token.length >= 2 && ((token.startsWith("'") && token.endsWith("'")) || (token.startsWith('"') && token.endsWith('"')))) {
+    return token.slice(1, -1);
+  }
+  return token;
+}
+
+// Exact PreCompact command prescribed by Mono's orchestrate SKILL.md since MONO-34 (da3933b2):
+// matcher: "auto", type: "command", command: "bash <orchestrator-root>/hooks/defer-auto-compaction.sh <orchestrator-root>"
+function isMonoPreCompactHookCommand(hook) {
+  if (!hook || typeof hook !== 'object') return false;
+  if (hook.type !== 'command' || typeof hook.command !== 'string') return false;
+  const trimmed = hook.command.trim();
+  const match = /^bash\s+((?:'[^'\r\n]+'|"[^"\r\n]+"|[^\s"'`;&|<>()]+))\s+((?:'[^'\r\n]+'|"[^"\r\n]+"|[^\s"'`;&|<>()]+))$/u.exec(trimmed);
+  if (!match) return false;
+  const scriptPath = stripMatchingQuotes(match[1]);
+  const argRoot = stripMatchingQuotes(match[2]).replace(/\/+$/, '');
+  const suffix = '/hooks/defer-auto-compaction.sh';
+  if (!scriptPath.endsWith(suffix)) return false;
+  const scriptRoot = scriptPath.slice(0, -suffix.length).replace(/\/+$/, '');
+  if (!scriptRoot || scriptRoot !== argRoot) return false;
+  return /^(?:~|\/).*\/\.mono-agent-workflow\/orchestrator\/[^/]+$/u.test(scriptRoot);
+}
+
+export function isLegacyMonoPreCompactEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.matcher !== 'auto' || !Array.isArray(entry.hooks)) return false;
+  return entry.hooks.some(hook => isMonoPreCompactHookCommand(hook));
+}
+
+// SHA-256 of the only released version of orchestrator-compaction-hook.sh (MONO-34 da3933b2 through MONO-857 daf3005b).
+export const RELEASED_COMPACTION_HOOK_SHA256 = new Set([
+  '61f04aadce7e06e9a0c8ccdbbac71bb4c445a62318e36c5c0bff81bc017e2ac2',
+]);
+export const RETIRED_COMPACTION_HOOK_SCRIPT = [
+  '#!/bin/sh',
+  '# Mono compaction deferral hook retired (MONO-1122); always allow compaction.',
+  'cat >/dev/null 2>&1 || true',
+  "printf '{}\\n'",
+  '',
+].join('\n');
+export const LEGACY_SETTINGS_MAX_ATTEMPTS = 5;
 
 // --- U12 Separate delivery-ban PreToolUse entry on mcp__ ---
 // Lists test session IDs and allowed read tools directly inside the command.
@@ -2266,6 +2343,21 @@ export function removeU12DeliveryBanHook(settingsFile, monoRoot, { removeEmptyFi
   return { removed: true, pendingIds: [] };
 }
 
+function writeFileTempWithMode(file, content, mode) {
+  const dir = path.dirname(file);
+  durableDir(dir);
+  const temp = `${file}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, 'wx', mode);
+  try {
+    fs.fchmodSync(fd, mode);
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return temp;
+}
+
 function writeSettingsBackup(settingsFile, rawBytes, mode) {
   const candidates = [
     `${settingsFile}.pre-u3-cleanup.bak`,
@@ -2275,6 +2367,7 @@ function writeSettingsBackup(settingsFile, rawBytes, mode) {
     try {
       const fd = fs.openSync(target, 'wx', mode);
       try {
+        fs.fchmodSync(fd, mode);
         fs.writeFileSync(fd, rawBytes);
         fs.fsyncSync(fd);
       } finally {
@@ -2290,67 +2383,182 @@ function writeSettingsBackup(settingsFile, rawBytes, mode) {
   throw new Error('Workbench: не удалось создать резервную копию ' + settingsFile);
 }
 
-// Removes legacy `# mono-workbench-u3:` PreToolUse entries while keeping every foreign hook
-// and setting untouched. Creates a byte-exact backup before modifying the file; missing files
-// or hooks are a clean no-op.
-export function removeLegacyU3Hooks(settingsFile, {
-  tag = null,
-  backup = true,
-  removeEmptyFile = false,
-  preserveHooks = false,
-  preservePreToolUse = false,
-} = {}) {
-  const info = stat(settingsFile);
-  if (!info || !info.isFile()) return { file: settingsFile, changed: false, removed: 0, backup: null };
-  const raw = fs.readFileSync(settingsFile, 'utf8');
-  let doc;
-  try { doc = JSON.parse(raw); }
-  catch (error) {
-    return { file: settingsFile, changed: false, removed: 0, backup: null, error: `неверный JSON: ${error.message}` };
-  }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
-    return { file: settingsFile, changed: false, removed: 0, backup: null };
-  }
-  const list = Array.isArray(doc?.hooks?.PreToolUse) ? doc.hooks.PreToolUse : null;
-  if (!list) return { file: settingsFile, changed: false, removed: 0, backup: null };
-  let removed = 0;
+function filterHookList(list, expectedMatcher, matchesHook) {
+  let count = 0;
   const filtered = [];
   for (const item of list) {
-    if (item && typeof item === 'object' && Array.isArray(item.hooks)) {
-      const keptHooks = item.hooks.filter(hook => !isU3HookCommand(hook, tag));
+    if (item && typeof item === 'object' && item.matcher === expectedMatcher && Array.isArray(item.hooks)) {
+      const keptHooks = item.hooks.filter(hook => !matchesHook(hook));
       if (keptHooks.length === item.hooks.length) {
         filtered.push(item);
       } else {
-        removed += item.hooks.length - keptHooks.length;
+        count += item.hooks.length - keptHooks.length;
         if (keptHooks.length > 0) filtered.push({ ...item, hooks: keptHooks });
       }
-    } else if (isU3HookCommand(item, tag)) {
-      removed += 1;
     } else {
       filtered.push(item);
     }
   }
-  if (removed === 0) return { file: settingsFile, changed: false, removed: 0, backup: null };
-  const mode = (info.mode & 0o777) || 0o600;
-  const backupFile = backup ? writeSettingsBackup(settingsFile, raw, mode) : null;
-  const nextDoc = structuredClone(doc);
-  if (filtered.length > 0 || preservePreToolUse) {
-    nextDoc.hooks.PreToolUse = filtered;
-  } else {
-    delete nextDoc.hooks.PreToolUse;
-    if (!Object.keys(nextDoc.hooks).length && !preserveHooks) delete nextDoc.hooks;
+  return { filtered, count };
+}
+
+// Removes exact Mono-generated legacy `# mono-workbench-u3:` PreToolUse entries (and optionally
+// Mono's exact PreCompact deferral entries) while keeping every foreign hook and setting untouched.
+// Preserves exact file mode via fchmod, creates a byte-exact backup before modifying, and re-checks
+// file bytes immediately before rename to avoid overwriting concurrent Claude writes (up to maxAttempts).
+export function removeLegacyU3Hooks(settingsFile, {
+  tag = null,
+  includePreCompact = false,
+  backup = true,
+  removeEmptyFile = false,
+  preserveHooks = false,
+  preservePreToolUse = false,
+  maxAttempts = LEGACY_SETTINGS_MAX_ATTEMPTS,
+  beforeRename = null,
+} = {}) {
+  const dir = path.dirname(settingsFile);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const info = stat(settingsFile);
+    if (!info || !info.isFile()) return { file: settingsFile, changed: false, removed: 0, backup: null };
+    const rawBytes = fs.readFileSync(settingsFile);
+    const raw = rawBytes.toString('utf8');
+    let doc;
+    try { doc = JSON.parse(raw); }
+    catch (error) {
+      return { file: settingsFile, changed: false, removed: 0, backup: null, error: `неверный JSON: ${error.message}` };
+    }
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      return { file: settingsFile, changed: false, removed: 0, backup: null };
+    }
+
+    const nextDoc = structuredClone(doc);
+    let removed = 0;
+
+    const preList = Array.isArray(doc?.hooks?.PreToolUse) ? doc.hooks.PreToolUse : null;
+    if (preList) {
+      const { filtered, count } = filterHookList(preList, '.*', hook => isMonoU3HookCommand(hook, tag));
+      if (count > 0) {
+        removed += count;
+        if (filtered.length > 0 || preservePreToolUse) nextDoc.hooks.PreToolUse = filtered;
+        else delete nextDoc.hooks.PreToolUse;
+      }
+    }
+
+    if (includePreCompact) {
+      const compactList = Array.isArray(doc?.hooks?.PreCompact) ? doc.hooks.PreCompact : null;
+      if (compactList) {
+        const { filtered, count } = filterHookList(compactList, 'auto', isMonoPreCompactHookCommand);
+        if (count > 0) {
+          removed += count;
+          if (filtered.length > 0) nextDoc.hooks.PreCompact = filtered;
+          else delete nextDoc.hooks.PreCompact;
+        }
+      }
+    }
+
+    if (removed === 0) return { file: settingsFile, changed: false, removed: 0, backup: null };
+
+    if (nextDoc.hooks && !Object.keys(nextDoc.hooks).length && !preserveHooks) {
+      delete nextDoc.hooks;
+    }
+
+    const mode = (info.mode & 0o777) || 0o600;
+    if (removeEmptyFile && !Object.keys(nextDoc).length) {
+      if (typeof beforeRename === 'function') beforeRename({ attempt, settingsFile, stage: 'unlink' });
+      const currentInfo = stat(settingsFile);
+      if (!currentInfo || !currentInfo.isFile()) return { file: settingsFile, changed: false, removed: 0, backup: null };
+      if (!fs.readFileSync(settingsFile).equals(rawBytes)) continue;
+      const backupFile = backup ? writeSettingsBackup(settingsFile, rawBytes, mode) : null;
+      if (!fs.readFileSync(settingsFile).equals(rawBytes)) {
+        if (backupFile) try { fs.rmSync(backupFile, { force: true }); } catch { /* ignore */ }
+        continue;
+      }
+      fs.unlinkSync(settingsFile);
+      syncDir(dir);
+      return { file: settingsFile, changed: true, removed, backup: backupFile };
+    }
+
+    const temp = writeFileTempWithMode(settingsFile, JSON.stringify(nextDoc, null, 2) + '\n', mode);
+    let backupFile = null;
+    try {
+      if (typeof beforeRename === 'function') beforeRename({ attempt, settingsFile, temp });
+      const currentInfo = stat(settingsFile);
+      if (!currentInfo || !currentInfo.isFile()) {
+        fs.rmSync(temp, { force: true });
+        return { file: settingsFile, changed: false, removed: 0, backup: null };
+      }
+      if (!fs.readFileSync(settingsFile).equals(rawBytes)) {
+        fs.rmSync(temp, { force: true });
+        continue;
+      }
+      if (backup) {
+        backupFile = writeSettingsBackup(settingsFile, rawBytes, mode);
+        if (!fs.readFileSync(settingsFile).equals(rawBytes)) {
+          fs.rmSync(temp, { force: true });
+          try { fs.rmSync(backupFile, { force: true }); } catch { /* ignore */ }
+          continue;
+        }
+      }
+      fs.renameSync(temp, settingsFile);
+      syncDir(dir);
+      return { file: settingsFile, changed: true, removed, backup: backupFile };
+    } catch (error) {
+      try { fs.rmSync(temp, { force: true }); } catch { /* ignore */ }
+      throw error;
+    }
   }
-  if (removeEmptyFile && !Object.keys(nextDoc).length) {
-    fs.unlinkSync(settingsFile);
-    syncDir(path.dirname(settingsFile));
-    return { file: settingsFile, changed: true, removed, backup: backupFile };
+
+  return {
+    file: settingsFile,
+    changed: false,
+    removed: 0,
+    backup: null,
+    deferred: true,
+    warning: `файл ${settingsFile} изменялся параллельно (${maxAttempts} попыток); оставлен без изменений, хук будет снят при следующем обновлении`,
+  };
+}
+
+// Replaces an exact released copy of Mono's defer-auto-compaction.sh with a harmless allow-all no-op.
+// Files with modified or unknown contents are never touched.
+export function neutralizeLegacyCompactionHook(hookFile, {
+  maxAttempts = LEGACY_SETTINGS_MAX_ATTEMPTS,
+  beforeRename = null,
+} = {}) {
+  const dir = path.dirname(hookFile);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const info = stat(hookFile);
+    if (!info || !info.isFile()) return { file: hookFile, changed: false };
+    const rawBytes = fs.readFileSync(hookFile);
+    if (!RELEASED_COMPACTION_HOOK_SHA256.has(sha(rawBytes))) {
+      return { file: hookFile, changed: false };
+    }
+    const mode = (info.mode & 0o777) || 0o755;
+    const temp = writeFileTempWithMode(hookFile, RETIRED_COMPACTION_HOOK_SCRIPT, mode);
+    try {
+      if (typeof beforeRename === 'function') beforeRename({ attempt, hookFile, temp });
+      const currentInfo = stat(hookFile);
+      if (!currentInfo || !currentInfo.isFile()) {
+        fs.rmSync(temp, { force: true });
+        return { file: hookFile, changed: false };
+      }
+      if (!fs.readFileSync(hookFile).equals(rawBytes)) {
+        fs.rmSync(temp, { force: true });
+        continue;
+      }
+      fs.renameSync(temp, hookFile);
+      syncDir(dir);
+      return { file: hookFile, changed: true };
+    } catch (error) {
+      try { fs.rmSync(temp, { force: true }); } catch { /* ignore */ }
+      throw error;
+    }
   }
-  atomicJson(settingsFile, nextDoc, mode);
-  const readBack = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
-  if (canonical(readBack) !== canonical(nextDoc)) {
-    throw new Error('Workbench: не подтверждено снятие записи настроек ' + settingsFile);
-  }
-  return { file: settingsFile, changed: true, removed, backup: backupFile };
+  return {
+    file: hookFile,
+    changed: false,
+    deferred: true,
+    warning: `файл ${hookFile} изменялся параллельно (${maxAttempts} попыток); оставлен без изменений, будет обновлён при следующем обновлении`,
+  };
 }
 
 export function removeSettingsHook(settingsFile, tag = null, { backup = false, removeEmptyFile = false, preserveHooks = false, preservePreToolUse = false } = {}) {

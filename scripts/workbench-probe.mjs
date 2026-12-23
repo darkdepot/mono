@@ -33,7 +33,6 @@ import {
 import {
   canRemoveControlledFaultEntry,
   createReadOnlyBaselineCopy,
-  ensureProbeBoundaryEntryRestored,
   isolateProbeSessionsInRegistry,
   probeBaselinePath,
   publishRollbackPublication,
@@ -307,9 +306,8 @@ export function prepareProbeBaseline({
 
 // U6 probe-root rollback: rolls back ONLY this probe root to its read-only baseline
 // under a NEW publication number N+1 (preserving testIds and invalidating prior adoptions).
-// Never touches work ready.json, work publication, work U3 entry, foreign settings, or test registry.
-// Under a recorded U9 controlled fault, restores the probe's temporary U3 entry before switching
-// back and keeps addressed sessions un-isolated so they adopt N+1 or continue via adapter.
+// Never touches work ready.json, work publication, foreign settings, or test registry.
+// Under a recorded U9 controlled fault, keeps addressed sessions un-isolated so they adopt N+1 or continue via adapter.
 export function rollbackProbeToBaseline({
   home = defaultHome,
   workRoot = monoStateRoot(home),
@@ -336,18 +334,6 @@ export function rollbackProbeToBaseline({
   const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
   const discovered = discoverProfiles(realHome, [...listed, ...extraProfiles, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])]);
   const profiles = discovered.filter(p => savedManifest.manifest.profiles.includes(p.name));
-
-  // If a controlled U9 fault removed or damaged the probe's temporary U3 entry, restore it BEFORE switching back.
-  ensureProbeBoundaryEntryRestored({
-    probeRoot: root,
-    workRoot,
-    label,
-    profiles,
-    manifest: savedManifest.manifest,
-    sourceScriptsDir,
-    nodeBin,
-    jqBin,
-  });
 
   const priorPub = readPublication(root, { home: realHome, mode: 'probe', allowLegacyPub0: false });
   const baselinePackRoot = baseline.baselinePackRoot;

@@ -3177,9 +3177,9 @@ the digest-checked test registry (`workbench/test-registry.json`), completion
 receipts (`workbench/retired-receipts/<workbenchId>__<claudeId>.receipt`, whose
 presence unconditionally isolates the ID even over `handedOver`), probe manifests
 and the monotonically growing `testIds` set carried in every publication record.
-Probe roots isolate their pointers, publications, hooks and temporary labeled U3
-entries (`# mono-workbench-u3:probe:<label>`) from the work root and from each
-other, and out-of-process cleanup removes only its labeled entry. Acceptance
+Probe roots isolate their pointers, publications and hooks from the work root and
+from each other, and out-of-process cleanup removes only its own probe artifacts
+(including any leftover legacy labeled hook entry). Acceptance
 sessions linked to a candidate root (U25) keep their candidate manifest until
 handover and adopt a ready work publication directly without transferring
 candidate adoption or triggering work rollback on link errors.
