@@ -594,12 +594,18 @@ function hasShipReport(root, issue, attempt) {
 export async function collectOnce(options, io = {}) {
   await collectRound(options, io);
   const { root, issue, attempt } = options;
-  // MONO-1101: auto-merge confirmed green Ship + green CI PRs directly from the host collector
-  // (no idle wait for orchestrator wakeup or watch-workers.mjs). Honors control.halt and autoMerge: false.
+  // MONO-1101 / MONO-1110: auto-merge confirmed green Ship + green CI PRs directly from the host collector
+  // only after a passing Mono review receipt exists for the exact head (triggering the review round immediately
+  // when missing instead of stalling). Honors control.halt and autoMerge: false.
   if (io.tryAutoMergeAttempt || hasShipReport(root, issue, attempt)) {
     try {
       const runAutoMerge = io.tryAutoMergeAttempt ?? (await import("./auto-merge.mjs")).tryAutoMergeAttempt;
-      const merged = await runAutoMerge(options, io.autoMergeIo);
+      let merged = await runAutoMerge(options, io.autoMergeIo);
+      if (merged?.action === "review-requested") {
+        log(options, `auto-merge: no passing review receipt; requested review round ${merged.collectionId ?? ""}`.trim());
+        await collectRound(options, io);
+        merged = await runAutoMerge(options, io.autoMergeIo);
+      }
       if (merged?.action === "merged") {
         log(options, `auto-merged PR on ${merged.merge?.slice(0, 8) ?? "head"}${merged.closed ? " (closed)" : merged.awaitingValidation ? " (awaiting main validation)" : ""}`);
       } else if (merged?.action === "stopped") {

@@ -17,6 +17,7 @@ import {
 } from './code-review.mjs';
 import {
   admitRound,
+  readLedger,
   recordResult,
   reviewSessionStore,
 } from './review-rounds.mjs';
@@ -520,9 +521,19 @@ test('MONO-1101: auto-merge merges green Ship via collector without watcher, sup
     stage: 'mono-deliver',
     worktree: env.repo,
     config: configFile,
+    evidenceRoot: env.evidenceRoot,
     spawned_at: spawnedIso,
     ...FIXTURE_IDENTITY,
   };
+  const passingReceipt = {
+    producer: REVIEW_PRODUCER,
+    head,
+    base: env.base,
+    review: { outcome: 'clean', round: 1 },
+    consistency: { passed: true, error: null },
+    verification: { source: 'ci', exitCode: 0 },
+  };
+  atomicJson(path.join(env.evidenceRoot, `${head}.json`), { receipt: passingReceipt, checksum: digest(passingReceipt) });
   atomicJson(path.join(env.root, 'workers.json'), { [issue]: entry });
   const phaseBase = {
     issue, attempt: 1, stage: 'mono-deliver', kind: 'phase', ...FIXTURE_IDENTITY,
@@ -1480,4 +1491,266 @@ test('MONO-1101 solo-owner flow: zero GitHub reviews + passing Mono receipt merg
   assert.equal(resChangesRequested.blocked, true);
   assert.match(resChangesRequested.reason, /outstanding changes requested/);
   assert.deepEqual(blockedCalls, []);
+});
+
+test('MONO-1110: collector auto-merge requires a passing Mono review receipt for exact head, triggers review when missing, rejects older-head receipts, and deliver skill requires review', async t => {
+  const env = initRepo(t, 'mono-1110-review-receipt-');
+  const configFile = path.join(env.repo, '.agents/mono-workflow.config.json');
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  atomicJson(configFile, {
+    schemaVersion: 1,
+    projectName: 'AutoMerge Review Gate Fixture',
+    linearTeam: 'Mono',
+    languages: { linear: 'Russian', repo: 'English' },
+    deploy: { targets: [{ kind: 'pack' }] },
+    orchestration: { delivery: { autoMerge: true } },
+    qa: { beforeMerge: false },
+  });
+  env.git('add', '.agents/mono-workflow.config.json');
+  env.git(...AUTHOR, 'commit', '-q', '-m', 'config');
+  const base = env.git('rev-parse', 'HEAD');
+  env.git('branch', '-f', 'review-base', base);
+
+  const headA = env.commit({ 'a.mjs': 'export const a = 10;\n' }, 'commit A');
+  const headB = env.commit({ 'a.mjs': 'export const a = 20;\n' }, 'commit B');
+  const mergeSha = 'f'.repeat(40);
+  const issue = 'MONO-1110';
+  const modelRoutes = resolveModelRoutes(env.repo, base, 'worker-default');
+
+  const stubPack = path.join(env.scratch, 'stub-pack-1110');
+  cloneTree(PACK_ROOT, stubPack);
+  // Preserve gate.mjs exports for auto-merge.mjs while stubbing CLI preflight execution to write a passing receipt.
+  fs.renameSync(path.join(stubPack, 'scripts/gate.mjs'), path.join(stubPack, 'scripts/gate-real.mjs'));
+  fs.writeFileSync(path.join(stubPack, 'scripts/gate.mjs'), `
+export * from './gate-real.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+if (process.argv[2] === 'preflight') {
+  const reqIdx = process.argv.indexOf('--request');
+  const req = JSON.parse(fs.readFileSync(process.argv[reqIdx + 1], 'utf8'));
+  const receipt = {
+    producer: 'gate-review-v3',
+    recordedAt: new Date().toISOString(),
+    packRoot: req.packRoot,
+    collectionId: req.collectionId,
+    head: req.head,
+    base: ${JSON.stringify(base)},
+    product: req.product,
+    skillsRoot: req.skillsRoot,
+    pins: req.pins,
+    root: fs.realpathSync(req.root),
+    worktree: fs.realpathSync(req.worktree),
+    evidenceRoot: fs.realpathSync(req.evidenceRoot),
+    risk: req.risk,
+    critical: req.critical,
+    workerWritableRoots: req.workerWritableRoots.map(p => fs.realpathSync(p)).sort(),
+    modelRoutes: req.modelRoutes ?? null,
+    runId: crypto.randomUUID(),
+    review: { outcome: 'clean', round: 1 },
+    verification: { ...req.verification, source: 'ci', exitCode: 0 },
+    consistency: { passed: true, error: null },
+  };
+  const histDir = path.join(req.evidenceRoot, 'history');
+  fs.mkdirSync(histDir, { recursive: true });
+  fs.writeFileSync(path.join(histDir, receipt.runId + '.json'), JSON.stringify({ receipt }));
+  fs.writeFileSync(path.join(req.evidenceRoot, req.head + '.json'), JSON.stringify({ receipt }));
+  console.log('gate preflight: pass: review clean (round 1 of 2)');
+}
+`);
+
+  const setupAttempt = (targetIssue, targetHead, { withPins = true, packRoot = PACK_ROOT } = {}) => {
+    const nowMs = Date.now();
+    const dispatchDir = path.join(env.root, 'dispatch', `${targetIssue}-a1`);
+    fs.mkdirSync(path.join(dispatchDir, 'snapshot'), { recursive: true });
+    const contractText = `# ${targetIssue}\nMandatory review before auto-merge.\n`;
+    fs.writeFileSync(path.join(dispatchDir, 'snapshot', `issue-${targetIssue}.md`), contractText);
+    const reportsDir = path.join(env.root, 'reports');
+    const writableRoots = [env.repo, reportsDir].map(p => fs.realpathSync(p)).sort();
+    let pinsBinding = null;
+    if (withPins) {
+      const pinsFile = path.join(dispatchDir, 'pins.json');
+      atomicJson(pinsFile, {
+        product: 'automerge-review-fixture',
+        root: env.root,
+        worktree: env.repo,
+        branch: 'mono/test',
+        baseRef: 'review-base',
+        base,
+        packRoot,
+        skillsRoot: packRoot,
+        evidenceRoot: env.evidenceRoot,
+        workerWritableRoots: writableRoots,
+        verification: PASS_CMD,
+        shipRepo: 'darkdepot/mono',
+        risk: 'standard',
+        critical: null,
+        release: false,
+        modelRoutes,
+        snapshot: { file: path.join(dispatchDir, 'snapshot', `issue-${targetIssue}.md`), digest: digest(contractText) },
+      });
+      pinsBinding = { file: pinsFile, digest: sha256File(pinsFile) };
+    }
+    const workersFile = path.join(env.root, 'workers.json');
+    const workers = fs.existsSync(workersFile) ? JSON.parse(fs.readFileSync(workersFile, 'utf8')) : {};
+    workers[targetIssue] = {
+      issue: targetIssue,
+      attempt: 1,
+      stage: 'mono-deliver',
+      worktree: env.repo,
+      branch: 'mono/test',
+      config: configFile,
+      evidenceRoot: env.evidenceRoot,
+      packRoot,
+      skillsRoot: packRoot,
+      workerWritableRoots: writableRoots,
+      spawned_at: new Date(nowMs - 120_000).toISOString(),
+      ...FIXTURE_IDENTITY,
+      ...(pinsBinding ? { pins: pinsBinding, pinsVersion: 0 } : {}),
+    };
+    atomicJson(workersFile, workers);
+    const phaseBase = {
+      issue: targetIssue, attempt: 1, stage: 'mono-deliver', kind: 'phase', ...FIXTURE_IDENTITY,
+    };
+    atomicJson(path.join(reportsDir, `${targetIssue}-phase-code.json`), {
+      ...phaseBase, phase: 'code', sequence: 1, status: 'done', head: targetHead, publishedAt: new Date(nowMs - 60_000).toISOString(),
+      capsule: { phase: 'code', head: targetHead, decisions: [], writable_roots: writableRoots },
+    });
+    atomicJson(path.join(reportsDir, `${targetIssue}-phase-ship.json`), {
+      ...phaseBase, phase: 'ship', sequence: 2, status: 'green', head: targetHead, publishedAt: new Date(nowMs - 10_000).toISOString(),
+      capsule: { phase: 'ship', head: targetHead, decisions: [], writable_roots: writableRoots },
+      pr: 780, prReport: { repo: 'darkdepot/mono', number: 780, head: targetHead, checks: { passed: 1, total: 1 }, mergeState: 'CLEAN' },
+    });
+  };
+
+  const writeReceipt = (receiptHead, outcome = 'clean', { filenameHead = receiptHead } = {}) => {
+    const receipt = {
+      producer: REVIEW_PRODUCER,
+      head: receiptHead,
+      base,
+      review: { outcome, round: 1 },
+      consistency: { passed: true, error: null },
+      verification: { source: 'ci', exitCode: 0 },
+    };
+    atomicJson(path.join(env.evidenceRoot, `${filenameHead}.json`), { receipt, checksum: digest(receipt) });
+  };
+
+  // 1. No receipt -> collector auto-merge DOES NOT merge and admits/triggers the review round instead of stalling.
+  setupAttempt(issue, headA, { withPins: true });
+  let deployCalls = 0;
+  const noReceiptRes = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha }; },
+  });
+  assert.equal(deployCalls, 0, 'missing review receipt must never merge');
+  assert.equal(noReceiptRes.action, 'review-requested');
+  assert.equal(noReceiptRes.collectionId, `preflight-collect:${headA}:1`);
+  const admittedLedger = readLedger(env.root, issue, 1);
+  assert.equal(admittedLedger.length, 1, 'review round admitted into host round ledger');
+  assert.equal(admittedLedger[0].admission.collectionId, `preflight-collect:${headA}:1`);
+  assert.equal(admittedLedger[0].admission.request.head, headA);
+  assert.equal(admittedLedger[0].result, null, 'newly requested round is in-flight for collector execution');
+
+  // While that admitted round is in-flight, a repeated tryAutoMergeAttempt waits without merging or double-admitting.
+  const waitingRes = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha }; },
+  });
+  assert.equal(deployCalls, 0);
+  assert.equal(waitingRes.action, 'wait');
+  assert.equal(waitingRes.reason, 'waiting-review');
+  assert.equal(readLedger(env.root, issue, 1).length, 1);
+
+  // 2. Once the review round completes with a passing receipt for exact headA -> collector auto-merge MERGES.
+  recordResult(env.root, issue, 1, admittedLedger[0].admission, { status: 'done', gate: 'gate preflight: pass: review clean' });
+  writeReceipt(headA, 'clean');
+  const mergedA = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha, outcome: 'влито, ждёт выпуска' }; },
+  });
+  assert.equal(mergedA.action, 'merged');
+  assert.equal(mergedA.closed, true);
+  assert.equal(mergedA.merge, mergeSha);
+  assert.equal(deployCalls, 1);
+
+  // 3. Receipt for an OLDER headA when current Ship head is headB -> DOES NOT merge (triggers review for headB).
+  const issueOlder = 'MONO-1111';
+  setupAttempt(issueOlder, headB, { withPins: true });
+  let olderDeployCalls = 0;
+  // evidenceRoot already has passing receipt for headA, but NO receipt for headB.
+  assert.equal(fs.existsSync(path.join(env.evidenceRoot, `${headA}.json`)), true);
+  assert.equal(fs.existsSync(path.join(env.evidenceRoot, `${headB}.json`)), false);
+  const olderRes = await tryAutoMergeAttempt({ root: env.root, issue: issueOlder, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { olderDeployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha }; },
+  });
+  assert.equal(olderDeployCalls, 0, 'receipt for older headA must never merge headB');
+  assert.equal(olderRes.action, 'review-requested');
+  assert.equal(olderRes.collectionId, `preflight-collect:${headB}:1`);
+
+  // Tampered/stale receipt written at <headB>.json whose receipt.head is headA -> MUST NOT merge.
+  const issueStalePayload = 'MONO-1112';
+  setupAttempt(issueStalePayload, headB, { withPins: false });
+  writeReceipt(headA, 'clean', { filenameHead: headB });
+  let staleDeployCalls = 0;
+  const stalePayloadRes = await tryAutoMergeAttempt({ root: env.root, issue: issueStalePayload, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { staleDeployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha }; },
+  });
+  assert.equal(staleDeployCalls, 0, 'receipt carrying older headA inside headB file must never merge');
+  assert.equal(stalePayloadRes.action, 'stopped');
+  assert.match(stalePayloadRes.reason, /Mono review receipt is stale/);
+  fs.rmSync(path.join(env.evidenceRoot, `${headB}.json`), { force: true });
+
+  // 4. Non-passing receipt (not-converged) on headB -> DOES NOT merge and does not loop; later passing receipt unblocks.
+  const issueFail = 'MONO-1113';
+  setupAttempt(issueFail, headB, { withPins: true });
+  writeReceipt(headB, 'not-converged');
+  let failDeployCalls = 0;
+  const failRes = await tryAutoMergeAttempt({ root: env.root, issue: issueFail, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { failDeployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha }; },
+  });
+  assert.equal(failDeployCalls, 0);
+  assert.equal(failRes.action, 'stopped');
+  assert.match(failRes.reason, /did not pass/);
+  assert.equal(readLedger(env.root, issueFail, 1).length, 0, 'non-passing receipt must not trigger an infinite review loop');
+  const repeatFail = await tryAutoMergeAttempt({ root: env.root, issue: issueFail, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { failDeployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha }; },
+  });
+  assert.equal(repeatFail.action, 'skip');
+  assert.equal(failDeployCalls, 0);
+  // Once a passing receipt lands for headB (e.g. after reviewRetry), collector unblocks and merges cleanly.
+  writeReceipt(headB, 'clean');
+  const recoveredRes = await tryAutoMergeAttempt({ root: env.root, issue: issueFail, attempt: 1 }, {
+    recordGreenShip: () => {},
+    runDeploy: async () => { failDeployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha }; },
+  });
+  assert.equal(recoveredRes.action, 'merged');
+  assert.equal(failDeployCalls, 1);
+
+  // 5. End-to-end collectOnce with missing receipt: triggers review round, executes gate, writes passing receipt, and merges in one cycle.
+  const headC = env.commit({ 'a.mjs': 'export const a = 30;\n' }, 'commit C');
+  const issueE2e = 'MONO-1114';
+  setupAttempt(issueE2e, headC, { withPins: true, packRoot: stubPack });
+  let e2eDeployCalls = 0;
+  const stubCollector = await import(pathToFileURL(path.join(stubPack, 'scripts/orchestrator/collector.mjs')));
+  await stubCollector.collectOnce(
+    { root: env.root, issue: issueE2e, attempt: 1 },
+    {
+      autoMergeIo: {
+        recordGreenShip: () => {},
+        runDeploy: async () => { e2eDeployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha, outcome: 'влито, ждёт выпуска' }; },
+      },
+    },
+  );
+  assert.equal(e2eDeployCalls, 1, 'collectOnce triggers missing review round and auto-merges immediately after passing receipt');
+  assert.equal(fs.existsSync(path.join(env.evidenceRoot, `${headC}.json`)), true, 'review receipt written for headC');
+  assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issueE2e, 1), 'utf8')).status, 'closed');
+
+  // 6. Deliver skill requires the review round (not optional).
+  const deliverSkill = fs.readFileSync(path.join(PACK_SRC, 'skills/deliver/SKILL.md'), 'utf8');
+  assert.doesNotMatch(deliverSkill, /Optional Preflight|optional preflight/i);
+  assert.match(deliverSkill, /Preflight \(required before Ship and auto-merge\)/);
 });

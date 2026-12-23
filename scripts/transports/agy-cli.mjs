@@ -48,7 +48,9 @@ function invocation(entry, { reportsDir, prompt, resume }) {
   );
   const args = ["--print", prompt, "--output-format", "stream-json", "--model", cliModel];
   if (cliEffort) args.push("--effort", cliEffort);
-  args.push("--no-server");
+  // MONO-1109: headless --print soft-denies MCP tools (e.g. mcp(linear/*)) and unsandboxed commands
+  // unless full host permissions are granted at launch, without requiring per-machine settings edits.
+  args.push("--dangerously-skip-permissions", "--no-server");
   if (reportsDir && reportsDir !== entry.worktree) args.push("--add-dir", reportsDir);
   const threadId = resume && entry.thread_id;
   if (threadId) args.push("--conversation", threadId);

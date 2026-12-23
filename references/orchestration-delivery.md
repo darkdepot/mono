@@ -563,11 +563,14 @@ waiting, and red CI keeps the running/finished review and `reviewGroupStore`
 reuses the reviewer session (`codex exec resume` / `claude --resume`) with a
 delta-only prompt and fallback to fresh; `code-review.mjs` uses
 `GROUP_DIFF_BYTES = 700_000` and `GROUP_CONCURRENCY = 8` without serial
-`code-review-checker` or `remark-check` LLM passes. When
-`orchestration.delivery.autoMerge` is on (default `true`, opt-out `false`),
+`code-review-checker` or `remark-check` LLM passes. When `orchestration.delivery.autoMerge` is on (default `true`, opt-out `false`),
 `collector.mjs` runs `scripts/orchestrator/auto-merge.mjs` on confirmed green
-Ship + green CI (non-blocking `deploy.mjs merge --no-wait-landing`, honoring
-`control.halt`, QA gate, and hard lines).
+Ship + green CI only after a passing Mono review receipt exists for the exact
+head (verified through the same shared `approvedReviewHead` check as manual
+`autoMergePr`; when no receipt exists yet, the collector admits and runs the
+review round immediately instead of merging or stalling, then runs non-blocking
+`deploy.mjs merge --no-wait-landing`, honoring `control.halt`, QA gate, and hard
+lines).
 At draft exit under a `ciVerification` pin, `ship-pr.mjs ready` waits up to 60
 minutes while required checks (pinned check plus Ship required checks) are
 queued or running, stops after 10 minutes with a distinct `never appeared`

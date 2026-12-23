@@ -34,6 +34,9 @@ function invocation(entry, { reportsDir, prompt, resume } = {}) {
     resume ? "--resume" : "--session-id", entry.thread_id,
     "--model", entry.model_launch.model_parameter,
     "--effort", entry.model_launch.effort_parameter,
+    // MONO-1109: headless --print denies Bash/Edit/MCP calls that would prompt interactively
+    // unless full host permissions are granted at launch, without per-machine settings edits.
+    "--dangerously-skip-permissions",
   ];
   if (reportsDir && reportsDir !== entry.worktree) args.push("--add-dir", reportsDir);
   return { command: "claude", args, stdin: prompt };

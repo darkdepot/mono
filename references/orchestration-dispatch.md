@@ -363,11 +363,13 @@ recorded launch pins; do not resolve new policy values for an existing thread.
 - `agy-cli`: managed Antigravity CLI launch and resume through installed
   spawn/resume scripts using `worker-default` or `worker-complex` with a native
   `antigravity` route. Launch runs `agy --print <prompt> --output-format
-  stream-json --model <id> --effort <effort> --no-server` with
-  `--add-dir <root>/reports`, inheriting the user's normal host environment
-  (never replacing `HOME` or forcing `--dangerously-skip-permissions`); resume
-  passes `--conversation <id>` with the recorded launch pins and appends to the
-  same log. Known split model + effort pairs map to `agy`'s fused
+  stream-json --model <id> --effort <effort> --dangerously-skip-permissions
+  --no-server` with `--add-dir <root>/reports`, inheriting the user's normal
+  host environment (never replacing `HOME`) while granting full host-supported
+  permissions (`mcp(linear/*)`, `command(*)`, and edits) at launch without
+  per-machine `settings.json` edits; resume passes `--conversation <id>` with
+  the same `--dangerously-skip-permissions` flag and recorded launch pins and
+  appends to the same log. Known split model + effort pairs map to `agy`'s fused
   `<model>-<effort>` id while preserving the requested pins in `model_policy`
   and `model_launch`; unknown model identifiers pass through to `agy`.
   `init.model` is recorded as `actual_model` (`agy-cli init identity`), and
@@ -386,11 +388,13 @@ separate from the policy target:
 
 - `claude-cli`: managed launch and resume through installed spawn/resume scripts.
   Launch inherits the user's normal host session environment, MCP connections,
-  tools, permissions, and login without Mono-generated managed settings,
-  sandboxes, `dontAsk`, `--strict-mcp-config`, `--setting-sources ""`, or
-  pre-launch login/MCP probes. Submit the task on stdin with `--print --verbose
+  tools, and login without Mono-generated managed settings, sandboxes,
+  `dontAsk`, `--strict-mcp-config`, `--setting-sources ""`, or pre-launch
+  login/MCP probes. Submit the task on stdin with `--print --verbose
   --output-format stream-json --input-format text`, pinned `--session-id` /
-  `--resume`, `--model`, `--effort`, and `--add-dir <root>/reports`. Redact
+  `--resume`, `--model`, `--effort`, `--dangerously-skip-permissions` (so
+  headless runs receive full host-supported permissions without per-machine
+  settings edits), and `--add-dir <root>/reports`. Redact
   stdout/stderr before storing either stream; the CLI's own native session
   storage stays owner-only outside this journal-redaction boundary. Startup
   confirms the pinned session id, runner instance identity, and first

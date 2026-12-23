@@ -5,11 +5,12 @@
 // Zero new gates, generous timeouts, respects control.halt, exact approved head, QA,
 // unresolved review threads, and all hard lines. Never enables GitHub native --auto.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { execFileSync } from 'node:child_process';
 import { REVIEW_PRODUCER, atomicJson, digest, isMain, readJson, shipBotChecks, stateRoot } from '../runtime.mjs';
-import { CONFIG_FILE, deliveryConfig, readBaseConfig, readGateConfig } from '../settings.mjs';
+import { CONFIG_FILE, deliveryConfig, productId, readBaseConfig, readGateConfig } from '../settings.mjs';
 import {
   ShipPending,
   evaluateShip,
@@ -26,7 +27,8 @@ import { recordGreenShip } from '../late-pr-remarks.mjs';
 import { gh, ghJson } from '../pr-publications.mjs';
 import { requestFromAttempt, runDeploy } from '../deploy.mjs';
 import { shipBinding } from '../ship-certificate.mjs';
-import { allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
+import { inFlight, readLedger } from '../review-rounds.mjs';
+import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
 
 const SHA40 = /^[a-f0-9]{40}$/;
 export const AUTO_MERGE_POLL_CI_MS = 15_000;
@@ -153,24 +155,29 @@ export function validateMonoReceipt(raw, head) {
 //   not required when Mono's own review receipt or judgment passes for the exact head.
 // - Stale evidence (receipt, judgment, or GitHub APPROVED for older head A) never approves newer head B.
 export async function approvedReviewHead(snapshot, head, approval = {}, io = {}) {
-  if (!Array.isArray(snapshot?.reviews)) {
-    return { ok: false, approvedHead: null, source: null, reason: 'PR review evidence unavailable' };
-  }
+  const requireMonoReceipt = approval?.requireMonoReceipt === true;
   const decisions = new Map();
-  for (const review of [...snapshot.reviews].sort((a, b) =>
-    (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
-    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
-    const login = review.user?.login;
-    if (!login) continue;
-    decisions.set(login, {
-      state: review.state,
-      commitId: review.commit_id ?? review.commit?.oid ?? null,
-    });
-  }
-  for (const [reviewer, decision] of decisions) {
-    if (decision.state === 'CHANGES_REQUESTED') {
-      return { ok: false, approvedHead: null, source: null, reason: `outstanding changes requested by ${reviewer}` };
+  if (snapshot !== null && snapshot !== undefined) {
+    if (!Array.isArray(snapshot?.reviews)) {
+      return { ok: false, approvedHead: null, source: null, reason: 'PR review evidence unavailable' };
     }
+    for (const review of [...snapshot.reviews].sort((a, b) =>
+      (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
+      if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
+      const login = review.user?.login;
+      if (!login) continue;
+      decisions.set(login, {
+        state: review.state,
+        commitId: review.commit_id ?? review.commit?.oid ?? null,
+      });
+    }
+    for (const [reviewer, decision] of decisions) {
+      if (decision.state === 'CHANGES_REQUESTED') {
+        return { ok: false, approvedHead: null, source: null, reason: `outstanding changes requested by ${reviewer}` };
+      }
+    }
+  } else if (!requireMonoReceipt) {
+    return { ok: false, approvedHead: null, source: null, reason: 'PR review evidence unavailable' };
   }
 
   const {
@@ -248,7 +255,17 @@ export async function approvedReviewHead(snapshot, head, approval = {}, io = {})
       ok: false,
       approvedHead: null,
       source: null,
+      missingReceipt: true,
       reason: `no Mono review receipt for head ${head} in ${evidenceRoot}`,
+    };
+  }
+  if (requireMonoReceipt) {
+    return {
+      ok: false,
+      approvedHead: null,
+      source: null,
+      missingReceipt: true,
+      reason: `no Mono review receipt for head ${head}: evidenceRoot unavailable`,
     };
   }
 
@@ -437,15 +454,65 @@ function hasPendingChecksWithoutFailure(snapshot, head, policy = {}) {
   return pendingFound || snapshot.mergeStateStatus === 'BLOCKED';
 }
 
-function shipReportExists(root, entry) {
+function shipReportFile(root, entry) {
   return [
     path.join(root, 'reports', `${entry.issue}-phase-ship.json`),
     path.join(entry.worktree, '.orchestrator', `${entry.issue}-phase-ship.json`),
-  ].some(file => fs.existsSync(file));
+  ].find(file => fs.existsSync(file)) ?? null;
+}
+
+function attemptEvidenceContext(entry, config, options = {}) {
+  const pins = entry?.pins ? effectivePins(entry) : null;
+  const evidenceRoot =
+    pins?.evidenceRoot ??
+    entry?.evidenceRoot ??
+    options.evidenceRoot ??
+    config?.orchestration?.dispatch?.evidenceRoot ??
+    (() => {
+      const slug = productId(config);
+      return slug ? path.join(os.homedir(), '.mono-agent-workflow/evidence', slug) : null;
+    })();
+  const grants = pins?.workerWritableRoots ?? entry?.workerWritableRoots ?? undefined;
+  return { pins, evidenceRoot, grants };
+}
+
+function buildAutoReviewRound(entry, pins, head, ledger = []) {
+  const usedOrdinals = ledger
+    .map(item => {
+      const match = new RegExp(`^preflight-collect:${head}:([1-9][0-9]*)$`).exec(item.admission?.collectionId ?? '');
+      return match ? Number(match[1]) : 0;
+    })
+    .filter(n => n > 0);
+  const nextN = (usedOrdinals.length ? Math.max(...usedOrdinals) : 0) + 1;
+  return {
+    issue: entry.issue,
+    attempt: entry.attempt,
+    request: {
+      product: pins.product,
+      root: pins.root,
+      worktree: pins.worktree,
+      head,
+      collectionId: `preflight-collect:${head}:${nextN}`,
+      packRoot: pins.packRoot,
+      skillsRoot: pins.skillsRoot,
+      baseRef: pins.baseRef,
+      evidenceRoot: pins.evidenceRoot,
+      modelRoutes: pins.modelRoutes,
+      verification: pins.verification,
+      risk: pins.risk,
+      critical: pins.critical,
+      workerWritableRoots: pins.workerWritableRoots,
+      ...(pins.idea ? { idea: pins.idea } : {}),
+      pins: entry.pins,
+      collect: false,
+    },
+  };
 }
 
 // Host-side automatic merge for a managed attempt (called by collector.mjs on every loop tick).
 // Fast no-op when Ship is not green, control.halt is true, or delivery.autoMerge is false.
+// MONO-1110: requires a passing Mono review receipt for the exact head via the shared approvedReviewHead
+// check; when no receipt exists yet, admits/requests a review round instead of merging or stalling.
 // Never uses GitHub native --auto: collector polls and re-checks halt, head, QA and threads right before merging.
 export async function tryAutoMergeAttempt(options, io = {}) {
   const { root, issue, attempt } = options;
@@ -463,12 +530,16 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   } catch {
     return { action: 'skip', reason: 'not-registered' };
   }
-  if (!shipReportExists(root, entry)) return { action: 'skip', reason: 'no-ship-report' };
+  const shipFile = shipReportFile(root, entry);
+  if (!shipFile) return { action: 'skip', reason: 'no-ship-report' };
 
   let confirmed;
   try {
     ({ report: confirmed } = confirmedShip(root, entry));
-  } catch {
+  } catch (error) {
+    if (/has no result yet/.test(error?.message ?? '')) {
+      return { action: 'wait', reason: 'waiting-review', detail: error.message };
+    }
     return { action: 'skip', reason: 'not-green' };
   }
 
@@ -498,7 +569,10 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   const stateFile = autoMergeStateFile(root, issue, attempt);
   const previous = readAutoMergeState(stateFile);
   if (previous?.head === request.head) {
-    if (['closed', 'merged-awaiting-deploy', 'stopped'].includes(previous.status)) {
+    if (['closed', 'merged-awaiting-deploy'].includes(previous.status)) {
+      return { action: 'skip', reason: previous.status, state: previous };
+    }
+    if (previous.status === 'stopped' && previous.reviewBlocked !== true) {
       return { action: 'skip', reason: previous.status, state: previous };
     }
     if (
@@ -510,22 +584,18 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     }
   }
 
-  // Record green Ship publication directly on the host so merge never waits for watch-workers.mjs.
-  const grants = entry.pins ? effectivePins(entry).workerWritableRoots : undefined;
+  let evidenceCtx;
   try {
-    (io.recordGreenShip ?? recordGreenShip)({ root, worktree: entry.worktree, grants }, confirmed);
+    evidenceCtx = attemptEvidenceContext(entry, config, options);
   } catch (error) {
-    return { action: 'skip', reason: `green-ship-record-failed: ${error.message}` };
+    return { action: 'skip', reason: `evidence-context-unavailable: ${error.message}` };
   }
-
-  // Re-check control.halt right before invoking deploy merge.
-  if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
+  const { pins, evidenceRoot, grants } = evidenceCtx;
 
   const binding = shipBinding(
     { issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo },
     request.repo,
   );
-  const deployFn = io.runDeploy ?? runDeploy;
   const saveState = next => {
     atomicJson(stateFile, {
       issue,
@@ -537,6 +607,82 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       ...next,
     });
   };
+
+  // MONO-1110: require the same passing Mono review receipt for the exact head as autoMergePr.
+  const approval = await (io.approvedReviewHead ?? approvedReviewHead)(
+    null,
+    request.head,
+    { evidenceRoot, root, grants, requireMonoReceipt: true },
+    io,
+  );
+  if (!approval.ok || approval.approvedHead !== request.head) {
+    const reason = approval.reason ?? `approved head ${approval.approvedHead ?? 'unknown'} !== ${request.head}`;
+    if (previous?.head === request.head && previous.status === 'stopped' && previous.reviewBlocked === true) {
+      return { action: 'skip', reason: 'stopped', state: previous };
+    }
+    let ledger = [];
+    try {
+      ledger = readLedger(root, issue, attempt);
+    } catch (error) {
+      const detail = `${reason}; round ledger unreadable: ${error.message}`;
+      saveState({ status: 'stopped', reviewBlocked: true, reason: detail });
+      return { action: 'stopped', reason: detail };
+    }
+    const open = inFlight(ledger);
+    if (open.length) {
+      const collectionId = open[0].admission.collectionId;
+      saveState({ status: 'waiting-review', reason, collectionId });
+      return { action: 'wait', reason: 'waiting-review', detail: reason, collectionId };
+    }
+    const priorForHead = ledger.filter(item => item.admission?.request?.head === request.head);
+    if (approval.missingReceipt === true && priorForHead.length === 0) {
+      if (io.requestReviewRound) {
+        try {
+          const requested = await io.requestReviewRound({ root, issue, attempt, entry, pins, head: request.head, ledger });
+          if (requested?.requested !== false) {
+            const collectionId = requested?.collectionId ?? null;
+            saveState({ status: 'waiting-review', reason, ...(collectionId ? { collectionId } : {}) });
+            return { action: 'review-requested', reason, ...(collectionId ? { collectionId } : {}) };
+          }
+        } catch (error) {
+          const detail = `${reason}; review round request failed: ${error.message}`;
+          saveState({ status: 'stopped', reviewBlocked: true, reason: detail });
+          return { action: 'stopped', reason: detail };
+        }
+      } else if (pins && entry.pins) {
+        const round = buildAutoReviewRound(entry, pins, request.head, ledger);
+        try {
+          const admitted = await (io.admitCollection ?? admitCollection)(root, round, path.dirname(shipFile));
+          if (admitted.refusal !== null && admitted.refusal !== undefined) {
+            const detail = `${reason}; review round refused: ${admitted.refusal}`;
+            saveState({ status: 'stopped', reviewBlocked: true, reason: detail });
+            return { action: 'stopped', reason: detail };
+          }
+          const collectionId = admitted.admission.collectionId;
+          saveState({ status: 'waiting-review', reason, collectionId });
+          return { action: 'review-requested', reason, collectionId };
+        } catch (error) {
+          const detail = `${reason}; review round admission failed: ${error.message}`;
+          saveState({ status: 'stopped', reviewBlocked: true, reason: detail });
+          return { action: 'stopped', reason: detail };
+        }
+      }
+    }
+    saveState({ status: 'stopped', reviewBlocked: true, reason });
+    return { action: 'stopped', reason };
+  }
+
+  // Record green Ship publication directly on the host so merge never waits for watch-workers.mjs.
+  try {
+    (io.recordGreenShip ?? recordGreenShip)({ root, worktree: entry.worktree, grants }, confirmed);
+  } catch (error) {
+    return { action: 'skip', reason: `green-ship-record-failed: ${error.message}` };
+  }
+
+  // Re-check control.halt right before invoking deploy merge.
+  if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
+
+  const deployFn = io.runDeploy ?? runDeploy;
 
   try {
     const mergeRequest = { ...request, waitLanding: false, afk: true };

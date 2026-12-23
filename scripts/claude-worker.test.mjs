@@ -108,7 +108,8 @@ test("Claude adapter pins stdin, session, model, effort, and inherits host setti
     assert.equal(value("--model"), "fixture-model");
     assert.equal(value("--effort"), "high");
     assert.equal(value("--add-dir"), "/fixture/reports");
-    for (const forbidden of ["--settings", "--setting-sources", "--mcp-config", "--strict-mcp-config", "--permission-mode", "--tools", "--disallowedTools", "--no-chrome", "--dangerously-skip-permissions"]) {
+    assert.equal(invocation.args.includes("--dangerously-skip-permissions"), true, "MONO-1109: headless Claude workers grant full host permissions");
+    for (const forbidden of ["--settings", "--setting-sources", "--mcp-config", "--strict-mcp-config", "--permission-mode", "--tools", "--disallowedTools", "--no-chrome"]) {
       assert.equal(invocation.args.includes(forbidden), false, `must not pass ${forbidden}`);
     }
   }
@@ -360,6 +361,7 @@ test("managed Claude launch and resume use pinned identity, inherit host setting
     const observed = JSON.parse(fs.readFileSync(path.join(repo, "observed.json")));
     assert.equal(observed.home, process.env.HOME);
     assert.equal(entry.processGroup, entry.pid);
+    assert.equal(observed.args.includes("--dangerously-skip-permissions"), true, "MONO-1109: launch must grant full host permissions");
     for (const forbidden of ["--settings", "--setting-sources", "--mcp-config", "--strict-mcp-config", "--permission-mode", "--tools", "--disallowedTools", "--no-chrome"]) {
       assert.equal(observed.args.includes(forbidden), false, `launch must not pass ${forbidden}`);
     }
@@ -373,6 +375,7 @@ test("managed Claude launch and resume use pinned identity, inherit host setting
     assert.equal(resumed.input.split("\n\n")[1], fs.readFileSync(resumeFile, "utf8"));
     assert.match(resumed.input, /найди уже сделанное и сверь результат/u);
     assert.ok(resumed.args.includes("--resume"));
+    assert.ok(resumed.args.includes("--dangerously-skip-permissions"));
     assert.ok(resumed.args.includes(launched.thread_id));
     assert.ok(resumed.args.includes(entry.model_launch.model_parameter));
     const files = [path.join(root, "workers.json"), entry.log, entry.log.replace(/\.jsonl$/, ".stderr.log"),
