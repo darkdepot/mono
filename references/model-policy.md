@@ -1,104 +1,56 @@
-# Model Policy
+# Политика моделей
 
-Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
+Значения по умолчанию в `scripts/settings-defaults.json`. Ссылки на роли ведут на `#roles`.
 
 ## Roles
 
 | Role | Model id | Reasoning effort | Applies to | Decided by |
 | --- | --- | --- | --- | --- |
-| `orchestrator` | `session-selected` | n/a | Unconstrained model/effort. | Owner. |
-| `second-voice` | `gpt-6.3-astra` | `high` | Second Voice | Owner. |
-| `second-voice-alt` | `claude-opus-5-5` | `high` | Legacy Claude voice | Owner. |
-| `worker-default` | `gpt-6.3-astra` | `high` | Worker | Owner. |
-| `worker-complex` | `gpt-6.3-astra` | `xhigh` | Complex worker | Owner. |
-| `worker-claude` | `claude-opus-5-5` | `high` | Legacy Claude worker | Owner. |
-| `idea-helper` | claude-code: `claude-opus-5-5`; codex: `gpt-6.3-astra` | `high` | Read-only idea facts. | Owner. |
-| `scout` | claude-code: `sonnet`; codex: `gpt-6.3-astra` | claude-code: `medium`; codex: `high` | Read-only scouts. | Owner. |
-| `qa` | `claude-opus-5-5` | `high` | Independent QA; overridable. | Owner. |
-| `code-review` | `claude-opus-5-5` | `high` | Round reviewer. | Owner. |
-| `code-review-checker` | `gpt-6.3-astra` | `high` | Finding checker. | Owner. |
-| `autoreview` | `claude-opus-5-5` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Legacy pins/configs; never runs. | Owner. |
-| `stage-idea` | `claude-opus-5-5` | `high` | Idea | Owner. |
-| `stage-research` | `claude-opus-5-5` | `high` | Research | Owner. |
-| `stage-discovery` | `claude-opus-5-5` | `high` | Discovery | Owner. |
-| `stage-design` | `claude-opus-5-5` | `high` | Design | Owner. |
-| `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Owner. |
-| `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Owner. |
+| `orchestrator` | `session-selected` | n/a | Выбор владельца | Владелец |
+| `second-voice` | `gpt-6.3-astra` | `high` | Второе мнение | Владелец |
+| `second-voice-alt` | `claude-opus-5-5` | `high` | Старое Claude | Владелец |
+| `worker-default` | `gpt-6.3-astra` | `high` | Исполнитель | Владелец |
+| `worker-complex` | `gpt-6.3-astra` | `xhigh` | Сложный исполнитель | Владелец |
+| `worker-claude` | `claude-opus-5-5` | `high` | Старый Claude | Владелец |
+| `idea-helper` | claude-code: `claude-opus-5-5`; codex: `gpt-6.3-astra` | `high` | Факты Idea | Владелец |
+| `scout` | claude-code: `sonnet`; codex: `gpt-6.3-astra` | claude-code: `medium`; codex: `high` | Разведчики | Владелец |
+| `qa` | `claude-opus-5-5` | `high` | QA | Владелец |
+| `code-review` | `claude-opus-5-5` | `high` | Ревьюер | Владелец |
+| `code-review-checker` | `gpt-6.3-astra` | `high` | Перепроверяющий | Владелец |
+| `autoreview` | `claude-opus-5-5` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Старые пины | Владелец |
+| `stage-idea` | `claude-opus-5-5` | `high` | Idea | Владелец |
+| `stage-research` | `claude-opus-5-5` | `high` | Research | Владелец |
+| `stage-discovery` | `claude-opus-5-5` | `high` | Discovery | Владелец |
+| `stage-design` | `claude-opus-5-5` | `high` | Design | Владелец |
+| `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Владелец |
+| `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Владелец |
 
-`idea-helper` and `scout` default to the host. Owner-led stages in
-Codex run in the host session. See [stage and scout launches](scout-launch.md).
-Tool errors in the selected Codex turn or Claude session stop scouts, as do
-unfinished MCP or web calls in that Codex turn.
+`idea-helper` и `scout` следуют за хостом; ошибки инструментов и незавершённые вызовы MCP/веба останавливают разведчика ([разведчики](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
 
-QA binds family, model and effort to the launch. Under orchestration,
-[Claude](qa-claude-launch.md) uses a helper and [GPT](qa-gpt-launch.md) uses
-`qa.mjs launch-gpt` for terminal recipes in the product config on `origin/main`.
-Each tester publishes its own saved
-result. GPT publishes in a separate turn through the authorized `linear` MCP
-server. The orchestrator independently reads back and confirms the publication.
-For a Claude helper, confirmation and admission require a final model
-verification covering the same helper's completed report.
-Owner QA checks the active session before testing and confirms its own publication.
-For a gated pack release, install rechecks the release task's publication
-from the tagged checkout before replacing any installed version.
-[QA publication](../skills/orchestrator/references/delivery.md#публикация-qa)
+## Ревьюер и автор
 
-## Reviewer and producer
+`code-review` и `code-review-checker` работают по штатным подпискам в разных семействах по умолчанию; совпадение предупреждает и ставит «одна семья» (совпадение с исполнителем: `sameFamilyReview`). Короткие имена Claude из `models.claudeModels`; отказ запасного маршрута останавливает роль.
 
-`code-review` and `code-review-checker` use native subscriptions and default to
-different families. A match warns on save and marks «одна семья» in the report.
-Short Claude aliases map via `models.claudeModels` in defaults; other model names
-pass directly to the host. A fallback stops either role with its model and cause.
-`sameFamilyReview` marks a worker/reviewer match.
-`models.pairingAccepted` decides nothing.
+## Переопределения продукта
 
-## Product overrides
+`models.roles` принимает имена моделей, `gpt-latest`, `claude-latest`, `engine`/`transport`/`effort`/`provider` (пропущенное наследуется), а для исполнителей и `antigravity`/`agy-cli` (`<id>-<effort>`). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. Подробнее: [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#model-choices).
 
-`models.roles` accepts model names or `gpt-latest` and `claude-latest`.
-Set engine or transport, effort and provider as needed. Omitted fields inherit.
+## Граница применения
 
-Legacy `worker-claude` and `second-voice-alt` supply Claude models for
-`worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
-Kimi and Pi. [Worker roles and transport order](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей).
+`resolveRole(role, config)` накладывает переопределения поверх базы. Диспатч закрепляет `modelRoutes{base,configDigest,roles}` на `base`; возобновление и ревью держат пины и `packRoot` попытки ([совместимость](install.md#compatibility)).
 
-Worker roles also accept `antigravity`/`agy-cli` (native Google; split `<id>`+effort fuses to `<id>-<effort>`).
+## Самопроверка оркестратора
 
-Startup reports worker transport conflicts. Launches reject them and pin effort.
+Пиши «Модель оркестратора: <модель запуска> | не удалось определить» только по данным сессии (`session-selected` модель не задаёт). `second-voice` по умолчанию берёт другое семейство ([второе мнение](second-voice.md)), совпадение предупреждает и ставит «противовес той же семьи».
 
-[Checks at save and launch](settings-check.md#model-choices).
-Claude refusal records `cause=model`.
+## Доказательства запуска
 
-## Audience profile
+Роли наследуют штатные настройки хоста без ограничений от Mono.
 
-`workerAudience`: config key validated by `project-config.mjs`; `dispatch.mjs` and `launch.mjs` do not read it.
-
-## Application boundary
-
-`resolveRole(role, config)`: defaults → override. Dispatch/request/registry pin
-`modelRoutes{base,configDigest,roles}` from immutable BASE with choices. Pin the
-launch and review roles. Legacy `autoreview` pins remain valid. Resume and review
-keep the attempt's pins and `packRoot`.
-[Pack compatibility](install.md#compatibility).
-
-## Orchestrator self-check
-
-Use session evidence for «Модель оркестратора: <модель запуска> | не удалось определить».
-`session-selected` sets no launch model.
-
-`second-voice` defaults to the other host family (GPT without a host). A named
-GPT route without an engine stays GPT. Use native providers. See [Second Voice launch](second-voice.md).
-A family match with the author warns on save and records «противовес той же семьи».
-
-## Launch evidence
-
-Workers, helpers, and review roles inherit normal host session settings without
-Mono-added sandbox, tool, MCP, approval-mode, model-allowlist, or pre-launch
-login overrides.
-
-| Transport | Model | Effort | Served model |
+| Транспорт | Модель | Effort | Факт модели |
 | --- | --- | --- | --- |
-| `codex-cli` | Pinned id. | Pinned effort. | Unknown. |
-| `claude-cli` | Pin id; match startup. | Explicit, unobserved. | Init + first response. |
-| `agy-cli` | Pinned (fused). | Pinned. | `init.model`. |
-| `fallback` | Alias; record alias/id assumption. | Runtime default. | Unknown. |
-| `claude-code-desktop` | Owner selects. | Unverified. | Unverified. |
+| `codex-cli` | Закреплённый `id` | Закреплённый | Не наблюдается |
+| `claude-cli` | Закреплённый `id`, сверка | Явный | `init` + 1-й ответ |
+| `agy-cli` | Склеенный `id` | Закреплённый | `init.model` |
+| `fallback` | Псевдоним (допущение) | По умолчанию | Не наблюдается |
+| `claude-code-desktop` | Выбор владельца | Не проверено | Не проверено |

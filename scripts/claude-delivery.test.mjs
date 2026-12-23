@@ -383,7 +383,7 @@ const watchProbe = (f, entry, events) => {
 
 test("worker contract links the versioned Claude PR probe archive", () => {
   const contract = fs.readFileSync(new URL("../references/worker-contract.md", import.meta.url), "utf8");
-  const section = contract.split("## Claude PR probe\n")[1]?.split("\n## ")[0];
+  const section = contract.split("## Проба PR в Claude\n")[1]?.split("\n## ")[0];
   assert.ok(section, "probe section exists");
   const manifest = probeJson("provenance.json");
   for (const value of ["scripts/fixtures/claude-pr-replies/", manifest.claudeCodeVersion, manifest.packVersion]) {

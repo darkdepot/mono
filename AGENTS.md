@@ -30,7 +30,7 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 
 ## Change Discipline
 
-- Open a Linear Issue first; add `changelog.d/<ISSUE-KEY>.md` (one bullet ending `(<ISSUE-KEY>)`; [Landing](references/landing.md#changelog-assembly)).
+- Open a Linear Issue first; add `changelog.d/<ISSUE-KEY>.md` (one bullet ending `(<ISSUE-KEY>)`; [Landing](references/landing.md#сборка-changelog)).
 - Edit [HANDBOOK.md](HANDBOOK.md) only when behavior it describes changes. Keep `README.md` short for people (no release/task notes); release upgrades go in [UPGRADING.md](UPGRADING.md).
 
 ## Validation

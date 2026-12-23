@@ -1,85 +1,50 @@
-# Human-Friendly Workflow Output
+# Человекопонятный вывод
 
-For statuses/finals, Linear comments/decisions.
+Для статусов, итогов и комментариев в Linear. Полные формы текстов: `references/writing.md`.
 
-Формы этапов: `references/writing.md`.
+## Сначала результат
 
-## Outcome First
+Первая строка даёт итог, готовность, решение или разблокировку без протокола фаз и команд.
 
-Lead: durable result/readiness/decision/unblock, no phase/command transcript.
+## Язык продукта для владельца
 
-## Product Language For The Owner
+Называй видимое пользователю изменение без доски, жаргона и внутренних меток. В строке одной задачи один ключ в скобках в конце, в группе ключи не пиши. Без заглушек (`<ISSUE-KEY>`, `~N`, `3xx`), рядом с цифрами указывай единицы. PR, SHA, билд, воркер, цену и контекст выноси в `Техника (можно не читать):` или машинные блоки; пути помощников и коды выхода только в машинные блоки.
 
-Statuses/period/wave/decisions need no board/glossary. Name user-visible change; hide slice codes/internal labels; replace jargon («ядро», «охват», «журнал», «контрольная сверка», «стенд», «матрица приёмки», «вольются», «прогнать») with user actions. Single-Issue line: one trailing parenthesized key; groups: none.
+О работе на проде пиши строго по факту:
+- проверка человеком: «проверил вживую на проде»;
+- автомат `verify:prod PASS`: «проверка после выкладки прошла»;
+- без проверки: «выложено, вживую не гонял».
 
-Works/in-production requires latest live proof. Human pass: «проверил вживую на проде»; automatic-only `verify:prod PASS`: «проверка после выкладки прошла»; neither: «выложено, вживую не гонял». No placeholders (`<ISSUE-KEY>`, `~N`, `3xx`): spell unknown numbers, omit unknown keys; include units/meaning. PR/SHA/build/worker/cost/context only in `Техника (можно не читать):` or machine blocks; helper paths/exit codes only in machine blocks.
+Перевод фаз: `mono:implementation` = «пишется код», круг ревью = «локальная проверка перед PR», `mono:ship` = «PR, авто-ревью и проверки», `mono:deploy` = «выкладка в прод», `closeout` = «закрытие задачи в Linear», `squash-merge` = «влито в main».
 
-Pre-publish: `scripts/prose-check.mjs` advises: one fix, no stop; paraphrase owner quotes, swearing, judgments, caps, emotion.
+## Словарь статусов
 
-Render:
+- `PASS` / `FAIL` / `BLOCKED`: проверено без дрейфа (укажи границы) / нарушение контракта / внешняя помеха (укажи минимальную разблокировку).
+- `ready` / `advisory-ready` / `needs-fixes` / `blocked`: исходы из `readiness-gates.md` (`blocked` также при отсутствии инструментов).
+- `green`: готово к выкладке (ещё не влито). `deployed`: влито, выложено, проверено и закрыто.
+- `implemented-needs-preflight`: код готов, впереди круг ревью.
+- `scope-drift-needs-handoff`: дрейф требует правки Linear; `drift-candidate`: возможный дрейф до PR.
+- `needs-human`: назови нужное решение владельца. `timed-out`: истёк срок ожидания, назови состояние и риски.
 
-- mono:implementation: «пишется код»; круг ревью в mono:delivery: «локальная проверка перед PR».
-- mono:ship: «PR, авто-ревью и проверки»; mono:deploy: «выкладка в прод».
-- closeout: «закрытие задачи в Linear»; certificate: «отметка, что этап пройден»; squash-merge: «влито в main».
-- worktree/registry/thread/nohup/setsid: technical tail only.
-
-## Status Glossary
-
-Translate:
-
-- PASS: inspected/no blocking drift; name limits. FAIL: hard contract/artifact/stage violation.
-- BLOCKED: external state prevents inspection/mutation; smallest unblock.
-- ready/advisory-ready/needs-fixes/blocked: Gate Outcomes in `references/readiness-gates.md`; blocked also covers missing tools.
-- green: docs/review/checks stable, deploy-ready; ship neither merged nor deployed.
-- deployed: merge/deploy/evidence/Linear closeout complete.
-- implemented-needs-preflight: code done, preflight before PR.
-- scope-drift-needs-handoff: material drift needs Linear sync; drift-candidate: possible drift needs pre-ship review/check.
-- needs-human: name approval/feedback/product/UX/business/scope/access decision, never raw status.
-- timed-out: waiting expired; name pending state and safety known/unknown.
-
-## Checked / Not Checked
-
-Handoff/implement/preflight/review/check/ship/blocked/timed-out finals:
+## Проверено и не проверено
 
 ```text
 Проверено:
-- <observed state/check>
+- <наблюдаемое состояние или проверка>
 Не проверено:
-- <unrun manual/browser/prod/mobile/deploy/acceptance>
+- <незапущенные ручные, браузерные, боевые, мобильные или приёмочные проверки>
 ```
 
-Uninspected = unknown, never pass.
+Непроверенное считается неизвестным. После первого этапа неизменную границу можно давать дельтой; при существенных правках, в `mono:ship`, `mono:deploy` и QA граница всегда полная.
 
-## Boundary Delta Rule
+## Остановки и решения
 
-After first stage, an unchanged boundary may be a latest-report delta. Material changes, ship/deploy and durable QA certificates need full boundary.
+При остановке или таймауте назови сделанное, ссылки, точку остановки, границу проверки и минимальную разблокировку. Вопрос к владельцу давай с вариантами, последствиями и рекомендацией. В длинных сессиях у предела сжатия предлагай свежий контекст (в AFK действуют правила AFK).
 
-## Human Decision Prompts
+## Комментарии об остановке в Linear
 
-Options, consequences, supported recommendation; no bare directives.
+При `blocked`, `needs-human`, `scope-drift-needs-handoff`, `timed-out` пиши короткий русский комментарий в задаче (на Idea в проекте): итог, стоп и `Нужно от тебя: <решение или разблокировка>`.
 
-## Fresh-Agent Handoff Option
+## Машинные блоки в комментариях Linear
 
-Offer fresh context for long/near-compaction/discovery-heavy/multi-slice/context-concern sessions: speed vs fresh-context safety; subagents only if product/style survive. AFK rules win.
-
-## Blocked / Timed-Out Shape
-
-Name unfinished work, durable links/state, exact stop/pending state, boundary/smallest unblock. Never imply complete.
-
-## Risk And Gate Glossary
-
-- tiny: «крошечный: правка в одну строку, ритуалы по минимуму»; standard: «обычный».
-- deep: «глубокий: затрагивает много поверхностей»; risky: «рискованный: деньги/данные/прод».
-- required: «обязательное ревью»; advisory: «совещательное: можно идти дальше, замечания на усмотрение».
-
-## Tooling Glossary
-
-Greptile: «внешний авто-ревьюер PR»; head SHA: «точная версия кода, которую проверяли»; merge state: «можно ли влить без конфликтов»; CI: «автоматические проверки на сервере».
-
-## Linear Exit Comments
-
-Blocked/needs-human/scope-drift-needs-handoff/timed-out: short Russian Issue (Idea: Project) comment, result/stop/`Нужно от тебя: <точное решение или unblock>`. Keep happy-path comments and QA certificates.
-
-## Machine Blocks In Linear Comments
-
-Certificate/closeout: first line in the comment language: outcome, owner need or none. Last: `>>> **Для агента**`, the verbatim English core in a `text` fence, `>>>`.
+Первая строка на языке комментария: итог и нужно ли что-то от владельца. В конце блок `>>> **Для агента**` ... `>>>` с дословным машинным ядром в заборе `text`.

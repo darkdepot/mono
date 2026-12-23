@@ -94,9 +94,9 @@ for (const [file, snippets] of [
       "actor -> capability -> benefit",
       "AFK",
       "HITL",
-      "feedback-loop contract",
-      "deletion test",
-      "interface is the test surface",
+      "контракт обратной связи",
+      "тест удалением",
+      "поверхностью тестирования",
     ],
   ],
   [

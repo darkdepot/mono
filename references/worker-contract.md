@@ -1,28 +1,14 @@
-# Delivery Worker Contract
+# Договор исполнителя
 
-[Landing](landing.md).
+[Правила слияния и релиза](landing.md).
 
-## AFK Contract
+## Режим AFK
 
-Dispatch Issue/branch/worktree only; no branch changes/sub-workers/session
-management/other-Issue edits/orchestrator state (workers.json/ledger.md/
-control.json/dispatch/consumed/logs/other reports). Read-only: own
-consumed/<KEY>-gate-ack-a<N>.json, pinned own snapshot/design.json,
-snapshot/design/*.{png,json}. No secrets/.orchestrator commits/questions: mailbox recommendation, stop.
-Other registry/dispatch reads: gates only. Report before stops except passed pause
-ack. Sequenced stops park; standalone keeps statuses and PR-based Ship reports.
+Работай только со своей задачей, веткой и рабочей копией. Не меняй ветку, не запускай подотчётных исполнителей, не управляй сессиями, не правь чужие задачи и состояние оркестратора (`workers.json`, `ledger.md`, `control.json`, `dispatch/`, `consumed/`, `logs/`, чужие отчёты). На чтение открыты только свой `consumed/<KEY>-gate-ack-a<N>.json`, закреплённый `snapshot/design.json` и `snapshot/design/*.{png,json}`. Не коммить секреты и `.orchestrator/`; вместо вопросов пиши рекомендацию в отчёт и останавливайся. Перед любой остановкой (кроме пройденной паузы старого ack) пиши отчёт. Снимок диспатча заменяет чтение Linear, правила из скилла, факты из задания; одобренный Linear главнее черновиков, домашний каталог не сканируй, без входов паркуй `blocked`.
 
-## Orchestration Mode Precedence
+## Проверка идентичности пака
 
-Snapshot replaces Linear reads/resolver; skill rules/dispatch facts. Writes:
-Linear Writes. No unapplied/inferred/skipped proof. Missing inputs block. Standalone needs-decision; interactive
-keeps access/approval/handshake.
-
-## Pack identity gate invocation
-
-Before work/resume: all dispatch identity pins; exit 0 + pack-state: identity verified,
-else block. [Compatibility](install.md#compatibility). Dispatched pack, never checkout;
-single-quoted paths/pins; `--source-commit` if supplied.
+На старте и возобновлении сверь пины пака (код 0 и `pack-state: identity verified`, иначе `blocked`; [совместимость](install.md#compatibility)) из закреплённого пака, значения в одинарных кавычках, добавь `--source-commit`, если передан:
 
 ```bash
 node '<pack-root>/scripts/verify-pack-state.mjs' identity \
@@ -30,184 +16,68 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
   --surface-revision '<dispatch surfaceRevision>'
 ```
 
-## Pre-applied files
+## Предприменённые файлы
 
-At start match `git show <sha>` blobs from the named launch base or pre-application
-commit to the dispatch paths and hashes and the Issue manifest. Leave the files
-as dispatched. Findings: `blocked`, exact replacement bytes; artifact owner
-(handoff: Spec/record; mono:issue renews issue-only) repairs, then NEW dispatch;
-never a repaired manifest via resume.
+Файлы предприменения (`git show <sha>`) оставляй как пришли. При расхождении: `blocked` с байтами замены; владелец артефакта (`mono:handoff` / `mono:issue`) чинит и делает новый диспатч, не возобновление.
 
-## Direct Start
+## Прямой старт
 
-Default dispatch (`handshake: direct`) starts implementation immediately after the pack identity gate and `gate.mjs start`, with no gate-ack pause or two-phase confirmation. If an explicit legacy dispatch supplies non-empty `gates`, write `reports/<ISSUE-KEY>-gate-ack-a<N>.json` (fallback `<worktree>/.orchestrator/`, never both) and follow the dispatched `wait`/`resume` instruction.
+`handshake: direct` начинает код сразу после проверки пака и `gate.mjs start`. При старых непустых `gates` пиши `reports/<ISSUE-KEY>-gate-ack-a<N>.json` (запасной `<worktree>/.orchestrator/`, не оба) и следуй `wait`/`resume`.
 
-## Sandbox ladder
+## Песочница и сеть
 
-Network on; writable worktree, derived/common Git dirs, <root>/reports, copied as
-absolute paths to capsule.writable_roots. Orchestrator root/registry/control/consumed/logs: read-only.
-No PR/push/unrelated network before preflight prepares the first round request;
-it opens the draft, then pushes via scripts/ship-pr.mjs open|push (secrets first).
-Standalone implement network by exception; preflight/ship network/.git; exact hidden grants.
-Denied mailbox: same uncommitted JSON fallback.
+Сеть включена; на запись открыты рабочая копия, каталог Git и `<root>/reports` (скопируй в `capsule.writable_roots`). До первого запроса круга ревью не делай `push` и PR; черновик и пуши идут через `scripts/ship-pr.mjs open|push` после проверки секретов. При отказе записи в `<root>/reports` пиши тот же незакоммиченный JSON в `<worktree>/.orchestrator/`.
 
-## Claude PR probe
+## Проба PR в Claude
 
-Claude Code 2.1.316/pack 0.42.0, `scripts/fixtures/claude-pr-replies/`.
-Denied Bash: retry just the needed command verbatim; again: stop, named.
-PR write: bare `gh api`; denied again: stop «нет права публиковать ответы»; no green.
+Архив: `scripts/fixtures/claude-pr-replies/` (`2.1.316`, пак `0.42.0`). При отказе Bash повтори чистую команду; повторный отказ: остановка с причиной. Для PR вызывай голый `gh api`; повторный отказ: стоп «нет права публиковать ответы», не `green`.
 
-## Context seam
+## Контекстный шов
 
-Before lifecycle/scope gates snapshot Issue/marker/config/verified label/
-authenticated approval/emitted fingerprint; no inferred oracle/lane. Project-first: approved
-Project/PRD/Spec-record-or-exception/Issue; candidate is not proof.
-Apply `references/issue-only-lane.md` (fingerprint, provenance, fallback, freeze,
-exit): `approval_status=approved-fresh`, matching fingerprints/owner, eligible
-risk, oracle; no Project docs. Phase outcomes: start.md, preflight step 1, ship step 1.
+До проверок цикла зафиксируй снимок задачи, маркер, конфиг, метку, согласие и отпечаток (не угадывай путь и оракул). Для `issue-only` требуется `approval_status=approved-fresh` и совпадение отпечатков. Старт проекта требует `by=owner` («Согласие наперёд:» тоже годится) либо делегированный `by=orchestrator` с причиной по `PC-016`/`PC-019` (не «до Handoff»); одни документы старт не дают.
 
-Project start: Idea consent (`mono-idea: approved`, `consent=start` or legacy) via
-`mono-package: start ... by=idea` (or direct Idea consent for a short package), plus
-legacy/explicit `by=owner`, `by=orchestrator` with reason, or `mono-forward: granted`.
-Stale or `legacy-migrate` Idea needs fresh owner approval before autonomous start;
-documents alone never authorize code. [PC-016/PC-019](contracts/project.md).
+## Записи в Linear
 
-## Delivery and pre-ship gates
+Исполнитель единственный пишет свою задачу в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением (`RetrieveEntities` с `selectByType.Issue.{identifier,url,status,comments}`). Оркестратор пишет старые старты, «Изменение задачи», «Живой прогон: …» и подтверждения QA. Сразу после старта сделай одно чтение Linear (сбой -> `blocked`); перед записью проверь существующее, пиши только недостающее, комментарий реализации бери дословно из `delivery-state.mjs comment --report <файл>`, при парковке оставь комментарий. Машинный блок ставь в `>>> **Для агента**` внизу; маркеры читай из последнего комментария с маркером.
 
-Readiness-only: no findings/writes/repair/install; PASS/FAIL/BLOCKED per
-human-friendly-output. Return mode/meaning/boundary/unblock;
-failure: FAIL - Linear <mode> not ready.
-Delivery: Delivery Project/current PRD/Spec-record-or-exception/approved Issues/start/
-risk class (pre-write `mono:review` is opt-in); docs alone fail. Issue-only pre-activation: oracle/marker/
-label/fresh authenticated approval; started/terminal fails. Retry/read-back:
-configured started/nonterminal, no Project for issue-only.
-Pre-ship: diff/Issue match, passing review receipt on HEAD and current artifacts, synced
-drift, no stale PR chips/raw URLs; lane oracle/fingerprint replaces docs. Reject
-wrong roles, mechanics, premature code/Delivery; no fail-closed package creation.
+## Отчёты доставки и капсула
 
-## Review contract
+Фазовые отчёты (`code|preflight|ship`) пиши через `delivery-state.mjs` в `reports/<ISSUE-KEY>-phase-<phase>.json` (или `.orchestrator/`) с растущим `sequence`, `kind: "phase"`, `head`, `phase_result` и совпадающей `capsule`. При возобновлении сохраняй сделанное и чужие правки без `git reset` и повтора записей; по «Изменению задачи» поправь и запроси круг.
 
-Read-only package/config/branch/PR; verdicts per readiness-gates Gate Outcomes,
-findings per artifact-quality Review Findings, repair per Ownership. Check quality,
-coherence/feasibility/one PR/durable AFK-HITL, applicable UI/security/data/ship/
-deep-risky architecture. Missing disposition blocks; findings name the artifact.
-Return verdict/meaning/mode/risk/gate-reason/inspected/boundary/next.
+`evidenceRoot` (`~/.mono-agent-workflow/evidence/<product>/`) вне прав записи исполнителя: коллектор запускает `collect:true`, исполнитель `collect:false`. При коде 2 запиши `{"issue","attempt","request":<publishRequest>}` в `reports/<ISSUE-KEY>-round-a<N>.json` (`preflight-collect:<head>:<n>`) и один раз запусти на переднем плане `delivery-state.mjs wait-round --request <файл>` (так же одиночно `ship-pr.mjs ready`: Codex с пустым stdin и 30m, Claude чистым Bash, agy ждёт уведомления; таймаут `evidenceLimitSec+waitSec` или смерть коллектора >60 с). Затем подтверди `collect:false`. Прогоняй проверку сам, если нет `hostVerification`/`ciVerification` (при одном `ciVerification` передавай `workerVerification` только после отказа по `fallback`). На Ship `gate.mjs ship` идёт одним проходом; до Ship и автослияния подтверди квитанцию ревью на точном `head`.
 
-## Execution and artifact handling
+## Доказательства на выходе из реализации
 
-Apply `references/execution-quality.md`/`references/artifact-quality.md`.
-Intake: paths→snapshot/reviews→decisions→configured roots→gstack; no broad
-scans; absent roots unavailable. Approved Linear > scratch; compatible stale
-choices only. Missing/conflicting scope/proof/risk/slicing stops writes;
-no stale receipts/certificates or local bodies. Translate roles. Nonempty notes:
-read/unavailable/stale_or_ignored/conflicts/decisions_carried_forward/confidence_boundary:
-one Russian sentence.
+Любой выход из реализации включает `criteria`, `summary` (2–3 строки про продукт), `not_built`, `not_verified`, `phase_result`. После допуска `capture-criteria` замораживает «Готово, когда:» в `reports/<KEY>-criteria-a<N>.json` (порядок и текст неизменны). Для каждого пункта: `done`, `outcome` (`confirmed`|`unverified`|`broken`), `proof`, `result`, `head` (40 hex), `worktree_fingerprint` (64 hex от `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree> --delivery-root <delivery-root>`).
 
-## Certificate recovery
+- `not_verified`: запись `[{what, why, risk}]` на каждый `unverified` (`broken` никогда не `unverified`). Экран без браузера: «экран в браузере не проверен»; при `screenCheck` в `why` пиши «сверка экранов на хосте».
+- Текстовая мелочь без смены поведения: 3 строки `summary` с дословным «поведение не меняется», причиной и границей проверки.
+- `environment_problems`: однострочные `{what, impact, workaround}` (не меняют вердикт).
+- `implemented-needs-preflight`: все `done: true` и нет `broken`; иначе `blocked`. Пустой `criteria` допустим только при `pre_capture_stop` (`capture-refused`/`start-refused`); критерии не выдумывай.
 
-Markers: latest marker-bearing Linear comment/resource only.
-Apply `references/human-friendly-output.md` Machine Blocks In Linear Comments;
-report/chat omit human lead.
+## Отчёт исполнителя
 
-## Linear Writes
-
-Worker is sole writer of its Issue reports/comments/statuses via Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`; codex-cli: MCP/app; claude-cli: user server/connector). Orchestrator writes handshake
-start moves, «Изменение задачи» (incl. screen-check mismatches; no comment for `passed`),
-«Живой прогон: …», and confirms QA publications (each tester publishes its own report/certificate/recording; orchestrator reads back and confirms).
-
-First after handshake: one
-Linear MCP read; failure/denial parks blocked before code. Before a write find the
-existing comment/status, write only missing; after, read back (`RetrieveEntities` with `selectByType.Issue.{identifier,url,status,comments}`), advance only on match. Code exit comment: `delivery-state.mjs comment
---report <published code report>` verbatim; revision names the stale comment. Park
-comment before stop. No other Linear tools/Issues; no write queue.
-
-## Delivery Reports and Capsule
-
-Dispatch: green/parked terminal; ready/implemented-needs-preflight interim.
-reports/<ISSUE-KEY>-phase-<code|preflight|ship>.json or denied-write .orchestrator,
-never both. Final fields + phase/increasing positive sequence/kind:phase/head/
-phase_result; capsule phase/head match; reports never wait. Publish: delivery-state.mjs.
-Resume dispatch/capsule/branch; keep done/foreign changes; no reset/repeat moves/writes;
-task change links «Изменение задачи»: follow, then request round.
-Green needs all obligations: drift before ready, ready before review, In Review after ready.
-
-Pin product/evidenceRoot/packRoot/skillsRoot/risk/critical/verification/grants.
-Evidence root ~/.mono-agent-workflow/evidence/<product>/ outside all grants;
-orchestrator runs collect:true, worker collect:false.
-
-Commit; collect:false exit 2=pending. Write {issue,attempt,request:<publishRequest>}
-to reports/<ISSUE-KEY>-round-a<N>.json, collectionId=preflight-collect:<head>:<n>;
-run one plain foreground `delivery-state.mjs wait-round --request <file>` (same single-call
-rule for `ship-pr.mjs ready`): no wrappers/chains/status polling (Codex: empty stdin, 30m
-window; Claude: exact foreground Bash; agy: wait notification). Fails if collector dies
->60s past heartbeat or `evidenceLimitSec+waitSec` expires (refused/failed: new n).
-Verify collect:false. Collection = review round; verify yourself unless hostVerification
-or ciVerification (ciVerification alone: workerVerification only on fallback refusal, new
-request). Gate line per review-admission; same head increments n/sequence.
-Ship: `gate.mjs ship` runs in one pass with optional `preflight`/`judgment` (in orchestrated delivery, verify the sealed head/merge-base review receipt before Ship/auto-merge; no string substitutes).
-
-## Implementation exit evidence
-
-Code exits (blocked/needs-human too): criteria, summary (2–3 product lines, prose-check first),
-not_built/not_verified arrays (even empty), phase_result string.
-After admission capture-criteria freezes «Готово, когда:» (snapshot/start-read) into
-<root>/reports/<KEY>-criteria-a<N>.json (standalone: uncommitted .orchestrator), never report
-fields. Immutable: compare before writes; no omit/add/reword/reorder (whitespace norm only).
-criteria: criterion, done:boolean, outcome:confirmed|unverified|broken,
-proof (before edits), result (observed), head (40 hex), worktree_fingerprint (64 hex):
-`node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree> --delivery-root <delivery-root>`,
-dirty tree too; unreadable: nonzero refusal, path/reason; reports/logs in delivery-root.
-confirmed: done:true plus the execution-quality confirm rule.
-not_built:[{what,reason}]; not_verified:[{what,why,risk}], one per unverified
-criterion, what=criterion. unverified/done:true built/untested; done:false unfinished;
-broken never becomes unverified. Screen without browser: summary «экран в браузере
-не проверен»; pinned `screenCheck`: why «сверка экранов на хосте», confirmed only by a
-host report on the same head. Tiny text-only: exactly 3 summary lines (result /
-verbatim «поведение не меняется» with reason and check boundary / Preflight
-handoff), evidence excluded.
-Optional `environment_problems` items: nonempty single-line `what`/`impact`/`workaround`,
-shown as «Среда: что случилось; чем мешало; как обошли»; invalid entries warn, omit from
-comment, keep original verdict.
-Issue comment: summary → optional environment lines → «Не проверено» → «Найдена поломка» → evidence
-(criteria, significant-state table before edits, exclusions, decisions).
-implemented-needs-preflight: all done:true/no broken; otherwise or on no progress:
-blocked, save state.
-
-Empty criteria only on pre-capture refusal: capture-refused (missing/ambiguous/unsupported
-section)→blocked; start-refused→blocked|needs-human. pre_capture_stop: kind, command/exit/reason
-(+absolute issue_file for capture; verdict for start). Exit 0/pass≠refusal. Comment: reason,
-expected «# Критерии приемки»/«Готово, когда:», absent labels only. Never invent criteria; other
-reports need capture+full ordered check.
-
-## Worker Report
-
-Path: ~/.mono-agent-workflow/orchestrator/<product>/reports/<ISSUE-KEY>-mono-deliver.json;
-denied: <worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json. English JSON.
+Путь: `~/.mono-agent-workflow/orchestrator/<product>/reports/<ISSUE-KEY>-mono-deliver.json` (запасной `<worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json`).
 
 ```json
 {
-  "issue":"<ISSUE-KEY>","stage":"mono-deliver","attempt":1,
-  "status":"<green | parked>","reason":"<parked reason|null if green>",
-  "text":"<result/proof/next/owner>","packVersion":"<pin>",
-  "sourceCommit":"<pin, omit if absent>","surfaceRevision":<repeat the dispatch pin, integer>,
-  "branch":"<branch>",
-  "head":"<sha>",
-  "phase_result":"<result>",
-  "summary":"<lines>",
-  "criteria":[{"criterion":"<text>","done":true,"outcome":"confirmed","proof":"<proof>","result":"<result>","head":"<sha>","worktree_fingerprint":"<sha256>"}],
-  "not_built":[],"not_verified":[],"changed_files":[],
-  "environment_problems":[{"what":"<event>","impact":"<effect>","workaround":"<workaround>"}],
-  "tests":{"run":"<cmd>","result":"<result>"},
-  "verification_items":[{"item":"<item>","status":"pass | deferred | not-run","evidence":"<reason/owner>"}],
-  "question":"<str|null>","recommendation":"<str|null>","linear_mutations_pending":[],
-  "capsule":{"phase":"<code | preflight | ship>","head":"<sha>","open_queue":[],"decisions":[],"writable_roots":["<grant>"]},
-  "certificate":"<str|null>","notes":"<str|null>","next":"<mono:deploy|owner>"
+  "issue": "<ISSUE-KEY>", "stage": "mono-deliver", "attempt": 1,
+  "status": "<green | parked>", "reason": "<parked reason|null if green>",
+  "text": "<result/proof/next/owner>", "packVersion": "<pin>",
+  "sourceCommit": "<pin, omit if absent>", "surfaceRevision": <repeat the dispatch pin, integer>,
+  "branch": "<branch>",
+  "head": "<sha>",
+  "phase_result": "<result>",
+  "summary": "<lines>",
+  "criteria": [{"criterion": "<text>", "done": true, "outcome": "confirmed", "proof": "<proof>", "result": "<result>", "head": "<sha>", "worktree_fingerprint": "<sha256>"}],
+  "not_built": [], "not_verified": [], "changed_files": [],
+  "environment_problems": [{"what": "<event>", "impact": "<effect>", "workaround": "<workaround>"}],
+  "tests": {"run": "<cmd>", "result": "<result>"},
+  "verification_items": [{"item": "<item>", "status": "pass | deferred | not-run", "evidence": "<reason/owner>"}],
+  "question": "<str|null>", "recommendation": "<str|null>", "linear_mutations_pending": [],
+  "capsule": {"phase": "<code | preflight | ship>", "head": "<sha>", "open_queue": [], "decisions": [], "writable_roots": ["<grant>"]},
+  "certificate": "<str|null>", "notes": "<str|null>", "next": "<mono:deploy|owner>"
 }
 ```
 
-Parked reasons: blocked, needs-decision, needs-human, drift-candidate, timed-out,
-scope-drift-needs-handoff, write-unconfirmed, evidence-limit (предел доказательств).
-Decisions: exact question/recommendation. Orchestrator writes parks only for dead workers.
-
-Issue «Как проверить»: verbatim/in order in verification_items;
-pass | deferred | not-run, no unrun pass; deferred owner and judgment/state. Repeat pins; standalone dispatched status, sequenced intermediate.
+Причины `reason`: `blocked`, `needs-decision`, `needs-human`, `drift-candidate`, `timed-out`, `scope-drift-needs-handoff`, `write-unconfirmed`, `evidence-limit`. Пункты «Как проверить» переноси дословно в `verification_items` (`pass | deferred | not-run`; незапущенное не `pass`). Оркестратор паркует только за погибшего исполнителя.
