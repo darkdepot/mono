@@ -150,11 +150,7 @@ issue, reread it by UUID and match both identifiers before any further
 write or handback. Do not combine parents.
 Use a checked team for labels. Stop on any unconfirmed parent.
 
-Before **each** stage delegation or continuation, run the role command
-above with the actual stage id (`design` uses one role; pass the selected
-tool — Paper, Wonder or Figma — in the task prompt). Use the returned
-`name`, `definition`, `started` and `helpers` (stages use plugin scouts
-`mono:linear-scout`, `mono:code-scout`, `mono:web-scout`). Also run the ordinary launch check.
+For a project session after Idea approval (short package or preparation stages, led by orchestrator or owner), open one child session via `linear_workbench` `spawn_agent` (`relation: "child"`, `worktree: "new"`, project-based `name`, and a short `task` with the project link, who leads, target milestone, and what to return) and tell the owner where it is. Before **each** Claude-only stage role delegation or continuation below, run the role command with the actual stage id (`design` uses one role; pass the selected tool — Paper, Wonder or Figma — in the task prompt), use the returned `name`, `definition`, `started` and `helpers` (stages use plugin scouts `mono:linear-scout`, `mono:code-scout`, `mono:web-scout`), and run the ordinary launch check.
 
 ```sh
 node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "$stage_role" \
