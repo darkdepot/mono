@@ -126,8 +126,9 @@ jobs:
         if: steps.node.outputs.found != 'true'
         with:
           node-version: 22
-      - env:
-          MONO_REQUIRE_HOST_SANDBOX: "1"
+      - name: Prepare base ref and fetch history only for code-review-real
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
           MATRIX_MACHINE: ${{ matrix.machine }}
           PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
         shell: bash
@@ -135,6 +136,23 @@ jobs:
           if [[ "$PR_SCOPE" == "1" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
           fi
+          if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]] && node -e '
+            const { execFileSync } = require("node:child_process");
+            const args = ["scripts/verify.mjs", "--list", "--machines", process.env.MACHINES];
+            if (process.env.PR_SCOPE === "1") args.push("--pr-scope");
+            const plan = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }));
+            const machine = Number(process.env.MATRIX_MACHINE);
+            process.exit(plan.units.some((u) => u.machine === machine && u.id === "code-review-real") ? 0 : 1);
+          '; then
+            auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --unshallow origin "$GITHUB_REF"
+          fi
+      - env:
+          MONO_REQUIRE_HOST_SANDBOX: "1"
+          MATRIX_MACHINE: ${{ matrix.machine }}
+          PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
+        shell: bash
+        run: |
           args=(scripts/verify.mjs --machine "$MATRIX_MACHINE/$MACHINES" --report "$RUNNER_TEMP/verify/part-$MATRIX_MACHINE.json" --timings "$RUNNER_TEMP/verify/timings-$MATRIX_MACHINE")
           if [[ "$PR_SCOPE" == "1" ]]; then args+=(--pr-scope); fi
           node "${args[@]}"
