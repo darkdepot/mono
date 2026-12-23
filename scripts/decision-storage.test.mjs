@@ -212,7 +212,7 @@ test('S9 #3: unregistered --root, --delivery-root, and --products-root are rejec
   assert.doesNotThrow(() => workerGrants(path.join(catalogA, 'prod-a'), { productsRoot: catalogA, home }));
 });
 
-test('S9 #1: workerGrants always reads peer catalogs and retired pins.json without touching retired files', t => {
+test('S9 #1: workerGrants reads live attempts across peer catalogs without touching pins and skips retired pins', t => {
   const dir = makeScratch(t);
   const home = path.join(dir, 'home');
   const catalogA = path.join(dir, 'catalog-a');
@@ -246,16 +246,26 @@ test('S9 #1: workerGrants always reads peer catalogs and retired pins.json witho
   assert.throws(() => decisionRoots(grantsFromA, { home }), /no overlapping grants/);
   assert.throws(() => decisionRoots(grantsNoRoot, { home }), /no overlapping grants/);
 
-  // Clear active workers.json (worker retired), leave only dispatch/B-2-a1/pins.json with /Users/Shared grant.
-  atomicJson(path.join(prodB, 'workers.json'), {});
-  const retiredPinsFile = path.join(prodB, 'dispatch', 'B-2-a1', 'pins.json');
-  atomicJson(retiredPinsFile, {
+  // Live attempt in workers.json whose dispatch/B-2-a1/pins.json carries /Users/Shared grant.
+  // Also plant a retired dispatch/RETIRED-9-a1/pins.json absent from workers.json: must be skipped.
+  const retiredIgnored = path.join(prodB, 'dispatch', 'RETIRED-9-a1', 'pins.json');
+  atomicJson(retiredIgnored, {
     worktree: wtB,
     evidenceRoot: evB,
     workerWritableRoots: [wtB, '/Users/Shared'],
     modelRoutes: { workerTransport: 'codex-cli' },
   });
-  const pinsBefore = fs.readFileSync(retiredPinsFile);
+  atomicJson(path.join(prodB, 'workers.json'), {
+    'B-2': { issue: 'B-2', attempt: 1 },
+  });
+  const livePinsFile = path.join(prodB, 'dispatch', 'B-2-a1', 'pins.json');
+  atomicJson(livePinsFile, {
+    worktree: wtB,
+    evidenceRoot: evB,
+    workerWritableRoots: [wtB, '/Users/Shared'],
+    modelRoutes: { workerTransport: 'codex-cli' },
+  });
+  const pinsBefore = fs.readFileSync(livePinsFile);
 
   // Refused ALWAYS (even with proposed: []) across both catalog A and no-root calls, naming prod-b/B-2-a1, leaving file byte-for-byte untouched.
   assert.throws(
@@ -266,18 +276,18 @@ test('S9 #1: workerGrants always reads peer catalogs and retired pins.json witho
     () => workerGrants(undefined, { home, platform: 'darwin' }),
     /overlaps private host verification volumes.*attempt prod-b\/B-2-a1/,
   );
-  assert.deepEqual(fs.readFileSync(retiredPinsFile), pinsBefore);
+  assert.deepEqual(fs.readFileSync(livePinsFile), pinsBefore);
 
-  // Replace retired pins with a non-/Users/Shared grant pointing to evA; refused even when proposed is empty.
-  atomicJson(retiredPinsFile, {
+  // Replace live pins with a non-/Users/Shared grant pointing to evA; refused even when proposed is empty, while retired RETIRED-9-a1 stays ignored.
+  atomicJson(livePinsFile, {
     worktree: wtB,
     evidenceRoot: evB,
     workerWritableRoots: [wtB, evA],
     modelRoutes: { workerTransport: 'codex-cli' },
   });
-  const grantsWithRetired = workerGrants(prodA, { home, platform: 'darwin' });
-  assert.ok(grantsWithRetired.includes(evA));
-  assert.throws(() => evidenceStorage(evA, grantsWithRetired, 'codex-cli', { home, platform: 'darwin' }), /no overlapping grants/);
+  const grantsWithLive = workerGrants(prodA, { home, platform: 'darwin' });
+  assert.ok(grantsWithLive.includes(evA));
+  assert.throws(() => evidenceStorage(evA, grantsWithLive, 'codex-cli', { home, platform: 'darwin' }), /no overlapping grants/);
 });
 
 test('S9 #4: agy-cli implicit grants cover ~/.gemini, ANTIGRAVITY_CLI_HOME, and darwin /private/tmp', t => {
@@ -303,7 +313,10 @@ test('S9 #4: agy-cli implicit grants cover ~/.gemini, ANTIGRAVITY_CLI_HOME, and 
     agyCustom,
   ]);
 
-  // Retired agy-cli attempt in pins.json contributes ~/.gemini and ANTIGRAVITY_CLI_HOME to workerGrants.
+  // Live agy-cli attempt in workers.json + pins.json contributes ~/.gemini and ANTIGRAVITY_CLI_HOME to workerGrants.
+  atomicJson(path.join(prodA, 'workers.json'), {
+    'AGY-1': { issue: 'AGY-1', attempt: 1 },
+  });
   atomicJson(path.join(prodA, 'dispatch', 'AGY-1-a1', 'pins.json'), {
     worktree: wtA,
     workerWritableRoots: [wtA],
@@ -443,14 +456,16 @@ process.exit(12);`;
     products,
   ]);
 
-  // Round-1 regression #2: saved attempt granting write to ~/.mono-agent-workflow refuses install before writing product-catalogs.json.
+  // Round-1 regression #2: live attempt granting write to ~/.mono-agent-workflow refuses install before writing product-catalogs.json.
   const homePoison = path.join(tmp, 'home-poison');
   const productsPoison = path.join(tmp, 'products-poison');
   const rootPoison = path.join(productsPoison, 'mono');
   fs.mkdirSync(homePoison, { recursive: true });
   fs.mkdirSync(rootPoison, { recursive: true });
   atomicJson(path.join(rootPoison, 'control.json'), { state: 'idle' });
-  atomicJson(path.join(rootPoison, 'workers.json'), {});
+  atomicJson(path.join(rootPoison, 'workers.json'), {
+    'POISON-1': { issue: 'POISON-1', attempt: 1 },
+  });
   atomicJson(path.join(rootPoison, 'dispatch', 'POISON-1-a1', 'pins.json'), {
     worktree: path.join(tmp, 'wt-poison'),
     workerWritableRoots: [path.join(homePoison, '.mono-agent-workflow')],
@@ -696,7 +711,7 @@ test('createGrantIndex and validateEvidenceGrants match pairwise pathsOverlap an
   );
 });
 
-test('workerGrants and recordProductCatalog preserve identical verdicts on a 2000-attempt history within time bound', t => {
+test('MONO-1127: workerGrants and recordProductCatalog skip 2000 retired pins.json and enforce all verdicts on live attempts', t => {
   const dir = makeScratch(t, 'mono-2k-');
   const home = path.join(dir, 'home');
   const catalog = path.join(dir, 'catalog');
@@ -711,10 +726,9 @@ test('workerGrants and recordProductCatalog preserve identical verdicts on a 200
     atomicJson(path.join(prod, 'workers.json'), {});
   }
 
-  const totalAttempts = 2000;
+  const totalRetired = 2000;
   const transports = ['codex-cli', 'claude-cli', 'agy-cli'];
-  const expectedWorktrees = [];
-  for (let i = 1; i <= totalAttempts; i++) {
+  for (let i = 1; i <= totalRetired; i++) {
     const pIdx = i % products.length;
     const prod = products[pIdx];
     const ev = evDirs[pIdx];
@@ -728,71 +742,103 @@ test('workerGrants and recordProductCatalog preserve identical verdicts on a 200
       workerWritableRoots: [path.join(prod, 'reports'), wt, wtGit, gitCommon],
       modelRoutes: { workerTransport: transports[i % transports.length] },
     }));
-    expectedWorktrees.push(wt);
+  }
+
+  // Register 3 live attempts (one per product, covering codex-cli, claude-cli, agy-cli).
+  const livePinsFiles = [];
+  const liveWorktrees = [];
+  for (let i = 0; i < products.length; i++) {
+    const prod = products[i];
+    const ev = evDirs[i];
+    const issue = `LIVE-${i + 1}`;
+    const wt = path.join(wtRoot, issue);
+    const wtGit = path.join(gitCommon, 'worktrees', issue);
+    const pinsFile = path.join(prod, 'dispatch', `${issue}-a1`, 'pins.json');
+    fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+    fs.writeFileSync(pinsFile, JSON.stringify({
+      worktree: wt,
+      evidenceRoot: ev,
+      workerWritableRoots: [path.join(prod, 'reports'), wt, wtGit, gitCommon],
+      modelRoutes: { workerTransport: transports[i] },
+    }));
+    atomicJson(path.join(prod, 'workers.json'), {
+      [issue]: {
+        issue,
+        attempt: 1,
+        transport: transports[i],
+        worktree: wt,
+        evidenceRoot: ev,
+        workerWritableRoots: [path.join(prod, 'reports'), wt, wtGit, gitCommon],
+        pins: { file: pinsFile, digest: 'fixture' },
+      },
+    });
+    livePinsFiles.push(pinsFile);
+    liveWorktrees.push(wt);
   }
 
   const env = { ANTIGRAVITY_CLI_HOME: agyHome };
+  const origRead = fs.readFileSync;
+  let retiredReads = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+    if (typeof file === 'string' && /\/HIST-\d+-a1\/pins\.json$/.test(file)) retiredReads++;
+    return origRead.call(fs, file, ...rest);
+  });
 
   const tRecStart = performance.now();
   const recorded = recordProductCatalog(catalog, { home, env, platform: 'darwin' });
   const recMs = performance.now() - tRecStart;
   assert.ok(recorded.catalogs.includes(catalog));
-  assert.ok(recMs < 5000, `recordProductCatalog on 2000 attempts took ${recMs.toFixed(1)}ms (expected < 5000ms)`);
+  assert.equal(retiredReads, 0, 'recordProductCatalog must not read retired dispatch/*/pins.json');
+  assert.ok(recMs < 2000, `recordProductCatalog with 2000 retired pins took ${recMs.toFixed(1)}ms`);
 
   const tWgStart = performance.now();
   const grants = workerGrants(products[0], { home, env, platform: 'darwin' });
   const wgMs = performance.now() - tWgStart;
-  assert.ok(wgMs < 5000, `workerGrants on 2000 attempts took ${wgMs.toFixed(1)}ms (expected < 5000ms)`);
+  assert.equal(retiredReads, 0, 'workerGrants must not read retired dispatch/*/pins.json');
+  assert.ok(wgMs < 2000, `workerGrants with 2000 retired pins took ${wgMs.toFixed(1)}ms`);
 
-  // Exact full history grant set is preserved (every retired worktree, reports dir, git common dir, and implicit grants).
+  // Live grants and implicit grants are preserved; retired worktrees are not included.
   const grantSet = new Set(grants);
-  for (const wt of expectedWorktrees) assert.ok(grantSet.has(wt), `missing retired worktree grant ${wt}`);
+  for (const wt of liveWorktrees) assert.ok(grantSet.has(wt), `missing live worktree grant ${wt}`);
+  assert.equal(grantSet.has(path.join(wtRoot, 'HIST-1')), false, 'retired worktree must not bloat grant set');
   for (const prod of products) assert.ok(grantSet.has(path.join(prod, 'reports')));
   assert.ok(grantSet.has(gitCommon));
   assert.ok(grantSet.has('/private/tmp'));
   assert.ok(grantSet.has(path.join(home, '.gemini')));
   assert.ok(grantSet.has(agyHome));
 
-  // Downstream multi-target storage checks stay fast and clean with the 4000+ grant set.
-  const tDownStart = performance.now();
   decisionRoots(grants, { home, platform: 'darwin' });
   evidenceStorage(evDirs[0], grants, 'codex-cli', { home, env, platform: 'darwin' });
-  const downMs = performance.now() - tDownStart;
-  assert.ok(downMs < 2000, `decisionRoots + evidenceStorage on 2000-attempt grants took ${downMs.toFixed(1)}ms`);
 
-  // Poison 1: retired attempt #1734 in prod-b grants /Users/Shared -> exact same refusal naming attempt.
-  const pin1734 = path.join(products[1734 % products.length], 'dispatch', 'HIST-1734-a1', 'pins.json');
-  const orig1734 = fs.readFileSync(pin1734, 'utf8');
-  const parsed1734 = JSON.parse(orig1734);
-  fs.writeFileSync(pin1734, JSON.stringify({ ...parsed1734, workerWritableRoots: [...parsed1734.workerWritableRoots, '/Users/Shared'] }));
-  const prod1734Name = path.basename(products[1734 % products.length]);
+  // Poison 1: live attempt in prod-b grants /Users/Shared -> refusal naming attempt.
+  const pinLiveB = livePinsFiles[1];
+  const origLiveB = fs.readFileSync(pinLiveB, 'utf8');
+  const parsedLiveB = JSON.parse(origLiveB);
+  fs.writeFileSync(pinLiveB, JSON.stringify({ ...parsedLiveB, workerWritableRoots: [...parsedLiveB.workerWritableRoots, '/Users/Shared'] }));
   assert.throws(
     () => workerGrants(products[0], { home, env, platform: 'darwin' }),
-    new RegExp(`overlaps private host verification volumes.*attempt ${prod1734Name}/HIST-1734-a1`),
+    /overlaps private host verification volumes.*attempt prod-b\/LIVE-2-a1/,
   );
-  fs.writeFileSync(pin1734, orig1734);
+  fs.writeFileSync(pinLiveB, origLiveB);
 
-  // Poison 2: retired attempt #1899 grants another product's dispatch directory -> exact refusal.
-  const pin1899 = path.join(products[1899 % products.length], 'dispatch', 'HIST-1899-a1', 'pins.json');
-  const orig1899 = fs.readFileSync(pin1899, 'utf8');
-  const parsed1899 = JSON.parse(orig1899);
-  fs.writeFileSync(pin1899, JSON.stringify({ ...parsed1899, workerWritableRoots: [...parsed1899.workerWritableRoots, path.join(products[0], 'dispatch')] }));
+  // Poison 2: live attempt grants another product's dispatch directory -> refusal.
+  const pinLiveC = livePinsFiles[2];
+  const origLiveC = fs.readFileSync(pinLiveC, 'utf8');
+  const parsedLiveC = JSON.parse(origLiveC);
+  fs.writeFileSync(pinLiveC, JSON.stringify({ ...parsedLiveC, workerWritableRoots: [...parsedLiveC.workerWritableRoots, path.join(products[0], 'dispatch')] }));
   assert.throws(
     () => workerGrants(products[0], { home, env, platform: 'darwin' }),
     /dispatch directory must be outside/,
   );
-  fs.writeFileSync(pin1899, orig1899);
+  fs.writeFileSync(pinLiveC, origLiveC);
 
-  // Poison 3: retired attempt #1950 grants another product's evidenceRoot -> exact refusal.
-  const pin1950 = path.join(products[1950 % products.length], 'dispatch', 'HIST-1950-a1', 'pins.json');
-  const orig1950 = fs.readFileSync(pin1950, 'utf8');
-  const parsed1950 = JSON.parse(orig1950);
-  fs.writeFileSync(pin1950, JSON.stringify({ ...parsed1950, workerWritableRoots: [...parsed1950.workerWritableRoots, evDirs[0]] }));
+  // Poison 3: live attempt grants another product's evidenceRoot -> refusal.
+  fs.writeFileSync(pinLiveC, JSON.stringify({ ...parsedLiveC, workerWritableRoots: [...parsedLiveC.workerWritableRoots, evDirs[0]] }));
   assert.throws(
     () => workerGrants(products[0], { home, env, platform: 'darwin' }),
     /evidenceRoot must be outside/,
   );
-  fs.writeFileSync(pin1950, orig1950);
+  fs.writeFileSync(pinLiveC, origLiveC);
 
   // Poison 4: proposed grant overlapping catalog or product-catalogs.json (including /System/Volumes/Data spelling).
   assert.throws(
@@ -804,6 +850,7 @@ test('workerGrants and recordProductCatalog preserve identical verdicts on a 200
     /product catalogs must be outside/,
   );
 
-  // Clean again once poisons are restored.
+  // Clean again once poisons are restored, still zero retired reads.
   assert.equal(workerGrants(products[0], { home, env, platform: 'darwin' }).length, grants.length);
+  assert.equal(retiredReads, 0);
 });

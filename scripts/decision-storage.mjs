@@ -46,25 +46,38 @@ function pathIdentityToken(file) {
     : `${stat.dev}:${stat.ino}:${stat.mode}:${stat.nlink}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
+function livePinsFile(root, key, entry) {
+  if (typeof entry?.pins?.file === 'string' && path.isAbsolute(entry.pins.file)) return entry.pins.file;
+  if (Number.isInteger(entry?.attempt) && entry.attempt > 0) {
+    const name = `${entry.issue ?? key}-a${entry.attempt}`;
+    if (ATTEMPT_DIR_RE.test(name)) return path.join(root, 'dispatch', name, 'pins.json');
+  }
+  return null;
+}
+
 export function localGrantStamp(root, { home = os.homedir(), extraFiles = [] } = {}) {
+  const registry = path.join(root, 'workers.json');
   const parts = [
     `cat:${statToken(productCatalogsFile(home))}`,
     `parent:${pathIdentityToken(path.dirname(root))}`,
     `root:${pathIdentityToken(root)}`,
-    `reg:${statToken(path.join(root, 'workers.json'))}`,
+    `reg:${statToken(registry)}`,
   ];
   for (const extra of extraFiles) {
     if (typeof extra === 'string' && path.isAbsolute(extra)) parts.push(`extra:${extra}:${pathIdentityToken(extra)}`);
   }
   const dispatch = path.join(root, 'dispatch');
   parts.push(`disp:${pathIdentityToken(dispatch)}`);
-  let names = [];
-  try { names = fs.readdirSync(dispatch).sort(); } catch {}
-  for (const name of names) {
-    if (!ATTEMPT_DIR_RE.test(name)) continue;
-    const attemptDir = path.join(dispatch, name);
-    parts.push(`${name}:${pathIdentityToken(attemptDir)}:${statToken(path.join(attemptDir, 'pins.json'))}`);
-  }
+  try {
+    const workers = readJson(registry);
+    if (isPlainObject(workers)) {
+      for (const key of Object.keys(workers).sort()) {
+        const file = livePinsFile(root, key, workers[key]);
+        if (!file) continue;
+        parts.push(`${key}:${pathIdentityToken(path.dirname(file))}:${statToken(file)}`);
+      }
+    }
+  } catch { /* reg stat token already reflects changes; workerGrants validates unreadable registries */ }
   return parts.join('|');
 }
 
@@ -278,6 +291,8 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
       grants.push(reports);
       for (const [key, entry] of Object.entries(workers)) {
         if (!isPlainObject(entry)) throw new Error('invalid registry entry: ' + registry);
+        if (entry.pins?.file !== undefined && (typeof entry.pins.file !== 'string' || !path.isAbsolute(entry.pins.file)))
+          throw new Error('invalid pins file in ' + registry);
         const explicit = [
           ...stringGrants(entry.workerWritableRoots, registry),
           ...stringGrants(entry.writable_roots, registry),
@@ -294,6 +309,28 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
         const attemptLabel = `${product}/${entry.issue ?? key}${entry.attempt ? `-a${entry.attempt}` : ''}`;
         attemptRecords.push({ label: attemptLabel, grants: attemptGrants });
         grants.push(...attemptGrants);
+
+        const pinsFile = livePinsFile(dir, key, entry);
+        if (pinsFile && pathCache.lstat(pinsFile)) {
+          const pins = readJson(protectedInput(pinsFile, 'saved pins', [], false, { platform, cache: pathCache }));
+          if (!isPlainObject(pins)) throw new Error('invalid saved pins: ' + pinsFile);
+          pinsFiles.push(pinsFile);
+          const pinsExplicit = [
+            ...stringGrants(pins.workerWritableRoots, pinsFile),
+            ...stringGrants(pins.writable_roots, pinsFile),
+          ];
+          if (pins.worktree !== undefined && (typeof pins.worktree !== 'string' || !path.isAbsolute(pins.worktree)))
+            throw new Error('invalid worktree in ' + pinsFile);
+          if (pins.evidenceRoot !== undefined && pins.evidenceRoot !== null) {
+            if (typeof pins.evidenceRoot !== 'string' || !path.isAbsolute(pins.evidenceRoot))
+              throw new Error('invalid evidenceRoot in ' + pinsFile);
+            evidence.add(pins.evidenceRoot);
+          }
+          const pinsImplicit = cachedImplicit(recordTransport(pins));
+          const pinsGrants = [reports, ...pinsExplicit, ...(pins.worktree ? [pins.worktree] : []), ...pinsImplicit];
+          attemptRecords.push({ label: attemptLabel, grants: pinsGrants });
+          grants.push(...pinsGrants);
+        }
       }
     }
 
@@ -303,29 +340,6 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
       protectedLocation(dispatch, 'dispatch directory', [], { platform, cache: pathCache });
       if (!dispatchStat.isDirectory()) throw new Error('dispatch directory must be a directory: ' + dispatch);
       dispatchDirs.push(dispatch);
-      for (const name of fs.readdirSync(dispatch).sort()) {
-        if (!ATTEMPT_DIR_RE.test(name)) continue;
-        const file = path.join(dispatch, name, 'pins.json');
-        if (!pathCache.lstat(file)) continue;
-        const pins = readJson(protectedInput(file, 'saved pins', [], false, { platform, cache: pathCache }));
-        if (!isPlainObject(pins)) throw new Error('invalid saved pins: ' + file);
-        pinsFiles.push(file);
-        const explicit = [
-          ...stringGrants(pins.workerWritableRoots, file),
-          ...stringGrants(pins.writable_roots, file),
-        ];
-        if (pins.worktree !== undefined && (typeof pins.worktree !== 'string' || !path.isAbsolute(pins.worktree)))
-          throw new Error('invalid worktree in ' + file);
-        if (pins.evidenceRoot !== undefined && pins.evidenceRoot !== null) {
-          if (typeof pins.evidenceRoot !== 'string' || !path.isAbsolute(pins.evidenceRoot))
-            throw new Error('invalid evidenceRoot in ' + file);
-          evidence.add(pins.evidenceRoot);
-        }
-        const implicit = cachedImplicit(recordTransport(pins));
-        const attemptGrants = [reports, ...explicit, ...(pins.worktree ? [pins.worktree] : []), ...implicit];
-        attemptRecords.push({ label: `${product}/${name}`, grants: attemptGrants });
-        grants.push(...attemptGrants);
-      }
     }
   }
   return { grants, registries, dispatchDirs, pinsFiles, evidence, attemptRecords };
@@ -381,8 +395,8 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
   });
 }
 
-// Called on the host. Reads every product catalog registered by pack-install,
-// including both active workers.json and saved/retired dispatch/*/pins.json.
+// Called on the host. Reads active workers.json entries and their live pins.json
+// across every product catalog registered by pack-install.
 export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], transport, home = os.homedir(), env = process.env, platform = process.platform } = {}) {
   const cache = createPathCache(platform);
   const grantOpts = { home, env, platform, cache };

@@ -3290,7 +3290,7 @@ for (const kind of ['inline', 'review', 'issue comment']) test('MONO-792: Ship r
   assert.doesNotThrow(() => run(origin, origin));
 });
 
-test('S9: preflight refuses unregistered root and retired peer-catalog grants overlapping evidence', async t => {
+test('S9: preflight refuses unregistered root and live peer-catalog grants overlapping evidence', async t => {
   const { atomicJson } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const { preflightGate } = await import('./gate.mjs');
@@ -3320,10 +3320,13 @@ test('S9: preflight refuses unregistered root and retired peer-catalog grants ov
   const req = { ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:1`, pins: binding, workerVerification: { head: tip, exitCode: 0 } };
   // Unregistered product catalog is rejected immediately before reading receipts.
   await assert.rejects(preflightGate(req), /--root is not in product catalog list/);
-  // Once catalogA and catalogB are registered, a retired attempt (pins.json only, no workers.json entry)
-  // in catalogB granting write access to evidenceRoot blocks product-a preflight.
+  // Once catalogA and catalogB are registered, a live attempt in catalogB granting write access
+  // to evidenceRoot blocks product-a preflight.
   registerFixtureCatalog(catalogA, { t });
   registerFixtureCatalog(catalogB, { t });
+  atomicJson(path.join(peerRoot, 'workers.json'), {
+    'PEER-9': { issue: 'PEER-9', attempt: 1 },
+  });
   atomicJson(path.join(peerRoot, 'dispatch/PEER-9-a1/pins.json'), {
     root: peerRoot, worktree: path.join(scratch, 'peer-tree'), workerWritableRoots: [evidence],
   });

@@ -1633,8 +1633,8 @@ and `ANTIGRAVITY_CLI_HOME`). `pack-install.mjs` maintains
 `runHostVerification` bootstrap a missing catalog with the same validation on
 verification-only hosts); missing or damaged catalogs elsewhere fail
 closed, `--root`/`--delivery-root`/`--products-root` outside the registered list
-are rejected, and `workerGrants` reads active registries and all saved/retired
-`dispatch/*/pins.json` across every catalog using macOS `/System/Volumes/Data`
+are rejected, and `workerGrants` reads active registries (`workers.json`) and
+their live `dispatch/*/pins.json` across every catalog using macOS `/System/Volumes/Data`
 device/inode path matching. The verification profile denies writes and hard links
 under legacy `mono-review-`, `mono-owner-` and `mono-second-voice-` prefixes in
 user temp and protects parent directories from rename so concurrent attempts from
