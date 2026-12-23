@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { rebindMissingSkillPathsInText } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
@@ -553,6 +554,7 @@ export async function spawnWorker(request, preparation = {}) {
         launch.workbenchDispatch = preparedPrompt ?? request.workbenchDispatch;
         if (digest(dispatch) !== launch.workbenchDispatch) throw new Error('Workbench: изменилось поручение dispatch.md');
       }
+      const launchDispatch = rebindMissingSkillPathsInText(dispatch, request.packRoot).text;
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
@@ -597,7 +599,7 @@ export async function spawnWorker(request, preparation = {}) {
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
       let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;
-      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
+      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${launchDispatch}`, false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
         let haltedAfterSpawn = null;
         updateRegistryFiles(request.root, () => {
           if (spawned) {
@@ -769,10 +771,20 @@ export async function resumeWorker(request, options = {}) {
     const death = workerDeaths(request.root, entry.issue, entry.attempt).at(-1);
     if (death?.instance === workerInstance(entry) && death.retryAt !== null && Date.now() < death.retryAt)
       return { waiting: true, cause: death.cause, retryAt: new Date(death.retryAt).toISOString() };
-    const resumeText = fs.readFileSync(request.resumeFile, "utf8");
+    const resumeBound = rebindMissingSkillPathsInText(fs.readFileSync(request.resumeFile, "utf8"), entry.packRoot);
     // A dead writer may have emitted its thread id before the launcher registered it.
     const threadId = entry.thread_id ?? await readCodexThread(entry, transport);
-    const context = threadId ? resumeText : `${fs.readFileSync(entry.dispatchFile, "utf8")}\n\n${resumeText}`;
+    const dispatchRaw = entry.dispatchFile && fs.existsSync(entry.dispatchFile) ? fs.readFileSync(entry.dispatchFile, "utf8") : "";
+    const dispatchBound = rebindMissingSkillPathsInText(dispatchRaw, entry.packRoot);
+    let context;
+    if (threadId) {
+      const skillNote = dispatchBound.rebound.length
+        ? `\n\nПуть скилла в ${entry.packRoot} обновлён: ${dispatchBound.rebound.map(r => `${r.from} -> ${r.to}`).join("; ")}.`
+        : "";
+      context = `${resumeBound.text}${skillNote}`;
+    } else {
+      context = `${dispatchBound.text}\n\n${resumeBound.text}`;
+    }
     const timing = deliveryTiming(request.root, entry.issue, { entry, next: true });
     const prompt = [timing && workerTiming(timing), context, RESUME_RECONCILIATION].filter(Boolean).join('\n\n');
     if (request.taskChange !== undefined && !entry.pins) throw new Error("taskChange requires a pinned attempt");

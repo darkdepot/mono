@@ -40,7 +40,14 @@ import {
   writeInstallerHeartbeat,
 } from './workbench-agent.mjs';
 import { currentPointerPath, defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease, removeReleasePointer, rollbackRelease as rollbackSideBySideRelease } from './pack-releases.mjs';
-import { installCodexStableEntry } from './codex-entry.mjs';
+import { codexEntryMetaPath, installCodexStableEntry } from './codex-entry.mjs';
+import {
+  agyEntryDir,
+  claudeEntryDir,
+  discoverClaudeProfiles,
+  installAgyStableEntry,
+  installClaudeStableEntry,
+} from './host-entry.mjs';
 import {
   assertSameGeneration,
   computeExpectedPlacesSha,
@@ -703,6 +710,33 @@ export function processPlaces(host) {
     return [{ pid: row.pid, command, cwd, startedAt: row.procStartEpoch, argv: row.command }];
   });
 }
+function refreshInstalledEntrypoints({ home = os.homedir(), env = process.env } = {}) {
+  const resolvedHome = path.resolve(home ?? os.homedir());
+  const codexHomes = new Set([path.join(resolvedHome, '.codex')]);
+  if (typeof env?.CODEX_HOME === 'string' && env.CODEX_HOME.trim()) {
+    codexHomes.add(path.resolve(env.CODEX_HOME.trim()));
+  }
+  for (const codexHome of codexHomes) {
+    try {
+      if (fs.existsSync(codexEntryMetaPath(codexHome))) {
+        installCodexStableEntry({ home: resolvedHome, codexHome, env, updateEntrypoint: false });
+      }
+    } catch { /* best-effort refresh of already-installed entrypoint */ }
+  }
+  try {
+    for (const profileDir of discoverClaudeProfiles(resolvedHome, [], env)) {
+      if (fs.existsSync(path.join(claudeEntryDir(profileDir), 'entry.json'))) {
+        installClaudeStableEntry({ home: resolvedHome, profileDir, env, updateEntrypoint: false });
+      }
+    }
+  } catch { /* best-effort refresh */ }
+  try {
+    if (fs.existsSync(path.join(agyEntryDir(resolvedHome), 'entry.json'))) {
+      installAgyStableEntry({ home: resolvedHome, updateEntrypoint: false });
+    }
+  } catch { /* best-effort refresh */ }
+}
+
 function publishToReleaseStore(options, expectedRelease) {
   if (options?.disableReleaseStore === true) return null;
   if (!options?.repo || !expectedRelease?.tag || !expectedRelease?.sha) return null;
@@ -716,6 +750,7 @@ function publishToReleaseStore(options, expectedRelease) {
     releasesRoot,
     env: options.env ?? process.env,
   });
+  refreshInstalledEntrypoints({ home: options.home ?? os.homedir(), env: options.env ?? process.env });
   return {
     releasesRoot: resolvedLocation(releasesRoot),
     pointerPath: currentPointerPath(releasesRoot),

@@ -20,13 +20,14 @@ import {
   syncDir,
 } from './runtime.mjs';
 import { bindingFilePath, bindingKey } from './pack-releases.mjs';
+import { SKILL_NAME_ALIASES, resolvePackSkillPath } from './host-entry-core.mjs';
 import { codexRef, isChatGptOrCodexProcess } from './pack-catalog.mjs';
 import { compareSemver } from './pack-release.mjs';
 
-export { BOUND_PACK_ENV, isChatGptOrCodexProcess };
+export { BOUND_PACK_ENV, SKILL_NAME_ALIASES, isChatGptOrCodexProcess, resolvePackSkillPath };
 
 export const CODEX_ENTRY_SCHEMA = 1;
-export const CODEX_ENTRY_VERSION = '1.0.0';
+export const CODEX_ENTRY_VERSION = '1.1.0';
 export const CODEX_ENTRY_NAME = 'mono-entry';
 export const CODEX_ENTRY_SOURCE = 'darkdepot/mono';
 export const CODEX_SURFACES = Object.freeze(['cli', 'desktop', 'linear']);
@@ -399,9 +400,9 @@ export function resolveCodexTaskPack({
 export function resolveCodexSkill({ skill, ...rest } = {}) {
   if (!isSafeRel(skill) || /[\\/]/.test(skill)) throw new Error(`неверное имя навыка: ${skill}`);
   const resolved = resolveCodexTaskPack(rest);
-  const skillPath = path.join(resolved.packRoot, 'skills', skill, 'SKILL.md');
-  if (!stat(skillPath)?.isFile()) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
-  return { ...resolved, skill, skillPath };
+  const { skillPath, resolvedSkill } = resolvePackSkillPath(resolved.packRoot, skill);
+  if (!skillPath) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
+  return { ...resolved, skill, skillPath, ...(resolvedSkill !== skill ? { resolvedSkill } : {}) };
 }
 
 // Self-contained standalone resolver copied into <codexHome>/skills/mono-entry/resolve.mjs so installed
@@ -420,6 +421,7 @@ const SURFACES = new Set(${JSON.stringify(CODEX_SURFACES)});
 const BOUND_ENV = ${JSON.stringify(BOUND_PACK_ENV)};
 const THREAD_ENV = ${JSON.stringify(CODEX_THREAD_ENV)};
 const DEFAULT_PRODUCT = ${JSON.stringify(DEFAULT_BINDING_PRODUCT)};
+const SKILL_ALIASES = ${JSON.stringify(SKILL_NAME_ALIASES)};
 const TAG_RE = /^v(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$/;
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -576,9 +578,17 @@ function main() {
   const finish = res => {
     if (o.skill) {
       if (!isSafeRel(o.skill) || /[\\\\/]/.test(o.skill)) throw new Error('неверное имя навыка: ' + o.skill);
-      const skillPath = path.join(res.packRoot, 'skills', o.skill, 'SKILL.md');
-      if (!stat(skillPath)?.isFile()) throw new Error('навык mono:' + o.skill + ' отсутствует в ' + res.packRoot);
-      res = { ...res, skill: o.skill, skillPath };
+      let skillPath = path.join(res.packRoot, 'skills', o.skill, 'SKILL.md');
+      let resolvedSkill = o.skill;
+      if (!stat(skillPath)?.isFile()) {
+        skillPath = null;
+        for (const alias of SKILL_ALIASES[o.skill] ?? []) {
+          const candidate = path.join(res.packRoot, 'skills', alias, 'SKILL.md');
+          if (stat(candidate)?.isFile()) { skillPath = candidate; resolvedSkill = alias; break; }
+        }
+      }
+      if (!skillPath) throw new Error('навык mono:' + o.skill + ' отсутствует в ' + res.packRoot);
+      res = { ...res, skill: o.skill, skillPath, ...(resolvedSkill !== o.skill ? { resolvedSkill } : {}) };
     }
     console.log(JSON.stringify(res));
   };

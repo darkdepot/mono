@@ -6,16 +6,16 @@ description: >-
 
 # mono:delivery
 
-Полный цикл доставки одной утверждённой задачи Linear в одной сессии и одной рабочей копии: реализация, обязательный круг код-ревью и доведение PR до зелёного без слияния (`mono:deploy` идёт снаружи). Пути: `<корень>` = `../..`. [Посадка](<корень>/references/landing.md).
+Полный цикл доставки одной утверждённой задачи Linear в одной сессии и одной рабочей копии: реализация, обязательный круг код-ревью и доведение PR до зелёного без слияния (`mono:deploy` идёт снаружи). Пути: `<корень>` = `../..`. [Правила слияния и релиза](<корень>/references/landing.md).
 
-Прочитай сразу: ничего больше.
+Прочитай сразу:
+- `AGENTS.md`
+- `<корень>/references/worker-contract.md`
+- `<корень>/references/review-admission.md`
 
 Прочитай, когда:
-- `AGENTS.md`: на входе в репозиторий.
-- `<корень>/references/worker-contract.md`: при запуске от оркестратора, публикации отчётов и работе с Linear.
 - `<корень>/skills/implementation/SKILL.md`: фаза реализации кода.
 - `<корень>/skills/ship/SKILL.md`: фаза доведения PR до зелёного.
-- `<корень>/references/review-admission.md`: правила кругов ревью и разбора замечаний.
 - `<корень>/references/readiness-gates.md`: риск и допуск к шагам.
 - `<корень>/references/issue-only-lane.md`: задача без проекта (`lifecycle_state_entity=issue`).
 - `<корень>/references/human-friendly-output.md`: формат коротких строк человеку.
@@ -29,11 +29,21 @@ description: >-
 
 ## Порядок работы
 
-1. Реализация (`mono:implementation`): напиши код, прогони целевые проверки и отметь непроверенные места, опубликуй отчёт через `delivery-state.mjs publish` и оставь комментарий в Linear. Сломанную работу дальше не передавай.
-2. `review round` (обязательный круг ревью перед `mono:ship` и автослиянием): выполни целевую проверку или выбранный сценарий на текущем diff, сделай коммит, открой или обнови черновик PR (`scripts/ship-pr.mjs open|push`), отправь запрос на круг независимого ревью (`reports/<ISSUE>-round-a<N>.json`) для ролей [role:code-review](<корень>/references/model-policy.md#roles) и [role:code-review-checker](<корень>/references/model-policy.md#roles), дождись результата одной прямой командой `delivery-state.mjs wait-round` и подтверди квитанцию через `gate.mjs preflight` (`collect: false`) на точном `HEAD` (при `ciVerification` передавай `workerVerification` только на запасном пути fallback). Лимит: 2 строгих круга + 1 проход `recheck-only`, остаток уходит в одну задачу Triage. Ручной сертификат в Linear не нужен.
-3. Доведение PR (`mono:ship`): получив чистую квитанцию ревью на `HEAD`, выведи PR из черновика командой `ship-pr.mjs ready --preflight <file>` (без ожидания Greptile и повторного опроса проверок), прогони `gate.mjs ship` по защите ветки и свежим проверкам `HEAD` и собери итог через `ship-pr.mjs report` без ручного сертификата.
+1. **Реализация (`mono:implementation`)**: напиши код, прогони целевые проверки и отметь непроверенные места, опубликуй отчёт через `delivery-state.mjs publish` и оставь комментарий в Linear. Сломанную работу дальше не передавай.
 
-## Итог и выход
+**Круг ревью** (обязателен перед `mono:ship` и автослиянием):
+
+2. **Проверка и коммит**: прогони целевую проверку или выбранный сценарий на текущем diff и закоммить изменения.
+3. **Черновик PR**: открой или обнови черновик PR командой `scripts/ship-pr.mjs open` (или `push`).
+4. **Запрос круга ревью**: запиши `reports/<ISSUE>-round-a<N>.json` для ролей [role:code-review](<корень>/references/model-policy.md#roles) и [role:code-review-checker](<корень>/references/model-policy.md#roles) (при `ciVerification` передавай `workerVerification` только на запасном пути `fallback`).
+5. **Ожидание результата**: дождись ответа коллектора одной прямой командой `delivery-state.mjs wait-round`.
+6. **Подтверждение квитанции**: проверь квитанцию командой `gate.mjs preflight` (`collect: false`) на точном `HEAD`. Лимит: 2 строгих круга + 1 перепроверка `recheck-only`, остаток уходит в одну задачу Triage; ручной сертификат в Linear не нужен.
+
+**Доведение PR (`mono:ship`)**:
+
+7. **Выход PR**: получив чистую квитанцию ревью на `HEAD`, выведи PR из черновика командой `ship-pr.mjs ready --preflight <file>` (без ожидания Greptile и повторного опроса проверок), прогони `gate.mjs ship` по защите ветки и свежим проверкам `HEAD` и собери итог через `ship-pr.mjs report` без ручного сертификата.
+
+## Результат
 
 - Сохраняй контекст между фазами; итоговый отчёт исполнителя включает фактические пункты проверки.
 - Исходы шага: `ready`, `blocked`, `drift-candidate`, `needs-human`.

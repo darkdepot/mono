@@ -26,8 +26,65 @@ const LEGACY_SHORT_HOST = Object.freeze({
   antigravity: 'agy',
 });
 
+export const SKILL_NAME_ALIASES = Object.freeze({
+  deliver: ['delivery'],
+  delivery: ['deliver'],
+  implement: ['implementation'],
+  implementation: ['implement'],
+  orchestrate: ['orchestrator'],
+  orchestrator: ['orchestrate'],
+  check: ['review'],
+  'code-review': ['review'],
+  preflight: ['delivery', 'deliver'],
+});
+
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const isSafeRel = rel => typeof rel === 'string' && rel.length > 0 && !path.isAbsolute(rel) && !rel.split(/[\\/]/).includes('..');
+
+export function resolvePackSkillPath(packRoot, skill) {
+  if (!isSafeRel(skill) || /[\\/]/.test(skill)) throw new Error(`неверное имя навыка: ${skill}`);
+  const rootDir = path.resolve(packRoot);
+  const direct = path.join(rootDir, 'skills', skill, 'SKILL.md');
+  if (stat(direct)?.isFile()) return { skillPath: direct, resolvedSkill: skill };
+  for (const alias of SKILL_NAME_ALIASES[skill] ?? []) {
+    const candidate = path.join(rootDir, 'skills', alias, 'SKILL.md');
+    if (stat(candidate)?.isFile()) return { skillPath: candidate, resolvedSkill: alias };
+  }
+  return { skillPath: null, resolvedSkill: null };
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function rebindMissingSkillPathsInText(text, packRoot) {
+  if (typeof text !== 'string' || !text || typeof packRoot !== 'string' || !packRoot.trim()) {
+    return { text: String(text ?? ''), rebound: [] };
+  }
+  const normalizedPack = path.resolve(packRoot);
+  const prefixes = new Set([normalizedPack]);
+  try {
+    if (stat(normalizedPack)?.isDirectory()) prefixes.add(fs.realpathSync(normalizedPack));
+  } catch { /* ignore */ }
+  const ordered = [...prefixes].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(`(${ordered.map(escapeRegExp).join('|')})/skills/([^/\\\\\\s\`'"<>)]+)/SKILL\\.md`, 'g');
+  const rebound = [];
+  const seen = new Set();
+  const updated = text.replace(pattern, (full, prefix, skill) => {
+    if (stat(full)?.isFile()) return full;
+    let resolved;
+    try { resolved = resolvePackSkillPath(normalizedPack, skill); } catch { return full; }
+    if (!resolved.skillPath || !resolved.resolvedSkill) return full;
+    const replacement = `${prefix}/skills/${resolved.resolvedSkill}/SKILL.md`;
+    const key = `${full}\0${replacement}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      rebound.push({ from: full, to: replacement, skill, resolvedSkill: resolved.resolvedSkill });
+    }
+    return replacement;
+  });
+  return { text: updated, rebound };
+}
 
 export function normalizeHostName(host) {
   if (typeof host !== 'string' || !host.trim() || /[\0\r\n]/u.test(host)) {
@@ -495,9 +552,9 @@ export function resolveHostTaskPack({
 export function resolveHostSkill({ skill, ...rest } = {}) {
   if (!isSafeRel(skill) || /[\\/]/.test(skill)) throw new Error(`неверное имя навыка: ${skill}`);
   const resolved = resolveHostTaskPack(rest);
-  const skillPath = path.join(resolved.packRoot, 'skills', skill, 'SKILL.md');
-  if (!stat(skillPath)?.isFile()) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
-  return { ...resolved, skill, skillPath };
+  const { skillPath, resolvedSkill } = resolvePackSkillPath(resolved.packRoot, skill);
+  if (!skillPath) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
+  return { ...resolved, skill, skillPath, ...(resolvedSkill !== skill ? { resolvedSkill } : {}) };
 }
 
 export function runHostResolveCli(argv = process.argv.slice(2), defaultHost = 'claude') {

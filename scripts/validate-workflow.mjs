@@ -640,7 +640,7 @@ function validateSkills() {
       }
     }
 
-    if (!/^(?:Read first:|Read now:|Прочитай сразу:)/m.test(text)) fail(`${relativePath} missing Read first section`);
+    if (!/^(?:Read first:|Read now:|Прочитай сразу:|Прочитай, когда:)/m.test(text)) fail(`${relativePath} missing Read first section`);
 
     const { paths: readFirstPaths, malformedLines } = extractReadFirstEntries(text, relativePath);
     for (const malformedLine of malformedLines) {
@@ -5664,7 +5664,7 @@ function checkModelPolicy(base) {
   const deliveryFile = "skills/delivery/SKILL.md";
   binding("skills/review/references/code.md", body("skills/review/references/code.md"), ["code-review", "code-review-checker"]);
   const delivery = body(deliveryFile);
-  const reviewStep = namedWorkflowStep(delivery, "review round") ?? "";
+  const reviewStep = modelSection(delivery, "Порядок работы") ?? "";
   binding(deliveryFile, reviewStep, REVIEW_ROUND_ROLES);
   binding("skills/orchestrator/SKILL.md", body("skills/orchestrator/SKILL.md"), ["orchestrator"]);
   const orchestrationFile = "skills/orchestrator/references/stages.md";
@@ -6113,8 +6113,8 @@ const STRING_PINS = [
   ["skills/handoff/SKILL.md","references/repair-machine.md"],
   ["skills/handoff/SKILL.md","mono:review artifact"],
   ["skills/review/SKILL.md","references/repair-machine.md"],
-  ["skills/review/SKILL.md","- `artifact`"],
-  ["skills/review/SKILL.md","- `repair`"],
+  ["skills/review/SKILL.md","| `artifact` |"],
+  ["skills/review/SKILL.md","| `repair` |"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","packVersion"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","sourceCommit"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","surfaceRevision"],
@@ -6324,7 +6324,7 @@ const REQUIRED_HEADINGS = [
   ["skills/implementation/SKILL.md", "mono:implementation"],
   ["skills/implementation/SKILL.md", "Вход и границы"],
   ["skills/implementation/SKILL.md", "Порядок работы"],
-  ["skills/implementation/SKILL.md", "Итог и выход"],
+  ["skills/implementation/SKILL.md", "Результат"],
   ["skills/implementation/references/start.md", "Вход и старт"],
   ["references/execution-quality.md", "Implementation Proof"],
   ["references/worker-contract.md", "Implementation exit evidence"],
@@ -6764,8 +6764,8 @@ const MACHINE_TOKENS = new Set([
   "\"status\"",
   "\"verification_items\"",
   "-",
-  "- `artifact`",
-  "- `repair`",
+  "| `artifact` |",
+  "| `repair` |",
   "--add-dir",
   "--approval-verified",
   "--emit-fingerprint",
@@ -7180,7 +7180,7 @@ function validateDocumentSkeleton() {
   // Agent rules remain prose/review; verify only changed section step skeletons.
   for (const [file, section, count] of [
     ["skills/implementation/SKILL.md", "Порядок работы", 3],
-    ["skills/delivery/SKILL.md", "Порядок работы", 3],
+    ["skills/delivery/SKILL.md", "Порядок работы", 7],
   ]) {
     const steps = (documentSection(read(file), section) ?? []).flatMap(line => {
       const step = /^(\d+)\. /.exec(line); return step ? [Number(step[1])] : [];
@@ -7289,9 +7289,10 @@ function validateCheckModeDeclaration() {
   const modes = [];
   if (starts.length === 1) for (const line of lines.slice(starts[0] + 1)) {
     if (!line.trim()) continue;
-    const entry = /^- `([^`]+)`$/.exec(line);
+    if (/^\|\s*(?:Режим|---)/.test(line)) continue;
+    const entry = /^(?:- `([^`]+)`$|\|\s*`([^`]+)`\s*\|.+\|$)/.exec(line);
     if (!entry) break;
-    modes.push(entry[1]);
+    modes.push(entry[1] ?? entry[2]);
   }
   for (const mode of ["repair", "tech", "design", "artifact", "code"]) {
     requireMachineToken(mode);
@@ -7301,7 +7302,7 @@ function validateCheckModeDeclaration() {
 function readTierBounds(text) {
   const now = /^(?:Read now|Прочитай сразу)(?:\s|:|$).*$/m.exec(text);
   const when = /^(?:Read when|Прочитай, когда)(?:\s|:|$).*$/m.exec(text);
-  if (!now || !when || when.index <= now.index) return null;
+  if (!when || (now && when.index <= now.index)) return null;
   const start = when.index + when[0].length;
   let end = start, started = false;
   for (const line of text.slice(start).split("\n")) {
@@ -7309,7 +7310,7 @@ function readTierBounds(text) {
     else if (started && line.trim() && !/^\s/.test(line)) break;
     end += line.length + 1;
   }
-  return { now: now.index, start, end: Math.min(end, text.length) };
+  return { now: now ? now.index : -1, start, end: Math.min(end, text.length) };
 }
 function validateReadFirstTierContract() {
   for (const skill of RUSSIAN_STAGES) {
@@ -7643,9 +7644,9 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     negative("report field removed", () => change("references/worker-contract.md", (text) => text.replace(
       /"question"\s*:\s*(?:null|"(?:[^"\\]|\\.)*")\s*,/u, "")), "missing mandatory machine field");
     negative("repair mode declaration removed with prose intact", () => change("skills/review/SKILL.md", (text) => text.replace(
-      "- `repair`\n", "")), "Modes: missing or duplicate repair declaration");
+      /^\| `repair` \|[^\n]+\n/m, "")), "Modes: missing or duplicate repair declaration");
     negative("tech mode declaration removed with prose intact", () => change("skills/review/SKILL.md", (text) => text.replace(
-      "- `tech`\n", "")), "Modes: missing or duplicate tech declaration");
+      /^\| `tech` \|[^\n]+\n/m, "")), "Modes: missing or duplicate tech declaration");
   } catch (error) {
     fail(`AE6 fixtures failed: ${error.message}\n${error.stdout || ""}\n${error.stderr || ""}`);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }

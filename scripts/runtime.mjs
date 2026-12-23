@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
 import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
+import { resolvePackSkillPath } from "./host-entry-core.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -24,14 +25,6 @@ export function boundPackRoot(env = process.env) {
 export function runtimePackRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 }
-const LEGACY_SKILL_FALLBACKS = {
-  delivery: 'deliver',
-  deliver: 'delivery',
-  implementation: 'implement',
-  implement: 'implementation',
-  orchestrator: 'orchestrate',
-  orchestrate: 'orchestrator',
-};
 export function packLayout(root = runtimePackRoot()) {
   if (!path.isAbsolute(root ?? '')) throw new Error('absolute packRoot required');
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory())
@@ -42,12 +35,7 @@ export function packLayout(root = runtimePackRoot()) {
     identity() {
       return { packVersion: fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(), surfaceRevision: SURFACE_REVISION };
     },
-    skill: name => {
-      const direct = path.join(root, `skills/${name}`, 'SKILL.md');
-      if (fs.existsSync(direct) || !Object.hasOwn(LEGACY_SKILL_FALLBACKS, name)) return direct;
-      const fallback = path.join(root, `skills/${LEGACY_SKILL_FALLBACKS[name]}`, 'SKILL.md');
-      return fs.existsSync(fallback) ? fallback : direct;
-    },
+    skill: name => resolvePackSkillPath(root, name).skillPath ?? path.join(root, `skills/${name}`, 'SKILL.md'),
     template: name => path.join(root, 'templates', name),
     file: name => path.join(root, name),
     policyDirectory: path.join(root, 'references'),

@@ -30,7 +30,7 @@ const VALID_ID_RE = /^[\w-]+$/u;
 const VALID_LABEL_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const VALID_RECEIPT_RE = /^([\w-]+)__([\w-]+)\.receipt$/u;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/u;
-const ORCHESTRATOR_ASSIGN_RE = /(?:^|[\s`«"'(])(?:\/?mono:orchestrat(?:or|e)|веди\s+проекты|resume\s+orchestration|orchestrat(?:or|e))(?:$|[\s`»"').,!?])/iu;
+const ORCHESTRATOR_ASSIGN_RE = /^\s*(?:<command-name>\s*\/?mono:orchestrat(?:or|e)\s*<\/command-name>|\/mono:orchestrat(?:or|e)(?:$|\s)|(?:веди\s+проекты|resume\s+orchestration)(?:$|[\s.,!]))/iu;
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 

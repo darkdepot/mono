@@ -24,6 +24,7 @@ import {
   DEFAULT_BINDING_PRODUCT,
   HOST_ALIASES,
   HOST_ENTRY_SCHEMA,
+  SKILL_NAME_ALIASES,
   agyLegacyPluginDir,
   bindingsRootDir,
   canonicalProfile,
@@ -31,10 +32,12 @@ import {
   inspectClaudeProfileScopes,
   normalizeHostName,
   readCurrentReleasePointer,
+  rebindMissingSkillPathsInText,
   releasesRootDir,
   resolveClaudeProfileDir,
   resolveHostSkill,
   resolveHostTaskPack,
+  resolvePackSkillPath,
 } from './host-entry-core.mjs';
 
 export {
@@ -44,18 +47,21 @@ export {
   DEFAULT_BINDING_PRODUCT,
   HOST_ALIASES,
   HOST_ENTRY_SCHEMA,
+  SKILL_NAME_ALIASES,
   agyLegacyPluginDir,
   bindingsRootDir,
   currentPointerPath,
   inspectClaudeProfileScopes,
   normalizeHostName,
   readCurrentReleasePointer,
+  rebindMissingSkillPathsInText,
   releasesRootDir,
   resolveHostSkill,
   resolveHostTaskPack,
+  resolvePackSkillPath,
 };
 
-export const HOST_ENTRY_VERSION = '1.0.0';
+export const HOST_ENTRY_VERSION = '1.1.0';
 export const HOST_ENTRY_NAME = 'mono-entry';
 export const HOST_ENTRY_SOURCE = 'darkdepot/mono';
 

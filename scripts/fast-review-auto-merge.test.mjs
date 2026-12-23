@@ -1753,7 +1753,7 @@ if (process.argv[2] === 'preflight') {
   // 6. Delivery skill requires the review round (not optional).
   const deliverSkill = fs.readFileSync(path.join(PACK_SRC, 'skills/delivery/SKILL.md'), 'utf8');
   assert.doesNotMatch(deliverSkill, /Optional Preflight|optional preflight|добровольный круг ревью/i);
-  assert.match(deliverSkill, /`review round` \(обязательный круг ревью перед `mono:ship` и автослиянием\)/);
+  assert.match(deliverSkill, /\*\*Круг ревью\*\* \(обязателен перед `mono:ship` и автослиянием\)/);
 });
 
 test('MONO-1119: tryAutoMergeAttempt skips closed and waiting-ci fast without reading workers.json, computes nextAt after deployFn, and collector-alive-worker.mjs is removed', async t => {

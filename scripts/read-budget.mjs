@@ -8,7 +8,7 @@ import { resolveSkillPath } from './validate-plugin.mjs';
 
 // Validator ceiling for the union, in bytes. Tokens are only bytes / 4.
 export const READ_BUDGET_MAX_BYTES = 99_882;
-export const DEPLOY_READ_BUDGET_MAX_BYTES = 22_000;
+export const DEPLOY_READ_BUDGET_MAX_BYTES = 23_000;
 export const DELIVERY_SKILLS = ["delivery", "implementation", "ship"];
 // Runtime state files (under ~/.mono-agent-workflow/orchestrator/<product>/) are not pack inputs.
 const STATE_FILES = new Set(["ledger.md"]);

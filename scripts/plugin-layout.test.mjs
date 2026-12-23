@@ -350,3 +350,173 @@ test('MONO-1133: compatibility with pinned 0.81.0 packs and delivery records cre
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test('MONO-1133: resume rebinds saved delivery skill path inside packRoot after in-place upgrade and rollback', async () => {
+  const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rebind-resume-')));
+  guardScratch(scratch);
+  const catalog = registerFixtureCatalog(scratch);
+  const pack = path.join(scratch, 'plugins/mono');
+  const repo = path.join(scratch, 'product');
+  const root = path.join(scratch, 'state');
+  const helper = path.join(scratch, 'external-skills');
+  const bin = path.join(scratch, 'bin');
+  const temp = path.join(scratch, 'temp');
+  const capturedDir = path.join(scratch, 'captured');
+  const write = (file, value) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+  };
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    CAPTURE_DIR: capturedDir,
+    GIT_AUTHOR_NAME: 'Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const run = (command, args, cwd = repo) => {
+    const r = spawnSync(command, args, { cwd, env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    return r.stdout.trim();
+  };
+  const waitForFile = async (file, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(file) && fs.statSync(file).size > 0) return fs.readFileSync(file, 'utf8');
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    throw new Error(`timed out waiting for ${file}`);
+  };
+  const stopPid = async pid => {
+    if (!pid) return;
+    try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  };
+  try {
+    for (const folder of [pack, repo, root, helper, bin, temp, capturedDir]) fs.mkdirSync(folder, { recursive: true });
+    for (const folder of ['scripts', 'references', 'templates', 'skills', 'evals/code-review']) {
+      fs.cpSync(path.join(checkout, folder), path.join(pack, folder), { recursive: true });
+    }
+    fs.copyFileSync(path.join(checkout, 'VERSION'), path.join(pack, 'VERSION'));
+
+    // Fake codex writes the received prompt argument to CAPTURE_DIR/prompt-<n>.txt and emits thread.started.
+    write(path.join(bin, 'codex'), `#!/usr/bin/env node
+${ownerWatchdog()}
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.argv[2] === 'debug') process.exit(1);
+const dir = process.env.CAPTURE_DIR;
+const seq = fs.readdirSync(dir).filter(f => f.startsWith('prompt-')).length + 1;
+fs.writeFileSync(path.join(dir, 'prompt-' + seq + '.txt'), process.argv.at(-1) ?? '');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'fixture-thread' }));
+setInterval(() => {}, 1000);
+`);
+    write(path.join(bin, 'ps'), '#!/usr/bin/env node\nconsole.log("fixture-start");\n');
+    for (const tool of ['codex', 'ps']) fs.chmodSync(path.join(bin, tool), 0o700);
+
+    run('git', ['init', '-b', 'main']);
+    run('git', ['init', '--bare', path.join(scratch, 'origin.git')]);
+    run('git', ['remote', 'add', 'origin', path.join(scratch, 'origin.git')]);
+    const config = path.join(repo, '.agents/mono-workflow.config.json');
+    write(config, {
+      projectName: 'Fixture',
+      ideaGate: { since: '2026-10-17' },
+      orchestration: {
+        transport: 'codex-cli',
+        dispatch: {
+          product: 'fixture',
+          evidenceRoot: path.join(scratch, 'evidence'),
+          openDecisions: 0,
+          verification: { command: 'node', args: ['verify.mjs'] },
+          lifecycle_moves: [],
+        },
+      },
+    });
+    write(path.join(repo, '.gitignore'), '.worktrees/\n');
+    run('git', ['add', '.']);
+    run('git', ['commit', '-m', 'fixture']);
+    run('git', ['push', 'origin', 'main']);
+    write(path.join(root, 'control.json'), { state: 'active', halt: false });
+    write(path.join(root, 'workers.json'), {});
+    writeWatcherFixture(root, env);
+    const snapshot = path.join(scratch, 'snapshot');
+    write(path.join(snapshot, 'issue-MONO-991.md'), '# Fixture\n# Что сделать\nIn-place upgrade resume\n# Готовность агента\nAFK\n# Как проверить\nRun verification\n# Ключевые контракты\nKeep roots\nРиск: risky\n');
+    for (const file of ['approval.md', 'project-brief.md', 'prd.md', 'tech-spec.md']) write(path.join(snapshot, file), 'Approved fixture');
+    ideaDispatchFixture(snapshot, 'MONO-991');
+    const writable = path.join(scratch, 'writable.json');
+    write(writable, [temp]);
+
+    // 1. Dispatch created on 0.81.0 layout (dispatch.md points to <pack>/skills/deliver/SKILL.md).
+    const launched = JSON.parse(run(process.execPath, [
+      path.join(pack, 'scripts/orchestrator/dispatch.mjs'),
+      '--issue', 'MONO-991', '--root', root, '--config', config, '--snapshot', snapshot,
+      '--skills-root', helper, '--worker-writable-roots', writable,
+    ]));
+    await waitForFile(path.join(capturedDir, 'prompt-1.txt'));
+    await stopPid(launched.pid);
+
+    const oldSkillPath = path.join(pack, 'skills/deliver/SKILL.md');
+    const newSkillPath = path.join(pack, 'skills/delivery/SKILL.md');
+    const foreignPath = '/outside/pack/skills/deliver/SKILL.md';
+    const legacyDispatch = fs.readFileSync(launched.dispatchFile, 'utf8')
+      .replaceAll(newSkillPath, oldSkillPath) + `\nForeign untouched: ${foreignPath}\n`;
+    fs.writeFileSync(launched.dispatchFile, legacyDispatch);
+
+    // Pack was upgraded in-place to new layout (`skills/delivery/SKILL.md` exists, `skills/deliver/SKILL.md` does not).
+    assert.equal(fs.existsSync(newSkillPath), true);
+    assert.equal(fs.existsSync(oldSkillPath), false);
+
+    // Cold resume (thread_id: null, worker died before thread.started) after upgrade: rebinds oldSkillPath -> newSkillPath inside packRoot, leaves foreign path untouched.
+    const workers = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
+    workers['MONO-991'].pid = null;
+    workers['MONO-991'].thread_id = null;
+    fs.writeFileSync(workers['MONO-991'].log, '');
+    write(path.join(root, 'workers.json'), workers);
+    const resumeFile = path.join(scratch, 'resume.md');
+    write(resumeFile, `Continue from ${oldSkillPath}`);
+    const resumeReq = path.join(scratch, 'resume.json');
+    write(resumeReq, { root, issue: 'MONO-991', resumeFile });
+    const coldResumed = JSON.parse(run(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq]));
+    const promptAfterUpgradeCold = await waitForFile(path.join(capturedDir, 'prompt-2.txt'));
+    await stopPid(coldResumed.pid);
+    assert.equal(promptAfterUpgradeCold.includes(newSkillPath), true, 'cold resume after upgrade must rebind to skills/delivery/SKILL.md');
+    assert.equal(promptAfterUpgradeCold.includes(oldSkillPath), false, 'cold resume after upgrade must not keep deleted skills/deliver/SKILL.md');
+    assert.equal(promptAfterUpgradeCold.includes(foreignPath), true, 'paths outside packRoot must stay untouched');
+
+    // Warm resume (thread_id present) after upgrade: informs resumed session about newSkillPath.
+    const workersWarm = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
+    workersWarm['MONO-991'].pid = null;
+    workersWarm['MONO-991'].thread_id = 'existing-thread-1';
+    write(path.join(root, 'workers.json'), workersWarm);
+    write(resumeFile, 'Continue warm session');
+    const warmResumed = JSON.parse(run(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq]));
+    const promptAfterUpgradeWarm = await waitForFile(path.join(capturedDir, 'prompt-3.txt'));
+    await stopPid(warmResumed.pid);
+    assert.equal(promptAfterUpgradeWarm.includes(newSkillPath), true, 'warm resume after upgrade must pass rebound skills/delivery/SKILL.md');
+
+    // 2. Rollback in-place back to 0.81.0 layout (`skills/delivery` removed, `skills/deliver/SKILL.md` restored), dispatch references newSkillPath.
+    fs.renameSync(path.join(pack, 'skills/delivery'), path.join(pack, 'skills/deliver'));
+    assert.equal(fs.existsSync(oldSkillPath), true);
+    assert.equal(fs.existsSync(newSkillPath), false);
+    const newDispatch = fs.readFileSync(launched.dispatchFile, 'utf8').replaceAll(oldSkillPath, newSkillPath);
+    fs.writeFileSync(launched.dispatchFile, newDispatch);
+
+    const workersRollback = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
+    workersRollback['MONO-991'].pid = null;
+    workersRollback['MONO-991'].thread_id = null;
+    fs.writeFileSync(workersRollback['MONO-991'].log, '');
+    write(path.join(root, 'workers.json'), workersRollback);
+    write(resumeFile, `Continue after rollback from ${newSkillPath}`);
+    const rolledResumed = JSON.parse(run(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq]));
+    const promptAfterRollback = await waitForFile(path.join(capturedDir, 'prompt-4.txt'));
+    await stopPid(rolledResumed.pid);
+    assert.equal(promptAfterRollback.includes(oldSkillPath), true, 'resume after rollback must rebind to skills/deliver/SKILL.md');
+    assert.equal(promptAfterRollback.includes(newSkillPath), false, 'resume after rollback must not keep deleted skills/delivery/SKILL.md');
+  } finally {
+    await reapScratch(scratch, { graceMs: 0 });
+    catalog.unregister();
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});

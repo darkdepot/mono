@@ -734,6 +734,23 @@ test('MONO-1133: inspectJournalIdentity recognizes both new mono:orchestrator an
     const promptNew = path.join(dir, 'prompt-new.jsonl');
     fs.writeFileSync(promptNew, `${JSON.stringify({ sessionId: 'sess-3', timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: '/mono:orchestrator' } })}\n`);
     assert.deepEqual(inspectJournalIdentity(promptNew, 'sess-3').role, { inScope: true, kind: 'orchestrator', source: 'first-prompt' });
+
+    // Questions or ordinary mentions of mono:orchestrator/orchestrator must NEVER assign orchestrator role.
+    for (const [idx, question] of [
+      'Как устроен mono:orchestrator?',
+      'Как устроен /mono:orchestrator?',
+      'Что делает orchestrator в Mono?',
+      'Объясни mono:orchestrate',
+      '/mono:orchestrator?',
+    ].entries()) {
+      const qFile = path.join(dir, `question-${idx}.jsonl`);
+      fs.writeFileSync(qFile, `${JSON.stringify({ sessionId: `sess-q-${idx}`, timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: question } })}\n`);
+      assert.deepEqual(
+        inspectJournalIdentity(qFile, `sess-q-${idx}`).role,
+        { inScope: false, kind: 'ordinary', source: null },
+        `question must stay ordinary: ${question}`
+      );
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

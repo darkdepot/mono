@@ -554,3 +554,89 @@ test('MONO-1089 PR3: unknown user entry dirs backed up safely, concurrent consis
   assert.equal(checked.ok, true);
   assert.equal(checked.freshModelCallsPerformed, 0);
 });
+
+test('MONO-1133: Claude and Antigravity entrypoints resolve renamed skills bidirectionally across 0.81.0 and new packs and refresh installed 1.0.0 resolvers', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-host-1133-');
+  const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+
+  const pack081 = path.join(f.tmp, 'pack-0.81.0');
+  write(path.join(pack081, 'VERSION'), '0.81.0\n');
+  for (const s of ['deliver', 'implement', 'orchestrate', 'check', 'code-review', 'preflight', 'review', 'ship']) {
+    write(path.join(pack081, `skills/${s}/SKILL.md`), `# ${s} 0.81.0\n`);
+  }
+  const packNew = path.join(f.tmp, 'pack-0.82.0');
+  write(path.join(packNew, 'VERSION'), '0.82.0\n');
+  for (const s of ['delivery', 'implementation', 'orchestrator', 'review', 'ship']) {
+    write(path.join(packNew, `skills/${s}/SKILL.md`), `# ${s} 0.82.0\n`);
+  }
+
+  // Simulate older 1.0.0 Claude and Antigravity entrypoints: normal install refreshes both to 1.1.0 without invoking agy CLI.
+  for (const [host, dir, resolver] of [
+    ['claude', claudeEntryDir(f.claudeMain), claudeEntryResolverPath(f.claudeMain)],
+    ['agy', agyEntryDir(f.home), agyEntryResolverPath(f.home)],
+  ]) {
+    write(path.join(dir, 'SKILL.md'), '# stale 1.0.0\n');
+    write(resolver, '#!/usr/bin/env node\nconsole.log("stale-1.0.0");\n');
+    fs.chmodSync(resolver, 0o755);
+    atomicJson(path.join(dir, 'entry.json'), {
+      schema: 1, host, name: 'mono-entry', source: 'darkdepot/mono', entryVersion: '1.0.0',
+      pointerPath: currentPointerPath(f.home), resolverScript: resolver, installedAt: '2026-12-22T00:00:00.000Z',
+    });
+  }
+  const claudeUp = installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  assert.equal(claudeUp.outcome, 'updated');
+  assert.equal(claudeUp.entryVersion, HOST_ENTRY_VERSION);
+  const agyUp = installAgyStableEntry({ home: f.home });
+  assert.equal(agyUp.outcome, 'updated');
+  assert.equal(agyUp.entryVersion, HOST_ENTRY_VERSION);
+
+  const runStandalone = (resolver, host, packRoot, skill, extraArgs = []) => {
+    const out = spawnSync(process.execPath, [
+      resolver, 'resolve', '--home', f.home, '--host', host, '--no-bind', '--skill', skill, ...extraArgs,
+    ], { env: { ...process.env, HOME: f.home, ...(packRoot ? { [BOUND_PACK_ENV]: packRoot } : {}) }, encoding: 'utf8' });
+    assert.equal(out.status, 0, `${host} ${skill}: ${out.stderr} ${out.stdout}`);
+    return JSON.parse(out.stdout);
+  };
+
+  for (const [host, resolver, extraArgs] of [
+    ['claude', claudeEntryResolverPath(f.claudeMain), ['--profile', f.claudeMain]],
+    ['agy', agyEntryResolverPath(f.home), []],
+  ]) {
+    for (const [requested, expectedDir] of [['delivery', 'deliver'], ['implementation', 'implement'], ['orchestrator', 'orchestrate']]) {
+      const expectedPath = path.join(pack081, 'skills', expectedDir, 'SKILL.md');
+      const api = resolveHostSkill({ host, home: f.home, profile: host === 'claude' ? f.claudeMain : null, bind: false, skill: requested, env: { [BOUND_PACK_ENV]: pack081 } });
+      assert.equal(api.skillPath, expectedPath);
+      const cli = runStandalone(resolver, host, pack081, requested, extraArgs);
+      assert.equal(cli.skillPath, expectedPath);
+    }
+    for (const [requested, expectedDir] of [
+      ['deliver', 'delivery'], ['implement', 'implementation'], ['orchestrate', 'orchestrator'],
+      ['check', 'review'], ['code-review', 'review'], ['preflight', 'delivery'],
+    ]) {
+      const expectedPath = path.join(packNew, 'skills', expectedDir, 'SKILL.md');
+      const api = resolveHostSkill({ host, home: f.home, profile: host === 'claude' ? f.claudeMain : null, bind: false, skill: requested, env: { [BOUND_PACK_ENV]: packNew } });
+      assert.equal(api.skillPath, expectedPath);
+      const cli = runStandalone(resolver, host, packNew, requested, extraArgs);
+      assert.equal(cli.skillPath, expectedPath);
+    }
+  }
+
+  // Antigravity without current.json (legacy plugins/mono): works across in-place upgrade (0.81.0 -> 0.82.0) and rollback (0.82.0 -> 0.81.0).
+  fs.rmSync(currentPointerPath(f.home), { force: true });
+  fs.rmSync(f.agyLegacy, { recursive: true, force: true });
+  fs.cpSync(pack081, f.agyLegacy, { recursive: true });
+  assert.equal(
+    resolveHostSkill({ host: 'agy', home: f.home, bind: false, skill: 'delivery', env: {} }).skillPath,
+    path.join(f.agyLegacy, 'skills/deliver/SKILL.md')
+  );
+  fs.rmSync(f.agyLegacy, { recursive: true, force: true });
+  fs.cpSync(packNew, f.agyLegacy, { recursive: true });
+  assert.equal(
+    resolveHostSkill({ host: 'agy', home: f.home, bind: false, skill: 'deliver', env: {} }).skillPath,
+    path.join(f.agyLegacy, 'skills/delivery/SKILL.md')
+  );
+  assert.equal(
+    resolveHostSkill({ host: 'agy', home: f.home, bind: false, skill: 'preflight', env: {} }).skillPath,
+    path.join(f.agyLegacy, 'skills/delivery/SKILL.md')
+  );
+});
