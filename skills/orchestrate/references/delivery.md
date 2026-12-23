@@ -52,22 +52,22 @@
 ### Живой прогон
 
 Если основной сценарий проверяет только оркестратор, закрепляй `dispatch.mjs --live-run`. По `EVENT:live-run` прогони сценарий на указанной голове, опубликуй и перечитай «Живой прогон: ...» в задаче и запиши исход:
-`node '<pack-root>/scripts/orchestrator/qa.mjs' live-run --pins '<dispatch/KEY-aN/pins.json>' --head '<SHA>' --outcome passed|failed --report '<comment URL>' [--reason '<текст>'] [--replace]`.
+`node '<корень>/scripts/orchestrator/qa.mjs' live-run --pins '<dispatch/KEY-aN/pins.json>' --head '<SHA>' --outcome passed|failed --report '<comment URL>' [--reason '<текст>'] [--replace]`.
 При провале исполнитель чинит в той же попытке; при сбое среды повтори прогон на той же голове.
 
 ### Решения по Greptile
 
 В режиме on-demand (`orchestration.ship.greptile`) коллектор сам выбирает `call` или `skip` после чистого ревью. Вызывай вручную только ради конкретного нового риска до автоматического решения:
-`node <pack-root>/scripts/orchestrator/collector.mjs decide --root <DIR> --issue <KEY> --attempt <N> --repo <OWNER/REPO> --pr <N> --head <SHA> --decision call --reason <TEXT>`.
-Решение окончательно; ожидание ответа Greptile до 5 мин, затем замечания уходят в поздние.
+`node <корень>/scripts/orchestrator/collector.mjs decide --root <DIR> --issue <KEY> --attempt <N> --repo <OWNER/REPO> --pr <N> --head <SHA> --decision call --reason <TEXT>`.
+Решение окончательно; Ship не ждёт ответа Greptile, пришедшие позже замечания уходят в поздние.
 
 ### Поздние замечания PR и после слияния
 
 **До слияния** (после первого зелёного Ship): Deploy проверяет каждое новое или отредактированное замечание. Отвечай командой:
-`node <pack-root>/scripts/pr-publications.mjs reply --root <ROOT> --issue <KEY> --attempt <N> --repo <OWNER/REPO> --pr <N> --remark <ID> --class safe|dangerous|fixed --reason <TEXT> [--head <SHA>]`.
+`node <корень>/scripts/pr-publications.mjs reply --root <ROOT> --issue <KEY> --attempt <N> --repo <OWNER/REPO> --pr <N> --remark <ID> --class safe|dangerous|fixed --reason <TEXT> [--head <SHA>]`.
 `safe` закрывает замечание бота или внешнего автора (для человека с правом записи нужен ещё свежий Ship). При `dangerous` запиши ID в «Изменение задачи», возобнови исполнителя, доведи исправление до зелёного Ship и опубликуй `fixed --head <SHA>` (понизить `dangerous` до `safe` нельзя).
 
-**После слияния**: сторож в фоновом режиме сам проверяет новые и отредактированные замечания ботов на PR, влитых за последние 14 дней (каждые 10 мин бодрствования через `scripts/late-pr-remarks.mjs`, журнал `<root>/late-remarks.json`), и шлёт `EVENT:late-remark <repo> <pr> <id> version=<ver>` без записей в Linear. Заведи и перечитай задачу исправления, затем подтверди точную версию командой `node '<pack-root>/scripts/late-pr-remarks.mjs' ack --root <root> --remark <id> --version <ver> --issue <KEY>` (новые правки замечания остаются в `pending`) и сохрани `lastSeq` в `ledger.md`.
+**После слияния**: сторож в фоновом режиме сам проверяет новые и отредактированные замечания ботов на PR, влитых за последние 14 дней (каждые 10 мин бодрствования через `scripts/late-pr-remarks.mjs`, журнал `<root>/late-remarks.json`), и шлёт `EVENT:late-remark <repo> <pr> <id> version=<ver>` без записей в Linear. Заведи и перечитай задачу исправления, затем подтверди точную версию командой `node '<корень>/scripts/late-pr-remarks.mjs' ack --root <root> --remark <id> --version <ver> --issue <KEY>` (новые правки замечания остаются в `pending`) и сохрани `lastSeq` в `ledger.md`.
 
 ## Сверка экранов до ревью
 
@@ -89,7 +89,7 @@
 
 ### Хостовые входы QA
 
-Только хост обновляет `<root>/qa/state.json`: сначала прочитай текущий `revision` из `<root>/qa/state.json` (0, если файла нет) до чтения Linear и GitHub, собери свежее постраничное состояние задач проекта в Linear и их голов/`merged_at` в GitHub и запиши через `qa.mjs state-write --root <root> --file <state.json> --expect <revision>`. При конфликте (exit 2) перечитай `revision`, заново собери состояние из Linear и GitHub и запиши снова. Ожидания и отчёты (`task-expected.json`, `task-report.json`, `project-expected.json`, `project-report.json`) сохраняй только через `qa.mjs publish` (при `qa.skills` сначала `skills-select.mjs`). Ожидания фиксируются независимо до прохода.
+Только хост обновляет `<root>/qa/state.json`: сначала прочитай текущий `revision` из `<root>/qa/state.json` (0, если файла нет) до чтения Linear и GitHub, собери свежее постраничное состояние задач проекта в Linear и их голов/`merged_at` в GitHub и запиши через `qa.mjs state-write --root <root> --file <state.json> --expect <revision>`. При конфликте (exit 2) перечитай `revision`, заново собери состояние из Linear и GitHub и запиши снова. Ожидания и отчёты (`task-expected.json`, `task-report.json`, `project-expected.json`, `project-report.json`) сохраняй только через `qa.mjs publish` (при `qa.skills` сначала `scripts/skills-select.mjs`). Ожидания фиксируются независимо до прохода.
 
 ### Публикация QA
 
@@ -113,4 +113,4 @@
 
 ## Выкладка и закрытие
 
-После зелёного Ship и зелёного QA на одном `head` (или `not-connected`, когда QA отключён или без рецепта) запусти `mono:deploy` в этой же сессии продукта (при `orchestration.delivery.autoMerge: true` коллектор может запускать `scripts/orchestrator/auto-merge.mjs` после зелёного Ship, CI и ревью с соблюдением `control.halt`, QA и жёстких границ). `mono:deploy` отвечает за слияние (`deploy.mjs merge` с повторной проверкой ворот и QA), проверку версии, откат, закрытие задачи и апдейт проекта (обычные нерелизные `pack`/`none` закрываются сразу, а при совпадении дерева с зелёным PR CI дублирующая проверка `main` пропускается; при `waiting-validation` повтори ту же команду). После закрытия сними исполнителя через `retire.mjs --mode closeout` и сообщи итог владельцу.
+После зелёного Ship и зелёного QA на одном `head` (или `not-connected`, когда QA отключён или без рецепта) запусти `mono:deploy` в этой же сессии продукта (по умолчанию `orchestration.delivery.autoMerge: true`: коллектор запускает `scripts/orchestrator/auto-merge.mjs` после зелёного Ship, CI и ревью с соблюдением `control.halt`, QA и жёстких границ; при `false` слияние ведёт `mono:deploy`). `mono:deploy` отвечает за слияние (`deploy.mjs merge` с повторной проверкой ворот и QA), проверку версии, откат, закрытие задачи и апдейт проекта (обычные нерелизные `pack`/`none` закрываются сразу, а при совпадении дерева с зелёным PR CI дублирующая проверка `main` пропускается; при `waiting-validation` повтори ту же команду). После закрытия сними исполнителя через `retire.mjs --mode closeout` и сообщи итог владельцу.

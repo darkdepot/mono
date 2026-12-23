@@ -1,9 +1,9 @@
 # Artifact Repair Machine
 
 Use this contract for targeted repair of an existing **Project-first** package.
-`mono:handoff` owns the mutation, `mono:review artifact` checks the proposed
-classification report-only, and `mono:check repair` reports whether the repair
-effects are complete. This mode is additive: ordinary handoff creation and every
+`mono:handoff` owns the mutation; optional `mono:review artifact` checks the proposed
+classification report-only (on request or when class is contested), and optional
+`mono:check repair` reports whether the repair effects are complete. This mode is additive: ordinary handoff creation and every
 existing lifecycle route keep their current behavior.
 
 ## Routing boundary
@@ -16,7 +16,7 @@ Evaluate stage-specific ownership before the general front-door order. Accepted 
 | `issue-only-body-edit` | An existing issue-only Issue body needs any edit. | `mono:issue` | Run create-then-approve renewal; do not enter handoff repair. |
 | `prd-before-package-approval` | PRD edit before the owner's start (legacy: package approval). | `mono:discovery` | Repeat affected Discovery and obtain new PRD approval; Handoff then writes a new record version and summary. After the start the PRD change follows `existing-project-targeted-repair`. |
 | `tech-page-before-start` | Any approved `mono-tech-page` line changes before work start. | `mono:tech-evaluation` | New page and effective record; Handoff reconciles again and writes a new package version. It never edits the Spec itself. |
-| `tech-page-after-start` | Any approved page line changes after start. | `mono:handoff repair` → `mono:tech-evaluation` | Class 3 first: stop workers, supersede start, invalidate dependants and roll back; then new page/record, package review/check and new owner start. |
+| `tech-page-after-start` | Any approved page line changes after start. | `mono:handoff repair` → `mono:tech-evaluation` | Class 3 first: stop workers, supersede start, invalidate dependants and roll back; then new page/record, optional package review/check and new owner start. |
 | `existing-project-targeted-repair` | An existing Project has a package record, Tech Spec, Issue or after-start PRD repair request before pre-ship. | `mono:handoff repair` | Enter the stable-ID classification and class transaction; do not run ordinary package creation. An after-start PRD change: Handoff first prepares the diff, classification and the class's worker stop, revocation and rollback; only then Discovery writes and approves the PRD (before that it may only draft); Handoff finishes. |
 
 Only when neither override matches, apply the front-door order:
@@ -52,7 +52,7 @@ anchored unambiguously, classify the repair as class 3.
 
 The preview includes classification evidence, not only the proposed class. It
 states which semantic surfaces changed and explicitly proves unchanged R/AE/AC, non-goals, risk class, and [execution Issues](lifecycle.md#задачи-этапов) set whenever class 1 or class 2 is proposed.
-`mono:review artifact` inspects this preview before `mono:handoff` applies it.
+Optional `mono:review artifact` may inspect this preview on request or when class is contested.
 
 ## Classification table
 
@@ -61,7 +61,7 @@ The highest matching class wins. Risk growth always selects class 3. Ambiguity i
 | Fixture | Evidence | Class | Required result |
 | --- | --- | --- | --- |
 | `typo-or-format` | Only formatting, spelling, or a link correction to the same intended target changes; semantics and all guarded surfaces are unchanged. | `1` | Keep approval valid and do not touch Issues. |
-| `how-only` | HOW, architecture, implementation seam, or validation changes while R/AE/AC, non-goals, visible behavior, risk, and [execution Issues](lifecycle.md#задачи-этапов) set are unchanged. | `2` | No owner approval; require `mono:review artifact` and all class 2 effects. |
+| `how-only` | HOW, architecture, implementation seam, or validation changes while R/AE/AC, non-goals, visible behavior, risk, and [execution Issues](lifecycle.md#задачи-этапов) set are unchanged. | `2` | No owner approval; apply all class 2 effects (optional `mono:review artifact` on request or when contested). |
 | `tech-page` | Any line of the approved Tech Evaluation page changes, including tested cases or risk. | `3` | Stop workers and perform class 3 rollback before Tech Evaluation produces a new page/record; then Handoff rebuilds and obtains a new owner start. |
 | `requirement` | A requirement is added, removed, or semantically changed. | `3` | Supersede approval, invalidate dependants, require owner re-approval, and roll back Delivery. |
 | `acceptance` | An acceptance example or acceptance criterion is added, removed, or semantically changed. | `3` | Supersede approval, invalidate dependants, require owner re-approval, and roll back Delivery. |
@@ -76,8 +76,8 @@ The highest matching class wins. Risk growth always selects class 3. Ambiguity i
 A package record changes only by a new Project comment version naming its
 `previous` version and `class`; earlier versions stay as evidence. The owner's
 start binds one version's `sha256` and its Issue set. Before the start there is
-nothing to supersede: re-slicing is a new version with review,
-check and a new summary, without a separate question, and the Project stays Ready.
+nothing to supersede: re-slicing is a new version with a new summary (optional
+review/check on request), without a separate question, and the Project stays Ready.
 The start stays bound to the version it named and is never rewritten; later
 versions keep it valid only through a verified chain of class 1-2 versions with
 protected surfaces and the Issue set unchanged. A class 3 version supersedes that
@@ -87,15 +87,14 @@ and needs a new owner approval after repair, never an automatic package record.
 
 ## Class 1 execution
 
-After a ready `mono:review artifact` report, `mono:handoff` may apply the exact
-previewed non-semantic edit. Class 1 keeps package and implementation-start approvals valid. It must not update Issue bodies, Issue snapshots, fingerprints, certificates, worker dispatches, [execution Issues](lifecycle.md#задачи-этапов) slicing, or Project lifecycle state.
+`mono:handoff` may apply the exact previewed non-semantic edit (optional `mono:review artifact` on request). Class 1 keeps package and implementation-start approvals valid. It must not update Issue bodies, Issue snapshots, fingerprints, review receipts/certificates, worker dispatches, [execution Issues](lifecycle.md#задачи-этапов) slicing, or Project lifecycle state.
 
 ## Class 2 execution
 
-Class 2 needs no owner touch, but it is never silent. Require a ready
-`mono:review artifact` report that confirms the stable-ID diff and guarded
-surfaces. Before mutation, identify affected Issues, preflight certificates, and
-active workers. Class 2 stops or quiesces every affected active worker before
+Class 2 needs no owner touch, but it is never silent. Confirm the stable-ID diff
+and guarded surfaces (optional `mono:review artifact` on request or when class is
+contested). Before mutation, identify affected Issues, review receipts / preflight
+results, and active workers. Class 2 stops or quiesces every affected active worker before
 any repair mutation, as defined by the stale-worker-stop fixture. Only after all
 affected workers are quiescent, apply the previewed artifact repair, then execute
 the remaining snapshot-sync and stale-preflight-cert effects as one repair
@@ -115,8 +114,8 @@ this effect; it requires `mono:issue` renewal.
 
 ## Class 2 effect fixture: stale-preflight-cert
 
-The authoritative `mono-preflight certificate` is stale when it was issued before the repair mutation. Mark it stale in repair evidence: the affected branch must rerun `mono:preflight`; an older green or ready result cannot authorize
-ship after the repair. A certificate issued after the repair against the current
+Any review receipt / preflight result (or legacy `mono-preflight certificate`) issued before the repair mutation is stale. Mark it stale in repair evidence: the affected branch must rerun `mono:preflight`; an older green or ready result cannot authorize
+ship after the repair. A review receipt issued after the repair against the current
 Issue snapshot fingerprint remains eligible.
 
 ## Class 2 effect fixture: stale-worker-stop
@@ -129,19 +128,19 @@ thread memory or an in-place verbal update is not a substitute.
 
 ## Class 3 rollback
 
-Class 3 cannot mutate product scope under an old approval. First stop affected workers before rollback. Then supersede the package approval and supersede the implementation-start approval, invalidate dependent Tech Spec or record version, Issue snapshots, certificates, and [execution Issues](lifecycle.md#задачи-этапов) slicing, and move a Delivery or Ready Project back to Discovery (a package record: back to Ready while it is rebuilt). Preserve the proposed stable-ID diff as evidence, obtain owner
+Class 3 cannot mutate product scope under an old approval. First stop affected workers before rollback. Then supersede the package approval and supersede the implementation-start approval, invalidate dependent Tech Spec or record version, Issue snapshots, review receipts/certificates, and [execution Issues](lifecycle.md#задачи-этапов) slicing, and move a Delivery or Ready Project back to Discovery (a package record: back to Ready while it is rebuilt). Preserve the proposed stable-ID diff as evidence, obtain owner
 re-approval of the rebuilt package, and start Delivery again only through
 `mono:implement`.
 
-The order is safety-critical: stop workers -> supersede approvals -> invalidate dependants -> Delivery or Ready to Discovery (package record: Ready) -> rebuild -> review/check -> owner re-approval (package record: a new owner start). Never keep Delivery active, or a legacy Ready, while a class 3 repair is pending.
+The order is safety-critical: stop workers -> supersede approvals -> invalidate dependants -> Delivery or Ready to Discovery (package record: Ready) -> rebuild -> optional review/check -> owner re-approval (package record: a new owner start). Never keep Delivery active, or a legacy Ready, while a class 3 repair is pending.
 
 ## Pre-application manifest repair
 
 The manifest is part of its Tech Spec or package-record `U` unit. A worker finding on
 pre-applied `.agents/` files parks blocked with exact replacement bytes;
-`mono:handoff` owns the stable-ID preview, review and repair. Classify by meaning:
+`mono:handoff` owns the stable-ID preview and repair (optional `mono:review artifact` on request). Classify by meaning:
 class 2 only when guarded R/AE/AC, non-goals, visible behavior, risk and [execution Issues](lifecycle.md#задачи-этапов) set
 are unchanged, with snapshot synchronization, fingerprint recomputation and
-certificate staleness; changed risk/scope selects class 3 with owner reapproval.
+review-receipt staleness; changed risk/scope selects class 3 with owner reapproval.
 After repair, require a NEW `dispatch.mjs --preapply` attempt for [execution Issues](lifecycle.md#задачи-этапов), never resume.
 Issue-only manifests live in the Issue and renew through `mono:issue`.

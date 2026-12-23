@@ -263,7 +263,7 @@ installed. All commands take `--root ORCHESTRATOR_ROOT --config PRODUCT_CONFIG`;
 subblock, these commands report `not configured`, return 0 and change nothing.
 
 - `record --issue KEY --attempt N --pr P [--repo OWNER/NAME]` consumes the confirmed
-  green ship certificate for the current attempt, including its PR and head.
+  green Ship report (or legacy certificate) for the current attempt, including its PR and head.
   The request repository defaults to the attempt worktree's GitHub `origin`;
   supply `--repo` when the PR targets another repository, such as upstream of a
   fork. The certificate's `PR` field accepts GitHub PR URLs and numbers (with optional `#`), separated by whitespace, `/`, commas or Markdown-link brackets, only when every component names the same PR in the request repository; numbers without a URL bind to that repository.
@@ -288,7 +288,7 @@ subblock, these commands report `not configured`, return 0 and change nothing.
   no lock is reclaimed or removed by a contender.
   T must equal GitHub's current landing branch tip, and the installing checkout
   (default: current directory) must have HEAD T. Each recorded merge is reread
-  from GitHub, matches its certificate and pinned landing branch, and is an
+  from GitHub, matches its Ship report and pinned landing branch, and is an
   ancestor of T in that checkout. Every attempt must be landed and the check on
   T must return 0. It prints the records and per-task proof
   `{issue, attempt, pr, mergeSha, installSha}`, and atomically saves the immutable

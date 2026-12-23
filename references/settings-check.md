@@ -33,39 +33,27 @@ question:
 
 ## Model choices
 
-The startup check reports model and login problems for the roles the session
+The startup check reports configuration problems for the roles the session
 can call. A caller that knows its roles can pass `--roles ROLE,...`.
 Use `--host claude-code|codex` when the session host needs to be explicit.
 The check merges the main file with its choices file before resolving routes
 and reports unknown role names in either file.
 
-`settings.mjs choose` and `settings-check.mjs apply` probe only model routes
-the save changes. For Codex, the probe reads the bundled list and the live list
-of account models. The live list is available when `codex debug models` succeeds
-and the model identifiers and supported reasoning levels match the profile's
-`models_cache.json`. A model in both lists uses the live list for its reasoning
-effort. When the live list is unavailable, the bundled list can still admit
-models and the probe reports «живой список недоступен» for a model missing
-from the bundled list. For Claude, the probe uses the pack's
-`models.claudeModels`. It then checks the subscription login for each
-profile used by the changed routes. A Claude CLI worker and the process that
-checks its PR remarks use the default profiles, including the default Codex
-catalog when the PR remark checker runs on Codex. Review route changes also
-check the existing constraints for the reviewer and checker as a pair.
+`settings.mjs choose` and `settings-check.mjs apply` validate changed model
+routes via `checkSettingsModels` (rejecting cross-family engine/model mismatches
+such as a `gpt-*` model on `claude` or a `claude-*` model on `codex`). Review
+route changes also check the reviewer and checker pair (a same-family pair warns
+on save).
 An explicit `orchestration.transport` in the main settings file can conflict
 with the selected family of `worker-default` or `worker-complex`. A change
 to the transport or worker roles must resolve any such conflict. Other saves
 warn that the affected worker will fail to launch until its settings are fixed.
 Startup reports a conflict as an error for each callable worker it affects.
 Without an explicit transport, the ordinary and complex roles select their
-transports independently, and startup checks each transport they use.
-Unknown names, the wrong family, unsupported effort, a
-missing CLI, a logged-out CLI and API-key login are reported with the role.
-An inconclusive login check reports «вход проверить не удалось» and allows
-the save. A CLI returning ENOENT is reported as missing.
+transports independently.
 
-The probes run before the settings lock. Under the lock Mono compares the
-bytes and presence of both product files with what it probed. On a concurrent
+Checks run before the settings lock. Under the lock Mono compares the
+bytes and presence of both product files with what it checked. On a concurrent
 edit, `choose` computes and checks the new result. `apply` needs fresh consent
 when either file changed since the owner saw it. A refused model choice
 leaves both files as they were.

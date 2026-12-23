@@ -69,7 +69,8 @@ unverified reason/checker/date, rollback/repair, project update, then
 through `scripts/prose-check.mjs` before assembly, one fix; read back.
 QA `blocked`: no merge; comment `lists`, `holding` first. Merge
 `tester`/`sizeLine`: add line. Outcome
-`qa.lists`: comment all four; `standGap` adds «Влито с пометкой: <что>».
+`qa.lists`: comment all five (`passed`, `holding`, `polish`, `standGap`, `separate`); `standGap` adds «Влито с пометкой: <что>».
+Ungated polish without code changes closes via `qa.mjs close-polish` on current `main` SHA.
 Original rolled-back Issue stays closed and links repair; update awaits delivery.
 
 Domain red/own URL green: no «Проверил» line. No signed-in browser: Stop

@@ -27,7 +27,7 @@
       "actual_model": null,
       "evidence": "<requested command parameters | runtime alias assumption | manually selected, actual model unverified>"
     },
-    "thread_id": "<codex thread id, or null>",
+    "thread_id": "<worker session/thread id, or null>",
     "worktree": "<absolute path>",
     "branch": "<branch>",
     "stage": "mono-deliver",
@@ -40,14 +40,14 @@
     "spawned_at": "<ISO 8601>",
     "last_activity_at": "<ISO 8601>",
     "log": "<absolute path to the worker's JSONL log, or null>",
-    "pid": "<OS pid of the codex-cli background process, or null>"
+    "pid": "<OS pid of the managed worker background process, or null>"
   }
 }
 ```
 
 ### Происхождение модели
 
-Фиксируй `model_policy` (намерение) и `model_launch` (факт, неизвестное как JSON `null`):
+Фиксируй `model_policy` (намерение) и `model_launch` (факт, неизвестное как JSON `null`; для `transport` и `model_launch.case` также допустимы `claude-cli` и `agy-cli`):
 - `codex-cli` / `claude-cli` / `agy-cli`: точные флаги, `effort_source: "explicit"`, `actual_model: null` если не сообщена.
 - `fallback`: псевдоним в `model_parameter`, `effort_parameter: null`, `effort_source: "runtime-default"`, `actual_model: null`.
 - `claude-code-desktop`: неизвестные параметры `null`, `effort_source: "unknown"`, `actual_model: null`, `evidence: "manually selected, actual model unverified"`.
@@ -80,4 +80,4 @@
 - <HH:MM> blocker: <exact blocker and what is needed>
 ```
 
-Пишет только оркестратор, без рутинного опроса. Фазы доставки сохраняют `stage: "mono-deliver"`. `attempts.json` сохраняет счётчик попыток после снятия.
+Пишут оркестратор и его скрипты (`dispatch.mjs`, `auto-merge.mjs`), без рутинного опроса; исполнители не трогают. Фазы доставки сохраняют `stage: "mono-deliver"`. `attempts.json` сохраняет счётчик попыток после снятия.

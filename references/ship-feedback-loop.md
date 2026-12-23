@@ -16,7 +16,7 @@ gh api repos/<owner>/<repo>/pulls/<n>/reviews --jq '.[] | select(.state=="PENDIN
 
 ## Green Exit
 
-- `gate.mjs ship --request <json>` runs in a single pass with optional `preflight`, optional `targetVerification`, and optional `judgmentFile` — no mandatory `mono:preflight`, `mono:review pre-ship`, `mono:check pre-ship`, `quietSec` pause, or second checks polling loop (`checkReadyChecks`).
+- `gate.mjs ship --request <json>` runs in a single pass with optional `preflight`, optional `targetVerification`, and optional `judgmentFile` (in orchestrated delivery, the code review round produces a passing receipt for `HEAD` before Ship and auto-merge; standalone `gate.mjs ship` requires no manual Linear certificate, `mono:review pre-ship`, `mono:check pre-ship`, `quietSec` pause, or second checks polling loop (`checkReadyChecks`)).
 - Checks evaluate the **latest event per check name on `HEAD`** (`latestChecksForHead`), respecting GitHub branch protection and enforced rulesets (`requiredShipChecks`).
 - Required conditions: open PR on `HEAD`, host-required and non-bot latest checks passing, no own unpublished `PENDING` review, no outstanding `CHANGES_REQUESTED`, no open owner remarks, and `MERGEABLE` / `CLEAN` (or `UNSTABLE` when only optional/accepted-non-blocking checks failed).
 - Build the Ship report directly from the PR via `ship-pr.mjs report --repo <R> --pr <N>` (no manual certificate or second Linear write).

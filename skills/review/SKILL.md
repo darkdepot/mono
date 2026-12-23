@@ -34,5 +34,5 @@ Modes:
 
 - Read the supplied draft bodies directly for pre-write `handoff` / `issue-only`; fetch PR/branch/CI only for `pre-ship`. Execution Issues exclude `Этап` stage tasks.
 - Apply rubric and gates only for real defects (data loss, missing goal/criteria, unresolved owner decision, broken dependencies). In `artifact` mode verify the repair class against `references/repair-machine.md`.
-- Hard-capped at 2 rounds via `scripts/orchestrator/rounds.mjs` (new text does not reset count; after round 2 the stage lead decides and records reason and disagreement).
+- Opt-in rounds can be tracked via `scripts/orchestrator/rounds.mjs` (not a write gate; after round 2 the stage lead decides and records reason and disagreement).
 - Report in `templates/review-output.md` (Linear-facing findings in project config language, Russian by default): verdict (`ready` | `advisory-ready` | `needs-fixes` | `blocked` — never `PASS`/`FAIL`/`BLOCKED`), mode/risk, inspected vs not-checked boundary, and findings with impact and location.

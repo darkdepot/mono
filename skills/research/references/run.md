@@ -6,7 +6,7 @@
 
 Проверяй только чтением, до записей в Linear. При отказе — строка с причиной и следующим шагом, без задачи и записей. Исследования задним числом не делай.
 
-Сохрани сырые ответы Linear в `<папка>/linear/`: `project.json`, на каждую страницу комментариев `comments-N.json` и `comments-N.request.json` (`{}` для первой, `{"cursor":"<курсор>"}` дальше).
+Сохрани сырые ответы Linear в `<папка>/linear/`: `project.json`, на каждую страницу комментариев `comments-N.json` и `comments-N.request.json` (`{}` или `{"offset":0}` для первой, `{"offset":<следующий>}` дальше до `hasMore: false`).
 
 ```bash
 node <корень>/scripts/idea-gate.mjs check --mode fresh --dump <папка>/linear --config <конфиг>

@@ -30,7 +30,7 @@ PR от черновика до зелёного; `<корень>` = `../..`. [�
 2. При необходимости обнови описание PR (`scripts/ship-pr.mjs body`).
 3. Выведи из черновика: `scripts/ship-pr.mjs ready --repo <R> --pr <N> --head <SHA>` (без ожидания Greptile и повторного опроса проверок); переведи задачу в In Review.
 4. Проверь PR и защиту ветки одним проходом `gate.mjs ship` (без `mono:review`/`mono:check pre-ship` и ожидания ботов).
-5. Построй итог из PR (`scripts/ship-pr.mjs report --repo <R> --pr <N>`) без ручного сертификата.
+5. Построй итог из PR (`scripts/ship-pr.mjs report --repo <R> --pr <N> --issue <KEY>`) без ручного сертификата.
 
 Тема коммита — суть правки на `languages.repo`. При `blocked` / `needs-human` остановись с вопросом владельцу.
 

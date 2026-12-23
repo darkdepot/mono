@@ -5,7 +5,7 @@ import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
 import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
-import { shipBinding } from '../ship-certificate.mjs';
+import { normalizeShipBinding } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
@@ -26,8 +26,8 @@ export function prepareQa({ root, config, issue, head, shipReport }) {
   if (!qaRecipeSource(config)) return qaDeliveryState({ root, config, issue, head });
   const report = readJson(shipReport);
   if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
-  shipBinding(report);
-  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate });
+  const ship = normalizeShipBinding(report, { issue, head });
+  return requireQaPassed({ root, config, issue, head, ship });
 }
 
 function launchPins(pins) {
@@ -110,8 +110,10 @@ function progress(action, args, resumeLaunch) {
   if (action === 'step') return recordStep({ ...base, pass, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
   if (action === 'pause') return pausePass({ ...base, pass, reason: args.reason });
   // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
-  if (action === 'settle') return settlePass({ ...base, config: readGateConfig(args.config),
-    ...(args['ship-report'] ? { shipCertificate: readJson(args['ship-report']).certificate } : {}) });
+  if (action === 'settle') {
+    const ship = args['ship-report'] ? normalizeShipBinding(readJson(args['ship-report']), { issue: base.issue, head: base.head }) : undefined;
+    return settlePass({ ...base, config: readGateConfig(args.config), ...(ship ? { ship } : {}) });
+  }
   throw new Error('progress: action must be start, step, pause or settle');
 }
 

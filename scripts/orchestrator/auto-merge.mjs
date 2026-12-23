@@ -26,7 +26,7 @@ import { qaDeliveryState, testerMode } from '../qa-gate.mjs';
 import { recordGreenShip } from '../late-pr-remarks.mjs';
 import { gh, ghJson } from '../pr-publications.mjs';
 import { requestFromAttempt, runDeploy } from '../deploy.mjs';
-import { shipBinding } from '../ship-certificate.mjs';
+import { hasShipEvidence, normalizeShipBinding, shipBinding } from '../ship-certificate.mjs';
 import { inFlight, readLedger } from '../review-rounds.mjs';
 import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
 import { enqueueIssueMerged, resolveOutboxRoot } from '../linear-sync.mjs';
@@ -346,7 +346,7 @@ function loadProductConfig({ config = null, configPath = null, worktree = null, 
 // When QA is configured for the product (qa.beforeMerge !== false with a recipe, or an
 // explicit failed gate record on this head), require a passed QA result for the exact head.
 export function verifyQaForAutoMerge(
-  { config = null, configPath = null, worktree = null, head, baseRef = null, root = null, issue = null, shipCertificate = null },
+  { config = null, configPath = null, worktree = null, head, baseRef = null, root = null, issue = null, ship = null, shipCertificate = null, pr = null, repo = null },
   io = {},
 ) {
   let productConfig;
@@ -388,12 +388,32 @@ export function verifyQaForAutoMerge(
       reason: `QA is configured for this product; passed QA result for exact head ${head} requires --root and --issue`,
     };
   }
+  let resolvedShip;
+  const shipSource = hasShipEvidence(ship)
+    ? ship
+    : shipCertificate
+      ? { issue, head, certificate: shipCertificate }
+      : pr != null
+        ? { issue, head, pr, ...(repo ? { repo } : {}) }
+        : null;
+  if (shipSource) {
+    try {
+      resolvedShip = normalizeShipBinding(shipSource, {
+        issue,
+        head,
+        ...(repo ? { repo } : {}),
+        ...(pr != null ? { pr } : {}),
+      });
+    } catch (error) {
+      return { ok: false, blocked: true, state: 'failed', reason: `QA: ${error.message}` };
+    }
+  }
   const qa = (io.qaDeliveryState ?? qaDeliveryState)({
     root: effectiveRoot,
     config: productConfig,
     issue,
     head,
-    ...(shipCertificate ? { shipCertificate } : {}),
+    ...(resolvedShip ? { ship: resolvedShip } : {}),
   });
   if (qa.state === 'passed' || qa.state === 'not-connected') {
     return { ok: true, state: qa.state, reason: null };
@@ -965,8 +985,9 @@ export async function autoMergePr(
     }
 
     // 4. Require passed QA for the exact head whenever QA is configured for the product.
+    const qaShip = issue ? (shipCertificate ? { issue, head: approval.approvedHead, certificate: shipCertificate } : { issue, head: approval.approvedHead, pr, repo }) : null;
     const qaCheck = verifyQaForAutoMerge(
-      { config, configPath, worktree, head: approval.approvedHead, baseRef, root, issue, shipCertificate },
+      { config, configPath, worktree, head: approval.approvedHead, baseRef, root, issue, ship: qaShip, pr, repo },
       io,
     );
     if (!qaCheck.ok) {
@@ -986,8 +1007,9 @@ export async function autoMergePr(
       if (!finalApproval.ok || snapshot.head !== finalApproval.approvedHead) {
         return { merged: false, blocked: true, head, reason: finalApproval.reason ?? `approved head ${finalApproval.approvedHead} !== ${snapshot.head}` };
       }
+      const finalQaShip = issue ? (shipCertificate ? { issue, head: finalApproval.approvedHead, certificate: shipCertificate } : { issue, head: finalApproval.approvedHead, pr, repo }) : null;
       const finalQa = verifyQaForAutoMerge(
-        { config, configPath, worktree, head: finalApproval.approvedHead, baseRef, root, issue, shipCertificate },
+        { config, configPath, worktree, head: finalApproval.approvedHead, baseRef, root, issue, ship: finalQaShip, pr, repo },
         io,
       );
       if (!finalQa.ok) {

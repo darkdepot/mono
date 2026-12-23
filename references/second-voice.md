@@ -7,7 +7,7 @@ stage or starting work. Pass the actual host and the family of the content
 author (the Handoff author for a package, the version author for an approval,
 or the stage session family).
 
-When invoked for an optional [approval countercheck](../skills/orchestrate/references/stages.md#встречная-проверка-и-второе-мнение) or pre-write package review, count every round first with `node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<orchestrator-root>" --subject "<project-uuid>:<stage|package>"` (hard limit: 2 rounds per subject; a new text version does not reset the count; round 3 refuses). One pass is usually enough; use round 2 only to check first-round objections. After round 2 with `block`, the stage lead decides and records the reason and reviewer disagreement (owner-list disputes go to the owner).
+When invoked for an optional [approval countercheck](../skills/orchestrate/references/stages.md#встречная-проверка-и-второе-мнение) or pre-write package review, you may optionally track rounds with `node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<orchestrator-root>" --subject "<project-uuid>:<stage|package>"` (the counter caps at 2 rounds when used, and is not a write gate). One pass is usually enough; use round 2 only to check first-round objections. After round 2 with `block`, the stage lead decides and records the reason and reviewer disagreement (owner-list disputes go to the owner).
 
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
@@ -55,6 +55,6 @@ read-back.
 
 Second Voice is opt-in and advisory: an unavailable route, missing conclusion or
 `block` does not force repeat rounds or stop writing unless the owner explicitly
-asked to wait for it. After round 2 with `block` (hard limit), the stage lead
+asked to wait for it. After round 2 with `block`, the stage lead
 decides and records its reason and the reviewer's disagreement (owner-list
 disputes go to the owner). Keep the record owned by the stage or orchestrator.

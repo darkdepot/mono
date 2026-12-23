@@ -28,5 +28,5 @@
 ## Кто пишет
 
 Сессия этапа сама пишет и читает каждую запись Linear обратно. Задачи: владелец
-(`assignee: "me"`), до старта (`backlog` или `unstarted`). Проект только в Ready
-после всех проверок; в Delivery переводит `mono:implement`.
+(`assignee: {id: "<UUID из GetCurrentUser>"}`), до старта (`backlog` или `unstarted`). Проект переводи в Ready
+после записи пакета и задач (отдельный `mono:check` не обязателен); в Delivery переводит `mono:implement`.

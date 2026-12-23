@@ -36,17 +36,17 @@ function fixture(t) {
   const config = { projectName: 'Example', qa: { mode: 'terminal', install: [], start: 'node --version',
     ready: { command: 'git rev-parse HEAD', identity: 'copy SHA' },
     data: { source: 'local-fixtures', description: 'scratch' }, forbiddenActions: ['external writes'] } };
-  const ship = (key, sha) => `mono-ship green certificate\nShip: green\nIssue(s): ${key}\nHead SHA: ${sha}\nPR: #1`;
+  const ship = (key, sha, pr = 1) => `mono-ship green certificate\nShip: green\nIssue(s): ${key}\nHead SHA: ${sha}\nPR: #${pr}`;
   const input = { root, config, issue, head, shipCertificate: ship(issue, head) };
   const state = { tasks: { [issue]: { head, project: null } }, projects: {} };
   const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
   const saveState = () => write(path.join(root, 'qa/state.json'), state);
-  const save = (scope = 'task', key = issue, sha = head, build) => {
+  const save = (scope = 'task', key = issue, sha = head, build, pr = 1) => {
     const dir = path.join(root, 'qa', key, sha); fs.mkdirSync(dir, { recursive: true });
     const evidence = path.join(dir, 'session.cast'); fs.writeFileSync(evidence, 'scratch recording');
     const expected = { scope, issue: key, project: 'project', head: sha, base, kind: 'behavior', mode: 'ship',
       recipeSource: 'config', evidenceRoot: path.join(root, 'qa'), expectedItems: [{ id: 'C1', source: 'task', expectation: 'Observable behavior' }], taskCriteria: ['C1'], build,
-      shipCertificate: ship(key, sha) };
+      shipCertificate: ship(key, sha, pr) };
     const cert = { ...expected, gateEligible: true, verdict: 'passed',
       items: [{ id: 'C1', source: 'task', expectation: 'Observable behavior', outcome: 'passed', evidence: [evidence] }] };
     const report = { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) };
@@ -436,7 +436,7 @@ test('landing progress selects the last PR despite lifecycle status and stale fi
 
 test('held predecessor and final bug successor both require the successor project certificate', t => {
   const f = fixture(t), next = 'EXAMPLE-2', nextHead = 'c'.repeat(40);
-  f.save(); f.save('task', next, nextHead);
+  f.save(); f.save('task', next, nextHead, undefined, 2);
   f.state.tasks[f.issue].project = 'project'; f.state.tasks[next] = { project: 'project', head: nextHead };
   const project = f.state.projects.project = { finalIssue: next, heldIssues: [f.issue, next], issues: [
     { issue: f.issue, head: f.head, statusType: 'started', mergedAt: null, labels: [] },
@@ -444,7 +444,7 @@ test('held predecessor and final bug successor both require the successor projec
   ] };
   f.saveState(); assert.equal(qaDeliveryState(f.input).state, 'waiting');
   const build = project.issues.map(({ issue, head }) => ({ issue, head }));
-  f.save('project', next, nextHead, build);
+  f.save('project', next, nextHead, build, 2);
   assert.equal(qaDeliveryState(f.input).state, 'passed');
   const nextInput = { ...f.input, issue: next, head: nextHead,
     shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${next}\nHead SHA: ${nextHead}\nPR: #2` };
@@ -2190,4 +2190,37 @@ test('MONO-529 review 4: an unfinished confirmed record keeps its merge basis', 
   const prev = { issue, head, state: 'not-connected', lists: null, tester: { state: 'waiting', finished: false, basis } };
   const next = { issue, head, state: 'not-connected', lists: null, tester: { state: 'waiting', finished: false, basis: { tasks: {}, projects: {} } } };
   assert.equal(keepConfirmedGate(prev, next).tester.basis, basis);
+});
+
+test('MONO-1132 canonical Ship binding without manual certificate passes QA gates and rejects foreign repo/PR', t => {
+  const f = passGate(t);
+  const prShip = { issue: f.issue, head: f.head, pr: 42, repo: 'acme/app' };
+  // Save expectations bound to PR #42 in acme/app (without legacy shipCertificate).
+  delete f.expected.shipCertificate;
+  f.expected.ship = prShip;
+  f.save();
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  f.cert.pass = 1; f.cert.gateEligible = true; f.save();
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  const { shipCertificate: _omitted, ...noShip } = f.base;
+  assert.equal(settlePass({ ...noShip, ship: prShip, config: serialConfig, now: at(5) }).action, 'closed');
+  const { shipCertificate: _inOmitted, ...noCertInput } = f.input;
+  assert.equal(qaDeliveryState({ ...noCertInput, ship: prShip }).state, 'passed');
+  // Foreign PR or foreign repo must be rejected, never overwriting saved expectations.
+  const foreignPr = qaDeliveryState({ ...noCertInput, ship: { ...prShip, pr: 99 } });
+  assert.equal(foreignPr.state, 'failed'); assert.match(foreignPr.reason, /PR number mismatch/);
+  const foreignRepo = qaDeliveryState({ ...noCertInput, ship: { ...prShip, repo: 'other/repo' } });
+  assert.equal(foreignRepo.state, 'failed'); assert.match(foreignRepo.reason, /repository mismatch/);
+  const badPrReport = qaDeliveryState({ ...noCertInput, ship: { ...prShip, prReport: { pr: 99, repo: 'acme/app', head: f.head, issue: f.issue } } });
+  assert.equal(badPrReport.state, 'failed'); assert.match(badPrReport.reason, /PR number mismatch/);
+  const configFile = path.join(f.root, 'config.json'); fs.writeFileSync(configFile, JSON.stringify(f.config));
+  const shipFile = path.join(f.root, 'pr-ship.json'); fs.writeFileSync(shipFile, JSON.stringify(prShip));
+  const prepare = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
+    '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--ship-report', shipFile], { encoding: 'utf8' });
+  assert.equal(prepare.status, 0, prepare.stdout + prepare.stderr);
+  assert.equal(JSON.parse(prepare.stdout).state, 'passed');
+  const status = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
+    '--root', f.root, '--config', configFile, '--report', shipFile], { encoding: 'utf8' });
+  assert.equal(status.status, 0, status.stdout + status.stderr);
+  assert.equal(JSON.parse(status.stdout).state, 'passed');
 });

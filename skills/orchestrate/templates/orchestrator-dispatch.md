@@ -1,7 +1,7 @@
 # Шаблон задания исполнителю
 
 <!-- generator:start -->
-Генератору: заполни плейсхолдеры по `skills/orchestrate/references/dispatch.md` (`orchestration.workerAudience`, по умолчанию `gpt-worker`), не смягчая правила скилла. Передавай обеим аудиториям точные факты, пути, хэши, критерии проверки и команду `verify-pack-state.mjs identity`. Для Codex прогони `orchestrator/spawn.mjs --pins {{spawn_request}}`; для Claude `runtime.mjs --role worker-claude --worktree {{worktree}} --base {{base}}`. Копируй `modelRoutes` из базового конфига без изменений. При `--preapply` добавь блок «Предприменённые изменения» с ревизией и таблицей путей/sha256.
+Генератору: заполни плейсхолдеры по `skills/orchestrate/references/dispatch.md`, не смягчая правила скилла. Передавай точные факты, пути, хэши, критерии проверки и команду `scripts/verify-pack-state.mjs identity`. Для Codex прогони `scripts/orchestrator/spawn.mjs --pins {{spawn_request}}`; для Claude `scripts/runtime.mjs --role worker-claude --worktree {{worktree}} --base {{base}}`. Копируй `modelRoutes` из базового конфига без изменений. При `--preapply` добавь блок «Предприменённые изменения» с ревизией и таблицей путей/sha256.
 <!-- generator:end -->
 
 ## Задание
@@ -62,7 +62,7 @@
 
 - Результат: {{outcome}}
 - Критерии проверки: {{verification_items}}
-  Сохрани дословно и по порядку в `verification_items` по `references/worker-contract.md`.
+  Сохрани дословно и по порядку в `verification_items` по `{{pack_root}}/references/worker-contract.md`.
 - Ограничения: {{constraints}}
 - Смена подхода: {{approach_change}}
 - При сбое проверки сообщай честно, без обхода.
@@ -78,7 +78,7 @@
 <!-- claude-delivery:start -->
 ### Особенности доставки в Claude Code
 
-Начинай сразу (если явно не заданы старые `gates` под `resume`; `wait` не поддерживается). Запускай `node '<pack-root>/scripts/delivery-state.mjs' wait-round --request '<round request>'` на переднем плане, без фона и опроса. Не добавляй `echo "exit=$?"`: код уже в результате. При `permission_denied` повтори один раз чистую команду; только второй отказ ведёт к остановке с отчётом. Выход из черновика разрешает только зелёный `collect:false`; укажи отличия доставки в сертификате. Финальный ответ без отчёта попытки не зелёный и не парковка. Не печатай секреты.
+Начинай сразу (если явно не заданы старые `gates` под `resume`; `wait` не поддерживается). Запускай `node '{{pack_root}}/scripts/delivery-state.mjs' wait-round --request '<round request>'` на переднем плане, без фона и опроса. Не добавляй `echo "exit=$?"`: код уже в результате. При `permission_denied` повтори один раз чистую команду; только второй отказ ведёт к остановке с отчётом. Выход из черновика разрешает только зелёный `collect:false`; укажи отличия доставки в отчёте. Финальный ответ без отчёта попытки не зелёный и не парковка. Не печатай секреты.
 <!-- claude-delivery:end -->
 
 ```bash
@@ -113,11 +113,11 @@
 
 ## Договор AFK
 
-Следуй `references/worker-contract.md`: одна задача, без передачи работы дальше другим агентам и без вопросов пользователю (`AskUserQuestion` / `request_user_input*`, блокеры в почтовый ящик), отчёт перед остановкой. Ты единственный писатель отчётов, комментариев и статусов своей задачи в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением. Оркестратор пишет только стартовые переходы старого handshake, «Изменение задачи», «Живой прогон: ...» и свои публикации QA.
+Следуй `{{pack_root}}/references/worker-contract.md`: одна задача, без передачи работы дальше другим агентам и без вопросов пользователю (`AskUserQuestion` / `request_user_input*`, блокеры в почтовый ящик), отчёт перед остановкой. Ты единственный писатель отчётов, комментариев и статусов своей задачи в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением. Оркестратор пишет только стартовые переходы старого handshake, «Изменение задачи», «Живой прогон: ...» и свои публикации QA.
 
 ## Почтовый ящик
 
-- Итоговый отчёт: {{mailbox}}/{{issue}}-mono-deliver.json (запасной {{fallback}}/{{issue}}-mono-deliver.json), формат Worker Report в `references/worker-contract.md`.
+- Итоговый отчёт: {{mailbox}}/{{issue}}-mono-deliver.json (запасной {{fallback}}/{{issue}}-mono-deliver.json), формат Worker Report в `{{pack_root}}/references/worker-contract.md`.
 - Пиши при завершении, блокере или остановке (кроме пройденного ack). Никогда не коммить `.orchestrator/`.
 
 ## Права и восстановление

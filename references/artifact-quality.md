@@ -4,7 +4,7 @@ Require zero-context execution without invented behavior or proof.
 
 ## Project
 
-Body: what/why/outcome/in/out (`PC-005`); lifecycle, document/Issue references and risk/gate/verdict/evidence/disposition/owner/next go to metadata/resources/comments/handoff (`PC-006/007/010`). Use [references/linear-links.md](linear-links.md). Separate overview/full docs; no obsolete PRs/raw URLs where chips exist.
+Body: what/why/outcome (`PC-005`; scope boundaries live in PRD; legacy packages may keep in/out); lifecycle, document/Issue references and risk/gate/verdict/evidence/disposition/owner/next go to metadata/resources/comments/handoff (`PC-006/007/010`). Use [references/linear-links.md](linear-links.md). Separate overview/full docs; no obsolete PRs/raw URLs where chips exist.
 
 ## PRD
 
@@ -22,11 +22,11 @@ One PR: Read first, AFK/HITL/human dependency, source/blockers/startability, sna
 
 ## Preflight Certificate
 
-Use complete `mono-preflight certificate`/gates as recorded by Preflight, worker recovery, review [role:code-review](model-policy.md#roles)/[role:code-review-checker](model-policy.md#roles); no later-stage claims.
+Use the passing review receipt and preflight result recorded by Preflight, worker recovery, review [role:code-review](model-policy.md#roles)/[role:code-review-checker](model-policy.md#roles) (no manual Linear certificate required); no later-stage claims.
 
 ## Ship Green Certificate
 
-Use complete durable `mono-ship green certificate`/`Ship: green` as recorded by Ship and worker recovery; no delivery/prod claims.
+Build the Ship report directly from the live PR (`ship-pr.mjs report`) as recorded by Ship and worker recovery (legacy `mono-ship green certificate` remains readable); no delivery/prod claims.
 
 ## Deploy Closeout
 

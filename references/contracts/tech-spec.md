@@ -176,5 +176,5 @@ instructions.
 
 ## TS-035 — Transition check
 
-Entry: `mono:check discovery`; exit: `mono:check tech` plus Spec read-back. Handoff
+Read back the Tech Spec after writing; `mono:check discovery` and `mono:check tech` are opt-in diagnostics, not mandatory gates. Handoff
 checks `mono-tech` at entry/start; after start, repair/pre-PR drift applies.

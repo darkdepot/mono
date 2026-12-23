@@ -845,7 +845,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/project.md",
       ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "90856509f956e37850eaaac160599ef0b2f4969156c9e2746783296b76cd942c",
+      contractFingerprint: "5562d3a64bee20e792c8f39f13ba886122e50772a577f64755c7df53b84778bd",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -858,7 +858,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/prd.md",
       ledgerSourcePath: "references/contracts/prd.md",
       templatePath: "templates/prd.md",
-      contractFingerprint: "52199926dc91aa59cf5b2e6a7a857d306cef4674ecac6e928778126a9b0dee91",
+      contractFingerprint: "4c62f3ad2c5c6c9fa71e06948e7e9db63edea6d1bfb4238f487278fd81e7a6fa",
       contractConsumers: [
         "skills/discovery/SKILL.md",
         "skills/handoff/SKILL.md",
@@ -870,7 +870,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/tech-spec.md",
       ledgerSourcePath: "references/contracts/tech-spec.md",
       templatePath: "templates/tech-spec.md",
-      contractFingerprint: "613c51ed55647f99e01825bd7ea1db497fda20d749274d59239a3a0d7ecb7f05",
+      contractFingerprint: "96319d2cd078c557a621e68f13c985e180fc6210361f80357dfdd37fbb6ff5e4",
       contractConsumers: [
         "skills/handoff/SKILL.md",
         "skills/ship/SKILL.md",
@@ -881,7 +881,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/issue.md",
       ledgerSourcePath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "389497cf3ee742337782271888f25f3d7f961bc611c1def6c71529ac37d05948",
+      contractFingerprint: "eaa45c0c734083d3e75519c16ad72c8cd47cc59496d63723788e978d42258915",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };
@@ -7334,7 +7334,7 @@ function validateLandingSurface() {
   for (const file of ["references/worker-contract.md", "skills/implement/SKILL.md", "skills/preflight/SKILL.md", "skills/ship/SKILL.md"]) {
     const target = file.startsWith("references/") ? "landing.md" : "references/landing.md";
     requireMachineToken(target);
-    const targets = isRussianStage(file) ? [target, `<корень>/${target}`] : [target];
+    const targets = isRussianStage(file) ? [target, `<корень>/${target}`] : [target, `../../${target}`];
     if (targets.reduce((count, link) => count + read(file).split(`](${link})`).length - 1, 0) !== 1) fail(`${file}: expected one landing reference`);
   }
   for (const heading of ["Landing", "Shared paths", "Configuration", "Task fragment", "Release task", "Changelog assembly", "Merge validation", "Install", "Scheduling", "Landing journal"])

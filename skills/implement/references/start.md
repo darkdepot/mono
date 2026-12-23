@@ -12,11 +12,11 @@
 Чужая задача/проект в снимке или утверждении — `needs-human` до кода/захвата.
 
 Диспатч: прямой старт по `worker-contract` (без паузы на подтверждение; при явных legacy `gates` — ack/read-back). Самостоятельно:
-утверждённый пакет/старт, Ready (старый Discovery без Ready) → Delivery,
-mono:check delivery/read-back; issue-only-lane: только Issue → started/read-back.
+утверждённый пакет/старт, Ready (старый Discovery без Ready) → Delivery и обратное чтение
+(отдельный `mono:check delivery` добровольный); issue-only-lane: только Issue → started/read-back.
 
 После допуска, до кода, из корня рабочей копии:
-`node <pack-root>/scripts/delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <file> --root <delivery-root>`
+`node <корень>/scripts/delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <file> --root <delivery-root>`
 (file: snapshot/issue-<KEY>.md либо стартовое чтение Issue; самостоятельно
 `--root .orchestrator` абсолютным путём). `<delivery-root>/reports/<KEY>-criteria-a<N>.json`
 неизменно, не коммить. Отказ захвата — blocked, без выдуманных критериев.

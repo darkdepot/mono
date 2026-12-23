@@ -1363,7 +1363,10 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
   atomicJson(file, superseded);
   fs.unlinkSync(f.recordFile);
   stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
-  atomicJson(f.recordFile, { ...f.record, pr });
+  const shipCert465 = f.record.qaAdmission.shipCertificate.replace(/PR: #1\b/, `PR: #${pr}`);
+  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  atomicJson(expectedFile, { ...read(expectedFile), shipCertificate: shipCert465 });
+  atomicJson(f.recordFile, { ...f.record, pr, qaAdmission: { ...f.record.qaAdmission, shipCertificate: shipCert465 } });
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
   f.confirm();
   const result = await f.runRelease();
@@ -6101,4 +6104,88 @@ test('MONO-1122: symlinked settings.json never shadows regular target file in ei
     assert.equal(repeat.cleaned.length, 0, `${scenario.label}: repeat must be a no-op`);
     assert.equal(fs.lstatSync(linkFile).isSymbolicLink(), true, scenario.label);
   }
+});
+
+test('MONO-1132 pack-install QA admission accepts matching Ship binding without legacy certificate and rejects foreign repo/PR', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  const savedExpected = read(expectedFile);
+  delete savedExpected.shipCertificate;
+  const goodShip = { issue: f.record.issue, head: f.record.head, pr: 42, repo: 'acme/app' };
+  savedExpected.ship = goodShip;
+  atomicJson(expectedFile, savedExpected);
+  const baseRecord = {
+    ...f.record,
+    repo: 'acme/app',
+    pr: 42,
+    qaAdmission: { ship: goodShip, state: f.record.qaAdmission.state },
+  };
+  // Foreign repo in qaAdmission is rejected by --check-admission.
+  atomicJson(f.recordFile, { ...baseRecord, qaAdmission: { ship: { ...goodShip, repo: 'other/repo' }, state: f.record.qaAdmission.state } });
+  const badRepo = f.manual();
+  assert.equal(badRepo.outcome, 'stopped');
+  assert.match(badRepo.reason, /repository mismatch/);
+  // Foreign PR in qaAdmission is rejected by --check-admission.
+  atomicJson(f.recordFile, { ...baseRecord, qaAdmission: { ship: { ...goodShip, pr: 99 }, state: f.record.qaAdmission.state } });
+  const badPr = f.manual();
+  assert.equal(badPr.outcome, 'stopped');
+  assert.match(badPr.reason, /PR number mismatch/);
+  // Foreign PR inside saved task-expected.json is rejected even when qaAdmission matches record.
+  atomicJson(expectedFile, { ...savedExpected, ship: { ...goodShip, pr: 99 } });
+  atomicJson(f.recordFile, baseRecord);
+  const badSavedPr = f.manual();
+  assert.equal(badSavedPr.outcome, 'stopped');
+  assert.match(badSavedPr.reason, /PR number mismatch/);
+  // Foreign repo inside saved task-expected.json is rejected even when qaAdmission matches record.
+  atomicJson(expectedFile, { ...savedExpected, ship: { ...goodShip, repo: 'other/repo' } });
+  const badSavedRepo = f.manual();
+  assert.equal(badSavedRepo.outcome, 'stopped');
+  assert.match(badSavedRepo.reason, /repository mismatch/);
+  // Matching binding passes admission and full install.
+  atomicJson(expectedFile, savedExpected);
+  assert.equal(f.manual().outcome, 'admitted');
+  const result = await f.runRelease();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+});
+
+test('MONO-1132 round 2: pack-install --check-admission accepts mixed-case/.git/URL repo and rejects foreign PR URL', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  const baseExpected = read(expectedFile);
+  delete baseExpected.shipCertificate;
+  const record = { ...f.record, repo: 'ACME/App', pr: 42 };
+
+  // 1. Mixed-case repo, .git suffix, GitHub repo URL, and PR URL are admitted.
+  atomicJson(expectedFile, { ...baseExpected, ship: { issue: record.issue, head: record.head, pr: '#42', repo: 'https://github.com/acme/app.git' } });
+  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 42, repo: 'acme/app' }, state: f.record.qaAdmission.state } });
+  assert.equal(f.manual().outcome, 'admitted');
+
+  // 2. 0.80.0 shipCertificate with lowercase PR URL and PR URL in ship.pr both pass against mixed-case record.repo.
+  const legacyCert = `mono-ship green certificate\nShip: green\nIssue(s): ${record.issue}\nHead SHA: ${record.head}\nPR: https://github.com/acme/app/pull/42`;
+  atomicJson(expectedFile, { ...baseExpected, shipCertificate: legacyCert });
+  atomicJson(f.recordFile, { ...record, qaAdmission: { shipCertificate: legacyCert, state: f.record.qaAdmission.state } });
+  assert.equal(f.manual().outcome, 'admitted');
+
+  atomicJson(expectedFile, { ...baseExpected, ship: { issue: record.issue, head: record.head, pr: 'https://github.com/acme/app/pull/42' } });
+  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 'https://github.com/Acme/App/pull/42' }, state: f.record.qaAdmission.state } });
+  assert.equal(f.manual().outcome, 'admitted');
+
+  // 3. Foreign repo or foreign PR specified as PR URL is rejected.
+  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 'https://github.com/other/app/pull/42' }, state: f.record.qaAdmission.state } });
+  const badUrlRepo = f.manual();
+  assert.equal(badUrlRepo.outcome, 'stopped');
+  assert.match(badUrlRepo.reason, /repository mismatch/);
+
+  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 'https://github.com/acme/app/pull/99' }, state: f.record.qaAdmission.state } });
+  const badUrlPr = f.manual();
+  assert.equal(badUrlPr.outcome, 'stopped');
+  assert.match(badUrlPr.reason, /PR number mismatch/);
+
+  atomicJson(expectedFile, { ...baseExpected, ship: { issue: record.issue, head: record.head, pr: 'https://github.com/other/app/pull/42' } });
+  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 42, repo: 'acme/app' }, state: f.record.qaAdmission.state } });
+  const badSavedUrlRepo = f.manual();
+  assert.equal(badSavedUrlRepo.outcome, 'stopped');
+  assert.match(badSavedUrlRepo.reason, /repository mismatch/);
 });

@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import test, { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
+import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import {
   runReviewRound,
@@ -1946,4 +1947,92 @@ test('MONO-1119 Astra #2: stopped state for HEAD A is never inherited by HEAD B 
   assert.equal(resB.action, 'merged', 'new HEAD B must reset stopped cache from HEAD A and merge');
   assert.equal(deployCalls, 2);
   assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).head, headB);
+});
+
+test('MONO-1132 round 2: auto-merge accepts mixed-case repo in QA binding and rejects foreign repo or PR URL', async t => {
+  const env = initRepo(t, 'mono-1132-r2-automerge-');
+  const qaConfig = {
+    schemaVersion: 1,
+    projectName: 'QA Case Fixture',
+    linearTeam: 'Acme',
+    languages: { linear: 'Russian', repo: 'English' },
+    deploy: { targets: [{ kind: 'none' }] },
+    qa: {
+      beforeMerge: true,
+      mode: 'terminal',
+      install: [],
+      start: 'true',
+      ready: { command: 'true', identity: 'copy' },
+      data: { source: 'synthetic', description: 'fixture' },
+      forbiddenActions: ['no external writes'],
+    },
+  };
+  fs.mkdirSync(path.join(env.repo, '.agents'), { recursive: true });
+  const head = env.commit({ '.agents/mono-workflow.config.json': JSON.stringify(qaConfig, null, 2) + '\n' }, 'enable qa');
+  const issue = 'ACME-42';
+  const qaRoot = path.join(env.root, 'qa');
+  const dir = path.join(qaRoot, issue, head);
+  fs.mkdirSync(dir, { recursive: true });
+  const proof = path.join(dir, 'session.cast');
+  fs.writeFileSync(proof, 'recorded session');
+  atomicJson(path.join(qaRoot, 'state.json'), { tasks: { [issue]: { head, project: null } }, projects: {} });
+
+  const baseExpected = {
+    issue, head, base: env.base, scope: 'task', mode: 'ship', recipeSource: 'config', kind: 'behavior',
+    evidenceRoot: qaRoot, expectedItems: [{ id: 'C1', source: 'task', expectation: 'Case check passes' }], taskCriteria: ['C1'],
+  };
+  const qaCert = {
+    ...baseExpected, gateEligible: true, verdict: 'passed',
+    items: [{ id: 'C1', source: 'task', expectation: 'Case check passes', outcome: 'passed', evidence: [proof] }],
+  };
+  const saveQa = shipFields => {
+    atomicJson(path.join(dir, 'task-report.json'), { certificate: 'mono-qa certificate\n' + JSON.stringify(qaCert) });
+    atomicJson(path.join(dir, 'task-expected.json'), { ...baseExpected, ...shipFields });
+    pinLegacyQaFixtureReports(env.root);
+  };
+  const greenSnap = () => ({
+    head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    viewer: 'sasha', requiredChecks: ['validate'],
+    checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-23T00:00:00Z', user: { login: 'reviewer' } }],
+    threads: [], botComments: [],
+  });
+
+  // 1. Mixed-case repo (ACME/App vs acme/app, acme/app.git, lowercase PR URL) passes QA check and merges preserving ACME/App.
+  for (const savedShip of [
+    { ship: { issue, head, pr: 920, repo: 'acme/app' } },
+    { ship: { issue, head, pr: 'https://github.com/acme/app/pull/920' } },
+    { ship: { issue, head, pr: '#920', repo: 'https://github.com/acme/app.git' } },
+    { shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/acme/app/pull/920` },
+  ]) {
+    saveQa(savedShip);
+    const check = verifyQaForAutoMerge({ worktree: env.repo, root: env.root, issue, head, repo: 'ACME/App', pr: 920 });
+    assert.equal(check.ok, true, JSON.stringify({ savedShip, check }));
+  }
+  const mergeCalls = [];
+  const merged = await autoMergePr({ repo: 'ACME/App', pr: 920, head, worktree: env.repo, root: env.root, issue }, {
+    readShipSnapshot: greenSnap,
+    gh: (...args) => { mergeCalls.push(args); return ''; },
+    ghJson: () => ({ merge_commit_sha: '5'.repeat(40) }),
+  });
+  assert.equal(merged.merged, true, JSON.stringify(merged));
+  assert.deepEqual(mergeCalls, [['pr', 'merge', '920', '--repo', 'ACME/App', '--squash', '--match-head-commit', head]]);
+
+  // 2. Foreign repo or foreign PR (including via PR URL) still blocks auto-merge with 0 gh merge calls.
+  for (const [label, savedShip, pattern] of [
+    ['foreign repo slug', { ship: { issue, head, pr: 920, repo: 'other/app' } }, /repository mismatch/],
+    ['foreign repo via PR URL', { ship: { issue, head, pr: 'https://github.com/other/app/pull/920' } }, /repository mismatch/],
+    ['foreign PR via PR URL', { ship: { issue, head, pr: 'https://github.com/acme/app/pull/999' } }, /PR number mismatch/],
+  ]) {
+    saveQa(savedShip);
+    const blockedCalls = [];
+    const res = await autoMergePr({ repo: 'ACME/App', pr: 920, head, worktree: env.repo, root: env.root, issue }, {
+      readShipSnapshot: greenSnap,
+      gh: (...args) => { blockedCalls.push(args); return ''; },
+    });
+    assert.equal(res.merged, false, label);
+    assert.equal(res.blocked, true, label);
+    assert.match(res.reason, pattern, label);
+    assert.deepEqual(blockedCalls, [], label);
+  }
 });

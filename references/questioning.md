@@ -8,7 +8,7 @@ Decide repo/Linear/GitHub/config facts, layout, naming, libraries, patterns, ref
 
 Always ask contested scope, money/data/production/access risk. In owner-led Design, show the stage’s screens in the chosen mockup tool (Paper, Wonder or Figma) before owner choices and approval.
 
-Idea: up to three meaning questions from the last answer (independent: together); no scope. Raw idea: start open-ended. Host choice window: recommendation/reason first, custom answer supported; Codex without it: one text question/recommendation, end turn. Route question first, outside the limit. «Пиши сам»: recommendations disclosed in «Решил сам:». Owner yes is mandatory.
+Idea: up to three meaning questions from the last answer (independent: together); no scope. Raw idea: start open-ended. Ask one text question at a time with recommendation and reason, then end turn (no host choice windows, per `references/owner-dialog.md`). Route question first, outside the limit. «Пиши сам»: recommendations disclosed in «Решил сам:». Owner yes is mandatory.
 
 Research: no owner questions.
 Other stages: owner approval/blocker/risk gates.

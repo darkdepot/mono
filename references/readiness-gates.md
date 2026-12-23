@@ -16,7 +16,7 @@ conflicting credible reviews); importance alone is not one.
 
 ## Review Gate Policy
 
-Pre-write `mono:review`, Second Voice counterchecks and separate `mono:check` before writing or starting are **opt-in** at every risk (`tiny`, `standard`, `deep`, `risky`) and task count, including single-Issue and issue-only work. Check gaps inline; invoke review/check only on request or for a contested decision, with no mandatory repeat rounds to write. When run, count rounds via `scripts/orchestrator/rounds.mjs next` (hard limit: 2 rounds per subject; new text version does not reset count; after round 2 the stage lead decides and records reason and disagreement). `mono:review` is report-only and `mono:check` is readiness-only; issue-only checks only its self-contained contract.
+Pre-write `mono:review`, Second Voice counterchecks and separate `mono:check` before writing or starting are **opt-in** at every risk (`tiny`, `standard`, `deep`, `risky`) and task count, including single-Issue and issue-only work. Check gaps inline; invoke review/check only on request or for a contested decision, with no mandatory repeat rounds to write. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; at round 2 the stage lead decides and records reason and disagreement). `mono:review` is report-only and `mono:check` is readiness-only; issue-only checks only its self-contained contract.
 
 ## Gate Outcomes
 
@@ -25,8 +25,8 @@ ready = review ran with no remaining blockers; advisory-ready = opt-in/advisory 
 ## Tiny Output Profile
 
 Tiny or short tiny/standard: outcome/link/next + boundary delta; start facts in the
-code report. Retain `mono-preflight certificate`. Ship/deploy always
-full Проверено/Не проверено and complete certificates; optional narrative omitted.
+code report. Retain the passing review receipt. Ship/deploy always include
+full Проверено/Не проверено and the PR-based Ship report (or legacy certificate when present); optional narrative omitted.
 
 ## Ownership
 

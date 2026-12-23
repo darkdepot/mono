@@ -119,7 +119,7 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
 // MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
 // its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
 // expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
-export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, legacyPublications }) {
+export function qaDeliveryState({ root, config, issue, head, ship, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, legacyPublications }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
@@ -231,7 +231,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (open.length) throw Object.assign(new Error(`QA: main-final waits for ${open.map(row => row.issue).join(', ')} to merge`), { code: 'ENOENT' });
       need(final?.issue === issue, 'main-final needs the project pass of the polish task');
     }
-    const check = (scope, target, overrides) => {
+    const check = (scope, target, { ship: incomingShip, requireShip = false, ...overrides } = {}) => {
       const row = project?.issues.find(entry => entry.issue === target.issue);
       // Each report is checked by the label of its own build's task: a held fix after a polish PR is not a polish pass.
       // Only expectations the host saved with `kind` (new rules) are polish passes; a label alone switches nothing.
@@ -291,6 +291,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       try {
         cert = validateQaCertificate(reportWithQaCaptures(report, reportFile), expected, {
           taskDir: path.join(root, 'qa', target.issue),
+          ...(mode === 'ship' ? { ship: incomingShip, requireShip } : {}),
           ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build, expected.screenDesigns) } : {}),
         });
       } catch (error) { throw publicationError ?? error; }
@@ -323,12 +324,13 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         scopeErrors.push(error);
       }
     };
-    observe('task', { issue, head }, mode === 'ship' ? { shipCertificate } : {});
+    const callerShip = ship !== undefined ? ship : shipCertificate !== undefined ? { issue, head, certificate: shipCertificate } : null;
+    observe('task', { issue, head }, mode === 'ship' ? { ship: callerShip, requireShip: true } : {});
     // main-final is only for a task the host put on the new rules (expectations with kind).
     need(mode === 'ship' || taskPolish, 'main-final needs the polish pass with kind items');
     if (final) {
       observe('project', final, { project: task.project, build,
-        ...(final.issue === issue && mode === 'ship' ? { shipCertificate } : {}) });
+        ...(final.issue === issue && mode === 'ship' ? { ship: callerShip, requireShip: true } : {}) });
     }
     // The aggregate answer is the first scope that did not pass, as a read that stops there would give.
     if (scopeErrors.length) throw scopeErrors[0];
@@ -489,10 +491,12 @@ export function withQaGateBasis(root, issue, basis, action) {
   });
 }
 
-export function ungatedTester({ root, config, issue, head, shipCertificate, state }) {
+export function ungatedTester({ root, config, issue, head, ship, shipCertificate, state }) {
   // An outcome read later keeps the build of the merge after a project refresh.
   const basis = qaGateBasis(root, issue, state);
-  const seen = qaDeliveryState({ root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue, head, shipCertificate,
+  const seen = qaDeliveryState({ root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue, head,
+    ...(ship !== undefined ? { ship } : {}),
+    ...(shipCertificate !== undefined ? { shipCertificate } : {}),
     scopes: true, ...(state ? { state } : {}) });
   const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
   return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),

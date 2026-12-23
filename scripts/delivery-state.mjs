@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { shipBinding } from "./ship-certificate.mjs";
+import { normalizeShipBinding, shipBinding } from "./ship-certificate.mjs";
 import { requireObservedGreenShip, resolveObservedGreenShipRoot } from "./late-pr-remarks.mjs";
 import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
@@ -208,10 +208,10 @@ if (isMain(import.meta.url)) {
     else if (command === 'qa-status') {
       const report = readJson(args.report);
       if (['stage', 'phase', 'attempt', 'sequence', 'capsule'].some(key => Object.hasOwn(report, key))) validatePhase(report);
-      shipBinding(report);
+      const ship = normalizeShipBinding(report, { issue: report.issue, head: report.head });
       // MONO-532: the same settings as Deploy (choices overlay).
       const qa = qaDeliveryState({ root: args.root, config: readGateConfig(args.config), issue: report.issue,
-        head: report.head, shipCertificate: report.certificate });
+        head: report.head, ship });
       console.log(JSON.stringify(qa));
       process.exitCode = qa.state === 'waiting' ? 2 : qa.state === 'failed' ? 1 : 0;
     } else if (command === "capture-criteria") {

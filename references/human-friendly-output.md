@@ -52,7 +52,7 @@ Uninspected = unknown, never pass.
 
 ## Boundary Delta Rule
 
-After first stage, an unchanged boundary may be a latest-certificate delta. Material changes, ship/deploy/durable certificates need full boundary.
+After first stage, an unchanged boundary may be a latest-report delta. Material changes, ship/deploy and durable QA certificates need full boundary.
 
 ## Human Decision Prompts
 
@@ -78,7 +78,7 @@ Greptile: «внешний авто-ревьюер PR»; head SHA: «точна�
 
 ## Linear Exit Comments
 
-Blocked/needs-human/scope-drift-needs-handoff/timed-out: short Russian Issue (Idea: Project) comment, result/stop/`Нужно от тебя: <точное решение или unblock>`. Keep happy-path comments/certificates.
+Blocked/needs-human/scope-drift-needs-handoff/timed-out: short Russian Issue (Idea: Project) comment, result/stop/`Нужно от тебя: <точное решение или unblock>`. Keep happy-path comments and QA certificates.
 
 ## Machine Blocks In Linear Comments
 

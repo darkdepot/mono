@@ -988,3 +988,84 @@ test('QA preparation names missing required flags without a Node path error', t 
     assert.doesNotMatch(result.stderr, /Received undefined|The "path" argument/);
   }
 });
+
+test('MONO-1132 landedShip, attemptState and landing-drain close attempt with PR-based Ship report and no manual certificate', t => {
+  const f = qaFixture(t);
+  delete f.report.certificate;
+  f.report.pr = 901;
+  f.report.repo = 'owner/repo';
+  f.report.prReport = { repo: 'owner/repo', pr: 901, head: f.head, issue: f.issue };
+  f.publish();
+  f.expected.ship = { issue: f.issue, head: f.head, pr: 901, repo: 'owner/repo' };
+  f.save();
+  atomicJson(f.pending, [f.record]);
+  const config = JSON.parse(fs.readFileSync(f.config, 'utf8'));
+
+  // Direct landedShip() and attemptState() succeed without manual certificate.
+  assert.deepEqual(state.landedShip(f.root, f.entry, 'owner/repo', config),
+    { repo: 'owner/repo', pr: 901, head: f.head, branch: 'main' });
+  const attempt = state.attemptState(f.root, f.entry, config);
+  assert.equal(attempt.state, 'landed', JSON.stringify(attempt));
+
+  // Foreign repo is rejected by landedShip().
+  assert.throws(() => state.landedShip(f.root, f.entry, 'other/repo', config), /repository mismatch/);
+
+  // landing-drain record + verify also pass end-to-end without manual certificate.
+  atomicJson(f.pending, []);
+  const recorded = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901', '--repo', 'owner/repo']);
+  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+  atomicJson(path.join(f.root, 'control.json'), { halt: true });
+  const verified = f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]);
+  assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+});
+
+test('MONO-1132 round 2: landedShip and attemptState keep 0.80.0 attempts landed with mixed-case repo or PR URL and reject foreign URL', t => {
+  const f = qaFixture(t);
+  const config = JSON.parse(fs.readFileSync(f.config, 'utf8'));
+  const mixedRecord = { ...f.record, repo: 'Owner/Repo' };
+  atomicJson(f.pending, [mixedRecord]);
+
+  // 1. Completed attempt with mixed-case repo vs lowercase/.git repo and #N PR stays landed and preserves 'Owner/Repo'.
+  delete f.report.certificate;
+  f.report.pr = '#901';
+  f.report.repo = 'owner/repo.git';
+  f.report.prReport = { repo: 'https://github.com/owner/repo.git', pr: '901', head: f.head, issue: f.issue };
+  f.publish();
+  f.expected.shipCertificate = `mono-ship green certificate\nShip: green\nIssue(s): ${f.issue}\nHead SHA: ${f.head}\nPR: https://github.com/owner/repo/pull/901`;
+  f.save();
+  assert.deepEqual(
+    state.landedShip(f.root, f.entry, 'Owner/Repo', config),
+    { repo: 'Owner/Repo', pr: 901, head: f.head, branch: 'main' },
+  );
+  assert.equal(state.attemptState(f.root, f.entry, config).state, 'landed');
+
+  // 2. 0.80.0 attempt with PR URL in report.pr (without or with certificate) stays landed.
+  delete f.report.repo;
+  delete f.report.prReport;
+  f.report.pr = 'https://github.com/owner/repo/pull/901';
+  f.publish();
+  delete f.expected.shipCertificate;
+  f.expected.ship = { issue: f.issue, head: f.head, pr: 'https://github.com/Owner/Repo/pull/901' };
+  f.save();
+  assert.deepEqual(
+    state.landedShip(f.root, f.entry, 'Owner/Repo', config),
+    { repo: 'Owner/Repo', pr: 901, head: f.head, branch: 'main' },
+  );
+  assert.equal(state.attemptState(f.root, f.entry, config).state, 'landed');
+
+  f.report.certificate = `mono-ship green certificate\nShip: green\nIssue(s): ${f.issue}\nHead SHA: ${f.head}\nPR: #901`;
+  f.publish();
+  assert.equal(state.attemptState(f.root, f.entry, config).state, 'landed');
+
+  // 3. Foreign repo or foreign PR specified as PR URL is rejected (attempt stays active).
+  delete f.report.certificate;
+  f.report.pr = 'https://github.com/other/repo/pull/901';
+  f.publish();
+  assert.throws(() => state.landedShip(f.root, f.entry, 'Owner/Repo', config), /repository mismatch/);
+  assert.equal(state.attemptState(f.root, f.entry, config).state, 'active');
+
+  f.report.pr = 'https://github.com/owner/repo/pull/999';
+  f.publish();
+  assert.throws(() => state.landedShip(f.root, f.entry, 'Owner/Repo', config), /PR number mismatch/);
+  assert.equal(state.attemptState(f.root, f.entry, config).state, 'active');
+});

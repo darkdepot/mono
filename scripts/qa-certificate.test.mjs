@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { QA_MARKER, qaCaptureBindingsFile, qaLists, validateQaCertificate } from './qa-certificate.mjs';
+import { normalizeShipBinding, shipBinding, validateShipCertificate } from './ship-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
 
@@ -1131,4 +1132,115 @@ test('MONO-529 review 2: a remark without bug fields is matched by its certifica
   assert.deepEqual(run(legacy), []);
   assert.deepEqual(run({ ...legacy, id: `V-${f.head.slice(0, 12)}-p1-R1` }).map(row => row.bug), ['R1']);
   assert.deepEqual(run({ ...legacy, item: 'L05' }).map(row => row.bug), ['R1'], 'another item is another finding');
+});
+
+test('MONO-1132 ship mode accepts canonical Ship binding without legacy certificate and rejects foreign repo/PR/prReport mismatch', t => {
+  const { cert, expected, check } = fixture(t);
+  const { shipCertificate: _omitted, ...withoutCert } = expected;
+  const goodShip = { issue: expected.issue, head: expected.head, pr: 42, repo: 'acme/app' };
+  const matchingPrReport = { repo: 'acme/app', pr: 42, head: expected.head, issue: expected.issue };
+  assert.equal(check(cert, { ...withoutCert, ship: goodShip }).verdict, 'passed');
+  assert.equal(check(cert, { ...withoutCert, pr: 42, repo: 'acme/app', prReport: matchingPrReport }).verdict, 'passed');
+  assert.equal(validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: goodShip, requireShip: true }).verdict, 'passed');
+  // Mismatched prReport.pr or prReport.repo rejected.
+  assert.throws(() => check(cert, { ...withoutCert, pr: 42, repo: 'acme/app', prReport: { ...matchingPrReport, pr: 99 } }), /PR number mismatch/);
+  assert.throws(() => check(cert, { ...withoutCert, pr: 42, repo: 'acme/app', prReport: { ...matchingPrReport, repo: 'other/repo' } }), /repository mismatch/);
+  // Mismatched head or issue rejected.
+  assert.throws(() => check(cert, { ...withoutCert, shipReport: { issue: expected.issue, head: 'f'.repeat(40), pr: 42 } }), /head mismatch/);
+  assert.throws(() => check(cert, { ...withoutCert, shipReport: { issue: 'EXAMPLE-99', head: expected.head, pr: 42 } }), /issue mismatch/);
+  // Foreign incoming repo or PR never overwrites saved binding.
+  assert.throws(() => validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: { ...goodShip, pr: 99 }, requireShip: true }), /PR number mismatch/);
+  assert.throws(() => validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: { ...goodShip, repo: 'other/repo' }, requireShip: true }), /repository mismatch/);
+  assert.throws(() => check(cert, withoutCert), /ship certificate/);
+});
+
+test('MONO-1132 round 2: shipBinding normalizes repo case/.git/URLs, parses PR number/#N/URL with repo check, and preserves original spelling', t => {
+  const { cert, expected, check } = fixture(t);
+  const { shipCertificate: _omitted, ...withoutCert } = expected;
+  const issue = expected.issue, head = expected.head;
+
+  // Repo normalization: case-insensitive, trailing .git, GitHub HTTPS/SSH URLs, preserving original spelling in returned binding.
+  for (const variant of [
+    'acme/app',
+    'ACME/App',
+    'acme/app.git',
+    'ACME/App.git',
+    'https://github.com/acme/app',
+    'https://github.com/ACME/App.git',
+    'https://github.com/acme/app.git/',
+    'git@github.com:acme/app.git',
+    'ssh://git@github.com/ACME/App.git',
+  ]) {
+    const bound = shipBinding({ issue, head, pr: 42, repo: variant }, 'ACME/App');
+    assert.deepEqual(bound, { repo: 'ACME/App', pr: 42, head }, `repo variant ${variant}`);
+  }
+  assert.equal(shipBinding({ issue, head, pr: 42, repo: 'ACME/App' }).repo, 'ACME/App', 'preserves original spelling without expected repo');
+  assert.equal(shipBinding({ issue, head, pr: 'https://github.com/acme/app/pull/42', repo: 'ACME/App' }).repo, 'ACME/App', 'explicit repo spelling wins over URL spelling');
+  assert.equal(shipBinding({ issue, head, pr: 'https://github.com/ACME/App/pull/42' }).repo, 'ACME/App', 'URL repo spelling preserved');
+
+  // PR normalization: number, numeric string, #N, PR URL, object; URL repo participates in repo verification.
+  for (const prVal of [
+    42,
+    '42',
+    '#42',
+    'https://github.com/acme/app/pull/42',
+    'https://github.com/ACME/App/pull/42/',
+    { number: '#42', url: 'https://github.com/acme/app/pull/42' },
+  ]) {
+    const bound = normalizeShipBinding({ issue, head, pr: prVal }, { issue, head, repo: 'ACME/App', pr: '#42' });
+    assert.deepEqual(bound, { issue, head, pr: 42, repo: 'ACME/App' }, `pr variant ${JSON.stringify(prVal)}`);
+  }
+
+  // Legacy certificate with lowercase URL matches mixed-case expected repo and URL in report.pr, preserving original spelling.
+  const legacyCert = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/acme/app/pull/42`;
+  assert.deepEqual(
+    validateShipCertificate({ issue, head, certificate: legacyCert }, 'ACME/App'),
+    { repo: 'ACME/App', pr: 42, head },
+  );
+  assert.deepEqual(
+    shipBinding({ issue, head, certificate: legacyCert, pr: 'https://github.com/Acme/App/pull/42' }, 'ACME/App.git'),
+    { repo: 'ACME/App', pr: 42, head },
+  );
+
+  // QA certificate accepts mixed-case / .git / GitHub URL / PR URL between saved expectations and incoming binding.
+  assert.equal(
+    validateQaCertificate(
+      { certificate: QA_MARKER + '\n' + JSON.stringify(cert) },
+      { ...withoutCert, ship: { issue, head, pr: 'https://github.com/acme/app/pull/42' } },
+      { ship: { issue, head, pr: '#42', repo: 'https://github.com/ACME/App.git' }, requireShip: true },
+    ).verdict,
+    'passed',
+  );
+  assert.equal(
+    validateQaCertificate(
+      { certificate: QA_MARKER + '\n' + JSON.stringify(cert) },
+      { ...withoutCert, shipCertificate: legacyCert },
+      { ship: { issue, head, pr: 42, repo: 'ACME/App' }, requireShip: true },
+    ).verdict,
+    'passed',
+  );
+
+  // Foreign repo and foreign PR are still rejected, including when specified via PR URL or GitHub repo URL.
+  assert.throws(() => shipBinding({ issue, head, pr: 'https://github.com/other/app/pull/42' }, 'ACME/App'), /repository mismatch/);
+  assert.throws(() => shipBinding({ issue, head, pr: 42, repo: 'https://github.com/other/app.git' }, 'ACME/App'), /repository mismatch/);
+  assert.throws(() => shipBinding({ issue, head, certificate: legacyCert, pr: 'https://github.com/other/app/pull/42' }, 'ACME/App'), /repository mismatch/);
+  assert.throws(() => shipBinding({ issue, head, pr: 42, prReport: { url: 'https://github.com/other/app/pull/42' } }, 'ACME/App'), /repository mismatch/);
+  assert.throws(() => normalizeShipBinding({ issue, head, pr: 'https://github.com/acme/app/pull/99' }, { issue, head, repo: 'ACME/App', pr: 42 }), /PR number mismatch/);
+  assert.throws(() => normalizeShipBinding({ issue, head, pr: '#99', repo: 'ACME/App' }, { issue, head, pr: 'https://github.com/acme/app/pull/42' }), /PR number mismatch/);
+  assert.throws(() => normalizeShipBinding({ issue, head, pr: 42, repo: 'ACME/App' }, { issue, head, pr: 'https://github.com/other/app/pull/42' }), /repository mismatch/);
+  assert.throws(() => validateQaCertificate(
+    { certificate: QA_MARKER + '\n' + JSON.stringify(cert) },
+    { ...withoutCert, ship: { issue, head, pr: 42, repo: 'ACME/App' } },
+    { ship: { issue, head, pr: 'https://github.com/other/app/pull/42' }, requireShip: true },
+  ), /repository mismatch/);
+  assert.throws(() => validateQaCertificate(
+    { certificate: QA_MARKER + '\n' + JSON.stringify(cert) },
+    { ...withoutCert, ship: { issue, head, pr: 'https://github.com/acme/app/pull/99' } },
+    { ship: { issue, head, pr: 42, repo: 'ACME/App' }, requireShip: true },
+  ), /PR number mismatch/);
+  assert.throws(() => validateQaCertificate(
+    { certificate: QA_MARKER + '\n' + JSON.stringify(cert) },
+    { ...withoutCert, ship: { issue, head, pr: 'https://github.com/other/app/pull/42' } },
+    { ship: { issue, head, pr: 42, repo: 'ACME/App' }, requireShip: true },
+  ), /repository mismatch/);
 });

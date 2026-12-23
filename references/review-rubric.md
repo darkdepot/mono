@@ -12,7 +12,7 @@ Use this rubric from `mono:review` to inspect Linear Project, PRD, Tech Spec, an
 - Package record (current Project comment version, or its draft in pre-write `handoff`), when expected; its `U` units and Issues carry failure modes, validation, rollout and rollback where a Tech Spec would.
 - Fresh Issue(s), when expected.
 - Discovery and review context when available.
-- Preflight certificate when running `pre-ship` and one exists.
+- Passing review receipt / preflight result when running `pre-ship` and one exists.
 - Project config for language, team, and configured workflows.
 - Execution quality expectations from `references/execution-quality.md`.
 
@@ -30,7 +30,7 @@ Apply conditionally:
 - Product: problem, operator, workflow, and acceptance are clear enough.
 - Design: UI/product-surface flows, states, and edge cases are represented.
 - Security/data: auth, permissions, privacy, migration, production data, or public API risks exist.
-- Ship: preflight certificate, pre-ship review, documentation-before-green, PR mapping, and green certificate state are coherent.
+- Ship: review receipt, documentation-before-green, PR mapping, and PR-based Ship state are coherent.
 - Architecture: deep/risky work has a real seam or stable interface and avoids shallow pass-through abstractions.
 
 ## Checks
@@ -79,13 +79,13 @@ Issue:
 
 Pre-ship:
 
-- Preflight certificate is consumed when present, or missing local readiness is called out.
+- Review receipt / preflight result is consumed when present, or missing local readiness is called out.
 - Branch or PR scope still matches Linear artifacts.
 - Bug/perf PRs report original symptom or baseline, fix proof, and regression proof or documented test-seam gap.
 - Material drift is synced or explicitly accepted.
 - Review feedback and unresolved decisions are represented.
-- Documentation workflow ran before the final green certificate when configured.
-- Green certificate records the reviewed head SHA and next `mono:deploy`.
+- Documentation workflow ran before green Ship when configured.
+- PR-based Ship report (`ship-pr.mjs report`) records the reviewed head SHA and next `mono:deploy`.
 
 Repair classification:
 
@@ -103,14 +103,7 @@ Repair classification:
 - Ambiguity or risk growth is class 3. A mixed or unanchored diff cannot receive
   a lower advisory classification.
 
-Single-Issue handoff, any risk including tiny: both reviewers, one full round;
-wording fixes without a new round; blocking P0/P1 substance fixes rechecked only
-by their finder on that finding (round 2). Reject a blocker only with source refutation,
-never “it was so before”. Multiple Issues keep up to two rounds (counted by
-`scripts/orchestrator/rounds.mjs next`; a new text version does not reset the
-count; after round 2 the stage lead decides and records the reason and
-disagreement, escalating owner-list disputes to the owner) and tiny advisory
-with reason. Check every needed Spec decision is in U; do not duplicate it in the Issue.
+Pre-write `mono:review handoff` and Second Voice are opt-in at every risk and task count (including single-Issue handoff). When invoked, wording fixes need no new round, and a blocker is rejected only with source refutation, never “it was so before”. Optional round tracking via `scripts/orchestrator/rounds.mjs` is not a write gate; after round 2 the stage lead decides and records the reason and disagreement, escalating owner-list disputes to the owner. Check every needed Spec decision is in U; do not duplicate it in the Issue.
 
 ## Code Review Rubric
 
