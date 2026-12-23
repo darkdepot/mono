@@ -3788,11 +3788,21 @@ const profileEntryLocation = dir => {
   return path.join(resolvedLocation(path.dirname(resolved)), path.basename(resolved));
 };
 
+const isRegularFile = file => {
+  try { return Boolean(fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()); }
+  catch { return false; }
+};
+
+const isRealDirectory = dir => {
+  try { return Boolean(fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()); }
+  catch { return false; }
+};
+
 // Removes legacy Mono-generated `# mono-workbench-u3:` PreToolUse and `PreCompact` entries
-// from Claude profile settings.json files (`~/.claude*`, with byte-exact backup and
-// concurrent-write retry), and neutralizes exact released copies of `defer-auto-compaction.sh`
+// ONLY from direct home Claude profiles (`~/.claude` and `~/.claude-*`, with byte-exact backup
+// and concurrent-write retry), and neutralizes exact released copies of `defer-auto-compaction.sh`
 // under orchestrator roots (`~/.mono-agent-workflow/orchestrator/*/hooks/`) without modifying
-// product repositories.
+// product repositories or custom profiles outside `~/.claude*`.
 export function cleanupLegacyClaudeU3Hooks({
   home = os.homedir(),
   profileDirs = [],
@@ -3801,20 +3811,33 @@ export function cleanupLegacyClaudeU3Hooks({
   excludePlaces = [],
   exclude = null,
 } = {}) {
+  const canonicalHome = home ? resolvedLocation(path.resolve(home)) : null;
   const excludedSet = new Set(excludePlaces.filter(Boolean).map(profileEntryLocation));
   const isExcluded = dir => excludedSet.has(profileEntryLocation(dir)) || Boolean(exclude?.(dir));
+  const isDirectHomeClaudeProfile = dir => {
+    if (!canonicalHome || !dir || typeof dir !== 'string') return false;
+    const resolved = path.resolve(dir);
+    const parent = resolvedLocation(path.dirname(resolved));
+    const name = path.basename(resolved);
+    if (parent !== canonicalHome) return false;
+    if (name !== '.claude' && !name.startsWith('.claude-')) return false;
+    return isRealDirectory(resolved);
+  };
   const settingsTargets = [];
   const seenSettings = new Set();
   const addSettingsFile = file => {
     if (!file || typeof file !== 'string') return;
     const resolved = path.resolve(file);
+    // Only regular files enter deduplication so a symlink never shadows its regular target
+    // and symlinks themselves are never modified.
+    if (!isRegularFile(resolved)) return;
     const key = resolvedLocation(resolved);
     if (seenSettings.has(key)) return;
     seenSettings.add(key);
     settingsTargets.push(resolved);
   };
   const addProfileDir = dir => {
-    if (!dir || typeof dir !== 'string') return;
+    if (!isDirectHomeClaudeProfile(dir)) return;
     const resolved = path.resolve(dir);
     if (isExcluded(resolved)) return;
     addSettingsFile(path.join(resolved, 'settings.json'));
@@ -3849,6 +3872,7 @@ export function cleanupLegacyClaudeU3Hooks({
   const addOrchRoot = dir => {
     if (!dir || typeof dir !== 'string') return;
     const hookFile = path.join(path.resolve(dir), 'hooks/defer-auto-compaction.sh');
+    if (!isRegularFile(hookFile)) return;
     const key = resolvedLocation(hookFile);
     if (seenHooks.has(key)) return;
     seenHooks.add(key);
@@ -3884,14 +3908,8 @@ export async function installPack(input, overrides = {}) {
   const outcomeResult = await installMultiPlace(input, overrides);
   if (!input?.checkAdmission && outcomeResult.outcome === 'installed') {
     const home = input?.home ?? input?.env?.HOME ?? os.homedir();
-    const claudeDirs = [
-      ...(outcomeResult.places ?? []).filter(p => p.kind === 'claude').map(p => p.place),
-      ...(input?.profiles ?? []),
-      ...(input?.env?.CLAUDE_CONFIG_DIR ? [input.env.CLAUDE_CONFIG_DIR] : []),
-    ];
     const u3Cleanup = cleanupLegacyClaudeU3Hooks({
       home,
-      profileDirs: claudeDirs,
       orchestratorRoots: input?.root ? [input.root] : [],
       productsRoot: input?.productsRoot ?? null,
       excludePlaces: [...(outcomeResult.removedPlaces ?? []), ...(input?.removePlaces ?? [])],
