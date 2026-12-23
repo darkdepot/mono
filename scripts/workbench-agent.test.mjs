@@ -11,6 +11,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   atomicJson,
+  canonical,
   createLockFileAtomically,
   currentBootUuid,
   hasOpenDescriptors,
@@ -40,10 +41,15 @@ import {
   updateOperation,
 } from './workbench-operation.mjs';
 import {
+  AGENT_COMMAND_TIMEOUT_S,
   AGENT_MAX_BOOTOUT_ATTEMPTS,
   AGENT_MAX_FAILURES,
   AGENT_THROTTLE_INTERVAL_S,
+  INSTALLER_NO_PROGRESS_TIMEOUT_S,
+  INSTALLER_STEP_LIMITS_S,
+  INSTALLER_STEP_WARN_TIMEOUT_S,
   agentLabelFor,
+  agentLogPath,
   agentOpDir,
   agentOutcomePath,
   buildAgentEnv,
@@ -64,6 +70,7 @@ import {
   verifyAgentBundleIntegrity,
   verifyAgentReadyMark,
   writeAgentPulse,
+  writeInstallerHeartbeat,
 } from './workbench-agent.mjs';
 import { evaluateBoundary } from './workbench-boundary.mjs';
 import {
@@ -182,11 +189,13 @@ function makeFakeInstallEnv(t, prefix = 'mono-t5-') {
 import fs from 'node:fs';
 import path from 'node:path';
 import { cloneTree } from ${JSON.stringify(cloneTreeUrl)};
-const tmp=process.env.PACK_E2E,args=process.argv.slice(2),tool=path.basename(process.argv[1]);
+const tmp=process.env.PACK_E2E||path.dirname(process.env.HOME),args=process.argv.slice(2),tool=path.basename(process.argv[1]);
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8')),write=(p,v)=>{fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,JSON.stringify(v))};
-const profile=tool==='claude'?process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'):process.env.CODEX_HOME;
+const profile=tool==='claude'?process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'):(process.env.CODEX_HOME||path.join(process.env.HOME,'.codex'));
 const releases=read(path.join(tmp,'releases.json')),fault=read(path.join(tmp,'fault.json'));
 const installed=()=>{if(tool==='claude')return read(path.join(profile,'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].installPath; const v=/ref = "([^"]+)"/.exec(fs.readFileSync(path.join(profile,'config.toml'),'utf8'))[1];return path.join(profile,'plugins/cache/mono-marketplace/mono',releases[v].version)};
+if(tool==='claude'&&args.includes('auth')&&args.includes('status')){console.log(JSON.stringify({loggedIn:true}));process.exit(0)}
+if(tool==='codex'&&args[0]==='login'&&args[1]==='status'){console.log('Logged in');process.exit(0)}
 if(args[0]==='-p'&&tool==='claude'){console.log(JSON.stringify({type:'system',subtype:'init',plugins:[{name:'mono',path:installed(),source:'mono@mono-marketplace'}],skills:['mono:ship']}));console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'OK'}));process.exit(0)}
 if(args[0]==='exec'){console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({skill:'mono:ship',path:path.join(installed(),'skills/ship/SKILL.md')})}}));process.exit(0)}
 if(tool==='claude'){
@@ -669,14 +678,31 @@ test('T5.4: Probes 4, 5, 7, 10, 11, 12, 18 — Agent recovery modes, pulse watch
   });
   assert.equal(noClockRes.mode, 'monitor', 'unreadable U2 clock must never trigger step timeout');
 
-  // At 225 s active time (>= 120 s limit), agent kills hung installer group and runs rollback child!
+  // At 225 s active time (> 120 s step limit, < 30 min no-progress stall threshold):
+  // live installer is NOT killed — watchdog writes warning to operation log & stderr and keeps monitoring.
   let killedInstGroup = null;
+  const stepWarnings = [];
+  const slowRes = await runAgentRecoveryStep({
+    root, opId: op2.id, pubNumber: 2, opDir: staged2.opDir, bundleSha256: staged2.bundleSha256,
+    readClock: () => makeClock(225),
+    isLockTreeDead: () => false,
+    warnFn: msg => stepWarnings.push(msg),
+    killGroupFn: rec => { killedInstGroup = rec.processGroup; return { killed: true }; },
+  });
+  assert.equal(slowRes.mode, 'monitor', 'slow live installer step must warn, never kill');
+  assert.equal(slowRes.stepOverdue, true);
+  assert.equal(killedInstGroup, null);
+  assert.equal(stepWarnings.length, 1);
+  assert.match(fs.readFileSync(agentLogPath(root, op2.id), 'utf8'), /предупреждение: шаг установщика/u);
+
+  // At 1905 s active time (>= 30 min with zero progress), agent kills hung installer group and runs rollback child!
   let spawnedEnv = null;
   let transferredLockDuringChild = null;
   const rbRes = await runAgentRecoveryStep({
     root, opId: op2.id, pubNumber: 2, opDir: staged2.opDir, bundleSha256: staged2.bundleSha256,
-    readClock: () => makeClock(225),
+    readClock: () => makeClock(1905),
     isLockTreeDead: () => false,
+    warnFn: msg => stepWarnings.push(msg),
     killGroupFn: rec => { killedInstGroup = rec.processGroup; return { killed: true }; },
     spawnRollbackChild: async ({ installLock, agentHolder, returnLockId, env, transferToChild }) => {
       spawnedEnv = env;
@@ -1143,16 +1169,16 @@ test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDead
     assert.ok(item.stepDeadline, 'stepDeadline must be set during inspect/entries');
     assert.notEqual(item.stepDeadline.step, 'pause', 'inspect/entries must NEVER inherit pause stepDeadline');
     if (item.kind === 'codex') {
-      assert.equal(item.stepDeadline.limitSeconds, 300, 'codex plugin list must have 300 s stepDeadline, never 5 s');
+      assert.equal(item.stepDeadline.limitSeconds, INSTALLER_STEP_LIMITS_S.inspectCodex, 'codex plugin list must use shared minute-scale stepDeadline');
     } else {
-      assert.ok(item.stepDeadline.limitSeconds >= 120, 'claude inspect must have >= 120 s stepDeadline');
+      assert.equal(item.stepDeadline.limitSeconds, INSTALLER_STEP_LIMITS_S.inspect, 'claude inspect must use shared minute-scale stepDeadline');
     }
   }
   assert.ok(freshDeadlines.length >= 2, 'fresh() must run for verified places on repeat install');
   for (const item of freshDeadlines) {
     assert.ok(item.stepDeadline, 'stepDeadline must be set during fresh()');
     assert.match(item.stepDeadline.step, /^fresh:/u, 'fresh() must NOT inherit pause stepDeadline');
-    assert.equal(item.stepDeadline.limitSeconds, 120, 'fresh() must have 120 s stepDeadline, never 5 s');
+    assert.equal(item.stepDeadline.limitSeconds, INSTALLER_STEP_LIMITS_S.fresh, 'fresh() must use shared minute-scale stepDeadline');
   }
 
   // r3 #4a: child-still-live -> agent MUST NEVER unlink the still-live child's pack-install.lock
@@ -1816,4 +1842,323 @@ test('MONO-1060: collectPublicationAdoptions skips re-reading unchanged closed-c
   const done = runCollect(112);
   assert.equal(done.collected, true);
   assert.equal(cache.size, 0, 'publication cache entries must be pruned once collection closes');
+});
+
+test('MONO-1131: slow pointer step warns without killing live installer, heartbeat/op-update resets 30-min stall window, dead installer recovers immediately via real rollback CLI', async t => {
+  // 1. Shared minute-scale step limits and 30-minute awake no-progress threshold.
+  assert.equal(INSTALLER_STEP_WARN_TIMEOUT_S, 600);
+  assert.equal(AGENT_COMMAND_TIMEOUT_S, 600n);
+  assert.equal(INSTALLER_NO_PROGRESS_TIMEOUT_S, 1800n);
+  for (const [key, limit] of Object.entries(INSTALLER_STEP_LIMITS_S)) {
+    assert.ok(limit >= 600, `step limit ${key} must be at least 10 minutes, got ${limit}`);
+  }
+
+  const f = makeFakeInstallEnv(t, 'mono-1131-watchdog-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  const pub1 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pub1.version, '1.1.0');
+
+  // 2. Slow `pointer` step (> 10 s and > 10 min on fake U2 clock):
+  //    NEVER kills a live installer; writes deduplicated warning to operation log AND stderr.
+  const opSlow = createOperation(f.root, {
+    id: 'op-1131-slow-pointer', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: 2, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999131, procStart: 'Wed Dec 23 16:00:00 2026', processGroup: 999131 },
+  }).operation;
+  updateOperation(f.root, opSlow.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+    d.stepDeadline = { step: 'pointer', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.pointer };
+    d.lastProgressClock = makeClock(100);
+  });
+  const stagedSlow = stageAgentBundle({ root: f.root, opId: opSlow.id, sourcePackRoot: REPO_ROOT });
+
+  let killCalls = 0;
+  const stderrChunks = [];
+  const origStderrWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => {
+    stderrChunks.push(String(chunk));
+    return true;
+  };
+  t.after(() => { process.stderr.write = origStderrWrite; });
+
+  // At 35 s into `pointer` (well past the old 10 s limit): quiet monitor, no warning, no kill.
+  const at35s = await runAgentRecoveryStep({
+    root: f.root, opId: opSlow.id, pubNumber: 2, opDir: stagedSlow.opDir, bundleSha256: stagedSlow.bundleSha256,
+    readClock: () => makeClock(135),
+    isLockTreeDead: () => false,
+    killGroupFn: () => { killCalls++; return { killed: true }; },
+  });
+  assert.equal(at35s.mode, 'monitor');
+  assert.equal(at35s.stepOverdue, undefined);
+  assert.equal(killCalls, 0);
+  assert.equal(stderrChunks.length, 0);
+
+  // At 605 s (> 10 min step limit, < 30 min stall limit): STILL NOT killed, warning written to operation log & stderr!
+  const at605s = await runAgentRecoveryStep({
+    root: f.root, opId: opSlow.id, pubNumber: 2, opDir: stagedSlow.opDir, bundleSha256: stagedSlow.bundleSha256,
+    readClock: () => makeClock(705),
+    isLockTreeDead: () => false,
+    killGroupFn: () => { killCalls++; return { killed: true }; },
+  });
+  assert.equal(at605s.mode, 'monitor');
+  assert.equal(at605s.stepOverdue, true);
+  assert.equal(at605s.step, 'pointer');
+  assert.equal(killCalls, 0, 'slow pointer step must NEVER kill a live installer');
+  const opLogAfterWarn = fs.readFileSync(agentLogPath(f.root, opSlow.id), 'utf8');
+  assert.match(opLogAfterWarn, /предупреждение: шаг установщика pointer/u);
+  assert.equal(stderrChunks.length, 1, 'warning must be written to stderr');
+  assert.match(stderrChunks[0], /предупреждение: шаг установщика pointer/u);
+
+  // Repeat tick on same slow step does not spam duplicate warnings.
+  const at620s = await runAgentRecoveryStep({
+    root: f.root, opId: opSlow.id, pubNumber: 2, opDir: stagedSlow.opDir, bundleSha256: stagedSlow.bundleSha256,
+    readClock: () => makeClock(720),
+    isLockTreeDead: () => false,
+    killGroupFn: () => { killCalls++; return { killed: true }; },
+  });
+  assert.equal(at620s.mode, 'monitor');
+  assert.equal(at620s.stepOverdue, true);
+  assert.equal(killCalls, 0);
+  assert.equal(stderrChunks.length, 1, 'warning must be deduplicated across polling ticks');
+
+  // Heartbeat progress at t=1500 resets the 30-min stall window: at t=2500 (40 min after pointer start,
+  // but only 1000 s after heartbeat), live installer is STILL not killed.
+  writeInstallerHeartbeat(stagedSlow.opDir, {
+    opId: opSlow.id,
+    pid: 999131,
+    procStart: 'Wed Dec 23 16:00:00 2026',
+    step: 'pointer',
+    readClock: () => makeClock(1500),
+  });
+  const afterHb = await runAgentRecoveryStep({
+    root: f.root, opId: opSlow.id, pubNumber: 2, opDir: stagedSlow.opDir, bundleSha256: stagedSlow.bundleSha256,
+    readClock: () => makeClock(2500),
+    isLockTreeDead: () => false,
+    killGroupFn: () => { killCalls++; return { killed: true }; },
+  });
+  assert.equal(afterHb.mode, 'monitor', 'heartbeat must keep live installer alive past 30 min from step start');
+  assert.equal(killCalls, 0);
+
+  // Operation record update at t=2600 also counts as progress and extends the 30-min stall window to t=4400.
+  updateOperation(f.root, opSlow.id, d => {
+    d.phase = 'pointer';
+    d.lastProgressClock = makeClock(2600);
+    d.lastProgressAt = '2026-12-23T16:43:20.000Z';
+  });
+  const afterOpUpdate = await runAgentRecoveryStep({
+    root: f.root, opId: opSlow.id, pubNumber: 2, opDir: stagedSlow.opDir, bundleSha256: stagedSlow.bundleSha256,
+    readClock: () => makeClock(3500),
+    isLockTreeDead: () => false,
+    killGroupFn: () => { killCalls++; return { killed: true }; },
+  });
+  assert.equal(afterOpUpdate.mode, 'monitor', 'operation record update must reset 30-min no-progress window');
+  assert.equal(killCalls, 0);
+
+  // After >= 30 min (1805 s) of awake time with zero progress since t=2600, recovery triggers.
+  let stalledRollbackSpawned = false;
+  const afterStall = await runAgentRecoveryStep({
+    root: f.root, opId: opSlow.id, pubNumber: 2, opDir: stagedSlow.opDir, bundleSha256: stagedSlow.bundleSha256,
+    readClock: () => makeClock(4405),
+    isLockTreeDead: () => false,
+    killGroupFn: () => { killCalls++; return { killed: true }; },
+    spawnRollbackChild: async ({ installLock, agentHolder, returnLockId, transferToChild }) => {
+      stalledRollbackSpawned = true;
+      const ch = { pid: 77791, procStart: 'T91', processGroup: 77791, lockId: 'ch-stall-1', operationId: opSlow.id };
+      transferToChild(ch);
+      closeOperation(f.root, opSlow.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+      transferLock(installLock, { expectedLockId: ch.lockId, targetHolder: { ...agentHolder, lockId: returnLockId } });
+      return { outcome: 'rolled-back', code: 0, childHolder: ch };
+    },
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  });
+  assert.equal(killCalls, 1, '30 min without progress must kill stalled installer group');
+  assert.equal(stalledRollbackSpawned, true);
+  assert.equal(afterStall.mode, 'cleanup');
+  assert.equal(afterStall.outcome, 'rolled-back');
+  assert.equal(afterStall.exitCode, 0);
+  const archivedSlow = readOperationById(f.root, opSlow.id);
+  assert.equal(archivedSlow?.rollbackOrigin?.step, 'pointer', 'stall rollback must preserve original triggering step');
+  assert.equal(archivedSlow?.rollbackOrigin?.stepLimitSeconds, INSTALLER_STEP_LIMITS_S.pointer);
+  assert.match(archivedSlow?.rollbackOrigin?.reason ?? '', /нет прогресса установщика/u);
+  assert.equal(archivedSlow?.rollbackIntent?.originalStep, 'pointer');
+  assert.equal(archivedSlow?.rollbackIntent?.originalReason, archivedSlow?.rollbackOrigin?.reason);
+
+  // Restore stderr before running the real rollback child subprocess test.
+  process.stderr.write = origStderrWrite;
+
+  // 3. Dead installer STILL recovers immediately (at 5 s, without waiting 30 min) via REAL rollback child CLI,
+  //    even when workbench/updates/requests already exists (code-13 trigger) AND progress.phase is still 'install'
+  //    with a GitHub remote configured (which would fail forward withPackAdmission under scrubbed buildAgentEnv)!
+  fs.mkdirSync(path.join(f.root, 'workbench/updates/requests'), { recursive: true });
+  execFileSync('git', ['-C', f.repo, 'remote', 'add', 'origin', 'https://github.com/darkdepot/mono.git'], { env: f.env, stdio: 'ignore' });
+  t.after(() => { try { execFileSync('git', ['-C', f.repo, 'remote', 'remove', 'origin'], { env: f.env, stdio: 'ignore' }); } catch {} });
+  const mkPins = dir => ['settings.json', 'plugins/known_marketplaces.json'].map(name => {
+    const file = path.join(dir, name);
+    const doc = fs.existsSync(file) ? readJson(file) : {};
+    const isSettings = name === 'settings.json';
+    const cont = isSettings ? (doc.extraKnownMarketplaces ?? {}) : doc;
+    return {
+      file, exists: fs.existsSync(file), settings: isSettings,
+      hadContainer: isSettings && Object.hasOwn(doc, 'extraKnownMarketplaces'),
+      hadEntry: Object.hasOwn(cont, 'mono-marketplace'),
+      entry: cont['mono-marketplace'] ?? null,
+    };
+  });
+  const basePlaces = [
+    { kind: 'claude', place: f.claude, existed: true, profileRecords: mkPins(f.claude), previous: { tag: 'v1.1.0', version: '1.1.0', sha: f.releases['v1.1.0'].sha, folders: [path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+    { kind: 'claude', place: f.depot, existed: true, profileRecords: mkPins(f.depot), previous: { tag: 'v1.1.0', version: '1.1.0', sha: f.releases['v1.1.0'].sha, folders: [path.join(f.depot, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+    { kind: 'codex', place: f.codex, existed: true, previous: { tag: 'v1.1.0', version: '1.1.0', sha: f.releases['v1.1.0'].sha, folders: [path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+  ];
+  atomicJson(path.join(f.root, 'landing/install/v1.2.0.json'), {
+    tag: 'v1.2.0', sha: f.releases['v1.2.0'].sha, version: '1.2.0', createdAt: new Date().toISOString(),
+    snapshot: path.join(f.root, 'control.json.pre-update-1.2.0'),
+    places: basePlaces,
+  });
+  atomicJson(path.join(f.root, 'control.json.pre-update-1.2.0'), { state: 'idle' });
+  const readyPrevRaw = fs.readFileSync(path.join(f.root, 'workbench/ready.json'), 'utf8');
+  atomicJson(path.join(f.root, 'landing/install/v1.2.0.progress.json'), {
+    phase: 'install', intents: [], pauseActive: false,
+    workbench: {
+      productRoot: f.product, rolesOnly: false, codex: f.codex,
+      previous: readyPrevRaw,
+      active: JSON.parse(readyPrevRaw),
+      created: [],
+      places: basePlaces,
+    },
+  });
+  const opDead = createOperation(f.root, {
+    id: 'op-1131-dead-real-rb', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999132, procStart: 'Wed Dec 23 16:05:00 2026', processGroup: 999132 },
+  }).operation;
+  updateOperation(f.root, opDead.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+    d.stepDeadline = { step: 'pointer', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.pointer };
+  });
+  const stagedDead = stageAgentBundle({
+    root: f.root,
+    opId: opDead.id,
+    sourcePackRoot: REPO_ROOT,
+    context: {
+      root: f.root,
+      productsRoot: path.dirname(f.root),
+      repo: f.repo,
+      config: f.config,
+      profiles: [{ name: 'claude', dir: f.claude }, { name: 'claude-depot', dir: f.depot }],
+      codexHome: f.codex,
+      binDirs: [f.binDir],
+      tag: 'v1.2.0',
+      home: f.home,
+    },
+  });
+
+  // Real defaultSpawnRollbackChild (NOT mocked!) must spawn staged pack-install.mjs --mode rollback,
+  // exit with code 0 (no exit 13 unsettled top-level await), close the operation, and clean up agent!
+  const deadRes = await runAgentRecoveryStep({
+    root: f.root,
+    opId: opDead.id,
+    pubNumber: 2,
+    opDir: stagedDead.opDir,
+    bundleSha256: stagedDead.bundleSha256,
+    label: agentLabelFor(f.root, 2, opDead.id),
+    readClock: () => makeClock(105),
+    isLockTreeDead: () => true,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  });
+  const deadLog = fs.existsSync(agentLogPath(f.root, opDead.id)) ? fs.readFileSync(agentLogPath(f.root, opDead.id), 'utf8') : '<empty>';
+  assert.equal(deadRes.mode, 'cleanup', 'dead installer must recover immediately via real rollback child: ' + JSON.stringify(deadRes) + '\nLOG:\n' + deadLog);
+  assert.equal(deadRes.outcome, 'rolled-back', JSON.stringify(deadRes));
+  assert.equal(deadRes.exitCode, 0);
+  assert.equal(readOperation(f.root), null, 'recovered rollback must archive & remove active operation.json');
+  const archivedDead = readOperationById(f.root, opDead.id);
+  assert.equal(archivedDead?.open, false);
+  assert.equal(archivedDead?.outcome, 'rolled-back');
+  assert.equal(archivedDead?.rollbackOrigin?.step, 'pointer', 'rollback child must NOT overwrite original triggering step');
+  assert.equal(archivedDead?.rollbackOrigin?.reason, 'гибель установщика во время замены');
+  assert.equal(archivedDead?.rollbackOrigin?.stepLimitSeconds, INSTALLER_STEP_LIMITS_S.pointer);
+  assert.equal(archivedDead?.rollbackIntent?.originalStep, 'pointer');
+  assert.equal(archivedDead?.rollbackIntent?.originalReason, 'гибель установщика во время замены');
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.1.0');
+  assert.equal(fs.existsSync(path.join(path.dirname(f.root), 'pack-install.lock')), false, 'pack-install.lock must be released after rollback cleanup');
+
+  // 4. Failed rollback child logs redacted stderr into agent log (never 0 bytes, never leaks secrets)
+  //    AND subsequent recordRollbackIntent / failure updates never overwrite original rollback reason or step!
+  const opFailLog = createOperation(f.root, {
+    id: 'op-1131-rb-log-origin', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999139, procStart: 'Wed Dec 23 16:06:00 2026', processGroup: 999139 },
+  }).operation;
+  updateOperation(f.root, opFailLog.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+    d.stepDeadline = { step: 'pointer', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.pointer };
+  });
+  const stagedFailLog = stageAgentBundle({
+    root: f.root,
+    opId: opFailLog.id,
+    sourcePackRoot: REPO_ROOT,
+    context: {
+      root: f.root,
+      productsRoot: path.dirname(f.root),
+      repo: path.join(f.tmp, 'missing-repo-1131'),
+      config: f.config,
+      profiles: [{ name: 'claude', dir: f.claude }, { name: 'claude-depot', dir: f.depot }],
+      codexHome: f.codex,
+      binDirs: [f.binDir],
+      tag: 'v1.2.0',
+      home: f.home,
+    },
+  });
+  // Overwrite staged pack-install.mjs with a failing stub that emits secrets on stderr and re-seal manifest.
+  const stubInstaller = path.join(stagedFailLog.bundleDir, 'scripts/pack-install.mjs');
+  const leakedGh = 'ghp_Mono1131RollbackSecretToken123456';
+  const leakedAnthropic = 'sk-ant-Mono1131RollbackKey987654321';
+  const stubBody = `process.stderr.write(${JSON.stringify(`mono-1131-rb-child-stderr token=${leakedGh} key=${leakedAnthropic}\n`)});\nprocess.exit(1);\n`;
+  fs.writeFileSync(stubInstaller, stubBody, { mode: 0o600 });
+  const manifestObj = readJson(stagedFailLog.manifestFile);
+  manifestObj.files['scripts/pack-install.mjs'] = crypto.createHash('sha256').update(Buffer.from(stubBody)).digest('hex');
+  manifestObj.bundleSha256 = crypto.createHash('sha256').update(canonical({ files: manifestObj.files, contextSha256: manifestObj.contextSha256 })).digest('hex');
+  atomicJson(stagedFailLog.manifestFile, manifestObj);
+
+  const failStepRes = await runAgentRecoveryStep({
+    root: f.root,
+    opId: opFailLog.id,
+    pubNumber: 2,
+    opDir: stagedFailLog.opDir,
+    bundleSha256: manifestObj.bundleSha256,
+    label: agentLabelFor(f.root, 2, opFailLog.id),
+    readClock: () => makeClock(105),
+    isLockTreeDead: () => true,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  });
+  assert.equal(failStepRes.mode, 'rollback');
+  assert.equal(failStepRes.outcome, 'retry');
+  // Even if a subsequent rollback retry calls recordRollbackIntent with a different reason/step, original origin stays immutable.
+  const afterRetryIntent = recordRollbackIntent(f.root, opFailLog.id, {
+    reason: 'повторный сбой дочернего отката',
+    step: 'inspect:' + f.depot,
+    publicationNumber: 99,
+    attempt: 2,
+  });
+  assert.equal(afterRetryIntent.rollbackOrigin?.step, 'pointer');
+  assert.equal(afterRetryIntent.rollbackOrigin?.reason, 'гибель установщика во время замены');
+  assert.equal(afterRetryIntent.rollbackIntent?.originalStep, 'pointer');
+  assert.equal(afterRetryIntent.rollbackIntent?.originalReason, 'гибель установщика во время замены');
+  assert.equal(afterRetryIntent.rollbackIntent?.reason, 'гибель установщика во время замены');
+  assert.equal(afterRetryIntent.rollbackIntent?.lastFailureReason, 'повторный сбой дочернего отката');
+  assert.equal(afterRetryIntent.rollbackIntent?.lastFailureStep, 'inspect:' + f.depot);
+  const rbChildLog = fs.readFileSync(agentLogPath(f.root, opFailLog.id), 'utf8');
+  assert.match(rbChildLog, /mono-1131-rb-child-stderr/u, 'rollback child stderr must be recorded in operation log');
+  assert.match(rbChildLog, /\[REDACTED\]/u, 'secrets in rollback child stderr must be redacted');
+  assert.equal(rbChildLog.includes(leakedGh), false, 'GitHub token must never leak into operation log');
+  assert.equal(rbChildLog.includes(leakedAnthropic), false, 'Anthropic key must never leak into operation log');
+  // Clean up test lock & open op so fixture teardown stays tidy.
+  fs.rmSync(path.join(path.dirname(f.root), 'pack-install.lock'), { force: true });
+  closeOperation(f.root, opFailLog.id, { outcome: 'rollback-incomplete', exitKind: 'stopped', removeActiveFile: true });
 });

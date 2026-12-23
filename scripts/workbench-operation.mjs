@@ -330,6 +330,7 @@ export function createOperation(root, {
     locksTaken: false,
     startedReplacement: false,
     rollbackIntent: null,
+    rollbackOrigin: null,
     exitKind: null,
     outcome: null,
     readyAt: null,
@@ -432,13 +433,20 @@ export function createOperation(root, {
           draft.installerParent = payload.installerParent ?? null;
           draft.exitKind = null;
           if (!draft.rollbackIntent) {
+            const initialReason = draft.reason ?? 'возврат после гибели операции';
+            const initialStep = draft.stepDeadline?.step ?? draft.phase ?? null;
+            const recordedAt = new Date().toISOString();
             draft.rollbackIntent = {
-              reason: draft.reason ?? 'возврат после гибели операции',
+              reason: initialReason,
+              originalReason: initialReason,
+              originalStep: initialStep,
+              ...(draft.stepDeadline?.limitSeconds !== undefined ? { originalStepLimitSeconds: draft.stepDeadline.limitSeconds } : {}),
               publicationNumber: rbPubNum,
               attempt: 1,
-              recordedAt: new Date().toISOString(),
+              recordedAt,
             };
           }
+          preserveRollbackOrigin(draft);
           draft.phase = 'rollback';
         });
         return {
@@ -569,21 +577,72 @@ export function markOperationCollected(root, opId, options = {}) {
   }, options);
 }
 
+// Freeze original rollback trigger reason and step separately from mutable `reason` / `stepDeadline`,
+// so rollback retries and child steps never erase what originally triggered rollback.
+export function preserveRollbackOrigin(op, {
+  reason = null,
+  step = null,
+  stepLimitSeconds = null,
+  stepElapsedSeconds = null,
+} = {}) {
+  if (!op || typeof op !== 'object') return null;
+  const fallbackStep = step ?? op.stepDeadline?.step ?? op.phase ?? null;
+  const fallbackLimit = stepLimitSeconds ?? op.stepDeadline?.limitSeconds ?? null;
+  if (op.rollbackIntent && typeof op.rollbackIntent === 'object') {
+    if (op.rollbackIntent.originalReason === undefined) {
+      op.rollbackIntent.originalReason = op.rollbackIntent.reason ?? reason ?? op.reason ?? 'сбой установки';
+    }
+    if (op.rollbackIntent.originalStep === undefined) {
+      op.rollbackIntent.originalStep = op.rollbackOrigin?.step ?? fallbackStep;
+    }
+    if (op.rollbackIntent.originalStepLimitSeconds === undefined && fallbackLimit !== null) {
+      op.rollbackIntent.originalStepLimitSeconds = fallbackLimit;
+    }
+    if (op.rollbackIntent.originalStepElapsedSeconds === undefined && stepElapsedSeconds !== null) {
+      op.rollbackIntent.originalStepElapsedSeconds = stepElapsedSeconds;
+    }
+  }
+  if (!op.rollbackOrigin) {
+    const originReason = op.rollbackIntent?.originalReason ?? op.rollbackIntent?.reason ?? reason ?? op.reason ?? 'сбой установки';
+    const originStep = op.rollbackIntent?.originalStep ?? fallbackStep;
+    const originLimit = op.rollbackIntent?.originalStepLimitSeconds ?? fallbackLimit;
+    const originElapsed = op.rollbackIntent?.originalStepElapsedSeconds ?? stepElapsedSeconds;
+    op.rollbackOrigin = {
+      reason: originReason,
+      step: originStep,
+      ...(originLimit !== null && originLimit !== undefined ? { stepLimitSeconds: originLimit } : {}),
+      ...(originElapsed !== null && originElapsed !== undefined ? { stepElapsedSeconds: originElapsed } : {}),
+      recordedAt: op.rollbackIntent?.recordedAt ?? new Date().toISOString(),
+    };
+  }
+  return op.rollbackOrigin;
+}
+
 // Record rollback intent under pack-install.lock BEFORE touching pause, places or pointer.
-// Once rollbackIntent is recorded, direction and N+1 publication number are immutable across crashes.
+// Once rollbackIntent is recorded, direction, original trigger reason/step, and N+1 publication number are immutable across crashes.
 export function recordRollbackIntent(root, opId, {
   reason,
   publicationNumber,
   attempt = 1,
+  step = null,
+  stepLimitSeconds = null,
+  stepElapsedSeconds = null,
   priorVersion = null,
   priorSha = null,
   priorPackRoots = null,
   priorReadySha256 = null,
 }, options = {}) {
   return updateOperation(root, opId, op => {
+    const initialStep = step ?? op.stepDeadline?.step ?? op.phase ?? null;
+    const initialStepLimit = stepLimitSeconds ?? op.stepDeadline?.limitSeconds ?? null;
     if (!op.rollbackIntent) {
+      const initialReason = reason ?? 'сбой установки';
       op.rollbackIntent = {
-        reason: reason ?? 'сбой установки',
+        reason: initialReason,
+        originalReason: initialReason,
+        originalStep: initialStep,
+        ...(initialStepLimit !== null && initialStepLimit !== undefined ? { originalStepLimitSeconds: initialStepLimit } : {}),
+        ...(stepElapsedSeconds !== null && stepElapsedSeconds !== undefined ? { originalStepElapsedSeconds: stepElapsedSeconds } : {}),
         publicationNumber,
         attempt,
         priorVersion,
@@ -592,9 +651,27 @@ export function recordRollbackIntent(root, opId, {
         priorReadySha256,
         recordedAt: new Date().toISOString(),
       };
-    } else if (attempt > (op.rollbackIntent.attempt ?? 1)) {
-      op.rollbackIntent.attempt = attempt;
+    } else {
+      preserveRollbackOrigin(op, {
+        reason,
+        step: initialStep,
+        stepLimitSeconds: initialStepLimit,
+        stepElapsedSeconds,
+      });
+      if (attempt > (op.rollbackIntent.attempt ?? 1)) {
+        op.rollbackIntent.attempt = attempt;
+      }
+      if (reason && reason !== (op.rollbackIntent.originalReason ?? op.rollbackIntent.reason)) {
+        op.rollbackIntent.lastFailureReason = reason;
+        if (initialStep !== null) op.rollbackIntent.lastFailureStep = initialStep;
+      }
     }
+    preserveRollbackOrigin(op, {
+      reason,
+      step: initialStep,
+      stepLimitSeconds: initialStepLimit,
+      stepElapsedSeconds,
+    });
     op.holdU3 = true;
     op.phase = 'rollback';
     op.reason = op.rollbackIntent.reason;

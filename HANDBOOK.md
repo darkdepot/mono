@@ -3037,7 +3037,13 @@ without test hooks or provider keys, no `~/Library/LaunchAgents` and no login au
 It stages a SHA-256-verified copy of the agent and rollback installer, validates U2 clock,
 stale locks, repo/config access and read-only `probeLoginStatus` (with process-group kill on
 30 s timeout in `scripts/login-preflight.mjs`), waits `> ThrottleInterval` before writing its
-ready mark, runs a 30 s U2-clock pulse watchdog child, supports only `close`, `rollback` and
+ready mark, runs a 30 s U2-clock pulse watchdog child, never kills a live installer for a slow step
+(all shared step thresholds in `INSTALLER_STEP_LIMITS_S` and `AGENT_COMMAND_TIMEOUT_S` are 10 minutes and log a warning to the
+operation log and stderr; recovery/rollback triggers only when the installer process tree is dead or
+has had zero operation-record/heartbeat progress for 30 minutes of awake U2 time; both `isolated()`
+in `scripts/pack-install.mjs` and the agent's rollback child write secret-redacted child stderr to
+`<root>/workbench/agent-logs/<opId>.log`, and `rollbackOrigin` / `rollbackIntent.originalReason` &
+`originalStep` remain immutable across rollback retries), supports only `close`, `rollback` and
 `collect` modes (no new tag, never calls a model directly; Mode 3 `collect` verifies completed
 sequential U4 chains via `verifyU4Chain` and records adoptions automatically through
 `recordAdoption`, keeping broken or incomplete chains refused and closing `operation.json` once

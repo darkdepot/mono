@@ -23,6 +23,7 @@ import {
   processTable,
   readJson,
   reclaimLock,
+  redactSecrets,
   syncDir,
   transferLock,
   verifyOwnedLock,
@@ -34,6 +35,7 @@ import {
   evaluateActiveWindow,
   isOperationDeadReadOnly,
   nextRollbackPublicationNumber,
+  preserveRollbackOrigin,
   readMonotonicClock,
   readOperation,
   readOperationById,
@@ -59,7 +61,24 @@ export const AGENT_THROTTLE_INTERVAL_S = 1;
 export const AGENT_READY_TIMEOUT_MS = 60_000;
 export const AGENT_FIRST_LOCK_WINDOW_MS = 30_000;
 export const AGENT_PULSE_TIMEOUT_S = 30n;
-export const AGENT_COMMAND_TIMEOUT_S = 120n;
+export const INSTALLER_STEP_WARN_TIMEOUT_S = 600; // 10 minutes soft step threshold (warning only)
+export const INSTALLER_NO_PROGRESS_TIMEOUT_S = 1800n; // 30 minutes active (awake) time on U2 clock without progress
+export const INSTALLER_HEARTBEAT_INTERVAL_MS = 15_000;
+export const AGENT_COMMAND_TIMEOUT_S = BigInt(INSTALLER_STEP_WARN_TIMEOUT_S);
+export const INSTALLER_STEP_LIMITS_S = Object.freeze({
+  locks: INSTALLER_STEP_WARN_TIMEOUT_S,
+  inspect: INSTALLER_STEP_WARN_TIMEOUT_S,
+  inspectCodex: INSTALLER_STEP_WARN_TIMEOUT_S,
+  inspectLocalCopies: INSTALLER_STEP_WARN_TIMEOUT_S,
+  replace: INSTALLER_STEP_WARN_TIMEOUT_S,
+  fresh: INSTALLER_STEP_WARN_TIMEOUT_S,
+  pointer: INSTALLER_STEP_WARN_TIMEOUT_S,
+  profileVerify: INSTALLER_STEP_WARN_TIMEOUT_S,
+  verifyDrain: INSTALLER_STEP_WARN_TIMEOUT_S,
+  closeDrain: INSTALLER_STEP_WARN_TIMEOUT_S,
+  finalVerify: INSTALLER_STEP_WARN_TIMEOUT_S,
+  readiness: INSTALLER_STEP_WARN_TIMEOUT_S,
+});
 export const AGENT_MAX_FAILURES = 3;
 export const AGENT_MAX_RESTARTS_WITHOUT_STEP = 3;
 export const AGENT_MAX_BOOTOUT_ATTEMPTS = 3;
@@ -111,10 +130,13 @@ export function agentLeftoversPath(root) {
   return path.join(realRoot, 'workbench/agent-leftovers.json');
 }
 
-function appendAgentLog(logFile, message) {
+export function appendAgentLog(logFile, message, { env = null } = {}) {
   try {
+    let safe = redactSecrets(String(message ?? ''), process.env);
+    if (env && env !== process.env) safe = redactSecrets(safe, env);
+    if (!safe.trim()) return;
     durableDirectory(path.dirname(logFile));
-    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${message}\n`, { mode: 0o600 });
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${safe}\n`, { mode: 0o600 });
   } catch { /* logging must not crash agent */ }
 }
 
@@ -555,6 +577,7 @@ export function stageAgentBundle({ root, opId, sourcePackRoot, context = null })
     root: realRoot,
     productsRoot: context?.productsRoot ? path.resolve(context.productsRoot) : path.dirname(realRoot),
     repo: context?.repo ? path.resolve(context.repo) : null,
+    ...(context?.source ? { source: String(context.source) } : {}),
     config: context?.config ? path.resolve(context.config) : null,
     profiles: Array.isArray(context?.profiles)
       ? context.profiles.map(p => (typeof p === 'string' ? { name: path.basename(p), dir: path.resolve(p) } : { name: p.name, dir: path.resolve(p.dir) }))
@@ -976,6 +999,95 @@ export function writeAgentPulse(opDir, { pid = process.pid, procStart = processS
   };
   atomicJson(path.join(opDir, 'pulse.json'), payload);
   return payload;
+}
+
+export function installerHeartbeatPath(opDir) {
+  return path.join(opDir, 'installer-heartbeat.json');
+}
+
+export function writeInstallerHeartbeat(opDir, {
+  opId = null,
+  pid = process.pid,
+  procStart = processStart(process.pid),
+  step = null,
+  readClock = null,
+} = {}) {
+  if (!opDir) return null;
+  const clock = readMonotonicClock({ readClock });
+  const payload = {
+    schema: 1,
+    opId,
+    pid,
+    procStart,
+    step,
+    clock: clock.ok ? clock.reading : null,
+    updatedAt: new Date().toISOString(),
+  };
+  atomicJson(installerHeartbeatPath(opDir), payload, { durable: false });
+  return payload;
+}
+
+export function readInstallerHeartbeat(opDir) {
+  if (!opDir) return null;
+  const raw = readRegularFile(installerHeartbeatPath(opDir));
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || parsed.schema !== 1) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function latestClockMatchingBoot(clocks, bootUuid, expectedFreq = null) {
+  let best = null;
+  let bestTicks = null;
+  for (const c of clocks) {
+    if (!c || typeof c !== 'object' || !c.ticks || !c.freq || !c.bootUuid) continue;
+    if (bootUuid && c.bootUuid !== bootUuid) continue;
+    if (expectedFreq !== null && String(c.freq) !== String(expectedFreq)) continue;
+    let ticks;
+    try { ticks = BigInt(c.ticks); } catch { continue; }
+    if (bestTicks === null || ticks > bestTicks) {
+      best = c;
+      bestTicks = ticks;
+    }
+  }
+  return best;
+}
+
+function readMonitorState(opDir) {
+  if (!opDir) return null;
+  const raw = readRegularFile(path.join(opDir, 'monitor-state.json'));
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && parsed.schema === 1 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeMonitorState(opDir, state) {
+  if (!opDir || !stat(opDir)?.isDirectory()) return;
+  try {
+    atomicJson(path.join(opDir, 'monitor-state.json'), { schema: 1, ...state }, { durable: false });
+  } catch { /* best effort */ }
+}
+
+function operationProgressFingerprint(op) {
+  return JSON.stringify({
+    updatedAt: op.updatedAt ?? null,
+    phase: op.phase ?? null,
+    startedReplacement: Boolean(op.startedReplacement),
+    publicationNumber: op.publicationNumber ?? null,
+    outcome: op.outcome ?? null,
+    step: op.stepDeadline?.step ?? null,
+    stepTicks: op.stepDeadline?.startedClock?.ticks ?? null,
+    lastProgressTicks: op.lastProgressClock?.ticks ?? null,
+    lastProgressAt: op.lastProgressAt ?? null,
+  });
 }
 
 export function evaluatePulseWatchdog({
@@ -1496,6 +1608,8 @@ export async function runAgentRecoveryStep({
   journalCache = defaultCollectJournalCache,
   countRestart = true,
   keepLockForCollect = false,
+  noProgressTimeoutSeconds = INSTALLER_NO_PROGRESS_TIMEOUT_S,
+  warnFn = null,
   readClock = null,
   launchctl = defaultLaunchctl,
   isLockTreeDead = lockTreeDead,
@@ -1568,30 +1682,131 @@ export async function runAgentRecoveryStep({
   const clock = readMonotonicClock({ readClock });
   const bootUuid = clock.ok ? clock.reading.bootUuid : currentBootUuid();
 
-  // Check if installer is still alive and within recorded step deadline.
+  // Check if installer is still alive. A slow step writes a warning and NEVER kills a live installer;
+  // recovery/rollback triggers ONLY when the installer is dead or has zero progress (operation update
+  // or heartbeat) for the full active-time stall window (default 30 min on U2 clock).
   const installerDead = !op.installer ||
     ['handedOver', 'stopped', 'waiting'].includes(op.exitKind) ||
     isLockTreeDead(op.installer);
 
-  let stepTimedOut = false;
-  // T6: «ждёт держателя» is never an expired step; agent must not start rollback while installer waits.
-  if (!installerDead && op.waitingForHolder !== true && op.stepDeadline?.startedClock && clock.ok) {
-    const limitS = BigInt(op.stepDeadline.limitSeconds ?? Number(AGENT_COMMAND_TIMEOUT_S));
-    const ev = evaluateActiveWindow({
-      baseClock: op.stepDeadline.startedClock,
-      lastClock: op.stepDeadline.startedClock,
-      currentClock: clock.reading,
-      limitSeconds: limitS,
+  let installerStalled = false;
+  let stallElapsedSec = null;
+  if (!installerDead) {
+    if (op.waitingForHolder === true || !clock.ok) {
+      return { mode: 'monitor', reason: 'установщик ещё работает', exitCode: 0 };
+    }
+    const emitWarning = typeof warnFn === 'function'
+      ? warnFn
+      : msg => process.stderr.write(`${msg}\n`);
+    const prevState = readMonitorState(opDir);
+    const rawHb = readInstallerHeartbeat(opDir);
+    const hb = rawHb &&
+      (!rawHb.opId || rawHb.opId === opId) &&
+      (!op.installer?.pid || rawHb.pid === op.installer.pid) &&
+      (!op.installer?.procStart || !rawHb.procStart || rawHb.procStart === op.installer.procStart)
+      ? rawHb
+      : null;
+    const opFp = operationProgressFingerprint(op);
+    const hbFp = hb ? `${hb.updatedAt ?? ''}|${hb.clock?.ticks ?? ''}|${hb.step ?? ''}` : null;
+    const sawProgress = Boolean(
+      prevState && (
+        prevState.lastOpFingerprint !== opFp ||
+        (hbFp && prevState.lastHeartbeatFingerprint !== hbFp)
+      ),
+    );
+    const diskClock = latestClockMatchingBoot(
+      [op.lastProgressClock, op.stepDeadline?.startedClock, hb?.clock],
+      bootUuid,
+      clock.reading.freq,
+    );
+    const prevClock = latestClockMatchingBoot(
+      [prevState?.lastProgressClock],
+      bootUuid,
+      clock.reading.freq,
+    );
+    const diskAdvanced = Boolean(
+      diskClock && (!prevClock || BigInt(diskClock.ticks) > BigInt(prevClock.ticks)),
+    );
+    const progressClock = !prevState
+      ? (diskClock ?? clock.reading)
+      : diskAdvanced
+        ? diskClock
+        : sawProgress
+          ? clock.reading
+          : (latestClockMatchingBoot([prevClock, diskClock], bootUuid, clock.reading.freq) ?? clock.reading);
+
+    const warnedSteps = Array.isArray(prevState?.warnedSteps) ? [...prevState.warnedSteps] : [];
+    let stepOverdue = false;
+    let stepWarning = null;
+    let stepElapsedSec = null;
+    let stepLimitNumber = null;
+    if (op.stepDeadline?.startedClock) {
+      const limitS = BigInt(op.stepDeadline.limitSeconds ?? INSTALLER_STEP_WARN_TIMEOUT_S);
+      stepLimitNumber = Number(limitS);
+      const ev = evaluateActiveWindow({
+        baseClock: op.stepDeadline.startedClock,
+        lastClock: op.stepDeadline.startedClock,
+        currentClock: clock.reading,
+        limitSeconds: limitS,
+      });
+      if (ev.status === 'ok' && ev.expired) {
+        stepOverdue = true;
+        stepElapsedSec = ev.activeSec;
+        const stepName = op.stepDeadline.step ?? 'unknown';
+        const warnKey = `${stepName}:${op.stepDeadline.startedClock.bootUuid}:${op.stepDeadline.startedClock.ticks}:${limitS}`;
+        stepWarning = `предупреждение: шаг установщика ${stepName} выполняется ${Math.floor(ev.activeSec)} с (порог ${limitS} с); процесс жив, продолжаем ждать`;
+        if (!warnedSteps.includes(warnKey)) {
+          warnedSteps.push(warnKey);
+          appendAgentLog(logFile, stepWarning);
+          emitWarning(stepWarning);
+        }
+      }
+    }
+
+    if (progressClock) {
+      const stallLimitS = BigInt(noProgressTimeoutSeconds);
+      const stallEv = evaluateActiveWindow({
+        baseClock: progressClock,
+        lastClock: progressClock,
+        currentClock: clock.reading,
+        limitSeconds: stallLimitS,
+      });
+      if (stallEv.status === 'ok' && stallEv.expired) {
+        installerStalled = true;
+        stallElapsedSec = stallEv.activeSec;
+      }
+    }
+
+    writeMonitorState(opDir, {
+      lastOpFingerprint: opFp,
+      lastHeartbeatFingerprint: hbFp,
+      lastProgressClock: progressClock,
+      warnedSteps: warnedSteps.slice(-64),
+      updatedAt: new Date().toISOString(),
     });
-    if (ev.status === 'ok' && ev.expired) stepTimedOut = true;
+
+    if (!installerStalled) {
+      return {
+        mode: 'monitor',
+        reason: 'установщик ещё работает',
+        ...(stepOverdue ? {
+          stepOverdue: true,
+          warning: stepWarning,
+          step: op.stepDeadline?.step ?? null,
+          elapsedSeconds: stepElapsedSec,
+          limitSeconds: stepLimitNumber,
+        } : {}),
+        exitCode: 0,
+      };
+    }
+
+    const stallMsg = `нет прогресса установщика ${Math.floor(stallElapsedSec)} с активного времени (порог ${noProgressTimeoutSeconds} с); запускаем восстановление`;
+    appendAgentLog(logFile, stallMsg);
+    emitWarning(stallMsg);
   }
 
-  if (!installerDead && !stepTimedOut) {
-    return { mode: 'monitor', reason: 'установщик ещё работает', exitCode: 0 };
-  }
-
-  // Installer died or exceeded recorded command deadline -> kill verified installer process group first.
-  if (op.installer && (!installerDead || stepTimedOut)) {
+  // Installer died or had zero progress for the full stall window -> kill verified installer process group first.
+  if (op.installer && (!installerDead || installerStalled)) {
     killGroupFn({ ...op.installer, bootUuid: op.bootUuid }, bootUuid);
   }
 
@@ -1728,7 +1943,7 @@ export async function runAgentRecoveryStep({
     closeOperation(realRoot, opId, {
       outcome: 'not-installed',
       exitKind: 'stopped',
-      reason: stepTimedOut ? 'установщик завис до начала замен' : 'установщик погиб до начала замен',
+      reason: installerStalled ? 'нет прогресса установщика до начала замен' : 'установщик погиб до начала замен',
       removeActiveFile: true,
     });
     const expectedControl = op.previousControl?.[realRoot] ?? null;
@@ -1748,24 +1963,46 @@ export async function runAgentRecoveryStep({
   // --- Mode 2: ROLLBACK (after replacement started, no outcome recorded yet) ---
   if (chosen.mode === 'rollback') {
     const targetPubNum = op.rollbackIntent?.publicationNumber ?? nextRollbackPublicationNumber(realRoot, op);
-    const currentOp = op.rollbackIntent
-      ? op
-      : recordRollbackIntent(realRoot, opId, {
-        reason: stepTimedOut ? 'просрочен шаг установщика' : 'гибель установщика во время замены',
+    const triggerStep = op.stepDeadline?.step ?? op.phase ?? null;
+    const triggerLimit = op.stepDeadline?.limitSeconds ?? null;
+    let currentOp;
+    if (op.rollbackIntent) {
+      currentOp = op.rollbackOrigin
+        ? op
+        : updateOperation(realRoot, opId, draft => {
+          preserveRollbackOrigin(draft, {
+            step: triggerStep,
+            stepLimitSeconds: triggerLimit,
+            stepElapsedSeconds: stallElapsedSec !== null ? Math.floor(stallElapsedSec) : null,
+          });
+        });
+    } else {
+      currentOp = recordRollbackIntent(realRoot, opId, {
+        reason: installerStalled
+          ? `нет прогресса установщика во время замены (${Math.floor(stallElapsedSec ?? 0)} с на шаге ${triggerStep ?? 'unknown'})`
+          : 'гибель установщика во время замены',
+        step: triggerStep,
+        stepLimitSeconds: triggerLimit,
+        stepElapsedSeconds: stallElapsedSec !== null ? Math.floor(stallElapsedSec) : null,
         publicationNumber: targetPubNum,
         attempt: 1,
       });
+    }
 
     const acquireRollbackLock = () => acquireAgentLock(currentOp);
 
     const defaultSpawnRollbackChild = async ({ op: targetOp, agentHolder: ah, returnLockId: retId, installerScript, env: childEnv, transferToChild }) => {
       const childLockId = crypto.randomUUID();
+      const repoArgs = ctx.repo && stat(ctx.repo)?.isDirectory()
+        ? ['--repo', ctx.repo]
+        : (ctx.source ? ['--source', ctx.source] : []);
       const childArgs = [
         installerScript,
         '--root', realRoot,
         '--products-root', resolvedProductsRoot,
-        ...(ctx.repo ? ['--repo', ctx.repo] : []),
+        ...repoArgs,
         ...(ctx.config ? ['--config', ctx.config] : []),
+        ...(ctx.codexHome ? ['--codex-home', ctx.codexHome] : []),
         '--operation-id', opId,
         '--adopted-lock-id', childLockId,
         '--agent-pid', String(ah.pid),
@@ -1781,9 +2018,22 @@ export async function runAgentRecoveryStep({
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let stdout = '';
-      let stderr = '';
+      const stderrChunks = [];
+      let stderrBytes = 0;
+      let stderrTruncated = false;
+      const MAX_STDERR_BYTES = 256 * 1024;
       child.stdout?.on('data', d => { stdout += d; });
-      child.stderr?.on('data', d => { stderr += d; });
+      child.stderr?.on('data', chunk => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+        if (stderrBytes < MAX_STDERR_BYTES) {
+          const take = Math.min(buf.length, MAX_STDERR_BYTES - stderrBytes);
+          stderrChunks.push(take === buf.length ? buf : buf.subarray(0, take));
+          stderrBytes += take;
+          if (take < buf.length) stderrTruncated = true;
+        } else {
+          stderrTruncated = true;
+        }
+      });
       const childHolder = {
         pid: child.pid,
         procStart: processStart(child.pid),
@@ -1797,13 +2047,25 @@ export async function runAgentRecoveryStep({
       } catch { /* ignore if op already updated */ }
       transferToChild(childHolder);
       return await new Promise(resolve => {
-        child.once('error', err => resolve({ outcome: 'stopped', reason: err.message, childHolder }));
-        child.once('close', code => {
+        child.once('error', err => {
+          appendAgentLog(logFile, `rollback child spawn error: ${err.message}`, { env: childEnv });
+          resolve({ outcome: 'stopped', reason: err.message, childHolder });
+        });
+        child.once('close', (code, signal) => {
+          const rawStderr = (Buffer.concat(stderrChunks).toString('utf8') + (stderrTruncated ? '\n...[stderr truncated]' : '')).trim();
+          if (rawStderr) {
+            appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) stderr:\n${rawStderr}`, { env: childEnv });
+          }
           try {
             const parsed = JSON.parse(stdout.trim());
+            if (parsed?.outcome !== 'rolled-back' || code !== 0) {
+              appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) outcome=${parsed?.outcome ?? 'none'} reason=${parsed?.reason ?? ''}`, { env: childEnv });
+            }
             resolve({ ...parsed, exitCode: code, childHolder });
           } catch {
-            resolve({ outcome: code === 0 ? 'rolled-back' : 'stopped', exitCode: code, reason: stderr.trim() || `child exit ${code}`, childHolder });
+            const fallbackReason = redactSecrets(rawStderr || `child exit ${signal ?? code}`, childEnv);
+            appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) exited without JSON result`, { env: childEnv });
+            resolve({ outcome: code === 0 ? 'rolled-back' : 'stopped', exitCode: code, reason: fallbackReason, childHolder });
           }
         });
       });
@@ -1815,13 +2077,19 @@ export async function runAgentRecoveryStep({
       let childRes;
       try {
         const runner = typeof spawnRollbackChild === 'function' ? spawnRollbackChild : defaultSpawnRollbackChild;
+        const effectiveBinDirs = Array.isArray(ctx.binDirs) && ctx.binDirs.length
+          ? ctx.binDirs
+          : (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
         childRes = await runner({
           op: currentOp,
           installLock,
           agentHolder,
           returnLockId,
           installerScript: path.join(opDir, 'bundle/scripts/pack-install.mjs'),
-          env: { ...buildAgentEnv(), MONO_PACK_INSTALL_PARENT: String(process.pid) },
+          env: {
+            ...buildAgentEnv({ home: resolvedHome, binDirs: effectiveBinDirs }),
+            MONO_PACK_INSTALL_PARENT: String(process.pid),
+          },
           transferToChild: childHolder => transferLock(installLock, { expectedLockId: agentHolder.lockId, targetHolder: childHolder }),
         });
       } catch (error) {
@@ -1878,12 +2146,14 @@ export async function runAgentRecoveryStep({
 
       if (reconciled.countFailure) {
         const fail = recordAgentFailure(opDir, { kind: reconciled.case, reason: childRes?.reason ?? reconciled.case, step: 'rollback' });
+        appendAgentLog(logFile, `rollback attempt ${fail.state.failures}/${AGENT_MAX_FAILURES} failed (${reconciled.case}): ${childRes?.reason ?? ''}`);
         if (fail.exhausted) {
           // Terminal exit 0: release ONLY if THIS agent holds the lock (never touch a live child's or foreign lock!).
           if (reconciled.lockHeldByAgent) {
             releaseAgentLockIfOwned(installLock, opId, agentOwnedLockIds);
           }
           updateOperation(realRoot, opId, draft => {
+            preserveRollbackOrigin(draft);
             draft.outcome = 'rollback-incomplete';
             draft.reason = 'возврат не завершён: 3 неудачи подряд';
             draft.failures = fail.state.failures;
@@ -2009,6 +2279,8 @@ export async function runAgentRecoveryStep({
           }
           recordRollbackIntent(realRoot, opId, {
             reason: fin.reason ?? 'не сошлось после записи исхода',
+            step: op.stepDeadline?.step ?? op.phase ?? 'final-verify',
+            stepLimitSeconds: op.stepDeadline?.limitSeconds ?? null,
             publicationNumber: nextRollbackPublicationNumber(realRoot, op),
           });
           // Keep finHolder continuously intact across retry (zero gap!).
