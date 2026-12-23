@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 
-const linearDefaults = ["get_issue", "list_comments", "save_comment", "save_issue"];
+const linearDefaults = ["RetrieveEntities", "PostComment", "EditComment", "UpdateIssue"];
 export async function serveMcpStatus(names, { failedDiscovery = [], disabled = [], pageSize = names.length || 1,
   linearName = "linear", linearTools = linearDefaults } = {}) {
   const rows = names.map(name => failedDiscovery.includes(name) ?

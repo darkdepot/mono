@@ -4,8 +4,8 @@ Captured at 2026-10-17 08:51:19 UTC. Project UUID: 59c079b6-fc26-40a6-ba19-94676
 
 Only Linear read operations were called. Exact callable tool names:
 
-- `mcp__codex_apps__linear_get_project` with `query` set to the project UUID; all optional arguments omitted.
-- `mcp__codex_apps__linear_list_comments` with `projectId` set to the project UUID; all optional arguments omitted (documented default page size: 50).
+- `mcp__codex_apps__linear_RetrieveEntities` with `query` set to the project UUID; all optional arguments omitted.
+- `mcp__codex_apps__linear_RetrieveEntities` with `projectId` set to the project UUID; all optional arguments omitted (documented default page size: 50).
 
 Comment pages: 1. Page 1 contains 9 comments. The last page has `hasNextPage: false` and no next cursor; no additional request was needed.
 
@@ -26,8 +26,8 @@ Redaction uses targeted text-span replacement: user display-name string values (
 
 ## Small-page run
 
-Repeated `mcp__codex_apps__linear_list_comments` for project `59c079b6-fc26-40a6-ba19-9467674fa637` with `limit: 4`. The first request omitted `cursor`; each subsequent request passed the previous response's top-level `cursor` value as the tool's `cursor` argument, retaining `projectId` and `limit: 4`.
+Repeated `mcp__codex_apps__linear_RetrieveEntities` for project `59c079b6-fc26-40a6-ba19-9467674fa637` with `limit: 4`. The first request omitted `cursor`; each subsequent request passed the previous response's top-level `cursor` value as the tool's `cursor` argument, retaining `projectId` and `limit: 4`.
 
-Captured 3 pages in `list_comments.limit4.page-N.json`, containing 4, 4, and 1 comments. Pages 1 and 2 returned top-level `hasNextPage: true` and `cursor`; page 3 returned `hasNextPage: false` and no cursor, ending pagination. All three calls are appended to `calls.json`.
+Captured 3 pages in `comments.limit4.page-N.json`, containing 4, 4, and 1 comments. Pages 1 and 2 returned top-level `hasNextPage: true` and `cursor`; page 3 returned `hasNextPage: false` and no cursor, ending pagination. All three calls are appended to `calls.json`.
 
 Each file preserves the returned text block exactly except for the same targeted redaction: 9 author names became `"REDACTED"`; no email addresses were found. No JSON reserialization, whitespace normalization, or trailing newline was applied to response text. Only Linear read operations were called. The regenerated manifest includes all original and small-page response fixtures, the updated call log, and this README.

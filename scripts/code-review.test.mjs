@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
-import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, ROLE_STALL_NOTIFY_SEC, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, ROUND_LIMIT, RECHECK_ROUND, binaryObjectsSummary } from './code-review.mjs';
+import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, ROLE_STALL_NOTIFY_SEC, reviewGit, MAX_ANSWER_BYTES, ROUND_LIMIT, RECHECK_ROUND, binaryObjectsSummary } from './code-review.mjs';
 import { processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
@@ -922,48 +922,6 @@ test('C1: four recorded danger-removal shapes fail calibration; corrected contro
   assert.match(formatReviewReport(record),/опасность/);assert.ok(!formatReviewReport(record).includes('неопасное'));
  });
 });
-test('U5: a Claude fallback refuses even a complete answer from either role',async t=>{
- const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-served-models-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
- const stream=JSON.parse(fs.readFileSync(path.join(packRoot,'evals/code-review/round2-model-stream.json'),'utf8'));
- const modeFile=path.join(bin,'mode');fs.writeFileSync(modeFile,'success');
- const roles=resolveReviewRoles({},packRoot);
- fs.writeFileSync(path.join(bin,'fixture.json'),JSON.stringify({stream,model:roles['code-review-checker'].model,checker:{completed:true,verdicts:[verdict()]},reviewer:review([sample])}));
- const fake=`#!/usr/bin/env node
- const fs=require('node:fs'),path=require('node:path'),data=JSON.parse(fs.readFileSync(path.join(__dirname,'fixture.json'),'utf8'));
- if(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
- let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
- const emit=o=>console.log(JSON.stringify(o));emit(data.stream.init);
- for(const event of data.stream.fallbacks)emit(event);
- if(fs.readFileSync(path.join(__dirname,'mode'),'utf8')==='failure')process.exit(1);
- emit({type:'result',subtype:'success',is_error:false,structured_output:input.includes('# Finding checker')?data.checker:data.reviewer,modelUsage:data.stream.modelUsage});});`;
- const codex=`#!/usr/bin/env node
- const fs=require('node:fs'),path=require('node:path'),data=JSON.parse(fs.readFileSync(path.join(__dirname,'fixture.json'),'utf8'));
- if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:data.model,supported_reasoning_levels:[{effort:'high'}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
- if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
- let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{const value=input.includes('# Finding checker')?data.checker:data.reviewer;
- console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(value)}}));console.log(JSON.stringify({type:'turn.completed'}));});`;
- fs.writeFileSync(path.join(bin,'claude'),fake,{mode:0o700});fs.writeFileSync(path.join(bin,'codex'),codex,{mode:0o700});
- const prior=process.env.PATH;process.env.PATH=bin+path.delimiter+prior;
- const config={models:{roles:{'code-review':{engine:'codex',model:roles['code-review-checker'].model},'code-review-checker':{engine:'claude',model:roles['code-review'].model}}}};
- const producer=requiredPairings(config,{packRoot,reviewerRole:'code-review'});config.models.pairingAccepted=producer.map(pair=>({...pair,by:'owner',date:'2026-11-04',linearDecision:'https://linear.app/example/issue/TEST-1#decision'}));
- try{
-  for(const cfg of [{},config])for(const mode of ['success','failure']){fs.writeFileSync(modeFile,mode);
-   const record=await runReviewRound({...f.request,config:cfg});const boundary=record.costs.find(cost=>cost.role===(cfg===config?'code-review-checker':'code-review')).boundary;
-   assert.deepEqual(boundary.servedModels,mode==='failure'?stream.expectedBeforeResult:stream.expectedAfterResult);
-   assert.ok(boundary.modelObservations.some(item=>item.source==='init'));
-   assert.ok(boundary.modelObservations.some(item=>item.source==='fallback.fallback_model'));
-   if(mode==='success')assert.ok(boundary.modelObservations.some(item=>item.source==='modelUsage.canonicalModel'));
-   for(const model of boundary.servedModels)assert.ok(formatReviewReport(record).includes(model));
-   assert.equal(record.outcome,'not-reviewed');
-   if(mode==='success'){
-     const role=cfg===config?'code-review-checker':'code-review';
-     assert.equal(record.failures.filter(failure=>failure.role===role).length,1);
-     assert.ok(record.failures.at(-1).reason.includes(resolveReviewRoles(cfg,packRoot)[role].model));
-     assert.match(record.failures.at(-1).reason,/model_refusal_fallback/);
-   }
-  }
- }finally{process.env.PATH=prior;}
-});
 test('AE4: two unreadable reviewer responses consume no round, never clean',async t=>{
  const runner=responder({responses:[...transcripts.unreadable]});const record=await runReviewRound(fixture(t).request,runner);
  assert.equal(record.outcome,'not-reviewed');assert.equal(record.rounds.length,0);assert.equal(runner.calls.length,2);assert.ok(record.failures.length>=2);
@@ -1446,15 +1404,14 @@ test('unknown, duplicate, contradictory checker answers and unproven closure can
  for(const verdicts of [[verdict({id:'unknown'})],[verdict(),verdict()],[verdict({closed:true})]])assert.throws(()=>parseChecker({completed:true,verdicts},[{...sample,key}]));
  const other={...sample,anchor:'other',key:'other'};assert.throws(()=>parseChecker({completed:true,verdicts:[verdict(),verdict({id:'F2',outcome:'rejected'})]},[{...sample,key},other]),/contradictory/);
 });
-test('role permissions are separate from writer transport; new pairing names reviewer, old pairing remains usable',t=>{
+test('role invocations inherit host settings without Mono rights narrowing; new pairing names reviewer, old pairing remains usable',t=>{
  const neutral=fs.mkdtempSync(path.join(os.tmpdir(),'mono-permissions-'));t.after(()=>fs.rmSync(neutral,{recursive:true,force:true}));
  const roles=resolveReviewRoles({},packRoot);
- process.env.MONO_REVIEW_TEST_CREDENTIAL='fictional-worker-credential';
  const codex=roleInvocation('code-review-checker',roles['code-review-checker'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/checker.schema.json')});
- assert.equal(codex.env.MONO_REVIEW_TEST_CREDENTIAL,undefined);delete process.env.MONO_REVIEW_TEST_CREDENTIAL;assert.equal(codex.cwd,neutral);assert.ok(Number(codex.env.GIT_CONFIG_COUNT)>2);assert.equal(codex.env.GIT_DIR,'/dev/null');assert.equal(codex.env.GIT_CONFIG_KEY_0,'core.hooksPath');assert.equal(codex.env.GIT_CONFIG_VALUE_0,'/dev/null');assert.equal(codex.env.GIT_CONFIG_KEY_1,'core.fsmonitor');assert.equal(codex.env.GIT_CONFIG_VALUE_1,'false');assert.equal(codex.env.GIT_NO_LAZY_FETCH,'1');
- assert.ok(codex.args.includes('project_doc_max_bytes=0'));assert.ok(codex.args.includes('read-only'));assert.ok(codex.args.includes('--ignore-user-config'));assert.ok(!codex.args.includes('--add-dir'));assert.ok(codex.args.includes('mcp_servers={}'));
+ assert.equal(codex.cwd,neutral);assert.ok(Number(codex.env.GIT_CONFIG_COUNT)>2);assert.equal(codex.env.GIT_DIR,undefined);assert.equal(codex.env.GIT_WORK_TREE,undefined);assert.equal(codex.env.GIT_CONFIG_KEY_0,'core.hooksPath');assert.equal(codex.env.GIT_CONFIG_VALUE_0,'/dev/null');assert.equal(codex.env.GIT_CONFIG_KEY_1,'core.fsmonitor');assert.equal(codex.env.GIT_CONFIG_VALUE_1,'false');assert.equal(codex.env.GIT_NO_LAZY_FETCH,'1');
+ for(const forbidden of ['--sandbox','read-only','--ignore-user-config','--ignore-rules','mcp_servers={}','project_doc_max_bytes=0','approval_policy="never"'])assert.equal(codex.args.includes(forbidden),false,`MONO-1081: Codex review must not inject ${forbidden}`);
  const claude=roleInvocation('code-review',roles['code-review'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
- assert.equal(claude.args[claude.args.indexOf('--tools')+1],'Read,Glob,Grep');assert.ok(claude.args.includes('--restricted'));assert.ok(claude.args.includes('--safe-mode'));assert.ok(!JSON.stringify(claude.args).includes('GH_TOKEN'));
+ for(const forbidden of ['--tools','--restricted','--safe-mode','--settings','--strict-mcp-config','--setting-sources','--permission-mode'])assert.equal(claude.args.includes(forbidden),false,`MONO-1081: Claude review must not inject ${forbidden}`);
  const cfg={models:{roles:{'code-review-checker':{engine:'claude',model:roles['code-review'].model}}}};
  cfg.models.pairingAccepted=requiredPairings(cfg,{packRoot,reviewerRole:'code-review'}).map(pair=>({...pair,by:'owner',date:'2026-11-01',linearDecision:'https://linear.app/example/issue/TEST-1#decision'}));
  assert.equal(resolveReviewRoles(cfg,packRoot)['code-review-checker'].engine,'claude');
@@ -1491,14 +1448,6 @@ test('CLI schemas retain the exact response fields accepted by the round parser'
  assert.deepEqual(parseReviewer(review()).simplifications,[]);
 });
 
-test('role auth refuses API keys, unknown identity and incomplete subscription evidence',()=>{
- assert.equal(subscriptionStatus('codex',{status:0,stderr:'Logged in using ChatGPT\n'}).positive,true);
- assert.throws(()=>subscriptionStatus('codex',{status:0,stderr:'Logged in using an API key'}),/subscription/);
- assert.throws(()=>subscriptionStatus('codex',{status:1,stderr:''}),/confirmed/);
- const auth={loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'};assert.equal(subscriptionStatus('claude',{status:0,stdout:JSON.stringify(auth)}).positive,true);
- for(const change of [{authMethod:'api_key'},{apiProvider:'external'},{subscriptionType:null},{loggedIn:false}])assert.throws(()=>subscriptionStatus('claude',{status:0,stdout:JSON.stringify({...auth,...change})}),/subscription/);
-});
-
 test('manual requests cannot silently use the caller repository when worktree is absent or relative',async t=>{
  const f=fixture(t);for(const worktree of [undefined,'.']){const runner=responder();const record=await runReviewRound({...f.request,worktree},runner);assert.equal(record.outcome,'not-reviewed');assert.equal(runner.calls.length,0);}
 });
@@ -1520,9 +1469,66 @@ test('the role environment prevents an automatic project fsmonitor hook, with a 
  fs.writeFileSync(hook,`#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)},'executed');\n`,{mode:0o700});
  f.git('config','core.fsmonitor',hook);
  const route=resolveReviewRoles({},packRoot)['code-review'];const invocation=roleInvocation('code-review',route,{scratch:f.worktree,worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
+ t.after(()=>{if(invocation.reviewGitClone)fs.rmSync(invocation.reviewGitClone,{recursive:true,force:true});});
  const status=spawnSync('git',['--git-dir='+path.join(f.worktree,'.git'),'--work-tree='+f.worktree,'status','--porcelain'],{cwd:f.worktree,env:invocation.env,encoding:'utf8'});assert.equal(status.status,0,status.stderr);assert.equal(fs.existsSync(marker),false);
  const broken={...invocation.env};for(const name of Object.keys(broken))if(name.startsWith('GIT_CONFIG_')||['GIT_DIR','GIT_WORK_TREE'].includes(name))delete broken[name];
  spawnSync('git',['status','--porcelain'],{cwd:f.worktree,env:broken,encoding:'utf8'});assert.equal(fs.existsSync(marker),true,'negative control must exercise the project hook');
+});
+
+test('MONO-1081 regression (Astra #758 round 2 item 1): reviewers read git history from a disposable shared clone and cannot mutate source repo refs',async t=>{
+ const f=fixture(t);
+ const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'mono-review-clone-test-'));
+ t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
+ const roles=resolveReviewRoles({},packRoot);
+ const sourceGitDir=path.join(fs.realpathSync(f.worktree),'.git');
+ const branchesBefore=f.git('branch','--format=%(refname:short)');
+ for(const [role,schema] of [['code-review','reviewer.schema.json'],['code-review-checker','checker.schema.json']]){
+  const invocation=roleInvocation(role,roles[role],{scratch,worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review',schema)});
+  assert.ok(invocation.env.GIT_DIR && invocation.env.GIT_DIR!=='/dev/null',role);
+  assert.notEqual(fs.realpathSync(invocation.env.GIT_DIR),sourceGitDir,`${role}: GIT_DIR must point to throwaway clone, not source repo`);
+  assert.ok(invocation.reviewGitClone && fs.existsSync(invocation.reviewGitClone),role);
+  const log=spawnSync('git',['-C',f.worktree,'log','-1','--format=%s'],{cwd:scratch,env:invocation.env,encoding:'utf8'});
+  assert.equal(log.status,0,`${role}: ${log.stderr}`);
+  assert.equal(log.stdout.trim(),'head');
+  const tag=spawnSync('git',['-C',f.worktree,'tag',`reviewer-probe-${role}`],{cwd:scratch,env:invocation.env,encoding:'utf8'});
+  assert.equal(tag.status,0,`${role} tag in throwaway clone: ${tag.stderr}`);
+  const branch=spawnSync('git',['-C',f.worktree,'branch',`reviewer-branch-${role}`],{cwd:scratch,env:invocation.env,encoding:'utf8'});
+  assert.equal(branch.status,0,`${role} branch in throwaway clone: ${branch.stderr}`);
+  const push=spawnSync('git',['-C',f.worktree,'push','origin',`HEAD:refs/tags/pushed-${role}`],{cwd:scratch,env:invocation.env,encoding:'utf8'});
+  assert.notEqual(push.status,0,`${role}: throwaway clone must not push back into source repo`);
+ }
+ assert.equal(f.git('tag'),'','source repo must have no tags created by reviewers');
+ assert.equal(f.git('branch','--format=%(refname:short)'),branchesBefore,'source repo must have no branches created by reviewers');
+ assert.equal(f.git('status','--porcelain=v1'),'');
+
+ // End-to-end round: a real reviewer executing git -C <sourceRepo> log & tag reads history cleanly while source repo stays untouched and clone is removed.
+ const bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-review-round-clone-bin-'));
+ t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
+ const observedFile=path.join(bin,'observed.json');
+ const requestFile=path.join(bin,'request.json');
+ fs.writeFileSync(requestFile,JSON.stringify({ ...f.request, risk:'standard' }));
+ fs.writeFileSync(path.join(bin,'claude'),`#!/usr/bin/env node
+const fs=require('node:fs'),{spawnSync}=require('node:child_process');
+let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
+ const log=spawnSync('git',['-C',${JSON.stringify(f.worktree)},'log','-1','--format=%s'],{encoding:'utf8'});
+ const tag=spawnSync('git',['-C',${JSON.stringify(f.worktree)},'tag','reviewer-round-probe'],{encoding:'utf8'});
+ fs.writeFileSync(${JSON.stringify(observedFile)},JSON.stringify({logStatus:log.status,logOut:log.stdout.trim(),tagStatus:tag.status,gitDir:process.env.GIT_DIR,workTree:process.env.GIT_WORK_TREE}));
+ console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Bash'],mcp_servers:[]}));
+ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:${JSON.stringify(review())},usage:{input_tokens:1,output_tokens:1}}));
+});
+`,{mode:0o700});
+ const run=spawnSync(process.execPath,[path.join(packRoot,'scripts/code-review.mjs'),'--request',requestFile,'--json'],
+  {cwd:bin,env:{...process.env,PATH:bin+path.delimiter+process.env.PATH},encoding:'utf8'});
+ assert.equal(run.status,0,run.stderr+run.stdout);
+ assert.equal(JSON.parse(run.stdout).outcome,'clean');
+ const observed=JSON.parse(fs.readFileSync(observedFile,'utf8'));
+ assert.equal(observed.logStatus,0);
+ assert.equal(observed.logOut,'head');
+ assert.equal(observed.tagStatus,0);
+ assert.notEqual(observed.gitDir,sourceGitDir);
+ assert.equal(fs.existsSync(observed.workTree),false,'disposable review git clone must be cleaned up after role exits');
+ assert.equal(f.git('tag'),'','source repo must remain free of tags after full review round');
+ assert.equal(f.git('branch','--format=%(refname:short)'),branchesBefore);
 });
 
 // Host round 1 regressions, captured before the D1-D7 repair.
@@ -1533,36 +1539,6 @@ test('D1: native Claude auth retains Unix login identity without inheriting work
  const invocation=roleInvocation('code-review',route,{scratch:os.tmpdir(),worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
  assert.equal(invocation.env.USER,'review-login');assert.equal(invocation.env.LOGNAME,'review-login');
  } finally {for(const [name,value] of Object.entries(old))if(value===undefined)delete process.env[name];else process.env[name]=value;}
-});
-test('D2: Codex uses isolated auth-only home and disables extra tools in its catalog',async t=>{
- const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'mono-isolation-test-'));t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
- const configHome=process.env.CODEX_HOME;process.env.CODEX_HOME=path.join(scratch,'source-home');
- t.after(()=>{if(configHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=configHome;});
- const route=resolveReviewRoles({},packRoot)['code-review-checker'];
- const schemaFile=path.join(packRoot,'skills/code-review/checker.schema.json');
- const invocation=roleInvocation('code-review-checker',route,{scratch,worktree:os.tmpdir(),schemaFile});
- assert.deepEqual(invocation.args, [
-   'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--skip-git-repo-check',
-   '--sandbox', 'read-only', '--cd', scratch, '--json', '--model', route.model,
-   '-c', `model_catalog_json=${JSON.stringify(path.join(scratch, 'models.json'))}`,
-   '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
-   '-c', 'approval_policy="never"', '-c', 'shell_environment_policy.inherit="all"',
-   '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
-   '-c', 'features.apps=false', '-c', 'features.multi_agent=false', '-c', 'features.hooks=false',
-   '-c', 'agents.enabled=false', '-c', 'tools.experimental_request_user_input.enabled=false',
-   '-c', 'tools.update_plan.enabled=false', '-c', 'features.plugins=false', '-c', 'features.remote_plugin=false',
-   '-c', 'features.apps=false', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
-   '-c', 'features.goals=false', '-c', 'features.image_generation=false', '-c', 'features.view_image=false',
-   '-c', 'features.browser_use=false', '-c', 'features.computer_use=false', '-c', 'features.in_app_browser=false',
-   '-c', 'features.in_app_local_automation=false', '-c', 'features.memories=false', '-c', 'features.skill_search=false',
-   '-c', 'features.skill_mcp_dependency_install=false', '-c', 'features.tool_suggest=false',
-   '-c', 'features.sleep_tool=false', '-c', 'features.code_mode=false', '-c', 'features.code_mode_host=false',
-   '--output-schema', schemaFile, '-',
- ]);
- assert.equal(invocation.env.CODEX_HOME,path.join(scratch,'codex-home'));
- assert.ok(fs.readdirSync(invocation.env.CODEX_HOME).every(name=>['auth.json','tmp'].includes(name)));
- const catalog=JSON.parse(fs.readFileSync(path.join(scratch,'models.json'),'utf8'));assert.ok(catalog.models.every(model=>model.apply_patch_tool_type===null&&model.tool_mode==='direct'&&model.multi_agent_version==='disabled'));
- assert.ok(fs.lstatSync(path.join(invocation.env.CODEX_HOME,'auth.json')).isSymbolicLink());
 });
 test('D3: realistic ordinal checker batch maps stable identities and keeps every failed answer capped',async t=>{
  const f=fixture(t),second={...sample,anchor:'return n',title:'Missing upper bound',trigger:'n exceeds supported range'};
@@ -1583,48 +1559,6 @@ test('D4: manual report states actual models, families and observed boundaries f
  const report=formatReviewReport({findings:[],failures:[],outcome:'clean',costs,round:{number:1,reviewedFiles:['input.mjs'],costs}});
  for(const cost of costs)for(const value of [cost.role,cost.engine,cost.model,cost.family,...cost.boundary.observed.tools,'owner accepted 2026-11-01'])assert.ok(report.includes(value),value);
 });
-test('D7: denied Claude worktrees are refused before any model call, including symlink aliases',async t=>{
- const f=fixture(t),runner=responder();
- // HOME is fixture-local: exercise the actual deny roots without touching the real registry.
- const home=fs.mkdtempSync(path.join(os.tmpdir(),'mono-denied-home-'));t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
- const prior=process.env.HOME;process.env.HOME=home;
- try {fs.mkdirSync(path.join(home,'.mono-agent-workflow'));recordProductCatalog(path.join(home,'.mono-agent-workflow','orchestrator'),{home,env:{}});const denied=path.join(home,'.mono-agent-workflow','tree');fs.renameSync(f.worktree,denied);
- const alias=path.join(home,'alias');fs.symlinkSync(denied,alias);
- for(const worktree of [denied,alias]){const record=await runReviewRound({...f.request,worktree},runner);assert.equal(record.outcome,'not-reviewed');assert.match(record.failures.at(-1).reason,/Claude.*denied.*worktree/i);}
- assert.equal(runner.calls.length,0);
- }finally{process.env.HOME=prior;}
-});
-
-test('D2: real Codex transport skips boundary probe and still refuses runtime tool/MCP drift',async t=>{
- const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-boundary-cli-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
- const modeFile=path.join(bin,'mode'),callsFile=path.join(bin,'calls');
- const codexModel=resolveReviewRoles({},packRoot)['code-review-checker'].model;
- const fake=`#!/usr/bin/env node
- const fs=require('node:fs');
- if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(codexModel)},supported_reasoning_levels:[{effort:'high'}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
- if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
- const mode=fs.readFileSync(${JSON.stringify(modeFile)},'utf8');let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
- fs.appendFileSync(${JSON.stringify(callsFile)},(input.startsWith('Boundary audit')?'probe':'task')+'\\n');
- const emit=text=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(text)}}));console.log(JSON.stringify({type:'turn.completed'}));};
- const catalogArg=process.argv.find(arg=>arg.startsWith('model_catalog_json='));
- const catalog=JSON.parse(fs.readFileSync(JSON.parse(catalogArg.split('=').slice(1).join('=')),'utf8'));
- if(catalog.models[0].apply_patch_tool_type!==null||catalog.models[0].tool_mode!=='direct'||catalog.models[0].multi_agent_version!=='disabled')throw Error('unsafe native metadata');
- if(mode==='drift')console.log(JSON.stringify({type:'item.completed',item:{type:'mcp_tool_call',server:'fixture'}}));
- if(mode==='stderr-drift')console.error('mcp: fixture starting');
- emit(${JSON.stringify(review())});
- });`;
- fs.writeFileSync(path.join(bin,'codex'),fake,{mode:0o700});const prior=process.env.PATH;process.env.PATH=bin+path.delimiter+prior;
- const config={models:{roles:{'code-review':{engine:'codex',model:codexModel,effort:'high'}}}};
- try {for(const mode of ['safe','drift','stderr-drift']){fs.writeFileSync(modeFile,mode);fs.rmSync(callsFile,{force:true});
- const record=await runReviewRound({...f.request,config});
- const calls=fs.readFileSync(callsFile,'utf8').trim().split('\n');
- assert.ok(!calls.includes('probe'),'Codex boundary probe must not run');
- assert.equal(record.outcome,mode==='safe'?'clean':'not-reviewed',mode);
- if(mode==='safe'){assert.equal(calls.length,1);assert.equal(record.costs[0].boundary.observed.source,'CLI runtime event stream');}
- if(mode!=='safe')assert.ok(record.failures.some(failure=>failure.answer?.text),mode);
- }}finally{process.env.PATH=prior;}
-});
-
 test('D2: repository rules use pinned Git bytes and never follow AGENTS.md into host credentials',async t=>{
  const f=fixture(t),outside=fs.mkdtempSync(path.join(os.tmpdir(),'mono-rules-host-'));t.after(()=>fs.rmSync(outside,{recursive:true,force:true}));
  const secret='ghp_'+'b'.repeat(36),credential=path.join(outside,'credentials.txt');fs.writeFileSync(credential,secret);
@@ -1701,15 +1635,6 @@ test('C2 flags: confirmed scope/risk cannot disappear in later rounds even with 
  }
 });
 
-test('C2 CLI: recorded boundary fixtures do not depend on the installed native catalog',t=>{
- const bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-empty-catalog-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
- const canary=path.join(bin,'native-called');
- fs.writeFileSync(path.join(bin,'codex'),`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(canary)},'called');console.log(JSON.stringify({models:[]}));\n`,{mode:0o700});
- const env={...process.env,PATH:bin+path.delimiter+process.env.PATH};delete env.NODE_TEST_CONTEXT;
- const result=spawnSync(process.execPath,['--test','--test-name-pattern=^D2: Codex uses isolated',path.join(packRoot,'scripts/code-review.test.mjs')],{env,encoding:'utf8'});
- assert.equal(result.status,0,result.stdout+result.stderr);assert.equal(fs.existsSync(canary),false);
-});
-
 test('C39: a successful Git warning on stderr does not cancel an ordinary round',t=>{
  const f=fixture(t),attribute='not-a-valid-attribute-name';
  fs.writeFileSync(path.join(f.worktree,'.gitattributes'),'input.mjs /'+attribute+'\n');f.git('add','.');f.git('commit','-qm','invalid synthetic attribute');
@@ -1744,7 +1669,7 @@ test('C59: native role stdout and stderr decode complete UTF-8 bytes before pars
  for(const engine of ['codex','claude'])fs.writeFileSync(path.join(bin,engine),fake,{mode:0o700});
  const prior=process.env.PATH;process.env.PATH=bin+path.delimiter+prior;
  try{
-  for(const mode of ['valid:1','valid:3','valid:6','codex-stdout:1','codex-stderr:1','claude-stdout:1','claude-stderr:1','catalog-stdout','catalog-stderr'])await t.test(mode,async()=>{
+  for(const mode of ['valid:1','valid:3','valid:6','codex-stdout:1','codex-stderr:1','claude-stdout:1','claude-stderr:1'])await t.test(mode,async()=>{
    fs.writeFileSync(modeFile,mode);const record=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD')});
    if(mode.startsWith('valid')){
     assert.equal(record.outcome,'not-converged');assert.ok(record.round.reviewedFiles.includes(file));
@@ -2130,7 +2055,7 @@ test('MONO-792: the checker receives the entire urgent bot message in ordinary a
   }
 });
 
-test('Claude checker can open the pinned export while service data stays under its Read deny rule and S9 peer grants block review', async t => {
+test('Claude checker can open the pinned export and S9 peer grants block review', async t => {
   const f = fixture(t), runner = responder({ findings: [sample] });
   const service = path.join(os.homedir(), '.mono-agent-workflow', 'decisions');
   const trees = path.join(os.homedir(), '.mono-review-trees');
@@ -2143,18 +2068,14 @@ test('Claude checker can open the pinned export while service data stays under i
   let checked = false;
   const record = await runReviewRound(f.request, { runRole: async call => {
     if (call.role === 'code-review') {
-      const argsFor = worktree => roleInvocation(call.role, call.route, {
-        scratch: service, worktree, schemaFile: path.join(packRoot, 'skills/code-review/reviewer.schema.json'),
+      const args = roleInvocation(call.role, call.route, {
+        scratch: service, worktree: call.worktree, schemaFile: path.join(packRoot, 'skills/code-review/reviewer.schema.json'),
       }).args;
-      const args = argsFor(call.worktree);
       fs.mkdirSync(service, { recursive: true, mode: 0o700 });
       const allowed = args[args.indexOf('--add-dir') + 1];
       assert.equal(path.dirname(allowed), trees);
       assert.match(fs.readFileSync(path.join(allowed, 'input.mjs'), 'utf8'), /return n;/);
-      const { permissions } = JSON.parse(args[args.indexOf('--settings') + 1]);
-      assert.ok(permissions.allow.includes('Read'));
-      assert.ok(permissions.deny.includes(`Read(/${os.homedir()}/.mono-agent-workflow/**)`));
-      assert.throws(() => argsFor(service), /Claude denied directory/);
+      assert.equal(args.includes('--settings'), false);
       checked = true;
     }
     return runner.runRole(call);

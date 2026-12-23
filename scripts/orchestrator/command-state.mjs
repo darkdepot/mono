@@ -48,7 +48,7 @@ export function dispatchIdea(directory, config, issue, lane = null) {
 }
 
 // MONO-548 (orchestrator addition): an issue-only start re-checks the owner's approval on a fresh read of the Issue's
-// comments (list_comments: {comments:[...]} or the list), never on the saved snapshot. Only text outside code fences and
+// comments (RetrieveEntities: {comments:[...]} or the list), never on the saved snapshot. Only text outside code fences and
 // quotes counts. A decision is the saved approval or any comment with an owner decision line («Решение владельца:»,
 // MONO-567), the older owner words line («Владелец: ответил»), an `Owner principal:` line or a `Старт:` line (a stop or a deferral is one too); the marker is not. The saved approval must
 // still be there; every decision must pass resolve-issue-context.mjs --verify-owner against the product config and name
@@ -97,7 +97,7 @@ function markerOf(body, directory) {
   finally { fs.rmSync(file, { force: true }); }
 }
 export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sourceComments, risk, release = false, repo, base, workerWritableRoots = [] } = {}) {
-  if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
+  if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh RetrieveEntities comments read of the Issue");
   workerWritableRoots = [...workerWritableRoots, ...workerGrants(root)];
   if (sourceComments !== undefined) commentsPath(sourceComments, "--source-comments", workerWritableRoots);
   const read = readJson(commentsPath(commentsFile, "--owner-comments", workerWritableRoots));

@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1214,8 +1215,12 @@ test('MONO-521 settle refuses an invalid certificate before moving remarks or cl
   assert.deepEqual(readRemarks(f.root, f.issue), [], 'no remark from an invalid certificate');
   const { shipCertificate, ...noShip } = f.base;
   f.cert.gateEligible = true; f.save();
-  assert.match(settlePass({ ...noShip, config: f.config, now: at(6) }).reason, /not a valid certificate: .*ship/i, 'a ship pass needs its ship certificate');
-  assert.equal(settlePass({ ...f.base, config: f.config, now: at(7) }).action, 'closed');
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  assert.match(settlePass({ ...noShip, config: serialConfig, now: at(6) }).reason, /not a valid certificate: .*ship/i, 'earlyStart:false requires ship certificate at settle');
+  // MONO-1103: qa.earlyStart defaults to true so QA can settle in parallel with review before Ship; merge gate still requires Ship.
+  assert.equal(settlePass({ ...noShip, config: f.config, now: at(7) }).action, 'closed');
+  assert.equal(qaDeliveryState({ ...f.input, shipCertificate: undefined }).state, 'failed');
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
 });
 
 // MONO-522 (U8): the polish task. A main-final certificate pair on one main SHA closes it without changes.

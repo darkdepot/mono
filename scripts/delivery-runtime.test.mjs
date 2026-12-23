@@ -437,27 +437,15 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.deepEqual(entry.capsule.writable_roots, entry.workerWritableRoots);
     assert.equal(entry.capsule.head, head);
     assert.equal(entry.pins, null);
-    assert.deepEqual(entry.mcpServers, ["linear", "product-docs"], "a direct start without pins uses the product policy in BASE");
-    assert.deepEqual(entry.disabledMcpServers, ["paper"]);
     assert.equal(entry.modelRoutes.roles['worker-default'].model, entry.model);
     for (const role of ['code-review', 'code-review-checker']) assert.match(entry.modelRoutes.roles[role].fingerprint, /^[a-f0-9]{64}$/);
     assert.equal(entry.stage, "mono-deliver"); assert.equal(entry.attempt, 1);
     assert.equal(entry.model, "fixture-model"); assert.equal(entry.effort, "medium");
     const argv = json(capture); assert.ok(argv.includes(`model=${JSON.stringify(entry.model)}`));
     assert.ok(argv.includes(`model_reasoning_effort=${JSON.stringify(entry.effort)}`));
-    assert.ok(argv.includes('sandbox_workspace_write.network_access=true'));
-    const linearGrants = args => args.filter(arg => arg.startsWith('mcp_servers.linear.'));
-    assert.deepEqual(linearGrants(argv), [
-      'mcp_servers.linear.tools.save_comment.approval_mode="approve"',
-      'mcp_servers.linear.tools.save_issue.approval_mode="approve"',
-      'mcp_servers.linear.tools.PostComment.approval_mode="approve"',
-      'mcp_servers.linear.tools.EditComment.approval_mode="approve"',
-      'mcp_servers.linear.tools.UpdateIssue.approval_mode="approve"',
-    ], 'the worker may write only its comments and statuses');
-    assert.deepEqual(argv.filter(arg => arg.startsWith("mcp_servers.") && !arg.startsWith("mcp_servers.linear.")),
-      ['mcp_servers.paper={command="false",enabled=false}'], "a direct launch keeps the product's added server and disables the excluded server");
-    assert.ok(!argv.includes('--ignore-user-config'), 'the worker keeps the user Linear MCP login');
-    assert.equal(argv[argv.indexOf('--disable') + 1], 'apps', 'built-in apps stay off so Linear goes through the linear server');
+    assert.equal(argv.some(arg => arg.startsWith('mcp_servers.')), false);
+    assert.equal(argv.some(arg => arg.startsWith('sandbox_workspace_write.')), false);
+    assert.ok(!argv.includes('--sandbox') && !argv.includes('--disable') && !argv.includes('--ignore-user-config'));
     assert.equal(argv[argv.indexOf('--add-dir') + 1], mailbox);
     assert.ok(!entry.workerWritableRoots.includes(state));
     assert.ok(argv.at(-1).includes(fs.readFileSync(dispatchFile, "utf8")));
@@ -551,9 +539,9 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.match(resumedArgs.at(-1), /прошло \d+ мин.*попытка 1 из 3.*круг 1 из 1/u);
     assert.deepEqual(resumedArgs.slice(0, 3), ["exec", "resume", "fixture-thread"]);
     assert.ok(resumedArgs.includes(`model=${JSON.stringify(entry.model)}`));
-    assert.ok(resumedArgs.includes('sandbox_workspace_write.network_access=true'));
-    assert.deepEqual(linearGrants(resumedArgs), linearGrants(argv), 'resume keeps the same Linear write grants');
-    assert.equal(resumedArgs[resumedArgs.indexOf('--disable') + 1], 'apps', 'resume keeps built-in apps off');
+    assert.equal(resumedArgs.some(arg => arg.startsWith('mcp_servers.')), false);
+    assert.equal(resumedArgs.some(arg => arg.startsWith('sandbox_workspace_write.')), false);
+    assert.ok(!resumedArgs.includes('--disable'));
     assert.ok(resumedArgs.includes(`model_reasoning_effort=${JSON.stringify(entry.effort)}`));
     assert.ok(!resumedArgs.includes("--sandbox") && !resumedArgs.includes("--cd") && !resumedArgs.includes("--add-dir"));
     assert.match(resumedArgs.at(-1), /найди уже сделанное и сверь результат/);
@@ -910,58 +898,11 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     const alias = path.join(root, "linked-alias"); fs.symlinkSync(worktree, alias);
     const commonReal = path.join(root, "common-real"); fs.renameSync(common, commonReal); fs.symlinkSync(commonReal, common);
     const canonicalExpected = [worktree, mailbox, commonReal, path.join(commonReal, "worktrees/linked")].sort();
-    // Shared tool pins require Linear MCP. A cached app alone cannot admit a new attempt.
-    const codexHome = path.join(root, "codex-home"), appId = "asdk_app_69a089a326dc8191b32a3f2553f5be2c";
-    process.env.CODEX_HOME = codexHome;
-    const cache = () => write(path.join(codexHome, "cache/codex_apps_tools/fixture.json"), { tools: ["linear.save_comment", "linear.save_issue", "linear.get_issue"]
-      .map(name => ({ connector_id: appId, connector_name: "Linear", tool: { name } })) });
-    for (const [spec, message] of [[{ mcp: "absent" }, /linear-unavailable: the linear MCP server is missing/],
-      [{ mcp: "not_logged_in" }, /linear-unavailable: the linear MCP server is not usable/],
-      [{ mcp: "absent", cache: true }, /linear-unavailable: the linear MCP server is missing/]]) {
-      if (spec.cache) cache();
-      process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify(spec);
-      await assert.rejects(spawnWorker({ ...request, worktree: alias }), message);
-      assert.equal(starts().length, 0); assert.equal(fs.existsSync(path.join(state, "attempts.json")), false, "a Linear refusal spends no attempt");
-      assert.deepEqual(json(path.join(state, "workers.json")), {});
-      assert.equal(fs.existsSync(path.join(state, "logs", `${request.issue}-mono-deliver-a1.jsonl`)), false);
-    }
-    // MONO-516: a logged-out CLI of a pinned review role refuses before the attempt exists, naming engine and the
-    // profile the role runs with; once logged in again the same launch passes. The probe is a fixture binary.
-    const loginProfile = path.join(root, "profiles/second"), seenFile = path.join(root, "login-seen.jsonl");
-    process.env.CLAUDE_CONFIG_DIR = loginProfile;
-    process.env.MONO_LOGIN_PROBE_BIN = new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
-    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "absent" });
-    for (const [spec, message] of [[{ claude: false }, /login-expired: войди в Claude в профиле \S*profiles\/second: CLAUDE_CONFIG_DIR=\S*profiles\/second claude \/login \(нужен для code-review\)/],
-      [{ codex: false }, /login-expired: worker-default \(gpt-[^)]+\): войди в Codex в профиле \S*codex-home: CODEX_HOME=\S*codex-home codex login \(нужен для code-review-checker, remark-check, worker-default\)/]]) {
-      process.env.MONO_FAKE_LOGIN = JSON.stringify({ ...spec, seenFile, lockFile: path.join(state, "launch.lock") });
-      await assert.rejects(spawnWorker({ ...request, worktree: alias }), message);
-      assert.equal(starts().length, 0); assert.equal(fs.existsSync(path.join(state, "attempts.json")), false, "a login refusal spends no attempt");
-      assert.deepEqual(json(path.join(state, "workers.json")), {});
-      assert.equal(json(path.join(state, "launch-refusals", `${request.issue}-a1.json`)).attempt_registered, false);
-    }
-    const seen = fs.readFileSync(seenFile, "utf8").trim().split("\n").map(JSON.parse);
-    assert.ok(seen.some(probe => probe.engine === "claude" && probe.profile === loginProfile), "the Claude login is probed in the review roles' profile");
-    assert.ok(seen.every(probe => probe.locked === false), "login probes run before the shared launch lock is taken");
-    process.env.MONO_FAKE_LOGIN = JSON.stringify({});
-    const oneOff = { name: "product-help", reason: "Owner requested it for this attempt" };
-    const listed = { name: oneOff.name, enabled: true, transport: { type: "streamable_http", url: "https://docs.example/mcp" } };
-    const oneOffPin = { ...oneOff, urlDigest: crypto.createHash("sha256").update(listed.transport.url).digest("hex") };
-    const figma = { name: "figma", enabled: true, transport: { type: "streamable_http", url: "https://figma.example/mcp" } };
-    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [listed, figma], failedDiscovery: ["figma"], plugins: ["data"] });
     await spawnWorker({ ...request, worktree: alias });
     const entry = json(path.join(state, "workers.json"))[request.issue];
-    // The attempt records each checked profile as its roles see it; the watcher checks exactly these.
-    assert.deepEqual(entry.loginTargets.map(({ engine, configDir, uses }) => ({ engine, configDir, uses })),
-      [{ engine: "claude", configDir: loginProfile, uses: ["code-review"] }, { engine: "codex", configDir: codexHome, uses: ["code-review-checker", "remark-check", "worker-default"] }]);
-    assert.deepEqual(entry.linearPath, { kind: "mcp" });
-    assert.ok(starts().at(-1).args.includes(`mcp_servers.${oneOff.name}={url="http://127.0.0.1:9/",enabled=false}`));
-    const launch = jsonFromRun({ stdout: fs.readFileSync(entry.log, "utf8").split("\n")[0] });
-    assert.deepEqual(launch.mcpServers, ["linear", "playwright"]);
-    assert.deepEqual(launch.missingMcpServers, ["context7", "exa", "figma", "wonder", "paper"]);
-    assert.match(starts().at(-1).args.at(-1), /report.*figma/i);
     for (const actual of [entry.writable_roots, entry.workerWritableRoots, entry.capsule.writable_roots]) assert.deepEqual(actual, canonicalExpected);
-    const argsRoots = args => JSON.parse(args.find(a => a.startsWith("sandbox_workspace_write.writable_roots=")).split("=").slice(1).join("="));
-    assert.deepEqual(argsRoots(starts().at(-1).args), canonicalExpected);
+    assert.equal(starts().at(-1).args.some(a => a.startsWith("sandbox_workspace_write.")), false);
+    assert.equal(starts().at(-1).args.some(a => a.startsWith("mcp_servers.")), false);
     assert.equal(entry.capsule.head, head);
     assert.equal(starts().at(-1).gitDir, path.join(second, ".git"));
     assert.equal(starts().at(-1).gitSentinel, "preserve worker env");
@@ -1020,28 +961,11 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     fs.writeFileSync(path.join(worktree, 'foreign-unfinished.txt'), 'foreign unstaged work survives interruption\n');
     pass(run('git', ['add', 'own-unfinished.txt'], worktree, env));
     const interruptedDiff = pass(run('git', ['diff', '--binary', 'HEAD'], worktree, env)).stdout;
-    // Both shared and older MCP attempts refuse an app-only resume.
-    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "absent" });
-    await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile, addTool: oneOff }), /linear-unavailable/);
-    const pinned = json(path.join(state, "workers.json")), legacy = structuredClone(pinned);
-    delete legacy[request.issue].linearPath; delete legacy[request.issue].tools;
-    write(path.join(state, "workers.json"), legacy);
-    await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /this attempt writes Linear through the linear MCP server, which is no longer usable/);
-    write(path.join(state, "workers.json"), pinned); assert.equal(starts().length, 1);
-    // MONO-516: a resume checks the same logins and leaves the registry untouched when one is gone.
-    process.env.MONO_FAKE_LOGIN = JSON.stringify({ claude: false, seenFile, lockFile: path.join(state, "launch.lock") });
-    fs.rmSync(seenFile);
-    await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /login-expired: войди в Claude/);
-    assert.deepEqual(json(path.join(state, "workers.json")), pinned); assert.equal(starts().length, 1);
-    assert.ok(fs.readFileSync(seenFile, "utf8").trim().split("\n").map(JSON.parse).every(probe => probe.locked === false), "resume probes before the lock too");
-    process.env.MONO_FAKE_LOGIN = JSON.stringify({});
-    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [listed, figma] });
-    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile, addTool: oneOff });
-    for (const name of ["MONO_FAKE_LOGIN", "CLAUDE_CONFIG_DIR"]) delete process.env[name];
+    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
     for (let i = 0; i < 100 && starts().length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(starts().length, 2);
-    assert.ok(starts().at(-1).args.includes("--disable"));
-    assert.deepEqual(argsRoots(starts().at(-1).args), canonicalExpected);
+    assert.equal(starts().at(-1).args.includes("--disable"), false);
+    assert.equal(starts().at(-1).args.some(a => a.startsWith("sandbox_workspace_write.")), false);
     assert.deepEqual(starts().at(-1).credentialDigests, credentialDigests);
     assert.equal(fs.readFileSync(path.join(worktree, 'own-unfinished.txt'), 'utf8'), 'own staged work survives interruption\n');
     assert.equal(fs.readFileSync(path.join(worktree, 'foreign-unfinished.txt'), 'utf8'), 'foreign unstaged work survives interruption\n');
@@ -1050,39 +974,23 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     fs.unlinkSync(path.join(worktree, 'own-unfinished.txt'));
     fs.unlinkSync(path.join(worktree, 'foreign-unfinished.txt'));
     const resumed = json(path.join(state, "workers.json"))[request.issue];
-    assert.deepEqual(resumed.toolAdditions, [oneOffPin]);
-    assert.ok(resumed.mcpServers.includes(oneOff.name));
-    assert.ok(resumed.mcpServers.includes("figma"));
-    assert.ok(!resumed.missingMcpServers.includes("figma"));
     assert.equal(resumed.packVersion, pins.packVersion);
     assert.equal(resumed.sourceCommit, pins.sourceCommit);
     for (const actual of [resumed.writable_roots, resumed.workerWritableRoots, resumed.capsule.writable_roots]) assert.deepEqual(actual, canonicalExpected);
     assert.equal(starts().at(-1).gitDir, path.join(second, ".git"));
     assert.equal(process.env.GIT_DIR, path.join(second, ".git"));
     delete process.env.GIT_DIR;
-    await new Promise(resolve => setTimeout(resolve, 100));
-    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
-    assert.ok(json(path.join(state, "workers.json"))[request.issue].mcpServers.includes(oneOff.name));
-    await new Promise(resolve => setTimeout(resolve, 100));
-    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [
-      { ...listed, transport: { ...listed.transport, url: "https://changed.example/mcp" } }, figma,
-    ] });
-    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
-    const movedEndpoint = json(path.join(state, "workers.json"))[request.issue];
-    assert.deepEqual(movedEndpoint.toolAdditions, [oneOffPin]);
-    assert.ok(movedEndpoint.missingMcpServers.includes(oneOff.name));
-    assert.ok(!movedEndpoint.mcpServers.includes(oneOff.name));
     const siblings = process.platform === 'darwin' ? ['/Users/Shared/project'] : [];
     const regularExpected = [second, mailbox, path.join(second, ".git"), ...siblings].sort();
     const regularHead = pass(run("git", ["rev-parse", "HEAD"], second, env)).stdout.trim();
     await spawnWorker({ ...request, issue: "MONO-996", worktree: second, branch: "other", base: regularHead,
       writable_roots: siblings, workerWritableRoots: regularExpected });
     const regular = json(path.join(state, "workers.json"))["MONO-996"];
-    for (const actual of [regular.writable_roots, regular.workerWritableRoots, regular.capsule.writable_roots, argsRoots(starts().at(-1).args)]) assert.deepEqual(actual, regularExpected);
+    for (const actual of [regular.writable_roots, regular.workerWritableRoots, regular.capsule.writable_roots]) assert.deepEqual(actual, regularExpected);
     if (siblings.length) {
       await new Promise(resolve => setTimeout(resolve, 100));
       await resumeWorker({ root: state, issue: "MONO-996", resumeFile: dispatchFile });
-      assert.deepEqual(argsRoots(starts().at(-1).args), regularExpected);
+      assert.deepEqual(json(path.join(state, "workers.json"))["MONO-996"].workerWritableRoots, regularExpected);
     }
 
     const guarded = [
@@ -1133,7 +1041,6 @@ const r=cp.spawnSync(${JSON.stringify(realGit)},a,{stdio:'inherit'});process.exi
     const fresh = json(path.join(state, "workers.json"))[request.issue];
     assert.equal(fresh.attempt, 2);
     assert.equal(fresh.toolAdditions, undefined);
-    assert.ok(!fresh.mcpServers.includes(oneOff.name));
 
   } finally {
     try {

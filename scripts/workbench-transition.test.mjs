@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
@@ -617,7 +618,7 @@ test('Mac sleep does not consume 60 s active budget; late adoption at 60 * freq 
   api2.adoptByReads('tab');
   await waitUntil(() => !!api2.state().adoptionLate);
   assert.equal(api2.state().adopted, undefined);
-  assert.equal(api2.request(tool('s', 'ToolSearch', { query: 'select:mcp__linear__get_project' })).status, 2);
+  assert.equal(api2.request(tool('s', 'ToolSearch', { query: 'select:mcp__linear__RetrieveEntities' })).status, 2);
   const lateResult = await b2.send('finish {}');
   assert.equal(lateResult.outcome, 'провал перехода');
   assert.equal(lateResult.clock.adoption.withinLimit, false);
@@ -727,13 +728,20 @@ test('concurrent personal edit and open editor preserve user changes and report 
   await restored(f2);
 });
 
-const get = 'mcp__linear__get_project';
+const get = 'mcp__linear__RetrieveEntities';
 const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_listing_delta', addedTypes, removedTypes: [] } });
 const catalog = { type: 'attachment', attachment: { type: 'deferred_tools_delta', addedNames: [get], removedNames: [] } };
-const assigned = id => tool(id, get, { query: project.project });
+const assigned = id => tool(id, get, { entities: [{ type: 'Project', id: project.project }], selectByType: { Project: { teams: true } } });
 const toolRef = [{ type: 'tool_reference', tool_name: get }];
-const response = f => JSON.stringify({ id: project.project, uuid: project.projectId,
-  url: 'https://linear.app/darkdepot/project/example', teams: [{ id: f.registration.teamId }] });
+const response = f => JSON.stringify({
+  entities: [{
+    entityName: 'Project',
+    id: project.projectId,
+    identifier: project.project,
+    url: 'https://linear.app/darkdepot/project/example',
+    teams: [{ id: f.registration.teamId }],
+  }],
+});
 
 function childLog(f, api, role, id, launch, parentAgentId) {
   const stem = path.join(path.dirname(f.log('test')), 'test/subagents/agent-' + id);
@@ -792,7 +800,7 @@ for (const mode of ['foreground', 'async_launched']) test('full 7-step read-only
   guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
   append(answer('search', toolRef));
   const mainRead = assigned('main-read');
-  assert.equal(api.request(tool('other', get, { query: 'P-MONO-1' })).status, 2);
+  assert.equal(api.request(tool('other', get, { entities: [{ type: 'Project', id: 'P-MONO-1' }] })).status, 2);
   assert.equal(api.request(mainRead).status, 0);
   append(mainRead);
   append(answer('main-read', response(f)));

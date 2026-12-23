@@ -1241,16 +1241,16 @@ const ISSUE_DECISION_STEPS = {
 };
 const ISSUE_STEP_INPUTS = {
   "issue-start:label": ["issue-only"],
-  "issue-start:linear-readback": ["get_issue", "<start-issue-response.json>"],
+  "issue-start:linear-readback": ["RetrieveEntities", "<start-issue-response.json>"],
   "issue-start:approval-comment": ["Отпечаток:", "Owner principal:", "--owner-principal"],
   "issue-start:owner-author": ["--verify-owner"],
   "issue-start:live-fingerprint": ["--emit-fingerprint"],
-  "issue-edit:linear-readback": ["get_issue", "<edit-issue-response.json>"],
+  "issue-edit:linear-readback": ["RetrieveEntities", "<edit-issue-response.json>"],
   "issue-edit:live-fingerprint": ["--emit-fingerprint"],
 };
 
 
-const ISSUE_DESCRIPTION_EXTRACTOR = 'const fs=require("node:fs"); const issue=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(typeof issue.description!=="string") throw new Error("get_issue description missing"); fs.writeFileSync(process.argv[2],issue.description);';
+const ISSUE_DESCRIPTION_EXTRACTOR = 'const fs=require("node:fs"); const raw=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const issue=raw.entities?.[0]??raw; if(typeof issue.description!=="string") throw new Error("Issue description missing"); fs.writeFileSync(process.argv[2],issue.description);';
 const ISSUE_STEP_COMMANDS = Object.fromEntries(["start", "edit"].map(lane => [
   `issue-${lane}:live-fingerprint`, [
     `node -e '${ISSUE_DESCRIPTION_EXTRACTOR}' '<${lane}-issue-response.json>' '<${lane}-live-issue.md>'`,
@@ -1329,7 +1329,7 @@ function validateIssueDecisionSteps() {
     for (const invalid of [{}, { description: null }]) {
       fs.writeFileSync(response, JSON.stringify(invalid));
       const rejected = spawnSync(process.execPath, ["-e", ISSUE_DESCRIPTION_EXTRACTOR, response, bodyFile], { encoding: "utf8" });
-      if (rejected.status !== 1 || !rejected.stderr.includes("get_issue description missing")) fail("issue live description extractor: missing body accepted");
+      if (rejected.status !== 1 || !rejected.stderr.includes("Issue description missing")) fail("issue live description extractor: missing body accepted");
     }
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
   // Semantic wording remains review-owned, not a literal pin.
@@ -5662,14 +5662,9 @@ function modelActiveFiles(base) {
     for (const entry of fs.readdirSync(path.join(base, relative), { withFileTypes: true })) {
       const child = path.posix.join(relative, entry.name);
       if (entry.isDirectory()) walk(child);
-      else if (entry.isFile() && !/^scripts\/fixtures\/idea-gate\/probe\/(?:claude-code|codex)\/(?:get_project\.json|list_comments(?:\.limit4)?\.page-[1-3]\.json|calls\.json|README\.md|MANIFEST\.sha256)$/.test(child) &&
+      else if (entry.isFile() && !/^scripts\/fixtures\/idea-gate\/probe\/(?:claude-code|codex)\/(?:project\.json|comments(?:\.limit4)?\.page-[1-3]\.json|calls\.json|README\.md|MANIFEST\.sha256)$/.test(child) &&
         !/^scripts\/fixtures\/claude-pr-replies\/(?:attempt-1\/MONO-322-mono-deliver-a1\.jsonl|attempt-2\/MONO-322-mono-deliver-a2\.jsonl|attempt-[12]\/launch\/(?:entry|invocation|settings|startup-check)\.json)$/.test(child) &&
-        !/^scripts\/fixtures\/codex-gpt-rights-probe\/(?:provenance\.json|rollouts\/(?:stage(?:-helper-t[12])?|scout-(?:code|web|linear))\.jsonl|runs\/(?:stage-t[12](?:-resume)?|scout-(?:code|web|linear)-t[12](?:-resume)?|control-mcp-visible|host-(?:setup|reread)-target)\.events\.jsonl)$/.test(child) &&
         !/^scripts\/fixtures\/codex-gpt-scout-live\/(?:README\.md|scout-(?:code|web|linear(?:-missing)?)\.jsonl)$/.test(child) &&
-        child !== "scripts/fixtures/wall-channels-probe/startup.json" &&
-        !/^scripts\/fixtures\/wall-claude-probe\/host-run\/(?:results\.json|journals\/[a-z-]+\.jsonl)$/.test(child) &&
-        !/^scripts\/fixtures\/wall-codex-probe\/(?:host-run|resume-run)\/(?:results\.json|journals\/[a-z-]+\.(?:events|hooks|denials|rollout)\.jsonl)$/.test(child) &&
-        !/^scripts\/fixtures\/codex-linear-mcp-probe\/attempt-[12]\/invocation\.json$/.test(child) &&
         !/^scripts\/test-fixtures\/mono-580-source-(?:config|settings-defaults)\.json$/.test(child)) files.push(child);
     }
   }
@@ -6384,7 +6379,6 @@ const STRING_PINS = [
   ["references/orchestration-dispatch.md","codex-cli"],
   ["references/orchestration-dispatch.md","--add-dir"],
   ["references/orchestration.md","workers.json"],
-  ["references/orchestration-dispatch.md","sandbox_workspace_write.network_access"],
   ["references/orchestration-dispatch.md","git worktree add"],
   ["references/install.md","\"orchestration\""],
   ["scripts/verify.mjs","watch-workers.mjs"],
@@ -6479,7 +6473,7 @@ const STRING_PINS = [
   ["references/review-rubric.md","`advisory-ready`"],
   ["references/review-rubric.md","`needs-fixes`"],
   ["references/review-rubric.md","`blocked`"],
-  ["references/orchestration-delivery.md","EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
+  ["references/orchestration-delivery.md","EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
   ["references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
   ["skills/design/references/drawing.md", "«Утверждено»"],
@@ -7018,7 +7012,7 @@ const MACHINE_TOKENS = new Set([
   "Documentation workflow",
   "Drift candidate:",
   "EVENT:",
-  "EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
+  "EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
   "Exit disposition:",
   "Expansion destination:",
   "Frozen slice disposition:",
@@ -7233,7 +7227,6 @@ const MACHINE_TOKENS = new Set([
   "risky",
   "route_revision",
   "run",
-  "sandbox_workspace_write.network_access",
   "scope",
   "scope-drift-needs-handoff",
   "scripts/resolve-issue-context.mjs",

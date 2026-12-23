@@ -155,6 +155,7 @@
   ],
   "qa": {
     "beforeMerge": true,
+    "earlyStart": true,
     "seats": 1
   },
   "reviewBots": {

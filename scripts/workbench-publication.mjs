@@ -202,7 +202,7 @@ export function validateProbeManifest(manifest, expectedLabel = null) {
   if (!Array.isArray(manifest.sessions)) throw new Error('в манифесте корня проб нет списка сессий');
   if (manifest.revokedRights !== undefined) {
     if (!Array.isArray(manifest.revokedRights) ||
-        manifest.revokedRights.some(r => typeof r !== 'string' || !/^[a-z-]+:[a-z0-9_]+$/u.test(r))) {
+        manifest.revokedRights.some(r => typeof r !== 'string' || !/^[a-z-]+:[A-Za-z0-9_]+$/u.test(r))) {
       throw new Error('неверный список отозванных прав в манифесте корня проб');
     }
   }

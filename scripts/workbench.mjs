@@ -553,7 +553,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
             return value;
           } catch (error) {
             throw diagnostic('QA', new Error(error.message +
-              '. Перечитайте задачу через get_issue и заново опубликуйте ожидания QA'), current.product);
+              '. Перечитайте задачу через RetrieveEntities и заново опубликуйте ожидания QA'), current.product);
           }
         };
       }

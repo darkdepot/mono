@@ -36,7 +36,6 @@ function toolData(content) {
 }
 
 const TRACKED_WORKER_TOOLS = new Set([
-  'save_issue', 'save_comment', 'get_issue', 'list_comments',
   'UpdateIssue', 'PostComment', 'EditComment', 'RetrieveEntities',
 ]);
 
@@ -86,8 +85,8 @@ export function confirmedLinearWrites(log, issue) {
     const bare = stripLinearPrefix(tool);
     if (!result) return;
     const args = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
-    if (bare === 'save_comment' || bare === 'PostComment' || bare === 'EditComment') {
-      const ent = bare === 'save_comment' ? result : unwrapSingleEntity(result, 'Comment');
+    if (bare === 'PostComment' || bare === 'EditComment') {
+      const ent = unwrapSingleEntity(result, 'Comment');
       if (!ent || ent.trashed === true) return;
       if (bare === 'PostComment' && args.target && typeof args.target === 'object') {
         if (args.target.type !== 'Issue' && args.target.type !== 'Comment') return;
@@ -101,18 +100,13 @@ export function confirmedLinearWrites(log, issue) {
         if (!cKey && !cId) return;
       }
       if (ent.id && typeof ent.body === 'string') writes.set(ent.id, { body: ent.body });
-    } else if (bare === 'save_issue' || bare === 'UpdateIssue') {
-      const ent = bare === 'save_issue' ? result : unwrapSingleEntity(result, 'Issue');
+    } else if (bare === 'UpdateIssue') {
+      const ent = unwrapSingleEntity(result, 'Issue');
       const iss = normalizeIssueEntity(ent);
       const status = iss?.statusName ?? iss?.status;
-      if (bindIssue(iss, { requireUuid: bare === 'UpdateIssue' }) && status) {
+      if (bindIssue(iss, { requireUuid: true }) && status) {
         writes.set(issue, { id: iss.uuid ?? iss.key, status, updatedAt: iss.updatedAt ?? null });
       }
-    } else if (bare === 'list_comments') {
-      const extracted = extractCommentsPayload(result);
-      observeComments(extracted?.comments ?? (Array.isArray(result) ? result : []));
-    } else if (bare === 'get_issue') {
-      observeIssueRead(result);
     } else if (bare === 'RetrieveEntities') {
       const commentSel = fieldSelection(args.selectByType, 'Issue', 'comments');
       const commentsTruncated = commentSel !== undefined && selectionTruncatesComments(commentSel, { allowWindow: true });

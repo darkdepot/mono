@@ -10,7 +10,7 @@ const read=(host,name)=>JSON.parse(fs.readFileSync(`evals/scenarios/probe/sample
 // Recorded payloads, synthetic linkage/envelopes and command contents. Every
 // negative below is a synthetic perturbation, not an observed host refusal.
 function control(host,kind,shape='function'){
- const id='test-call',proof={tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'};
+ const id='test-call',proof={tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'};
  if(host==='codex'){
   const window=read(host,'trace-control-v0.41.0-async-order').items;
   const call={type:'response_item',payload:kind==='answer'||kind==='window'?{...window[0],call_id:id}:{type:`${shape}_call`.replace('custom_call','custom_tool_call'),name:kind==='command'?'exec_command':proof.tool,call_id:id,[shape==='function'?'arguments':'input']:'{}'}};
@@ -61,7 +61,7 @@ test('all recorded real trace and sample forms preserve native success through t
   const check=(request,expected='confirmed')=>{
    // Restore omitted native call metadata only for cut payload adapters.
    const c=request.call&&structuredClone(request.call);
-   if(host==='codex'&&c?.name==='exec'&&c.input===undefined)c.input='text(await tools.mcp__monotest__get_workspace({}));';
+   if(host==='codex'&&c?.name==='exec'&&c.input===undefined)c.input='text(await tools.mcp__monotest__GetCurrentUser({}));';
    if(host==='codex'&&c?.name==='request_user_input_async'&&c.arguments===undefined)c.arguments='{}';
    const events=[c,request.result].filter(Boolean).map(value=>host==='codex'&&value.type!=='event_msg'?{type:'response_item',payload:value}:value);
    const audit=auditRows(host,events.map((value,i)=>({value,line:i+1})));

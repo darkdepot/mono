@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,6 +15,7 @@ import {
   waitForPidExit,
 } from './test-fixtures/ready-barrier.mjs';
 import { startPackCli } from './test-fixtures/cli-worker.mjs';
+import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
@@ -101,7 +103,7 @@ const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pi
       fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
       git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
       const folder = path.join(base, version + suffix);
-      fs.cpSync(repo, folder, { recursive: true, verbatimSymlinks: true, filter: p => path.basename(p) !== '.git' });
+      cloneTree(repo, folder, { skip: ['.git'] });
       releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
     };
     snapshot('1.0.0');
@@ -165,11 +167,11 @@ function fixture(t, { qaPublication = false, tagInstaller = false, workbench = f
     atomicJson(path.join(profile, 'settings.json'), { custom: 'keep', extraKnownMarketplaces: { 'mono-marketplace': { autoUpdate: false, source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.0.0' } } } });
     atomicJson(path.join(profile, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.0.0' } } });
     const dest = path.join(profile, 'plugins/cache/mono-marketplace/mono/1.0.0');
-    fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.cpSync(releases['v1.0.0'].folder, dest, { recursive: true, verbatimSymlinks: true });
+    fs.mkdirSync(path.dirname(dest), { recursive: true }); cloneTree(releases['v1.0.0'].folder, dest);
     atomicJson(path.join(profile, 'plugins/installed_plugins.json'), { version: 2, plugins: { 'mono@mono-marketplace': [{ scope: 'user', installPath: dest, version: '1.0.0', gitCommitSha: releases['v1.0.0'].sha }] } });
   }
   const codex = env.CODEX_HOME, dest = path.join(codex, 'plugins/cache/mono-marketplace/mono/1.0.0');
-  fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.cpSync(releases['v1.0.0'].folder, dest, { recursive: true, verbatimSymlinks: true });
+  fs.mkdirSync(path.dirname(dest), { recursive: true }); cloneTree(releases['v1.0.0'].folder, dest);
   fs.writeFileSync(path.join(codex, 'config.toml'), '[marketplaces.mono-marketplace]\nref = "v1.0.0"\n');
   atomicJson(path.join(dest, '.codex-marketplace-install.json'), { revision: releases['v1.0.0'].sha });
   const options = { root, repo, tag: 'v1.1.0', config, home, env, profiles: [], removePlaces: [], codexOutsideWorkbench: false };
@@ -213,7 +215,7 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
 
 function addClaudeProfile(f, place, tag = 'v1.0.0') {
   const prior = f.releases[tag], folder = path.join(place, 'plugins/cache/mono-marketplace/mono', prior.version);
-  fs.mkdirSync(path.dirname(folder), { recursive: true }); fs.cpSync(prior.folder, folder, { recursive: true, verbatimSymlinks: true });
+  fs.mkdirSync(path.dirname(folder), { recursive: true }); cloneTree(prior.folder, folder);
   const entry = { source: { source: 'github', repo: 'darkdepot/mono', ref: tag } };
   atomicJson(path.join(place, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { ...entry, autoUpdate: false } } });
   atomicJson(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': entry });
@@ -1193,7 +1195,7 @@ function addRelease(f, version) {
   const git = (...args) => execFileSync('git', [...NO_AUTO_MAINT, '-C', f.repo, ...args], { env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   fs.writeFileSync(path.join(f.repo, 'VERSION'), version + '\n'); git('add', '.'); git('commit', '-qm', version); git('tag', '-f', 'v' + version);
   const folder = path.join(f.tmp, version + '-extra');
-  fs.cpSync(f.repo, folder, { recursive: true, verbatimSymlinks: true, filter: p => path.basename(p) !== '.git' });
+  cloneTree(f.repo, folder, { skip: ['.git'] });
   f.releases['v' + version] = { version, folder, sha: git('rev-parse', 'HEAD') }; atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
 }
 
@@ -1725,8 +1727,8 @@ test('Workbench installs only the installer profile when the default is excluded
   const cwd = f.product;
   const { binding } = ready.products[0];
   const target = { project: 'P-Q-23', projectId: '00000000-0000-4000-b000-000000000001' };
-  const project = { id: target.project, uuid: target.projectId, teams: [{ id: binding.teamId }],
-    url: 'https://linear.app/test-space/project/demo' };
+  const project = { entities: [{ id: target.projectId, type: 'Project', entityName: 'Project', identifier: target.project,
+    teams: [{ id: binding.teamId }], url: 'https://linear.app/test-space/project/demo', trashed: false }] };
   const role = releaseBundle(f, 'claude-work', ready.version).roles.handoff;
   atomicJson(path.join(work, 'sessions/98765001.json'), {
     pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId });
@@ -1735,9 +1737,10 @@ test('Workbench installs only the installer profile when the default is excluded
   const timestamp = new Date().toISOString();
   const events = [
     { type: 'agent_listing_delta', addedTypes: [role.name], removedTypes: [] },
-    { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project', 'mcp__linear__RetrieveEntities'], removedNames: [] },
+    { type: 'deferred_tools_delta', addedNames: ['mcp__linear__RetrieveEntities'], removedNames: [] },
     { type: 'assistant', message: { model: 'parent', content: [{ type: 'tool_use', id: 'read',
-      name: 'mcp__linear__get_project', input: { query: target.project } }] } },
+      name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Project', id: target.project }],
+        selectByType: { Project: { identifier: true, url: true, teams: true } } } }] } },
     { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: JSON.stringify(project) }] } },
   ];
   fs.writeFileSync(path.join(dir, sessionId + '.jsonl'), events.map(row => JSON.stringify({ ...row, sessionId, cwd, timestamp })).join('\n'));
@@ -2864,7 +2867,7 @@ test('Workbench downgrade accepts a settled user scope while only its project re
   addRelease(f, '1.3.0');
   const dir = f.profiles[1], file = path.join(dir, 'plugins/installed_plugins.json'), data = read(file);
   const folder = path.join(dir, 'plugins/cache/mono-marketplace/mono/1.3.0');
-  fs.cpSync(f.releases['v1.3.0'].folder, folder, { recursive: true, verbatimSymlinks: true });
+  cloneTree(f.releases['v1.3.0'].folder, folder);
   data.plugins['mono@mono-marketplace'].push({ scope: 'project', projectPath: f.product,
     installPath: folder, version: '1.3.0', gitCommitSha: f.releases['v1.3.0'].sha });
   atomicJson(file, data);
@@ -3420,7 +3423,7 @@ for (const fault of ['unverified', 'actual', 'folders', 'baseline alone', 'other
     if (fault === 'folders') known.folders = [path.join(f.tmp, 'different')];
     if (fault.startsWith('second')) {
       const extra = path.join(f.tmp, 'second');
-      fs.cpSync(folder, extra, { recursive: true, verbatimSymlinks: true });
+      cloneTree(folder, extra);
       known.folders.push(extra);
       f.fault({ extraCodex: extra });
       if (fault === 'second revision') atomicJson(path.join(extra, metadata), { revision: f.releases['v1.2.0'].sha });
@@ -3558,7 +3561,7 @@ test('Workbench cannot publish a release with two active Codex copies', async t 
   assert.equal(result.outcome, 'installed', result.reason);
   const folder = result.places.find(p => p.kind === 'codex').folders[0];
   const extra = path.join(f.tmp, 'extra-copy');
-  fs.cpSync(folder, extra, { recursive: true, verbatimSymlinks: true });
+  cloneTree(folder, extra);
   f.fault({ extraCodex: extra });
   const repeat = await f.run();
   assert.equal(repeat.outcome, 'stopped', repeat.reason);
@@ -3571,7 +3574,7 @@ test('Workbench rejects a disabled registration in a remembered Codex home', asy
   const initial = await f.run();
   assert.equal(initial.outcome, 'installed', initial.reason);
   const extra = path.join(f.tmp, 'disabled-copy');
-  fs.cpSync(initial.places.find(p => p.place === old).folders[0], extra, { recursive: true, verbatimSymlinks: true });
+  cloneTree(initial.places.find(p => p.place === old).folders[0], extra);
   f.env.CODEX_HOME = path.join(f.home, '.codex-other');
   f.fault({ extraCodex: extra, extraHome: old, disabled: true });
   const repeat = await f.run();
@@ -3810,7 +3813,7 @@ process.exit(12);
     const prior = f.releases[tag], dest = path.join(agyPlace, 'plugins/mono');
     fs.rmSync(dest, { recursive: true, force: true });
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.cpSync(prior.folder, dest, { recursive: true, verbatimSymlinks: true });
+    cloneTree(prior.folder, dest);
     atomicJson(path.join(dest, 'plugin.json'), { name: 'mono', version: prior.version, description: 'Mono', skills: ['./skills'] });
     const digest = agyTreeDigest(dest);
     atomicJson(path.join(dest, '.mono-agy-install.json'), {
@@ -3921,7 +3924,7 @@ test('Antigravity: login precheck, fresh-session mismatch, own-copy rollback (up
 
   // Fresh-session mismatch on update names place, both versions and both commits, and rolls back ONLY Antigravity.
   const stale = path.join(f.tmp, 'stale-1.0.0');
-  fs.cpSync(f.releases['v1.0.0'].folder, stale, { recursive: true, verbatimSymlinks: true });
+  cloneTree(f.releases['v1.0.0'].folder, stale);
   atomicJson(path.join(stale, '.mono-agy-install.json'), {
     source: 'darkdepot/mono', tag: 'v1.0.0', version: '1.0.0', revision: f.releases['v1.0.0'].sha, digest: 'sha256:' + 'a'.repeat(64),
   });

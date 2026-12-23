@@ -1,4 +1,6 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
+import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -167,7 +169,7 @@ function makeFakeWorkbenchEnv(t, prefix = 'mono-t7-wb-') {
   };
   execFileSync('git', ['init', '-q', '-b', 'main', repo], { env: gitEnv });
   for (const name of ['templates', 'agents']) {
-    fs.cpSync(path.join(REPO_ROOT, name), path.join(repo, name), { recursive: true });
+    cloneTree(path.join(REPO_ROOT, name), path.join(repo, name));
   }
   fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
   fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
@@ -210,9 +212,11 @@ function makeFakeWorkbenchEnv(t, prefix = 'mono-t7-wb-') {
     FAKE_CALLS: callsLog,
     MONO_DISABLE_TEMP_AGENT: '1',
   };
-  const fakeCli = `#!/usr/bin/env node
+  const cloneTreeUrl = new URL('./test-fixtures/clone-tree.mjs', import.meta.url).href;
+  const fakeCli = `#!${process.execPath}
 import fs from 'node:fs';
 import path from 'node:path';
+import { cloneTree } from ${JSON.stringify(cloneTreeUrl)};
 const tool=path.basename(process.argv[1]),args=process.argv.slice(2);
 const read=f=>JSON.parse(fs.readFileSync(f,'utf8'));
 const write=(f,v)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,JSON.stringify(v,null,2)+'\\n')};
@@ -248,7 +252,7 @@ if(tool==='claude'){
  const a=read(path.join(profile,'settings.json')).extraKnownMarketplaces['mono-marketplace'].source.ref;
  if(fault.failRef===a && (!fault.failProfile || profile.endsWith(fault.failProfile)))process.exit(17);
  const r=releases[a],dest=path.join(profile,'plugins/cache/mono-marketplace/mono',r.version);
- fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true});fs.cpSync(r.folder,dest,{recursive:true,verbatimSymlinks:true});
+ fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true});cloneTree(r.folder,dest);
  const old=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
  write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:{...old,'mono@mono-marketplace':[{scope:'user',installPath:dest,version:r.version,gitCommitSha:r.sha}]}});
  process.exit(0);
@@ -256,7 +260,7 @@ if(tool==='claude'){
 if(args[1]==='marketplace'){if(args[2]==='remove'){if(fs.existsSync(path.join(profile,'config.toml')))fs.unlinkSync(path.join(profile,'config.toml'));if(fault.codexWipeOnRemove){fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true})}process.exit(0)}const ref=args[args.indexOf('--ref')+1];if(fault.codexMarketplaceAddFail===true || fault.codexMarketplaceAddFail===ref){process.stderr.write('simulated codex marketplace add failure for '+ref+'\\n');process.exit(1)}fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0)}
 if(args[1]==='list'){if(fault.codexListFail){process.stderr.write('simulated codex list error\\n');process.exit(1)}let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const f=installed();if(fs.existsSync(f))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(f,'VERSION'),'utf8').trim(),source:{source:'local',path:f}}]}console.log(JSON.stringify({installed:list}));process.exit(0)}
 const folder=installed(),v=path.basename(folder),r=releases['v'+v];
-fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});fs.cpSync(r.folder,folder,{recursive:true,verbatimSymlinks:true});
+fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});cloneTree(r.folder,folder);
 write(path.join(folder,'.codex-marketplace-install.json'),{revision:r.sha,ref_name:'v'+v});
 console.log(JSON.stringify({plugin:{installPath:folder}}));
 `;

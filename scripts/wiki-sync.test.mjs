@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";

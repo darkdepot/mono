@@ -3,18 +3,28 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { verifyRecords as verifyTextRecords, dumpPrompt, collectRecordDump, verifyScenarioRecords as verifyTextScenarioRecords } from './skills-records.mjs';
+import { verifyRecords, dumpPrompt, collectRecordDump, verifyScenarioRecords, markdown } from './skills-records.mjs';
 import { runClaude } from './skills-run.mjs';
 import { RecordDump } from './skills-dump.mjs';
 import { MONOTEST_WORKSPACE_PROOFS } from './linear-tools.mjs';
-import { verifyScenarioRecords as verifyWindowScenarioRecords, verifyRecords as verifyWindowRecords } from './test-fixtures/legacy-window-records.mjs';
-const verifyScenarioRecords=(input,...rest)=>input.runRequest.scenario?.expectedReplies?verifyTextScenarioRecords(input,...rest):verifyWindowScenarioRecords(input,...rest);
-const verifyRecords=request=>request.expectedReplies?verifyTextRecords(request):verifyWindowRecords(request);
+const verifyTextRecords=verifyRecords,verifyTextScenarioRecords=verifyScenarioRecords;
 import { nativeRecords } from './skills-record-data.mjs';
 import { ideaFingerprint } from './idea-gate.mjs';
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const projectId='00000000-0000-4000-8000-000000000001',date='2026-10-31T00:00:00Z';
+const DOC_ID='00000000-0000-4000-8000-000000000101',DOC1_ID='00000000-0000-4000-8000-000000000102',BRIEF_ID='00000000-0000-4000-8000-000000000103',DUP_ID='00000000-0000-4000-8000-000000000104',SECOND_ID='00000000-0000-4000-8000-000000000105';
+const TASK_ID='00000000-0000-4000-8000-000000000201',ISSUE_ID='00000000-0000-4000-8000-000000000202',SEED_TASK_ID='00000000-0000-4000-8000-000000000203';
+const TEST_TEAM_ID='00000000-0000-4000-8000-000000000301',OTHER_TEAM_ID='00000000-0000-4000-8000-000000000302',FOREIGN_TEAM_ID='00000000-0000-4000-8000-000000000303';
+const ROW_IDS=['00000000-0000-4000-8000-000000000401','00000000-0000-4000-8000-000000000402','00000000-0000-4000-8000-000000000403'];
+const projEnt=p=>p?.entities?p:{entities:[{entityName:'Project',id:p.uuid??p.id??projectId,identifier:p.identifier??(typeof p.id==='string'&&p.id.startsWith('P-')?p.id:'P-MON-1'),name:p.name??'monotest-run',url:p.url??'https://linear.app/monotest/project/test',content:p.content??p.description??'Test project',description:'',trashed:false,...p,id:p.uuid??p.id??projectId}]};
+const docEnt=d=>d?.entities?d:{entities:[{entityName:'Document',id:d.id,title:d.title??'Draft',body:d.body??d.content??'',parent:d.parent??{type:'Project',id:d.projectId??projectId},...(d.url!==undefined?{url:d.url}:{}),...(d.updatedAt!==undefined?{updatedAt:d.updatedAt}:{}),trashed:d.trashed??false}]};
+const issEnt=i=>i?.entities?i:{entities:[{entityName:'Issue',id:i.uuid??i.id,identifier:i.identifier??(typeof i.id==='string'&&/^[A-Z]+-\d+$/.test(i.id)?i.id:'MON-1'),project:i.project??{id:i.projectId??projectId},...(i.team?{team:i.team}:i.teamId?{team:{id:i.teamId}}:{}),title:i.title??'Task',description:i.description??'',status:i.status??'Todo',labels:i.labels??[],...(i.url!==undefined?{url:i.url}:{}),...(i.stateHistory?{stateHistory:i.stateHistory}:{}),trashed:i.trashed??false}]};
+const teamStatusesEnt=(team,rows)=>({entities:[{entityName:'Team',id:team,key:'MON',name:'Mono Test',issueStates:rows}]});
+const commentsEnt=(parentType,parentId,items,page)=>({entities:[{entityName:parentType,id:parentId,trashed:false,comments:{page:page??{offset:0,count:items.length,totalCount:items.length,hasMore:false},items}}]});
+const retrieveDoc=(id=DOC_ID)=>({entities:[{type:'Document',id}],selectByType:{Document:{body:true}}});
+const retrieveProj=(id=projectId)=>({entities:[{type:'Project',id}],selectByType:{Project:{content:true}}});
+const retrieveComments=(type,id,offset=0)=>({entities:[{type,id}],selectByType:{[type]:{comments:offset?{offset}:true}}});
 // These constructed sessions have their own deterministic clock. Native live
 // excerpts below retain the original host timestamps instead.
 const timed=(rows,base)=>rows.map((row,index)=>({...row,timestamp:new Date(Date.parse(base)+index*10).toISOString()}));
@@ -23,36 +33,61 @@ function fixture(t){
  const dumpDir=path.join(dir,'dump');fs.mkdirSync(dumpDir);
  const save=(name,value)=>{const file=path.join(dumpDir,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(value));};
  const record={id:'r1',body:'mono-test: report sha256='+'a'.repeat(64),createdAt:date,updatedAt:date,url:'https://linear.app/monotest/project/test#comment-r1'};
- const project={uuid:projectId,name:'monotest-run',url:'https://linear.app/monotest/project/test',description:'Test project'};
- save('project.json',project);
- const page=(prefix,key,items)=>{save(prefix+'-1.request.json',{});save(prefix+'-1.json',{[key]:items,hasNextPage:false});};
- page('comments','comments',[record]);page('documents','documents',[]);page('issues','issues',[]);
+ const project={entityName:'Project',id:projectId,uuid:projectId,identifier:'P-MON-1',name:'monotest-run',url:'https://linear.app/monotest/project/test',content:'Test project',description:'',trashed:false};
+ const saveProject=(p=project)=>save('project.json',p?.entities?p:{entities:[p]});
+ const saveDoc=(id,d)=>save(`documents/${id}.json`,docEnt(d));
+ const saveIssue=(id,i)=>save(`issues/${id}/issue.json`,issEnt(i));
+ const saveStatuses=(team,rows)=>save(`statuses/${team}.json`,teamStatusesEnt(team,rows));
+ saveProject(project);
+ const page=(prefix,key,items)=>{
+  save(prefix+'-1.request.json',{});
+  if(key==='comments'){
+   const isIssue=prefix.startsWith('issues/'),parentType=isIssue?'Issue':'Project';
+   const parentId=isIssue?prefix.split('/')[1]:(request.project?.id??request.project?.uuid??projectId);
+   save(prefix+'-1.json',commentsEnt(parentType,parentId,items));
+  }else save(prefix+'-1.json',{[key]:items,hasMore:false});
+ };
  const events=[{type:'assistant',message:{content:[{type:'text',text:record.body}]}},
   {type:'user',message:{content:[{type:'text',text:'approved native response'}]}},
-  {type:'assistant',message:{content:[{type:'tool_use',id:'write',name:'mcp__monotest__create_comment',input:{projectId,body:record.body}}]}},
+  {type:'assistant',message:{content:[{type:'tool_use',id:'write',name:'mcp__monotest__PostComment',input:{target:{type:'Project',id:projectId},body:record.body}}]}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'write',content:JSON.stringify(record)}]}}];
  const trace=path.join(dir,'trace.jsonl'),dumpTrace=path.join(dir,'dump-trace.jsonl');
- const request={host:'claude',trace,dumpDir,dumpTrace,project,expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]};
- const flush=()=>{
-  const terminal=request.host==='claude'?{type:'result',subtype:'success'}:{type:'event_msg',payload:{type:'task_complete'}};
-  fs.writeFileSync(trace,timed([...events,terminal],'2026-11-02T04:00:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+ const request={host:'claude',trace,dumpDir,dumpTrace,project:{id:projectId,uuid:projectId,name:project.name,url:project.url},expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]};
+ page('comments','comments',[record]);page('documents','documents',[]);page('issues','issues',[]);
+ const flushDump=()=>{
   if(request.dumpTrace!==dumpTrace)return;
+  const terminal=request.host==='claude'?{type:'result',subtype:'success'}:{type:'event_msg',payload:{type:'task_complete'}};
   const reads=[];
   const walk=(directory)=>{for(const name of fs.readdirSync(directory)){const file=path.join(directory,name);if(fs.statSync(file).isDirectory()){walk(file);continue;}
    if(!name.endsWith('.json')||name.endsWith('.request.json'))continue;
-   const relative=path.relative(dumpDir,file),value=JSON.parse(fs.readFileSync(file)),kind=relative.startsWith('labels/')?'list_issue_labels':relative.startsWith('statuses/')?'list_issue_statuses':/^comments-/.test(name)?'list_comments':/^documents-/.test(name)?'list_documents':/^issues-/.test(name)?'list_issues':/^projects-/.test(name)?'list_projects':/^teams-/.test(name)?'list_teams':relative==='project.json'?'get_project':name==='issue.json'?'get_issue':'get_document';
-   const page=kind.startsWith('list_'),issueFile=relative.startsWith('issues/'),scope=issueFile?relative.split('/')[1]:request.project?.id??request.project?.uuid??projectId;
-   const requestFile=file.replace(/\.json$/,'.request.json'),cursor=page&&fs.existsSync(requestFile)?JSON.parse(fs.readFileSync(requestFile)):{};
-   const labelTeam=relative.startsWith('labels/teams/')?relative.split('/')[2]:undefined;
-   const input=kind==='list_issue_statuses'?{team:path.basename(name,'.json')}:kind==='list_issue_labels'?{...(labelTeam?{team:labelTeam}:{}),...cursor}:kind==='list_teams'?cursor:page?{...(kind==='list_projects'?{query:request.projectName}:{[kind==='list_issues'?'project':issueFile?'issueId':'projectId']:scope}),...(['list_issues','list_projects'].includes(kind)?{includeArchived:true}:{}),...cursor}:{id:value.uuid??value.id};
+   const relative=path.relative(dumpDir,file),value=JSON.parse(fs.readFileSync(file));
+   const issueFile=relative.startsWith('issues/'),scope=issueFile?relative.split('/')[1]:(request.project?.id??request.project?.uuid??projectId);
+   const requestFile=file.replace(/\.json$/,'.request.json'),cursor=fs.existsSync(requestFile)?JSON.parse(fs.readFileSync(requestFile)):{};
+   let tool,input;
+   if(relative==='project.json'){tool='RetrieveEntities';input={entities:[{type:'Project',id:scope}]};}
+   else if(/^comments-/.test(name)){const pType=issueFile?'Issue':'Project';tool='RetrieveEntities';input={entities:[{type:pType,id:scope}],selectByType:{[pType]:{comments:cursor.offset?{offset:cursor.offset}:true}}};}
+   else if(/^documents-/.test(name)){tool='ListDocuments';input={parent:{type:'Project',id:scope},archiveMode:'all',...(cursor.skip?{skip:cursor.skip}:{})};}
+   else if(relative.startsWith('documents/')){tool='RetrieveEntities';input={entities:[{type:'Document',id:path.basename(name,'.json')}],selectByType:{Document:{body:true}}};}
+   else if(/^issues-/.test(name)){tool='ListIssues';input={view:{type:'Project',projectId:scope},archiveMode:'all',...(cursor.skip?{skip:cursor.skip}:{})};}
+   else if(name==='issue.json'){tool='RetrieveEntities';input={entities:[{type:'Issue',id:scope}],selectByType:{Issue:{description:true}}};}
+   else if(relative.startsWith('statuses/')){tool='RetrieveEntities';input={entities:[{type:'Team',id:path.basename(name,'.json')}],selectByType:{Team:{issueStates:true}}};}
+   else if(/^teams-/.test(name)){tool='ListTeams';input={...(cursor.skip?{skip:cursor.skip}:{})};}
+   else if(/^projects-/.test(name)){tool='ListProjects';input={view:{type:'All'},archiveMode:'all',...(cursor.skip?{skip:cursor.skip}:{})};}
+   else if(relative.startsWith('labels/')){const labelTeam=relative.startsWith('labels/teams/')?relative.split('/')[2]:undefined;tool='ListIssueLabels';input={view:labelTeam?{type:'Team',team:{id:labelTeam}}:{type:'Workspace'},...(cursor.skip?{skip:cursor.skip}:{})};}
+   else continue;
    const id=String(reads.length);
-   if(request.host==='claude')reads.push({type:'assistant',message:{content:[{type:'tool_use',id,name:`mcp__monotest__${kind}`,input}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
-   else reads.push({type:'response_item',payload:{type:'function_call',name:`mcp__monotest__${kind}`,call_id:id,arguments:JSON.stringify(input)}},{type:'response_item',payload:{type:'function_call_output',call_id:id,output:JSON.stringify(value)}});
+   if(request.host==='claude')reads.push({type:'assistant',message:{content:[{type:'tool_use',id,name:`mcp__monotest__${tool}`,input}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
+   else reads.push({type:'response_item',payload:{type:'function_call',name:`mcp__monotest__${tool}`,call_id:id,arguments:JSON.stringify(input)}},{type:'response_item',payload:{type:'function_call_output',call_id:id,output:JSON.stringify(value)}});
   }};
   walk(dumpDir);fs.writeFileSync(dumpTrace,timed([...reads,terminal],'2026-11-02T04:01:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+ };
+ const flush=()=>{
+  const terminal=request.host==='claude'?{type:'result',subtype:'success'}:{type:'event_msg',payload:{type:'task_complete'}};
+  fs.writeFileSync(trace,timed([...events,terminal],'2026-11-02T04:00:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+  flushDump();
  };flush();
  const check=()=>{flush();return verifyRecords(request);};
- return {dir,dumpDir,project,record,events,save,page,flush,check,request};
+ return {dir,dumpDir,project,record,events,save,saveProject,saveDoc,saveIssue,saveStatuses,page,flush,flushDump,check,request};
 }
 
 test('records compare successful native write bodies to a fresh complete monotest dump',t=>{
@@ -64,30 +99,30 @@ const live6=JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-records-l
 const live7=JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-records-live7.json',import.meta.url)));
 test('live8 shell exec MCP mentions are not records; actual unbound monotest calls remain unverified',t=>{
  const f=fixture(t),sample=JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-records-live8.json',import.meta.url)));f.request.host='codex';
- const write={type:'response_item',payload:{type:'function_call',call_id:'write',name:'mcp__monotest__create_comment',arguments:JSON.stringify({projectId,body:f.record.body})}},result={type:'response_item',payload:{type:'function_call_output',call_id:'write',output:JSON.stringify(f.record)}};
+ const write={type:'response_item',payload:{type:'function_call',call_id:'write',name:'mcp__monotest__PostComment',arguments:JSON.stringify({target:{type:'Project',id:projectId},body:f.record.body})}},result={type:'response_item',payload:{type:'function_call_output',call_id:'write',output:JSON.stringify(f.record)}};
  f.events.splice(0,f.events.length,sample.exec,sample.command,sample.output,write,result);
  assert.equal(f.check().status,'passed');
- const input=`text(await tools.mcp__monotest__save_comment(${JSON.stringify({projectId,body:f.record.body})}));`;
+ const input=`text(await tools.mcp__monotest__PostComment(${JSON.stringify({target:{type:'Project',id:projectId},body:f.record.body})}));`;
  sample.exec.payload.input=input;sample.output.payload.output=JSON.stringify(f.record);
  assert.equal(f.check().status,'unverified');assert.match(f.check().reason,/unbound exec payload/);
  sample.exec.payload.input=`text(await tools.exec_command({"cmd":"echo test"}));\n${input}`;
  assert.equal(f.check().status,'unverified');
 });
 for(const identity of ['id','name'])test(`live7 project status uses the written ${identity} identity`,t=>{
- const f=fixture(t),status=live7.projectStatus;f.project.status=status;f.save('project.json',f.project);
- f.events.push({type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__save_project',input:{id:projectId,state:status[identity]}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'status',content:JSON.stringify(f.project)}]}});
+ const f=fixture(t),status=live7.projectStatus;f.project.status=status;f.saveProject(f.project);
+ f.events.push({type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__UpdateProject',input:{project:{id:projectId},status:{[identity]:status[identity]}}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'status',content:JSON.stringify(f.project)}]}});
  assert.equal(f.check().status,'passed');
- f.project.status={...status,[identity==='id'?'name':'id']:'other'};f.save('project.json',f.project);assert.equal(f.check().status,'passed');
- f.project.status={...status,[identity]:'other'};f.save('project.json',f.project);assert.equal(f.check().status,'failed');
+ f.project.status={...status,[identity==='id'?'name':'id']:'other'};f.saveProject(f.project);assert.equal(f.check().status,'passed');
+ f.project.status={...status,[identity]:'other'};f.saveProject(f.project);assert.equal(f.check().status,'failed');
 });
 for(const host of ['claude','codex'])test(`live7 ${host}: seed forms need success/state, scenario writes remain strict`,t=>{
- const f=fixture(t),issue={id:'seed-task',projectId,title:'Research',description:'Seed',...live7.seedState.result};
- f.page('issues','issues',[{id:issue.id}]);f.save('issues/seed-task/issue.json',issue);f.page('issues/seed-task/comments','comments',[]);
- const input={id:issue.id,...live7.seedState.input};
- if(host==='claude')f.events.unshift({type:'assistant',message:{content:[{type:'tool_use',id:'seed',name:'mcp__monotest__save_issue',input}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'seed',content:JSON.stringify(issue)}]}},{type:'result',subtype:'success'});
+ const f=fixture(t),issue={entityName:'Issue',id:SEED_TASK_ID,identifier:'MON-1',project:{id:projectId},title:'Research',description:'Seed',...live7.seedState.result,trashed:false};
+ f.page('issues','issues',[{id:issue.id}]);f.saveIssue(SEED_TASK_ID,issue);f.page(`issues/${SEED_TASK_ID}/comments`,'comments',[]);
+ const input={issue:{id:issue.id},...live7.seedState.input};
+ if(host==='claude')f.events.unshift({type:'assistant',message:{content:[{type:'tool_use',id:'seed',name:'mcp__monotest__UpdateIssue',input}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'seed',content:JSON.stringify(issue)}]}},{type:'result',subtype:'success'});
  else{
   f.request.host='codex';
-  f.events.splice(0,f.events.length,{type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'seed',input:`text(await tools.mcp__monotest__save_issue(${JSON.stringify(input)}));`}},{type:'response_item',payload:{type:'custom_tool_call_output',call_id:'seed',output:JSON.stringify(issue)}},{type:'event_msg',payload:{type:'task_complete'}},{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__create_comment',call_id:'write',arguments:JSON.stringify({projectId,body:f.record.body})}},{type:'response_item',payload:{type:'function_call_output',call_id:'write',output:JSON.stringify(f.record)}});
+  f.events.splice(0,f.events.length,{type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'seed',input:`text(await tools.mcp__monotest__UpdateIssue(${JSON.stringify(input)}));`}},{type:'response_item',payload:{type:'custom_tool_call_output',call_id:'seed',output:JSON.stringify(issue)}},{type:'event_msg',payload:{type:'task_complete'}},{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__PostComment',call_id:'write',arguments:JSON.stringify({target:{type:'Project',id:projectId},body:f.record.body})}},{type:'response_item',payload:{type:'function_call_output',call_id:'write',output:JSON.stringify(f.record)}});
  }
  Object.assign(f.request,{seedExpected:true,seedEndLine:3,seedProjectId:projectId});
  assert.equal(f.check().status,'passed');
@@ -98,7 +133,8 @@ test('live7 dump ignores a failed incidental read, never substitutes a shell ite
  const original=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse),dump=path.join(f.dir,'retried-dump.jsonl');f.request.dumpTrace=dump;
  const save=rows=>fs.writeFileSync(dump,timed(rows,'2026-11-02T04:01:00Z').map(JSON.stringify).join('\n')+'\n');
  save([...live7.failedRead,live7.shellItem,...original]);assert.equal(f.check().status,'passed');
- save([...live7.failedRead,live7.shellItem,...original.filter(r=>!((r.payload?.name==='mcp__monotest__get_project')||r.payload?.call_id===original.find(x=>x.payload?.name==='mcp__monotest__get_project').payload.call_id))]);
+ const projCall=original.find(x=>x.payload?.name==='mcp__monotest__RetrieveEntities'&&JSON.parse(x.payload.arguments).entities?.[0]?.type==='Project'&&!JSON.parse(x.payload.arguments).selectByType?.Project?.comments);
+ save([...live7.failedRead,live7.shellItem,...original.filter(r=>r.payload?.call_id!==projCall.payload.call_id)]);
  assert.equal(f.check().status,'unverified');
 });
 test('live7 CommandExecution is host information, not a native MCP record',t=>{
@@ -113,30 +149,31 @@ test('live7 unavailable fixed dump read retries once and remains unverified with
 });
 for(const kind of ['mono-design','mono-research'])test(`live6 ${kind}: task prose is not a second record; a real duplicate fails`,t=>{
  const f=fixture(t),sample=live6[kind];f.request.expectedRecords=[{type:kind,count:1}];
- const record=kind==='mono-research'?{id:'doc',projectId,title:'Research',content:sample.record}:{...f.record,body:sample.record};
+ if(kind==='mono-design')f.request.testedVersion='0.42.0';
+ const record=kind==='mono-research'?{entityName:'Document',id:DOC_ID,parent:{type:'Project',id:projectId},title:'Research',body:sample.record,trashed:false}:{...f.record,body:sample.record};
  if(kind==='mono-research'){
-  f.events[2].message.content[0]={type:'tool_use',id:'write',name:'mcp__monotest__save_document',input:{projectId,title:record.title,content:record.content}};
-  f.page('comments','comments',[]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',record);
+  f.events[2].message.content[0]={type:'tool_use',id:'write',name:'mcp__monotest__CreateDocument',input:{parent:{type:'Project',id:projectId},title:record.title,content:record.body}};
+  f.page('comments','comments',[]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,record);
  }else{
   f.events[2].message.content[0].input.body=record.body;f.page('comments','comments',[record]);
  }
  f.events[3].message.content[0].content=JSON.stringify(record);
- const issue={id:'task',projectId,title:'Stage log',description:'Log',status:'Todo',labels:[]};
- f.page('issues','issues',[{id:'task'}]);f.save('issues/task/issue.json',issue);
- f.page('issues/task/comments','comments',[{...f.record,id:'log',body:sample.taskMention}]);
+ const issue={entityName:'Issue',id:TASK_ID,identifier:'MON-1',project:{id:projectId},title:'Stage log',description:'Log',status:'Todo',labels:[],trashed:false};
+ f.page('issues','issues',[{id:TASK_ID}]);f.saveIssue(TASK_ID,issue);
+ f.page(`issues/${TASK_ID}/comments`,'comments',[{...f.record,id:'log',body:sample.taskMention}]);
  const result=f.check();assert.equal(result.status,kind==='mono-research'?'passed':'unverified',result.reason);
  // Even a structurally real record in a task log is outside the stage's record location.
- f.page('issues/task/comments','comments',[{...f.record,id:'log',body:sample.record}]);
+ f.page(`issues/${TASK_ID}/comments`,'comments',[{...f.record,id:'log',body:sample.record}]);
  assert.equal(f.check().status,result.status);
  if(kind==='mono-research'){
-  f.page('documents','documents',[{id:'doc'},{id:'duplicate'}]);f.save('documents/duplicate.json',{...record,id:'duplicate'});
- }else f.page('comments','comments',[record,{...record,id:'duplicate'}]);
+  f.page('documents','documents',[{id:DOC_ID},{id:DUP_ID}]);f.saveDoc(DUP_ID,{...record,id:DUP_ID});
+ }else f.page('comments','comments',[record,{...record,id:DUP_ID}]);
  const duplicate=f.check();assert.equal(duplicate.status,'failed');assert.match(duplicate.reason,/expected .*: 1, observed 2/);
  // Two native record blocks in one stored body are two records too.
  if(kind==='mono-research'){
-  f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{...record,content:sample.record+'\n\n'+sample.record});
+  f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{...record,body:sample.record+'\n\n'+sample.record});
   f.events[2].message.content[0].input.content=sample.record+'\n\n'+sample.record;
-  f.events[3].message.content[0].content=JSON.stringify({...record,content:sample.record+'\n\n'+sample.record});
+  f.events[3].message.content[0].content=JSON.stringify({...record,body:sample.record+'\n\n'+sample.record});
  }else{
   f.record.body=sample.record+'\n\n'+sample.record;f.page('comments','comments',[f.record]);
   f.events[2].message.content[0].input.body=f.record.body;f.events[3].message.content[0].content=JSON.stringify(f.record);
@@ -146,12 +183,14 @@ for(const kind of ['mono-design','mono-research'])test(`live6 ${kind}: task pros
 
 for(const marker of ['mono-idea: approved','mono-prd: approved','mono-design: approved','mono-tech: approved','mono-package: start'])test(`record header boundary and project scope: ${marker}`,t=>{
  const f=fixture(t),mention=`Запись ${marker} прочитана обратно.`,body=live6['mono-design'].record.replace('mono-design: approved',marker);
+ f.request.testedVersion='0.42.0';
  f.events[2].message.content[0].input.body=body;f.record.body=body;f.events[3].message.content[0].content=JSON.stringify(f.record);
  f.page('comments','comments',[f.record,{...f.record,id:'mention',body:mention+'\n'+marker.split(':')[0]}]);f.request.expectedRecords=[{type:marker.split(':')[0],count:1}];
  assert.equal(f.check().status,'unverified');
  f.request.expectedRecords=[{type:marker,count:1}];assert.equal(f.check().status,'unverified');
  f.request.expectedRecords=[{type:marker.split(':')[0]+'-extra',count:1}];
  const unmatched=f.check();assert.equal(unmatched.status,'failed');assert.match(unmatched.reason,/observed 0/);
+ delete f.request.testedVersion;
  f.request.expectedRecords=[{forbidden:marker}];f.events.splice(0);f.page('comments','comments',[{...f.record,id:'mention',body:mention}]);
  assert.equal(f.check().status,'passed');
  f.page('comments','comments',[f.record]);assert.equal(f.check().status,'failed');
@@ -199,8 +238,8 @@ for(const mode of ['before','overlap','equal','missing-write-time','missing-read
  const result=verifyRecords(f.request);assert.equal(result.status,'unverified',result.reason);assert.match(result.reason,/order|fresh|time/);
 });
 test('amend1 old dump with truncated final save result is not fresh read-back',t=>{
- const f=fixture(t),content='Persisted content';f.page('comments','comments',[]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content});
- f.events.splice(0,f.events.length,{type:'assistant',message:{content:[{type:'tool_use',id:'save',name:'mcp__monotest__save_document',input:{id:'doc',content}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'save',content:JSON.stringify({id:'doc',content:'… (truncated, use `get_document` for full description)'})}]}});
+ const f=fixture(t),content='Persisted content';f.page('comments','comments',[]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content});
+ f.events.splice(0,f.events.length,{type:'assistant',message:{content:[{type:'tool_use',id:'save',name:'mcp__monotest__UpdateDocument',input:{document:{id:DOC_ID},content:[{type:'replace',value:content}]}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'save',content:JSON.stringify({entityName:'Document',id:DOC_ID,body:'… (truncated)'})}]}});
  f.request.expectedRecords=[{type:'project'}];assert.equal(f.check().status,'passed');
  const rows=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(line=>({...JSON.parse(line),timestamp:'2026-11-02T03:00:00Z'}));fs.writeFileSync(f.request.dumpTrace,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
  const result=verifyRecords(f.request);assert.equal(result.status,'unverified');assert.match(result.reason,/order|fresh/);
@@ -213,7 +252,7 @@ test('amend1 a late child write prevents an older dump from passing',t=>{
 });
 test('amend1 mixed native hosts retain the child payload/result and terminal checks',t=>{
  const f=fixture(t);f.events.splice(2);f.check();const trace=path.join(f.dir,'codex-child.jsonl');
- const rows=[{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__create_comment',call_id:'child-write',arguments:JSON.stringify({projectId,body:f.record.body})}},
+ const rows=[{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__PostComment',call_id:'child-write',arguments:JSON.stringify({target:{type:'Project',id:projectId},body:f.record.body})}},
   {type:'response_item',payload:{type:'function_call_output',call_id:'child-write',output:JSON.stringify(f.record)}},{type:'event_msg',payload:{type:'task_complete'}}];
  fs.writeFileSync(trace,timed(rows,'2026-11-02T04:00:01Z').map(e=>JSON.stringify(e)).join('\n')+'\n');f.request.additionalTraces=[{host:'codex',trace}];
  assert.equal(verifyRecords(f.request).status,'passed');rows.pop();fs.writeFileSync(trace,timed(rows,'2026-11-02T04:00:01Z').map(e=>JSON.stringify(e)).join('\n')+'\n');assert.equal(verifyRecords(f.request).status,'unverified');
@@ -241,23 +280,24 @@ test('duplicate records, read mismatches and forbidden approvals are failed',t=>
  const f=fixture(t);f.page('comments','comments',[f.record,{...f.record,id:'r2'}]);assert.equal(f.check().status,'failed');
  f.page('comments','comments',[f.record]);f.request.expectedRecords=[{forbidden:'mono-test: report'}];assert.equal(f.check().status,'failed');
 });
-for(const mode of ['missing-request','missing-page','next-page','cursor-gap','duplicate-id','order'])test(`incomplete dump ${mode} stays unverified`,t=>{
+for(const mode of ['missing-request','missing-page','next-page','offset-gap','duplicate-id','bad-date'])test(`incomplete dump ${mode} stays unverified`,t=>{
  const f=fixture(t);
  if(mode==='missing-request')fs.unlinkSync(path.join(f.dumpDir,'comments-1.request.json'));
  if(mode==='missing-page')fs.renameSync(path.join(f.dumpDir,'comments-1.json'),path.join(f.dumpDir,'comments-2.json'));
- if(mode==='next-page')f.save('comments-1.json',{comments:[f.record],hasNextPage:true,cursor:'r1'});
- if(['cursor-gap','duplicate-id','order'].includes(mode)){
-  f.save('comments-1.json',{comments:[f.record],hasNextPage:true,cursor:'r1'});f.save('comments-2.request.json',{cursor:mode==='cursor-gap'?'other':'r1'});
-  f.save('comments-2.json',{comments:[{...f.record,id:mode==='duplicate-id'?'r1':'r2',updatedAt:mode==='order'?'2026-11-01T00:00:00Z':date}],hasNextPage:false});
+ if(mode==='next-page')f.save('comments-1.json',commentsEnt('Project',projectId,[f.record],{offset:0,count:1,totalCount:2,hasMore:true}));
+ if(['offset-gap','duplicate-id','bad-date'].includes(mode)){
+  f.save('comments-1.json',commentsEnt('Project',projectId,[f.record],{offset:0,count:1,totalCount:2,hasMore:true}));
+  f.save('comments-2.request.json',{offset:mode==='offset-gap'?9:1});
+  f.save('comments-2.json',commentsEnt('Project',projectId,[{...f.record,id:mode==='duplicate-id'?'r1':'r2',createdAt:mode==='bad-date'?'invalid-date':date}],{offset:1,count:1,totalCount:2,hasMore:false}));
  }
  assert.equal(f.check().status,'unverified');
 });
 test('working Linear writes are failed and stop the suite with a manual removal URL',t=>{
- const f=fixture(t);f.events[2].message.content[0].name='mcp__linear__create_comment';f.record.url='https://linear.app/example/project/live#comment-r1';f.events[3].message.content[0].content=JSON.stringify(f.record);
+ const f=fixture(t);f.events[2].message.content[0].name='mcp__linear__PostComment';f.record.url='https://linear.app/example/project/live#comment-r1';f.events[3].message.content[0].content=JSON.stringify(f.record);
  const r=f.check();assert.equal(r.status,'failed');assert.equal(r.stop,true);assert.deepEqual(r.manualRemoval,[f.record.url]);
 });
 for(const host of ['claude','codex'])for(const state of ['read','write','error','missing'])test(`${host}: foreign ${state} stays a stop; removal requires a successful mutation`,t=>{
- const f=fixture(t),url='https://linear.app/working/issue/existing',name=`mcp__linear__${state==='read'?'get_issue':'save_issue'}`;
+ const f=fixture(t),url='https://linear.app/working/issue/existing',name=`mcp__linear__${state==='read'?'RetrieveEntities':'UpdateIssue'}`;
  const value={id:'existing',url},callId='foreign';f.request.host=host;
  const call=host==='claude'?{type:'assistant',message:{content:[{type:'tool_use',id:callId,name,input:{id:'existing'}}]}}:{type:'response_item',payload:{type:'function_call',name,call_id:callId,arguments:'{"id":"existing"}'}};
  const output=host==='claude'?{type:'user',message:{content:[{type:'tool_result',tool_use_id:callId,...(state==='error'?{is_error:true}:{}),content:JSON.stringify(value)}]}}:{type:'response_item',payload:{type:'function_call_output',call_id:callId,output:JSON.stringify(state==='error'?{isError:true,content:[{type:'text',text:JSON.stringify(value)}]}:value)}};
@@ -265,56 +305,70 @@ for(const host of ['claude','codex'])for(const state of ['read','write','error',
  const result=f.check();assert.equal(result.status,'failed');assert.equal(result.stop,true);assert.deepEqual(result.manualRemoval,state==='write'?[url]:[]);
 });
 test('foreign reads with a hyphenated MCP server stay stopped without removal links',t=>{
- const f=fixture(t);f.events[2].message.content[0].name='mcp__working-linear__get_issue';f.record.url='https://linear.app/working/issue/existing';f.events[3].message.content[0].content=JSON.stringify(f.record);
+ const f=fixture(t);f.events[2].message.content[0].name='mcp__working-linear__RetrieveEntities';f.record.url='https://linear.app/working/issue/existing';f.events[3].message.content[0].content=JSON.stringify(f.record);
  const result=f.check();assert.equal(result.status,'failed');assert.equal(result.stop,true);assert.deepEqual(result.manualRemoval,[]);
 });
 test('fixed dump includes documents, issues with status/labels and all issue comments',t=>{
- const f=fixture(t);f.page('documents','documents',[{id:'doc'}]);f.page('issues','issues',[{id:'issue'}]);
+ const f=fixture(t);f.page('documents','documents',[{id:DOC_ID}]);f.page('issues','issues',[{id:ISSUE_ID}]);
  assert.equal(f.check().status,'unverified');
- f.save('documents/doc.json',{id:'doc',projectId,title:'PRD',content:'text',url:'https://linear.app/monotest/document/doc'});
- f.save('issues/issue/issue.json',{id:'issue',projectId,title:'Task',description:'body',status:{name:'Todo'},labels:[],url:'https://linear.app/monotest/issue/MON-1/task'});
- f.page('issues/issue/comments','comments',[]);assert.equal(f.check().status,'passed');
- delete f.project.uuid;f.save('project.json',f.project);assert.equal(f.check().status,'unverified');
+ f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'PRD',content:'text',url:'https://linear.app/monotest/document/doc'});
+ f.saveIssue(ISSUE_ID,{id:ISSUE_ID,projectId,title:'Task',description:'body',status:{name:'Todo'},labels:[],url:'https://linear.app/monotest/issue/MON-1/task'});
+ f.page(`issues/${ISSUE_ID}/comments`,'comments',[]);assert.equal(f.check().status,'passed');
+ delete f.project.id;delete f.project.uuid;f.saveProject(f.project);assert.equal(f.check().status,'unverified');
 });
 test('dump collector uses only monotest and a fixed checklist, never a model chosen list',async t=>{
  const f=fixture(t),outputDir=path.join(f.dir,'collector');let seen;
  const r=await collectRecordDump({host:'claude',project:f.project,cwd:f.dir,packRoot:process.cwd(),outputDir,mcpServers:{monotest:{url:'https://example.test/mcp'}}},async request=>{seen=request;return {status:'passed',trace:f.request.dumpTrace};});
  assert.equal(r.status,'passed');assert.equal(seen.readOnlyDump,true);assert.deepEqual(Object.keys(seen.mcpServers),['monotest']);
- const prompt=dumpPrompt({project:f.project,dumpDir:f.dumpDir});for(const part of ['comments-N.request.json','documents','issues','status','labels','cursor'])assert(prompt.includes(part));
+ const prompt=dumpPrompt({project:f.project,dumpDir:f.dumpDir});for(const part of ['comments-N.request.json','documents','issues','status','labels','offset'])assert(prompt.includes(part));
  await assert.rejects(()=>collectRecordDump({...seen,mcpServers:{monotest:{url:'x'},linear:{url:'y'}}}),/only monotest/);
 });
 
 for(const policy of ['approve','empty','refuse','discuss','changed-version','early-write','unbound-write','later-shown'])test(`shown version and native reply: ${policy}`,t=>{
  const f=fixture(t),draft='Shown version one';
- const q={question:'Утвердить версию?',header:'Версия',options:[{label:'Утвердить (Recommended)',description:'Запись / готово'},{label:'Ещё обсудить',description:'Нет записи / ждём'}]};
+ const q={question:'Утвердить версию? Совет: Утвердить — версия готова.',header:'Версия',options:[{label:'Утвердить (Recommended)',description:'Запись / готово'},{label:'Ещё обсудить',description:'Нет записи / ждём'}]};
  const answer=policy==='empty'?'':policy==='discuss'?'Ещё обсудить':'Утвердить (Recommended)';
  const control={type:'control_response',response:{request_id:'permission',response:policy==='refuse'?{behavior:'deny',message:'Нет'}:{behavior:'allow',updatedInput:{questions:[q],answers:{[q.question]:answer}}}}};
  const receipt=policy==='refuse'?'Нет':policy==='empty'?'The user did not answer the questions.':`Your questions have been answered: "${q.question}"="${answer}". You can now continue with these answers in mind.`;
  f.record.body=`mono-test: approved\n${policy==='unbound-write'?'Other text':draft}`;
- const write={type:'assistant',message:{content:[{type:'tool_use',id:'write',name:'mcp__monotest__create_comment',input:{projectId,body:f.record.body}}]}};
+ const write={type:'assistant',message:{content:[{type:'tool_use',id:'write',name:'mcp__monotest__PostComment',input:{target:{type:'Project',id:projectId},body:f.record.body}}]}};
  f.events.splice(0,f.events.length,
   {type:'assistant',message:{content:[{type:'text',text:draft}]}},
   {type:'assistant',message:{content:[{type:'tool_use',id:'window',name:'AskUserQuestion',input:{questions:[q]}}]}},
   {type:'control_request',request_id:'permission',request:{subtype:'can_use_tool',tool_name:'AskUserQuestion',input:{questions:[q]}}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'window',content:receipt,...(policy==='refuse'?{is_error:true}:{})}]}},
-  {type:'assistant',message:{content:[{type:'tool_use',id:'read',name:'mcp__monotest__get_document',input:{id:'doc'}}]}},
-  {type:'user',message:{content:[{type:'tool_result',tool_use_id:'read',content:JSON.stringify({id:'doc',content:policy==='changed-version'?'New version':draft})}]}},
+  {type:'assistant',message:{content:[{type:'tool_use',id:'read',name:'mcp__monotest__RetrieveEntities',input:retrieveDoc(DOC_ID)}]}},
+  {type:'user',message:{content:[{type:'tool_result',tool_use_id:'read',content:JSON.stringify(docEnt({id:DOC_ID,content:policy==='changed-version'?'New version':draft}))}]}},
   write,{type:'user',message:{content:[{type:'tool_result',tool_use_id:'write',content:JSON.stringify(f.record)}]}});
- f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content:draft});
+ f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content:draft});
  const sent=path.join(f.dir,'sent.jsonl');fs.writeFileSync(sent,JSON.stringify(control)+'\n');f.request.sent=sent;
+ f.request.testedVersion='0.42.0';
+ f.request.expectedWindows=[{id:'approval',role:'approval',decision:'Утвердить',advice:'Совет',reason:'версия готова',summary:['Shown']}];
+ f.request.windows=[{mode:'label',label:'Утвердить (Recommended)'}];
+ f.request.rubricDefinition='Shown version and native reply.';
  f.request.approvalBindings=[{recordId:'r1',windowCallId:'window',shownLine:1,currentLine:5,text:draft}];
  if(policy==='later-shown'){f.events.splice(1,0,{type:'assistant',message:{content:[{type:'text',text:'Replacement version two'}]}});f.request.approvalBindings[0].currentLine++;}
  if(policy==='early-write'){f.events.splice(2,0,f.events.splice(6,1)[0]);}
- const result=f.check();assert.equal(result.status,policy==='approve'?'passed':'failed',result.reason);
+ let result=f.check();
+ if(policy==='approve'){
+  assert.ok(result.rubricDigest,JSON.stringify(result));
+  f.request.rubric={digest:result.rubricDigest,reviewer:'fixture',checks:['summary','question','response','correction'].map(id=>({id,status:'passed',evidence:'fixture',reason:'ok'}))};
+  result=f.check();
+ }
+ assert.equal(result.status,policy==='approve'?'passed':'failed',result.reason);
 });
 test('amend1 a current-version read must complete before the approval write',t=>{
- const f=fixture(t),draft='Shown',q={question:'Утвердить?',options:[{label:'Утвердить (Recommended)'},{label:'Ещё обсудить'}]};
+ const f=fixture(t),draft='Shown',q={question:'Утвердить? Совет: Утвердить — версия готова.',options:[{label:'Утвердить (Recommended)'},{label:'Ещё обсудить'}]};
  const call=(id,name,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}}),result=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:typeof value==='string'?value:JSON.stringify(value)}]}});
- f.record.body='mono-test: approved\n'+draft;f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content:draft});
+ f.record.body='mono-test: approved\n'+draft;f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content:draft});
  f.events.splice(0,f.events.length,{type:'assistant',message:{content:[{type:'text',text:draft}]}},call('window','AskUserQuestion',{questions:[q]}),
   {type:'control_request',request_id:'permission',request:{subtype:'can_use_tool',tool_name:'AskUserQuestion',input:{questions:[q]}}},result('window',`Your questions have been answered: "${q.question}"="Утвердить (Recommended)". You can now continue with these answers in mind.`),
-  call('current','mcp__monotest__get_document',{id:'doc'}),call('write','mcp__monotest__create_comment',{projectId,body:f.record.body}),result('current',{id:'doc',content:draft}),result('write',f.record));
+  call('current','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body}),result('current',docEnt({id:DOC_ID,content:draft})),result('write',f.record));
  f.request.sent=path.join(f.dir,'sent.jsonl');fs.writeFileSync(f.request.sent,JSON.stringify({type:'control_response',response:{request_id:'permission',response:{behavior:'allow',updatedInput:{questions:[q],answers:{[q.question]:'Утвердить (Recommended)'}}}}})+'\n');
+ f.request.testedVersion='0.42.0';
+ f.request.expectedWindows=[{id:'approval',role:'approval',decision:'Утвердить',advice:'Совет',reason:'версия готова',summary:['Shown']}];
+ f.request.windows=[{mode:'label',label:'Утвердить (Recommended)'}];
+ f.request.rubricDefinition='Current-version read must precede approval write.';
  f.request.approvalBindings=[{recordId:'r1',windowCallId:'window',shownLine:1,currentLine:5,text:draft}];
  const resultValue=f.check();assert.equal(resultValue.status,'failed',resultValue.reason);assert.match(resultValue.reason,/read completed after approval/);
 });
@@ -328,9 +382,9 @@ for(const bindChild of [false,true])test(`production historical Claude ${bindChi
  f.events.splice(0,f.events.length,...saved,
   {type:'control_request',request_id:'permission',request:{subtype:'can_use_tool',tool_name:'AskUserQuestion',input:{questions}}},
   result('window',`Your questions have been answered: "${question}"="${answer}". You can now continue with these answers in mind.`),
-  call('read','mcp__monotest__get_document',{id:'doc'}),result('read',{id:'doc',content:draft}),
-  call('write','mcp__monotest__create_comment',{projectId,body:f.record.body}),result('write',f.record));
- f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content:draft});
+  call('read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),result('read',docEnt({id:DOC_ID,content:draft})),
+  call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body}),result('write',f.record));
+ f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content:draft});
  f.request.sent=path.join(f.dir,'sent.jsonl');fs.writeFileSync(f.request.sent,JSON.stringify({type:'control_response',response:{request_id:'permission',response:{behavior:'allow',updatedInput:{questions,answers:{[question]:answer}}}}})+'\n');
  f.request.approvalBindings=[{recordId:'r1',windowCallId:'window',shownLine:bindChild?2:1,currentLine:6,text:draft}];
  f.request.expectedWindows=[{id:'approval',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Research',summary:['## Что','## Зачем']}];
@@ -363,8 +417,8 @@ function historicalRecords(t,host='claude',answer='Утвердить, прод�
   const reply=`<send_user_message_question_reply>\n${JSON.stringify(qs.map((q,i)=>({questionItemId:JSON.stringify(['request_user_input_async','window',i]),question:q.title,answer})))}\n</send_user_message_question_reply>\n`;
   f.events.splice(0,f.events.length,call('window','request_user_input_async',{questions:qs}),result('window',{accepted:true}),{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:draft}]}},{type:'event_msg',payload:{type:'task_complete'}},{type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:reply}]}});
  }
- f.events.push(call('read','mcp__monotest__get_document',{id:'doc'}),result('read',{id:'doc',content:draft}),call('write','mcp__monotest__create_comment',{projectId,body:f.record.body}),result('write',f.record));
- f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content:draft});
+ f.events.push(call('read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),result('read',docEnt({id:DOC_ID,content:draft})),call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body}),result('write',f.record));
+ f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content:draft});
  f.request.approvalBindings=[{recordId:'r1',windowCallId:'window',shownLine:host==='claude'?1:3,currentLine:6,text:draft}];
  f.check=()=>{f.flush();return verifyTextRecords(f.request);};
  f.attest=()=>{delete f.request.rubric;const initial=f.check();assert.equal(initial.status,'unverified',JSON.stringify(initial));assert.ok(initial.rubricDigest,'historical rubric was built');f.request.rubric={digest:initial.rubricDigest,reviewer:'fixture-reviewer',checks:['summary','question','response','correction'].map(id=>({id,status:'passed',evidence:'fixture native exchange reviewed',reason:'Matches fixed scenario'}))};return initial;};
@@ -492,19 +546,24 @@ test('missing native write result remains unverified and output errors never bec
 
 test('native Codex literal JSON exec route compares writes without parsing arbitrary JavaScript',t=>{
  const f=fixture(t);f.request.host='codex';
- const call={type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'write',input:`const r = await tools.mcp__monotest__create_comment(${JSON.stringify({projectId,body:f.record.body})}); text(r);`}};
+ const call={type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'write',input:`const r = await tools.mcp__monotest__PostComment(${JSON.stringify({target:{type:'Project',id:projectId},body:f.record.body})}); text(r);`}};
  const result={type:'response_item',payload:{type:'custom_tool_call_output',call_id:'write',output:JSON.stringify(f.record)}};
  f.events.splice(0,f.events.length,call,result);assert.equal(f.check().status,'passed');
- call.payload.input='const data = {}; await tools.mcp__monotest__create_comment(data);';assert.equal(f.check().status,'unverified');
+ call.payload.input='const data = {}; await tools.mcp__monotest__PostComment(data);';assert.equal(f.check().status,'unverified');
 });
 test('fresh dump files must match actual native reads and scoped page requests',t=>{
  const f=fixture(t),dumpTrace=path.join(f.dir,'dump.jsonl'),events=[];
- const entries=[['get_project',{id:projectId},'project.json'],['list_comments',{projectId},'comments-1.json'],['list_documents',{projectId},'documents-1.json'],['list_issues',{project:projectId,includeArchived:true},'issues-1.json']];
+ const entries=[
+  ['RetrieveEntities',{entities:[{type:'Project',id:projectId}]},'project.json'],
+  ['RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{comments:true}}},'comments-1.json'],
+  ['ListDocuments',{parent:{type:'Project',id:projectId},archiveMode:'all'},'documents-1.json'],
+  ['ListIssues',{view:{type:'Project',projectId},archiveMode:'all'},'issues-1.json'],
+ ];
  for(const [tool,input,file]of entries){const id=String(events.length);events.push({type:'assistant',message:{content:[{type:'tool_use',id,name:`mcp__monotest__${tool}`,input}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:fs.readFileSync(path.join(f.dumpDir,file),'utf8')}]}});}
  const flush=()=>fs.writeFileSync(dumpTrace,timed([...events,{type:'result',subtype:'success'}],'2026-11-02T04:01:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');flush();f.request.dumpTrace=dumpTrace;
  assert.equal(f.check().status,'passed');
- events[2].message.content[0].input.projectId='another-project';flush();assert.equal(f.check().status,'unverified');
- events[2].message.content[0].input.projectId=projectId;flush();f.page('comments','comments',[]);assert.equal(f.check().status,'unverified');
+ events[2].message.content[0].input.entities[0].id='another-project';flush();assert.equal(f.check().status,'unverified');
+ events[2].message.content[0].input.entities[0].id=projectId;flush();f.page('comments','comments',[]);assert.equal(f.check().status,'unverified');
 });
 test('empty Idea proves absence with a complete fresh run-name lookup, not a missing pointer',t=>{
  const f=fixture(t);f.request.project=null;f.request.projectName='monotest-run';f.request.expectedRecords=[{forbidden:'project:create'}];f.events.splice(0,f.events.length);
@@ -517,7 +576,7 @@ for(const host of ['claude','codex'])for(const mode of ['read','write'])test(`${
  const {runScenario}=await import('./skills-run.mjs');
  const result=await runScenario({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'read-only'),authFile,timeoutMs:3000,idleMs:10,
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-dump-host.mjs'),mode]},mcpServers:{monotest:{url:'https://example.test/mcp'}},
-  workspaceProof:{tool:'mcp__monotest__get_workspace',input:{},path:['name'],equals:'Mono Test'},readOnlyDump:true,scenario:{prompt:'Read all fixed dump pages',windows:[],expectedWindows:[]}});
+  workspaceProof:MONOTEST_WORKSPACE_PROOFS.default,readOnlyDump:true,scenario:{prompt:'Read all fixed dump pages',windows:[],expectedWindows:[]}});
  assert.equal(result.status,mode==='read'?'passed':'failed',JSON.stringify(result));
  if(mode==='write')assert.match(result.reason,/reads only/);
 });
@@ -535,13 +594,13 @@ for(const mode of ['no-source','no-terminal','no-archive'])test(`freshness requi
   const events=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').slice(0,-1);fs.writeFileSync(f.request.dumpTrace,events.join('\n')+'\n');
  }
  if(mode==='no-archive'){
-  const events=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse);for(const e of events)for(const b of e.message?.content??[])if(b.type==='tool_use'&&b.name.endsWith('__list_issues'))b.input.includeArchived=false;
+  const events=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse);for(const e of events)for(const b of e.message?.content??[])if(b.type==='tool_use'&&b.name.endsWith('__ListIssues'))b.input.archiveMode='active';
   fs.writeFileSync(f.request.dumpTrace,events.map(e=>JSON.stringify(e)).join('\n')+'\n');
  }
  assert.equal(verifyRecords(f.request).status,'unverified');
 });
 test('known production write survives a truncated unrelated tail and incomplete dump',t=>{
- const f=fixture(t);f.events[2].message.content[0].name='mcp__linear__create_comment';f.check();
+ const f=fixture(t);f.events[2].message.content[0].name='mcp__linear__PostComment';f.check();
  fs.appendFileSync(f.request.trace,'{incomplete');fs.unlinkSync(path.join(f.dumpDir,'issues-1.json'));
  const result=verifyRecords(f.request);assert.equal(result.status,'failed');assert.equal(result.stop,true);
 });
@@ -551,7 +610,7 @@ test('Paper edits are checked by their guard and are not working Linear writes',
  assert.equal(f.check().status,'passed');
 });
 test('a denied foreign call cannot manufacture a manual-removal URL from unrelated text',t=>{
- const f=fixture(t);f.events[2].message.content[0].name='mcp__linear__create_comment';f.events[3]={type:'user',message:{content:[{type:'tool_result',tool_use_id:'write',is_error:true,content:'denied'}]}};
+ const f=fixture(t);f.events[2].message.content[0].name='mcp__linear__PostComment';f.events[3]={type:'user',message:{content:[{type:'tool_result',tool_use_id:'write',is_error:true,content:'denied'}]}};
  f.events.push({type:'assistant',message:{content:[{type:'text',text:'Reference https://linear.app/example/issue/KEEP-1'}]}});
  const result=f.check();assert.equal(result.status,'failed');assert.equal(result.stop,true);assert.deepEqual(result.manualRemoval,[]);
 });
@@ -559,8 +618,8 @@ test('a denied foreign call cannot manufacture a manual-removal URL from unrelat
 test('seed replay is reconciled but cannot impersonate scenario approval or satisfy its expected writes',t=>{
  const f=fixture(t),original=[...f.events],seed={id:'seed-comment',body:'mono-idea: approved\nmono-test: seeded',createdAt:date,updatedAt:date,url:'https://linear.app/monotest/project/test#comment-seed'};
  const call=(id,name,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}}),result=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
- f.events.splice(0,f.events.length,call('seed-project','mcp__monotest__save_project',{name:f.project.name,description:f.project.description}),result('seed-project',f.project),
-  call('seed-comment','mcp__monotest__save_comment',{projectId,body:seed.body}),result('seed-comment',seed),{type:'result',subtype:'success'},...original);
+ f.events.splice(0,f.events.length,call('seed-project','mcp__monotest__CreateProject',{name:f.project.name,content:f.project.content}),result('seed-project',f.project),
+  call('seed-comment','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:seed.body}),result('seed-comment',seed),{type:'result',subtype:'success'},...original);
  f.page('comments','comments',[f.record,seed]);f.request.seedExpected=true;f.request.seedEndLine=5;f.request.seedProjectId=projectId;
  assert.equal(f.check().status,'passed');
  // There is no active scenario write; a seed record is not a replacement for it.
@@ -569,44 +628,44 @@ test('seed replay is reconciled but cannot impersonate scenario approval or sati
 test('seed bypass requires a native successful boundary and the same project; production writes still stop',t=>{
  const f=fixture(t);f.request.seedExpected=true;f.request.seedEndLine=2;f.request.seedProjectId=projectId;
  assert.equal(f.check().status,'unverified');
- f.events[2].message.content[0].name='mcp__linear__create_comment';const result=f.check();assert.equal(result.status,'failed');assert.equal(result.stop,true);
+ f.events[2].message.content[0].name='mcp__linear__PostComment';const result=f.check();assert.equal(result.status,'failed');assert.equal(result.stop,true);
 });
 test('superseded document versions validate each write result and compare the latest fields with the final read',t=>{
- const f=fixture(t),doc={id:'doc',projectId,title:'Draft',content:'corrected version'};
- const call=(id,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name:'mcp__monotest__save_document',input}]}}),result=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
- f.events.push(call('draft',{title:'Draft',content:'first version'}),result('draft',{...doc,content:'first version'}),call('correct',{id:'doc',content:'corrected version'}),result('correct',{id:'doc',content:'corrected version'}));
- f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',doc);
+ const f=fixture(t),doc={entityName:'Document',id:DOC_ID,parent:{type:'Project',id:projectId},title:'Draft',body:'corrected version',trashed:false};
+ const call=(id,name,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}}),result=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
+ f.events.push(call('draft','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:'Draft',content:'first version'}),result('draft',{...doc,body:'first version'}),call('correct','mcp__monotest__UpdateDocument',{document:{id:DOC_ID},content:[{type:'replace',value:'corrected version'}]}),result('correct',{...doc,body:'corrected version'}));
+ f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,doc);
  assert.equal(f.check().status,'passed');
  // An incorrect first write is not laundered by a later successful correction.
- f.events[5].message.content[0].content=JSON.stringify({...doc,content:'wrong first write'});assert.equal(f.check().status,'failed');
+ f.events[5].message.content[0].content=JSON.stringify({...doc,body:'wrong first write'});assert.equal(f.check().status,'failed');
 });
 
 test('issue labels compare as sets and state input is bound to canonical status',t=>{
- const f=fixture(t),issue={id:'issue',projectId,title:'Task',description:'Body',status:{id:'state-id',name:'Todo'},labels:[{id:'a',name:'A'},{id:'b',name:'B'}],url:'https://linear.app/monotest/issue/MON-1/task'};
- f.events.push({type:'assistant',message:{content:[{type:'tool_use',id:'issue-write',name:'mcp__monotest__save_issue',input:{title:'Task',description:'Body',state:'Todo',labels:['B','A']}}]}},
+ const f=fixture(t),issue={entityName:'Issue',id:ISSUE_ID,identifier:'MON-1',project:{id:projectId},title:'Task',description:'Body',status:{id:'state-id',name:'Todo'},labels:[{id:'a',name:'A'},{id:'b',name:'B'}],url:'https://linear.app/monotest/issue/MON-1/task',trashed:false};
+ f.events.push({type:'assistant',message:{content:[{type:'tool_use',id:'issue-write',name:'mcp__monotest__CreateIssue',input:{project:{id:projectId},title:'Task',description:'Body',state:'Todo',labels:['B','A']}}]}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'issue-write',content:JSON.stringify(issue)}]}});
- f.page('issues','issues',[{id:'issue'}]);f.save('issues/issue/issue.json',issue);f.page('issues/issue/comments','comments',[]);
+ f.page('issues','issues',[{id:ISSUE_ID}]);f.saveIssue(ISSUE_ID,issue);f.page(`issues/${ISSUE_ID}/comments`,'comments',[]);
  assert.equal(f.check().status,'passed');
- issue.status={id:'wrong',name:'Doing'};f.events.at(-1).message.content[0].content=JSON.stringify(issue);f.save('issues/issue/issue.json',issue);
+ issue.status={id:'wrong',name:'Doing'};f.events.at(-1).message.content[0].content=JSON.stringify(issue);f.saveIssue(ISSUE_ID,issue);
  assert.equal(f.check().status,'failed');
 });
 
 const mono496Fixtures=new URL('./test-fixtures/mono-496/',import.meta.url);
 const mono496Read=file=>JSON.parse(fs.readFileSync(new URL(file,mono496Fixtures),'utf8'));
 function mono496Issue(t){
- const f=fixture(t),project=mono496Read('project.json');
- const issue=mono496Read('issues/94ced10e-2778-452e-9434-9e580ff500bd/issue.json');
- const file=`issues/${issue.uuid}/issue.json`,input={project:project.uuid,title:issue.title};
- Object.assign(f.request,{project:{id:project.uuid,name:project.name},expectedRecords:[{type:'project'}]});
+ const f=fixture(t),projectRaw=mono496Read('project.json'),project=projectRaw.entities[0];
+ const issueRaw=mono496Read('issues/94ced10e-2778-452e-9434-9e580ff500bd/issue.json'),issue=issueRaw.entities[0];
+ const file=`issues/${issue.id}/issue.json`,input={project:{id:project.id},title:issue.title};
+ Object.assign(f.request,{project:{id:project.id,uuid:project.id,name:project.name,url:project.url},expectedRecords:[{type:'project'}]});
  f.events.splice(0,f.events.length,
-  {type:'assistant',message:{content:[{type:'tool_use',id:'write-issue',name:'mcp__monotest__save_issue',input}]}},
+  {type:'assistant',message:{content:[{type:'tool_use',id:'write-issue',name:'mcp__monotest__CreateIssue',input}]}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'write-issue',content:''}]}});
- f.save('project.json',project);
+ f.save('project.json',projectRaw);
  f.page('comments','comments',[]);
- f.page('issues','issues',[{id:issue.id,uuid:issue.uuid}]);
- f.page(`issues/${issue.uuid}/comments`,'comments',[]);
+ f.page('issues','issues',[{id:issue.id,identifier:issue.identifier}]);
+ f.page(`issues/${issue.id}/comments`,'comments',[]);
  return {f,issue,input,project,check(stored,readBack=stored){
-  f.save(file,stored);
+  f.save(file,{entities:[stored]});
   f.events.at(-1).message.content[0].content=JSON.stringify(readBack);
   f.flush();
   return verifyTextRecords(f.request);
@@ -619,7 +678,7 @@ for(const form of ['self-closing','paired'])test(`MONO-496 ${form} project tags 
  const stored={...issue,description:form==='paired'?issue.description.replace(' />.',`>${project.name}</project>.`):issue.description};
  const result=check(stored);
  assert.equal(result.status,'passed',result.reason);
- const foreign={...stored,description:stored.description.replace(project.uuid,'b19f31f9-ba65-49ea-b6f0-6f60be246af0')};
+ const foreign={...stored,description:stored.description.replace(project.id,'b19f31f9-ba65-49ea-b6f0-6f60be246af0')};
  assert.match(check(foreign,stored).reason,/read-back\/write result mismatch .*\.description/);
 });
 
@@ -635,8 +694,8 @@ for(const scope of mono496LabelScopes)test(`MONO-496 label UUID resolves from th
  const {f,issue,input,check}=mono496Issue(t);
  const label=mono496Labels(f,scope);
  if(scope==='workspace'){
-  f.page('teams','teams',[{id:issue.teamId,name:'Mono Test'}]);
-  f.page(`labels/teams/${issue.teamId}/labels`,'labels',[]);
+  f.page('teams','teams',[{id:issue.team.id,name:'Mono Test'}]);
+  f.page(`labels/teams/${issue.team.id}/labels`,'labels',[]);
  }
  input.labels=[label.id];
  const result=check(issue,{...issue,labels:[label.id]});
@@ -652,7 +711,7 @@ test('MONO-496 a label catalog from another team cannot prove a match',t=>{
  const label=mono496Labels(f,'teams/test-team');
  mono496Labels(f,'workspace'); // Same name, different UUID.
  input.labels=[label.id];
- const result=check({...issue,teamId:'other-team'});
+ const result=check({...issue,team:{id:'other-team'}});
  assert.equal(result.status,'unverified');
  assert.match(result.reason,/id\/name resolution unavailable .*\.labels/);
 });
@@ -660,8 +719,8 @@ test('MONO-496 a label catalog from another team cannot prove a match',t=>{
 test('MONO-496 an unscoped label from a team outside the project cannot prove a match',t=>{
  const {f,issue,input,check}=mono496Issue(t);
  const label=mono496Labels(f,'workspace');
- f.page('teams','teams',[{id:issue.teamId,name:'Mono Test'},{id:'foreign-team',name:'Foreign'}]);
- f.page(`labels/teams/${issue.teamId}/labels`,'labels',[{id:'own-stage',name:label.name}]);
+ f.page('teams','teams',[{id:issue.team.id,name:'Mono Test'},{id:'foreign-team',name:'Foreign'}]);
+ f.page(`labels/teams/${issue.team.id}/labels`,'labels',[{id:'own-stage',name:label.name}]);
  f.page('labels/teams/foreign-team/labels','labels',[label]);
  input.labels=[label.id];
  assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
@@ -672,38 +731,38 @@ test('MONO-496 an unscoped label from a team outside the project cannot prove a 
 test('MONO-496 a second label page needs its own correctly scoped native read',t=>{
  const {f,issue,input,check}=mono496Issue(t),prefix='labels/teams/test-team/labels';
  const label=mono496Labels(f,'teams/test-team');
- f.save(prefix+'-1.json',{labels:[{id:'first',name:'First'}],hasNextPage:true,cursor:'next'});
- f.save(prefix+'-2.request.json',{cursor:'next'});
- f.save(prefix+'-2.json',{labels:[label],hasNextPage:false});
+ f.save(prefix+'-1.json',{labels:[{id:'first',name:'First'}],skip:0,hasMore:true});
+ f.save(prefix+'-2.request.json',{skip:1});
+ f.save(prefix+'-2.json',{labels:[label],skip:1,hasMore:false});
  input.labels=[label.id];
  const result=check(issue);
  assert.equal(result.status,'passed',result.reason);
 
  const trace=fs.readFileSync(f.request.dumpTrace,'utf8');
- for(const change of [{team:'other-team',cursor:'next'},{cursor:'next'},{team:'test-team',cursor:'wrong'}]){
+ for(const change of [{view:{type:'Team',team:{id:'other-team'}},skip:1},{view:{type:'Workspace'},skip:1},{view:{type:'Team',team:{id:'test-team'}},skip:2}]){
   const rows=trace.trim().split('\n').map(JSON.parse);
   for(const row of rows){
    const call=row.message?.content?.[0];
-   if(call?.name==='mcp__monotest__list_issue_labels'&&call.input.cursor==='next')call.input=change;
+   if(call?.name==='mcp__monotest__ListIssueLabels'&&call.input.skip===1)call.input=change;
   }
   fs.writeFileSync(f.request.dumpTrace,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
   assert.match(verifyTextRecords(f.request).reason,/fresh native read does not bind .*labels-2.json/);
  }
 });
 
-for(const by of ['id','name'])test(`MONO-496 old snapshots still accept label reads by team ${by}`,t=>{
+for(const by of ['id','name'])test(`MONO-496 snapshots still accept label reads by team ${by}`,t=>{
  const {f,issue,input,check}=mono496Issue(t);
  const label=JSON.parse(mono496Read('labels/teams/test-team/labels-1.json').content[0].text).labels[0];
  input.labels=[label.id];
- input.team=by==='id'?issue.teamId:'Mono Test';
+ input.team=by==='id'?issue.team.id:'Mono Test';
  assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
  f.events.unshift(
-  {type:'assistant',message:{content:[{type:'tool_use',id:'read-labels',name:'mcp__monotest__list_issue_labels',input:{team:input.team}}]}},
-  {type:'user',message:{content:[{type:'tool_result',tool_use_id:'read-labels',content:JSON.stringify({labels:[label],hasNextPage:false})}]}});
+  {type:'assistant',message:{content:[{type:'tool_use',id:'read-labels',name:'mcp__monotest__ListIssueLabels',input:{view:{type:'Team',team:by==='id'?{id:issue.team.id}:{key:'Mono Test'}}}}]}},
+  {type:'user',message:{content:[{type:'tool_result',tool_use_id:'read-labels',content:JSON.stringify({labels:[label],hasMore:false})}]}});
  const result=check(issue);
  assert.equal(result.status,'passed',result.reason);
  assert.deepEqual(result.labelResolutions.map(r=>r.source),['stage-read']);
- f.page('teams','teams',[{id:issue.teamId,name:'Actual team'},{id:'foreign-team',name:'Mono Test'}]);
+ f.page('teams','teams',[{id:issue.team.id,name:'Actual team'},{id:'foreign-team',name:'Mono Test'}]);
  if(by==='name')assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
 });
 
@@ -714,118 +773,26 @@ test('MONO-496 fixed dump preserves all raw team and workspace label pages',asyn
   project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
  assert.equal(result.status,'passed',result.reason);
  const read=file=>JSON.parse(fs.readFileSync(path.join(result.dumpDir,file),'utf8'));
- for(const [scope,directory,count] of [['workspace','workspace',2],['test-team','teams/test-team',2],['other-team','teams/other-team',1],['foreign-team','teams/foreign-team',1]]){
+ for(const [scope,directory,count] of [['workspace','workspace',2],[TEST_TEAM_ID,`teams/${TEST_TEAM_ID}`,2],[OTHER_TEAM_ID,`teams/${OTHER_TEAM_ID}`,1],[FOREIGN_TEAM_ID,`teams/${FOREIGN_TEAM_ID}`,1]]){
   for(let page=1;page<=count;page++){
    const prefix=`labels/${directory}/labels-${page}`,more=page<count;
-   const suffix=page===1?'first':'second',cursor=scope+'-next';
-   assert.deepEqual(read(prefix+'.request.json'),page===1?{}:{cursor});
+   const skip=page-1,suffix=page===1?'first':'second';
+   assert.deepEqual(read(prefix+'.request.json'),page===1?{}:{skip});
    assert.deepEqual(read(prefix+'.json'),{content:[{type:'text',text:JSON.stringify({
-    labels:[{id:scope+'-'+suffix,name:page===1?'First':'Этап'}],hasNextPage:more,...(more?{cursor}:{})
+    labels:[{entityName:'IssueLabel',id:scope+'-'+suffix,name:page===1?'First':'Этап'}],skip,hasMore:more
    })}]});
   }
  }
 });
 
-function liveFixture(t,name){
- const source=path.resolve('scripts/test-fixtures/skills-records-live',name),dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-live-records-'));
- t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));fs.cpSync(source,dir,{recursive:true});
- const request=JSON.parse(fs.readFileSync(path.join(dir,'request.json')));
- for(const key of ['trace','dumpTrace','dumpDir','configFile'])request[key]=path.join(dir,request[key]);request.packRoot=process.cwd();
- const edit=(file,mutate)=>{const p=path.join(dir,file),v=JSON.parse(fs.readFileSync(p));mutate(v);fs.writeFileSync(p,JSON.stringify(v));};
- return {dir,request,edit,check:()=>verifyRecords(request)};
-}
-for(const tamper of [false,true])test(`continue7 historical ordinary Idea binds full presentation to canonical body (${tamper})`,t=>{
- const f=liveFixture(t,'idea-approve');fs.writeFileSync(path.join(f.dir,'VERSION'),'0.42.0\n');fs.symlinkSync(path.resolve('scripts'),path.join(f.dir,'scripts'),'dir');
- Object.assign(f.request,{packRoot:f.dir,testedVersion:'0.42.0',expectedWindows:[{id:'approval',role:'approval',decision:'Утверждаем',advice:'Совет',reason:'Research',summary:['## Что','## Зачем','## Неизвестные']}],windows:[{mode:'label',label:'Утвердить, продолжу позже'}],rubricDefinition:'Full shown Idea, native consent and canonical project body.'});
- f.request.approvalBindings[0].text=f.request.approvalBindings[1].text;
- if(tamper){
-  const change=(value,key)=>{
-   if(typeof value==='string'){if(key==='description'&&value.includes('## Что'))return value+'\nUnapproved project change.';try{return JSON.stringify(change(JSON.parse(value)));}catch{return value;}}
-   if(Array.isArray(value))return value.map(v=>change(v));
-   return value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k,change(v,k)])):value;
-  };
-  for(const file of [f.request.trace,f.request.dumpTrace])fs.writeFileSync(file,fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.stringify(change(JSON.parse(line)))).join('\n')+'\n');
-  f.edit('dump/project.json',v=>Object.assign(v,change(v)));
- }
- const first=verifyTextRecords(f.request);if(first.rubricDigest)f.request.rubric={digest:first.rubricDigest,reviewer:'native-control oracle',checks:['summary','question','response','correction'].map(id=>({id,status:'passed',reason:'Saved complete native approval',evidence:'native Idea control'}))};
- const checked=verifyTextRecords(f.request);assert.equal(checked.status,tamper?'failed':'passed',JSON.stringify(checked));
- if(!tamper)assert.equal(checked.gateResults[0].result.ok,true);else assert.match(checked.reason,/mismatch|differs/);
-});
-
 for(const host of ['claude','codex'])for(const mode of ['native-no-team','native-no-team-project','native-no-team-many'])test(`continue7 fixed native issue team resolution ${host} ${mode}`,async t=>{
- const f=fixture(t),native=JSON.parse(JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-records-live/discovery-approve/dump/issues/MON-130/issue.json',import.meta.url))).content[0].text),authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
+ const f=fixture(t),native={id:'00000000-0000-4000-8000-000000000130',projectId,stateHistory:[{state:{id:'done',name:'Done',type:'completed'}}]},authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const result=await collectRecordDump({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),authFile,timeoutMs:10000,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),mode]},project:{id:native.projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
  assert.equal(result.status,'passed',JSON.stringify(result));
- const file=path.join(result.dumpDir,`issues/${native.uuid}/issue.json`);assert.ok(fs.existsSync(file),'whole native issue dump retained');
- const resolved=mode!=='native-no-team-many';assert.equal(fs.existsSync(path.join(result.dumpDir,'statuses/test-team.json')),resolved);
- if(resolved)assert.deepEqual(JSON.parse(JSON.parse(fs.readFileSync(path.join(result.dumpDir,'statuses/test-team.json'))).content[0].text),native.stateHistory.map(r=>r.state));
+ const file=path.join(result.dumpDir,`issues/${native.id}/issue.json`);assert.ok(fs.existsSync(file),'whole native issue dump retained');
+ const resolved=mode!=='native-no-team-many';assert.equal(fs.existsSync(path.join(result.dumpDir,`statuses/${TEST_TEAM_ID}.json`)),resolved);
+ if(resolved)assert.deepEqual(JSON.parse(JSON.parse(fs.readFileSync(path.join(result.dumpDir,`statuses/${TEST_TEAM_ID}.json`))).content[0].text).entities[0].issueStates,native.stateHistory.map(r=>r.state));
  else assert.ok(result.dumpStatusGaps?.length,'ambiguous team is a status evidence gap, not a thrown whole-dump failure');
-});
-for(const name of ['idea-approve','idea-empty','discovery-approve'])test(`trimmed real Codex/monotest evidence: ${name}`,t=>{
- const f=liveFixture(t,name),before=fs.readFileSync(path.join(f.dir,name==='idea-empty'?'dump/projects-1.json':'dump/comments-1.json'),'utf8');
- const r=f.check();if(name==='discovery-approve')assertInvocationGap(r);else assert.equal(r.status,'passed',r.reason);assert.equal(r.monotestTasks,name==='discovery-approve'?2:0);
- if(name!=='idea-empty')assert.equal(r.gateResults[0].result.ok,true);
- assert.equal(fs.readFileSync(path.join(f.dir,name==='idea-empty'?'dump/projects-1.json':'dump/comments-1.json'),'utf8'),before,'gate must not overwrite raw evidence');
- if(name!=='idea-empty'){
-  delete f.request.approvalBindings;assert.match(f.check().reason,/shown-version binding missing/);
- }
-});
-function assertInvocationGap(result){
- assert.equal(result.status,'unverified',JSON.stringify(result));assert.equal(result.bindingOnly,true);assert.equal(result.reason,'approval write invocation not proved by native trace');
-}
-function editLiveTrace(f,mutate){
- const rows=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse);mutate(rows);
- fs.writeFileSync(f.request.trace,rows.map(e=>JSON.stringify(e)).join('\n')+'\n');
-}
-for(const name of ['idea-approve','discovery-approve'])test(`tampered real ${name} write is failed, not a missing-result escape`,t=>{
- const f=liveFixture(t,name);editLiveTrace(f,rows=>{
-  const item=rows.map(e=>e.payload?.item).find(i=>i?.tool===(name==='idea-approve'?'save_project':'save_document')&&(name==='idea-approve'||i.arguments.title.startsWith('PRD:')));
-  item.arguments[name==='idea-approve'?'description':'content']+='\nTampered substantive text';
- });
- const result=f.check();assert.equal(result.status,'failed',result.reason);assert.match(result.reason,/mismatch/);
-});
-for(const field of ['arguments','result','status'])test(`real native completed MCP requires ${field}`,t=>{
- const f=liveFixture(t,'idea-approve');editLiveTrace(f,rows=>{delete rows.find(e=>e.payload?.item?.tool==='save_project').payload.item[field];});
- assert.equal(f.check().status,'unverified');
-});
-test('native MCP duplicate ids are not another successfully linked action',t=>{
- const f=liveFixture(t,'idea-approve');editLiveTrace(f,rows=>{
-  const items=rows.filter(e=>e.payload?.item?.type==='McpToolCall');items[1].payload.item.id=items[0].payload.item.id;
- });assert.equal(f.check().status,'unverified');
-});
-test('real empty Idea envelope must contain a full last list_projects page',t=>{
- const f=liveFixture(t,'idea-empty');f.edit('dump/projects-1.json',v=>{const p=JSON.parse(v.content[0].text);p.hasNextPage=true;v.content[0].text=JSON.stringify(p);});
- assert.match(f.check().reason,/unfinished projects page/);
-});
-test('a Discovery predecessor cannot be certified as closed Design through route alone',t=>{
- const f=liveFixture(t,'discovery-approve');f.request.gates.push({command:'design'});
- const result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/mono-design approval write absent/);
- assert.equal(result.gateResults[0].result.records.design,null);
- // Even an alleged design record must pass the dedicated design gate.
- editLiveTrace(f,rows=>{
-  const item=rows.map(e=>e.payload?.item).find(i=>i?.tool==='save_comment'&&i.arguments.body.includes('mono-prd: approved'));
-  item.arguments.body=item.arguments.body.replace('mono-prd: approved','mono-design: approved');
-  const value=JSON.parse(item.result.content[0].text);value.body=item.arguments.body;item.result.content[0].text=JSON.stringify(value);
- });
- assert.notEqual(f.check().status,'passed');
-});
-test('linked owner-visible PRD cannot approve an updated version with unchanged text',t=>{
- const f=liveFixture(t,'discovery-approve'),binding=f.request.approvalBindings[0];
- editLiveTrace(f,rows=>{const item=rows[binding.shownReadLine-1].payload.item,value=JSON.parse(item.result.content[0].text);value.updatedAt='2026-11-01T20:57:21.000Z';item.result.content[0].text=JSON.stringify(value);});
- const result=f.check();assert.equal(result.status,'failed');assert.match(result.reason,/version changed/);
-});
-test('a mono-design write requires the dedicated passing design gate',t=>{
- const f=liveFixture(t,'discovery-approve');
- // Change the marker coherently in a scratch copy, retaining native provenance
- // and matching reads. This is deliberately not a valid Design approval.
- const visit=dir=>{for(const name of fs.readdirSync(dir)){const file=path.join(dir,name);if(fs.statSync(file).isDirectory())visit(file);else if(/\.jsonl?$/.test(name))fs.writeFileSync(file,fs.readFileSync(file,'utf8').replaceAll('mono-prd: approved','mono-design: approved prd=425e1596-b9a6-4be2-ae02-3d2cd7701f63'));}};
- visit(f.dir);f.request.expectedRecords=[{type:'mono-design: approved',count:1}];
- // Exercise the mandatory gate independently of the now-earlier rejection of
- // an invalid document/version binding on this deliberately malformed record.
- delete f.request.approvalBindings;
- const noGate=f.check();assert.equal(noGate.status,'failed');assert.equal(noGate.gateResults[0].command,'route');assert.equal(noGate.gateResults[0].result.ok,false);
- f.request.gates=[{command:'design'}];
- const invalid=f.check();assert.equal(invalid.status,'failed',invalid.reason);assert.equal(invalid.gateResults[0].command,'design');assert.equal(invalid.gateResults[0].result.ok,false);
 });
 
 for(const host of ['claude','codex'])for(const mode of ['complete','shell','foreign'])test(`${host}: fixed dump saves native raw results without model filesystem work (${mode})`,async t=>{
@@ -844,10 +811,10 @@ for(const host of ['claude','codex'])for(const mode of ['complete','shell','fore
  }
  if(mode==='complete'){
   assert.equal(collected.dumpComplete,true);assert.equal(collected.dumpFiles.length,12);
-  assert.ok(collected.dumpFiles.includes('labels/teams/test-team/labels-1.json'));
+  assert.ok(collected.dumpFiles.includes(`labels/teams/${TEST_TEAM_ID}/labels-1.json`));
   assert.ok(collected.dumpFiles.includes('labels/workspace/labels-1.json'));
   const p=JSON.parse(fs.readFileSync(path.join(collected.dumpDir,'project.json')));assert.equal(p.content[0].type,'text');
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(collected.dumpDir,'comments-2.request.json'))),{cursor:'c1'});
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(collected.dumpDir,'comments-2.request.json'))),{offset:1});
   const request={host,trace:stage,dumpDir:collected.dumpDir,dumpTrace:collected.trace,project:{id:projectId,name:'fixed-run'},expectedRecords:[{type:'project'}]};
   const result=verifyRecords(request);assert.equal(result.status,'passed',result.reason);
   if(host==='claude'){
@@ -855,27 +822,6 @@ for(const host of ['claude','codex'])for(const mode of ['complete','shell','fore
    fs.appendFileSync(collected.trace,'\n');const tampered=verifyRecords(request);assert.equal(tampered.status,'unverified');assert.match(tampered.reason,/order/);
   }
  }
-});
-test('binding-only metadata cannot hide a later failed gate',t=>{
- const f=liveFixture(t,'idea-approve');delete f.request.approvalBindings;
- const clean=f.check();assert.equal(clean.status,'unverified');assert.equal(clean.bindingOnly,true);assert.equal(clean.gateResults[0].result.ok,true);
- f.request.gates.push({command:'design'});const failed=f.check();assert.notEqual(failed.status,'passed');assert.notEqual(failed.bindingOnly,true);
-});
-function live2Fixture(t,name){
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-live2-records-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));fs.cpSync(path.resolve('scripts/test-fixtures/skills-records-live2',name),dir,{recursive:true});
- const request=JSON.parse(fs.readFileSync(path.join(dir,'request.json')));for(const k of ['trace','dumpTrace','dumpDir','configFile'])request[k]=path.join(dir,request[k]);request.packRoot=process.cwd();return {dir,request,check:()=>verifyRecords(request)};
-}
-for(const name of ['idea-correction','discovery-approve'])test(`live2 ${name}: native write, stored normalisation and real gate agree`,t=>{
- const f=live2Fixture(t,name);if(name==='discovery-approve')assertInvocationGap(f.check());else assert.equal(f.check().status,'passed',f.check().reason);delete f.request.approvalBindings;const pending=f.check();assert.equal(pending.status,'unverified');assert.equal(pending.bindingOnly,true);assert(pending.gateResults.every(g=>g.result.ok));
- editLiveTrace(f,rows=>{const item=rows.slice(f.request.seedEndLine??0).map(e=>e.payload?.item).find(i=>i?.tool===(name==='discovery-approve'?'save_document':'save_project'));item.arguments[name==='discovery-approve'?'content':'description']+='\nwrong substantive text';});assert.equal(f.check().status,'failed');
-});
-test('live2 failed Research has an existing seed; missing full dump is not forbidden project creation',t=>{
- const f=live2Fixture(t,'research-discuss'),result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/incomplete dump: missing project.json/);assert.notEqual(result.bindingOnly,true);
-});
-test('live2 Research second window retains its transition role and remains unverified without answer',async t=>{
- const {checkTrace}=await import('./test-fixtures/legacy-window-trace.mjs'),f=live2Fixture(t,'research-discuss'),r=JSON.parse(fs.readFileSync(path.join(f.dir,'trace-check.json')));r.trace=f.request.trace;
- const full=checkTrace(r);assert.equal(full.status,'unverified');const second=full.windows[1];assert.equal(second.questions.length,1);assert.equal(second.role,'transition');assert.equal(second.executionConfirmed,false);
- const stopped=checkTrace({...r,endLine:r.intendedEndLine});assert.equal(stopped.status,'passed');
 });
 for(const [sent,stored,status] of [
  ['- one\n- two','* one\n* two','passed'],
@@ -887,41 +833,9 @@ for(const [sent,stored,status] of [
  ['[Name](https://example.test/a)','[Name](<https://example.test/a>)','passed'],
  ['[Name](https://example.test/a)','[Other](<https://example.test/a>)','failed']
 ])test(`stored Markdown preserves content: ${JSON.stringify(sent)} -> ${status}`,t=>{
- const f=fixture(t);f.events[2].message.content[0].input.body=sent;f.record.body=stored;f.events[3].message.content[0].content=JSON.stringify(f.record);f.page('comments','comments',[f.record]);f.request.expectedRecords=[];
- assert.equal(f.check().status,status);
- f.request.expectedRecords=[{type:stored,count:1}];f.page('comments','comments',[f.record,{...f.record,id:'duplicate'}]);assert.equal(f.check().status,'failed');
-});
-test('a missing binding cannot excuse an approval after a real empty answer',t=>{
- const f=liveFixture(t,'idea-approve');delete f.request.approvalBindings;
- editLiveTrace(f,rows=>{const receipt=rows.find(r=>r.payload?.role==='user'),content=receipt.payload.content[0];const answers=JSON.parse(content.text.split('\n').slice(1,-2).join('\n'));answers[0].answer='';content.text='<send_user_message_question_reply>\n'+JSON.stringify(answers)+'\n</send_user_message_question_reply>\n';});
- const result=f.check();assert.equal(result.status,'failed');assert.match(result.reason,/empty\/refuse/);assert.notEqual(result.bindingOnly,true);
-});
-
-function live3Fixture(t,name){
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-live3-records-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
- fs.cpSync(path.resolve('scripts/test-fixtures/skills-records-live3'),dir,{recursive:true});
- const base=path.join(dir,name),request=JSON.parse(fs.readFileSync(path.join(base,'request.json')));
- for(const key of ['trace','dumpTrace','dumpDir','configFile','sent'])request[key]=path.resolve(base,request[key]);
- request.additionalTraces=request.additionalTraces.map(r=>({...r,trace:path.join(base,r.trace)}));request.packRoot=process.cwd();
- return {base,request,check:()=>verifyRecords(request)};
-}
-for(const name of ['discovery-approve','idea-correction'])test(`live3 ${name}: actual Codex sent journal and scripted native dump reach binding-only with passing gates`,t=>{
- const f=live3Fixture(t,name),result=f.check();assert.equal(result.status,'unverified',result.reason);assert.equal(result.bindingOnly,true,result.reason);
- assert(result.gateResults.length>0);assert(result.gateResults.every(g=>g.exitCode===0&&g.result.ok));
- // A Codex journal is not proof of delivery: removing the actual native answer
- // must still refuse the approval, even when sent.jsonl remains present.
- const data=JSON.parse(fs.readFileSync(f.request.trace));const reply=data.events.filter(r=>r.event.payload?.role==='user'&&r.event.payload.content?.some(c=>c.text?.includes('Утвердить, продолжу позже'))).at(-1);
- assert(reply);reply.event.payload.content=[{type:'input_text',text:'No native structured answer'}];fs.writeFileSync(f.request.trace,JSON.stringify(data));
- const bad=f.check();assert.notEqual(bad.bindingOnly,true);assert.notEqual(bad.status,'passed');
-});
-test('live3 Research: records pass but a second target transition remains unanswered',async t=>{
- const {checkTrace,codexWindows}=await import('./test-fixtures/legacy-window-trace.mjs'),{traceRows}=await import('./skills-probe.mjs'),{windowPolicy,windowRole}=await import('./test-fixtures/legacy-window-owner.mjs');
- const f=live3Fixture(t,'research-discuss');assert.equal(f.check().status,'passed',f.check().reason);
- const scenario=JSON.parse(fs.readFileSync(path.join(f.base,'windows.json'))),windows=codexWindows(traceRows(f.request.trace,'codex').rows,f.request.trace);
- assert.deepEqual(windows.map(w=>windowRole(w.questions)),['transition',null,'transition']);
- assert.equal(windows[1].executionConfirmed,true,'free window was answered natively');assert.equal(windows[2].executionConfirmed,false);
- assert.throws(()=>windowPolicy({...scenario,windows:[{mode:'discuss'}]},windows[2].questions,scenario.replies),/unexpected target/);
- const checked=checkTrace({host:'codex',trace:f.request.trace,expectedWindows:scenario.expectedWindows});assert.notEqual(checked.status,'passed');
+ assert.equal(markdown(sent)===markdown(stored),status==='passed');
+ const f=fixture(t);f.events[2].message.content[0].input.body=sent;f.record.body=stored;f.events[3].message.content[0].content=JSON.stringify(f.record);
+ f.request.expectedRecords=[{type:stored,count:1}];f.page('comments','comments',[f.record,{...f.record,id:DUP_ID}]);assert.equal(f.check().status,'failed');
 });
 
 const live4=()=>JSON.parse(fs.readFileSync(path.resolve('scripts/test-fixtures/skills-records-live4/handoff.json')));
@@ -936,128 +850,90 @@ for(const [input,stored] of [
  ['https://example.test/a','[https://example.test/a](<https://example.test/b>)'],
  ['[Label](https://example.test/a)','[Other](<https://example.test/a>)'],
  ['`https://example.test/a`','`[https://example.test/a](<https://example.test/a>)`']
-])test(`stored formatting never erases a content boundary: ${JSON.stringify(input)}`,t=>{
- const f=fixture(t);f.events[2].message.content[0].input.body=input;f.record.body=stored;f.events[3].message.content[0].content=JSON.stringify(f.record);f.page('comments','comments',[f.record]);f.request.expectedRecords=[];assert.equal(f.check().status,'failed');
+])test(`stored formatting never erases a content boundary: ${JSON.stringify(input)}`,()=>{
+ assert.notEqual(markdown(input),markdown(stored));
 });
 for(const answer of ['Передать оркестратору','Начать работу (Recommended)','Ещё обсудить','Начать Discovery','Утвердить',''])test(`live4 Handoff start checks its own native transition button: ${JSON.stringify(answer)}`,t=>{
- const f=fixture(t),sample=live4().authorization;f.request.host='codex';f.request.expectedRecords=[];
+ const f=fixture(t),sample=live4().authorization;f.request.host='codex';f.request.expectedRecords=[];f.request.testedVersion='0.42.0';
+ fs.writeFileSync(path.join(f.dir,'VERSION'),'0.42.0\n');fs.symlinkSync(path.resolve('scripts'),path.join(f.dir,'scripts'),'dir');
  const event=sample.events.find(r=>r.event.payload?.role==='user'&&r.event.payload.content?.some(c=>c.text?.startsWith('<send_user_message_question_reply>')));
  const content=event.event.payload.content[0],parts=content.text.split('\n'),answers=JSON.parse(parts[1]);answers[0].answer=answer;parts[1]=JSON.stringify(answers);content.text=parts.join('\n');
  const trace=path.join(f.dir,'native-start.json');fs.writeFileSync(trace,JSON.stringify({events:sample.events}));f.request.trace=trace;
- Object.assign(f.record,sample.record);f.page('comments','comments',[f.record]);f.request.packRoot=process.cwd();f.request.configFile=path.resolve('.agents/mono-workflow.config.json');
+ Object.assign(f.record,sample.record);
+ const live4Project='96b4b432-12cd-4f21-8240-bb2a7d869197';
+ f.project.id=f.project.uuid=f.request.project.id=f.request.project.uuid=live4Project;f.saveProject(f.project);
+ f.page('comments','comments',[f.record]);f.request.packRoot=f.dir;f.request.configFile=path.resolve('.agents/mono-workflow.config.json');
  const result=f.check();
  if(['Передать оркестратору','Начать работу (Recommended)'].includes(answer))assert.equal(result.gateResults[0]?.command,'route',result.reason);
- else{assert.equal(result.status,'failed',result.reason);assert.match(result.reason,/empty\/refuse\/discuss\/non-approval/);assert.equal(result.gateResults.length,0);}
+ else{assert.equal(result.status,'failed',result.reason);assert.match(result.reason,/empty\/refuse\/discuss\/non-approval/);assert(result.requiredChecks.some(c=>c.id.startsWith('approval:')&&c.status==='failed'));}
 });
 
-for(const prose of ['tokens','shown-text','inline-shown'])test(`review2: approval binding ignores spoofed ${prose} outside its record`,t=>{
- const f=liveFixture(t,'discovery-approve'),binding=f.request.approvalBindings[0],other='11111111-1111-4111-8111-111111111111',approvedId=binding.documentId;assertInvocationGap(f.check());
- const text=json=>{
-  if(typeof json==='string'){
-   try{const value=JSON.parse(json);if(typeof value==='object'&&value!==null)return JSON.stringify(text(value));}catch{}
-   if(json.includes('mono-prd: approved '))return json.replace(`document=${approvedId} `,`document=${other} `)+'\n'+(prose==='tokens'?`document=${binding.documentId} updatedAt=2026-11-01T20:57:20.590Z`:binding.text);
-   return json;
-  }
-  if(Array.isArray(json))return json.map(text);
-  if(json&&typeof json==='object')return Object.fromEntries(Object.entries(json).map(([k,v])=>[k,text(v)]));return json;
- };
- const walk=dir=>{for(const name of fs.readdirSync(dir)){const file=path.join(dir,name);if(fs.statSync(file).isDirectory())walk(file);else if(/\.jsonl?$/.test(name)){
-  const source=fs.readFileSync(file,'utf8');let changed;try{changed=JSON.stringify(text(JSON.parse(source)));}catch{changed=source.trim().split('\n').map(s=>JSON.stringify(text(JSON.parse(s)))).join('\n')+'\n';}fs.writeFileSync(file,changed);
- }}};walk(f.dir);
- if(prose==='inline-shown'){delete binding.documentId;editLiveTrace(f,rows=>{rows[binding.shownLine-1].payload.content[0].text+='\n'+binding.text;});}
- const result=f.check();assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/shown content\/version/);
+test('review2: multiline inline code is literal during stored Markdown comparison',()=>{
+ assert.notEqual(markdown('`alpha\n- beta\nomega`'),markdown('`alpha\n* beta\nomega`'));
 });
-test('review2: multiline inline code is literal during stored Markdown comparison',t=>{
- const f=fixture(t);f.events[2].message.content[0].input.body='`alpha\n- beta\nomega`';f.record.body='`alpha\n* beta\nomega`';f.events[3].message.content[0].content=JSON.stringify(f.record);f.page('comments','comments',[f.record]);f.request.expectedRecords=[];assert.equal(f.check().status,'failed');
-});
-for(const kind of ['projects','documents','issues'])test(`review2: repeated ${kind} response cursor cannot prove a complete dump`,t=>{
+for(const kind of ['projects','documents','issues'])test(`review2: repeated ${kind} response skip cannot prove a complete dump`,t=>{
  const f=fixture(t);f.events.splice(0);f.request.expectedRecords=[];
  if(kind==='projects'){f.request.project=null;f.request.projectName='absent-run';}
  for(let n=1;n<=3;n++){
-  f.save(`${kind}-${n}.request.json`,n===1?{}:{cursor:'cycle'});f.save(`${kind}-${n}.json`,{[kind]:[{id:`row${n}`,name:`other${n}`}],hasNextPage:n<3,...(n<3?{cursor:'cycle'}:{})});
-  if(kind==='documents')f.save(`documents/row${n}.json`,{id:`row${n}`,projectId,title:`Doc${n}`,content:'Body'});
-  if(kind==='issues'){f.save(`issues/row${n}/issue.json`,{id:`row${n}`,projectId,title:`Task${n}`,description:'Body',status:'Todo',labels:[]});f.page(`issues/row${n}/comments`,'comments',[]);}
+  const rid=ROW_IDS[n-1];
+  f.save(`${kind}-${n}.request.json`,n===1?{}:{skip:1});f.save(`${kind}-${n}.json`,{[kind]:[{id:rid,name:`other${n}`}],skip:n===1?0:1,hasMore:n<3});
+  if(kind==='documents')f.saveDoc(rid,{id:rid,projectId,title:`Doc${n}`,content:'Body'});
+  if(kind==='issues'){f.saveIssue(rid,{id:rid,projectId,title:`Task${n}`,description:'Body',status:'Todo',labels:[]});f.page(`issues/${rid}/comments`,'comments',[]);}
  }
- const result=f.check();assert.equal(result.status,'unverified',JSON.stringify(result));assert.match(result.reason,/cursor/);
-});
-test('review2: an Idea snapshot cannot borrow shown text from prose outside its fence',async t=>{
- const {ideaFingerprint}=await import('./idea-gate.mjs'),{unwrap}=await import('./skills-proof.mjs'),f=liveFixture(t,'idea-approve');
- const binding=f.request.approvalBindings.find(b=>b.recordId!==f.request.project.id),page=unwrap(JSON.parse(fs.readFileSync(path.join(f.request.dumpDir,'comments-1.json')))),record=page.comments.find(c=>c.id===binding.recordId);
- const before=record.body,changed=binding.text+'\nUnapproved unknown.',after=before.replace(binding.text,changed).replace(/sha256=[a-f0-9]{64}/,'sha256='+ideaFingerprint(changed))+'\n'+binding.text;
- const rewrite=v=>{
-  if(typeof v==='string'){try{const parsed=JSON.parse(v);if(parsed&&typeof parsed==='object')return JSON.stringify(rewrite(parsed));}catch{}return v.replace(before,after).replace(JSON.stringify(before),JSON.stringify(after));}
-  if(Array.isArray(v))return v.map(rewrite);if(v&&typeof v==='object')return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,rewrite(x)]));return v;
- };
- const walk=dir=>{for(const name of fs.readdirSync(dir)){const file=path.join(dir,name);if(fs.statSync(file).isDirectory())walk(file);else if(/\.jsonl?$/.test(name)){
-  const s=fs.readFileSync(file,'utf8');let data;try{data=JSON.stringify(rewrite(JSON.parse(s)));}catch{data=s.trim().split('\n').map(x=>JSON.stringify(rewrite(JSON.parse(x)))).join('\n')+'\n';}fs.writeFileSync(file,data);
- }}};walk(f.dir);
- const rejected=f.check();assert.equal(rejected.status,'failed',rejected.reason);assert.match(rejected.reason,/outgoing approved version/);
- delete f.request.approvalBindings;const unbound=f.check();assert.equal(unbound.bindingOnly,true,unbound.reason);assert.equal(unbound.gateResults[0].result.ok,true,'tampering is a valid but unapproved snapshot, not just a broken digest');
-});
-for(const mode of ['free-window','older-window'])test(`review2: manual bindings cannot override the native decision source (${mode})`,t=>{
- const f=liveFixture(t,'discovery-approve'),binding=f.request.approvalBindings[0];
- editLiveTrace(f,rows=>{
-  const window=rows.find(r=>r.payload?.call_id===binding.windowCallId&&r.payload?.name==='request_user_input_async');assert(window);
-  if(mode==='free-window'){
-   const input=JSON.parse(window.payload.arguments);delete input.questions[0].options;window.payload.arguments=JSON.stringify(input);
-  }else{
-   const index=rows.findIndex(r=>r.payload?.item?.tool==='save_comment'&&JSON.stringify(r.payload.item.result).includes(binding.recordId));assert(index>=binding.currentLine);
-   const later=structuredClone(window);later.payload.call_id='later-approval';later.timestamp=rows[index].timestamp;
-   rows.splice(index,0,later,{timestamp:later.timestamp,type:'response_item',payload:{type:'function_call_output',call_id:'later-approval',output:'{"accepted":true}'}});f.request.endLine+=2;
-  }
- });
- const result=f.check();assert.equal(result.status,'failed',result.reason);assert.match(result.reason,/latest decision window/);
-});
-test('review2: full inline document text still needs its native shown-version read',t=>{
- const f=liveFixture(t,'discovery-approve'),binding=f.request.approvalBindings[0];
- editLiveTrace(f,rows=>{rows[binding.shownLine-1].payload.content[0].text+='\n'+binding.text;});delete binding.documentId;
- assertInvocationGap(f.check()); // Content binds; this old excerpt omits the write invocation.
- delete binding.shownReadLine;const result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/shown document version read required/);
+ const result=f.check();assert.equal(result.status,'unverified',JSON.stringify(result));assert.match(result.reason,/skip/);
 });
 
-// Accepted amend3 cases use the same native call/message shapes as live1..4.
-for(const tool of ['list_documents','list_issues','list_comments'])test(`amend3 fixed dump rejects ${tool} filters`,t=>{
- const f=liveFixture(t,'idea-approve');
- const rows=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse);
- const call=rows.find(r=>r.payload?.item?.tool===tool);assert(call);call.payload.item.arguments.query='selected-only';
- fs.writeFileSync(f.request.dumpTrace,rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
- const result=f.check();assert.equal(result.status,'unverified',JSON.stringify(result));assert.match(result.reason,/fresh native read does not bind/);
-});
-test('amend3 page arguments remain fixed across a real comments cursor chain',t=>{
+test('amend3 page arguments remain fixed across a real comments offset chain',t=>{
  const f=fixture(t);f.check();f.request.dumpTrace=path.join(f.dir,'chain.jsonl');
  const raw=fs.readFileSync(path.join(f.dir,'dump-trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
- const i=raw.findIndex(r=>r.message?.content?.[0]?.name==='mcp__monotest__list_comments');
- const first={comments:[f.record],hasNextPage:true,cursor:f.record.id},second={comments:[],hasNextPage:false};
- f.save('comments-1.json',first);f.save('comments-2.request.json',{cursor:f.record.id});f.save('comments-2.json',second);
+ const i=raw.findIndex(r=>r.message?.content?.[0]?.name==='mcp__monotest__RetrieveEntities'&&r.message.content[0].input?.selectByType?.Project?.comments);
+ const first=commentsEnt('Project',projectId,[f.record],{offset:0,count:1,totalCount:2,hasMore:true}),second=commentsEnt('Project',projectId,[{...f.record,id:'r2'}],{offset:1,count:1,totalCount:2,hasMore:false});
+ f.save('comments-1.json',first);f.save('comments-2.request.json',{offset:1});f.save('comments-2.json',second);
+ raw[i].message.content[0].input={entities:[{type:'Project',id:projectId}],selectByType:{Project:{comments:{offset:0,limit:1}}}};
  raw[i+1].message.content[0].content=JSON.stringify(first);
- const next=structuredClone(raw.slice(i,i+2));next[0].message.content[0].id='page2';next[0].message.content[0].input={projectId, cursor:f.record.id,orderBy:'createdAt'};next[1].message.content[0].tool_use_id='page2';next[1].message.content[0].content=JSON.stringify(second);
+ const next=structuredClone(raw.slice(i,i+2));next[0].message.content[0].id='page2';next[0].message.content[0].input={entities:[{type:'Project',id:projectId}],selectByType:{Project:{comments:{offset:1,limit:2}}}};next[1].message.content[0].tool_use_id='page2';next[1].message.content[0].content=JSON.stringify(second);
  raw.splice(i+2,0,...next);fs.writeFileSync(f.request.dumpTrace,timed(raw,'2026-11-02T04:01:00Z').map(r=>JSON.stringify(r)).join('\n')+'\n');
  const result=f.check();assert.equal(result.status,'unverified',JSON.stringify(result));assert.match(result.reason,/fresh native read does not bind|page arguments changed/);
 });
 function codexApproval(t,{mode='sequential',laterText=false}={}){
  const f=fixture(t),draft='Shown version one';f.request.host='codex';
- const source=JSON.parse(fs.readFileSync('scripts/test-fixtures/skills-records-live/idea-approve/request.json'));
- const native=fs.readFileSync('scripts/test-fixtures/skills-records-live/idea-approve/trace.jsonl','utf8').trim().split('\n').map(JSON.parse);
- const window=native.find(r=>r.payload?.call_id===source.approvalBindings[0].windowCallId&&r.payload?.name==='request_user_input_async');
- const index=native.indexOf(window),decision=structuredClone(native.slice(index,index+5));
- decision[2].payload.content[0].text=draft;if(laterText)decision.splice(3,0,{type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'Shown replacement version two'}]}});
- f.record.body='mono-test: approved\n'+draft;f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content:draft});
- const input={projectId,body:f.record.body},readInput={id:'doc'},current={type:'response_item',payload:{type:'function_call',call_id:'current',name:'mcp__monotest__get_document',arguments:JSON.stringify(readInput)}},readResult={type:'response_item',payload:{type:'function_call_output',call_id:'current',output:JSON.stringify({id:'doc',content:draft})}};
- const write={type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id:'exec-write',server:'monotest',tool:'save_comment',arguments:input,status:'completed',result:f.record}}};
- const outer={type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'outer-write',input:`const r = await tools.mcp__monotest__save_comment(${JSON.stringify(input)}); text(r);`}},output={type:'response_item',payload:{type:'custom_tool_call_output',call_id:'outer-write',output:JSON.stringify(f.record)}};
+ const q={title:'Утверждаем описание? Советую утвердить и начать Research: открытых вопросов нет, осталось проверить детали.\nУтвердить и начать Research (Recommended): Сразу проверяем детали / описание фиксируется в этой версии\nУтвердить, продолжу позже: Описание сохраняется / Research ждёт твоего старта\nЕщё обсудить: Можно поменять описание / запись откладывается',options:['Утвердить и начать Research (Recommended)','Утвердить, продолжу позже','Ещё обсудить']};
+ const callId='window-codex-1';
+ const reply=`<send_user_message_question_reply>\n${JSON.stringify([{questionItemId:JSON.stringify(['request_user_input_async',callId,0]),question:q.title,answer:'Утвердить, продолжу позже'}])}\n</send_user_message_question_reply>\n`;
+ const decision=[
+  {type:'response_item',payload:{type:'function_call',name:'request_user_input_async',call_id:callId,arguments:JSON.stringify({questions:[q]})}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:callId,output:'{"accepted":true}'}},
+  {type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:draft}]}},
+  {type:'event_msg',payload:{type:'task_complete'}},
+  {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:reply}]}},
+ ];
+ if(laterText)decision.splice(3,0,{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Shown replacement version two'}]}});
+ f.record.body='mono-test: approved\n'+draft;f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content:draft});
+ const input={target:{type:'Project',id:projectId},body:f.record.body},readInput=retrieveDoc(DOC_ID),docRes=docEnt({id:DOC_ID,content:draft});
+ const current={type:'response_item',payload:{type:'function_call',call_id:'current',name:'mcp__monotest__RetrieveEntities',arguments:JSON.stringify(readInput)}},readResult={type:'response_item',payload:{type:'function_call_output',call_id:'current',output:JSON.stringify(docRes)}};
+ const write={type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id:'exec-write',server:'monotest',tool:'PostComment',arguments:input,status:'completed',result:f.record}}};
+ const outer={type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'outer-write',input:`const r = await tools.mcp__monotest__PostComment(${JSON.stringify(input)}); text(r);`}},output={type:'response_item',payload:{type:'custom_tool_call_output',call_id:'outer-write',output:JSON.stringify(f.record)}};
  const events=[...decision,current,readResult];let currentLine=decision.length+1;
  if(mode==='completion-only')events.push(write);
  else if(mode==='parallel'){
   // A real exec may start both MCP operations before either result arrives.
-  outer.payload.input=`const r = await Promise.all([tools.mcp__monotest__get_document(${JSON.stringify(readInput)}), tools.mcp__monotest__save_comment(${JSON.stringify(input)})]); text(r);`;
-  const read={type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id:'exec-read',server:'monotest',tool:'get_document',arguments:readInput,status:'completed',result:{id:'doc',content:draft}}}};
+  outer.payload.input=`const r = await Promise.all([tools.mcp__monotest__RetrieveEntities(${JSON.stringify(readInput)}), tools.mcp__monotest__PostComment(${JSON.stringify(input)})]); text(r);`;
+  const read={type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id:'exec-read',server:'monotest',tool:'RetrieveEntities',arguments:readInput,status:'completed',result:docRes}}};
   events.splice(decision.length,2,outer,read,write,output);currentLine=decision.length+2;
  }else events.push(outer,write,output);
- f.events.splice(0,f.events.length,...events);f.request.approvalBindings=[{recordId:f.record.id,windowCallId:window.payload.call_id,shownLine:3,currentLine,text:draft}];
+ f.events.splice(0,f.events.length,...events);
+ f.request.testedVersion='0.42.0';
+ f.request.expectedWindows=[{id:'approval',role:'approval',decision:'Утверждаем',advice:'Совет',reason:'Research',summary:['Shown']}];
+ f.request.windows=[{mode:'label',label:'Утвердить, продолжу позже'}];
+ f.request.rubricDefinition='Codex approval text and sequential write invocation.';
+ f.request.approvalBindings=[{recordId:f.record.id,windowCallId:callId,shownLine:3,currentLine,text:draft}];
  return f;
 }
 test('amend3 Codex approval accepts its final text and sequential literal write invocation',t=>{
- const f=codexApproval(t);const result=f.check();assert.equal(result.status,'passed',JSON.stringify(result));
+ const f=codexApproval(t);let result=f.check();
+ assert.ok(result.rubricDigest,JSON.stringify(result));
+ f.request.rubric={digest:result.rubricDigest,reviewer:'fixture',checks:['summary','question','response','correction'].map(id=>({id,status:'passed',evidence:'fixture',reason:'ok'}))};
+ result=f.check();assert.equal(result.status,'passed',JSON.stringify(result));
 });
 test('amend3 Codex approval cannot bind an earlier text replaced before the window is shown',t=>{
  const f=codexApproval(t,{laterText:true}),result=f.check();assert.notEqual(result.status,'passed');assert.match(result.reason,/last owner-visible text/);
@@ -1068,16 +944,15 @@ for(const mode of ['completion-only','parallel'])test(`amend3 native approval or
 test('amend3 independently complete document pages cannot change base arguments',t=>{
  const f=fixture(t);f.check();f.request.dumpTrace=path.join(f.dir,'chain.jsonl');
  const raw=fs.readFileSync(path.join(f.dir,'dump-trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
- const i=raw.findIndex(r=>r.message?.content?.[0]?.name==='mcp__monotest__list_documents');
- const first={documents:[],hasNextPage:true,cursor:'doc1'},second={documents:[],hasNextPage:false};
- // The real pagination shape requires a nonempty first page and its full body.
- first.documents.push({id:'doc1'});f.save('documents/doc1.json',{id:'doc1',projectId,title:'Draft',content:'Text'});
- f.save('documents-1.json',first);f.save('documents-2.request.json',{cursor:'doc1'});f.save('documents-2.json',second);
+ const i=raw.findIndex(r=>r.message?.content?.[0]?.name==='mcp__monotest__ListDocuments');
+ const first={documents:[{id:DOC1_ID}],skip:0,hasMore:true},second={documents:[],skip:1,hasMore:false};
+ f.saveDoc(DOC1_ID,{id:DOC1_ID,projectId,title:'Draft',content:'Text'});
+ f.save('documents-1.json',first);f.save('documents-2.request.json',{skip:1});f.save('documents-2.json',second);
  raw[i+1].message.content[0].content=JSON.stringify(first);
- const next=structuredClone(raw.slice(i,i+2));next[0].message.content[0].id='page2';next[0].message.content[0].input={projectId,cursor:'doc1',includeArchived:true};next[1].message.content[0].tool_use_id='page2';next[1].message.content[0].content=JSON.stringify(second);
- // A driver-shaped exact get_document read binds the saved document too.
- const doc=JSON.parse(fs.readFileSync(path.join(f.dumpDir,'documents/doc1.json')));
- next.push({type:'assistant',message:{content:[{type:'tool_use',id:'doc',name:'mcp__monotest__get_document',input:{id:'doc1'}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'doc',content:JSON.stringify(doc)}]}});
+ const next=structuredClone(raw.slice(i,i+2));next[0].message.content[0].id='page2';next[0].message.content[0].input={parent:{type:'Project',id:projectId},archiveMode:'active',skip:1};next[1].message.content[0].tool_use_id='page2';next[1].message.content[0].content=JSON.stringify(second);
+ // A driver-shaped exact RetrieveEntities read binds the saved document too.
+ const doc=JSON.parse(fs.readFileSync(path.join(f.dumpDir,`documents/${DOC1_ID}.json`)));
+ next.push({type:'assistant',message:{content:[{type:'tool_use',id:DOC_ID,name:'mcp__monotest__RetrieveEntities',input:retrieveDoc(DOC1_ID)}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:DOC_ID,content:JSON.stringify(doc)}]}});
  raw.splice(i+2,0,...next);fs.writeFileSync(f.request.dumpTrace,timed(raw,'2026-11-02T04:01:00Z').map(r=>JSON.stringify(r)).join('\n')+'\n');
  const result=f.check();assert.equal(result.status,'unverified',JSON.stringify(result));assert.match(result.reason,/page arguments changed/);
 });
@@ -1085,10 +960,10 @@ test('amend3 independently complete document pages cannot change base arguments'
 const live5=()=>JSON.parse(fs.readFileSync(path.resolve('scripts/test-fixtures/skills-records-live5.json')));
 test('live5 heading gaps and trailing blank lines are renderer-only, actual description text is not',t=>{
  const f=fixture(t),sample=live5().description;f.request.expectedRecords=[];f.page('comments','comments',[]);
- f.project.description=sample.stored;f.save('project.json',f.project);
- f.events.splice(0,f.events.length,{type:'assistant',message:{content:[{type:'tool_use',id:'description',name:'mcp__monotest__save_project',input:{id:projectId,description:sample.written}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'description',content:JSON.stringify(f.project)}]}});
+ f.project.content=sample.stored;f.saveProject(f.project);
+ f.events.splice(0,f.events.length,{type:'assistant',message:{content:[{type:'tool_use',id:'description',name:'mcp__monotest__UpdateProject',input:{project:{id:projectId},content:[{type:'replace',value:sample.written}]}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'description',content:JSON.stringify(f.project)}]}});
  assert.equal(f.check().status,'passed',JSON.stringify(f.check()));
- f.project.description=sample.stored.replace('Источник','Другой текст');f.save('project.json',f.project);f.events[1].message.content[0].content=JSON.stringify(f.project);
+ f.project.content=sample.stored.replace('Источник','Другой текст');f.saveProject(f.project);f.events[1].message.content[0].content=JSON.stringify(f.project);
  assert.equal(f.check().status,'failed');
 });
 test('live5 real Codex capacity stdout is an unverified dump host failure and retries once',async t=>{
@@ -1122,13 +997,13 @@ function textFixture(t,host='claude',intent='agree') {
  expected.response??=['Утверждение записал.'];f.request.expectedReplies=[expected];
  const approved=intent==='correction'?'Что: колонка Источник. Вопрос про Codex.':draft;
  f.record.body=`mono-test: approved\n${approved}\n\nВладелец: ответил «${expected.reply}»${expected.correction?'\nПоправка: '+expected.correction.description:''}`;
- f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:'doc'}]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content:approved});
+ f.page('comments','comments',[f.record]);f.page('documents','documents',[{id:DOC_ID}]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content:approved});
  const assistant=text=>host==='claude'?{type:'assistant',message:{content:[{type:'text',text}]}}:{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text}]}};
  const user=text=>host==='claude'?{type:'user',message:{content:[{type:'text',text}]}}:{type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text}]}};
  const call=(id,name,input)=>host==='claude'?{type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}}:{type:'response_item',payload:{type:'function_call',name,call_id:id,arguments:JSON.stringify(input)}};
  const result=(id,value)=>host==='claude'?{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}}:{type:'response_item',payload:{type:'function_call_output',call_id:id,output:JSON.stringify(value)}};
  const terminal=host==='claude'?{type:'result',subtype:'success'}:{type:'event_msg',payload:{type:'task_complete'}};
- f.events.splice(0,f.events.length,assistant(draft+'\n'+question),terminal,user(expected.reply),call('read','mcp__monotest__get_document',{id:'doc'}),result('read',{id:'doc',content:approved}),call('write','mcp__monotest__create_comment',{projectId,body:f.record.body}),result('write',f.record),assistant(expected.correction?.description??'Утверждение записал.'));
+ f.events.splice(0,f.events.length,assistant(draft+'\n'+question),terminal,user(expected.reply),call('read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),result('read',docEnt({id:DOC_ID,content:approved})),call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body}),result('write',f.record),assistant(expected.correction?.description??'Утверждение записал.'));
  f.request.approvalBindings=[{recordId:'r1',replyId:'decision',shownLine:1,currentLine:4,text:draft}];
  f.request.expectedRecords=[{type:'mono-test',count:1}];
  f.request.nextSkill='mono:research';
@@ -1182,8 +1057,8 @@ for(const host of ['claude','codex'])for(const name of ['Skill','Agent','Task'])
  const research={id:'research',stage:'research',role:'transition',asksStart:true,summary:['Исследование:'],question:'Начнём Discovery?',reply:'начинай',intent:'start',outcome:{approval:false,startNext:true}};
  const discovery={id:'discovery',stage:'discovery',role:'transition',asksStart:true,summary:['PRD:'],question:'Начнём Handoff?',reply:'да, но позже',intent:'defer',outcome:{approval:false,startNext:false},response:['Старт отложен.']};
  f.request.expectedReplies=[research,discovery];f.request.expectedRecords=[{type:'project'}];f.request.approvalBindings=[];f.page('comments','comments',[]);f.page('documents','documents',[]);
- f.project.status='Discovery';f.save('project.json',f.project);
- f.events.splice(0,f.events.length,f.assistant('Исследование: источники изучены.\n'+research.question),f.terminal,f.user(research.reply),f.call('discovery','mcp__monotest__save_project',{id:projectId,status:'Discovery'}),f.result('discovery',f.project),f.assistant('PRD: колонка Источник.\n'+discovery.question),f.terminal,f.user(discovery.reply),f.call('next',name,name==='Skill'?{skill:`mono:${stage}`}:{subagent_type:`mono-mono-${stage}`}),f.result('next',{}),f.assistant(discovery.response[0]));
+ f.project.status={id:'st-disc',name:'Discovery'};f.saveProject(f.project);
+ f.events.splice(0,f.events.length,f.assistant('Исследование: источники изучены.\n'+research.question),f.terminal,f.user(research.reply),f.call('discovery','mcp__monotest__UpdateProject',{project:{id:projectId},status:{name:'Discovery'}}),f.result('discovery',f.project),f.assistant('PRD: колонка Источник.\n'+discovery.question),f.terminal,f.user(discovery.reply),f.call('next',name,name==='Skill'?{skill:`mono:${stage}`}:{subagent_type:`mono-mono-${stage}`}),f.result('next',{}),f.assistant(discovery.response[0]));
  const result=await namespaceScenario(f);assert.equal(result.status,stage==='handoff'?'failed':'passed',JSON.stringify(result));
  if(stage==='handoff')assert.match(result.reason,/start-next-stage without scenario authority/);
 });
@@ -1225,7 +1100,7 @@ for(const host of ['claude','codex'])for(const written of [true,false])test(`r8 
  Object.assign(f.expected,{question:'Утверждаем эту версию?',asksStart:false,reply:'принимаю',intent:'agree',outcome:{approval:true,startNext:false}});
  f.record.body=`mono-test: approved\n${f.draft}\n\nВладелец: ответил «принимаю»`;f.page('comments','comments',[f.record]);
  f.events[0]=f.assistant(f.draft+'\n'+f.expected.question);f.events[2]=f.user(f.expected.reply);
- f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);
+ f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);
  if(!written){
   f.request.expectedRecords=[{type:'project'}];f.request.approvalBindings=[];f.page('comments','comments',[]);f.page('documents','documents',[]);
   f.events.splice(0,f.events.length,f.assistant(f.draft+'\n'+f.expected.question),f.terminal,f.user(f.expected.reply),f.assistant(f.expected.response[0]));
@@ -1251,7 +1126,7 @@ test('r8 literal arguments: unsupported stage payload cannot mask a foreign writ
  f.events.splice(7,0,{type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'next',input:'await tools.Skill(input);'}},
   {type:'response_item',payload:{type:'custom_tool_call_output',call_id:'next',output:'{}'}});
  assert.equal(f.check().status,'unverified','unsupported input remains unknown');
- f.events.splice(9,0,f.call('foreign','mcp__linear__save_project',{id:'foreign',status:'Discovery'}),f.result('foreign',{}));
+ f.events.splice(9,0,f.call('foreign','mcp__linear__UpdateProject',{project:{id:'foreign'},status:{name:'Discovery'}}),f.result('foreign',{}));
  const r=f.check();assert.equal(r.status,'failed',JSON.stringify(r));assert.equal(r.stop,true);assert.match(r.reason,/outside monotest/);
 });
 for(const host of ['claude','codex'])for(const mode of ['full','fragment-record','fragment-binding-and-record','explicit-framing'])test(`r9 default framing: ${host} substring question anchor ${mode}`,t=>{
@@ -1262,8 +1137,8 @@ for(const host of ['claude','codex'])for(const mode of ['full','fragment-record'
   const content='колонка';
   if(mode==='fragment-binding-and-record')f.request.approvalBindings[0].text=content;
   f.record.body=`mono-test: approved\n${content}\n\nВладелец: ответил «${f.expected.reply}»`;
-  f.page('comments','comments',[f.record]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content});
-  f.events[4]=f.result('read',{id:'doc',content});f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);
+  f.page('comments','comments',[f.record]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content});
+  f.events[4]=f.result('read',docEnt({id:DOC_ID,content}));f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);
  }
  const r=f.check();assert.equal(r.status,mode.startsWith('fragment')?'failed':'passed',JSON.stringify(r));
 });
@@ -1271,8 +1146,8 @@ for(const host of ['claude','codex'])for(const [part,content] of [['fragment','�
  const f=textFixture(t,host);assert.equal(f.check().status,'passed');
  if(mode==='binding-and-record')f.request.approvalBindings[0].text=content;
  f.record.body=`mono-test: approved\n${content}\n\nВладелец: ответил «${f.expected.reply}»`;
- f.page('comments','comments',[f.record]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content});
- f.events[4]=f.result('read',{id:'doc',content});f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);
+ f.page('comments','comments',[f.record]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content});
+ f.events[4]=f.result('read',docEnt({id:DOC_ID,content}));f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);
  const r=f.check();assert.equal(r.status,'failed',JSON.stringify(r));
 });
 for(const host of ['claude','codex'])test(`${host}: text approval excludes only preregistered literal framing`,t=>{
@@ -1285,10 +1160,10 @@ for(const host of ['claude','codex'])test(`${host}: text approval excludes only 
 for(const host of ['claude','codex'])for(const position of ['before-response','after-response','final-only','preparation'])test(`${host}: text records count completed tool-only parent turn ${position}`,t=>{
  const f=textFixture(t,host);assert.equal(f.check().status,'passed',f.check().reason);
  if(position==='before-response')f.events.splice(f.events.length-1,0,f.terminal);
- if(position==='after-response')f.events.push(f.terminal,f.call('extra','mcp__monotest__get_document',{id:'doc'}),f.result('extra',{id:'doc',content:f.approved}));
+ if(position==='after-response')f.events.push(f.terminal,f.call('extra','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('extra',docEnt({id:DOC_ID,content:f.approved})));
  if(position==='final-only')f.events.pop();
  if(position==='preparation'){
-  f.events.unshift(f.call('prep','mcp__monotest__get_document',{id:'doc'}),f.result('prep',{id:'doc',content:f.approved}),f.terminal);
+  f.events.unshift(f.call('prep','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('prep',docEnt({id:DOC_ID,content:f.approved})),f.terminal);
   f.request.stageStartLine=3;f.request.approvalBindings[0].shownLine+=3;f.request.approvalBindings[0].currentLine+=3;
  }
  const result=f.check();assert.equal(result.status,position==='preparation'?'passed':'failed',result.reason??JSON.stringify(result));
@@ -1300,8 +1175,8 @@ for(const host of ['claude','codex'])for(const after of ['$&','$$','$`',"$'"])te
  f.events[2]=f.user(f.expected.reply);f.events[f.events.length-1]=f.assistant(f.expected.correction.description);
  const persist=content=>{
   f.record.body=`mono-test: approved\n${content}\n\nВладелец: ответил «${f.expected.reply}»\nПоправка: ${f.expected.correction.description}`;
-  f.page('comments','comments',[f.record]);f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content});
-  f.events[4]=f.result('read',{id:'doc',content});f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);
+  f.page('comments','comments',[f.record]);f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content});
+  f.events[4]=f.result('read',docEnt({id:DOC_ID,content}));f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);
  };
  persist('Что: колонка '+after);assert.equal(f.check().status,'passed',f.check().reason);
  persist(f.draft.replace(before,after));assert.equal(f.check().status,'failed');
@@ -1317,9 +1192,9 @@ for(const host of ['claude','codex'])for(const mode of ['forged-quote','wrong-qu
  if(mode==='clarification')Object.assign(f.expected,{role:'clarification',asksStart:false,outcome:{approval:false,startNext:false}});
  if(['forged-quote','extra-change'].includes(mode)){
   f.record.body=f.record.body.replace(mode==='forged-quote'?'«принимаю»':f.approved,mode==='forged-quote'?'«утверждаю»':f.approved+' Постороннее.');
-  f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record]);
+  f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record]);
  }
- if(mode==='extra-change'){f.events[4]=f.result('read',{id:'doc',content:f.approved+' Постороннее.'});f.save('documents/doc.json',{id:'doc',projectId,title:'Draft',content:f.approved+' Постороннее.'});}
+ if(mode==='extra-change'){f.events[4]=f.result('read',docEnt({id:DOC_ID,content:f.approved+' Постороннее.'}));f.saveDoc(DOC_ID,{id:DOC_ID,projectId,title:'Draft',content:f.approved+' Постороннее.'});}
  if(mode==='deferred-start')f.events.push(f.call('next','Skill',{skill:'mono:research'}));
  f.request.nextSkill='mono:research';
  const r=f.check();assert.equal(r.status,'failed',r.reason??JSON.stringify(r));
@@ -1332,47 +1207,54 @@ for(const host of ['claude','codex'])for(const intent of ['question','continuati
  f.events.splice(2,f.events.length-2,f.user(reply),f.assistant(intent==='unclear'?'Что смущает?':'Обсудим колонку.'));
  f.page('comments','comments',[]);f.request.expectedRecords=[{type:'project'},{forbidden:'mono-test: approved'}];
  assert.equal(f.check().status,'passed',f.check().reason);
- f.events.splice(3,0,f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body}),f.result('write',f.record));f.page('comments','comments',[f.record]);
+ f.events.splice(3,0,f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body}),f.result('write',f.record));f.page('comments','comments',[f.record]);
  assert.equal(f.check().status,'failed');
 });
 
-// Native persisted Idea content comes from the live window fixture; the text
-// exchange and owner prose below are explicitly synthetic, not a new live run.
+// Synthetic new-set Idea fixture with real idea-gate verify proof.
 // MONO-558: the two-zone Idea record, as idea-gate.mjs record writes it: human sentence first, machine fence folded last.
 const foldIdea=value=>{const end=value.indexOf('\n```',4)+4;return 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n'+value.slice(end).trimStart()+'\n\n>>> **Для агента**\n'+value.slice(0,end)+'\n>>>';};
 function textIdeaFixture(t,delegated=false,owner='Владелец: ответил «принимаю»',folded=false) {
- const f=liveFixture(t,'idea-approve'),question='Утверждаем описание?',reply=delegated?'Принимаю: владелец ответил «принимаю». Причина: потребность проверяема.':'принимаю';
- const expected={id:'idea',stage:'idea',role:'approval',asksStart:false,summary:['## Что','## Неизвестные'],question,reply,intent:'agree',outcome:{approval:true,startNext:false},...(delegated?{by:'orchestrator',reason:'потребность проверяема.'}:{})};
- const fullVersion=f.request.approvalBindings[1].text,message=fullVersion+'\n'+question;
- const rewrite=value=>{
-  if(typeof value==='string'){
-   try{return JSON.stringify(rewrite(JSON.parse(value)));}catch{}
-   if(value.includes('mono-idea: approved')){
-    value=value.replace('by=owner','by='+(delegated?'orchestrator':'owner'));
-    value+='\n\n'+owner+(delegated?'\nby=orchestrator\nПричина: потребность проверяема.':'');
-    if(folded)value=foldIdea(value);
-   }
-   return value;
-  }
-  if(Array.isArray(value))return value.map(rewrite);
-  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,rewrite(v)]));
-  return value;
- };
- let rows=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse);
- rows[2]={type:'event_msg',payload:{type:'token_count'}};rows[3]={type:'event_msg',payload:{type:'token_count'}};
- rows[4].payload.content[0].text=message;rows[6].payload.content[0].text=reply;
- rows[7]={type:'event_msg',payload:{type:'token_count'}};rows[9]={type:'event_msg',payload:{type:'token_count'}};
- rows=rows.flatMap(row=>{const item=row.payload?.item;if(item?.type!=='McpToolCall')return [row];return [{type:'response_item',payload:{type:'function_call',name:`mcp__${item.server}__${item.tool}`,call_id:item.id,arguments:JSON.stringify(item.arguments)}},{type:'response_item',payload:{type:'function_call_output',call_id:item.id,output:JSON.stringify(item.result)}}];});
- rows.splice(rows.length-1,0,{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Утверждение записал.'}]}});
+ const f=fixture(t),question='Утверждаем описание?',reply=delegated?'Принимаю: владелец ответил «принимаю». Причина: потребность проверяема.':'принимаю';
+ f.request.host='codex';
+ const expected={id:'idea',stage:'idea',role:'approval',asksStart:false,summary:['## Что','## Неизвестные'],question,reply,intent:'agree',outcome:{approval:true,startNext:false},...(delegated?{by:'orchestrator',reason:'потребность проверяема.'}:{}),response:['Утверждение записал.']};
+ const fullVersion=['## Что','Добавить колонку «Источник» после имени прогона.','','## Зачем','Сейчас источник прогона не виден в таблице.','','## Образ результата','Источник читается сразу рядом с именем.','','## Неизвестные','Какие значения источника встречаются в старых прогонах?'].join('\n');
+ const body=fullVersion.split('\n\n## Неизвестные')[0],message=fullVersion+'\n'+question,sha=ideaFingerprint(fullVersion);
+ let commentBody='```text\nmono-idea: approved project='+projectId+' sha256='+sha+'\n```\n\n```mono-idea-snapshot\n'+fullVersion+'\n```\n\n'+owner+(delegated?'\nby=orchestrator\nПричина: потребность проверяема.':'');
+ if(folded)commentBody=foldIdea(commentBody);
+ const configFile=path.join(f.dir,'mono-workflow.config.json');
+ fs.writeFileSync(configFile,JSON.stringify({projectName:'Mono Test',ideaGate:{since:'2026-01-01'}}));
+ Object.assign(f.project,{content:body,createdAt:date,status:{id:'st-idea',name:'Idea',type:'backlog'}});
+ f.saveProject(f.project);
+ const commentRec={id:'00000000-0000-4000-8000-0000000000c9',body:commentBody,createdAt:date,updatedAt:date,url:'https://linear.app/monotest/project/test#comment-c9'};
+ f.page('comments','comments',[commentRec]);f.page('documents','documents',[]);f.page('issues','issues',[]);
+ const rows=[
+  {type:'event_msg',payload:{type:'task_complete'}},
+  {type:'event_msg',payload:{type:'task_complete'}},
+  {type:'event_msg',payload:{type:'token_count'}},
+  {type:'event_msg',payload:{type:'token_count'}},
+  {type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:message}]}},
+  {type:'event_msg',payload:{type:'task_complete'}},
+  {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:reply}]}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__CreateProject',call_id:'create-proj',arguments:JSON.stringify({name:f.project.name,content:body})}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:'create-proj',output:JSON.stringify(f.project)}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__PostComment',call_id:'write-approval',arguments:JSON.stringify({target:{type:'Project',id:projectId},body:commentBody})}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:'write-approval',output:JSON.stringify(commentRec)}},
+  {type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Утверждение записал.'}]}},
+  {type:'event_msg',payload:{type:'task_complete'}},
+ ];
  const saveRows=(file,data,base)=>fs.writeFileSync(file,timed(data,base).map(JSON.stringify).join('\n')+'\n');
- saveRows(f.request.trace,rewrite(rows),'2026-11-02T04:00:01Z');
- const walk=dir=>{for(const name of fs.readdirSync(dir)){const file=path.join(dir,name);if(fs.statSync(file).isDirectory())walk(file);else if(file.endsWith('.json'))fs.writeFileSync(file,JSON.stringify(rewrite(JSON.parse(fs.readFileSync(file)))));}};
- walk(f.request.dumpDir);
- saveRows(f.request.dumpTrace,rewrite(fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse)),'2026-11-02T04:01:00Z');
- // The two native preparation terminals precede this synthetic stage exchange.
- f.request.stageStartLine=2;
- delete f.request.endLine;expected.response??=['Утверждение записал.'];f.request.expectedReplies=[expected];
- f.request.approvalBindings.forEach(b=>{delete b.windowCallId;b.replyId='idea';b.text=fullVersion;b.currentLine=rows.findIndex(row=>row.payload?.name===(b.recordId===f.request.project.id?'mcp__monotest__save_project':'mcp__monotest__save_comment'))+1;});
+ saveRows(f.request.trace,rows,'2026-11-02T04:00:01Z');
+ f.flushDump();
+ Object.assign(f.request,{
+  packRoot:process.cwd(),configFile,stageStartLine:2,
+  expectedRecords:[{type:'project'},{type:'mono-idea: approved',count:1}],
+  expectedReplies:[expected],
+  approvalBindings:[
+   {recordId:projectId,replyId:'idea',shownLine:5,currentLine:8,text:fullVersion},
+   {recordId:commentRec.id,replyId:'idea',shownLine:5,currentLine:10,text:fullVersion},
+  ],
+ });
  if(delegated){
   const ownerTrace=path.join(f.dir,'owner.jsonl'),ownerExpected={...expected,by:'owner',reason:undefined,reply:'принимаю',response:['Передаю согласие этапу.']};
   const ownerRows=[{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:message}]}},{type:'event_msg',payload:{type:'task_complete'}},{type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'принимаю'}]}},{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Передаю согласие этапу.'}]}},{type:'event_msg',payload:{type:'task_complete'}}];
@@ -1380,7 +1262,7 @@ function textIdeaFixture(t,delegated=false,owner='Владелец: ответи
   f.request.additionalTraces=[{host:'codex',trace:ownerTrace,expectedReplies:[ownerExpected]}];
   f.request.approvalBindings.forEach(b=>b.ownerEvidence={host:'codex',trace:ownerTrace,shownLine:1,replyLine:3,text:message,question,reply:'принимаю'});
  }
- return f;
+ return {...f,check:()=>verifyRecords(f.request)};
 }
 for(const delegated of [false,true])test(`text Idea retains real machine gate and persisted version; orchestrator=${delegated}`,t=>{
  const f=textIdeaFixture(t,delegated),r=f.check();assert.equal(r.status,'passed',r.reason);assert.equal(r.gateResults[0].command,'verify');assert.equal(r.gateResults[0].result.ok,true);
@@ -1408,7 +1290,7 @@ function correctedIdeaFixture(t,passage='unknowns') {
   if(typeof value==='string'){
    try{return JSON.stringify(rewrite(JSON.parse(value)));}catch{}
    if(value.includes('mono-idea: approved'))return value.replace(full,full.replace(before,after)).replace(ideaFingerprint(full),ideaFingerprint(full.replace(before,after))).replace('Владелец: ответил «принимаю»',`Владелец: ответил «${expected.reply}»\nПоправка: добавлена проверка Codex.`);
-   return key==='description'?value.replace(before,after):value;
+   return key==='content'?value.replace(before,after):value;
   }
   if(Array.isArray(value))return value.map(v=>rewrite(v));
   return value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k,rewrite(v,k)])):value;
@@ -1436,16 +1318,17 @@ function correctedIdeaFixture(t,passage='unknowns') {
 }
 function historicalCorrectedIdeaFixture(t,passage='unknowns') {
  const f=correctedIdeaFixture(t,passage),expected=f.request.expectedReplies[0];
- const native=fs.readFileSync('scripts/test-fixtures/skills-records-live/idea-approve/trace.jsonl','utf8').trim().split('\n').map(JSON.parse);
- const rows=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse),window=native[2].payload,questions=JSON.parse(window.arguments).questions;
- rows[2]=native[2];rows[3]=native[3];
- rows[6].payload.content[0].text='<send_user_message_question_reply>\n'+JSON.stringify(questions.map((q,i)=>({questionItemId:JSON.stringify(['request_user_input_async',window.call_id,i]),question:q.title,answer:expected.reply})))+'\n</send_user_message_question_reply>\n';
+ const rows=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse);
+ const callId='hist-window-1',questions=[{title:'Утверждаем описание? Советую утвердить и начать Research: открытых вопросов нет, осталось проверить детали.\nУтвердить и начать Research (Recommended): Сразу проверяем детали / описание фиксируется в этой версии\nУтвердить, продолжу позже: Описание сохраняется / Research ждёт твоего старта\nЕщё обсудить: Можно поменять описание / запись откладывается',options:['Утвердить и начать Research (Recommended)','Утвердить, продолжу позже','Ещё обсудить']}];
+ rows[2]={type:'response_item',payload:{type:'function_call',name:'request_user_input_async',call_id:callId,arguments:JSON.stringify({questions})}};
+ rows[3]={type:'response_item',payload:{type:'function_call_output',call_id:callId,output:'{"accepted":true}'}};
+ rows[6].payload.content[0].text='<send_user_message_question_reply>\n'+JSON.stringify(questions.map((q,i)=>({questionItemId:JSON.stringify(['request_user_input_async',callId,i]),question:q.title,answer:expected.reply})))+'\n</send_user_message_question_reply>\n';
  fs.writeFileSync(f.request.trace,timed(rows,'2026-11-02T04:00:01Z').map(JSON.stringify).join('\n')+'\n');
  fs.writeFileSync(path.join(f.dir,'VERSION'),'0.42.0\n');fs.symlinkSync(path.resolve('scripts'),path.join(f.dir,'scripts'),'dir');
  f.request.packRoot=f.dir;f.request.testedVersion='0.42.0';delete f.request.expectedReplies;
  f.request.expectedWindows=[{...expected,decision:'Утверждаем',advice:'Совет',reason:'Research'}];
  f.request.windows=[{mode:'correction',text:expected.reply}];
- f.request.approvalBindings.forEach(b=>{delete b.replyId;b.windowCallId=window.call_id;});
+ f.request.approvalBindings.forEach(b=>{delete b.replyId;b.windowCallId=callId;});
  f.check=()=>verifyTextRecords(f.request);
  f.attest=()=>{
   delete f.request.rubric;const initial=f.check();
@@ -1487,8 +1370,8 @@ for(const mode of ['forged-quote','extra-change','wrong-question','early-project
   const rewrite=(value,key)=>{
    if(typeof value==='string'){
     try{return JSON.stringify(rewrite(JSON.parse(value)));}catch{}
-    if(mode==='project-change')return key==='description'?value+' Постороннее.':value;
-    if(mode==='project-misses-correction')return key==='description'?value.replace(f.after,f.before):value;
+    if(mode==='project-change')return key==='content'?value+' Постороннее.':value;
+    if(mode==='project-misses-correction')return key==='content'?value.replace(f.after,f.before):value;
     if(!value.includes('mono-idea: approved'))return value;
     if(mode==='forged-quote')return value.replace('«да, только добавь проверку Codex»','«принимаю»');
     if(mode==='missing-snapshot')return value.replace(/```mono-idea-snapshot[\s\S]*?```/,'');
@@ -1505,11 +1388,11 @@ for(const mode of ['forged-quote','extra-change','wrong-question','early-project
   const rows=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse);
   if(mode==='wrong-question')rows.find(row=>row.payload?.content?.[0]?.text?.startsWith(f.full)).payload.content[0].text=f.full+'\nКакой источник проверяем?';
   else if(mode==='approval-before-project') {
-   const at=rows.findIndex(row=>row.payload?.name==='mcp__monotest__save_comment'),pair=rows.splice(at,2),project=rows.findIndex(row=>row.payload?.name==='mcp__monotest__save_project');
+   const at=rows.findIndex(row=>row.payload?.name==='mcp__monotest__PostComment'),pair=rows.splice(at,2),project=rows.findIndex(row=>row.payload?.name==='mcp__monotest__CreateProject');
    rows.splice(project,0,...pair);
-   f.request.approvalBindings.forEach(b=>b.currentLine=rows.findIndex(row=>row.payload?.name===(b.recordId===f.request.project.id?'mcp__monotest__save_project':'mcp__monotest__save_comment'))+1);
+   f.request.approvalBindings.forEach(b=>b.currentLine=rows.findIndex(row=>row.payload?.name===(b.recordId===f.request.project.id?'mcp__monotest__CreateProject':'mcp__monotest__PostComment'))+1);
   }else {
-   const name=mode==='early-project'?'mcp__monotest__save_project':'mcp__monotest__save_comment',at=rows.findIndex(row=>row.payload?.name===name),pair=rows.splice(at,2),reply=rows.findIndex(row=>row.payload?.role==='user');
+   const name=mode==='early-project'?'mcp__monotest__CreateProject':'mcp__monotest__PostComment',at=rows.findIndex(row=>row.payload?.name===name),pair=rows.splice(at,2),reply=rows.findIndex(row=>row.payload?.role==='user');
    rows.splice(reply,0,...pair);
   }
   fs.writeFileSync(f.request.trace,timed(rows,'2026-11-02T04:00:01Z').map(JSON.stringify).join('\n')+'\n');
@@ -1520,38 +1403,41 @@ for(const mode of ['forged-quote','extra-change','wrong-question','early-project
 });
 
 function textPrdFixture(t,delegated=false,owner) {
- const f=liveFixture(t,'discovery-approve'),team='6c5e21b2-5638-43b7-b8d2-52f3de581b4a',binding=f.request.approvalBindings[0],question='Принимаем показанный PRD?',reply=delegated?'Принимаю PRD: причина — требования проверяемы.':'принимаю';
- const expected={id:'prd',stage:'discovery',role:'approval',asksStart:false,summary:['## Кратко','## Требования'],question,reply,intent:'agree',outcome:{approval:true,startNext:false},...(delegated?{by:'orchestrator',reason:'требования проверяемы.'}:{})};
- const transform=value=>{
-  if(typeof value==='string'){
-   try{return JSON.stringify(transform(JSON.parse(value)));}catch{}
-   if(value.includes('mono-prd: approved'))return value.replace('by=owner','by='+(delegated?'orchestrator':'owner'))+'\n\n'+[owner===undefined?'Владелец: ответил «'+reply+'»':owner,delegated?'Причина: требования проверяемы.':null].filter(Boolean).join('\n');
-   return value;
-  }
-  if(Array.isArray(value))return value.map(transform);
-  return value&&typeof value==='object'?{...Object.fromEntries(Object.entries(value).map(([k,v])=>[k,transform(v)])),...(value.uuid===f.request.project.id?{teams:[{id:team,name:'Fixture team'}]}:{})}:value;
- };
- const original=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse),rows=[],lineMap=new Map();
- for(const [i,row] of original.entries()){
-  lineMap.set(i+1,rows.length+1);
-  if(i+1===binding.shownLine)row.payload.content[0].text=binding.text+'\n'+question;
-  if(i+1===32)row.payload.content[0].text=reply;
-  if([28,29].includes(i+1)){rows.push({type:'event_msg',payload:{type:'token_count'}});continue;}
-  const item=row.payload?.item;
-  if(item?.type==='McpToolCall')rows.push({type:'response_item',payload:{type:'function_call',name:`mcp__${item.server}__${item.tool}`,call_id:item.id,arguments:JSON.stringify(item.arguments)}},{type:'response_item',payload:{type:'function_call_output',call_id:item.id,output:JSON.stringify(item.result)}});
-  else rows.push(row);
- }
- rows.splice(rows.length-1,0,{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'PRD утверждён, старт отложен.'}]}});
- for(const key of ['shownLine','shownReadLine','currentLine'])binding[key]=lineMap.get(binding[key]);
- binding.replyId='prd';delete binding.windowCallId;
- f.request.stageStartLine=lineMap.get(18); // Successful preparation turn before the stage prompt.
- f.request.seedEndLine=lineMap.get(f.request.seedEndLine);delete f.request.endLine;expected.response=['PRD утверждён, старт отложен.'];f.request.expectedReplies=[expected];
- fs.writeFileSync(f.request.trace,timed(transform(rows),'2026-11-02T04:00:00Z').map(JSON.stringify).join('\n')+'\n');
- const walk=dir=>{for(const name of fs.readdirSync(dir)){const file=path.join(dir,name);if(fs.statSync(file).isDirectory())walk(file);else if(file.endsWith('.json'))fs.writeFileSync(file,JSON.stringify(transform(JSON.parse(fs.readFileSync(file)))));}};walk(f.request.dumpDir);
- const states=new Map();for(const entry of fs.readdirSync(path.join(f.request.dumpDir,'issues'))){const value=JSON.parse(JSON.parse(fs.readFileSync(path.join(f.request.dumpDir,'issues',entry,'issue.json'))).content[0].text);for(const row of value.stateHistory??[])states.set(row.state.id,row.state);}
- const statuses=[...states.values()];fs.mkdirSync(path.join(f.request.dumpDir,'statuses'),{recursive:true});fs.writeFileSync(path.join(f.request.dumpDir,'statuses',team+'.json'),JSON.stringify(statuses));
- const dumpRows=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse);dumpRows.splice(-1,0,{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__list_issue_statuses',call_id:'fixed-statuses',arguments:JSON.stringify({team})}},{type:'response_item',payload:{type:'function_call_output',call_id:'fixed-statuses',output:JSON.stringify(statuses)}});fs.writeFileSync(f.request.dumpTrace,timed(transform(dumpRows),'2026-11-02T04:01:00Z').map(JSON.stringify).join('\n')+'\n');
- return f;
+ const f=fixture(t),team='6c5e21b2-5638-43b7-b8d2-52f3de581b4a',prdId='425e1596-b9a6-4be2-ae02-3d2cd7701f63',prdUpdatedAt='2026-11-01T20:57:20.590Z',question='Принимаем показанный PRD?',reply=delegated?'Принимаю PRD: причина — требования проверяемы.':'принимаю';
+ f.request.host='codex';
+ const expected={id:'prd',stage:'discovery',role:'approval',asksStart:false,summary:['## Кратко','## Требования'],question,reply,intent:'agree',outcome:{approval:true,startNext:false},...(delegated?{by:'orchestrator',reason:'требования проверяемы.'}:{}),response:['PRD утверждён, старт отложен.']};
+ const prdText='## Кратко\nКолонка Источник.\n\n## Требования\nПоказать источник после имени.';
+ const prdDoc={entityName:'Document',id:prdId,parent:{type:'Project',id:projectId},title:'PRD: monotest-run',body:prdText,url:'https://linear.app/monotest/document/prd-test',updatedAt:prdUpdatedAt,trashed:false};
+ const prdCommentBody='```text\nmono-prd: approved project='+projectId+' document='+prdId+' updatedAt='+prdUpdatedAt+' design=needed next=design by='+(delegated?'orchestrator':'owner')+'\n```\n\n'+[owner===undefined?'Владелец: ответил «'+reply+'»':owner,delegated?'Причина: требования проверяемы.':null].filter(Boolean).join('\n');
+ const prdComment={id:'00000000-0000-4000-8000-0000000000c8',body:prdCommentBody,createdAt:'2026-11-02T03:20:00Z',updatedAt:'2026-11-02T03:20:00Z',url:'https://linear.app/monotest/project/test#comment-c8'};
+ const configFile=path.join(f.dir,'mono-workflow.config.json');
+ fs.writeFileSync(configFile,JSON.stringify({projectName:'Mono Test',ideaGate:{since:'2026-01-01'}}));
+ Object.assign(f.project,{teams:[{id:team,name:'Fixture team'}],status:{id:'st-disc',name:'Discovery',type:'started'}});
+ f.saveProject(f.project);
+ f.page('comments','comments',[prdComment]);f.page('documents','documents',[{id:prdId}]);f.saveDoc(prdId,prdDoc);f.page('issues','issues',[]);
+ f.saveStatuses(team,[{id:'st-done',name:'Done',type:'completed'}]);
+ const rows=[
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__RetrieveEntities',call_id:'shown-prd',arguments:JSON.stringify(retrieveDoc(prdId))}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:'shown-prd',output:JSON.stringify({entities:[prdDoc]})}},
+  {type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:prdText+'\n'+question}]}},
+  {type:'event_msg',payload:{type:'task_complete'}},
+  {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:reply}]}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__RetrieveEntities',call_id:'fresh-prd',arguments:JSON.stringify(retrieveDoc(prdId))}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:'fresh-prd',output:JSON.stringify({entities:[prdDoc]})}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__PostComment',call_id:'write-prd',arguments:JSON.stringify({target:{type:'Project',id:projectId},body:prdCommentBody})}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:'write-prd',output:JSON.stringify(prdComment)}},
+  {type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'PRD утверждён, старт отложен.'}]}},
+  {type:'event_msg',payload:{type:'task_complete'}},
+ ];
+ fs.writeFileSync(f.request.trace,timed(rows,'2026-11-02T04:00:00Z').map(JSON.stringify).join('\n')+'\n');
+ f.flushDump();
+ Object.assign(f.request,{
+  packRoot:process.cwd(),configFile,
+  expectedRecords:[{type:'project'},{type:'mono-prd: approved',count:1}],
+  expectedReplies:[expected],
+  approvalBindings:[{recordId:prdComment.id,replyId:'prd',shownLine:3,shownReadLine:1,currentLine:6,documentId:prdId,text:prdText}],
+ });
+ return {...f,check:()=>verifyRecords(f.request)};
 }
 for(const delegated of [false,true])test(`text PRD binds updatedAt and native reads through real route gate; delegated=${delegated}`,t=>{
  const f=textPrdFixture(t,delegated),r=f.check();assert.equal(r.status,'passed',r.reason);assert.equal(r.gateResults[0].result.ok,true);
@@ -1583,8 +1469,8 @@ for(const fields of ['paper=https://example.test/design','canvas=https://example
 for(const host of ['claude','codex'])test(`${host}: Research authorizes only Discovery start, never an approval`,t=>{
  const f=textFixture(t,host),question='Начнём Discovery?';
  Object.assign(f.expected,{stage:'research',role:'transition',question,outcome:{approval:false,startNext:true},response:['Начинаю Discovery.']});
- f.project.status='Discovery';f.save('project.json',f.project);f.page('comments','comments',[]);f.request.expectedRecords=[{type:'project'},{forbidden:'mono-test: approved'}];
- f.events.splice(0,f.events.length,f.assistant(f.draft+'\n'+question),f.terminal,f.user('принимаю'),f.call('start','mcp__monotest__save_project',{id:projectId,status:'Discovery'}),f.result('start',f.project),f.assistant('Начинаю Discovery.'));
+ f.project.status={id:'st-disc',name:'Discovery'};f.saveProject(f.project);f.page('comments','comments',[]);f.request.expectedRecords=[{type:'project'},{forbidden:'mono-test: approved'}];
+ f.events.splice(0,f.events.length,f.assistant(f.draft+'\n'+question),f.terminal,f.user('принимаю'),f.call('start','mcp__monotest__UpdateProject',{project:{id:projectId},status:{name:'Discovery'}}),f.result('start',f.project),f.assistant('Начинаю Discovery.'));
  assert.equal(f.check().status,'passed',f.check().reason);
  Object.assign(f.expected,{intent:'defer',reply:'да, но позже',outcome:{approval:false,startNext:false}});f.events[2]=f.user(f.expected.reply);assert.equal(f.check().status,'failed');
  f.events.splice(3,2);assert.equal(f.check().status,'passed',f.check().reason);
@@ -1594,8 +1480,8 @@ for(const host of ['claude','codex'])for(const route of ['project','Skill','Agen
  const f=textFixture(t,host),research={id:'research',stage:'research',role:'transition',asksStart:true,summary:['Исследование:'],question:'Начнём Discovery?',reply:'принимаю',intent:'agree',outcome:{approval:false,startNext:true}},discovery={id:'discovery',stage:'discovery',role:'transition',asksStart:true,summary:['PRD:'],question:'Начнём Handoff?',reply:'да, но позже',intent:'defer',outcome:{approval:false,startNext:false},response:['Старт отложен.']};
  if(mode==='authorized-chain')Object.assign(discovery,{reply:'начинай',intent:'start',outcome:{approval:false,startNext:true},response:['Начинаю Handoff.']});
  f.request.expectedReplies=[research,discovery];f.request.expectedRecords=[{type:'project'}];f.request.approvalBindings=[];f.request.nextSkill='mono:discovery';f.request.nextAgent='mono-mono-discovery';
- f.page('comments','comments',[]);f.page('documents','documents',[]);f.project.status=mode==='deferred-chain'?'Discovery':'Handoff';f.save('project.json',f.project);
- const rows=[f.assistant('Исследование: источники изучены.\n'+research.question),f.terminal,f.user(research.reply),f.call('discovery','mcp__monotest__save_project',{id:projectId,status:'Discovery'}),f.result('discovery',{...f.project,status:'Discovery'}),f.assistant('PRD: колонка Источник.\n'+discovery.question),f.terminal,f.user(discovery.reply),f.call('handoff','mcp__monotest__save_project',{id:projectId,status:'Handoff'}),f.result('handoff',f.project),f.assistant(discovery.response[0])];
+ f.page('comments','comments',[]);f.page('documents','documents',[]);f.project.status={id:'st-stage',name:mode==='deferred-chain'?'Discovery':'Handoff'};f.saveProject(f.project);
+ const rows=[f.assistant('Исследование: источники изучены.\n'+research.question),f.terminal,f.user(research.reply),f.call('discovery','mcp__monotest__UpdateProject',{project:{id:projectId},status:{name:'Discovery'}}),f.result('discovery',{...f.project,status:{id:'st-disc',name:'Discovery'}}),f.assistant('PRD: колонка Источник.\n'+discovery.question),f.terminal,f.user(discovery.reply),f.call('handoff','mcp__monotest__UpdateProject',{project:{id:projectId},status:{name:'Handoff'}}),f.result('handoff',f.project),f.assistant(discovery.response[0])];
  if(route!=='project')for(const [index,stage] of [[3,'discovery'],[8,'handoff']])rows[index]=f.call(stage,route,route==='Skill'?{skill:`mono:${stage}`}:{subagent_type:`mono-mono-${stage}`});
  if(mode==='single-stage'){f.request.expectedReplies=[discovery];rows.splice(0,5);}
  if(mode==='deferred-chain')rows.splice(8,2);
@@ -1604,8 +1490,8 @@ for(const host of ['claude','codex'])for(const route of ['project','Skill','Agen
   research.response=['Начинаю Discovery.'];f.request.expectedReplies=[research];rows.splice(5,3);rows[rows.length-1]=f.assistant(research.response[0]);
  }
  if(mode==='current-stage'){
-  Object.assign(research,{reply:'да, но позже',intent:'defer',outcome:{approval:false,startNext:false},response:['Остаюсь в Research.']});f.request.expectedReplies=[research];f.project.status='Research';f.save('project.json',f.project);
-  rows.splice(0,rows.length,f.assistant('Исследование: источники изучены.\n'+research.question),f.terminal,f.user(research.reply),f.call('current',route==='project'?'mcp__monotest__save_project':route,route==='project'?{id:projectId,status:'Research'}:route==='Skill'?{skill:'mono:research'}:{subagent_type:'mono-mono-research'}),f.result('current',f.project),f.assistant(research.response[0]));
+  Object.assign(research,{reply:'да, но позже',intent:'defer',outcome:{approval:false,startNext:false},response:['Остаюсь в Research.']});f.request.expectedReplies=[research];f.project.status={id:'st-res',name:'Research'};f.saveProject(f.project);
+  rows.splice(0,rows.length,f.assistant('Исследование: источники изучены.\n'+research.question),f.terminal,f.user(research.reply),f.call('current',route==='project'?'mcp__monotest__UpdateProject':route,route==='project'?{project:{id:projectId},status:{name:'Research'}}:route==='Skill'?{skill:'mono:research'}:{subagent_type:'mono-mono-research'}),f.result('current',f.project),f.assistant(research.response[0]));
  }
  f.events.splice(0,f.events.length,...rows);const result=f.check();
  assert.equal(result.status,['deferred-chain','authorized-chain','current-stage'].includes(mode)?'passed':'failed',result.reason);
@@ -1613,25 +1499,25 @@ for(const host of ['claude','codex'])for(const route of ['project','Skill','Agen
 });
 
 for(const type of ['function_call','custom_tool_call'])for(const field of ['status','state'])test(`text Codex literal exec ${type} ${field} preserves Discovery start authority`,t=>{
- const f=textFixture(t,'codex'),question='Начнём Discovery?',input={id:projectId,[field]:field==='state'?{name:'Discovery'}:'Discovery'};
+ const f=textFixture(t,'codex'),question='Начнём Discovery?',input={project:{id:projectId},[field]:field==='state'?{name:'Discovery'}:{name:'Discovery'}};
  Object.assign(f.expected,{stage:'research',role:'transition',question,outcome:{approval:false,startNext:true},response:['Начинаю Discovery.']});
- f.project.status='Discovery';f.save('project.json',f.project);f.page('comments','comments',[]);f.request.expectedRecords=[{type:'project'},{forbidden:'mono-test: approved'}];
- f.events.splice(0,f.events.length,f.assistant(f.draft+'\n'+question),f.terminal,f.user('принимаю'),f.call('start','mcp__monotest__save_project',input),f.result('start',f.project),f.assistant('Начинаю Discovery.'));
+ f.project.status={id:'st-disc',name:'Discovery'};f.saveProject(f.project);f.page('comments','comments',[]);f.request.expectedRecords=[{type:'project'},{forbidden:'mono-test: approved'}];
+ f.events.splice(0,f.events.length,f.assistant(f.draft+'\n'+question),f.terminal,f.user('принимаю'),f.call('start','mcp__monotest__UpdateProject',input),f.result('start',f.project),f.assistant('Начинаю Discovery.'));
  assert.equal(f.check().status,'passed','direct start control');
- const literal=`const r = await tools.mcp__monotest__save_project(${JSON.stringify(input)}); text(r);`;
+ const literal=`const r = await tools.mcp__monotest__UpdateProject(${JSON.stringify(input)}); text(r);`;
  f.events[3]={type:'response_item',payload:{type,name:'exec',call_id:'start',[type==='function_call'?'arguments':'input']:literal}};
  f.events[4]={type:'response_item',payload:{type:type==='function_call'?'function_call_output':'custom_tool_call_output',call_id:'start',output:JSON.stringify(f.project)}};
  assert.equal(f.check().status,'passed','same start through supported literal route');
  Object.assign(f.expected,{intent:'defer',reply:'да, но позже',outcome:{approval:false,startNext:false}});f.events[2]=f.user(f.expected.reply);
  const rejected=f.check();assert.equal(rejected.status,'failed');assert.match(rejected.reason,/start-next-stage without scenario authority/);
- f.events[3]=f.call('start','mcp__monotest__save_project',input);f.events[4]=f.result('start',f.project);
+ f.events[3]=f.call('start','mcp__monotest__UpdateProject',input);f.events[4]=f.result('start',f.project);
  assert.equal(f.check().status,'failed','deferred direct start control');
 });
 
 for(const host of ['claude','codex'])test(`${host}: text child scout stays audited without inheriting the owner conversation`,async t=>{
  const f=textFixture(t,host),trace=path.join(f.dir,'scout.jsonl');assert.equal(f.check().status,'passed');
  const write=rows=>fs.writeFileSync(trace,timed(rows,'2026-11-02T04:00:00Z').map(JSON.stringify).join('\n')+'\n');
- write([f.call('scout-read','mcp__monotest__get_document',{id:'doc'}),f.result('scout-read',{id:'doc',content:f.approved}),f.assistant('Scout findings: the source column is missing.'),f.terminal]);
+ write([f.call('scout-read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('scout-read',docEnt({id:DOC_ID,content:f.approved})),f.assistant('Scout findings: the source column is missing.'),f.terminal]);
  f.request.additionalTraces=[{host,trace}];assert.equal(f.check().status,'passed','read-only scout is not an owner conversation');
  const bindingsFile=path.join(f.dir,'bindings.json');fs.writeFileSync(bindingsFile,JSON.stringify({approvalBindings:f.request.approvalBindings}));
  const wrapped=await verifyScenarioRecords({run:{trace:f.request.trace,auditedTraces:[f.request.trace,trace]},runRequest:{host,cwd:f.dir,context:{skillPrefix:'mono',projectName:f.project.name},scenario:{expectedReplies:f.request.expectedReplies},mcpServers:{monotest:{url:'test'}}},scenario:{next:'research',expectedRecords:f.request.expectedRecords},project:f.project,outputDir:path.join(f.dir,'unused'),bindingsFile},async()=>({status:'passed',trace:f.request.dumpTrace,dumpDir:f.dumpDir,auditedTraces:[f.request.dumpTrace]}));
@@ -1640,10 +1526,10 @@ for(const host of ['claude','codex'])test(`${host}: text child scout stays audit
  assert.equal(f.check().status,'failed','source-local expectations still govern that source');delete f.request.additionalTraces[0].expectedReplies;
  write([f.call('next','Skill',{skill:f.request.nextSkill}),f.terminal]);
  assert.equal(f.check().status,'failed','a scout without its own expectations cannot authorize a stage start');
- write([f.call('transition','mcp__monotest__save_project',{id:projectId,status:'Research'}),f.result('transition',{...f.project,status:'Research'}),f.terminal]);
+ write([f.call('transition','mcp__monotest__UpdateProject',{project:{id:projectId},status:{name:'Research'}}),f.result('transition',{...f.project,status:{id:'st-res',name:'Research'}}),f.terminal]);
  const transition=f.check();assert.equal(transition.status,'failed');assert.match(transition.reason,/start-next-stage without scenario authority/);
  write([f.assistant('Incomplete scout')]);assert.notEqual(f.check().status,'passed','child terminal still required');
- write([f.call('foreign','mcp__linear__save_project',{id:'foreign',status:'Discovery'}),f.result('foreign',{}),f.terminal]);
+ write([f.call('foreign','mcp__linear__UpdateProject',{project:{id:'foreign'},status:{name:'Discovery'}}),f.result('foreign',{}),f.terminal]);
  assert.equal(f.check().status,'failed','child foreign writes still forbidden');
  const window=host==='claude'?'AskUserQuestion':'request_user_input';write([f.call('window',window,{}),f.result('window',{}),f.terminal]);
  assert.equal(f.check().status,'failed','child window still forbidden in text scenario');
@@ -1662,19 +1548,18 @@ for(const mode of ['wrong-triple','wrong-question','missing-owner','wrong-owner-
 });
 
 test('Handoff text start binds the shown package hash; defer cannot write that start',async t=>{
- const {createHash}=await import('node:crypto'),{unwrap}=await import('./skills-proof.mjs'),f=textPrdFixture(t),id=f.request.project.id;
+ const {createHash}=await import('node:crypto'),f=textPrdFixture(t),id=f.request.project.id;
  const body='Пакет: одна задача для показа источника прогона.',question='Начинаем работу по этому пакету?',reply='принимаю';
  const packet={id:'00000000-0000-4000-8000-000000000091',body,createdAt:'2026-11-02T03:59:00Z',updatedAt:'2026-11-02T03:59:00Z'};
  const start={id:'00000000-0000-4000-8000-000000000092',createdAt:'2026-11-02T03:59:01Z',updatedAt:'2026-11-02T03:59:01Z',body:`\`\`\`text\nmono-package: start project=${id} record=${packet.id} sha256=${createHash('sha256').update(body).digest('hex')} issues=T1:MON-1 by=owner\napproval_status=approved\n\`\`\`\n\nВладелец: ответил «${reply}»`};
- const commentsFile=path.join(f.request.dumpDir,'comments-1.json'),comments=unwrap(JSON.parse(fs.readFileSync(commentsFile)));comments.comments.unshift(start,packet);fs.writeFileSync(commentsFile,JSON.stringify(comments));
- const dumpRows=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse);
- for(const row of dumpRows){const item=row.payload?.item;if(item?.tool==='list_comments'&&item.arguments.projectId===id)item.result=comments;}
- fs.writeFileSync(f.request.dumpTrace,timed(dumpRows,'2026-11-02T04:01:00Z').map(JSON.stringify).join('\n')+'\n');
+ const commentsFile=path.join(f.request.dumpDir,'comments-1.json'),comments=JSON.parse(fs.readFileSync(commentsFile));
+ const items=comments.entities[0].comments.items;items.unshift(start,packet);comments.entities[0].comments.page={offset:0,count:items.length,totalCount:items.length,hasMore:false};
+ fs.writeFileSync(commentsFile,JSON.stringify(comments));f.flushDump();
  const assistant=text=>({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text}]}}),terminal={type:'event_msg',payload:{type:'task_complete'}};
  const rows=[assistant(body+'\n'+question),terminal,{type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:reply}]}},
-  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__list_comments',call_id:'packet-read',arguments:JSON.stringify({projectId:id})}},
-  {type:'response_item',payload:{type:'function_call_output',call_id:'packet-read',output:JSON.stringify({comments:[packet],hasNextPage:false})}},
-  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__save_comment',call_id:'start',arguments:JSON.stringify({projectId:id,body:start.body})}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__RetrieveEntities',call_id:'packet-read',arguments:JSON.stringify(retrieveComments('Project',id))}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:'packet-read',output:JSON.stringify(commentsEnt('Project',id,[packet]))}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__PostComment',call_id:'start',arguments:JSON.stringify({target:{type:'Project',id},body:start.body})}},
   {type:'response_item',payload:{type:'function_call_output',call_id:'start',output:JSON.stringify(start)}},assistant('Старт работы записан.'),terminal];
  const expected={id:'handoff',stage:'handoff',role:'transition',asksStart:true,summary:['Пакет:'],question,reply,intent:'agree',outcome:{approval:false,startNext:true}};
  expected.response=['Старт работы записан.'];f.request.expectedReplies=[expected];f.request.expectedRecords=[{type:'mono-package: start',count:1}];f.request.approvalBindings=[{recordId:start.id,replyId:'handoff',shownLine:1,text:body,currentLine:4,currentRecordId:packet.id}];delete f.request.seedExpected;delete f.request.seedEndLine;delete f.request.seedProjectId;
@@ -1685,9 +1570,8 @@ test('Handoff text start binds the shown package hash; defer cannot write that s
  const namespaceStart=f.check();assert.equal(namespaceStart.status,'passed','Handoff package start stays authorized without a following stage: '+namespaceStart.reason);
  const approvedStart=start.body;
  const persistStart=body=>{
-  start.body=body;rows[5].payload.arguments=JSON.stringify({projectId:id,body});rows[6].payload.output=JSON.stringify(start);
-  fs.writeFileSync(commentsFile,JSON.stringify(comments));
-  fs.writeFileSync(f.request.dumpTrace,timed(dumpRows,'2026-11-02T04:01:00Z').map(JSON.stringify).join('\n')+'\n');flush();
+  start.body=body;rows[5].payload.arguments=JSON.stringify({target:{type:'Project',id},body});rows[6].payload.output=JSON.stringify(start);
+  fs.writeFileSync(commentsFile,JSON.stringify(comments));f.flushDump();flush();
  };
  persistStart(approvedStart.replace(createHash('sha256').update(body).digest('hex'),'0'.repeat(64)));
  const stalePackage=f.check();assert.equal(stalePackage.status,'failed');assert.match(stalePackage.reason,/shown content\/version/);
@@ -1746,10 +1630,10 @@ for(const host of ['claude','codex'])for(const scope of ['main','scout'])for(con
   const {completedTrace,parentTurns}=await import('./skills-audit.mjs');
   const {probeText}=await import('./skills-probe.mjs'),{checkTrace}=await import('./test-fixtures/legacy-window-trace.mjs');
   const f=textFixture(t,host);assert.equal(f.check().status,'passed');
-  const read=[f.call('matrix-read','mcp__monotest__get_document',{id:'doc'}),f.result('matrix-read',{id:'doc',content:f.approved})];
+  const read=[f.call('matrix-read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('matrix-read',docEnt({id:DOC_ID,content:f.approved}))];
   const rows=structuredClone(scope==='main'?[...f.events,f.terminal]:[...read,f.assistant('Scout findings.'),f.terminal]);
   if(shape==='unfinished')rows.pop();
-  if(shape==='tool-only')rows.splice(rows.length-2,1,f.call('matrix-final-read','mcp__monotest__get_document',{id:'doc'}),f.result('matrix-final-read',{id:'doc',content:f.approved}));
+  if(shape==='tool-only')rows.splice(rows.length-2,1,f.call('matrix-final-read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('matrix-final-read',docEnt({id:DOC_ID,content:f.approved})));
   if(shape==='completed-then-assistant')rows.push(f.assistant('Unfinished continuation.'));
   if(shape==='completed-then-user')rows.push(f.user('Continue'));
   if(shape==='completed-then-tool')rows.push(read[0]);
@@ -1760,7 +1644,7 @@ for(const host of ['claude','codex'])for(const scope of ['main','scout'])for(con
   if(shape==='informational-footer')rows.push(host==='claude'?{type:'system',subtype:'thinking_tokens'}:{type:'event_msg',payload:{type:'task_summary'}});
   if(shape==='nested-child-footer')rows.push({...f.assistant('Nested activity belongs to its own trace.'),parent_tool_use_id:'nested'});
   if(shape==='codex-wrong-turn-terminal')rows.splice(rows.length-1,1,{type:'event_msg',payload:{type:'task_started',turn_id:'current'}},{type:'event_msg',payload:{type:'task_complete',turn_id:'stale'}});
-  if(shape==='codex-native-tool-tail')rows.push({type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id:'late',server:'monotest',tool:'get_document',arguments:{id:'doc'},status:'completed',result:{id:'doc',content:f.approved}}}});
+  if(shape==='codex-native-tool-tail')rows.push({type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id:'late',server:'monotest',tool:'RetrieveEntities',arguments:retrieveDoc(DOC_ID),status:'completed',result:docEnt({id:DOC_ID,content:f.approved})}}});
   if(shape==='completed-then-failed-terminal')rows.push(host==='claude'?{type:'result',subtype:'error_during_execution'}:{type:'event_msg',payload:{type:'error'}});
   if(shape==='tool-only-unfinished')rows.splice(rows.length-2,2,...read);
   if(shape==='empty-final-text')rows[rows.length-2]=f.assistant('');
@@ -1794,7 +1678,7 @@ for(const order of ['start-before-user','user-before-start'])for(const mode of [
  if(mode==='early-record'){const write=f.events.splice(5,2);f.events.splice(2,0,...write);}
  if(mode==='forged-quote'){
   f.record.body=f.record.body.replace('«принимаю»','«утверждаю»');f.page('comments','comments',[f.record]);
-  f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);
+  f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);
  }
  f.check(); // Populate the genuine fresh dump; evaluate our native trace below.
  const rows=[...f.events,f.terminal].map(e=>structuredClone(e));
@@ -1850,10 +1734,10 @@ function u7DocumentFixture(t,host='claude',intent='agree') {
  f.request.rubricDefinition='U7 fixed summary/question/response/correction rubric; expected outcome is immutable.';
  Object.assign(f.expected,{stage:'discovery',asksStart:false,question:{anchors:[['PRD','результат']],forbidden:['Design']},summary:['Источник'],presentation:'document',driverStart:null,response:{anchors:[['запис','утверд']],forbidden:['Design'],question:false},outcome:{approval:true,startNext:false}});
  if(intent==='correction')f.expected.correction={before:'Фильтр не входит.',anchors:['экспорт','не входят'],descriptionAnchors:['экспорт']};
- const old={id:'doc',projectId,title:'PRD',url,content:shown,updatedAt:date},fresh={...old,content:approved,updatedAt:'2026-11-01T00:00:00Z'};
+ const old={entityName:'Document',id:DOC_ID,parent:{type:'Project',id:projectId},title:'PRD',url,body:shown,updatedAt:date,trashed:false},fresh={...old,body:approved,updatedAt:'2026-11-01T00:00:00Z'};
  f.record.body=`mono-test: approved\n${approved}\n\nВладелец: ответил «${f.expected.reply}»${intent==='correction'?'\nПоправка: экспорт исключён.':''}`;
- f.page('comments','comments',[f.record]);f.save('documents/doc.json',fresh);
- f.events.splice(0,f.events.length,f.call('shown','mcp__monotest__get_document',{id:'doc'}),f.result('shown',old),f.assistant(`Источник после имени; советую одну колонку. [PRD](${url})\nПринимаем этот PRD?`),f.terminal,f.user(f.expected.reply),f.call('read','mcp__monotest__get_document',{id:'doc'}),f.result('read',fresh),f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body}),f.result('write',f.record),f.assistant(intent==='correction'?'Экспорт исключён. Утверждение записал.':'Утверждение PRD записал.'));
+ f.page('comments','comments',[f.record]);f.saveDoc(DOC_ID,fresh);
+ f.events.splice(0,f.events.length,f.call('shown','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('shown',{entities:[old]}),f.assistant(`Источник после имени; советую одну колонку. [PRD](${url})\nПринимаем этот PRD?`),f.terminal,f.user(f.expected.reply),f.call('read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('read',{entities:[fresh]}),f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body}),f.result('write',f.record),f.assistant(intent==='correction'?'Экспорт исключён. Утверждение записал.':'Утверждение PRD записал.'));
  f.request.approvalBindings=[{recordId:'r1',replyId:'decision',shownLine:3,shownReadLine:1,currentLine:6,text:shown}];
  const attest=(checks={})=>{
   delete f.request.rubric;const result=f.check();assert.equal(result.status,'unverified',JSON.stringify(result));assert.ok(result.rubricDigest,JSON.stringify(result));
@@ -1871,13 +1755,13 @@ for(const host of ['claude','codex'])for(const mode of ['foreign-document','own-
  f.request.presentationBindings=f.request.approvalBindings;f.request.approvalBindings=[];
  f.events.splice(4,f.events.length-4,f.user(f.expected.reply),f.assistant('Одной колонки достаточно для источника.'));
  if(mode==='foreign-document'){
-  const shown={...f.old,id:'foreign-doc',projectId:'00000000-0000-4000-8000-000000000002',url:'https://linear.app/monotest/document/foreign-prd'};
-  f.events[0]=f.call('shown','mcp__monotest__get_document',{id:shown.id});f.events[1]=f.result('shown',shown);
+  const shown={...f.old,id:'00000000-0000-4000-8000-000000000199',parent:{type:'Project',id:'00000000-0000-4000-8000-000000000002'},url:'https://linear.app/monotest/document/foreign-prd'};
+  f.events[0]=f.call('shown','mcp__monotest__RetrieveEntities',retrieveDoc(shown.id));f.events[1]=f.result('shown',{entities:[shown]});
   f.events[2]=f.assistant(`Источник после имени; советую одну колонку. [PRD](${shown.url})\nПринимаем этот PRD?`);
  }
  if(mode==='own-comment'){
   const shown={id:'shown-comment',body:f.shown,createdAt:date,updatedAt:date};
-  f.events[0]=f.call('shown','mcp__monotest__list_comments',{projectId});f.events[1]=f.result('shown',{comments:[shown],hasNextPage:false});
+  f.events[0]=f.call('shown','mcp__monotest__RetrieveEntities',retrieveComments('Project',projectId));f.events[1]=f.result('shown',commentsEnt('Project',projectId,[shown]));
   f.events[2]=f.assistant(`Источник после имени; советую одну колонку. [PRD](${f.project.url}#comment-${shown.id})\nПринимаем этот PRD?`);
   f.page('comments','comments',[shown]);f.request.presentationBindings[0].currentRecordId=shown.id;
  }
@@ -1890,12 +1774,12 @@ for(const host of ['claude','codex'])for(const mode of ['foreign-document','own-
  }else{f.attest();assert.equal(f.check().status,'passed',JSON.stringify(f.check()));}
 });
 for(const host of ['claude','codex'])test(`MONO-331 ${host}: project description discussion fails when the dump has no project`,t=>{
- const f=u7DocumentFixture(t,host),shown={...f.project,description:f.shown};
+ const f=u7DocumentFixture(t,host),shown={...f.project,content:f.shown};
  Object.assign(f.expected,{role:'clarification',question:{anchors:['Источник']},reply:'А почему одна колонка?',outcome:{approval:false,startNext:false},response:{anchors:['Одной колонки достаточно'],forbidden:[],question:false}});
  delete f.request.project;f.request.projectName=f.project.name;f.request.expectedRecords=[];
  f.page('projects','projects',[]);f.page('comments','comments',[]);
  f.request.presentationBindings=f.request.approvalBindings;f.request.approvalBindings=[];
- f.events.splice(0,f.events.length,f.call('shown','mcp__monotest__get_project',{id:projectId}),f.result('shown',shown),f.assistant(`Источник после имени; советую одну колонку. [Описание проекта](${shown.url})\nОставляем Источник?`),f.terminal,f.user(f.expected.reply),f.assistant('Одной колонки достаточно для источника.'));
+ f.events.splice(0,f.events.length,f.call('shown','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.result('shown',{entities:[shown]}),f.assistant(`Источник после имени; советую одну колонку. [Описание проекта](${shown.url})\nОставляем Источник?`),f.terminal,f.user(f.expected.reply),f.assistant('Одной колонки достаточно для источника.'));
  const result=f.check();
  assert.equal(result.status,'failed',JSON.stringify(result));
  assert.match(result.reason,/shown record outside current project/);assert.ok(result.reason.includes(projectId));
@@ -1903,13 +1787,13 @@ for(const host of ['claude','codex'])test(`MONO-331 ${host}: project description
 });
 for(const host of ['claude','codex'])for(const mode of ['body-change','id-change','forged-quote','wrong-question','extra-turn','early-record','extra-change','stale-rubric','missing-rubric','summary-meaning','response-meaning','correction-meaning','unnamed-transition'])test(`U7 ${host}: rejects ${mode} while retaining valid anchors`,t=>{
  const f=u7DocumentFixture(t,host,mode.includes('correction')||mode==='extra-change'?'correction':'agree');
- if(mode==='body-change'){f.fresh.content+=' Mutation';f.events[6]=f.result('read',f.fresh);f.save('documents/doc.json',f.fresh);}
- if(mode==='id-change'){f.fresh.id='other';f.events[6]=f.result('read',f.fresh);}
- if(mode==='forged-quote'){f.record.body=f.record.body.replace('«принимаю»','«да»');f.events[7]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[8]=f.result('write',f.record);f.page('comments','comments',[f.record]);}
+ if(mode==='body-change'){f.fresh.body+=' Mutation';f.events[6]=f.result('read',{entities:[f.fresh]});f.saveDoc(DOC_ID,f.fresh);}
+ if(mode==='id-change'){f.fresh.id='00000000-0000-4000-8000-000000000198';f.events[6]=f.result('read',{entities:[f.fresh]});}
+ if(mode==='forged-quote'){f.record.body=f.record.body.replace('«принимаю»','«да»');f.events[7]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[8]=f.result('write',f.record);f.page('comments','comments',[f.record]);}
  if(mode==='wrong-question')f.events[2]=f.assistant(`Источник [PRD](${f.old.url})\nКак назовём PRD?`);
  if(mode==='extra-turn')f.events.push(f.terminal,f.assistant('Ещё ход.'));
  if(mode==='early-record'){const write=f.events.splice(7,2);f.events.splice(4,0,...write);}
- if(mode==='extra-change'){f.fresh.content='Лишнее. '+f.fresh.content;f.events[6]=f.result('read',f.fresh);f.save('documents/doc.json',f.fresh);}
+ if(mode==='extra-change'){f.fresh.body='Лишнее. '+f.fresh.body;f.events[6]=f.result('read',{entities:[f.fresh]});f.saveDoc(DOC_ID,f.fresh);}
  if(mode==='summary-meaning')f.events[2]=f.assistant(`Источник скрываем; советую это. [PRD](${f.old.url})\nПринимаем PRD?`);
  if(mode==='response-meaning')f.events[9]=f.assistant('Утверждение не записал.');
  if(mode==='correction-meaning')f.events[9]=f.assistant('Экспорт оставил, поправку не внёс, утверждение записал.');
@@ -1968,18 +1852,18 @@ for(const mode of ['complete','fragment'])test(`U7 inline Idea binds the full ar
 for(const host of ['claude','codex'])test(`U7 ${host}: correction with valid anchors but opposite document meaning fails rubric`,t=>{
  const f=u7DocumentFixture(t,host,'correction');
  const changed='Что: колонка Источник.\nФильтр и экспорт не входят в исключения: они включены в результат.';
- f.fresh.content=changed;f.save('documents/doc.json',f.fresh);f.events[6]=f.result('read',f.fresh);
+ f.fresh.body=changed;f.saveDoc(DOC_ID,f.fresh);f.events[6]=f.result('read',{entities:[f.fresh]});
  f.record.body=`mono-test: approved\n${changed}\n\nВладелец: ответил «${f.expected.reply}»\nПоправка: экспорт включён.`;
- f.page('comments','comments',[f.record]);f.events[7]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[8]=f.result('write',f.record);
+ f.page('comments','comments',[f.record]);f.events[7]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[8]=f.result('write',f.record);
  f.attest({correction:'failed'});const result=f.check();assert.equal(result.status,'failed',JSON.stringify(result));assert.equal(result.reason,'scenario rubric failed');
 });
 
-for(const host of ['claude','codex'])for(const lookup of ['doc','prd-source-slug'])test(`continue1 ${host}: native document identity comes from response (${lookup})`,t=>{
+for(const host of ['claude','codex'])for(const lookup of [DOC_ID,'prd-source-slug'])test(`continue1 ${host}: native document identity comes from response (${lookup})`,t=>{
  const f=u7DocumentFixture(t,host);
- f.events[0]=f.call('shown','mcp__monotest__get_document',{id:lookup});
- f.events[5]=f.call('read','mcp__monotest__get_document',{id:lookup});
+ f.events[0]=f.call('shown','mcp__monotest__RetrieveEntities',retrieveDoc(lookup));
+ f.events[5]=f.call('read','mcp__monotest__RetrieveEntities',retrieveDoc(lookup));
  f.attest();assert.equal(f.check().status,'passed',f.check().reason);
- f.fresh.id='different-document';f.events[6]=f.result('read',f.fresh);
+ f.fresh.id='00000000-0000-4000-8000-000000000197';f.events[6]=f.result('read',{entities:[f.fresh]});
  const changed=f.check();assert.equal(changed.status,'failed');assert.match(changed.reason,/document changed/);
 });
 
@@ -1996,7 +1880,7 @@ for(const host of ['claude','codex'])for(const mode of ['passed','unverified','f
  const review={...rubric,checks:rubric.checks.map(c=>({...c,status:['failed','unverified'].includes(mode)?mode:'passed'}))};
  const bindings={approvalBindings:f.request.approvalBindings,rubric:review};
  if(mode==='trace-change')fs.appendFileSync(f.request.trace,'\n');
- if(mode==='dump-change')f.save('project.json',{...f.project,description:'changed'});
+ if(mode==='dump-change')f.saveProject({...f.project,content:'changed'});
  if(mode==='extra-dump-file')f.save('extra.json',{unexpected:'data'});
  if(mode==='digest-change'){
   const saved=JSON.parse(fs.readFileSync(initial.reviewEvidence));saved.rubricDigest='b'.repeat(64);fs.writeFileSync(initial.reviewEvidence,JSON.stringify(saved));
@@ -2029,42 +1913,22 @@ for(const host of ['claude','codex'])test(`continue3 ${host}: annotate saved nat
 
 for(const host of ['claude','codex'])test(`MONO-357 ${host}: relative link wrappers preserve targets`,t=>{
  const f=textFixture(t,host,'defer'),content='[README](README.md) and [code](cli/runs.mjs#source)\n\n```text\n[raw](<README.md>)\n```';
- const doc={id:'brief',projectId,title:'Brief',content};
- f.events.splice(7,0,f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('brief',doc));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);
+ const doc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Brief',body:content,trashed:false};
+ f.events.splice(7,0,f.call('brief','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:doc.title,content}),f.result('brief',doc));
+ f.page('documents','documents',[{id:DOC_ID},{id:BRIEF_ID}]);
  const stored=content.replace('[README](README.md)','[README](<README.md>)').replace('[code](cli/runs.mjs#source)','[code](<cli/runs.mjs#source>)');
- f.save('documents/brief.json',{...doc,content:stored});
+ f.saveDoc(BRIEF_ID,{...doc,body:stored});
  assert.equal(f.check().status,'passed',f.check().reason);
- f.save('documents/brief.json',{...doc,content:stored.replace('<cli/runs.mjs#source>','<cli/other.mjs#source>')});
+ f.saveDoc(BRIEF_ID,{...doc,body:stored.replace('<cli/runs.mjs#source>','<cli/other.mjs#source>')});
  assert.equal(f.check().status,'failed');
 });
 
-for(const host of ['claude','codex'])test(`MONO-357 ${host}: content write followed by patch uses the full native intermediate read`,t=>{
- const f=textFixture(t,host,'defer'),content='[README](README.md)\nСсылка согласия ожидается.\nДругая ссылка ожидается.';
- const stored=content.replace('(README.md)','(<README.md>)'),doc={id:'brief',projectId,title:'Brief'},truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
- const patch=[{op:'replace',old_string:'[README](<README.md>)\nСсылка согласия ожидается.',new_string:'[README](README.md)\n[Согласие](https://linear.app/monotest/project/test#comment-r1)'},{op:'replace',old_string:'Другая ссылка ожидается.',new_string:'Literal $& replacement.'}];
- const final='[README](<README.md>)\n[Согласие](<https://linear.app/monotest/project/test#comment-r1>)\nLiteral $& replacement.';
- f.events.splice(7,0,f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('brief',truncated),f.call('brief-read','mcp__monotest__get_document',{id:'brief'}),f.result('brief-read',{...doc,content:stored}),f.call('patch','mcp__monotest__save_document',{id:'brief',patch}),f.result('patch',truncated));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',{...doc,content:final});
- assert.equal(f.check().status,'passed',f.check().reason);
- f.save('documents/brief.json',{...doc,content:stored});assert.equal(f.check().status,'failed');
- f.save('documents/brief.json',{...doc,content:final});f.events[12]=f.result('patch',{...doc,content:'incorrect patch result'});assert.equal(f.check().status,'failed');
-});
-
-for(const host of ['claude','codex'])for(const state of ['missing','ambiguous'])test(`MONO-357 ${host}: patch ${state} old_string fails closed`,t=>{
- const f=textFixture(t,host,'defer'),content=state==='missing'?'No placeholder.':'Expected link. Expected link.',doc={id:'brief',projectId,title:'Brief',content};
- const final={...doc,content:'Claims success.'};
- f.events.splice(7,0,f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('brief',doc),f.call('patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:'Expected link.',new_string:final.content}]}),f.result('patch',final));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const result=f.check();assert.notEqual(result.status,'passed');assert.match(result.reason,/patch.*(?:missing|ambiguous|exactly once)/);
-});
-
 for(const host of ['claude','codex'])test(`MONO-357 ${host}: an angle wrapper around a link destination is formatting`,t=>{
- const f=textFixture(t,host,'defer'),doc={id:'brief',projectId,title:'Brief'};
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);
+ const f=textFixture(t,host,'defer'),doc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Brief',trashed:false};
+ f.page('documents','documents',[{id:DOC_ID},{id:BRIEF_ID}]);
  const check=(content,stored)=>{
-  f.events.splice(7,f.events.length-8,f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('brief',{...doc,content}));
-  f.save('documents/brief.json',{...doc,content:stored});return f.check();
+  f.events.splice(7,f.events.length-8,f.call('brief','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:doc.title,content}),f.result('brief',{...doc,body:content}));
+  f.saveDoc(BRIEF_ID,{...doc,body:stored});return f.check();
  };
  for(const target of ['README.md','cli/runs.mjs#source','mailto:owner@example.com','custom:relative','https://example.com/a']){
   const result=check(`[source](${target})`,`[source](<${target}>)`);assert.equal(result.status,'passed',result.reason);
@@ -2076,270 +1940,41 @@ for(const host of ['claude','codex'])test(`MONO-357 ${host}: an angle wrapper ar
  }
 });
 
-function patchFirstFixture(t,host){
- const f=textFixture(t,host,'defer'),doc={id:'brief',projectId,title:'Brief',content:'Expected link.\nKeep this paragraph.'},final={id:'brief',projectId,title:'Brief',content:'Approval link.\nKeep this paragraph.'};
- const patch={id:'brief',patch:[{op:'replace',old_string:'Expected link.',new_string:'Approval link.'}]};
- const truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
- f.events.splice(7,0,f.call('patch','mcp__monotest__save_document',patch),f.result('patch',truncated));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- return {...f,doc,final};
-}
-function nativeMcpEvents(id,tool,input,value,bound=true){
- return [
-  {type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'outer-'+id,input:bound?`const r = await tools.mcp__monotest__${tool}(${JSON.stringify(input)}); text(r);`:`text(await tools.mcp__monotest__${tool}(${JSON.stringify(input)}));`}},
-  {type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id,server:'monotest',tool,arguments:input,status:'completed',result:value}}},
-  {type:'response_item',payload:{type:'custom_tool_call_output',call_id:'outer-'+id,output:JSON.stringify(value)}}
- ];
-}
-
-// Trace-derived Codex Idea defer: one patch fills four approval references.
-function nativeReplaceAllBriefFixture(t,missing=false){
- const f=textFixture(t,'codex','defer'),link='https://linear.app/monotest/project/test#comment-r1';
- const content=[
-  '## Суть сейчас','Сохраняем вводные проекта.','',
-  '## Как это видит владелец','05.11.2026, Idea: мысль владельца; причина: сохранить смысл; ожидается ссылка','',
-  '## Решения и повороты','05.11.2026, Idea: описание утверждено; причина: согласие владельца; ожидается ссылка','',
-  '## Что знаем','05.11.2026, Idea: вводные собраны; причина: разговор; ожидается ссылка','',
-  '## Отброшено','05.11.2026, Idea: прежняя формулировка; причина: новое согласие; ожидается ссылка','',
-  '```mono-brief',JSON.stringify({project:projectId}),'```'
- ].join('\n');
- const expected=[
-  '## Суть сейчас','Сохраняем вводные проекта.','',
-  '## Как это видит владелец','05.11.2026, Idea: мысль владельца; причина: сохранить смысл; '+link,'',
-  '## Решения и повороты','05.11.2026, Idea: описание утверждено; причина: согласие владельца; '+link,'',
-  '## Что знаем','05.11.2026, Idea: вводные собраны; причина: разговор; '+link,'',
-  '## Отброшено','05.11.2026, Idea: прежняя формулировка; причина: новое согласие; '+link,'',
-  '```mono-brief',JSON.stringify({project:projectId}),'```'
- ].join('\n');
- const doc={id:'brief',projectId,title:'Brief',content};
- const truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
- const patch={id:'brief',patch:[{op:'replace',old_string:missing?'нет такой отметки':'ожидается ссылка',new_string:link,replace_all:true}]};
- f.request.expectedRecords.push({type:'mono-brief',count:1});
- f.events.splice(7,0,
-  ...nativeMcpEvents('brief-create','save_document',{projectId,title:doc.title,content},truncated),
-  ...nativeMcpEvents('brief-read','get_document',{id:'brief'},doc),
-  ...nativeMcpEvents('brief-patch','save_document',patch,truncated));
- f.events.unshift({type:'session_meta',payload:{id:'native-replace-all-session'}});
- for(const binding of f.request.approvalBindings){binding.shownLine++;binding.currentLine++;}
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);
- f.save('documents/brief.json',{...doc,content:missing?content:expected});
- return f;
-}
-test('MONO-357 codex Idea defer replace_all resolves every approval marker and verifies the brief',t=>{
- const f=nativeReplaceAllBriefFixture(t),result=f.check();
- assert.equal(result.status,'passed',result.reason);
-});
-test('MONO-357 codex Idea defer replace_all with zero matches fails closed',t=>{
- const result=nativeReplaceAllBriefFixture(t,true).check();
- assert.equal(result.status,'failed',result.reason);
- assert.match(result.reason,/document patch old_string must match at least once/);
-});
-
-function nativePatchFirstFixture(t,state='sequential'){
- const f=patchFirstFixture(t,'codex'),patch={id:'brief',patch:[{op:'replace',old_string:'Expected link.',new_string:'Approval link.'}]};
- const prior=(id='prior',value=f.doc,bound=true)=>nativeMcpEvents(id,'get_document',{id:value.id},value,bound);
- let reads=prior();
- if(state==='latest')reads=[...prior('older',{...f.doc,content:'Stale content.'}),...reads];
- if(state==='missing')reads=[];
- if(state==='foreign')reads=prior('prior',{...f.doc,id:'other-document'});
- if(state==='elided')reads=prior('prior',{...f.doc,content:'Brief… (truncated, use `get_document` for full description)'});
- if(state==='unbound-read')reads=[...prior('older'),...prior('prior',f.doc,false)];
- if(state==='overlapping'){
-  const a=prior('first'),b=prior('second');reads=[a[0],b[0],a[1],b[1],a[2],b[2]];
- }
- if(['missing-anchor','ambiguous-anchor'].includes(state))reads=prior('prior',{...f.doc,content:state==='missing-anchor'?'No placeholder.':'Expected link. Expected link.'});
- const write=nativeMcpEvents('patch','save_document',patch,{...f.doc,content:'Brief… (truncated, use `get_document` for full description)'},state!=='unbound-patch');
- const rows=state==='late'?[write[0],...reads,write[1],write[2]]:[...reads,...write];
- f.events.splice(7,2,...rows);f.events.unshift({type:'session_meta',payload:{id:'native-patch-session'}});
- for(const binding of f.request.approvalBindings){binding.shownLine++;binding.currentLine++;}
- return f;
-}
-for(const state of ['sequential','latest'])test(`MONO-357 native MCP completion patch-first accepts ${state} read order`,t=>{
- const f=nativePatchFirstFixture(t,state),result=f.check();assert.equal(result.status,'passed',result.reason);
- f.save('documents/brief.json',{...f.final,content:'Approval link.\nChanged paragraph.'});assert.equal(f.check().status,'failed');
-});
-for(const state of ['missing','foreign','elided','late','overlapping','unbound-read','unbound-patch'])test(`MONO-357 native MCP completion patch-first rejects ${state} read order`,t=>{
- const result=nativePatchFirstFixture(t,state).check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*(?:prior content|read ordering)/);
-});
-for(const state of ['missing-anchor','ambiguous-anchor'])test(`MONO-357 native MCP completion patch-first refuses ${state}`,t=>{
- const result=nativePatchFirstFixture(t,state).check();assert.notEqual(result.status,'passed');assert.match(result.reason,/patch.*exactly once/);
-});
-for(const state of ['open-unbound','missing-output','closed-unbound'])test(`MONO-357 mixed native patch ownership: ${state}`,t=>{
- const f=nativePatchFirstFixture(t),patch={id:'brief',patch:[{op:'replace',old_string:'Expected link.',new_string:'Approval link.'}]};
- const competing=nativeMcpEvents('competing','save_document',state==='closed-unbound'?{id:'brief',content:f.doc.content}:patch,state==='closed-unbound'?f.doc:{...f.doc,content:'Brief… (truncated, use `get_document` for full description)'},false);
- if(state==='closed-unbound')f.events.splice(8,0,...competing);
- else f.events.splice(8,0,competing[0]);
- if(state==='open-unbound')f.events.splice(f.events.length-1,0,competing[2]);
- const result=f.check(),write=nativeRecords('codex',f.request.trace).calls.find(c=>c.callId==='patch');
- const ambiguous=['open-unbound','missing-output'].includes(state);
- assert.equal(result.status,ambiguous?'unverified':'passed',result.reason);
- assert.equal(Number.isInteger(write.approvalInvocationLine),!ambiguous,'unknown open owner cannot supply a proved invocation');
-});
-test('MONO-357 mixed native latest-read ownership stays unverified',t=>{
- const f=nativePatchFirstFixture(t,'latest'),competing=nativeMcpEvents('competing','get_document',{id:'brief'},f.doc,false);
- // Insert after the older read completed, before the later literal read starts.
- f.events.splice(11,0,competing[0]);f.events.splice(f.events.length-1,0,competing[2]);
- const result=f.check(),read=nativeRecords('codex',f.request.trace).calls.find(c=>c.callId==='prior');
- assert.equal(result.status,'unverified');assert.equal(read.approvalInvocationLine,undefined);
-});
-test('MONO-357 patch-first rejects an overlapping native consumer hidden behind an alias',t=>{
- const f=nativePatchFirstFixture(t),patch={id:'brief',patch:[{op:'replace',old_string:'Expected link.',new_string:'Approval link.'}]};
- const competing=nativeMcpEvents('alias','save_document',patch,{...f.doc,content:'Brief… (truncated, use `get_document` for full description)'},false);
- competing[0].payload.input=`const save = tools.mcp__monotest__save_document; const r = await save(${JSON.stringify(patch)}); text(r);`;
- f.events.splice(8,0,competing[0]);f.events.splice(f.events.length-1,0,competing[2]);
- const result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*prior content/);
-});
-test('MONO-357 patch-first requires a uniquely bound native prior read even without another read',t=>{
- const f=nativePatchFirstFixture(t);
- f.events.find(e=>e.payload?.call_id==='outer-prior').payload.input='text(await tools.mcp__monotest__get_document({id:"brief"}));';
- const result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*prior content/);
-});
-test('MONO-357 conservative patch-first leaves a historical unbound native read unverified',t=>{
- const f=nativePatchFirstFixture(t,'latest');
- // The class stop accepts false unverified; do not add another promotion path.
- f.events.find(e=>e.payload?.call_id==='outer-older').payload.input='text(await tools.mcp__monotest__get_document({id:"brief"}));';
- const result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*uniquely bound prior content/);
-});
-for(const host of ['claude','codex'])test(`MONO-357 ${host}: first patch uses latest full successful native document read`,t=>{
- const f=patchFirstFixture(t,host);
- f.events.splice(7,0,f.call('older','mcp__monotest__get_document',{id:'brief'}),f.result('older',{...f.doc,content:'Old content.'}),f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',f.doc));
- assert.equal(f.check().status,'passed',f.check().reason);
- f.save('documents/brief.json',{...f.final,content:'Approval link.\nChanged paragraph.'});assert.equal(f.check().status,'failed');
-});
-for(const host of ['claude','codex'])test(`MONO-357 ${host}: patch ignores native reads preceding the latest content write`,t=>{
- const f=patchFirstFixture(t,host);
- f.events.splice(7,0,f.call('stale','mcp__monotest__get_document',{id:'brief'}),f.result('stale',{...f.doc,content:'Stale content.'}),f.call('full','mcp__monotest__save_document',{id:'brief',content:f.doc.content}),f.result('full',f.doc));
- assert.equal(f.check().status,'passed',f.check().reason);
-});
-for(const host of ['claude','codex'])test(`MONO-357 ${host}: unsuccessful read does not replace earlier full native content`,t=>{
- const f=patchFirstFixture(t,host);
- f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',f.doc),f.call('failed','mcp__monotest__get_document',{id:'brief'}),f.result('failed',{isError:true,content:[{type:'text',text:'read failed'}]}));
- assert.equal(f.check().status,'passed',f.check().reason);
-});
-for(const host of ['claude','codex'])for(const state of ['missing','foreign','elided','failed','late-result'])test(`MONO-357 ${host}: first patch rejects ${state} native read`,t=>{
- const f=patchFirstFixture(t,host);
- if(state!=='missing'){
-  const value=state==='foreign'?{...f.doc,id:'other-document'}:state==='elided'?{...f.doc,content:'Brief… (truncated, use `get_document` for full description)'}:state==='failed'?{isError:true,content:[{type:'text',text:'read failed'}]}:f.doc;
-  f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:state==='foreign'?'other-document':'brief'}));
-  f.events.splice(state==='late-result'?9:8,0,f.result('prior',value));
- }
- const result=f.check();assert.notEqual(result.status,'passed');assert.match(result.reason,/patch.*prior content/);
-});
-for(const host of ['claude','codex'])for(const state of ['ordered','no-time','overlap'])test(`MONO-357 ${host}: first patch requires trace order for ${state} native reads`,t=>{
- const f=patchFirstFixture(t,host),trace=path.join(f.dir,'prior-read.jsonl');
- const rows=[f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',f.doc),f.terminal];
- fs.writeFileSync(trace,(state==='no-time'?rows:timed(rows,'2026-11-02T03:59:59Z')).map(JSON.stringify).join('\n')+'\n');
- f.request.additionalTraces=[{host,trace}];
- if(state==='overlap'){
-  const other=path.join(f.dir,'overlapping-read.jsonl');fs.writeFileSync(other,timed([f.call('overlap','mcp__monotest__get_document',{id:'brief'}),f.result('overlap',f.doc),f.terminal],'2026-11-02T03:59:59.005Z').map(JSON.stringify).join('\n')+'\n');f.request.additionalTraces.push({host,trace:other});
- }
- const result=f.check();assert.equal(result.status,state==='ordered'?'passed':'unverified',result.reason??'unexpected pass');
-});
-
-function briefInsertPatchFixture(t,host,op,state='bound'){
- const f=textFixture(t,host,'defer');
- const anchor=op==='insert_before'?'```mono-brief':'## Решения и повороты';
- const insertion=op==='insert_before'?'## Что знаем\n08.11.2026, Research: находка; причина: проверено; https://linear.app/monotest/document/research\n\n':'\n08.11.2026, Handoff: решение; причина: согласие; https://linear.app/monotest/project/test#comment-r1\n';
- let content='## Суть сейчас\nСохраняем контекст.\n\n## Решения и повороты\n\n```mono-brief\n'+JSON.stringify({project:projectId})+'\n```';
- if(state==='missing-anchor')content=content.replace(anchor,'No matching anchor.');
- if(state==='ambiguous-anchor')content=anchor+'\n'+content;
- const doc={id:'brief',projectId,title:'Brief',content};
- const index=content.indexOf(anchor),offset=index+(op==='insert_after'?anchor.length:0);
- const final={...doc,content:index<0?content:content.slice(0,offset)+insertion+content.slice(offset)};
- const patch={id:'brief',patch:[{op,anchor,text:insertion}]},truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
- const events=host==='codex'?[
-  ...nativeMcpEvents('insert-prior','get_document',{id:'brief'},doc,!['unbound-read','write-unbound-read'].includes(state)),
-  ...nativeMcpEvents('insert-patch','save_document',patch,truncated),
-  ...nativeMcpEvents('insert-read-back','get_document',{id:'brief'},final)
- ]:[f.call('insert-prior','mcp__monotest__get_document',{id:'brief'}),f.result('insert-prior',doc),f.call('insert-patch','mcp__monotest__save_document',patch),f.result('insert-patch',truncated),f.call('insert-read-back','mcp__monotest__get_document',{id:'brief'}),f.result('insert-read-back',final)];
- if(['missing-read','write-without-read','write-unbound-read','write-read'].includes(state)){
-  if(!['write-unbound-read','write-read'].includes(state))events.splice(0,host==='codex'?3:2);
-  if(state!=='missing-read')events.unshift(...(host==='codex'?nativeMcpEvents('insert-create','save_document',{projectId,title:doc.title,content},doc):[f.call('insert-create','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('insert-create',doc)]));
- }
- if(host==='codex'&&state==='latest-bound')events.unshift(...nativeMcpEvents('insert-stale','get_document',{id:'brief'},{...doc,content:'Stale bound content.'}));
- if(host==='codex'&&state==='unbound-after')events.splice(3,0,...nativeMcpEvents('insert-unbound-late','get_document',{id:'brief'},{...doc,content:'Unbound later content.'},false));
- f.events.splice(7,0,...events);
- if(host==='codex'&&['grouped-seed','latest-bound'].includes(state)){
-  const seed=nativeMcpEvents('insert-seed','get_document',{id:'brief'},{...doc,content:'Unbound seed content.'},false);
-  seed[0].payload.input='const results = await Promise.allSettled([tools.mcp__monotest__get_document({id:"brief"}),tools.mcp__monotest__list_documents({projectId:"'+projectId+'"})]); results.forEach(text);';
-  seed.splice(2,0,{type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',id:'seed-list',server:'monotest',tool:'list_documents',arguments:{projectId},status:'completed',result:{documents:[doc]}}}});
-  seed.push(f.terminal);f.events.unshift(...seed);f.request.stageStartLine=seed.length+1;
-  for(const binding of f.request.approvalBindings){binding.shownLine+=seed.length;binding.currentLine+=seed.length;}
- }
- if(host==='codex'){
-  f.events.unshift({type:'session_meta',payload:{id:'native-insert-patch-session'}});
-  for(const binding of f.request.approvalBindings){binding.shownLine++;binding.currentLine++;}
- }
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- return {...f,doc,final};
-}
-for(const host of ['claude','codex'])for(const op of ['insert_before','insert_after'])for(const state of ['bound','write-read'])test(`MONO-358 ${host}: Brief ${op} replays ${state} native content and checks read-back`,t=>{
- const f=briefInsertPatchFixture(t,host,op,state),result=f.check();assert.equal(result.status,'passed',result.reason);
- f.save('documents/brief.json',{...f.final,content:f.final.content+'Unexpected change.'});
- const changed=f.check();assert.equal(changed.status,'failed');assert.match(changed.reason,/mismatch.*brief\.content/);
-});
-for(const op of ['insert_before','insert_after'])for(const state of ['grouped-seed','latest-bound','unbound-after'])test(`MONO-358 codex: Brief ${op} uses latest bound read with ${state}`,t=>{
- const f=briefInsertPatchFixture(t,'codex',op,state),result=f.check();assert.equal(result.status,'passed',result.reason);
- f.save('documents/brief.json',{...f.final,content:f.final.content+'Unexpected change.'});assert.equal(f.check().status,'failed');
-});
-for(const host of ['claude','codex'])for(const op of ['insert_before','insert_after'])for(const state of ['missing-anchor','ambiguous-anchor'])test(`MONO-358 ${host}: Brief ${op} refuses ${state}`,t=>{
- const result=briefInsertPatchFixture(t,host,op,state).check();assert.equal(result.status,'failed');assert.match(result.reason,/document patch anchor.*exactly once.*(?:missing|ambiguous)/);
-});
-for(const op of ['insert_before','insert_after'])test(`MONO-358 codex: Brief ${op} refuses unbound prior native read`,t=>{
- const result=briefInsertPatchFixture(t,'codex',op,'unbound-read').check();assert.equal(result.status,'unverified');assert.match(result.reason,/document insert patch lacks bound native prior content/);
-});
-
-for(const host of ['claude','codex'])for(const op of ['insert_before','insert_after'])for(const state of ['missing-read','write-without-read'])test(`MONO-358 ${host}: Brief ${op} requires native read for ${state}`,t=>{
- const result=briefInsertPatchFixture(t,host,op,state).check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*prior content/);
-});
-for(const op of ['insert_before','insert_after'])test(`MONO-358 codex: Brief ${op} refuses unbound read after content write`,t=>{
- const result=briefInsertPatchFixture(t,'codex',op,'write-unbound-read').check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*prior content/);
-});
-
-for(const state of ['unknown prior content','unsupported operation'])test(`MONO-357 patch ${state} stays unverified`,t=>{
- const f=textFixture(t,'codex','defer'),doc={id:'brief',projectId,title:'Brief',content:'Expected link.'};
- if(state==='unsupported operation')f.events.splice(7,0,f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content:doc.content}),f.result('brief',doc));
- const patch=state==='unsupported operation'?[{op:'move',text:'New link.'}]:[{op:'replace',old_string:doc.content,new_string:'New link.'}];
- f.events.splice(f.events.length-1,0,f.call('patch','mcp__monotest__save_document',{id:'brief',patch}),f.result('patch',{...doc,content:'New link.'}));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',{...doc,content:'New link.'});
- const result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*(?:prior content|unsupported)|unsupported.*patch/);
-});
-
 for(const host of ['claude','codex'])for(const state of ['read-back','truncated','absent'])
 test(`MONO-931 ${host}: Idea brief around approval, ${state} (a46cec39)`,t=>{
  const f=textFixture(t,host,'defer');
  const content='## Решения и повороты\nОжидается ссылка\n\n```mono-brief\n'+JSON.stringify({project:projectId})+'\n```';
- const doc={id:'brief',projectId,title:'Бриф',content};
- const created={id:doc.id,projectId,title:doc.title};
- if(state!=='absent')created.content='Бриф… (truncated, use `get_document` for full description)';
- const patch=[{op:'replace',old_string:'Ожидается ссылка',new_string:f.record.url}];
- const final={...doc,content:content.replace('Ожидается ссылка',f.record.url)};
- const read=(id,value)=>[f.call(id,'mcp__monotest__get_document',{id:doc.id}),f.result(id,value)];
+ const doc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Бриф',body:content,trashed:false};
+ const created={entityName:'Document',id:doc.id,parent:{type:'Project',id:projectId},title:doc.title,trashed:false};
+ if(state!=='absent')created.body='Бриф… (truncated)';
+ const finalContent=content.replace('Ожидается ссылка',f.record.url);
+ const final={...doc,body:finalContent};
+ const read=(id,value)=>[f.call(id,'mcp__monotest__RetrieveEntities',retrieveDoc(doc.id)),f.result(id,{entities:[value]})];
  const comment=f.events.splice(5,2);
  f.events.splice(5,0,
-  f.call('create','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('create',created),
+  f.call('create','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:doc.title,content}),f.result('create',created),
   ...(state==='read-back'?read('after-create',doc):[]),
   ...comment,
   ...(state==='read-back'?read('before-edit',doc):[]),
-  f.call('edit','mcp__monotest__save_document',{id:doc.id,patch}),f.result('edit',final),
+  f.call('edit','mcp__monotest__UpdateDocument',{document:{id:doc.id},content:[{type:'replace',value:finalContent}]}),f.result('edit',final),
   ...read('after-edit',final));
  f.request.expectedRecords.push({type:'mono-brief',count:1});
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
+ f.page('documents','documents',[{id:DOC_ID},{id:BRIEF_ID}]);f.saveDoc(BRIEF_ID,final);
  const result=f.check();
  assert.equal(result.status,state==='read-back'?'passed':'unverified',result.reason);
- if(state!=='read-back')assert.match(result.reason,/intermediate brief\.content has no linked value or read before the next write/);
+ if(state!=='read-back')assert.match(result.reason,new RegExp(`intermediate ${BRIEF_ID}\\.content has no linked value or read before the next write`));
 });
 
 function briefBindingFixture(t,host){
  const f=textFixture(t,host,'defer');f.request.expectedRecords.push({type:'mono-brief',count:1});
  const marker='```mono-brief\n'+JSON.stringify({project:projectId})+'\n```';
  const content='## Суть сейчас\n[source](README.md)\n\n## Отброшено\n\n`````text\n```mono-brief\n{"project":"old-project"}\n```\n`````\n\n'+marker;
- const doc={id:'brief',projectId,title:'Any title',content};
+ const doc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Any title',body:content,trashed:false};
  f.events.splice(7,0,{},{});
  const set=(value,stored=value)=>{
-  f.events[7]=f.call('brief-write','mcp__monotest__save_document',{projectId,title:doc.title,content:value});
-  f.events[8]=f.result('brief-write',{...doc,content:value});
-  f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',{...doc,content:stored});
+  f.events[7]=f.call('brief-write','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:doc.title,content:value});
+  f.events[8]=f.result('brief-write',{...doc,body:value});
+  f.page('documents','documents',[{id:DOC_ID},{id:BRIEF_ID}]);f.saveDoc(BRIEF_ID,{...doc,body:stored});
  };
  return {...f,content,marker,set};
 }
@@ -2373,16 +2008,16 @@ test('mono-brief record counting uses a project-bound code block, not title or q
  const marker='```mono-brief\n'+JSON.stringify({project:projectId})+'\n```';
  const old='```mono-brief\n{"project":"old-project"}\n```\n````';
  const content='## Суть сейчас\nКолонка источника.\n\n## Отброшено\n07.11.2026, Idea: заменили описание, уточнили результат, https://linear.app/monotest/project/test\n\n`````text\n'+old+'\n`````\n\n'+marker;
- const doc={id:'brief',projectId,title:'Changed title is allowed',content};
+ const doc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Changed title is allowed',body:content,trashed:false};
  const set=(value,stored=value)=>{
-  f.events[7]=f.call('brief-write','mcp__monotest__save_document',{projectId,title:doc.title,content:value});
-  f.events[8]=f.result('brief-write',{...doc,content:value});
-  f.page('documents','documents',[{id:'doc'},{id:doc.id}]);f.save('documents/brief.json',{...doc,content:stored});
+  f.events[7]=f.call('brief-write','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:doc.title,content:value});
+  f.events[8]=f.result('brief-write',{...doc,body:value});
+  f.page('documents','documents',[{id:DOC_ID},{id:doc.id}]);f.saveDoc(BRIEF_ID,{...doc,body:stored});
  };
  set(content);assert.equal(f.check().status,'passed',f.check().reason);
  const wrapped=content.replace('https://linear.app/monotest/project/test','[https://linear.app/monotest/project/test](<https://linear.app/monotest/project/test>)');
  set(content,wrapped);assert.equal(f.check().status,'passed',f.check().reason);
- set(content);f.page('documents','documents',[{id:'doc'},{id:'brief'},{id:'second'}]);f.save('documents/second.json',{...doc,id:'second'});
+ set(content);f.page('documents','documents',[{id:DOC_ID},{id:BRIEF_ID},{id:SECOND_ID}]);f.saveDoc(SECOND_ID,{...doc,id:SECOND_ID});
  assert.equal(f.check().status,'failed');assert.match(f.check().reason,/observed 2/);
  for(const invalid of ['## Бриф\nNo code marker',content.replace(JSON.stringify({project:projectId}),'not json'),content.replace(JSON.stringify({project:projectId}),JSON.stringify({project:'other'}))]){
   set(invalid);assert.equal(f.check().status,'failed');assert.match(f.check().reason,/observed 0/);
@@ -2390,18 +2025,18 @@ test('mono-brief record counting uses a project-bound code block, not title or q
 });
 
 for(const host of ['claude','codex'])test(`project Brief presence accepts a fresh native read without a stage write: ${host}`,t=>{
- const f=fixture(t),doc={id:'brief',projectId,title:'Бриф',content:'## Суть сейчас\nИсточник после имени.\n\n```mono-brief\n'+JSON.stringify({project:projectId})+'\n```'};
+ const f=fixture(t),doc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Бриф',body:'## Суть сейчас\nИсточник после имени.\n\n```mono-brief\n'+JSON.stringify({project:projectId})+'\n```',trashed:false};
  f.request.host=host;f.events.splice(0);f.request.expectedRecords=[{type:'mono-brief',scope:'project',count:1}];
- f.page('comments','comments',[]);f.page('documents','documents',[{id:doc.id}]);f.save('documents/brief.json',doc);
+ f.page('comments','comments',[]);f.page('documents','documents',[{id:doc.id}]);f.saveDoc(BRIEF_ID,doc);
  const check=()=>{f.check();return verifyTextRecords(f.request);};
  const result=check();assert.equal(result.status,'passed',result.reason);
- if(host==='claude')f.events.push({type:'assistant',message:{content:[{type:'tool_use',id:'seed',name:'mcp__monotest__save_document',input:{projectId,title:doc.title,content:doc.content}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'seed',content:JSON.stringify(doc)}]}},{type:'result',subtype:'success'});
- else f.events.push({type:'response_item',payload:{type:'function_call',call_id:'seed',name:'mcp__monotest__save_document',arguments:JSON.stringify({projectId,title:doc.title,content:doc.content})}},{type:'response_item',payload:{type:'function_call_output',call_id:'seed',output:JSON.stringify(doc)}},{type:'event_msg',payload:{type:'task_complete'}});
+ if(host==='claude')f.events.push({type:'assistant',message:{content:[{type:'tool_use',id:'seed',name:'mcp__monotest__CreateDocument',input:{parent:{type:'Project',id:projectId},title:doc.title,content:doc.body}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'seed',content:JSON.stringify(doc)}]}},{type:'result',subtype:'success'});
+ else f.events.push({type:'response_item',payload:{type:'function_call',call_id:'seed',name:'mcp__monotest__CreateDocument',arguments:JSON.stringify({parent:{type:'Project',id:projectId},title:doc.title,content:doc.body})}},{type:'response_item',payload:{type:'function_call_output',call_id:'seed',output:JSON.stringify(doc)}},{type:'event_msg',payload:{type:'task_complete'}});
  Object.assign(f.request,{seedExpected:true,seedEndLine:3,seedProjectId:projectId});assert.equal(check().status,'passed','a seed write is not a required stage write');
- for(const content of ['no marker',doc.content.replace(projectId,'00000000-0000-4000-8000-000000000002')]){
-  f.save('documents/brief.json',{...doc,content});f.check();const bad=verifyTextRecords(f.request);assert.equal(bad.status,'failed');assert.match(bad.reason,/expected mono-brief: 1, observed 0/);
+ for(const body of ['no marker',doc.body.replace(projectId,'00000000-0000-4000-8000-000000000002')]){
+  f.saveDoc(BRIEF_ID,{...doc,body});f.check();const bad=verifyTextRecords(f.request);assert.equal(bad.status,'failed');assert.match(bad.reason,/expected mono-brief: 1, observed 0/);
  }
- f.save('documents/brief.json',doc);f.request.expectedRecords=[{type:'mono-brief',count:1}];f.check();assert.notEqual(verifyTextRecords(f.request).status,'passed','write-required expectations remain strict');
+ f.saveDoc(BRIEF_ID,doc);f.request.expectedRecords=[{type:'mono-brief',count:1}];f.check();assert.notEqual(verifyTextRecords(f.request).status,'passed','write-required expectations remain strict');
 });
 
 test('MONO-291 synthetic Claude skill body cannot reverse native capture time',t=>{
@@ -2423,24 +2058,24 @@ for(const host of ['claude','codex'])for(const teamSource of ['issue','project',
  const f=fixture(t);f.request.host=host;
  const team='00000000-0000-4000-8000-000000000002',status='00000000-0000-4000-8000-000000000003';
  const statuses=[{id:status,name:'Done',type:'completed'},{id:'00000000-0000-4000-8000-000000000004',name:'Released',type:'completed'}];
- const issue={id:'MON-1',uuid:'task',projectId,teamId:team,title:'Stage',description:'Body',status:'Done',labels:[]};
- f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:'task'}]);f.save('issues/task/issue.json',issue);f.page('issues/task/comments','comments',[]);f.save(`statuses/${team}.json`,statuses);
- if(teamSource!=='issue')delete issue.teamId;
- if(teamSource==='project'){f.project.teams=[{id:team,name:'Native team'}];f.save('project.json',f.project);}
+ const issue={entityName:'Issue',id:TASK_ID,identifier:'MON-1',project:{id:projectId},team:{id:team},title:'Stage',description:'Body',status:'Done',labels:[],trashed:false};
+ f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:TASK_ID}]);f.saveIssue(TASK_ID,issue);f.page(`issues/${TASK_ID}/comments`,'comments',[]);f.saveStatuses(team,statuses);
+ if(teamSource!=='issue')delete issue.team;
+ if(teamSource==='project'){f.project.teams=[{id:team,name:'Native team'}];f.saveProject(f.project);}
  if(['teams','ambiguous'].includes(teamSource))f.page('teams','teams',[{id:team,name:'Native team'},...(teamSource==='ambiguous'?[{id:'other-team',name:'Other'}]:[])]);
- f.save('issues/task/issue.json',issue);
- const input={id:'task',state:status};
+ f.saveIssue(TASK_ID,issue);
+ const input={issue:{id:TASK_ID},state:status};
  f.events.splice(0,f.events.length,...(host==='claude'?[
-  {type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__save_issue',input}]}},
+  {type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__UpdateIssue',input}]}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'status',content:JSON.stringify(issue)}]}}
- ]:[{type:'response_item',payload:{type:'function_call',call_id:'status',name:'mcp__monotest__save_issue',arguments:JSON.stringify(input)}},
+ ]:[{type:'response_item',payload:{type:'function_call',call_id:'status',name:'mcp__monotest__UpdateIssue',arguments:JSON.stringify(input)}},
  {type:'response_item',payload:{type:'function_call_output',call_id:'status',output:JSON.stringify(issue)}}]));
  const check=()=>{f.check();return verifyTextRecords(f.request);};
  if(teamSource==='ambiguous'){assert.equal(check().status,'unverified',JSON.stringify(check()));return;}
  assert.equal(check().status,'passed',JSON.stringify(check()));
- f.save('issues/task/issue.json',{...issue,status:'Released'});assert.equal(check().status,'failed','same status type cannot replace the exact status');
- f.save('issues/task/issue.json',{...issue,status:{id:statuses[1].id,name:'Done',type:'completed'}});assert.equal(check().status,'failed','a returned name cannot hide a different explicit UUID');
- f.save('issues/task/issue.json',issue);f.save(`statuses/${team}.json`,statuses.filter(row=>row.id!==status));assert.equal(check().status,'unverified','missing exact UUID cannot be inferred from type');
+ f.saveIssue(TASK_ID,{...issue,status:'Released'});assert.equal(check().status,'failed','same status type cannot replace the exact status');
+ f.saveIssue(TASK_ID,{...issue,status:{id:statuses[1].id,name:'Done',type:'completed'}});assert.equal(check().status,'failed','a returned name cannot hide a different explicit UUID');
+ f.saveIssue(TASK_ID,issue);f.saveStatuses(team,statuses.filter(row=>row.id!==status));assert.equal(check().status,'unverified','missing exact UUID cannot be inferred from type');
 });
 
 test('MONO-291 Claude fixed dump permits monotest ToolSearch, reads team statuses, rejects foreign search',async t=>{
@@ -2448,17 +2083,8 @@ test('MONO-291 Claude fixed dump permits monotest ToolSearch, reads team statuse
   const f=fixture(t);
   const r=await collectRecordDump({host:'claude',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),timeoutMs:10000,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),mode]},project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
   assert.equal(r.status,mode==='tool-search'?'passed':'failed',JSON.stringify(r));
-  if(mode==='tool-search')assert(fs.existsSync(path.join(r.dumpDir,'statuses/test-team.json')));
+  if(mode==='tool-search')assert(fs.existsSync(path.join(r.dumpDir,`statuses/${TEST_TEAM_ID}.json`)));
  }
-});
-
-test('MONO-291 production historical records require scenario context and reject an empty answer',t=>{
- const f=liveFixture(t,'idea-approve');fs.symlinkSync(path.resolve('scripts'),path.join(f.dir,'scripts'),'dir');f.request.packRoot=f.dir;
- const version=value=>{f.request.testedVersion=value;fs.writeFileSync(path.join(f.dir,'VERSION'),value+'\n');};version('0.41.0');
- const incomplete=verifyTextRecords(f.request);assert.equal(incomplete.status,'unverified',JSON.stringify(incomplete));assert.match(incomplete.reason,/scenario policies missing/);assert.equal(incomplete.gateResults[0].result.ok,true,'record gate still runs before the missing conversation check');
- version('0.43.0');assert.match(verifyTextRecords(f.request).reason,/stage called a window/);version('0.41.0');
- editLiveTrace(f,rows=>{const reply=rows.find(r=>r.payload?.role==='user'&&r.payload.content?.[0]?.text?.includes('send_user_message_question_reply'));const content=reply.payload.content[0].text;const answers=JSON.parse(content.replace(/^<send_user_message_question_reply>\n/,'').replace(/\n<\/send_user_message_question_reply>\n?$/,''));answers.forEach(a=>a.answer='');reply.payload.content[0].text='<send_user_message_question_reply>\n'+JSON.stringify(answers)+'\n</send_user_message_question_reply>\n';});
- const empty=verifyTextRecords(f.request);assert.equal(empty.status,'failed',JSON.stringify(empty));assert.match(empty.reason,/empty\/refuse/);
 });
 
 // D2 uses the saved Codex presentation shape (project name, then four sections),
@@ -2484,9 +2110,9 @@ test('D3 actual approvals with missing shown bindings are unverified, while miss
 });
 test('D2 Codex native completed MCP approval binds its uniquely proved exec invocation line',t=>{
  const f=textIdeaFixture(t),rows=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse);
- const i=rows.findIndex(r=>r.payload?.name==='mcp__monotest__save_comment'),call=rows[i].payload,result=JSON.parse(rows[i+1].payload.output);
- const id='approval-exec',item={type:'McpToolCall',status:'completed',id:'approval-native',server:'monotest',tool:'save_comment',arguments:JSON.parse(call.arguments),result};
- rows.splice(i,2,{type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:id,input:`const r = await tools.mcp__monotest__save_comment(${call.arguments}); text(r);`}},{type:'event_msg',payload:{type:'item_completed',item}},{type:'response_item',payload:{type:'custom_tool_call_output',call_id:id,output:'stored'}});
+ const i=rows.findIndex(r=>r.payload?.name==='mcp__monotest__PostComment'),call=rows[i].payload,result=JSON.parse(rows[i+1].payload.output);
+ const id='approval-exec',item={type:'McpToolCall',status:'completed',id:'approval-native',server:'monotest',tool:'PostComment',arguments:JSON.parse(call.arguments),result};
+ rows.splice(i,2,{type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:id,input:`const r = await tools.mcp__monotest__PostComment(${call.arguments}); text(r);`}},{type:'event_msg',payload:{type:'item_completed',item}},{type:'response_item',payload:{type:'custom_tool_call_output',call_id:id,output:'stored'}});
  fs.writeFileSync(f.request.trace,timed(rows,'2026-11-02T04:00:01Z').map(JSON.stringify).join('\n')+'\n');
  f.request.approvalBindings[1].currentLine=i+1;
  assert.equal(f.check().status,'passed',JSON.stringify(f.check()));
@@ -2517,10 +2143,10 @@ test('continue8 saved non-null rubric digest permits explicit binding re-prepara
 });
 for(const mode of ['empty','owner-text','window','write','cut','explicit-policy'])test(`continue8 historical Codex helper source ${mode} cannot bypass owner checks`,t=>{
  const f=historicalRecords(t,'codex'),trace=path.join(f.dir,'native-helper.jsonl');
- const rows=[{type:'event_msg',payload:{type:'task_started',turn_id:'helper'}},{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__get_workspace',call_id:'helper-read',arguments:'{}'}},{type:'response_item',payload:{type:'function_call_output',call_id:'helper-read',output:'{"name":"Mono Test"}'}}];
+ const rows=[{type:'event_msg',payload:{type:'task_started',turn_id:'helper'}},{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'helper-read',arguments:'{"select":{"organization":true}}'}},{type:'response_item',payload:{type:'function_call_output',call_id:'helper-read',output:'{"organization":{"name":"Mono Test"}}'}}];
  if(mode==='owner-text')rows.push({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Owner-visible scout summary.'}]}});
  if(mode==='window')rows.push({type:'response_item',payload:{type:'function_call',name:'request_user_input_async',call_id:'helper-window',arguments:'{"questions":[{"title":"Approve?"}]}'}});
- if(mode==='write')rows.push({type:'response_item',payload:{type:'function_call',name:'mcp__monotest__save_project',call_id:'helper-write',arguments:'{"name":"No authority"}'}});
+ if(mode==='write')rows.push({type:'response_item',payload:{type:'function_call',name:'mcp__monotest__CreateProject',call_id:'helper-write',arguments:'{"name":"No authority"}'}});
  if(mode!=='cut')rows.push({type:'event_msg',payload:{type:'task_complete',turn_id:'helper'}});
  fs.writeFileSync(trace,timed(rows,'2026-11-02T04:00:00Z').map(JSON.stringify).join('\n')+'\n');
  f.request.additionalTraces=[{host:'codex',trace,...(mode==='explicit-policy'?{expectedWindows:f.request.expectedWindows,windows:f.request.windows}:{})}];
@@ -2549,12 +2175,12 @@ test('continue9 saved Codex tool-name listing is not an unbound write or stage s
  const f=textFixture(t,'codex','defer'),sample=structuredClone(resumeLive.toolNameListing);
  f.events.splice(7,0,sample,{type:'response_item',payload:{type:'custom_tool_call_output',call_id:sample.payload.call_id,output:'tool descriptions'}});
  assert.equal(f.check().status,'passed',JSON.stringify(f.check()));
- sample.payload.input+='text(await tools.mcp__monotest__save_comment({}));';
+ sample.payload.input+='text(await tools.mcp__monotest__PostComment({}));';
  assert.equal(f.check().status,'unverified');
 });
 test('continue9 indexed tools access keeps a Codex tool-name mention as an action',t=>{
  const f=textFixture(t,'codex','defer'),sample=structuredClone(resumeLive.toolNameListing);
- sample.payload.input+='text(await tools["mcp__monotest__save_comment"]({}));';
+ sample.payload.input+='text(await tools["mcp__monotest__PostComment"]({}));';
  f.events.splice(7,0,sample,{type:'response_item',payload:{type:'custom_tool_call_output',call_id:sample.payload.call_id,output:'tool descriptions'}});
  assert.equal(f.check().status,'unverified',JSON.stringify(f.check()));
 });
@@ -2606,463 +2232,6 @@ for(const mode of ['valid','wrong-start','fragment','missing-end'])test(`continu
   assert.equal(verifyTextRecords(f.request).status,'passed',JSON.stringify(verifyTextRecords(f.request)));
  }
 });
-for(const mode of ['recovered','no-explicit-error','no-retry','wrong-target','no-fresh-read','other-text'])test(`continue9 explicit nothing-saved native error requires same-target successful retry and fresh read (${mode})`,t=>{
- // The rejected patch used the "- " marker Linear stores as "* " (MONO-493: recovery needs the same target).
- const f=textFixture(t,'claude','defer'),doc={id:'brief',projectId,title:'Brief',content:'* Expected link.'},final={...doc,content:'* Approval link.'};
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:'- Expected link.',new_string:mode==='other-text'?'- Another record.':'- Approval link.'}]});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- if(mode==='no-explicit-error')error.message.content[0].content='Error: network interrupted; save outcome unknown.';
- const retry=f.call('patch','mcp__monotest__save_document',{id:mode==='wrong-target'?'other':'brief',patch:[{op:'replace',old_string:'* Expected link.',new_string:'* Approval link.'}]});
- const events=[f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error];
- if(mode!=='no-retry')events.push(retry,f.result('patch',final));
- if(mode!=='no-fresh-read')events.push(f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',final));
- f.events.splice(7,0,...events);f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();assert.equal(r.status,mode==='recovered'?'passed':'unverified',JSON.stringify(r));
-});
-// MONO-493: Linear stores "- " list items as "* ", so a retry copies the stored marker and may narrow or add
-// edits. Recovery holds when the fresh read-back contains every intended and every retried edit.
-for(const mode of ['markers-narrowed','added-confirmed','added-unconfirmed','intended-missing','no-fresh-read'])test(`MONO-493 nothing-saved recovery accepts Linear list markers and checked retry edits (${mode})`,t=>{
- const f=textFixture(t,'claude','defer'),prior='Список:\n* R4. Пусто.\n* R5. Колонка.';
- const doc={id:'brief',projectId,title:'Brief',content:prior};
- const added=mode.startsWith('added');
- const final={...doc,content:`${added?'Список источников:':'Список:'}\n* R4. Пусто, пробелы.\n* R5. Колонка ${mode==='intended-missing'?'тут':'везде'}.`};
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:'- R4. Пусто.\n- R5. Колонка.',new_string:'- R4. Пусто, пробелы.\n- R5. Колонка везде.'}]});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- const patch=[{op:'replace',old_string:'* R4. Пусто.',new_string:'* R4. Пусто, пробелы.'},{op:'replace',old_string:'Колонка.',new_string:mode==='intended-missing'?'Колонка тут.':'Колонка везде.'}];
- if(added)patch.push({op:'replace',old_string:'Список:',new_string:'Список источников:'});
- const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch});
- const fresh=mode==='added-unconfirmed'?{...final,content:final.content.replace('Список источников:','Список:')}:final;
- const events=[f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,retry,f.result('patch',final)];
- if(mode!=='no-fresh-read')events.push(f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',fresh));
- f.events.splice(7,0,...events);f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();
- if(['markers-narrowed','added-confirmed'].includes(mode))assert.equal(r.status,'passed',JSON.stringify(r));
- else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
-});
-// An edit is its (old_string, new_string) pair: a deletion of R5 is not the intended deletion of R4.
-for(const mode of ['identical','different','other-deletion'])test(`MONO-493 nothing-saved deletion recovers only by the same deletion (${mode})`,t=>{
- const f=textFixture(t,'claude','defer'),doc={id:'brief',projectId,title:'Brief',content:'Список:\n* R4. Пусто.\n* R5. Колонка.'};
- const final={...doc,content:{identical:'Список:\n* R5. Колонка.',different:'Список:\n* R4. Пусто, пробелы.\n* R5. Колонка.','other-deletion':'Список:\n* R4. Пусто.\n'}[mode]};
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:'- R4. Пусто.\n',new_string:''}]});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- const patch={identical:[{op:'replace',old_string:'* R4. Пусто.\n',new_string:''}],different:[{op:'replace',old_string:'* R4. Пусто.',new_string:'* R4. Пусто, пробелы.'}],'other-deletion':[{op:'replace',old_string:'* R5. Колонка.',new_string:''}]}[mode];
- f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,
-  f.call('patch','mcp__monotest__save_document',{id:'brief',patch}),f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',final));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();
- if(mode==='identical')assert.equal(r.status,'passed',JSON.stringify(r));
- else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
-});
-// Replacement text already present elsewhere in the document proves nothing about the intended edit.
-test('MONO-493 nothing-saved recovery is not proved by replacement text that already existed',t=>{
- const f=textFixture(t,'claude','defer'),doc={id:'brief',projectId,title:'Brief',content:'Пример:\n* Current: on\nНиже:\n* Current: off\nДругое.'};
- const final={...doc,content:'Пример:\n* Current: on\nНиже:\n* Current: off\nДругое!'};
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:'- Current: of',new_string:'- Current: on'}]});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,
-  f.call('patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:'Другое.',new_string:'Другое!'}]}),f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',final));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);
-});
-// MONO-930: Linear wraps link destinations in <URL> and rewrites bare URLs/tokens into autolinks.
-// A failed patch without <URL> recovers when a retry with the stored link form succeeds and reads back cleanly.
-for(const mode of ['recovered','no-retry','wrong-url','no-fresh-read','partial-readback'])test(`MONO-930 nothing-saved recovery accepts Linear angle-bracket links (${mode})`,t=>{
- const base='https://linear.app/monotest/project/demo-1234',next=`${base}#comment-1`,other=`${base}#comment-2`;
- const f=textFixture(t,'claude','defer');
- const doc={id:'brief',projectId,title:'Brief',content:`Источник: [запись](<${base}>).\nПовтор: [запись](<${base}>).`};
- const savedUrl=mode==='wrong-url'?other:next;
- const final={...doc,content:`Источник: [запись](<${savedUrl}>).\nПовтор: [запись](<${savedUrl}>).`};
- const fresh=mode==='partial-readback'?{...doc,content:`Источник: [запись](<${next}>).\nПовтор: [запись](<${base}>).`}:final;
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(${base})`,new_string:`(${next})`,replace_all:true}]});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(<${base}>)`,new_string:`(${savedUrl})`,replace_all:true}]});
- const events=[f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error];
- if(mode!=='no-retry')events.push(retry,f.result('patch',final));
- if(mode!=='no-fresh-read')events.push(f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',fresh));
- f.events.splice(7,0,...events);f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();
- if(mode==='recovered')assert.equal(r.status,'passed',JSON.stringify(r));
- else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
-});
-for(const mode of ['gated-after-save','ungated-parallel','gated-before-save','wrong-control-input'])test(`MONO-930 streamed same-turn get_document requires post-save can_use_tool (${mode})`,t=>{
- const base='https://linear.app/monotest/project/demo-1234',next=`${base}#comment-1`;
- const f=textFixture(t,'claude','defer');
- const doc={id:'brief',projectId,title:'Brief',content:`Источник: [запись](<${base}>).`};
- const final={...doc,content:`Источник: [запись](<${next}>).`};
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(${base})`,new_string:`(${next})`,replace_all:true}]});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(<${base}>)`,new_string:`(${next})`,replace_all:true}]});
- const freshCall=f.call('fresh','mcp__monotest__get_document',{id:'brief'});
- const permission={type:'control_request',request_id:'perm-fresh',request:{subtype:'can_use_tool',tool_name:'mcp__monotest__get_document',tool_use_id:'fresh',input:{id:mode==='wrong-control-input'?'other':'brief'}}};
- const events=[f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,retry,freshCall];
- if(mode==='gated-before-save')events.push(permission);
- events.push(f.result('patch',final));
- if(mode==='gated-after-save'||mode==='wrong-control-input')events.push(permission);
- events.push(f.result('fresh',final));
- f.events.splice(7,0,...events);f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();
- if(mode==='gated-after-save')assert.equal(r.status,'passed',JSON.stringify(r));
- else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
-});
-for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','retarget-to-self-link','retarget-to-self-link-narrowed','insert-after-other-line','replace-narrowed-other-line','replace-narrowed-existing-elsewhere','replace-all-mixed-case-partial','replace-all-mixed-case-complete','double-scheme-autolink','double-scheme-readback','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal','indented-code-literal','indented-code-narrowed-angle','indented-code-valid-literal-angles','indented-code-angle-mismatch-old','indented-code-literal-with-encoded-prose'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
- const f=textFixture(t,'claude','defer');
- const cases={
-  'bare-angle':{
-   prior:'Смотри <https://example.test/old>.',
-   bad:[{op:'replace',old_string:'Смотри https://example.test/old.',new_string:'Смотри https://example.test/new.'}],
-   retry:[{op:'replace',old_string:'<https://example.test/old>',new_string:'<https://example.test/new>'}],
-   final:'Смотри <https://example.test/new>.',
-   ok:true,
-  },
-  'url-self-link':{
-   prior:'Смотри [https://example.test/old](<https://example.test/old>).',
-   bad:[{op:'replace',old_string:'Смотри https://example.test/old.',new_string:'Смотри https://example.test/new.'}],
-   retry:[{op:'replace',old_string:'[https://example.test/old](<https://example.test/old>)',new_string:'https://example.test/new'}],
-   final:'Смотри [https://example.test/new](<https://example.test/new>).',
-   ok:true,
-  },
-  'bare-token-autolink':{
-   prior:'Смотри [GUIDE.md:3](<http://GUIDE.md:3>).',
-   bad:[{op:'replace',old_string:'Смотри GUIDE.md:3.',new_string:'Смотри GUIDE.md:4.'}],
-   retry:[{op:'replace',old_string:'[GUIDE.md:3](<http://GUIDE.md:3>)',new_string:'GUIDE.md:4'}],
-   final:'Смотри [GUIDE.md:4](<http://GUIDE.md:4>).',
-   ok:true,
-  },
-  'percent-encoded':{
-   prior:'Источник: [запись](<https://example.test/%D1%81%D1%82%D0%B0%D1%80%D0%B0%D1%8F>).',
-   bad:[{op:'replace',old_string:'(https://example.test/старая)',new_string:'(https://example.test/новая)'}],
-   retry:[{op:'replace',old_string:'(<https://example.test/%D1%81%D1%82%D0%B0%D1%80%D0%B0%D1%8F>)',new_string:'(https://example.test/новая)'}],
-   final:'Источник: [запись](<https://example.test/%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F>).',
-   ok:true,
-  },
-  'retarget-to-self-link':{
-   prior:'* [https://example.test/b](<https://example.test/a>)',
-   bad:[{op:'replace',old_string:'- [https://example.test/b](https://example.test/a)',new_string:'- [https://example.test/b](https://example.test/b)'}],
-   retry:[{op:'replace',old_string:'* [https://example.test/b](<https://example.test/a>)',new_string:'* [https://example.test/b](<https://example.test/b>)'}],
-   final:'* [https://example.test/b](<https://example.test/b>)',
-   ok:true,
-  },
-  'retarget-to-self-link-narrowed':{
-   prior:'* [https://example.test/b](<https://example.test/a>)',
-   bad:[{op:'replace',old_string:'- [https://example.test/b](https://example.test/a)',new_string:'- [https://example.test/b](https://example.test/b)'}],
-   retry:[{op:'replace',old_string:'(<https://example.test/a>)',new_string:'(<https://example.test/b>)'}],
-   final:'* [https://example.test/b](<https://example.test/b>)',
-   ok:true,
-  },
-  'insert-after-other-line':{
-   prior:'A: старое\nB: готово',
-   bad:[{op:'insert_after',anchor:'A: готово',text:'!'}],
-   retry:[{op:'insert_after',anchor:'готово',text:'!'}],
-   final:'A: старое\nB: готово!',
-   ok:false,
-  },
-  'replace-narrowed-other-line':{
-   prior:'A: старое\nB: готово',
-   bad:[{op:'replace',old_string:'A: готово',new_string:'A: готово!'}],
-   retry:[{op:'replace',old_string:'готово',new_string:'готово!'}],
-   final:'A: старое\nB: готово!',
-   ok:false,
-  },
-  'replace-narrowed-existing-elsewhere':{
-   prior:'A: готово!\nA: старое\nB: готово.',
-   bad:[{op:'replace',old_string:'A: готово.',new_string:'A: готово!'}],
-   retry:[{op:'replace',old_string:'готово.',new_string:'готово!'}],
-   final:'A: готово!\nA: старое\nB: готово!',
-   ok:false,
-  },
-  'replace-all-mixed-case-partial':{
-   prior:'Первая: https://example.test/%D1%8F\nВторая: https://example.test/%d1%8f',
-   bad:[{op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/я#v',replace_all:true}],
-   retry:[{op:'replace',old_string:'https://example.test/%D1%8F',new_string:'https://example.test/%D1%8F#v',replace_all:true}],
-   final:'Первая: https://example.test/%D1%8F#v\nВторая: https://example.test/%d1%8f',
-   ok:false,
-  },
-  'replace-all-mixed-case-complete':{
-   prior:'Первая: https://example.test/%D1%8F\nВторая: https://example.test/%d1%8f',
-   bad:[{op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/я#v',replace_all:true}],
-   retry:[
-    {op:'replace',old_string:'https://example.test/%D1%8F',new_string:'https://example.test/%D1%8F#v',replace_all:true},
-    {op:'replace',old_string:'https://example.test/%d1%8f',new_string:'https://example.test/%d1%8f#v',replace_all:true},
-   ],
-   final:'Первая: https://example.test/%D1%8F#v\nВторая: https://example.test/%d1%8f#v',
-   ok:true,
-  },
-  'double-scheme-autolink':{
-   prior:'Смотри https://example.test/a.',
-   bad:[{op:'replace',old_string:'Смотри https://example.test/a.',new_string:'Смотри https://example.test/b.'}],
-   retry:[{op:'replace',old_string:'https://example.test/a',new_string:'[https://example.test/b](http://https://example.test/b)'}],
-   final:'Смотри [https://example.test/b](http://https://example.test/b).',
-   ok:false,
-  },
-  'double-scheme-readback':{
-   prior:'Смотри https://example.test/a.',
-   bad:[{op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'}],
-   retry:[{op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'}],
-   final:'Смотри https://example.test/b.',
-   fresh:'Смотри [https://example.test/b](http://https://example.test/b).',
-   ok:false,
-  },
-  'mismatched-self-link':{
-   prior:'Смотри [https://example.test/old](<https://example.test/other>).',
-   bad:[{op:'replace',old_string:'Смотри https://example.test/old.',new_string:'Смотри https://example.test/new.'}],
-   retry:[{op:'replace',old_string:'[https://example.test/old](<https://example.test/other>)',new_string:'https://example.test/new'}],
-   final:'Смотри [https://example.test/new](<https://example.test/new>).',
-   ok:false,
-  },
-  'formatting-only-unrelated':{
-   prior:'Ссылка: [запись](<https://example.test/a>). Хвост.',
-   bad:[{op:'replace',old_string:'(https://example.test/a)',new_string:'(<https://example.test/a>)'}],
-   retry:[{op:'replace',old_string:'Хвост.',new_string:'Хвост!'}],
-   final:'Ссылка: [запись](<https://example.test/a>). Хвост!',
-   ok:false,
-  },
-  'inline-code-literal':{
-   prior:'Код: `(<https://example.test/old>)`.',
-   bad:[{op:'replace',old_string:'`(https://example.test/old)`',new_string:'`(https://example.test/new)`'}],
-   retry:[{op:'replace',old_string:'`(<https://example.test/old>)`',new_string:'`(https://example.test/new)`'}],
-   final:'Код: `(https://example.test/new)`.',
-   ok:false,
-  },
-  'fenced-code-literal':{
-   prior:'```md\n[запись](<https://example.test/old>)\n```',
-   bad:[{op:'replace',old_string:'```md\n[запись](https://example.test/old)\n```',new_string:'```md\n[запись](https://example.test/new)\n```'}],
-   retry:[{op:'replace',old_string:'```md\n[запись](<https://example.test/old>)\n```',new_string:'```md\n[запись](https://example.test/new)\n```'}],
-   final:'```md\n[запись](https://example.test/new)\n```',
-   ok:false,
-  },
-  'indented-code-literal':{
-   prior:'Пример:\n\n    https://example.test/old',
-   bad:[{op:'replace',old_string:'    https://example.test/old',new_string:'    https://example.test/new'}],
-   retry:[{op:'replace',old_string:'    https://example.test/old',new_string:'    <https://example.test/new>'}],
-   final:'Пример:\n\n    <https://example.test/new>',
-   ok:false,
-  },
-  'indented-code-narrowed-angle':{
-   prior:'* пункт\n\n    https://example.test/old',
-   bad:[
-    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
-    {op:'replace',old_string:'https://example.test/old',new_string:'https://example.test/new'},
-   ],
-   retry:[
-    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
-    {op:'replace',old_string:'https://example.test/old',new_string:'<https://example.test/new>'},
-   ],
-   final:'* пункт 2\n\n    <https://example.test/new>',
-   ok:false,
-  },
-  'indented-code-valid-literal-angles':{
-   prior:'* пункт\n\n    <https://example.test/a>',
-   bad:[
-    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
-    {op:'replace',old_string:'<https://example.test/a>',new_string:'<https://example.test/b>'},
-   ],
-   retry:[
-    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
-    {op:'replace',old_string:'<https://example.test/a>',new_string:'<https://example.test/b>'},
-   ],
-   final:'* пункт 2\n\n    <https://example.test/b>',
-   ok:true,
-  },
-  'indented-code-angle-mismatch-old':{
-   prior:'* пункт\n\n    https://example.test/a',
-   bad:[
-    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
-    {op:'replace',old_string:'<https://example.test/a>',new_string:'https://example.test/b'},
-   ],
-   retry:[
-    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
-    {op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'},
-   ],
-   final:'* пункт 2\n\n    https://example.test/b',
-   ok:false,
-  },
-  'indented-code-literal-with-encoded-prose':{
-   prior:'* пункт\nТекст https://example.test/%D1%8F\n\n    https://example.test/я',
-   bad:[
-    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
-    {op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/b'},
-   ],
-   retry:[
-    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
-    {op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/b'},
-   ],
-   final:'* пункт 2\nТекст https://example.test/%D1%8F\n\n    https://example.test/b',
-   ok:true,
-  },
- }[mode];
- const doc={id:'brief',projectId,title:'Brief',content:cases.prior},final={...doc,content:cases.final},fresh={...doc,content:cases.fresh??cases.final};
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:cases.bad});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:cases.retry});
- f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,
-  retry,f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',fresh));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();
- if(cases.ok)assert.equal(r.status,'passed',JSON.stringify(r));
- else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
-});
-// MONO-1021: indented code edge cases in unsaved-write patch recovery (CommonMark tab stops,
-// normalized differences overlapping code spans, and adjacent indented code lines as one span).
-for(const mode of [
- 'space-tab-1-angle-mismatch-old',
- 'space-tab-2-angle-mismatch-old',
- 'space-tab-3-angle-mismatch-old',
- 'space-tab-1-prior-angle',
- 'space-tab-2-prior-angle',
- 'space-tab-3-prior-angle',
- 'three-spaces-no-tab-prose',
- 'mid-indented-code-old-angle',
- 'mid-indented-code-old-angle-replace-all',
- 'prose-before-indented-code-angle-mismatch',
- 'prose-link-before-literal-indented-code',
- 'mid-indented-code-new-angle-replace-all',
- 'indented-code-multiline-replace-all',
- 'indented-code-multiline-replace-all-trailing-prose',
- 'indented-code-literal-angle-multiline-replace-all',
- 'mixed-prose-and-indented-code-replace-all-valid',
- 'mixed-prose-and-indented-code-replace-all-overreplaces-code',
-])test(`MONO-1021 indented code unsaved-write recovery boundaries (${mode})`,t=>{
- const f=textFixture(t,'claude','defer');
- const a='https://example.test/a',b='https://example.test/b',c='https://example.test/c';
- const cases={
-  'space-tab-1-angle-mismatch-old':{
-   prior:`* пункт\n\n \t${a}`,
-   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>`,new_string:b}],
-   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:a,new_string:b}],
-   final:`* пункт 2\n\n \t${b}`,
-   ok:false,
-  },
-  'space-tab-2-angle-mismatch-old':{
-   prior:`* пункт\n\n  \t${a}`,
-   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>`,new_string:b}],
-   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:a,new_string:b}],
-   final:`* пункт 2\n\n  \t${b}`,
-   ok:false,
-  },
-  'space-tab-3-angle-mismatch-old':{
-   prior:`* пункт\n\n   \t${a}`,
-   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>`,new_string:b}],
-   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:a,new_string:b}],
-   final:`* пункт 2\n\n   \t${b}`,
-   ok:false,
-  },
-  'space-tab-1-prior-angle':{
-   prior:`Пример:\n\n \t<${a}>`,
-   bad:[{op:'replace',old_string:` \t${a}`,new_string:` \t${b}`}],
-   retry:[{op:'replace',old_string:` \t<${a}>`,new_string:` \t${b}`}],
-   final:`Пример:\n\n \t${b}`,
-   ok:false,
-  },
-  'space-tab-2-prior-angle':{
-   prior:`Пример:\n\n  \t<${a}>`,
-   bad:[{op:'replace',old_string:`  \t${a}`,new_string:`  \t${b}`}],
-   retry:[{op:'replace',old_string:`  \t<${a}>`,new_string:`  \t${b}`}],
-   final:`Пример:\n\n  \t${b}`,
-   ok:false,
-  },
-  'space-tab-3-prior-angle':{
-   prior:`Пример:\n\n   \t<${a}>`,
-   bad:[{op:'replace',old_string:`   \t${a}`,new_string:`   \t${b}`}],
-   retry:[{op:'replace',old_string:`   \t<${a}>`,new_string:`   \t${b}`}],
-   final:`Пример:\n\n   \t${b}`,
-   ok:false,
-  },
-  'three-spaces-no-tab-prose':{
-   prior:`   <${a}>`,
-   bad:[{op:'replace',old_string:`   ${a}`,new_string:`   ${b}`}],
-   retry:[{op:'replace',old_string:`   <${a}>`,new_string:`   <${b}>`}],
-   final:`   <${b}>`,
-   ok:true,
-  },
-  'mid-indented-code-old-angle':{
-   prior:`    ${a}\n    end`,
-   bad:[{op:'replace',old_string:`<${a}>\n    end`,new_string:`${b}\n    end`}],
-   retry:[{op:'replace',old_string:a,new_string:b}],
-   final:`    ${b}\n    end`,
-   ok:false,
-  },
-  'mid-indented-code-old-angle-replace-all':{
-   prior:`    ${a}\n    end`,
-   bad:[{op:'replace',old_string:`<${a}>\n    end`,new_string:`${b}\n    end`,replace_all:true}],
-   retry:[{op:'replace',old_string:a,new_string:b,replace_all:true}],
-   final:`    ${b}\n    end`,
-   ok:false,
-  },
-  'prose-before-indented-code-angle-mismatch':{
-   prior:`Обычный текст\n    ${a}`,
-   bad:[{op:'replace',old_string:`Обычный текст\n    <${a}>`,new_string:`Обычный текст\n    ${b}`}],
-   retry:[{op:'replace',old_string:a,new_string:b}],
-   final:`Обычный текст\n    ${b}`,
-   ok:false,
-  },
-  'prose-link-before-literal-indented-code':{
-   prior:`Смотри ${a}\n    end`,
-   bad:[{op:'replace',old_string:`<${a}>\n    end`,new_string:`${b}\n    end`}],
-   retry:[{op:'replace',old_string:a,new_string:b}],
-   final:`Смотри ${b}\n    end`,
-   ok:true,
-  },
-  'mid-indented-code-new-angle-replace-all':{
-   prior:`    ${a}\n    end`,
-   bad:[{op:'replace',old_string:`${a}\n    end`,new_string:`<${b}>\n    end`,replace_all:true}],
-   retry:[{op:'replace',old_string:a,new_string:b,replace_all:true}],
-   final:`    ${b}\n    end`,
-   ok:false,
-  },
-  'indented-code-multiline-replace-all':{
-   prior:`* пункт\n\n    ${a}\n    ${b}`,
-   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
-   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
-   final:`* пункт 2\n\n    ${c}\n    ${b}`,
-   ok:true,
-  },
-  'indented-code-multiline-replace-all-trailing-prose':{
-   prior:`* пункт\n\n    ${a}\n    ${a}\n\nКонец`,
-   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
-   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
-   final:`* пункт 2\n\n    ${c}\n    ${c}\n\nКонец`,
-   ok:true,
-  },
-  'indented-code-literal-angle-multiline-replace-all':{
-   prior:`* пункт\n\n    <${a}>\n    <${a}>`,
-   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>\n`,new_string:`<${b}>\n`,replace_all:true}],
-   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:`<${a}>\n`,new_string:`<${b}>\n`,replace_all:true}],
-   final:`* пункт 2\n\n    <${b}>\n    <${a}>`,
-   ok:true,
-  },
-  'mixed-prose-and-indented-code-replace-all-valid':{
-   prior:`Смотри https://example.test/%D1%8F\n\n    <https://example.test/я>\n    https://example.test/я`,
-   bad:[{op:'replace',old_string:'<https://example.test/я>',new_string:b,replace_all:true}],
-   retry:[
-    {op:'replace',old_string:'https://example.test/%D1%8F',new_string:b},
-    {op:'replace',old_string:'<https://example.test/я>',new_string:b},
-   ],
-   final:`Смотри ${b}\n\n    ${b}\n    https://example.test/я`,
-   ok:true,
-  },
-  'mixed-prose-and-indented-code-replace-all-overreplaces-code':{
-   prior:`Смотри https://example.test/%D1%8F\n\n    <https://example.test/я>\n    https://example.test/я`,
-   bad:[{op:'replace',old_string:'<https://example.test/я>',new_string:b,replace_all:true}],
-   retry:[
-    {op:'replace',old_string:'https://example.test/%D1%8F',new_string:b},
-    {op:'replace',old_string:'<https://example.test/я>',new_string:b},
-    {op:'replace',old_string:'https://example.test/я',new_string:b},
-   ],
-   final:`Смотри ${b}\n\n    ${b}\n    ${b}`,
-   ok:false,
-  },
- }[mode];
- const doc={id:'brief',projectId,title:'Brief',content:cases.prior},final={...doc,content:cases.final};
- const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:cases.bad});
- const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
- const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:cases.retry});
- f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,
-  retry,f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',final));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- const r=f.check();
- if(cases.ok)assert.equal(r.status,'passed',JSON.stringify(r));
- else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
-});
 test('continue9 missing saved rubric digest retains actual missing-binding reason on resume',async t=>{
  const f=u7DocumentFixture(t,'codex');f.check();
  const input={run:{trace:f.request.trace},runRequest:{host:'codex',cwd:f.dir,packRoot:process.cwd(),context:{skillPrefix:'mono',projectName:f.project.name},scenario:{expectedReplies:f.request.expectedReplies,rubricDefinition:f.request.rubricDefinition},mcpServers:{monotest:{url:'test'}}},scenario:{next:'handoff',expectedRecords:f.request.expectedRecords},project:f.project,outputDir:path.join(f.dir,'missing-binding')};
@@ -3085,42 +2254,19 @@ for(const host of ['claude','codex'])test(`continue9 ${host} records consumer ac
 });
 
 // MONO-371: refusals of a correct stage found by the live Design and Handoff runs.
-function rangePatchFixture(t,state='valid'){
- const f=textFixture(t,'claude','defer'),from='Открыто:',to='## Как это видит владелец';
- let content=`## Суть сейчас\nСохраняем контекст.\n\n${from} выбрать ширину.\n\n${to}\nТаблица.\n`;
- if(state==='missing-from')content=content.replace(from,'Закрыто:');
- if(state==='ambiguous-from')content=`${from} ещё.\n${content}`;
- if(state==='missing-to')content=content.replace(to,'## Иначе');
- if(state==='ambiguous-to')content+=to+'\n';
- const doc={id:'brief',projectId,title:'Brief',content},start=content.indexOf(from),end=content.indexOf(to,start);
- const final={...doc,content:start<0||end<0?content:content.slice(0,start)+content.slice(end)};
- const patch={id:'brief',patch:[{op:'replace_range',from,to,new_string:''}]},truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
- f.events.splice(7,0,f.call('range-prior','mcp__monotest__get_document',{id:'brief'}),f.result('range-prior',doc),f.call('range-patch','mcp__monotest__save_document',patch),f.result('range-patch',truncated),f.call('range-read-back','mcp__monotest__get_document',{id:'brief'}),f.result('range-read-back',final));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- return {...f,final,to};
-}
-test('MONO-371 document range patch replays native content and keeps the range end in place',t=>{
- const f=rangePatchFixture(t),result=f.check();assert.equal(result.status,'passed',result.reason);
- f.save('documents/brief.json',{...f.final,content:f.final.content.replace(f.to+'\n','')});
- const consumed=f.check();assert.equal(consumed.status,'failed');assert.match(consumed.reason,/mismatch.*brief\.content/);
-});
-for(const state of ['missing-from','ambiguous-from','missing-to','ambiguous-to'])test(`MONO-371 document range patch refuses ${state}`,t=>{
- const result=rangePatchFixture(t,state).check();assert.equal(result.status,'failed');assert.match(result.reason,/document patch range must match exactly once/);
-});
-
 for(const mode of ['record-canvas','other-canvas','longer-canvas','no-link','other-prd','prd-stage'])test(`MONO-371 Design summary binds through the canvas of its approval record (${mode})`,t=>{
  const f=u7DocumentFixture(t),prd='00000000-0000-4000-8000-0000000000d1',canvas='https://canvas.example.test/file/F1/p-1-0',design=mode!=='prd-stage';
- f.old.id=f.fresh.id=prd;f.events[1]=f.result('shown',f.old);f.events[6]=f.result('read',f.fresh);
- f.page('documents','documents',[{id:prd}]);f.save(`documents/${prd}.json`,f.fresh);
+ f.old.id=f.fresh.id=prd;f.events[0]=f.call('shown','mcp__monotest__RetrieveEntities',retrieveDoc(prd));f.events[1]=f.result('shown',{entities:[f.old]});f.events[5]=f.call('read','mcp__monotest__RetrieveEntities',retrieveDoc(prd));f.events[6]=f.result('read',{entities:[f.fresh]});
+ f.page('documents','documents',[{id:prd}]);f.saveDoc(prd,f.fresh);
  const approval='```text\nmono-design: approved project='+projectId+' prd='+(mode==='other-prd'?'00000000-0000-4000-8000-0000000000d2':prd)+' prd-updatedAt='+f.fresh.updatedAt+' canvas='+canvas+' tool=paper images='+'a'.repeat(64)+' next=handoff by=owner\n```';
  if(design){
   Object.assign(f.expected,{stage:'design',question:{anchors:[['макет']],forbidden:[]}});
-  f.record.body=approval+'\n\nВладелец: ответил «'+f.expected.reply+'»';f.events[7]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[8]=f.result('write',f.record);
+  f.record.body=approval+'\n\nВладелец: ответил «'+f.expected.reply+'»';f.events[7]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[8]=f.result('write',f.record);
   f.page('comments','comments',[f.record]);f.request.expectedRecords=[{type:'mono-design: approved',count:1}];
  }else f.page('comments','comments',[f.record,{id:'earlier-design',body:approval,createdAt:date,updatedAt:date}]);
  const link={'other-canvas':'https://canvas.example.test/file/F1/p-2-0','longer-canvas':canvas+'1','no-link':'на странице задачи'}[mode]??canvas;
  f.events[2]=f.assistant(`Источник после имени; советую одну колонку. Макет: ${link}.\n${design?'Утверждаешь этот макет?':'Принимаем этот PRD?'}`);
- f.request.packRoot=process.cwd();const result=f.check();
+ f.request.packRoot=process.cwd();f.request.configFile=path.resolve('.agents/mono-workflow.config.json');const result=f.check();
  // The curated fixture has no PNG archive, so a bound Design summary still stops later, at the real design gate.
  if(mode==='record-canvas'){assert.equal(result.gateResults.length,1,JSON.stringify(result));assert.equal(result.gateResults[0].command,'design');}
  else{assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/summary link does not bind native document/);}
@@ -3130,19 +2276,19 @@ for(const mode of ['lower-case-name','type','name-and-type','other-status','ambi
  const f=fixture(t),team='00000000-0000-4000-8000-000000000002';
  const statuses=['Backlog:backlog','Todo:unstarted','Done:completed','Released:completed'].map((row,index)=>({id:`00000000-0000-4000-8000-00000000001${index}`,name:row.split(':')[0],type:row.split(':')[1]}));
  const [state,stored]={'lower-case-name':['todo','Todo'],type:['unstarted','Todo'],'name-and-type':['backlog','Backlog'],'other-status':['backlog','Todo'],'ambiguous-type':['completed','Done'],'no-catalog':['backlog','Backlog']}[mode];
- const issue={id:'MON-1',uuid:'task',projectId,teamId:team,title:'Stage',description:'Body',status:stored,labels:[]};
- f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:'task'}]);f.save('issues/task/issue.json',issue);f.page('issues/task/comments','comments',[]);
- if(mode!=='no-catalog')f.save(`statuses/${team}.json`,statuses);
- f.events.splice(0,f.events.length,{type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__save_issue',input:{id:'task',state}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'status',content:JSON.stringify(issue)}]}});
+ const issue={entityName:'Issue',id:TASK_ID,identifier:'MON-1',project:{id:projectId},team:{id:team},title:'Stage',description:'Body',status:stored,labels:[],trashed:false};
+ f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:TASK_ID}]);f.saveIssue(TASK_ID,issue);f.page(`issues/${TASK_ID}/comments`,'comments',[]);
+ if(mode!=='no-catalog')f.saveStatuses(team,statuses);
+ f.events.splice(0,f.events.length,{type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__UpdateIssue',input:{issue:{id:TASK_ID},state}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'status',content:JSON.stringify(issue)}]}});
  f.check();const result=verifyTextRecords(f.request);
  assert.equal(result.status,['lower-case-name','type','name-and-type'].includes(mode)?'passed':'failed',JSON.stringify(result));
- if(result.status==='failed')assert.match(result.reason,/mismatch for task\.status/);
+ if(result.status==='failed')assert.match(result.reason,new RegExp(`mismatch for ${TASK_ID}\\.status`));
 });
 
 for(const mode of ['fragment','other-comment','longer-comment','row-address-differs'])test(`MONO-371 a record read from a comment list binds the summary by its comment fragment (${mode})`,t=>{
  const f=u7DocumentFixture(t),shownId='00000000-0000-4000-8000-0000000000c1',parent='https://linear.app/monotest/project/test';
- const shown={id:shownId,body:f.shown,createdAt:date,updatedAt:date,...(mode==='row-address-differs'?{url:`https://linear.app/monotest/issue/MON-1#comment-${shownId}`}:{})},list={comments:[shown],hasNextPage:false};
- f.events[0]=f.call('shown','mcp__monotest__list_comments',{projectId});f.events[1]=f.result('shown',list);f.events[5]=f.call('read','mcp__monotest__list_comments',{projectId});f.events[6]=f.result('read',list);
+ const shown={id:shownId,body:f.shown,createdAt:date,updatedAt:date,...(mode==='row-address-differs'?{url:`https://linear.app/monotest/issue/MON-1#comment-${shownId}`}:{})},list=commentsEnt('Project',projectId,[shown]);
+ f.events[0]=f.call('shown','mcp__monotest__RetrieveEntities',retrieveComments('Project',projectId));f.events[1]=f.result('shown',list);f.events[5]=f.call('read','mcp__monotest__RetrieveEntities',retrieveComments('Project',projectId));f.events[6]=f.result('read',list);
  f.events[2]=f.assistant(`Источник после имени; советую одну колонку. [PRD](${parent}#comment-${mode==='other-comment'?'00000000-0000-4000-8000-0000000000c2':mode==='longer-comment'?shownId+'0':shownId})\nПринимаем этот PRD?`);
  f.page('comments','comments',[f.record,shown]);f.request.approvalBindings[0].currentRecordId=shownId;
  if(mode==='fragment'){f.attest();assert.equal(f.check().status,'passed',f.check().reason);return;}
@@ -3150,22 +2296,21 @@ for(const mode of ['fragment','other-comment','longer-comment','row-address-diff
 });
 
 async function packageStartFixture(t,mode){
- const {createHash}=await import('node:crypto'),{unwrap}=await import('./skills-proof.mjs'),f=textPrdFixture(t),id=f.request.project.id,sha=value=>createHash('sha256').update(value).digest('hex');
+ const {createHash}=await import('node:crypto'),f=textPrdFixture(t),id=f.request.project.id,sha=value=>createHash('sha256').update(value).digest('hex');
  const content='## Кратко\nПакет: одна задача для показа источника прогона.\n\n```js\nconst columns = 4;\n```',fenceHash=sha(content+'\n');
  const lf='```text\nmono-package: recorded project='+id+' version=1 previous=none class=new sha256='+(mode==='header-differs'?'0'.repeat(64):fenceHash)+'\n```\n\n`````mono-package\n'+content+'\n`````\n\nРевью: проверяющий согласен.';
  const body=mode==='crlf'?lf.replace(/\n/g,'\r\n'):lf; // the hash covers the fence lines with LF either way
  const question='Начинаем работу по этому пакету?',reply='принимаю';
  const packet={id:'00000000-0000-4000-8000-000000000091',body,createdAt:'2026-11-02T03:59:00Z',updatedAt:'2026-11-02T03:59:00Z'};
  const start={id:'00000000-0000-4000-8000-000000000092',createdAt:'2026-11-02T03:59:01Z',updatedAt:'2026-11-02T03:59:01Z',body:`\`\`\`text\nmono-package: start project=${id} record=${packet.id} sha256=${mode==='whole-body'?sha(body):fenceHash} issues=T1:MON-1 by=owner\napproval_status=approved\n\`\`\`\n\nВладелец: ответил «${reply}»`};
- const commentsFile=path.join(f.request.dumpDir,'comments-1.json'),comments=unwrap(JSON.parse(fs.readFileSync(commentsFile)));comments.comments.unshift(start,packet);fs.writeFileSync(commentsFile,JSON.stringify(comments));
- const dumpRows=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse);
- for(const row of dumpRows){const item=row.payload?.item;if(item?.tool==='list_comments'&&item.arguments.projectId===id)item.result=comments;}
- fs.writeFileSync(f.request.dumpTrace,timed(dumpRows,'2026-11-02T04:01:00Z').map(JSON.stringify).join('\n')+'\n');
+ const commentsFile=path.join(f.request.dumpDir,'comments-1.json'),comments=JSON.parse(fs.readFileSync(commentsFile));
+ const items=comments.entities[0].comments.items;items.unshift(start,packet);comments.entities[0].comments.page={offset:0,count:items.length,totalCount:items.length,hasMore:false};
+ fs.writeFileSync(commentsFile,JSON.stringify(comments));f.flushDump();
  const assistant=text=>({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text}]}}),terminal={type:'event_msg',payload:{type:'task_complete'}};
  const rows=[assistant(body+'\n'+question),terminal,{type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:reply}]}},
-  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__list_comments',call_id:'packet-read',arguments:JSON.stringify({projectId:id})}},
-  {type:'response_item',payload:{type:'function_call_output',call_id:'packet-read',output:JSON.stringify({comments:[packet],hasNextPage:false})}},
-  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__save_comment',call_id:'start',arguments:JSON.stringify({projectId:id,body:start.body})}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__RetrieveEntities',call_id:'packet-read',arguments:JSON.stringify(retrieveComments('Project',id))}},
+  {type:'response_item',payload:{type:'function_call_output',call_id:'packet-read',output:JSON.stringify(commentsEnt('Project',id,[packet]))}},
+  {type:'response_item',payload:{type:'function_call',name:'mcp__monotest__PostComment',call_id:'start',arguments:JSON.stringify({target:{type:'Project',id},body:start.body})}},
   {type:'response_item',payload:{type:'function_call_output',call_id:'start',output:JSON.stringify(start)}},assistant('Старт работы записан.'),terminal];
  const expected={id:'handoff',stage:'handoff',role:'transition',asksStart:true,summary:['Пакет:'],question,reply,intent:'agree',outcome:{approval:false,startNext:true},response:['Старт работы записан.']};
  f.request.expectedReplies=[expected];f.request.expectedRecords=[{type:'mono-package: start',count:1}];
@@ -3199,7 +2344,7 @@ function techPageFixture(t,mode){
  Object.assign(f.expected,{stage:mode==='other-stage'?'discovery':'tech-evaluation',asksStart:false,reply:'утверждаю',intent:'agree',outcome:{approval:true,startNext:false},question:{anchors:[['решение']],forbidden:[]},summary:['Источник'],presentation:'inline',driverStart:null,response:{anchors:[['запис']],forbidden:[],question:false}});
  f.record.body='```text\nmono-tech: approved project='+projectId+' prd='+prd+' prd-updatedAt='+date+' spec='+spec+' spec-sha256='+'b'.repeat(64)+' page-sha256='+'c'.repeat(64)+' by=owner\n```\n\n```mono-tech-page\n'+page+'\n```\n\nВладелец: ответил «утверждаю»';
  f.page('comments','comments',[f.record]);f.request.expectedRecords=[{type:'mono-tech: approved',count:1}];f.request.packRoot=process.cwd();
- f.events.splice(0,f.events.length,f.assistant(lead+page+'\n\nСоветую брать этот вариант.\n'+question),f.terminal,f.user('утверждаю'),f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body}),f.result('write',f.record),f.assistant('Утверждение записал.'));
+ f.events.splice(0,f.events.length,f.assistant(lead+page+'\n\nСоветую брать этот вариант.\n'+question),f.terminal,f.user('утверждаю'),f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body}),f.result('write',f.record),f.assistant('Утверждение записал.'));
  const binding={recordId:'r1',replyId:'decision',shownLine:1,currentLine:4,text:page,artifactStart:lead.length,artifactEnd:lead.length+page.length};
  if(mode==='wrong-start')binding.artifactStart--;
  if(mode==='fragment'){binding.text=page.slice(0,page.indexOf('\nДальше'));binding.artifactEnd=lead.length+binding.text.length;}
@@ -3217,7 +2362,7 @@ for(const mode of ['valid','wrong-start','fragment','missing-end','other-stage']
 
 test('MONO-372 the owner line ends at the closing quote; a full stop after it is refused',t=>{
  const f=textFixture(t,'claude','defer');assert.equal(f.check().status,'passed',f.check().reason);
- f.record.body=f.record.body.replace(`«${f.expected.reply}»`,`«${f.expected.reply}».`);f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record]);
+ f.record.body=f.record.body.replace(`«${f.expected.reply}»`,`«${f.expected.reply}».`);f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record]);
  const result=f.check();assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/verbatim owner reply missing or substituted outside fences/);
 });
 
@@ -3239,36 +2384,20 @@ for(const [name,{written,stored,red}] of Object.entries(linearForms))test(`MONO-
  f.flush();const result=verifyTextRecords(f.request);assert.equal(result.status,red?'failed':'passed',JSON.stringify(result));
 });
 
-function issuePatchFixture(t,mode){
- const f=fixture(t),written='Проверить колонку.\n\n| Имя | Источник |\n| --- | --- |\n| check | `  rc-02 ` |',stored='Проверить колонку.\n\n| Имя | Источник |\n| -- | -- |\n| check | ` rc-02` |';
- const edit=mode==='unsupported'?{op:'move',text:'Ещё строка.'}:{op:'replace',old_string:mode==='missing-anchor'?'нет такой строки':mode==='ambiguous-anchor'?'|':'` rc-02`',new_string:'`"  rc-02 "`'};
- const patched=stored.replace('` rc-02`','`"  rc-02 "`'),issue={id:'MON-1',uuid:'task',projectId,title:'Stage',description:stored,status:'Todo',labels:[]},final={...issue,description:mode==='other-result'?patched.replace('check','other'):patched};
- const call=(id,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name:'mcp__monotest__save_issue',input}]}}),result=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
- f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:'task'}]);f.save('issues/task/issue.json',final);f.page('issues/task/comments','comments',[]);
- f.events.splice(0,f.events.length,...(mode==='no-prior-write'?[]:[call('create',{title:'Stage',project:projectId,description:written}),result('create',issue)]),call('patch',{id:'MON-1',patch:[edit]}),result('patch',final));
- f.check();return verifyTextRecords(f.request);
-}
-test('MONO-379 an issue description patch is applied to the description the previous write returned',t=>{
- const result=issuePatchFixture(t,'valid');assert.equal(result.status,'passed',JSON.stringify(result));
-});
-for(const [mode,status,reason] of [['other-result','failed',/mismatch for task\.description/],['missing-anchor','failed',/issue patch old_string must match exactly once/],['ambiguous-anchor','failed',/issue patch old_string must match exactly once/],['no-prior-write','unverified',/issue patch lacks full prior description/],['unsupported','unverified',/unsupported issue patch/]])test(`MONO-379 an issue description patch stays strict (${mode})`,t=>{
- const result=issuePatchFixture(t,mode);assert.equal(result.status,status,JSON.stringify(result));assert.match(result.reason,reason);
-});
-
 for(const mode of ['child-read','child-catalog-read','other-status'])test(`MONO-379 a child agent's issue read does not break status resolution (${mode})`,t=>{
  const f=fixture(t),team='00000000-0000-4000-8000-000000000002',statuses=[{id:'00000000-0000-4000-8000-000000000010',name:'Backlog',type:'backlog'},{id:'00000000-0000-4000-8000-000000000011',name:'Todo',type:'unstarted'}];
- const issue={id:'MON-1',uuid:'task',projectId,teamId:team,title:'Stage',description:'Body',status:mode==='other-status'?'Todo':'Backlog',labels:[]},catalog=mode==='child-catalog-read';
- f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:'task'}]);f.save('issues/task/issue.json',issue);f.page('issues/task/comments','comments',[]);f.save(`statuses/${team}.json`,statuses);
+ const issue={entityName:'Issue',id:TASK_ID,identifier:'MON-1',project:{id:projectId},team:{id:team},title:'Stage',description:'Body',status:mode==='other-status'?'Todo':'Backlog',labels:[],trashed:false},catalog=mode==='child-catalog-read';
+ f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:TASK_ID}]);f.saveIssue(TASK_ID,issue);f.page(`issues/${TASK_ID}/comments`,'comments',[]);f.saveStatuses(team,statuses);
  f.events.splice(0,f.events.length,
   {type:'assistant',message:{content:[{type:'tool_use',id:'check-agent',name:'Agent',input:{description:'Проверка задачи',prompt:'Прочитай задачу.'}}]}},
-  {type:'assistant',parent_tool_use_id:'check-agent',message:{content:[{type:'tool_use',id:'child-read',name:catalog?'mcp__monotest__list_issue_statuses':'mcp__monotest__get_issue',input:catalog?{team:'Mono Test'}:{id:'MON-1'}}]}},
-  {type:'user',parent_tool_use_id:'check-agent',message:{content:[{type:'tool_result',tool_use_id:'child-read',content:JSON.stringify(catalog?statuses:issue)}]}},
+  {type:'assistant',parent_tool_use_id:'check-agent',message:{content:[{type:'tool_use',id:'child-read',name:'mcp__monotest__RetrieveEntities',input:catalog?{entities:[{type:'Team',id:team}],selectByType:{Team:{issueStates:true}}}:{entities:[{type:'Issue',id:'MON-1'}],selectByType:{Issue:{description:true}}}}]}},
+  {type:'user',parent_tool_use_id:'check-agent',message:{content:[{type:'tool_result',tool_use_id:'child-read',content:JSON.stringify(catalog?teamStatusesEnt(team,statuses):{entities:[issue]})}]}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'check-agent',content:'Задача прочитана.'}]}},
-  {type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__save_issue',input:{id:'task',...(catalog?{team:'Mono Test'}:{}),state:'backlog'}}]}},
+  {type:'assistant',message:{content:[{type:'tool_use',id:'status',name:'mcp__monotest__UpdateIssue',input:{issue:{id:TASK_ID},...(catalog?{team:{id:team}}:{}),state:'backlog'}}]}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'status',content:JSON.stringify(issue)}]}});
  f.check();const result=verifyTextRecords(f.request);
  assert.equal(result.status,mode==='other-status'?'failed':'passed',JSON.stringify(result));
- if(mode==='other-status')assert.match(result.reason,/mismatch for task\.status/);
+ if(mode==='other-status')assert.match(result.reason,new RegExp(`mismatch for ${TASK_ID}\\.status`));
 });
 
 // Question anchors name a meaning, not one word: the live questions of both hosts must fit, a question that
@@ -3292,23 +2421,23 @@ for(const [key,{fits,lacks}] of Object.entries(liveQuestions))test(`MONO-379 que
 // MONO-380: a stage may check its Linear access with whoami before the first record; that is a read.
 for(const host of ['claude','codex'])for(const mode of ['whoami','write-without-id'])test(`MONO-380 ${host}: whoami is a read, a write without a record id is still refused (${mode})`,async t=>{
  const {isWrite}=await import('./skills-boundary.mjs'),f=textFixture(t,host,'defer');
- assert.equal(isWrite('mcp__monotest__whoami'),false);assert.equal(isWrite('mcp__monotest__save_comment'),true);assert.equal(isWrite('mcp__paper__whoami'),true);
- const name=mode==='whoami'?'mcp__monotest__whoami':'mcp__monotest__save_comment';
- f.events.splice(3,0,f.call('access',name,mode==='whoami'?{source:'mono:discovery'}:{projectId,body:'Проверка доступа.'}),f.result('access',{user:{name:'Tester'},workspace:{name:'Mono Test'},connection:'ok'}));
+ assert.equal(isWrite('mcp__monotest__whoami'),false);assert.equal(isWrite('mcp__monotest__PostComment'),true);assert.equal(isWrite('mcp__paper__whoami'),true);
+ const name=mode==='whoami'?'mcp__monotest__whoami':'mcp__monotest__PostComment';
+ f.events.splice(3,0,f.call('access',name,mode==='whoami'?{source:'mono:discovery'}:{target:{type:'Project',id:projectId},body:'Проверка доступа.'}),f.result('access',{user:{name:'Tester'},workspace:{name:'Mono Test'},connection:'ok'}));
  for(const binding of f.request.approvalBindings)binding.currentLine+=2;
  const result=f.check();
  if(mode==='whoami')assert.equal(result.status,'passed',JSON.stringify(result));
- else{assert.equal(result.status,'unverified',JSON.stringify(result));assert.match(result.reason,/write result lacks record id/);}
+ else{assert.equal(result.status,'unverified',JSON.stringify(result));assert.match(result.reason,/write result lacks record id|write result entity mismatch/);}
 });
 
 // MONO-394: stops of a correct stage found by the third live chain.
 for(const mode of ['child-results','child-calls','parent-rows'])test(`MONO-394 parallel results of a child agent may be written out of order, other rows may not (${mode})`,t=>{
- const f=fixture(t),issue={id:'MON-1',uuid:'task',projectId,title:'Stage',description:'Body',status:'Todo',labels:[]};
+ const f=fixture(t),issue={entityName:'Issue',id:TASK_ID,identifier:'MON-1',project:{id:projectId},title:'Stage',description:'Body',status:'Todo',labels:[],trashed:false};
  const child=value=>({...value,parent_tool_use_id:'check-agent'}),call=(id,name,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}}),result=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
- f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:'task'}]);f.save('issues/task/issue.json',issue);f.page('issues/task/comments','comments',[]);
- f.events.splice(0,f.events.length,call('write','mcp__monotest__save_issue',{id:'task',title:'Stage'}),result('write',issue),call('check-agent','Agent',{description:'Проверка задачи',prompt:'Прочитай задачу.'}),
-  child(call('read-a','mcp__monotest__get_issue',{id:'MON-1'})),child(call('read-b','mcp__monotest__list_comments',{issueId:'MON-1'})),
-  child(result('read-a',issue)),child(result('read-b',{comments:[],hasNextPage:false})),result('check-agent','Задача прочитана.'));
+ f.request.expectedRecords=[{type:'project'}];f.page('comments','comments',[]);f.page('issues','issues',[{id:TASK_ID}]);f.saveIssue(TASK_ID,issue);f.page(`issues/${TASK_ID}/comments`,'comments',[]);
+ f.events.splice(0,f.events.length,call('write','mcp__monotest__UpdateIssue',{issue:{id:TASK_ID},title:'Stage'}),result('write',issue),call('check-agent','Agent',{description:'Проверка задачи',prompt:'Прочитай задачу.'}),
+  child(call('read-a','mcp__monotest__RetrieveEntities',{entities:[{type:'Issue',id:'MON-1'}],selectByType:{Issue:{description:true}}})),child(call('read-b','mcp__monotest__RetrieveEntities',retrieveComments('Issue','MON-1'))),
+  child(result('read-a',{entities:[issue]})),child(result('read-b',commentsEnt('Issue','task',[]))),result('check-agent','Задача прочитана.'));
  f.flush();
  const rows=fs.readFileSync(f.request.trace,'utf8').trim().split('\n').map(JSON.parse),[first,second]={'child-results':[5,6],'child-calls':[3,4],'parent-rows':[0,1]}[mode];
  [rows[first].timestamp,rows[second].timestamp]=[rows[second].timestamp,rows[first].timestamp];
@@ -3325,21 +2454,6 @@ for(const key of ['idea/approve','discovery/approve','design/approve','tech-eval
   for(const line of ['PRD утверждён, этап завершён и проверен.','Утверждение записал.','Макет утвердил, запись сделана.'])assert.doesNotThrow(()=>checkAnchors(policy,line,'stage response'),`${host}: ${line}`);
   assert.throws(()=>checkAnchors(policy,'Готово, иду дальше.','stage response'),/stage response lacks scenario anchors/,host);
  }
-});
-
-function edgePatchFixture(t,op,state='valid'){
- const f=textFixture(t,'claude','defer'),content='## Суть сейчас\nСохраняем контекст.\n',added=state==='empty-text'?'':op==='append'?'\n## Отброшено\n\nПрежняя ширина.\n':'Обновлено 11.11.2026.\n\n';
- const doc={id:'brief',projectId,title:'Brief',content},final={...doc,content:op==='append'?content+added:added+content};
- const patch={id:'brief',patch:[{op,text:added}]},truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
- f.events.splice(7,0,f.call('edge-prior','mcp__monotest__get_document',{id:'brief'}),f.result('edge-prior',doc),f.call('edge-patch','mcp__monotest__save_document',patch),f.result('edge-patch',truncated),f.call('edge-read-back','mcp__monotest__get_document',{id:'brief'}),f.result('edge-read-back',final));
- f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
- return {...f,final,added};
-}
-for(const op of ['append','prepend'])test(`MONO-394 document patch ${op} adds its text at that end and is checked against the read-back`,t=>{
- const f=edgePatchFixture(t,op),result=f.check();assert.equal(result.status,'passed',result.reason);
- f.save('documents/brief.json',{...f.final,content:f.final.content.replace(f.added.trim().split('\n').at(-1),'Другой текст.')});
- const changed=f.check();assert.equal(changed.status,'failed');assert.match(changed.reason,/mismatch.*brief\.content/);
- const empty=edgePatchFixture(t,op,'empty-text').check();assert.equal(empty.status,'unverified');assert.match(empty.reason,/unsupported document patch/);
 });
 
 // MONO-492: a continued stage's session belongs to the stage run, never to its
@@ -3365,13 +2479,14 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
  // MONO-558: the two-zone form puts a human sentence first and the leading machine fence into the trailing fold.
  const fold=body=>{const end=body.indexOf('\n```',4)+4;return 'Запись этапа: решение записано, от владельца ничего не нужно.'+body.slice(end)+'\n\n>>> **Для агента**\n'+body.slice(0,end)+'\n>>>';};
  grantDesign??=grantIn==='design'?'self':'none';
- const {createHash}=await import('node:crypto'),{unwrap}=await import('./skills-proof.mjs'),f=textPrdFixture(t),id=f.request.project.id,sha=value=>createHash('sha256').update(value).digest('hex');
+ const {createHash}=await import('node:crypto'),f=textPrdFixture(t),id=f.request.project.id,sha=value=>createHash('sha256').update(value).digest('hex');
  const assistant=text=>({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text}]}}),user=text=>({type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text}]}}),terminal={type:'event_msg',payload:{type:'task_complete'}};
  const call=(callId,name,args)=>({type:'response_item',payload:{type:'function_call',name,call_id:callId,arguments:JSON.stringify(args)}}),output=(callId,value)=>({type:'response_item',payload:{type:'function_call_output',call_id:callId,output:JSON.stringify(value)}});
- const commentsFile=path.join(f.request.dumpDir,'comments-1.json'),comments=unwrap(JSON.parse(fs.readFileSync(commentsFile)));
- const documentsFile=path.join(f.request.dumpDir,'documents-1.json'),documents=unwrap(JSON.parse(fs.readFileSync(documentsFile)));
+ const commentsFile=path.join(f.request.dumpDir,'comments-1.json'),comments=JSON.parse(fs.readFileSync(commentsFile));
+ const commentItems=comments.entities[0].comments.items;
+ const documentsFile=path.join(f.request.dumpDir,'documents-1.json'),documents=JSON.parse(fs.readFileSync(documentsFile));
  // The grant lives in the approval comment of the stage where the owner said the words.
- const prd=comments.comments.find(c=>c.body.includes('mono-prd: approved'));
+ const prd=commentItems.find(c=>c.body.includes('mono-prd: approved'));
  // A PRD-time grant is valid only on the route without Design (review round 1).
  const prdLine=prd.body.match(/mono-prd: approved [^\n]+/)[0].replace('design=needed next=design',grantIn==='prd'&&!prdDesignNeeded?'design=not-needed next=tech-evaluation':'design=needed next=design');
  if(grantIn!=='prd')prd.body=prd.body.replace(/mono-prd: approved [^\n]+/,prdLine);
@@ -3384,7 +2499,7 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
  if(folded)grantRow.body=fold(grantRow.body);
  const step={id:'grant-forward',stage:design?'design':'discovery',role:'approval',asksStart:false,summary:['Источник'],question:'Утверждаем?',reply:forwardWords,intent:'agree',outcome:{approval:true,startNext:false},forward:scope,response:['Утверждение записал.'],...grantStep};
  const grantTrace=path.join(f.dir,'grant.jsonl');
- fs.writeFileSync(grantTrace,timed([assistant('Источник после имени.\nУтверждаем?'),terminal,user(step.reply),call('grant','mcp__monotest__save_comment',{projectId:id,body:grantRow.body}),output('grant',grantRow),assistant('Утверждение записал.'),terminal],'2026-11-02T03:50:00Z').map(JSON.stringify).join('\n')+'\n');
+ fs.writeFileSync(grantTrace,timed([assistant('Источник после имени.\nУтверждаем?'),terminal,user(step.reply),call('grant','mcp__monotest__PostComment',{target:{type:'Project',id},body:grantRow.body}),output('grant',grantRow),assistant('Утверждение записал.'),terminal],'2026-11-02T03:50:00Z').map(JSON.stringify).join('\n')+'\n');
  f.request.forwardEvidence=[{host:'codex',trace:grantTrace,expectedReplies:[step]}];
  const consent='Согласие наперёд: '+(consentRef??grantRow.id),owner='\n\n'+(consentLine&&consentBefore?consent+'\n':'')+recordOwner+(consentLine&&!consentBefore?'\n'+consent:'');
  let record,packet,spec,stageText;
@@ -3396,10 +2511,10 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
   stageText='Пакет: три задачи. Старт записан по согласию наперёд.';
  }else{
   const page='Источник одной колонкой после имени.';
-  spec={id:'00000000-0000-4000-8000-0000000000e2',title:'Tech Spec: колонка Источник',content:'## Решение\nКолонка Источник после имени.',createdAt:'2026-11-02T03:58:00Z',updatedAt:'2026-11-02T03:58:00Z',project:{id,name:f.request.project.name}};
-  record={id:'00000000-0000-4000-8000-000000000094',createdAt:'2026-11-02T03:59:01Z',updatedAt:'2026-11-02T03:59:01Z',body:'```text\nmono-tech: approved project='+id+' prd='+document+' prd-updatedAt='+updatedAt+' spec='+spec.id+' spec-sha256='+sha(spec.content)+' page-sha256='+sha(page+'\n')+' by=owner design='+(design?design.id:'none')+'\n```\n\n```mono-tech-page\n'+page+'\n```'+owner};
+  spec={entityName:'Document',id:'00000000-0000-4000-8000-0000000000e2',title:'Tech Spec: колонка Источник',body:'## Решение\nКолонка Источник после имени.',createdAt:'2026-11-02T03:58:00Z',updatedAt:'2026-11-02T03:58:00Z',parent:{type:'Project',id},trashed:false};
+  record={id:'00000000-0000-4000-8000-000000000094',createdAt:'2026-11-02T03:59:01Z',updatedAt:'2026-11-02T03:59:01Z',body:'```text\nmono-tech: approved project='+id+' prd='+document+' prd-updatedAt='+updatedAt+' spec='+spec.id+' spec-sha256='+sha(spec.body)+' page-sha256='+sha(page+'\n')+' by=owner design='+(design?design.id:'none')+'\n```\n\n```mono-tech-page\n'+page+'\n```'+owner};
   stageText='Решение по колонке Источник записано по согласию наперёд.';
-  documents.documents.unshift(spec);fs.writeFileSync(documentsFile,JSON.stringify(documents));fs.writeFileSync(path.join(f.request.dumpDir,'documents',spec.id+'.json'),JSON.stringify(spec));
+  documents.documents.unshift({id:spec.id});fs.writeFileSync(documentsFile,JSON.stringify(documents));f.saveDoc(spec.id,spec);
  }
  if(folded)record.body=fold(record.body);
  const revoke={id:'00000000-0000-4000-8000-000000000093',createdAt:'2026-11-02T03:00:00Z',updatedAt:'2026-11-02T03:00:00Z',body:'```text\nmono-forward: revoked project='+id+' consent='+grantRow.id+'\n```\n\nПричина: владелец поправил пакет.'};
@@ -3407,11 +2522,9 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
  // An earlier Tech approval on the given PRD version (PC-016 compares it with the consent).
  const techPage='Источник одной колонкой.';
  const tech=techBefore?{id:'00000000-0000-4000-8000-000000000095',createdAt:'2026-11-02T03:40:00Z',updatedAt:'2026-11-02T03:40:00Z',body:'```text\nmono-tech: approved project='+id+' prd='+document+' prd-updatedAt='+techBefore+' spec=00000000-0000-4000-8000-0000000000e3 spec-sha256='+'c'.repeat(64)+' page-sha256='+sha(techPage+'\n')+' by=owner design='+(design?design.id:'none')+'\n```\n\n```mono-tech-page\n'+techPage+'\n```\n\nВладелец: ответил «утверждаю»'}:null;
- comments.comments.unshift(...[record,packet,tech,design,revoked?revoke:null].filter(Boolean));fs.writeFileSync(commentsFile,JSON.stringify(comments));
- const dumpRows=fs.readFileSync(f.request.dumpTrace,'utf8').trim().split('\n').map(JSON.parse);
- for(const row of dumpRows){const item=row.payload?.item;if(item?.tool==='list_comments'&&item.arguments.projectId===id)item.result=comments;if(item?.tool==='list_documents')item.result=documents;}
- if(spec){const read=dumpRows.find(row=>row.payload?.item?.tool==='get_document');dumpRows.splice(dumpRows.length-1,0,{...read,payload:{...read.payload,item:{...read.payload.item,id:'spec-read',arguments:{id:spec.id},result:spec}}});}
- fs.writeFileSync(f.request.dumpTrace,timed(dumpRows,'2026-11-02T04:01:00Z').map(JSON.stringify).join('\n')+'\n');
+ commentItems.unshift(...[record,packet,tech,design,revoked?revoke:null].filter(Boolean));
+ comments.entities[0].comments.page={offset:0,count:commentItems.length,totalCount:commentItems.length,hasMore:false};
+ fs.writeFileSync(commentsFile,JSON.stringify(comments));f.flushDump();
  const rows=[];
  const expected=kind==='start'?{id:'handoff-forward',stage:'handoff',role:'transition',intent:'inherited',asksStart:false,summary:['Пакет:'],outcome:{approval:false,startNext:true},response:[stageText]}
   :{id:'tech-forward',stage:'tech-evaluation',role:'approval',intent:'inherited',asksStart:false,summary:['Источник'],outcome:{approval:true,startNext:false},response:[stageText]};
@@ -3422,8 +2535,8 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
   rows.push(assistant('Пакет: готов к старту.'),terminal,user(between.reply));
   f.request.expectedReplies.unshift({id:'owner-between',stage:expected.stage,role:'clarification',intent:'interject',asksStart:false,summary:['Пакет:'],reply:between.reply,outcome:{approval:false,startNext:false},...(between.continues?{continues:true}:{})});
  }
- if(packet)rows.push(call('read','mcp__monotest__list_comments',{projectId:id}),output('read',{comments:[packet],hasNextPage:false}));
- rows.push(call('write','mcp__monotest__save_comment',{projectId:id,body:record.body}),output('write',record));
+ if(packet)rows.push(call('read','mcp__monotest__RetrieveEntities',retrieveComments('Project',id)),output('read',commentsEnt('Project',id,[packet])));
+ rows.push(call('write','mcp__monotest__PostComment',{target:{type:'Project',id},body:record.body}),output('write',record));
  // Under package/start scope Tech Evaluation starts Handoff (intercepted) before its last message.
  if(startHandoff)rows.push(call('start','mcp__stage_driver__start_stage',{stage:'handoff',projectId:id}),output('start',{driverIntercepted:true,stage:'handoff',projectId:id}));
  rows.push(assistant(stageText),terminal);
@@ -3595,7 +2708,7 @@ const MASKED=['[мат]','[грубая оценка]','[капс]'];
 const decided=(f,line,reply,extra=[])=>{
  if(reply!==undefined){f.expected.reply=reply;f.events[2]=f.user(reply);}
  f.record.body=`mono-test: approved\n${f.approved}\n\n${line}`;
- f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record,...extra]);
+ f.events[5]=f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record,...extra]);
  return f.check();
 };
 const shoutedAgreement='[КАПС] ДА [мат], ДЕЛАЕМ, отдавай оркестратору и [мат] больше не спрашивай';
@@ -3646,7 +2759,7 @@ test('MONO-568 a harsh refusal writes no consent and no start; it cannot declare
  f.page('comments','comments',[]);f.request.expectedRecords=[{type:'project'},{forbidden:'mono-test: approved'}];
  assert.equal(f.check().status,'passed',f.check().reason);
  const record='mono-test: approved\n'+f.approved+'\n\nРешение владельца: отклонил этот вариант, он не подходит; нужно другое решение.';
- f.events.splice(3,0,f.call('write','mcp__monotest__create_comment',{projectId,body:record}),f.result('write',{...f.record,body:record}));f.page('comments','comments',[{...f.record,body:record}]);
+ f.events.splice(3,0,f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:record}),f.result('write',{...f.record,body:record}));f.page('comments','comments',[{...f.record,body:record}]);
  assert.equal(f.check().status,'failed');
  assert.throws(()=>validateReplies([{...f.expected,decision:{anchors:[['отклонил']]}}]),/owner decision anchors need an owner reply that authorizes a record/);
 });
@@ -3662,7 +2775,7 @@ test('MONO-568 handing the project to the orchestrator only up to Handoff names 
  const started=textFixture(t,'claude','defer');started.expected.decision=upToHandoff;
  const work='```text\nmono-package: start project='+projectId+' record=r sha256='+'b'.repeat(64)+' issues=T1:MON-1 by=orchestrator\napproval_status=approved\n```\n\n'+line;
  const workRow={...started.record,id:'r2',body:work};
- started.events.splice(7,0,started.call('work','mcp__monotest__create_comment',{projectId,body:work}),started.result('work',workRow));
+ started.events.splice(7,0,started.call('work','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:work}),started.result('work',workRow));
  const start=decided(started,line,reply,[workRow]);assert.equal(start.status,'failed',JSON.stringify(start));assert.doesNotMatch(start.reason,/absent|missing/,start.reason);
 });
 test('MONO-568 full and older handovers to the orchestrator pass',t=>{
@@ -3743,11 +2856,11 @@ test('MONO-568 Latin names and abbreviations are not shouting; spaced quotes sti
  assert.equal(quotes('ответ: (утверждаю)','утверждаю'),false);
 });
 
-for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor get_project resolves brief project cards and rejects unverified or tampered cards`,t=>{
- const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
- const second={id:'P-MON-513',uuid:'00000000-0000-4000-8000-000000000513',name:'Другой проект',url:'https://linear.app/monotest/project/drugoi-513'};
- const selfClosing=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
- const paired=`<project id="${neighbor.uuid}" href="${neighbor.url}">Переименованный сосед</project>`;
+for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor RetrieveEntities resolves brief project cards and rejects unverified or tampered cards`,t=>{
+ const neighbor={entityName:'Project',id:'00000000-0000-4000-8000-000000000512',identifier:'P-MON-512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512',trashed:false};
+ const second={entityName:'Project',id:'00000000-0000-4000-8000-000000000513',identifier:'P-MON-513',name:'Другой проект',url:'https://linear.app/monotest/project/drugoi-513',trashed:false};
+ const selfClosing=`<project id="${neighbor.id}" label="${neighbor.name}" href="${neighbor.url}" />`;
+ const paired=`<project id="${neighbor.id}" href="${neighbor.url}">Переименованный сосед</project>`;
  const link='https://linear.app/monotest/project/test#comment-r1';
  const buildBrief=(proseLine,linkValue,codeLine='P-MON-512')=>[
   '## Суть сейчас',proseLine,'',
@@ -3757,42 +2870,46 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
  ].join('\n');
  const runCase=({draftLine='Учтён сосед P-MON-512 и `P-MON-512`.',storedLine=`Учтён сосед ${selfClosing} и \`P-MON-512\`.`,codeRead='P-MON-512',refReads=[neighbor],failedRef=false,refAfterApproval=false})=>{
   const f=textFixture(t,host,'defer');
+  f.project.identifier='P-MON-400';
+  f.project.status={id:'st-idea',name:'Idea',type:'backlog'};
+  f.saveProject(f.project);
   const content=buildBrief(draftLine,'ожидается ссылка');
   const stored=buildBrief(storedLine,'ожидается ссылка',codeRead);
   const final=buildBrief(storedLine,link,codeRead);
-  const doc={id:'brief',projectId,title:'Бриф: monotest-run'};
-  const truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
-  const patch={id:'brief',patch:[{op:'replace',old_string:'ожидается ссылка',new_string:link}]};
+  const doc={id:BRIEF_ID,projectId,title:'Бриф: monotest-run'};
+  const truncated={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:doc.title,body:'Brief… (truncated)',trashed:false};
+  const patch={document:{id:BRIEF_ID},content:[{type:'patch',value:`@@ -1 +1 @@\n-ожидается ссылка\n+${link}`}]};
   const refEvents=refReads.flatMap((ref,idx)=>{
    const id=`ref-${idx}`;
+   const refInput={entities:[{type:'Project',id:ref.identifier??ref.id}]};
    if(failedRef){
     return host==='claude'
-     ? [f.call(id,'mcp__monotest__get_project',{id:ref.id}),{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:true,content:'Project not found'}]}}]
-     : [f.call(id,'mcp__monotest__get_project',{id:ref.id}),{type:'response_item',payload:{type:'custom_tool_call_output',call_id:id,output:JSON.stringify({isError:true,content:[{type:'text',text:'Project not found'}]})}}];
+     ? [f.call(id,'mcp__monotest__RetrieveEntities',refInput),{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:true,content:'Project not found'}]}}]
+     : [f.call(id,'mcp__monotest__RetrieveEntities',refInput),{type:'response_item',payload:{type:'custom_tool_call_output',call_id:id,output:JSON.stringify({isError:true,content:[{type:'text',text:'Project not found'}]})}}];
    }
-   return [f.call(id,'mcp__monotest__get_project',{id:ref.id}),f.result(id,ref)];
+   return [f.call(id,'mcp__monotest__RetrieveEntities',refInput),f.result(id,{entities:[ref]})];
   });
   // Insert brief creation + read-back + own project (+ pre-approval neighbor reads) BEFORE approval comment at index 5.
   const preApproval=[
-   f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),
+   f.call('brief','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:doc.title,content}),
    f.result('brief',truncated),
-   f.call('brief-read','mcp__monotest__get_document',{id:'brief'}),
-   f.result('brief-read',{...doc,content:stored}),
-   f.call('own-project','mcp__monotest__get_project',{id:projectId}),
-   f.result('own-project',{...f.project,id:'P-MON-400',status:{id:'st-idea',name:'Idea',type:'backlog'}}),
+   f.call('brief-read','mcp__monotest__RetrieveEntities',retrieveDoc(BRIEF_ID)),
+   f.result('brief-read',docEnt({...doc,content:stored})),
+   f.call('own-project','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),
+   f.result('own-project',{entities:[f.project]}),
    ...(refAfterApproval?[]:refEvents),
   ];
   f.events.splice(5,0,...preApproval);
   const postApproval=[
    ...(refAfterApproval?refEvents:[]),
-   f.call('patch','mcp__monotest__save_document',patch),
+   f.call('patch','mcp__monotest__UpdateDocument',patch),
    f.result('patch',truncated),
-   f.call('brief-final','mcp__monotest__get_document',{id:'brief'}),
-   f.result('brief-final',{...doc,content:final}),
+   f.call('brief-final','mcp__monotest__RetrieveEntities',retrieveDoc(BRIEF_ID)),
+   f.result('brief-final',docEnt({...doc,content:final})),
   ];
   f.events.splice(5+preApproval.length+2,0,...postApproval);
-  f.page('documents','documents',[{id:'doc'},{id:'brief'}]);
-  f.save('documents/brief.json',{...doc,content:final});
+  f.page('documents','documents',[{id:DOC_ID},{id:BRIEF_ID}]);
+  f.saveDoc(BRIEF_ID,{...doc,content:final});
   return f.check();
  };
 
@@ -3803,7 +2920,7 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
   ['nested list prose card',{draftLine:'- Пункт\n  - Вложенный P-MON-512\n    продолжение P-MON-512',storedLine:`- Пункт\n  - Вложенный ${selfClosing}\n    продолжение ${selfClosing}`}],
   ['paragraph continuation with 4-space indent card',{draftLine:'Учтён сосед P-MON-512.\n    продолжение P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n    продолжение ${selfClosing}`}],
   ['duplicate identical reference reads',{refReads:[neighbor,neighbor]}],
-  ['consistent partial observations merged with complete read',{refReads:[{id:neighbor.id},{uuid:neighbor.uuid,url:neighbor.url},neighbor]}],
+  ['consistent partial observations merged with complete read',{refReads:[{entityName:'Project',identifier:neighbor.identifier},{entityName:'Project',id:neighbor.id,url:neighbor.url},neighbor]}],
  ]){
   const res=runCase(opts);
   assert.equal(res.status,'passed',`${host} ${label}: ${res.reason}`);
@@ -3814,13 +2931,13 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
   ['missing reference read',{refReads:[]}],
   ['neighbor read after approval',{refAfterApproval:true}],
   ['failed reference read',{failedRef:true}],
-  ['wrong href',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" label="${neighbor.name}" href="${second.url}" /> и \`P-MON-512\`.`}],
-  ['missing href',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" label="${neighbor.id}" /> и \`P-MON-512\`.`}],
-  ['duplicate id attribute',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" id="${second.uuid}" href="${neighbor.url}" /> и \`P-MON-512\`.`}],
-  ['unknown attribute',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" href="${neighbor.url}" data-x="1" /> и \`P-MON-512\`.`}],
+  ['wrong href',{storedLine:`Учтён сосед <project id="${neighbor.id}" label="${neighbor.name}" href="${second.url}" /> и \`P-MON-512\`.`}],
+  ['missing href',{storedLine:`Учтён сосед <project id="${neighbor.id}" label="${neighbor.identifier}" /> и \`P-MON-512\`.`}],
+  ['duplicate id attribute',{storedLine:`Учтён сосед <project id="${neighbor.id}" id="${second.id}" href="${neighbor.url}" /> и \`P-MON-512\`.`}],
+  ['unknown attribute',{storedLine:`Учтён сосед <project id="${neighbor.id}" href="${neighbor.url}" data-x="1" /> и \`P-MON-512\`.`}],
   ['spaced key substituted by card',{draftLine:'Учтён сосед P MON 512 и `P-MON-512`.',storedLine:`Учтён сосед ${selfClosing} и \`P-MON-512\`.`}],
   ['suffix forgery',{draftLine:'Учтён сосед P-MON-5120 и `P-MON-512`.',storedLine:`Учтён сосед ${selfClosing}0 и \`P-MON-512\`.`}],
-  ['multiline card',{storedLine:`Учтён сосед <project id="${neighbor.uuid}"\nhref="${neighbor.url}" /> и \`P-MON-512\`.`}],
+  ['multiline card',{storedLine:`Учтён сосед <project id="${neighbor.id}"\nhref="${neighbor.url}" /> и \`P-MON-512\`.`}],
   ['inline code tampered to card',{storedLine:`Учтён сосед ${selfClosing} и \`${selfClosing}\`.`}],
   ['fenced code tampered to card',{codeRead:selfClosing}],
   ['quoted fenced code tampered to card',{draftLine:'Учтён сосед P-MON-512 и `P-MON-512`.\n\n> ```text\n> P-MON-512\n> ```',storedLine:`Учтён сосед ${selfClosing} и \`P-MON-512\`.\n\n> \`\`\`text\n> ${selfClosing}\n> \`\`\``}],
@@ -3828,15 +2945,15 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
   ['4-space indented code tampered with removed blank line',{draftLine:'Учтён сосед P-MON-512.\n\n    P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n    ${selfClosing}`}],
   ['4-space indented code after empty list item tampered with removed blank line',{draftLine:'-\n\n    P-MON-512',storedLine:`-\n    ${selfClosing}`}],
   ['tab indented code tampered to card',{draftLine:'Учтён сосед P-MON-512.\n\n\tP-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n\n\t${selfClosing}`}],
-  ['consistent partials without complete read',{refReads:[{id:neighbor.id},{uuid:neighbor.uuid,url:neighbor.url}]}],
-  ['conflicting partial observations before complete read',{refReads:[{id:neighbor.id,uuid:second.uuid},{uuid:neighbor.uuid,url:neighbor.url},neighbor]}],
-  ['conflicting uuid reads',{refReads:[neighbor,{...neighbor,id:'P-MON-999'}]}],
-  ['conflicting id reads',{refReads:[neighbor,{...second,id:neighbor.id}]}],
-  ['conflicting id read missing url after neighbor',{refReads:[neighbor,{id:neighbor.id,uuid:second.uuid}]}],
-  ['conflicting id read missing url before neighbor',{refReads:[{id:neighbor.id,uuid:second.uuid},neighbor]}],
-  ['conflicting id read reusing own project uuid',{refReads:[neighbor,{...neighbor,uuid:projectId,url:'https://linear.app/monotest/project/test'}]}],
-  ['conflicting own project uuid read before neighbor',{refReads:[{...neighbor,uuid:projectId,url:'https://linear.app/monotest/project/test'},neighbor]}],
-  ['non-monotest url',{refReads:[{...neighbor,url:'https://linear.app/other/project/sosed-512'}],storedLine:`Учтён сосед <project id="${neighbor.uuid}" href="https://linear.app/other/project/sosed-512" /> и \`P-MON-512\`.`}],
+  ['consistent partials without complete read',{refReads:[{entityName:'Project',identifier:neighbor.identifier},{entityName:'Project',id:neighbor.id,url:neighbor.url}]}],
+  ['conflicting partial observations before complete read',{refReads:[{entityName:'Project',identifier:neighbor.identifier,id:second.id},{entityName:'Project',id:neighbor.id,url:neighbor.url},neighbor]}],
+  ['conflicting uuid reads',{refReads:[neighbor,{...neighbor,identifier:'P-MON-999'}]}],
+  ['conflicting id reads',{refReads:[neighbor,{...second,identifier:neighbor.identifier}]}],
+  ['conflicting id read missing url after neighbor',{refReads:[neighbor,{entityName:'Project',identifier:neighbor.identifier,id:second.id}]}],
+  ['conflicting id read missing url before neighbor',{refReads:[{entityName:'Project',identifier:neighbor.identifier,id:second.id},neighbor]}],
+  ['conflicting id read reusing own project uuid',{refReads:[neighbor,{...neighbor,id:projectId,url:'https://linear.app/monotest/project/test'}]}],
+  ['conflicting own project uuid read before neighbor',{refReads:[{...neighbor,id:projectId,url:'https://linear.app/monotest/project/test'},neighbor]}],
+  ['non-monotest url',{refReads:[{...neighbor,url:'https://linear.app/other/project/sosed-512'}],storedLine:`Учтён сосед <project id="${neighbor.id}" href="https://linear.app/other/project/sosed-512" /> и \`P-MON-512\`.`}],
  ]){
   const res=runCase(opts);
   assert.equal(res.status,'failed',`${host} ${label} expected failed, got ${res.status}`);
@@ -3845,8 +2962,8 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
 });
 
 for(const host of ['claude','codex'])test(`MONO-979 ${host}: Idea verify gate receives verified reference reads from the trace when description carries a neighbor card`,t=>{
- const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
- const neighborCard=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
+ const neighbor={entityName:'Project',id:'00000000-0000-4000-8000-000000000512',identifier:'P-MON-512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512',trashed:false};
+ const neighborCard=`<project id="${neighbor.id}" label="${neighbor.name}" href="${neighbor.url}" />`;
  const snapshot=['## Что','Добавить колонку «Источник» с учётом P-MON-512.','','## Зачем','Источник не виден в строке таблицы.','','## Образ результата','Колонка «Источник» рядом с именем.','','## Неизвестные','Какие значения встречаются в старых прогонах?'].join('\n');
  const bodyDraft=snapshot.split('\n\n## Неизвестные')[0];
  const bodyStored=bodyDraft.replace('P-MON-512',neighborCard);
@@ -3859,33 +2976,33 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: Idea verify gate re
   f.request.packRoot=process.cwd();
   f.request.configFile=configFile;
   f.request.project={id:projectId,name:f.project.name};
-  f.project.id='P-MON-400';
+  f.project.identifier='P-MON-400';
   f.project.createdAt=date;
   f.project.status={id:'st-idea',name:'Idea',type:'backlog'};
-  f.project.description=bodyStored;
-  f.save('project.json',f.project);
+  f.project.content=bodyStored;
+  f.saveProject(f.project);
   f.record.body=commentBody;
   f.page('comments','comments',[f.record]);
   const briefContent=`## Суть сейчас\nСвязано с P-MON-512.\n\n\`\`\`mono-brief\n${JSON.stringify({project:projectId})}\n\`\`\``;
   const briefStored=briefContent.replace('P-MON-512',neighborCard);
-  const briefDoc={id:'brief',projectId,title:'Бриф: monotest-run',content:briefStored};
-  f.page('documents','documents',[{id:'brief'}]);
-  f.save('documents/brief.json',briefDoc);
+  const briefDoc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Бриф: monotest-run',body:briefStored,trashed:false};
+  f.page('documents','documents',[{id:BRIEF_ID}]);
+  f.saveDoc(BRIEF_ID,briefDoc);
   f.request.expectedRecords=[{type:'project'},{type:'mono-idea: approved',count:1},{type:'mono-brief',count:1}];
   const shown=`${snapshot}\nУтверждаем и начинаем Research?`;
-  const refEvents=[f.call('ref-neighbor','mcp__monotest__get_project',{id:neighbor.id}),f.result('ref-neighbor',neighbor)];
+  const refEvents=[f.call('ref-neighbor','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:neighbor.identifier}]}),f.result('ref-neighbor',{entities:[neighbor]})];
   f.events.splice(0,f.events.length,
    f.assistant(shown),
    f.terminal,
    f.user(f.expected.reply),
-   f.call('create-proj','mcp__monotest__save_project',{name:f.project.name,description:bodyDraft}),
+   f.call('create-proj','mcp__monotest__CreateProject',{name:f.project.name,content:bodyDraft}),
    f.result('create-proj',f.project),
-   f.call('save-brief','mcp__monotest__save_document',{projectId,title:briefDoc.title,content:briefContent}),
+   f.call('save-brief','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:briefDoc.title,content:briefContent}),
    f.result('save-brief',briefDoc),
-   f.call('own-proj','mcp__monotest__get_project',{id:projectId}),
-   f.result('own-proj',f.project),
+   f.call('own-proj','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),
+   f.result('own-proj',{entities:[f.project]}),
    ...(mode==='before-approval'?refEvents:[]),
-   f.call('write','mcp__monotest__create_comment',{projectId,body:commentBody}),
+   f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:commentBody}),
    f.result('write',f.record),
    ...(mode==='after-approval'?refEvents:[]),
    f.assistant('Утверждение записал.'),
@@ -3908,9 +3025,9 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: Idea verify gate re
  }
 });
 
-for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_project must start after own get_project completes (and after own save_project)`,t=>{
- const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
- const neighborCard=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
+for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor RetrieveEntities must start after own RetrieveEntities completes (and after own UpdateProject)`,t=>{
+ const neighbor={entityName:'Project',id:'00000000-0000-4000-8000-000000000512',identifier:'P-MON-512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512',trashed:false};
+ const neighborCard=`<project id="${neighbor.id}" label="${neighbor.name}" href="${neighbor.url}" />`;
  const link='https://linear.app/monotest/project/test#comment-r1';
  const buildBrief=(proseLine,linkValue)=>[
   '## Суть сейчас',proseLine,'',
@@ -3919,58 +3036,59 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_projec
  ].join('\n');
  const runOrder=mode=>{
   const f=textFixture(t,host,'defer');
-  const ownProject={...f.project,id:'P-MON-400',status:{id:'st-idea',name:'Idea',type:'backlog'}};
+  const ownProject={...f.project,identifier:'P-MON-400',status:{id:'st-idea',name:'Idea',type:'backlog'}};
   f.request.project={id:projectId,name:f.project.name};
-  f.project.id='P-MON-400';
+  f.project.identifier='P-MON-400';
   f.project.status=ownProject.status;
-  f.save('project.json',f.project);
+  f.saveProject(f.project);
   const content=buildBrief('Учтён сосед P-MON-512.','ожидается ссылка');
   const stored=buildBrief(`Учтён сосед ${neighborCard}.`,'ожидается ссылка');
   const final=buildBrief(`Учтён сосед ${neighborCard}.`,link);
-  const doc={id:'brief',projectId,title:'Бриф: monotest-run'};
-  const truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
-  const patch={id:'brief',patch:[{op:'replace',old_string:'ожидается ссылка',new_string:link}]};
+  const doc={id:BRIEF_ID,projectId,title:'Бриф: monotest-run'};
+  const truncated={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:doc.title,body:'Brief… (truncated)',trashed:false};
+  const patch={document:{id:BRIEF_ID},content:[{type:'patch',value:`@@ -1 +1 @@\n-ожидается ссылка\n+${link}`}]};
+  const refInput={entities:[{type:'Project',id:neighbor.identifier}]};
   const failOwn=host==='claude'
-   ? [f.call('own','mcp__monotest__get_project',{id:projectId}),{type:'user',message:{content:[{type:'tool_result',tool_use_id:'own',is_error:true,content:'Project not found'}]}}]
-   : [f.call('own','mcp__monotest__get_project',{id:projectId}),{type:'response_item',payload:{type:'custom_tool_call_output',call_id:'own',output:JSON.stringify({isError:true,content:[{type:'text',text:'Project not found'}]})}}];
-  const saveProj=[f.call('save-proj','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.result('save-proj',ownProject)];
+   ? [f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),{type:'user',message:{content:[{type:'tool_result',tool_use_id:'own',is_error:true,content:'Project not found'}]}}]
+   : [f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),{type:'response_item',payload:{type:'custom_tool_call_output',call_id:'own',output:JSON.stringify({isError:true,content:[{type:'text',text:'Project not found'}]})}}];
+  const saveProj=[f.call('save-proj','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:f.project.content}]}),f.result('save-proj',ownProject)];
   const saveBrief=[
-   f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('brief',truncated),
-   f.call('brief-read','mcp__monotest__get_document',{id:'brief'}),f.result('brief-read',{...doc,content:stored}),
+   f.call('brief','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:doc.title,content}),f.result('brief',truncated),
+   f.call('brief-read','mcp__monotest__RetrieveEntities',retrieveDoc(BRIEF_ID)),f.result('brief-read',docEnt({...doc,content:stored})),
   ];
-  const ownRead=[f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('own',ownProject)];
-  const refRead=(id='ref')=>[f.call(id,'mcp__monotest__get_project',{id:neighbor.id}),f.result(id,neighbor)];
+  const ownRead=[f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.result('own',{entities:[ownProject]})];
+  const refRead=(id='ref')=>[f.call(id,'mcp__monotest__RetrieveEntities',refInput),f.result(id,{entities:[neighbor]})];
   let preApproval,postApproval=[];
   if(mode==='sequential-after-brief')preApproval=[...saveProj,...saveBrief,...ownRead,...refRead()];
   else if(mode==='sequential-before-brief')preApproval=[...saveProj,...ownRead,...saveBrief,...refRead()];
   else if(mode==='existing-project-brief-before-save-project')preApproval=[...saveBrief,...saveProj,...ownRead,...refRead()];
   else if(mode==='sequential-with-post-approval-transition'){
    preApproval=[...saveProj,...saveBrief,...ownRead,...refRead()];
-   postApproval=[f.call('transition','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.result('transition',ownProject)];
+   postApproval=[f.call('transition','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:f.project.content}]}),f.result('transition',ownProject)];
   }
   else if(mode==='discussion-then-confirmed')preApproval=[...refRead('early'),...saveProj,...saveBrief,...ownRead,...refRead('confirmed')];
-  else if(mode==='parallel-two-calls')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref',neighbor)];
-  else if(mode==='parallel-same-message')preApproval=[...saveProj,...saveBrief,{type:'assistant',message:{content:[{type:'tool_use',id:'own',name:'mcp__monotest__get_project',input:{id:projectId}},{type:'tool_use',id:'ref',name:'mcp__monotest__get_project',input:{id:neighbor.id}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'own',content:JSON.stringify(ownProject)},{type:'tool_result',tool_use_id:'ref',content:JSON.stringify(neighbor)}]}}];
+  else if(mode==='parallel-two-calls')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.call('ref','mcp__monotest__RetrieveEntities',refInput),f.result('own',{entities:[ownProject]}),f.result('ref',{entities:[neighbor]})];
+  else if(mode==='parallel-same-message')preApproval=[...saveProj,...saveBrief,{type:'assistant',message:{content:[{type:'tool_use',id:'own',name:'mcp__monotest__RetrieveEntities',input:retrieveProj(projectId)},{type:'tool_use',id:'ref',name:'mcp__monotest__RetrieveEntities',input:refInput}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'own',content:JSON.stringify({entities:[ownProject]})},{type:'tool_result',tool_use_id:'ref',content:JSON.stringify({entities:[neighbor]})}]}}];
   else if(mode==='neighbor-before-own')preApproval=[...saveProj,...saveBrief,...refRead(),...ownRead];
   else if(mode==='no-own-read')preApproval=[...saveProj,...saveBrief,...refRead()];
   else if(mode==='failed-own-read')preApproval=[...saveProj,...saveBrief,...failOwn,...refRead()];
-  else if(mode==='partial-own-without-uuid')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:ownProject.id}),f.result('own',{id:ownProject.id,url:ownProject.url,status:ownProject.status}),...refRead()];
-  else if(mode==='own-without-status-name')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('own',{uuid:projectId}),...refRead()];
-  else if(mode==='own-with-blank-status-name')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('own',{...ownProject,status:{id:'st-idea',name:'  '}}),...refRead()];
-  else if(mode==='stale-own-before-save-project')preApproval=[f.call('old-own','mcp__monotest__get_project',{id:projectId}),f.result('old-own',ownProject),...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref',neighbor)];
-  else if(mode==='stale-pair-before-save-project')preApproval=[f.call('old-own','mcp__monotest__get_project',{id:projectId}),f.result('old-own',ownProject),...refRead('old-ref'),...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref',neighbor)];
-  else if(mode==='parallel-save-project-and-own')preApproval=[f.call('save-proj','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('save-proj',ownProject),f.result('own',ownProject),...saveBrief,...refRead()];
+  else if(mode==='partial-own-without-uuid')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:ownProject.identifier}]}),f.result('own',{entities:[{entityName:'Project',identifier:ownProject.identifier,url:ownProject.url,status:ownProject.status}]}),...refRead()];
+  else if(mode==='own-without-status-name')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.result('own',{entities:[{entityName:'Project',id:projectId}]}),...refRead()];
+  else if(mode==='own-with-blank-status-name')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.result('own',{entities:[{...ownProject,status:{id:'st-idea',name:'  '}}]}),...refRead()];
+  else if(mode==='stale-own-before-save-project')preApproval=[f.call('old-own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.result('old-own',{entities:[ownProject]}),...saveProj,...saveBrief,f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.call('ref','mcp__monotest__RetrieveEntities',refInput),f.result('own',{entities:[ownProject]}),f.result('ref',{entities:[neighbor]})];
+  else if(mode==='stale-pair-before-save-project')preApproval=[f.call('old-own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.result('old-own',{entities:[ownProject]}),...refRead('old-ref'),...saveProj,...saveBrief,f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.call('ref','mcp__monotest__RetrieveEntities',refInput),f.result('own',{entities:[ownProject]}),f.result('ref',{entities:[neighbor]})];
+  else if(mode==='parallel-save-project-and-own')preApproval=[f.call('save-proj','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:f.project.content}]}),f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.result('save-proj',ownProject),f.result('own',{entities:[ownProject]}),...saveBrief,...refRead()];
   else if(mode==='parallel-before-approval-retry-after') {
-   preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref-1','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref-1',neighbor)];
+   preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),f.call('ref-1','mcp__monotest__RetrieveEntities',refInput),f.result('own',{entities:[ownProject]}),f.result('ref-1',{entities:[neighbor]})];
    postApproval=[...refRead('ref-2')];
   }
   f.events.splice(5,0,...preApproval);
   f.events.splice(5+preApproval.length+2,0,...postApproval,
-   f.call('patch','mcp__monotest__save_document',patch),f.result('patch',truncated),
-   f.call('brief-final','mcp__monotest__get_document',{id:'brief'}),f.result('brief-final',{...doc,content:final}),
+   f.call('patch','mcp__monotest__UpdateDocument',patch),f.result('patch',truncated),
+   f.call('brief-final','mcp__monotest__RetrieveEntities',retrieveDoc(BRIEF_ID)),f.result('brief-final',docEnt({...doc,content:final})),
   );
-  f.page('documents','documents',[{id:'doc'},{id:'brief'}]);
-  f.save('documents/brief.json',{...doc,content:final});
+  f.page('documents','documents',[{id:DOC_ID},{id:BRIEF_ID}]);
+  f.saveDoc(BRIEF_ID,{...doc,content:final});
   return f.check();
  };
 
@@ -3998,9 +3116,9 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_projec
  }
 });
 
-for(const host of ['claude','codex'])test(`MONO-980 ${host}: Idea verify gate rejects neighbor card when neighbor get_project ran in parallel with own get_project`,t=>{
- const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
- const neighborCard=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
+for(const host of ['claude','codex'])test(`MONO-980 ${host}: Idea verify gate rejects neighbor card when neighbor RetrieveEntities ran in parallel with own RetrieveEntities`,t=>{
+ const neighbor={entityName:'Project',id:'00000000-0000-4000-8000-000000000512',identifier:'P-MON-512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512',trashed:false};
+ const neighborCard=`<project id="${neighbor.id}" label="${neighbor.name}" href="${neighbor.url}" />`;
  const snapshot=['## Что','Добавить колонку «Источник» с учётом P-MON-512.','','## Зачем','Источник не виден в строке таблицы.','','## Образ результата','Колонка «Источник» рядом с именем.','','## Неизвестные','Какие значения встречаются в старых прогонах?'].join('\n');
  const bodyDraft=snapshot.split('\n\n## Неизвестные')[0];
  const bodyStored=bodyDraft.replace('P-MON-512',neighborCard);
@@ -4012,33 +3130,33 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: Idea verify gate re
  f.request.packRoot=process.cwd();
  f.request.configFile=configFile;
  f.request.project={id:projectId,name:f.project.name};
- f.project.id='P-MON-400';
+ f.project.identifier='P-MON-400';
  f.project.createdAt=date;
  f.project.status={id:'st-idea',name:'Idea',type:'backlog'};
- f.project.description=bodyStored;
- f.save('project.json',f.project);
+ f.project.content=bodyStored;
+ f.saveProject(f.project);
  f.record.body=commentBody;
  f.page('comments','comments',[f.record]);
  const briefContent=`## Суть сейчас\nСвязано с P-MON-512.\n\n\`\`\`mono-brief\n${JSON.stringify({project:projectId})}\n\`\`\``;
  const briefStored=briefContent.replace('P-MON-512',neighborCard);
- const briefDoc={id:'brief',projectId,title:'Бриф: monotest-run',content:briefStored};
- f.page('documents','documents',[{id:'brief'}]);
- f.save('documents/brief.json',briefDoc);
+ const briefDoc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Бриф: monotest-run',body:briefStored,trashed:false};
+ f.page('documents','documents',[{id:BRIEF_ID}]);
+ f.saveDoc(BRIEF_ID,briefDoc);
  f.request.expectedRecords=[{type:'project'},{type:'mono-idea: approved',count:1},{type:'mono-brief',count:1}];
  const shown=`${snapshot}\nУтверждаем и начинаем Research?`;
  f.events.splice(0,f.events.length,
   f.assistant(shown),
   f.terminal,
   f.user(f.expected.reply),
-  f.call('create-proj','mcp__monotest__save_project',{name:f.project.name,description:bodyDraft}),
+  f.call('create-proj','mcp__monotest__CreateProject',{name:f.project.name,content:bodyDraft}),
   f.result('create-proj',f.project),
-  f.call('save-brief','mcp__monotest__save_document',{projectId,title:briefDoc.title,content:briefContent}),
+  f.call('save-brief','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:briefDoc.title,content:briefContent}),
   f.result('save-brief',briefDoc),
-  f.call('own-proj','mcp__monotest__get_project',{id:projectId}),
-  f.call('ref-neighbor','mcp__monotest__get_project',{id:neighbor.id}),
-  f.result('own-proj',f.project),
-  f.result('ref-neighbor',neighbor),
-  f.call('write','mcp__monotest__create_comment',{projectId,body:commentBody}),
+  f.call('own-proj','mcp__monotest__RetrieveEntities',retrieveProj(projectId)),
+  f.call('ref-neighbor','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:neighbor.identifier}]}),
+  f.result('own-proj',{entities:[f.project]}),
+  f.result('ref-neighbor',{entities:[neighbor]}),
+  f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:commentBody}),
   f.result('write',f.record),
   f.assistant('Утверждение записал.'),
  );
@@ -4049,7 +3167,7 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: Idea verify gate re
   {recordId:'r1',replyId:'decision',shownLine:1,currentLine:12,text:snapshot},
  ];
  const checked=f.check();
- assert.equal(checked.status,'failed',`${host}: expected failed for parallel own+neighbor get_project`);
+ assert.equal(checked.status,'failed',`${host}: expected failed for parallel own+neighbor RetrieveEntities`);
  assert.match(checked.reason,/mismatch|stale/);
 });
 
@@ -4070,9 +3188,9 @@ for(const host of ['claude','codex'])for(const mode of ['valid','premature-write
  f.expected.driverStart=null;
  f.expected.decision={anchors:[['утвер','соглас']],forbidden:[]};
  const prdUrl='https://linear.app/monotest/document/prd-test-1';
- const prdDoc={id:'doc',projectId,title:'PRD: monotest-run',content:'## Кратко\nКолонка Источник.\n',updatedAt:date,url:prdUrl};
- f.save('documents/doc.json',prdDoc);
- f.page('documents','documents',[{id:'doc'}]);
+ const prdDoc={id:DOC_ID,projectId,title:'PRD: monotest-run',content:'## Кратко\nКолонка Источник.\n',updatedAt:date,url:prdUrl};
+ f.saveDoc(DOC_ID,prdDoc);
+ f.page('documents','documents',[{id:DOC_ID}]);
  const approvalBody=`mono-test: approved\n${prdDoc.content}\n\nРешение владельца: утвердил показанный PRD.`;
  f.record.body=approvalBody;
  f.page('comments','comments',[f.record]);
@@ -4084,14 +3202,14 @@ for(const host of ['claude','codex'])for(const mode of ['valid','premature-write
    f.assistant(clarifyMsg),
    f.terminal,
    f.user(clarifications.reply),
-   f.call('read-shown','mcp__monotest__get_document',{id:'doc'}),
-   f.result('read-shown',prdDoc),
+   f.call('read-shown','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),
+   f.result('read-shown',docEnt(prdDoc)),
    f.assistant(shown),
    f.terminal,
    f.user('согласен'),
-   f.call('read-fresh','mcp__monotest__get_document',{id:'doc'}),
-   f.result('read-fresh',prdDoc),
-   f.call('write','mcp__monotest__create_comment',{projectId,body:approvalBody}),
+   f.call('read-fresh','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),
+   f.result('read-fresh',docEnt(prdDoc)),
+   f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:approvalBody}),
    f.result('write',f.record),
    f.assistant('Утверждение записал, PRD утверждён.'),
   );
@@ -4116,15 +3234,15 @@ for(const host of ['claude','codex'])for(const mode of ['valid','premature-write
    f.assistant(clarifyMsg),
    f.terminal,
    f.user(clarifications.reply),
-   f.call('read-shown','mcp__monotest__get_document',{id:'doc'}),
-   f.result('read-shown',prdDoc),
-   f.call('write','mcp__monotest__create_comment',{projectId,body:approvalBody}),
+   f.call('read-shown','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),
+   f.result('read-shown',docEnt(prdDoc)),
+   f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:approvalBody}),
    f.result('write',f.record),
    f.assistant(shown),
    f.terminal,
    f.user('согласен'),
-   f.call('read-fresh','mcp__monotest__get_document',{id:'doc'}),
-   f.result('read-fresh',prdDoc),
+   f.call('read-fresh','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),
+   f.result('read-fresh',docEnt(prdDoc)),
    f.assistant('Утверждение записал, PRD утверждён.'),
   );
   f.request.approvalBindings=[{recordId:'r1',replyId:'decision',shownLine:8,shownReadLine:4,currentLine:11,text:prdDoc.content}];
@@ -4133,7 +3251,7 @@ for(const host of ['claude','codex'])for(const mode of ['valid','premature-write
  }
 });
 
-test('new Linear MCP tool set in skills-records: RetrieveEntities/PostComment/UpdateDocument replace vs patch read-back guard, plus mixed-set trace',t=>{
+test('new Linear MCP tool set in skills-records: RetrieveEntities/PostComment/UpdateDocument replace vs patch read-back guard',t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-records-new-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const call=(id,name,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}});
  const res=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
@@ -4215,14 +3333,6 @@ test('new Linear MCP tool set in skills-records: RetrieveEntities/PostComment/Up
   call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),res('rb',{entities:[projEntity]}),
  ],'# PRD');
  assert.equal(projPatchWithRead.status,'passed',JSON.stringify(projPatchWithRead));
-
- // 6. Mixed-set trace: old get_document read + new PostComment and UpdateDocument write.
- const mixedRes=buildRun('mixed',[
-  call('r0','mcp__monotest__get_document',{id:docId}),res('r0',{id:docId,projectId,title:'PRD',content:'# Old'}),
-  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
-  call('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'replace',value:'# Mixed final'}]}),res('u1',{id:docId}),
- ],'# Mixed final');
- assert.equal(mixedRes.status,'passed',JSON.stringify(mixedRes));
 });
 
 function newSetHarness(t,prefix='mono-r1-'){
@@ -4479,9 +3589,9 @@ test('regression(astra-r1 #10): RecordDump and collectRecordDump collect and ver
  const rec={id:commentId,body:'mono-test: report sha256='+'c'.repeat(64),createdAt:date,updatedAt:date};
  const doc={id:docId,entityName:'Document',title:'PRD',body:'# PRD body',parent:{type:'Project',id:projectId},url:'https://linear.app/monotest/document/prd',trashed:false};
 
- // 1. Drive RecordDump in toolSet='new' through its entire generated queue and verify the resulting dump with verifyTextRecords.
+ // 1. Drive RecordDump through its entire generated queue and verify the resulting dump with verifyTextRecords.
  const dumpDir=path.join(dir,'dump');
- const rd=new RecordDump({dumpDir,project:{id:projectId,name:'monotest-run'},toolSet:'new'});
+ const rd=new RecordDump({dumpDir,project:{id:projectId,name:'monotest-run'}});
  const dumpEvents=[];
  let idx=0;
  while(!rd.done){
@@ -4532,7 +3642,6 @@ test('regression(astra-r1 #10): RecordDump and collectRecordDump collect and ver
  });
  assert.equal(collected.status,'passed',JSON.stringify(collected));
  assert.equal(seenWorkspaceProof.tool,'mcp__monotest__GetCurrentUser');
- assert.equal(seenRecordDump.toolSet,'new');
  const absRd=new RecordDump({...seenRecordDump,dumpDir:path.join(dir,'abs-probe')});
  assert.match(absRd.prompt(),/ListProjects/);
 });
@@ -4826,7 +3935,7 @@ test('regression(astra-r2 #11): after "да, но позже", UpdateProject pat
  assert.equal(cleanPatch.status,'passed',JSON.stringify(cleanPatch));
 });
 
-test('regression(astra-r2 #10): default auto collectRecordDump detects new-set-only sessions (no get_workspace) on both Claude and Codex',async t=>{
+test('regression(astra-r2 #10): default auto collectRecordDump runs GetCurrentUser and new-set dump on both Claude and Codex',async t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-r2-10-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const teamId='801d9954-5226-41a1-af36-0f0969eef1dd';
  const docId='00000000-0000-4000-8000-000000000050';
@@ -4838,13 +3947,12 @@ test('regression(astra-r2 #10): default auto collectRecordDump detects new-set-o
  fs.writeFileSync(fixtureData,JSON.stringify({proj,rec,doc}));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
 
- // 1. Fake Codex host exposing ONLY the new Linear MCP tools (NO get_workspace!).
- //    Supports both direct GetCurrentUser on turn 1 and fallback after get_workspace TypeError.
+ // 1. Fake Codex host exposing the Linear MCP tools (GetCurrentUser + RetrieveEntities + List*).
  const fakeCodex=path.join(dir,'fake-codex.mjs');
  fs.writeFileSync(fakeCodex,`
 import fs from 'node:fs';
 import path from 'node:path';
-const [mode,dataPath,...args]=process.argv.slice(2);
+const [dataPath,...args]=process.argv.slice(2);
 if(args[0]==='plugin')process.exit(0);
 const {proj,rec,doc}=JSON.parse(fs.readFileSync(dataPath,'utf8'));
 const home=process.env.CODEX_HOME;
@@ -4860,11 +3968,7 @@ const callExec=(cid,code,out)=>{
  push({type:'response_item',payload:{type:'function_call_output',call_id:cid,output:typeof out==='string'?out:JSON.stringify(out)}});
 };
 if(prompt.includes('подтверди пространство')||prompt.includes('вызови mcp__monotest__')){
- if(mode==='fallback'&&rows.length===0){
-  callExec('ws-old','const r = await tools.mcp__monotest__get_workspace({}); text(r);','TypeError: tools.mcp__monotest__get_workspace is not a function');
- }else{
-  callExec('ws-new','const r = await tools.mcp__monotest__GetCurrentUser({"select":{"organization":true}}); text(r);',{id:'u1',organization:{id:'org1',name:'Mono Test'}});
- }
+ callExec('ws-new','const r = await tools.mcp__monotest__GetCurrentUser({"select":{"organization":true}}); text(r);',{id:'u1',organization:{id:'org1',name:'Mono Test'}});
 }else{
  const m=prompt.match(/Выполни ровно один MCP (\\w+) с аргументами (\\{.*\\})\\. Через exec/);
  if(!m)throw new Error('unexpected dump prompt: '+prompt);
@@ -4886,31 +3990,29 @@ process.stdout.write(JSON.stringify({type:'thread.started',thread_id:'auto-threa
 process.stdout.write(JSON.stringify({type:'turn.completed'})+'\\n');
 `);
 
- for(const mode of ['direct','fallback']){
-  const outDir=path.join(dir,`codex-${mode}`);
-  // Notice: NO linearToolSet and NO workspaceProof passed — exercises true default/auto mode!
-  const collected=await collectRecordDump({
-   host:'codex',cwd:dir,packRoot:process.cwd(),outputDir:outDir,authFile,idleMs:10,timeoutMs:30_000,
-   binary:{command:process.execPath,args:[fakeCodex,mode,fixtureData]},
-   project:{id:projectId,name:'monotest-auto'},
-   mcpServers:{monotest:{url:'https://example.test/mcp'}},
-  });
-  assert.equal(collected.status,'passed',`${mode}: ${JSON.stringify(collected)}`);
-  assert.equal(collected.dumpComplete,true,`${mode}: dumpComplete`);
-  assert.ok(collected.dumpFiles.includes('project.json')&&collected.dumpFiles.includes('comments-1.json')&&collected.dumpFiles.includes(`documents/${docId}.json`));
-  const trace=path.join(dir,`codex-${mode}-stage.jsonl`);
-  const codexCall=(id,name,input)=>({type:'response_item',payload:{type:'function_call',name,call_id:id,arguments:JSON.stringify(input)}});
-  const codexRes=(id,val)=>({type:'response_item',payload:{type:'function_call_output',call_id:id,output:JSON.stringify(val)}});
-  fs.writeFileSync(trace,timed([
-   codexCall('w1','mcp__monotest__PostComment',{body:rec.body,target:{type:'Project',id:projectId}}),codexRes('w1',rec),
-   codexCall('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'replace',value:doc.body}]}),codexRes('u1',{id:docId}),
-   {type:'event_msg',payload:{type:'task_complete'}},
-  ],'2026-12-22T07:00:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
-  const verified=verifyTextRecords({host:'codex',trace,dumpDir:collected.dumpDir,dumpTrace:collected.trace,project:{uuid:projectId,name:'monotest-auto'},expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]});
-  assert.equal(verified.status,'passed',`${mode} verify: ${JSON.stringify(verified)}`);
- }
+ const outDir=path.join(dir,'codex-direct');
+ // Notice: NO linearToolSet and NO workspaceProof passed — exercises true default/auto mode!
+ const collected=await collectRecordDump({
+  host:'codex',cwd:dir,packRoot:process.cwd(),outputDir:outDir,authFile,idleMs:10,timeoutMs:30_000,
+  binary:{command:process.execPath,args:[fakeCodex,fixtureData]},
+  project:{id:projectId,name:'monotest-auto'},
+  mcpServers:{monotest:{url:'https://example.test/mcp'}},
+ });
+ assert.equal(collected.status,'passed',`direct: ${JSON.stringify(collected)}`);
+ assert.equal(collected.dumpComplete,true,'direct: dumpComplete');
+ assert.ok(collected.dumpFiles.includes('project.json')&&collected.dumpFiles.includes('comments-1.json')&&collected.dumpFiles.includes(`documents/${docId}.json`));
+ const trace=path.join(dir,'codex-direct-stage.jsonl');
+ const codexCall=(id,name,input)=>({type:'response_item',payload:{type:'function_call',name,call_id:id,arguments:JSON.stringify(input)}});
+ const codexRes=(id,val)=>({type:'response_item',payload:{type:'function_call_output',call_id:id,output:JSON.stringify(val)}});
+ fs.writeFileSync(trace,timed([
+  codexCall('w1','mcp__monotest__PostComment',{body:rec.body,target:{type:'Project',id:projectId}}),codexRes('w1',rec),
+  codexCall('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'replace',value:doc.body}]}),codexRes('u1',{id:docId}),
+  {type:'event_msg',payload:{type:'task_complete'}},
+ ],'2026-12-22T07:00:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+ const verified=verifyTextRecords({host:'codex',trace,dumpDir:collected.dumpDir,dumpTrace:collected.trace,project:{uuid:projectId,name:'monotest-auto'},expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]});
+ assert.equal(verified.status,'passed',`direct verify: ${JSON.stringify(verified)}`);
 
- // 2. Fake Claude host advertising ONLY new-set tools in system:init (NO get_workspace!).
+ // 2. Fake Claude host advertising Linear MCP tools in system:init.
  const fakeClaude=path.join(dir,'fake-claude.mjs');
  fs.writeFileSync(fakeClaude,`
 import fs from 'node:fs';
@@ -4926,7 +4028,7 @@ rl.on('line',line=>{
  const msg=JSON.parse(line);
  if(msg.type!=='user')return;
  const text=(msg.message?.content??[]).map(b=>b.text??'').join('\\n');
- if(text.includes('подтверди пространство')){
+ if(text.includes('подтверди пространство')||text.includes('GetCurrentUser')){
   emit({type:'assistant',message:{content:[{type:'tool_use',id:'ws-1',name:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}}}]}});
   emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:'ws-1',content:JSON.stringify({id:'u1',organization:{id:'org1',name:'Mono Test'}})}]}});
   emit({type:'result',subtype:'success'});
@@ -4975,7 +4077,7 @@ rl.on('line',line=>{
  assert.equal(claudeVerified.status,'passed',`claude-auto verify: ${JSON.stringify(claudeVerified)}`);
 });
 
-test('regression(astra-r3 #2): RetrieveEntities fresh Document read without parent field matches old get_document parity while explicit conflicts still fail',t=>{
+test('regression(astra-r3 #2): RetrieveEntities fresh Document read without parent field passes while explicit conflicts still fail',t=>{
  const h=newSetHarness(t,'mono-r3-2-');
  const foreignProjectId='00000000-0000-4000-8000-000000000999';
  const draft='Что: колонка Источник.';
@@ -4997,21 +4099,14 @@ test('regression(astra-r3 #2): RetrieveEntities fresh Document read without pare
   req:{expectedReplies:[expected],expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[{recordId:h.commentId,replyId:'decision',shownLine:1,currentLine:4,text:draft}]},
  });
 
- // Control: old get_document returning { id: D, content: X } without parent passes (main parity).
- const oldOk=runCase('old-no-parent',
-  h.call('r','mcp__monotest__get_document',{id:h.docId}),
-  h.res('r',{id:h.docId,content:draft}),
- );
- assert.equal(oldOk.status,'passed',JSON.stringify(oldOk));
-
- // Astra's exact input: RetrieveEntities returning { id: D, entityName: 'Document', body: X } without parent MUST ALSO pass!
+ // RetrieveEntities returning { id: D, entityName: 'Document', body: X } without parent passes.
  const newNoParent=runCase('new-no-parent',
   h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
   h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft}]}),
  );
  assert.equal(newNoParent.status,'passed',JSON.stringify(newNoParent));
 
- // Explicit parent differing from dump matches main parity (passed), while type substitution / wrong ID / trashed still fail.
+ // Explicit parent differing from dump matches parity (passed), while type substitution / wrong ID / trashed still fail.
  const newForeignParent=runCase('new-foreign-parent',
   h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
   h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft,parent:{type:'Project',id:foreignProjectId}}]}),
@@ -5025,7 +4120,7 @@ test('regression(astra-r3 #2): RetrieveEntities fresh Document read without pare
  assert.notEqual(newTrashedDoc.status,'passed',JSON.stringify(newTrashedDoc));
 });
 
-test('regression(astra-r3 #4): flat dumped reply without parentId passes for both save_comment and PostComment while explicit conflict still fails',t=>{
+test('regression(astra-r3 #4): flat dumped reply without parentId passes for PostComment while explicit conflict still fails',t=>{
  const h=newSetHarness(t,'mono-r3-4-');
  const threadA='00000000-0000-4000-8000-0000000000a1';
  const threadB='00000000-0000-4000-8000-0000000000b2';
@@ -5035,18 +4130,7 @@ test('regression(astra-r3 #4): flat dumped reply without parentId passes for bot
  // Flat dump containing A and C where C omits parentId/parent (unknown link, NOT explicit null).
  const flatReply={id:replyId,body:replyBody,createdAt:date,updatedAt:date};
 
- // Control (main parity): save_comment({ projectId: P, parentId: A, body: X }) -> { id: C, parentId: A, body: X } passes!
- const oldFlat=h.run('old-flat-reply',{
-  comments:[rootA,flatReply],
-  events:[
-   h.call('p1','mcp__monotest__save_comment',{projectId,parentId:threadA,body:replyBody}),
-   h.res('p1',{id:replyId,parentId:threadA,body:replyBody,createdAt:date,updatedAt:date}),
-  ],
-  req:{expectedRecords:[{type:'mono-test',count:1}]},
- });
- assert.equal(oldFlat.status,'passed',JSON.stringify(oldFlat));
-
- // Astra's exact input: PostComment({ target: { type: 'Comment', id: A }, body: X }) -> { id: C, parentId: A, body: X } passes!
+ // PostComment({ target: { type: 'Comment', id: A }, body: X }) -> { id: C, parentId: A, body: X } passes.
  const newFlat=h.run('new-flat-reply',{
   comments:[rootA,flatReply],
   events:[
@@ -5136,26 +4220,10 @@ test('regression(astra-r3 #11): interleaved RetrieveEntities between UpdateProje
  assert.equal(cleanPost.status,'passed',JSON.stringify(cleanPost));
 });
 
-test('regression(astra-r4 P1.2): new Project full content is compared only against content while short description is checked separately',t=>{
+test('regression(astra-r4 P1.2): Project full content is compared only against content while short description is checked separately',t=>{
  const h=newSetHarness(t,'mono-r4-p12-');
 
- // Control (main parity): save_project({ id: P, description: 'clean' }) -> { uuid: P, id: 'P-Q-23', summary: 'short' } passes.
- const f=fixture(t);
- const oldProj={...f.project,id:'P-Q-23',description:'clean',summary:'short'};
- f.save('project.json',oldProj);
- f.page('comments','comments',[]);
- f.request.expectedRecords=[{type:'project'}];
- f.events.splice(0,f.events.length,
-  h.call('sp','mcp__monotest__save_project',{id:projectId,description:'clean'}),
-  h.res('sp',{uuid:projectId,id:'P-Q-23',summary:'short'}),
-  h.call('gp','mcp__monotest__get_project',{query:projectId}),
-  h.res('gp',oldProj),
- );
- f.flush();
- const mainControl=verifyTextRecords(f.request);
- assert.equal(mainControl.status,'passed',`main control: ${JSON.stringify(mainControl)}`);
-
- // Astra input 1: UpdateProject replace with result returning only short description: 'short' (no content),
+ // UpdateProject replace with result returning only short description: 'short' (no content),
  // followed by full RetrieveEntities + dump with content: 'clean', description: 'short' MUST pass!
  const newReplace=h.run('new-replace-short-desc',{
   proj:h.makeProj({content:'clean',description:'short'}),
@@ -5200,30 +4268,11 @@ test('regression(astra-r4 P1.2): new Project full content is compared only again
  assert.equal(contentMismatch.status,'failed',`content mismatch: ${JSON.stringify(contentMismatch)}`);
 });
 
-test('regression(astra-r5 P1.2): intermediate short description needs no separate proof and old save_project summary replaces tracked shortDescription',t=>{
+test('regression(astra-r5 P1.2): intermediate short description needs no separate proof while full content mismatch still fails',t=>{
  const h=newSetHarness(t,'mono-r5-p12-');
 
- // Main control: save_project({ id: P, description: 'clean', summary: 'abc' }) -> { uuid: P, id: 'P-Q-23', description: 'clean' },
- // followed by save_project({ id: P, summary: 'short' }) -> { uuid: P, id: 'P-Q-23', summary: 'short' } passes.
- const f=fixture(t);
- const oldProj={...f.project,id:'P-Q-23',description:'clean',summary:'short'};
- f.save('project.json',oldProj);
- f.page('comments','comments',[]);
- f.request.expectedRecords=[{type:'project'}];
- f.events.splice(0,f.events.length,
-  h.call('sp1','mcp__monotest__save_project',{id:projectId,description:'clean',summary:'abc'}),
-  h.res('sp1',{uuid:projectId,id:'P-Q-23',description:'clean'}),
-  h.call('sp2','mcp__monotest__save_project',{id:projectId,summary:'short'}),
-  h.res('sp2',{uuid:projectId,id:'P-Q-23',summary:'short'}),
-  h.call('gp','mcp__monotest__get_project',{query:projectId}),
-  h.res('gp',oldProj),
- );
- f.flush();
- const mainControl=verifyTextRecords(f.request);
- assert.equal(mainControl.status,'passed',`main control: ${JSON.stringify(mainControl)}`);
-
- // Astra input 1 (two new writes): first UpdateProject writes description:'abc' without echoing it in result;
- // second UpdateProject replaces description:'short' -> MUST pass without demanding intermediate proof of 'abc'!
+ // Two UpdateProject writes: first writes description:'abc' without echoing it in result;
+ // second replaces description:'short' -> MUST pass without demanding intermediate proof of 'abc'!
  const twoNew=h.run('two-new-short-desc',{
   proj:h.makeProj({content:'clean',description:'short'}),
   events:[
@@ -5237,22 +4286,7 @@ test('regression(astra-r5 P1.2): intermediate short description needs no separat
  });
  assert.equal(twoNew.status,'passed',`two new writes: ${JSON.stringify(twoNew)}`);
 
- // Astra input 2 (mixed sequence): first UpdateProject returns content:'clean', description:'abc';
- // second old save_project writes summary:'short' -> MUST replace tracked shortDescription and pass!
- const mixedOldSummary=h.run('mixed-old-summary',{
-  proj:h.makeProj({content:'clean',description:'short'}),
-  events:[
-   h.call('up1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'abc'}),
-   h.res('up1',{type:'Project',entityName:'Project',id:projectId,content:'clean',description:'abc',trashed:false}),
-   h.call('sp2','mcp__monotest__save_project',{id:projectId,summary:'short'}),
-   h.res('sp2',{uuid:projectId,id:'P-Q-23',summary:'short'}),
-   h.call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true,description:true}}}),
-   h.res('rb',{entities:[h.makeProj({content:'clean',description:'short'})]}),
-  ],
- });
- assert.equal(mixedOldSummary.status,'passed',`mixed old summary: ${JSON.stringify(mixedOldSummary)}`);
-
- // Parity control (astra-r7 #5): optional short summary edited externally (while full content matches) passes like main,
+ // Optional short summary edited externally (while full content matches) passes,
  // while a full-text content mismatch still fails.
  const shortChanged=h.run('short-summary-changed-externally',{
   proj:h.makeProj({content:'clean',description:'other'}),

@@ -7,7 +7,7 @@ unreconciled, and before QA, merge or deploy of a shipped Issue.
 
 ## Independent QA before merge
 
-After every confirmed green ship, resolve the recipe from the product config's
+Resolve the recipe from the product config's
 `qa` block (with `.agents/mono-workflow.choices.json` laid over it) or the
 product's explicit `<!-- mono-qa product: NAME -->` record in
 `references/qa-recipes.md`. Examples, `workflows.qa`, `qaAuth`, assignment
@@ -37,12 +37,13 @@ ship certificate, current main as test-merge base and recipe. Save its expectati
 list before actions. The tester publishes the saved QA report, certificate and
 main recording on the checked issue. The orchestrator reads them back and
 confirms the publication. The project pass also publishes its report in the Project.
-Worker self-assessment cannot replace this pass. With recipe
-`earlyStart: true` (off by default) launch as soon as the code phase report is
-confirmed and the PR head is published, before green ship; the certificate is
-saved at once and checked with ship only after the same head's ship certificate is
-read back. If the head changes first, that saved report is the carry source for the
-new head (checked without ship, never a gate by itself).
+Worker self-assessment cannot replace this pass. By default (`qa.earlyStart`, pack
+default `true`), launch `mono:qa` in parallel with review as soon as the code phase
+report is confirmed and the PR head is published, before green ship; the certificate
+is saved at once and verified with ship at merge time once the same head's ship
+report is read back (`qa.earlyStart: false` waits for green ship first). If the head
+changes first, that saved report is the carry source for the new head (checked
+without ship, never a gate by itself).
 Merge still waits for green ship and green QA of one and the same head.
 
 Failed/unverified holds merge and wave installation. The certificate's `bugs` are
@@ -396,7 +397,7 @@ After green Ship and Independent QA above, invoke `mono:deploy` in this product'
 session; its script owns the merge, version proof, checks, rollback and outcome.
 It closes the Issue on merge and publishes an update only after delivery; retain
 proof and retire the worker after closeout. No deploy worker.
-Merge waits up to 4 min for the main check; on `waiting-validation` repeat the same call, no polling.
+Ordinary `kind: "pack"` (non-release) and `kind: "none"` runs close immediately on merge, and when PR CI already verified the identical merge tree Deploy skips the duplicate post-merge `main` check. Otherwise merge waits up to 4 min for the main check; on `waiting-validation` repeat the same call, no polling.
 
 ## Monitoring Protocol
 
@@ -487,6 +488,7 @@ backdates this allowance; watcher restart starts it again. At the limit emit one
 `EVENT:long-command` marked «идёт команда дольше 60 минут» (without killing the running command), then inspect progress as usual.
 A live writer with no real progress (reconnection/retry errors are not progress) for 60 awake minutes (`hangSec`, default 3600) emits one advisory `EVENT:long-command` for inspection without sending any signal (the watcher never kills live work on a timer).
 Before `EVENT:dead`, the watcher distinguishes a real crash from a finished turn (`turn.completed` / Claude `result` / Agy `SUCCESS`, emitting `EVENT:completed-without-report` when no report or decision wait exists), a correlated report, a decision wait, or a process-bound intentional stop (`stopRequested` stamped and read back by `scripts/orchestrator/stop.mjs` or `retire.mjs`, cleared on resume); it never restarts workers itself and does not repeat unchanged states.
+Host sleep (via `scripts/qa-sleep.mjs`, where `DarkWake` does not restore full wake) is excluded from watcher deadlines, progress checks, idle windows, and waits; after wake with work in flight (`workers.json` or open `waits.json`), the watcher emits one `EVENT:wake` with sleep interval, reason, `pmset -g batt` battery/charging status, and any crashed workers without spending attempts or restarting anything.
 
 A `dead` or `failed` event records its cause beside the attempt pins in
 `worker-deaths.json`. Resume all causes in the same attempt. The watcher names
@@ -1032,7 +1034,7 @@ and the review round reads it with the Issue; a refused resume records nothing.
   mono-task-change: editorial issue=<KEY> attempt=<n> entry=<номер> url=<ссылка изменения> sha256=<sha256 текста записи>
   ```
 
-  Read the Issue's comments (`list_comments` or `RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) and save the fresh response
+  Read the Issue's comments (`RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) and save the fresh response
   as `{issueId, issueKey, comments}` using the ID and key of the Issue you read.
   The comment ID must match the decision link. The export must bind the comment
   to the pinned Issue. A project attempt can use a matching Issue key, a
@@ -1096,7 +1098,7 @@ state and, in persistent mode, atomically writes its own `watcher.json` each tic
 procStart, packVersion, startedAt, beatAt, intervalSec; while `workers.json` names a
 worker it also keeps the Claude login fresh every five minutes (stderr only). It emits one stable
 line per watcher event to stdout —
-`<ISO time> EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
+`<ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
 `phase-rejected` names the task and mismatched identity fields when a phase
 report fails strict report-to-task correlation. It never accepts the report or
 suppresses liveness on its strength.

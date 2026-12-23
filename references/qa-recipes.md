@@ -451,10 +451,10 @@ idb на хосте отсутствовал. XCUITest (`xcodebuild test -only-t
 Проба сделала одну разрешённую запись в задачу Mono: главное WebM-видео
 вложением. Последовательность:
 
-1. `prepare_attachment_upload` / `PrepareFileUpload` для `video.webm`, MIME `video/webm`.
+1. `PrepareFileUpload` для `video.webm`, MIME `video/webm`.
 2. `curl -X PUT --data-binary @file` со всеми подписанными заголовками дословно:
    HTTP `200`, около 1 с; подписанная ссылка жила 60 с.
-3. `create_attachment_from_upload` / `CreateAttachmentFromUpload`, затем `get_issue` / `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"attachments":true,"comments":true}}`) для обратного чтения.
+3. `CreateAttachmentFromUpload`, затем `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"attachments":true,"comments":true}}`) для обратного чтения.
 4. Скачать вложение: SHA-256 совпал с исходным файлом. Заголовки:
    `content-type: video/webm`, `content-disposition: inline`, `accept-ranges: bytes`.
 5. Открыть задачу: в Resources строка-ссылка, элемента `<video>` нет. По клику
@@ -466,7 +466,7 @@ idb на хосте отсутствовал. XCUITest (`xcodebuild test -only-t
 записи проверили отдельной пробой вместе с `.cast` в Mono Test 06.12.2026.
 Оба файла прошли ту же цепочку, и SHA-256 скачанных файлов совпали.
 Для `.cast` использовали `application/x-asciicast`, для MP4 — `video/mp4`.
-Ссылка на PUT в этой пробе жила 60 с. Вставка через `prepare_file_upload` в
+Ссылка на PUT в этой пробе жила 60 с. Вставка вложения прямо в
 Markdown комментария или описания и проигрывание в Safari остаются непроверенными.
 
 Шаг публикации `mono:qa` загружает главное видео в ресурсы проверенной задачи
@@ -557,11 +557,11 @@ MP4 проверяли через AVFoundation.
 
 ## Ранний старт: qa.earlyStart
 
-Необязательное поле рецепта, boolean, по умолчанию выключено. При `true`
+Необязательное поле рецепта, boolean, по умолчанию включено (`true`). По умолчанию
 тестировщик стартует, как только подтверждён отчёт фазы code для опубликованной
-головы PR, параллельно ревью и CI; сертификат проверяется после ship-сертификата
-той же головы, вливание ждёт зелёные Ship и QA одной головы. Код продукта тогда
-запускается на хосте до конца ревью, поэтому флаг включает владелец по продукту.
+головы PR, параллельно ревью и CI; сертификат сохраняется сразу, а на вливании
+допуск всё равно проверяет зелёные Ship и QA одной и той же головы. `false`
+возвращает последовательный запуск после зелёного Ship.
 
 ## Сверка экранов до ревью: qa.screenCheck
 

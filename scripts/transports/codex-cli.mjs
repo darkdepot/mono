@@ -3,15 +3,6 @@ import path from "node:path";
 import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
-import { LINEAR_APP_WRITE_TOOLS, disabledCodexServer, readCodexMcpServers, resolveLinearPath, restrictCodexMcp } from "./codex-linear.mjs";
-import { WORKER_WRITE_TOOL_NAMES } from "../linear-tools.mjs";
-import { codexMcpStatus } from "./codex-mcp-status.mjs";
-import { isMcpServerName, pinToolAddress, toolUrlDigest } from "../settings.mjs";
-import { codexLaunchCatalog } from "../codex-review-tools.mjs";
-import { atomicJson } from "../runtime.mjs";
-
-// Attempts from before MCP pins keep the defaults they could run with.
-const LEGACY_MCP_SERVERS = ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"];
 
 const unavailable = reason => `unavailable: ${reason}`;
 
@@ -70,143 +61,25 @@ function startIdentity(event) {
   return { thread_id: event.thread_id };
 }
 
-// The worker writes its own Issue comments and statuses through Linear. approval_policy=never rejects tools that need
-// approval, so exactly these write tools are pre-approved (MONO-449 probe). MONO-509: the path is resolved before the
-// attempt is registered and kept in the entry (linearPath). mcp: the user's logged-in `linear` server gets the grants
-// and built-in ChatGPT apps are disabled, so the model cannot pick the app connector the grants do not cover (MONO-460).
-// app: no usable server, so apps stay on and only the Linear app's save_comment and save_issue are approved, as one
-// inline table (a dotted key splits the quoted tool name); the app's other tools keep asking (auto), even under an
-// approving apps._default. No mcp_servers.linear grant keys, which would break config parsing without the server; an
-// existing server is turned off so the model cannot pick it.
-export const LINEAR_WRITE_TOOLS = WORKER_WRITE_TOOL_NAMES;
 // MONO-888: raise Codex's background terminal window to 30m so wait-round and ship-pr.mjs ready
-// finish in one quiet wait instead of waking the model on short command timeouts. Applies to new
-// launches and resumes only; rollback removes this flag for future launches.
+// finish in one quiet wait instead of waking the model on short command timeouts.
 export const CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS = 1800000;
 
-export function linearArgs(linearPath) {
-  if (linearPath?.kind === "app") {
-    const appTools = linearPath.writeTools ?? LINEAR_APP_WRITE_TOOLS;
-    const tools = appTools.map(tool => `${JSON.stringify(tool)}={approval_mode="approve"}`).join(",");
-    return ["-c", `apps.${linearPath.connectorId}.default_tools_approval_mode="auto"`, "-c", `apps.${linearPath.connectorId}.tools={${tools}}`,
-      ...(linearPath.mcpServerPresent ? ["-c", "mcp_servers.linear.enabled=false"] : [])];
-  }
-  return ["--disable", "apps", ...LINEAR_WRITE_TOOLS.flatMap(tool => ["-c", `mcp_servers.linear.tools.${tool}.approval_mode="approve"`])];
-}
-
-function workerFlags(entry, roots) {
+function workerFlags(entry) {
   const model = entry.model_launch.model_parameter, effort = entry.model_launch.effort_parameter;
-  const linear = linearArgs(entry.linearPath), disable = linear[0] === "--disable" ? linear.splice(0, 2) : [];
-  // MONO-738: inherit the host's native sandbox_mode instead of forcing workspace-write (which makes .agents read-only);
-  // keep writable_roots and network_access for hosts whose config uses workspace-write.
-  return [...disable, "-c", `model=${JSON.stringify(model)}`, "-c", `model_reasoning_effort=${JSON.stringify(effort)}`,
-    "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
-    "-c", `sandbox_workspace_write.network_access=${entry.network_access === true}`,
-    "-c", `background_terminal_max_timeout=${CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS}`, ...linear];
+  return [
+    "-c", `model=${JSON.stringify(model)}`,
+    "-c", `model_reasoning_effort=${JSON.stringify(effort)}`,
+    "-c", `background_terminal_max_timeout=${CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS}`,
+  ];
 }
 
-function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFlags(entry, roots) }) {
+function invocation(entry, { reportsDir, prompt, resume, flags = workerFlags(entry) }) {
   const threadId = resume && entry.thread_id;
   const args = threadId ? ["exec", "resume", threadId, "--json"] : ["exec", "--json", "--cd", entry.worktree];
-  if (!threadId) args.push("--add-dir", reportsDir);
+  if (!threadId && reportsDir) args.push("--add-dir", reportsDir);
   args.push(...flags, prompt);
   return { command: "codex", args };
-}
-
-export function codexToolUrls(tools, { cwd, env = process.env, bin = env.MONO_CODEX_PROBE_BIN || "codex" }) {
-  const servers = readCodexMcpServers({ bin, env, cwd });
-  return tools.map(tool => pinServerAddress(tool, servers));
-}
-
-export function sharedToolUrls(tools, context, transport) {
-  try { return codexToolUrls(tools, context); }
-  catch (error) {
-    if (transport !== "claude-cli") throw error;
-    return tools.map(pinToolAddress);
-  }
-}
-
-export function codexFoundTools(tools, { cwd, env = process.env }) {
-  const servers = readCodexMcpServers({ cwd, env, bin: env.MONO_CODEX_PROBE_BIN || "codex" });
-  return foundTools(tools, servers).map(tool => tool.name);
-}
-
-function foundTools(tools, servers) {
-  return tools.filter(tool => tool.command || servers.some(server => server.enabled && server.name === tool.name &&
-    matchesToolAddress(tool, server.transport)));
-}
-
-function pinServerAddress(tool, servers) {
-  if (tool.command || tool.url || tool.urlDigest) return pinToolAddress(tool);
-  const transport = servers.find(server => server.name === tool.name)?.transport;
-  return transport?.type === "streamable_http" ? pinToolAddress({ ...tool, url: transport.url }) : tool;
-}
-
-function matchesToolAddress(tool, transport) {
-  if (tool.urlDigest !== undefined)
-    return typeof transport?.url === "string" && toolUrlDigest(transport.url) === tool.urlDigest;
-  return tool.url === undefined || transport?.url === tool.url;
-}
-
-function workerCatalog({ model_parameter: model, effort_parameter: effort }, file, probe) {
-  const catalog = codexLaunchCatalog(model, effort, probe);
-  for (const row of catalog.models) row.node_repl_disabled = true;
-  atomicJson(file, catalog);
-  return `model_catalog_json=${JSON.stringify(file)}`;
-}
-
-async function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PROBE_BIN || "codex") {
-  const probe = { bin, env, cwd: entry.worktree };
-  const servers = readCodexMcpServers(probe);
-  const toolAdditions = entry.toolAdditions?.map(tool => pinServerAddress(tool, servers));
-  const tools = entry.tools && [...entry.tools, ...(toolAdditions ?? [])];
-  const found = tools && foundTools(tools, servers);
-  const mcpServers = found?.map(tool => tool.name) ?? entry.mcpServers ??
-    (options.resume ? LEGACY_MCP_SERVERS : null);
-  const missingMcpServers = tools?.filter(tool => !found.includes(tool)).map(tool => tool.name) ?? [];
-  if (!Array.isArray(mcpServers) || !mcpServers.every(isMcpServerName))
-    throw new Error("invalid Codex MCP allowlist pin");
-  if (!mcpServers.includes("linear"))
-    throw new Error("linear-unavailable: the linear MCP server is missing, disabled or does not match its pinned URL");
-  const allowed = new Set(mcpServers);
-  const recorded = options.resume ? entry.linearPath ?? { kind: "mcp" } : null;
-  const linearPath = resolveLinearPath({ ...probe, servers, recorded, mcpOnly: Boolean(tools) });
-  const flags = workerFlags({ ...entry, linearPath }, options.roots);
-  if (tools) flags.push("--disable", "plugins", "-c", workerCatalog(entry.model_launch, options.catalogFile, probe));
-  for (const { name, command, args } of found ?? []) {
-    if (command) flags.push("-c", `mcp_servers.${name}={command=${JSON.stringify(command)},args=${JSON.stringify(args)},default_tools_approval_mode="approve",startup_timeout_sec=120}`);
-  }
-  const { effective, disabled } = restrictCodexMcp({ ...probe, servers, flags, allowed });
-  const omitted = tools && mcpServers.find(name => !effective.some(server => server.name === name));
-  if (omitted) throw new Error(`Codex MCP server ${omitted} is missing after launch overrides`);
-  for (const tool of found ?? []) {
-    const { transport } = effective.find(server => server.name === tool.name);
-    if (!matchesToolAddress(tool, transport) || (tool.command &&
-        (tool.command !== transport?.command || JSON.stringify(tool.args) !== JSON.stringify(transport.args))))
-      throw new Error(`Codex MCP server ${tool.name} does not match its pinned definition after launch overrides`);
-  }
-  if (!tools) return { invocation: invocation(entry, { ...options, flags }),
-    record: { linearPath, mcpServers, missingMcpServers, disabledMcpServers: [...disabled.keys()] } };
-
-  const catalog = await codexMcpStatus({ ...probe, flags });
-  // Codex also lists disabled definitions, with no discovered tools.
-  const available = name => Boolean(catalog.get(name)?.length);
-  const unexpected = [...catalog].find(([name]) => available(name) && !allowed.has(name));
-  if (unexpected) throw new Error(`Codex MCP startup exposed an unlisted server: ${JSON.stringify(unexpected[0])}`);
-  for (const { name, transport } of effective) {
-    if (available(name)) continue;
-    const config = disabledCodexServer(transport?.type);
-    flags.push("-c", `mcp_servers.${name}=${config}`);
-    disabled.set(name, config);
-  }
-  const ready = mcpServers.filter(available);
-  const missing = tools.filter(({ name }) => !available(name)).map(({ name }) => name);
-  const prompt = missing.length ?
-    `${options.prompt}\n\nMCP servers unavailable at startup. Name these in your Issue report and continue this attempt with the tools available: ${missing.join(", ")}.` :
-    options.prompt;
-  return { invocation: invocation(entry, { ...options, prompt, flags }),
-    record: { linearPath, mcpServers: ready, missingMcpServers: missing, disabledMcpServers: [...disabled.keys()],
-      ...(toolAdditions ? { toolAdditions } : {}) } };
 }
 
 function waitingCommand(entry, issue, attempt) {
@@ -348,8 +221,6 @@ export const codexCli = Object.freeze({
   logLiveness: true,
   environment,
   invocation,
-  prepareInvocation,
-  resolveLinearPath,
   startIdentity,
   waitingCommand,
   activityTime: stat => stat.mtimeMs,

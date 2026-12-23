@@ -17,14 +17,12 @@ import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackL
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
 import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
-import { checkLogins, checkModels, enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, parsePackageStart } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
-import { sharedToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -139,7 +137,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   let workbench;
   if (checkSnapshot) {
     if (issueOnly && !path.isAbsolute(args["owner-comments"] ?? ""))
-      throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
+      throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh RetrieveEntities comments read of the Issue");
     const context = readJson(issueOnly ? commentsPath(args["owner-comments"], "--owner-comments", inputGrants) : path.join(args.snapshot, "issue-context.json"));
     workbench = checkSnapshot(body, context?.issueId, issueOnly ? null : context?.projectId, context);
   }
@@ -227,8 +225,6 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
   const gateBase = { worktree: repo, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };
   const modelRoutes = resolveWorkerPins({ ...gateBase, role, transport: transport.transport, modelReason: reason });
-  const precheckedLogins = await checkLogins(modelRoutes, role, { transport: transport.transport });
-  const precheckedModels = checkModels(modelRoutes, { packRoot, transport: transport.transport });
   const mode = shipBotMode(baseConfig);
   const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
@@ -255,13 +251,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       };
       const actualBranch = git(worktree, "branch", "--show-current");
       if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
-      let tools;
-      try {
-        tools = transport.transport === "agy-cli"
-          ? configuredTools.map(pinToolAddress)
-          : sharedToolUrls(configuredTools, { cwd: worktree }, transport.transport);
-      }
-      catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
+      const tools = configuredTools.map(pinToolAddress);
       fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
       const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...lockedGrants.extras].map(value => fs.realpathSync(value)))].sort();
       evidenceStorage(evidenceRoot, [args.root, ...lockedGrants.inputGrants, ...roots], transport.transport);
@@ -419,7 +409,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       try {
         started = await spawnWorker(
           { ...request, ...(issueOnly ? { ownerComments: args["owner-comments"], sourceComments: args["source-comments"] } : {}) },
-          { beforeStart, onRefusal, budget: origin, holdsAttemptLock: true, precheckedLogins, precheckedModels, deferConfirm: true }
+          { beforeStart, onRefusal, budget: origin, holdsAttemptLock: true, deferConfirm: true }
         );
       } catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
       return { started, request, gateFile, dispatchFile, spawnFile, snapshot, pinsDigest, launchMerge };
@@ -437,7 +427,6 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
 }
 
 if (isMain(import.meta.url)) {
-  enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
     if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake direct|wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL]\nExplicit facts: --open-decisions N --verification JSON [--moves JSON] [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. Starts directly without watcher pulse, control.state admission, or two-phase ACK; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");

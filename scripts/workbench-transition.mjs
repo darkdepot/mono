@@ -22,13 +22,11 @@ import {
 
 const output = value => console.log(typeof value === 'string' ? value : JSON.stringify(value));
 const token = () => randomBytes(24).toString('hex');
-const readTool = 'mcp__linear__get_project';
-const readTools = new Set(['mcp__linear__get_project', 'mcp__linear__RetrieveEntities']);
+const readTools = new Set(['mcp__linear__RetrieveEntities']);
 const matchesProjectRead = (call, project, projectId) =>
-  (call.name === readTool && isDeepStrictEqual(call.input, { query: project })) ||
-  (call.name === 'mcp__linear__RetrieveEntities' && Array.isArray(call.input?.entities) &&
+  call.name === 'mcp__linear__RetrieveEntities' && Array.isArray(call.input?.entities) &&
     call.input.entities.length === 1 && call.input.entities[0]?.type === 'Project' &&
-    [project, projectId].filter(Boolean).includes(call.input.entities[0].id));
+    [project, projectId].filter(Boolean).includes(call.input.entities[0].id);
 const identify = ({ claude, workbench }) => ({ claude, workbench });
 const resultsOnly = body => Array.isArray(body) && body.length > 0 && body.every(part => part.type === 'tool_result');
 

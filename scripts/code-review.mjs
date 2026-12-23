@@ -8,8 +8,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { digest, atomicJson, readJson, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
-import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
-import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
+import { claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
+function decodeChildBytes(value) {
+  try { return typeof value === 'string' ? value : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value ?? Buffer.alloc(0)); }
+  catch { throw new Error('child process output unreadable: non-UTF8 stream'); }
+}
 
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, RECHECK_ROUND, helperTiming } from './timing.mjs';
@@ -376,78 +379,66 @@ export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot(), pi
   reviewFamilies(roles, packRoot);
   return roles;
 }
-export function roleInvocation(role, route, { scratch, worktree, schemaFile }) {
-  // Launch from a neutral directory: repository settings/hooks are never executable configuration.
-  const names = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SystemRoot', 'PATHEXT', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'];
-  const env = Object.fromEntries(names.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]));
-  const policy = gitReadPolicy(worktree, env); Object.assign(env, policy.env);
+function gitTopLevel(dir, policy) {
+  if (!dir || !fs.existsSync(dir)) return null;
+  try {
+    const out = readGit(dir, policy.env, policy.args, ['rev-parse', '--show-toplevel']).trim();
+    return out || null;
+  } catch { return null; }
+}
+function disposableReviewClone(repo, policy, { scratch, head } = {}) {
+  const realRepo = fs.realpathSync(repo);
+  const realScratch = scratch && fs.existsSync(scratch) ? fs.realpathSync(scratch) : null;
+  const insideRepo = realScratch && (realScratch === realRepo || realScratch.startsWith(realRepo + path.sep));
+  const parent = realScratch && !insideRepo ? realScratch : os.tmpdir();
+  const cloneRoot = fs.mkdtempSync(path.join(parent, 'mono-review-git-'));
+  try {
+    readGit(parent, policy.env, policy.args, ['clone', '--shared', '--no-checkout', '--quiet', '--', realRepo, cloneRoot]);
+    let targetHead = head && /^[a-f0-9]{40}$/.test(head) ? head : null;
+    if (!targetHead) {
+      try { targetHead = readGit(realRepo, policy.env, policy.args, ['rev-parse', '--verify', 'HEAD']).trim(); } catch { targetHead = null; }
+    }
+    if (targetHead && /^[a-f0-9]{40}$/.test(targetHead)) {
+      readGit(cloneRoot, policy.env, policy.args, ['update-ref', '--no-deref', 'HEAD', targetHead]);
+    }
+    readGit(cloneRoot, policy.env, policy.args, ['config', '--unset-all', 'remote.origin.url'], false, null, { allowedStatuses: [0, 5] });
+    readGit(cloneRoot, policy.env, policy.args, ['config', '--unset-all', 'remote.origin.pushurl'], false, null, { allowedStatuses: [0, 5] });
+    return { root: cloneRoot, gitDir: path.join(cloneRoot, '.git') };
+  } catch (error) {
+    fs.rmSync(cloneRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+export function roleInvocation(role, route, { scratch, worktree, sourceRepo = null, head = null, schemaFile }) {
+  // Inherit normal host session settings without narrowing rights or touching global host configs.
+  const env = { ...process.env };
+  const policyTarget = sourceRepo && fs.existsSync(sourceRepo) ? sourceRepo : worktree;
+  const policy = gitReadPolicy(policyTarget, env); Object.assign(env, policy.env);
   const gitSettings = policy.args.filter((value, index) => policy.args[index - 1] === '-c');
   env.GIT_CONFIG_COUNT = String(gitSettings.length);
   gitSettings.forEach((setting, index) => {
     const split = setting.indexOf('='); env[`GIT_CONFIG_KEY_${index}`] = setting.slice(0, split); env[`GIT_CONFIG_VALUE_${index}`] = setting.slice(split + 1);
   });
-  // Roles already receive pinned diffs/context and read files directly. Neutralize
-  // Git discovery as defense in depth; the pinned export has no .git directory.
-  env.GIT_DIR = '/dev/null'; env.GIT_WORK_TREE = '/dev/null';
-  const common = { cwd: scratch, env, boundary: {
-    requested: { shellPolicy: 'read-only; network denied by sandbox', writes: false, networkTools: false, connectors: false, hooks: false, subagents: false }, observed: null,
-    credentialReads: route.engine === 'codex' ? 'not-enforced; same machine read access as worker (owner accepted 2026-11-01)' : 'file tools confined to worktree; credential deny rules',
+  // Point reviewers at a disposable shared clone so git history reads succeed while writes stay out of the source repo.
+  const repoRoot = sourceRepo ? gitTopLevel(sourceRepo, policy)
+    : (worktree && fs.existsSync(path.join(worktree, '.git')) ? gitTopLevel(worktree, policy) : null);
+  const clone = repoRoot ? disposableReviewClone(repoRoot, policy, { scratch, head }) : null;
+  if (clone) {
+    env.GIT_DIR = clone.gitDir;
+    env.GIT_WORK_TREE = clone.root;
+  }
+  const common = { cwd: scratch, env, ...(clone ? { reviewGitClone: clone.root } : {}), boundary: {
+    requested: { hostInherited: true }, observed: null,
     role, engine: route.engine, family: route.provider.id, model: route.model, servedModel: null,
   } };
   if (route.engine === 'codex') {
-    const sourceHome = env.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const home = path.join(scratch, 'codex-home');
-    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-    const auth = path.join(home, 'auth.json');
-    if (!fs.existsSync(auth)) {
-      fs.symlinkSync(path.join(sourceHome, 'auth.json'), auth);
-      seedCodexModelCache(sourceHome, home);
-    }
-    env.CODEX_HOME = home;
-    const catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd: scratch, env });
-
-    return { ...common, command: 'codex', args: ['exec', '--ignore-user-config', '--ignore-rules',
-    '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--cd', scratch, '--json',
-    '--model', route.model, '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
-    '-c', 'approval_policy="never"', '-c', 'shell_environment_policy.inherit="all"', '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
-    ...CODEX_REVIEW_TOOL_OVERRIDES,
-    '--output-schema', schemaFile, '-'] };
+    return { ...common, command: 'codex', args: ['exec', '--ephemeral', '--skip-git-repo-check', '--cd', scratch, '--json',
+      '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
+      '--output-schema', schemaFile, '-'] };
   }
-  assertReadableWorktree(worktree);
-  const deny = claudeDeniedRoots();
-  const settings = { disableAllHooks: true, disableClaudeAiConnectors: true, enableAllProjectMcpServers: false, enabledPlugins: {},
-    permissions: { defaultMode: 'dontAsk', disableBypassPermissionsMode: 'disable', allow: ['Read', 'Glob', 'Grep'],
-      deny: ['Edit', 'Write', 'Bash', 'Agent', 'Task', 'WebFetch', 'WebSearch', ...deny.flatMap(file => [`Read(/${file})`, `Read(/${file}/**)`])] } };
-  return { ...common, command: 'claude', args: ['-p', '--safe-mode', '--restricted', '--setting-sources', '', '--settings', JSON.stringify(settings),
-    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--no-chrome', '--disable-slash-commands',
-    '--tools', 'Read,Glob,Grep', '--permission-mode', 'dontAsk', '--permission-prompts', 'none', '--add-dir', worktree,
+  return { ...common, command: 'claude', args: ['-p', '--add-dir', worktree,
     '--no-session-persistence', '--model', route.model, '--effort', route.effort, '--output-format', 'stream-json', '--verbose',
     '--json-schema', fs.readFileSync(schemaFile, 'utf8')] };
-}
-function claudeDeniedRoots() {
-  return ['.ssh', '.aws', '.codex', '.claude', '.config', '.mono-agent-workflow'].map(name => path.join(os.homedir(), name));
-}
-function assertReadableWorktree(worktree) {
-  const real = fs.realpathSync(worktree);
-  for (const root of claudeDeniedRoots()) {
-    const denied = fs.existsSync(root) ? fs.realpathSync(root) : root;
-    requireValue(real !== denied && !real.startsWith(denied + path.sep), `Claude denied directory contains reviewed worktree: ${denied}`);
-  }
-}
-function checkCodexStderr(stderr) {
-  requireValue(!/mcp[:_ ]|mcp-server|rmcp|https?:\/\//i.test(stderr), 'MCP/network startup observed in role stderr');
-}
-export function subscriptionStatus(engine, result) {
-  requireValue(result.status === 0 && !result.error, 'native subscription login not confirmed');
-  if (engine === 'codex') {
-    const lines = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.split(/\r?\n/).map(line => line.trim());
-    requireValue(lines.includes('Logged in using ChatGPT') && !lines.some(line => /API key/i.test(line)), 'Codex requires ChatGPT subscription login');
-    return { requested: 'subscription', observed: 'ChatGPT', positive: true };
-  }
-  let auth; try { auth = JSON.parse(result.stdout); } catch { throw new Error('Claude subscription login not confirmed'); }
-  requireValue(auth.loggedIn === true && auth.authMethod === 'claude.ai' && auth.apiProvider === 'firstParty' &&
-    ['pro', 'max', 'team', 'enterprise'].includes(auth.subscriptionType), 'Claude requires native subscription login');
-  return { requested: 'subscription', observed: auth.authMethod, positive: true };
 }
 function transportEvents(stdout) {
   return stdout.trim().split('\n').map(line => {
@@ -458,12 +449,10 @@ function codexResponse(result) {
   const events = transportEvents(result.stdout);
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
   requireValue(events.some(event => event.type === 'turn.completed') && final && !events.some(event => event.type === 'error' || event.type === 'turn.failed' || event.item?.type === 'error'), 'Codex did not complete');
-  requireValue(events.every(event => !event.item || ['agent_message', 'reasoning', 'command_execution'].includes(event.item.type)), 'role used forbidden tool');
   return { response: final.item.text, usage: events.filter(event => event.type === 'turn.completed').at(-1)?.usage ?? null };
 }
 function observeServedModels(boundary, stdout, phase = 'task') {
   boundary.servedModels ??= []; boundary.modelObservations ??= [];
-  let fallback;
   const add = (model, source, current = false) => {
     if (!text(model)) return;
     if (!boundary.servedModels.includes(model)) boundary.servedModels.push(model);
@@ -478,21 +467,12 @@ function observeServedModels(boundary, stdout, phase = 'task') {
     add(event.message?.model, 'message.model', true);
     if (event.subtype === 'model_refusal_fallback') {
       add(event.original_model, 'fallback.original_model'); add(event.fallback_model, 'fallback.fallback_model', true);
-      fallback ??= event;
     }
     for (const field of ['modelUsage', 'model_usage_since_last_result']) if (object(event[field]))
       for (const [model, usage] of Object.entries(event[field])) {
         add(model, field); add(usage?.canonicalModel, `${field}.canonicalModel`);
       }
   }
-  return fallback;
-}
-
-function modelFallbackError(role, route, fallback) {
-  if (!fallback) return null;
-  const replacement = text(fallback.fallback_model) ? ` → ${stderrReason(fallback.fallback_model)}` : '';
-  return Object.assign(new Error(`${role} (${route.model}): model_refusal_fallback${replacement}; requested model refused`),
-    { modelFallback: true });
 }
 // The reviewer registration lock of a collector's started file. Its holder is published complete (pid and start time,
 // a hard link of a written file); a holder whose pid no longer runs with that start time died holding it and its lock
@@ -680,72 +660,58 @@ export function runInvocation(
       child.stdin.end(prompt);
     });
 }
-async function executeRole({ role, route, prompt, worktree, packRoot, stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000, stallSec = stallNotifyMs / 1000, onStall, signal = null, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants) }) {
+async function executeRole({ role, route, prompt, worktree, sourceRepo = null, head = null, packRoot, stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000, stallSec = stallNotifyMs / 1000, onStall, signal = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants) }) {
   if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
-  // A Claude role first gets a fresh login: on the host an expiring one is refreshed, in the worker sandbox it is only read.
-  // A relaunch after a forced refresh reuses that refresh's result instead of checking again.
-  const login = route.engine === 'claude' ? checked ?? await ensureLogin() : null;
   const scratch = makeScratch('mono-review-role-');
-  let captured = '', capturedErr = '', boundary = null;
+  let captured = '', capturedErr = '', boundary = null, reviewGitClone = null;
   try {
     const schemaFile = path.join(packRoot, 'skills/code-review', `${ROLE_FILES[role]}.schema.json`);
-    const invocation = roleInvocation(role, route, { scratch, worktree, schemaFile });
+    const invocation = roleInvocation(role, route, { scratch, worktree, sourceRepo, head, schemaFile });
+    reviewGitClone = invocation.reviewGitClone ?? null;
     boundary = invocation.boundary;
-    if (login) boundary.login = { status: login.status, ...(login.reason ? { reason: login.reason } : {}) };
     const started = Date.now();
-    const authArgs = route.engine === 'codex' ? ['login', 'status'] : ['--safe-mode', '--setting-sources', '', 'auth', 'status', '--json'];
-    const auth = spawnSync(invocation.command, authArgs,
-      { cwd: invocation.cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'], input: '', timeout: 30000, maxBuffer: 64 * 1024 });
-    const authResult = { stdout: decodeChildBytes(auth.stdout), stderr: decodeChildBytes(auth.stderr), status: auth.status, error: !!auth.error };
-    try { invocation.boundary.auth = subscriptionStatus(route.engine, authResult); }
-    catch (error) {
-      if (route.engine === 'claude') { try { error.loginFailure = JSON.parse(authResult.stdout)?.loggedIn === false; } catch {} }
-      // A logged-out Codex is an environmental login cause too, but never goes through Claude's login refresh.
-      else if (!authResult.error && /not logged in/i.test(`${authResult.stdout}\n${authResult.stderr}`)) error.codexLoginMissing = true;
-      throw error;
-    }
     if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
     const result = await runInvocation(invocation, prompt, stallNotifyMs, { stallSec, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}) });
     captured = result.stdout; capturedErr = result.stderr;
-    const rejected = modelFallbackError(role, route, observeServedModels(boundary, captured));
-    if (rejected) throw rejected;
+    observeServedModels(boundary, captured);
     let response, usage = null;
     if (route.engine === 'claude') {
       const events = transportEvents(result.stdout);
       const init = events.find(event => event.type === 'system' && event.subtype === 'init');
-      requireValue(init && Array.isArray(init.tools) && init.tools.length > 0 && init.tools.every(tool => ['Read', 'Glob', 'Grep', 'StructuredOutput'].includes(tool)) && Array.isArray(init.mcp_servers) && init.mcp_servers.length === 0, 'forbidden or missing observed Claude tool surface');
-      invocation.boundary.observed = { tools: init.tools, mcpServers: init.mcp_servers, source: 'CLI system init' };
+      if (init) invocation.boundary.observed = { tools: init.tools ?? [], mcpServers: init.mcp_servers ?? [], source: 'CLI system init' };
       const envelope = events.filter(event => event.type === 'result').at(-1);
       requireValue(envelope, 'Claude result missing');
       requireValue(envelope.is_error !== true && envelope.subtype === 'success', 'Claude did not complete');
       response = envelope.structured_output; usage = envelope.usage ?? null;
       requireValue(object(response), 'Claude structured output missing');
     } else {
-      checkCodexStderr(result.stderr);
       ({ response, usage } = codexResponse(result));
-      invocation.boundary.observed = { mcpServers: [], connectors: false, subagents: false, source: 'CLI runtime event stream' };
+      invocation.boundary.observed = { source: 'CLI runtime event stream' };
     }
     return { response, usage, elapsedMs: Date.now() - started, boundary: invocation.boundary };
   } catch (error) {
     error.rawAnswer ??= captured;
     // MONO-504: a CLI that exits cleanly on a failed turn (an overloaded model, a rate limit) names that cause too.
     if (!error.processFailure && !error.infra) error.infra = streamFailureCause(error.rawAnswer);
-    if (boundary && !error.modelFallback) {
-      const refused = modelFallbackError(role, route, observeServedModels(boundary, error.rawAnswer));
-      if (refused) error = Object.assign(refused, { rawAnswer: error.rawAnswer, interrupted: error.interrupted });
-    }
-    // An expired or missing login is named, never a bare «role failed (N)».
-    if (route.engine === 'claude' && !error.modelFallback && !error.interrupted && !error.exceeded &&
+    if (boundary) observeServedModels(boundary, error.rawAnswer);
+    // An expired or missing login is named from the actual CLI output, never a bare «role failed (N)».
+    if (route.engine === 'claude' && !error.interrupted && !error.exceeded &&
         (error.loginFailure || claudeLoginFailure({ stdout: error.rawAnswer, stderr: error.stderrText ?? capturedErr }))) {
       error.loginFailure = true;
-      error.message = `${LOGIN_FAILURE_REASON}: ${error.message}${login && login.status !== 'fresh' ? `; login before the role: ${login.status}${login.reason ? ` (${login.reason})` : ''}` : ''}`;
+      error.message = `${LOGIN_FAILURE_REASON}: ${error.message}`;
+    } else if (route.engine === 'codex' && !error.interrupted && !error.exceeded &&
+        /not logged in|please log in|codex login/i.test(`${error.rawAnswer ?? ''}\n${error.stderrText ?? capturedErr}`)) {
+      error.codexLoginMissing = true;
     }
     // The engine's own reason (for example Codex input_too_large) is kept, trimmed and without secrets.
     const detail = typeof error.stderrText === 'string' ? stderrReason(error.stderrText) : '';
     if (detail) error.message = `${error.message}; stderr: ${detail}`;
     delete error.stderrText;
     error.boundary = boundary; throw error;
-  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  } finally {
+    if (reviewGitClone) fs.rmSync(reviewGitClone, { recursive: true, force: true });
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 }
 // MONO-483: why a role attempt failed. Environmental causes (timeout, host-slept, network, login; MONO-504: an overloaded
 // model, a rate limit) let the orchestrator retry the review after restoring the host without a task change and without
@@ -769,12 +735,6 @@ export function roleFailureCause(error, { answered = false, slept = false } = {}
 // Wall clock against monotonic clock: on macOS the monotonic clock stands still while the host sleeps.
 const systemClock = { wall: () => Date.now(), mono: () => performance.now() };
 const hostLoad = () => ({ load1: os.loadavg()[0], cpus: os.cpus().length });
-// One login refresh after a role failed on its login; the caller then relaunches the role once.
-async function refreshAfterLoginFailure(error, ensureLogin) {
-  const refresh = await ensureLogin({ force: true });
-  error.message = `${error.message}; login refresh: ${refresh.status}${refresh.reason ? ` (${refresh.reason})` : ''}`;
-  return refresh;
-}
 const ROLE_FILES = { 'code-review': 'reviewer', 'code-review-checker': 'checker', 'remark-check': 'remark-check' };
 function promptFor(packRoot, role, context) {
   const template = fs.readFileSync(path.join(packRoot, 'skills/code-review', `${ROLE_FILES[role]}.md`), 'utf8');
@@ -1100,7 +1060,7 @@ export function checkerBatches(findings, promptFor, limit = CHECKER_BATCH_FINDIN
 export const ROLE_STALL_NOTIFY_SEC = 1800;
 const roleStall = secondMs => ({ stallNotifyMs: ROLE_STALL_NOTIFY_SEC * secondMs, stallSec: ROLE_STALL_NOTIFY_SEC });
 // The only round boundary. Callers persist/sign the returned record; manual mode only prints it.
-export async function runReviewRound(input, { runRole = executeRole, ensureLogin: baseLogin = ensureClaudeLogin, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor, onStall, signal = null } = {}) {
+export async function runReviewRound(input, { runRole = executeRole, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor, onStall, signal = null } = {}) {
   const { worktree, head, base, contract, risk = 'standard', config = {}, packRoot = runtimePackRoot(), ownFragment = null } = input;
   // MONO-518: the task's own release fragment is always inside its scope: a finding there is never out of contract.
   const ownScope = finding => !!ownFragment && finding?.file === ownFragment;
@@ -1160,10 +1120,6 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const roles = resolveReviewRoles(config, packRoot, input.roles);
     reviewPair = roles['code-review'].engine === roles['code-review-checker'].engine ? 'одна семья' : null;
     const stall = roleStall(secondMs);
-    // Groups run in parallel: login checks and refreshes of one round run one at a time.
-    let loginChain = Promise.resolve();
-    const serialLogin = options => { const next = loginChain.then(() => options === undefined ? baseLogin() : baseLogin(options)); loginChain = next.catch(() => {}); return next; };
-    assertReadableWorktree(worktree);
     requireValue(!setupGit(['diff', '--raw', '--no-renames', base, head, '--'], {}, false, { checkIndex: false }).split('\n')
       .some(row => /^:(?:160000 \d{6}|\d{6} 160000) /.test(row)), 'gitlink changes are unsupported; review the submodule separately');
     const changedFiles = (from, to) => setupGit(['diff', '--name-only', '--no-renames', '-z', from, to, '--'], {}, false, { checkIndex: false }).split('\0').filter(Boolean);
@@ -1266,7 +1222,6 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const view = result => result.parts.filter(part => !binary.has(part.file)).map(part => part.diff).join('');
     const diff = view(full);
     exported = exportReviewTree(worktree, head, binary, grants);
-    assertReadableWorktree(exported.root);
     const rulesFile = path.join(exported.root, 'AGENTS.md');
     const rules = fs.existsSync(rulesFile) ? fs.readFileSync(rulesFile, 'utf8') : '';
     const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
@@ -1303,17 +1258,15 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       return build(role, extra, fitReviewBinary(promptSize(bare), limit));
     };
     const call = async (role, prompt, parse, group = null, onAnswer = null) => {
-      const ensureLogin = serialLogin;
       // No role call ever carries a prompt over its engine's input limit.
       requireValue(promptSize(prompt) <= limitFor(role), `${role} input of ${promptSize(prompt)} bytes is over the ${roles[role].engine} input limit of ${limitFor(role)} bytes`);
       const cost = { role, engine: roles[role].engine, model: roles[role].model, family: roles[role].provider.id, ...(group ? { group } : {}) };
-      let login = null;
       for (let attempt = 1; attempt <= 2; attempt++) {
         let started, wall, mono, result, answered = false;
         try {
           if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
           started = Date.now(); wall = clock.wall(); mono = clock.mono();
-          result = await runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), ...(login ? { login } : {}), grants });
+          result = await runRole({ role, route: roles[role], worktree: exported.root, sourceRepo: worktree, head, packRoot, prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants });
           answered = true;
           costs.push({ ...cost, attempt, elapsedMs: result?.elapsedMs ?? null, usage: result?.usage ?? null, boundary: result?.boundary ?? null });
           const parsed = parse(result?.response, attempt);
@@ -1321,13 +1274,11 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
           return parsed;
         } catch (error) {
           // A malformed or failed answer is retried once; an interrupted role is never relaunched.
-          // A login failure gets one login refresh before that single retry.
-          if (error?.loginFailure && attempt === 1 && error?.interrupted !== true) login = await refreshAfterLoginFailure(error, ensureLogin);
           const reason = clipped(String(error?.message ?? error)).text, interrupted = error?.interrupted === true;
           const cause = roleFailureCause(error, { answered, slept: started !== undefined && gap(wall, mono) });
           if (!answered) costs.push({ ...cost, attempt, elapsedMs: started === undefined ? 0 : Date.now() - started, usage: null, boundary: error?.boundary ?? null, failure: true });
           record.failures.push({ head, round: number, role, ...(group ? { group } : {}), attempt, reason, cause, answer: error?.answerDiagnostic ?? clipped(answered ? result?.response : error?.rawAnswer) });
-          if (attempt === 2 || interrupted || error?.modelFallback) { roleFailure = true; throw Object.assign(new Error(reason), { interrupted }); }
+          if (attempt === 2 || interrupted) { roleFailure = true; throw Object.assign(new Error(reason), { interrupted }); }
           if (cause === 'capacity' || cause === 'rate-limit') await pause(INFRA_PAUSE_SEC * secondMs);
         }
       }
@@ -1639,7 +1590,7 @@ export const remarkCheckEscalates = (remark, checks = [], { heads = null, base =
       (verdict.harm === true || ['P0', 'P1'].includes(verdict.weight)));
   });
 };
-export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin = ensureClaudeLogin, promptLimits = {}, secondMs = 1000, onStall, signal } = {}) {
+export async function runRemarkCheck(input, { runRole = executeRole, promptLimits = {}, secondMs = 1000, onStall, signal } = {}) {
   const start = Date.now();
   const timing = () => helperTiming({ start, delivery: input.delivery, stallSeconds: ROLE_STALL_NOTIFY_SEC }) + '\n\n';
   const { worktree, head, base, remarks = [], config = {}, packRoot = runtimePackRoot() } = input;
@@ -1666,7 +1617,6 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   let exported;
   try {
     exported = exportReviewTree(worktree, head, binary, grants);
-    assertReadableWorktree(exported.root);
     const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
     const defaultBinary = hasBinaryContext ? { binaryObjects: binaryObjectsSummary(exported.binaryObjects, binary) } : {};
     const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], remarks };
@@ -1680,17 +1630,10 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
       const fitted = fitBinaryObjects(exported.binaryObjects, binary, limit - promptSize(bare));
       return buildRemark(payload, fitted ? { binaryObjects: fitted } : {});
     };
-    const launch = (prompt, login) => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), ...(login ? { login } : {}), grants });
+    const launch = prompt => runRole({ role: 'remark-check', route, worktree: exported.root, sourceRepo: worktree, head, packRoot, prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants });
     const run = async prompt => {
       requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
-      // Only a login failure is retried here: one login refresh, one relaunch.
-      try { return await launch(prompt); }
-      catch (error) {
-        if (!error?.loginFailure || error?.interrupted === true) throw error;
-        const login = await refreshAfterLoginFailure(error, ensureLogin);
-        try { return await launch(prompt, login); }
-        catch (second) { if (second?.loginFailure) second.message = `${second.message}; after one login refresh (${error.message})`; throw second; }
-      }
+      return await launch(prompt);
     };
     const summary = { head, base, engine: route.engine, model: route.model, remarks: remarks.map(remark => ({ id: remark.id, digest: remarkDigest(remark), decision: remark.decision })) };
     const whole = buildBoundedRemark(context);

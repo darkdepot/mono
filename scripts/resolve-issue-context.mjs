@@ -105,10 +105,10 @@ function usage(exitCode = 2) {
   console.error("  --approval-verified <fp>  Caller-verified owner-approval fingerprint from the authenticated Linear comment");
   console.error("  --emit-fingerprint      Print the computed scope fingerprint for --issue and exit");
   console.error("  --owner-principal       Print the owner ID for the approval comment: ownerPrincipal, else --session-user");
-  console.error("  --session-user <id>     Linear user ID of the session recording the approval (get_user me)");
+  console.error("  --session-user <id>     Linear user ID of the session recording the approval (GetCurrentUser)");
   console.error("  --verify-owner <path>   Linear approval comment JSON {body, author.id}; prints the verified owner or exits 1");
   console.error("     Small fixes also require --risk tiny|standard --root <delivery-root> (absolute)");
-  console.error("     QA sources require --source-comments <absolute fresh list_comments JSON>");
+  console.error("     QA sources require --source-comments <absolute fresh RetrieveEntities comments JSON>");
   console.error("     Review sources use Источник: <KEY> a<N> квитанция <runId> находка <finding key> and Находка: <title> (<file>)");
   console.error("     Standing-permission releases require --release --risk tiny|standard --root <delivery-root> [--repo <git-repo>] [--base <sha>] [--source-comments <task-approvals.json>]");
   console.error("  --verify-owner-identity <path>   Check the principal of a superseded decision only");
@@ -706,7 +706,7 @@ function ownerPrincipal(args) {
   const configured = configuredOwner(args.config);
   if (configured) return configured;
   const session = args.sessionUser.trim();
-  if (!session) violation("owner: no issueOnlyLane.ownerPrincipal and no --session-user (Linear get_user me id)");
+  if (!session) violation("owner: no issueOnlyLane.ownerPrincipal and no --session-user (Linear GetCurrentUser id)");
   return session;
 }
 

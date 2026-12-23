@@ -305,8 +305,6 @@ test("recorded Claude PR probe preserves redacted inputs and passes transport st
     assert.equal(args[args.indexOf("--setting-sources") + 1], "");
     assert.ok(args.includes("--strict-mcp-config"));
     assert.equal(args[args.indexOf("--mcp-config") + 1], '{"mcpServers":{}}');
-    const init = events.find(event => event.type === "system" && event.subtype === "init");
-    assert.throws(() => transport.startupEvent({ ...init, permissionMode: "bypassPermissions" }, entry, {}), /permission mode/);
   }
 });
 

@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -323,7 +324,6 @@ test('U3 shell entry: /usr/bin/jq self-test, failure isolation for unrelated cha
   writeSessionFile(claude, 99991, { sessionId: 'orch-old-ver', cwd, procStart: Date.now() - 5000, version: '2.1.295' });
   assert.deepEqual(checkLiveClaudeVersions([{ name: 'claude', dir: claude }], { knownSessionIds: new Set(['orch-old-ver']), checkAlive: false }), []);
 });
-
 
 test('U27 three-axis classification, probe root isolation, crash-safe retargeting, completion receipts, registry corruption and U25 direct work transition', t => {
   const { home, monoRoot, claude, depot } = makeTempHome(t);

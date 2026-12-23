@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
 // MONO-548: models by name or alias, the choices file in routes and pins, availability before launch, no pair records.
 import assert from 'node:assert/strict';
@@ -10,7 +11,6 @@ import { test } from 'node:test';
 import { resolveModelRoutes, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE } from './runtime.mjs';
 import { verifyModelPins } from './gate.mjs';
 import { resolveReviewRoles, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
-import { checkModels } from './login-preflight.mjs';
 import { uncountedReason } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
 
@@ -19,7 +19,6 @@ const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-def
 const packModel = (role, family) => defaults.models.roles[role][family].model;
 // Model names come from the defaults file (validate-workflow keeps model ids out of scripts).
 const WORKER = packModel('worker-default', 'gpt'), REVIEWER = 'claude-fixture-reviewer', OPUS = packModel('worker-claude', 'claude');
-const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
 
@@ -135,36 +134,6 @@ test('U3: launch pins accept both review roles on Claude; pair records change no
   const sameWorker = p.commit({ [CONFIG_FILE]: { models: { roles: { 'code-review': { model: 'gpt-latest' } } } } });
   const routes = resolveModelRoutes(p.repo, sameWorker, 'worker-default', { packRoot: own });
   assert.equal(routes.roles['worker-default'].engine, routes.roles['code-review'].engine);
-});
-
-test('U5: models outside the Codex catalog or the pack\'s Claude list are refused before registration', t => {
-  const root = scratch(t), own = pack(root, 'pack');
-  const route = (engine, model, effort) => ({ engine, model, effort, provider: { id: engine === 'codex' ? 'openai' : 'anthropic', endpoint: null }, credentialEnv: null });
-  const catalog = path.join(root, 'fake-codex.mjs');
-  const broken = path.join(root, 'old-codex.mjs');
-  fs.writeFileSync(broken, '#!/usr/bin/env node\nconsole.error("error: unrecognized subcommand debug"); process.exit(2);\n', { mode: 0o755 });
-  fs.writeFileSync(catalog, `#!/usr/bin/env node
-console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(WORKER)}, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }] }] }));
-`, { mode: 0o755 });
-  const fixture = { ...process.env, MONO_MODEL_CATALOG_BIN: catalog };
-  const check = (roles, extra = {}) => checkModels({ roles }, { packRoot: own, env: { ...fixture, ...extra } }).refusal;
-  assert.equal(check({ 'worker-default': route('codex', WORKER, 'high'), 'code-review-checker': route('claude', OPUS, 'high') }), null);
-  assert.match(check({ 'worker-default': route('codex', 'gpt-fixture-missing', 'high') }),
-    /^model-unavailable: worker-default \(gpt-fixture-missing\): живой список недоступен, модели нет во встроенном списке Codex — обнови Codex; the attempt is not registered$/);
-  assert.match(check({ 'code-review': route('codex', WORKER, 'xhigh') }), new RegExp(`code-review \\(${escape(WORKER)}\\): глубина xhigh не поддерживается во встроенном списке Codex`));
-  assert.match(check({ 'worker-default': route('codex', WORKER, 'high') }, { MONO_MODEL_CATALOG_BIN: broken }), /встроенный и живой списки моделей Codex недоступны/);
-  assert.match(check({ 'worker-claude': route('claude', 'claude-fixture-unknown', 'high') }), /модель claude-fixture-unknown \(worker-claude\) неизвестна этой версии пака: проверь имя или обнови пак/);
-  assert.match(check({ 'worker-claude': route('claude', OPUS, 'turbo') }), new RegExp(`глубина turbo модели ${escape(OPUS)} \\(worker-claude\\) неизвестна этой версии пака`));
-  // Every Claude name of the pack's own defaults and legacy names is on its list.
-  const names = new Set();
-  for (const families of Object.values(defaults.models.roles)) if (families.claude) names.add(families.claude.model);
-  for (const families of Object.values(defaults.models.legacyNames)) for (const name of families.claude ?? []) names.add(name);
-  names.delete('session-selected');
-  for (const name of names) assert.ok(Object.hasOwn(defaults.models.claudeModels, name), name);
-  // A route through another provider is not the native program's to check; without the probe the catalog is not run.
-  assert.equal(check({ 'worker-default': { ...route('codex', 'gpt-fixture-missing', 'high'), provider: { id: 'openai', endpoint: 'https://models.example.invalid' }, credentialEnv: 'FIXTURE_KEY' } }), null);
-  const unprobed = { ...process.env }; delete unprobed.MONO_MODEL_CATALOG_BIN;
-  assert.equal(checkModels({ roles: { 'worker-default': route('codex', 'gpt-fixture-missing', 'high') } }, { packRoot: own, env: unprobed }).refusal, null);
 });
 
 test('U5: Claude Code refusing a known name at first run keeps its model failure diagnosis', t => {

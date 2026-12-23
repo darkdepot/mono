@@ -20,13 +20,19 @@ export function qaBeforeMerge(config) {
   if (typeof value === 'boolean') return value;
   try { return JSON.parse(fs.readFileSync(PACK_DEFAULTS, 'utf8')).qa?.beforeMerge !== false; } catch { return true; }
 }
+// Parallel pre-merge QA: starts with review from the confirmed code report unless explicitly turned off.
+export function qaEarlyStart(config) {
+  const value = config?.qa?.earlyStart;
+  if (typeof value === 'boolean') return value;
+  try { return JSON.parse(fs.readFileSync(PACK_DEFAULTS, 'utf8')).qa?.earlyStart !== false; } catch { return true; }
+}
 
 export function validateQaConfig(qa, config = {}) {
   const need = (ok, message) => { if (!ok) throw new Error(`qa: ${message}`); };
   need(object(qa), 'must be an object');
   need(Object.keys(qa).every(key => ['mode', 'install', 'start', 'ready', 'data', 'forbiddenActions', 'skills', 'beforeMerge', 'earlyStart', 'screenCheck', 'seats'].includes(key)), 'unknown field');
   if (Object.hasOwn(qa, 'beforeMerge')) need(typeof qa.beforeMerge === 'boolean', 'beforeMerge must be boolean');
-  // Off by default: only an explicit true lets the tester start before green Ship.
+  // On by default: the tester starts in parallel with review from the confirmed code report; false turns it off.
   if (Object.hasOwn(qa, 'earlyStart')) need(typeof qa.earlyStart === 'boolean', 'earlyStart must be boolean');
   // MONO-481/506, on by default: a task with a mockup waits for the host's screen check before the first review round; false turns it off.
   if (Object.hasOwn(qa, 'screenCheck')) need(typeof qa.screenCheck === 'boolean', 'screenCheck must be boolean');
@@ -89,13 +95,4 @@ function registryRecipeMode(product) {
   const lines = fs.readFileSync(QA_REGISTRY, 'utf8').split('\n');
   const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${product} -->`)).reverse().find(line => /^## /.test(line));
   return /^## (web|terminal|mobile):/.exec(heading ?? '')?.[1] ?? null;
-}
-
-export const GPT_DEFERRED_REASON = 'вынесено в отдельный проект';
-
-export function gptQaModeRefusal(config) {
-  const source = qaRecipeSource(config);
-  const mode = source === 'config' ? config.qa.mode : source === 'registry' ? registryRecipeMode(config.projectName) : null;
-  if (mode === 'web' || mode === 'mobile') return `тестирование на GPT для web и mobile ${GPT_DEFERRED_REASON}`;
-  if (source === 'registry') return 'рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта';
 }

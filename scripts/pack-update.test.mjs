@@ -1,4 +1,6 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
+import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -64,7 +66,7 @@ function makeWorkspace(t, prefix = 'mono-pack-update-') {
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { env: fixtureGitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q', '-b', 'main'); git('config', 'user.email', 'test@example.com'); git('config', 'user.name', 'Test');
   git('remote', 'add', 'origin', 'https://github.com/darkdepot/mono.git');
-  for (const d of ['templates', 'agents']) fs.cpSync(path.join(REPO_ROOT, d), path.join(repo, d), { recursive: true });
+  for (const d of ['templates', 'agents']) cloneTree(path.join(REPO_ROOT, d), path.join(repo, d));
   fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
     recursive: true, verbatimSymlinks: true,
     filter: s => !s.split(path.sep).some(p => ['fixtures', 'test-fixtures'].includes(p)) && !s.endsWith('.test.mjs'),
@@ -88,14 +90,19 @@ function makeWorkspace(t, prefix = 'mono-pack-update-') {
 
   // Seed Codex cache at v1.1.0 so deferral checks verify the old cache stays intact.
   const codexCache11 = path.join(codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
-  fs.cpSync(v11.dir, codexCache11, { recursive: true });
+  fs.mkdirSync(path.dirname(codexCache11), { recursive: true });
+  cloneTree(v11.dir, codexCache11);
   atomicJson(path.join(codexCache11, '.codex-marketplace-install.json'), { revision: v11.sha });
   fs.writeFileSync(path.join(codex, 'config.toml'), '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n');
 
+  const cloneTreeUrl = new URL('./test-fixtures/clone-tree.mjs', import.meta.url).href;
   const cliLog = path.join(tmp, 'cli-calls.jsonl');
   const writeBin = (name, body) => fs.writeFileSync(path.join(binDir, name), body, { mode: 0o755 });
   writeBin('claude', `#!${process.execPath}
-const fs=require('fs'),path=require('path'),a=process.argv.slice(2),cfg=process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude');
+import fs from 'node:fs';
+import path from 'node:path';
+import { cloneTree } from ${JSON.stringify(cloneTreeUrl)};
+const a=process.argv.slice(2),cfg=process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude');
 fs.appendFileSync(${JSON.stringify(cliLog)},JSON.stringify({tool:'claude',args:a})+'\\n');
 const r=f=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f,'utf8')):{};
 if(a.includes('auth'))process.exit((console.log('{"loggedIn":true}'),0));
@@ -105,7 +112,7 @@ if(a[0]==='plugin'&&(a[1]==='install'||a[1]==='update')){
   const ver=(r(path.join(cfg,'settings.json'))?.extraKnownMarketplaces?.['mono-marketplace']?.source?.ref||'v1.1.0').replace(/^v/,'');
   const dst=path.join(cfg,'plugins/cache/mono-marketplace/mono',ver);
   fs.rmSync(dst,{recursive:true,force:true});fs.mkdirSync(path.dirname(dst),{recursive:true});
-  fs.cpSync(path.join(${JSON.stringify(releasesDir)},ver),dst,{recursive:true});
+  cloneTree(path.join(${JSON.stringify(releasesDir)},ver),dst);
   const reg=r(path.join(cfg,'plugins/installed_plugins.json'));reg.plugins=reg.plugins||{};
   reg.plugins['mono@mono-marketplace']=[{version:ver,gitCommitSha:${JSON.stringify(shaMap)}[ver],installPath:dst,scope:'user'}];
   fs.writeFileSync(path.join(cfg,'plugins/installed_plugins.json'),JSON.stringify(reg,null,2));process.exit(0);

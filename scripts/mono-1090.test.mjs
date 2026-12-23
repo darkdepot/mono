@@ -1,4 +1,6 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
+import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -68,7 +70,7 @@ function makeFixture(t, prefix = 'mono-1090-') {
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { env: fixtureGitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q', '-b', 'main'); git('config', 'user.email', 'test@example.com'); git('config', 'user.name', 'Test');
   git('remote', 'add', 'origin', 'https://github.com/darkdepot/mono.git');
-  for (const d of ['templates', 'agents']) fs.cpSync(path.join(REPO_ROOT, d), path.join(repo, d), { recursive: true });
+  for (const d of ['templates', 'agents']) cloneTree(path.join(REPO_ROOT, d), path.join(repo, d));
   fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
     recursive: true, verbatimSymlinks: true,
     filter: s => !s.split(path.sep).some(p => ['fixtures', 'test-fixtures'].includes(p)) && !s.endsWith('.test.mjs'),
@@ -89,8 +91,11 @@ function makeFixture(t, prefix = 'mono-1090-') {
   };
   const [v11, v12] = ['1.1.0', '1.2.0'].map(writeTag);
   const shaMap = { '1.1.0': v11.sha, '1.2.0': v12.sha };
+  const cloneTreeUrl = new URL('./test-fixtures/clone-tree.mjs', import.meta.url).href;
   const fakeCli = `#!${process.execPath}
-const fs = require('fs'), path = require('path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { cloneTree } from ${JSON.stringify(cloneTreeUrl)};
 const releasesDir = ${JSON.stringify(releasesDir)};
 const shaMap = ${JSON.stringify(shaMap)};
 const args = process.argv.slice(2);
@@ -116,7 +121,7 @@ if (args[0] === 'plugin' && (args[1] === 'install' || args[1] === 'update')) {
   const dest = path.join(cdir, 'plugins/cache/mono-marketplace/mono', ver);
   fs.rmSync(dest, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.cpSync(path.join(releasesDir, ver), dest, { recursive: true, verbatimSymlinks: true });
+  cloneTree(path.join(releasesDir, ver), dest);
   const reg = readJ(regFile);
   reg.plugins = { ...(reg.plugins ?? {}), 'mono@mono-marketplace': [{ scope: 'user', installPath: dest, version: ver, gitCommitSha: shaMap[ver] }] };
   writeJ(regFile, reg);
@@ -705,7 +710,8 @@ test('MONO-1090 Round 2 #3: rollback restores current.json to previous version o
 test('MONO-1090 Round 2 #4: direct update with existing current.json and running ChatGPT/codex app-server makes ZERO codex CLI calls and installs mono-entry only', async t => {
   const f = makeFixture(t, 'mono-1090-direct-store-codex-');
   const oldCacheDir = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
-  fs.cpSync(f.v11.dir, oldCacheDir, { recursive: true });
+  fs.mkdirSync(path.dirname(oldCacheDir), { recursive: true });
+  cloneTree(f.v11.dir, oldCacheDir);
   atomicJson(path.join(oldCacheDir, '.codex-marketplace-install.json'), { revision: f.v11.sha });
   const origToml = '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n';
   fs.writeFileSync(path.join(f.codex, 'config.toml'), origToml);
@@ -755,7 +761,8 @@ test('MONO-1090 Codex via release store: installs Codex immediately even while C
   const f = makeFixture(t, 'mono-1090-codex-store-');
   // Seed an older 1.1.0 Codex plugin cache to prove it stays 100% untouched for running sessions.
   const oldCacheDir = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
-  fs.cpSync(f.v11.dir, oldCacheDir, { recursive: true });
+  fs.mkdirSync(path.dirname(oldCacheDir), { recursive: true });
+  cloneTree(f.v11.dir, oldCacheDir);
   atomicJson(path.join(oldCacheDir, '.codex-marketplace-install.json'), { revision: f.v11.sha });
   fs.writeFileSync(path.join(f.codex, 'config.toml'), '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n');
 

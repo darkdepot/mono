@@ -11,9 +11,9 @@ import { spawnSync } from 'node:child_process';
 import {
   LINEAR_PREFIX,
   entityTypeOf,
-  equivalentLinearTools,
   isAnyUuid,
   isLinearReadTool,
+  stripLinearPrefix,
   linearEffectKey,
   unwrapMcpPayload,
 } from './linear-tools.mjs';
@@ -940,8 +940,6 @@ const RECOVERY_READ_TOOLS = new Set([
   'Glob',
   'Grep',
   ...[
-    'get_project', 'get_issue', 'get_document',
-    'list_issues', 'list_comments', 'list_documents', 'list_projects',
     'RetrieveEntities', 'ListIssues', 'ListDocuments', 'ListProjects',
   ].map(name => LINEAR_PREFIX + name),
 ]);
@@ -968,12 +966,6 @@ function isVerifiedRecoveryRead(ev, r) {
     validTarget = Array.isArray(input.entities) && input.entities.length >= 1 &&
       input.entities.every(item => item && typeof item === 'object' &&
         RECOVERY_RETRIEVE_TYPES.has(item.type) && nonemptyStr(item.id));
-  } else if (op === 'get_project') {
-    validTarget = nonemptyStr(input.query);
-  } else if (op === 'get_issue' || op === 'get_document') {
-    validTarget = nonemptyStr(input.id);
-  } else if (op === 'list_comments') {
-    validTarget = nonemptyStr(input.projectId) || nonemptyStr(input.issueId) || nonemptyStr(input.documentId);
   } else if (op === 'ListIssues' || op === 'ListProjects') {
     validTarget = Boolean(input.view && typeof input.view === 'object' && nonemptyStr(input.view.type));
   } else if (op === 'ListDocuments') {
@@ -1011,15 +1003,6 @@ function isVerifiedRecoveryRead(ev, r) {
         return input.entities.some(req => req.type === actualType && matchesRecoveryId(req.id, e));
       });
       if (validEntities.length !== payload.entities.length) return false;
-    } else if (op === 'get_issue' || op === 'get_document') {
-      const expectedType = op === 'get_issue' ? 'Issue' : 'Document';
-      if (payload.trashed === true) return false;
-      const actualType = entityTypeOf(payload);
-      if (actualType && actualType !== expectedType) return false;
-      if ((nonemptyStr(payload.id) || nonemptyStr(payload.uuid) || nonemptyStr(payload.identifier)) &&
-          !matchesRecoveryId(input.id, payload)) {
-        return false;
-      }
     }
   }
   return true;
@@ -2074,11 +2057,11 @@ export function executeThroughAdapter({
     };
   }
   // Reject any explicitly revoked right BEFORE executing the action.
-  const equivalents = equivalentLinearTools(toolName);
+  const bareTool = stripLinearPrefix(toolName);
   const revokedMatches = revokedRights.some(r =>
     r === toolName ||
-    equivalents.includes(r.replace(/^mcp__linear__/u, '')) ||
-    (roleKey && r.startsWith(roleKey + ':') && equivalents.includes(r.slice(roleKey.length + 1))),
+    r.replace(/^mcp__linear__/u, '') === bareTool ||
+    (roleKey && r === roleKey + ':' + bareTool),
   );
   if (revokedMatches) {
     return {

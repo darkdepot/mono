@@ -96,34 +96,40 @@ export function fakeLinear() {
     documents, issues, comments,
     seedIssue(fields) { issues.push({ createdAt: "2026-10-01T00:00:00.000Z", ...fields }); return fields; },
     seedComment(issueId, body, createdAt = "2026-10-02T00:00:00.000Z") { comments.push({ id: `c-${next++}`, issueId, body, createdAt }); },
-    save_document({ project, team, title, content, id }, now) {
-      if (id) {
-        const doc = documents.find((candidate) => candidate.id === id);
-        doc.content = rewrite(content);
-        doc.title = title;
-        doc.updatedAt = now;
-        return { ...doc };
-      }
+    CreateDocument({ parent, title, content }, now) {
+      const team = parent?.type === "Team" ? parent.id : undefined;
+      const project = parent?.type === "Project" ? parent.id : undefined;
       const doc = { id: `doc-${next++}`, title, content: rewrite(content), url: `https://linear.app/fixture/document/doc-${next}`, createdAt: now, updatedAt: now,
-        // A team document as get_document returns it (observed 25.11.2026).
+        // A team document as RetrieveEntities returns it.
         ...(team ? { project: null, initiative: null, team: { id: `team-${team.length}`, name: team }, issue: null } : { project: { id: project } }) };
       documents.push(doc);
       return { ...doc };
     },
-    save_issue({ id, team, state, title, description }, now) {
-      if (id) {
-        const issue = issues.find((candidate) => candidate.id === id || candidate.identifier === id);
-        issue.status = state;
-        issue.statusType = state.toLowerCase();
-        return { ...issue };
-      }
+    UpdateDocument({ document, title, content }, now) {
+      const doc = documents.find((candidate) => candidate.id === document?.id);
+      doc.content = rewrite(content);
+      doc.title = title;
+      doc.updatedAt = now;
+      return { ...doc };
+    },
+    CreateIssue({ team, state, title, description }, now) {
+      const teamId = typeof team === "string" ? team : team?.id;
+      const stateName = typeof state === "string" ? state : state?.name;
       const number = 1000 + next++;
-      const issue = { id: `MONO-${number}`, identifier: `MONO-${number}`, title, description: rewrite(description), status: state, statusType: state.toLowerCase(), team, url: `https://linear.app/fixture/issue/MONO-${number}`, createdAt: now };
+      const issue = { id: `MONO-${number}`, identifier: `MONO-${number}`, title, description: rewrite(description), status: stateName, statusType: stateName.toLowerCase(), team: teamId, url: `https://linear.app/fixture/issue/MONO-${number}`, createdAt: now };
       issues.push(issue);
       return { ...issue };
     },
-    save_comment({ issueId, body }, now) {
-      const comment = { id: `c-${next++}`, issueId, body, createdAt: now };
+    UpdateIssue({ issue: target, state }) {
+      const id = typeof target === "string" ? target : target?.id;
+      const stateName = typeof state === "string" ? state : state?.name;
+      const issue = issues.find((candidate) => candidate.id === id || candidate.identifier === id);
+      issue.status = stateName;
+      issue.statusType = stateName.toLowerCase();
+      return { ...issue };
+    },
+    PostComment({ target, body }, now) {
+      const comment = { id: `c-${next++}`, issueId: target?.id, body, createdAt: now };
       comments.push(comment);
       return { ...comment };
     },

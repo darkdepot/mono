@@ -206,7 +206,7 @@ no sub-workers/session management, no user questions
 report-before-stop, unchanged gates and stage-owned branch. Generate
 profile-required redundancy from that source verbatim; do not invent a second
 AFK contract. You are the sole writer of this Issue's reports, comments and
-statuses: write them through Linear MCP (`save_comment`/`save_issue` or `PostComment`/`EditComment`/`UpdateIssue`) and read
+statuses: write them through Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) and read
 each back before advancing (worker-contract Linear Writes). For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
 Certificate text occurs once in its comment.
 Name any missing tool or network access and its impact in the Issue report.
