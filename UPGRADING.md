@@ -1920,7 +1920,7 @@ PR остаётся черновиком до решения. Выберите `
 отдельную машинную строку
 `mono-task-change: editorial issue=<KEY> attempt=<n> entry=<номер> url=<ссылка изменения> sha256=<sha256 текста записи>`.
 Передайте свежий экспорт комментариев и ссылку на решение по
-[правилам продолжения](references/orchestration-delivery.md#late-bot-feedback).
+[правилам продолжения](references/orchestration-delivery.md#launch-pins-and-task-changes).
 На хосте выполните `node <pack>/scripts/orchestrator/task-change.mjs mark --request <absolute-json>`.
 После успеха внесите уточнение в файл продолжения и продолжайте без
 `taskChange`.

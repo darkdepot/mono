@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus } from './qa-sle
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -60,9 +60,21 @@ import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
-import { appendEvent, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
+import { appendEvent, appendEvents, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
-import { recordGreenShip } from "./late-pr-remarks.mjs";
+import {
+  DEFAULT_LATE_REMARK_INTERVAL_SEC,
+  MAX_LATE_REMARK_EMITS_PER_TICK,
+  ensureLateRemarksStarted,
+  isLateRemarkRepoDue,
+  markLateRemarksEmitted,
+  pendingRemarksToEmit,
+  readLateRemarksJournal,
+  recordGreenShip,
+  reposFromJournal,
+  resolveConfigGithubRepo,
+  scanLateRemarks,
+} from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
 import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
 import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
@@ -109,13 +121,15 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
   console.error(`  --stall-sec <n>     Stall threshold (config stallSec, otherwise ${DEFAULT_STALL_SEC}; minimum ${MIN_STALL_SEC})`);
   console.error(`  --hang-sec <n>      Awake no-progress hang threshold (config hangSec, otherwise ${DEFAULT_HANG_SEC})`);
   console.error("  --config <file>     Product delivery config; validate ackWaitSec against the effective threshold");
+  console.error("  --repo <owner/repo> GitHub repo to monitor for late merged-PR bot remarks (repeatable)");
+  console.error(`  --late-remark-interval-sec <n> Awake interval for late merged-PR bot remark checks (default ${DEFAULT_LATE_REMARK_INTERVAL_SEC})`);
   console.error(`  --repeat-sec <n>    Do not repeat the same event more often than this (default ${DEFAULT_REPEAT_SEC})`);
   console.error(`  --interval-sec <n>  Scan interval in seconds (default ${DEFAULT_INTERVAL_SEC})`);
   console.error(`  --idle-sec <n>      Emit idle after no active workers for this long (default ${DEFAULT_IDLE_SEC})`);
@@ -149,6 +163,8 @@ function parseArgs(argv) {
     hangSec: null,
     configHangSec: DEFAULT_HANG_SEC,
     config: null,
+    repos: [],
+    lateRemarkIntervalSec: DEFAULT_LATE_REMARK_INTERVAL_SEC,
     repeatSec: DEFAULT_REPEAT_SEC,
     repeatExplicit: false,
     intervalSec: DEFAULT_INTERVAL_SEC,
@@ -166,6 +182,15 @@ function parseArgs(argv) {
     } else if (arg === "--config") {
       args.config = argv[(index += 1)];
       if (!args.config || args.config.startsWith("--")) usage();
+    } else if (arg === "--repo") {
+      const repo = argv[(index += 1)];
+      if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+        console.error(`--repo requires OWNER/REPO, got: ${repo}`);
+        usage();
+      }
+      args.repos.push(repo);
+    } else if (arg === "--late-remark-interval-sec") {
+      args.lateRemarkIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--repeat-sec") {
       args.repeatSec = parsePositiveInt(arg, argv[(index += 1)]);
       args.repeatExplicit = true;
@@ -213,7 +238,11 @@ const hangLimitMs = (args.hangSec ?? args.configHangSec ?? DEFAULT_HANG_SEC) * 1
 const commandLimitMs = args.hangSec !== null
   ? args.hangSec * 1000
   : (args.configHangSec && args.configHangSec !== DEFAULT_HANG_SEC ? args.configHangSec * 1000 : RUNNING_COMMAND_LIMIT_MS);
-const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake"]);
+const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake", "late-remark"]);
+const configuredGithubRepo = args.config ? resolveConfigGithubRepo(args.config) : null;
+const configuredRepos = [...args.repos, ...(configuredGithubRepo ? [configuredGithubRepo] : [])];
+const emittedLateRemarks = new Set();
+let lateRemarkScanInFlight = false;
 const emittedAt = new Map();
 const wakeReportedFailed = new Set();
 try {
@@ -1482,6 +1511,98 @@ function checkWake(registry, latestLogs, reportsDir, nowMs, getPower) {
   }
 }
 
+function emitPendingLateRemarks(journal, nowMs) {
+  const pending = pendingRemarksToEmit(journal);
+  const batch = [];
+  const needStamp = [];
+  for (const remark of pending) {
+    const versionKey = `${remark.repo.toLowerCase()}:${remark.id}:${remark.version}`;
+    if (emittedLateRemarks.has(versionKey)) {
+      needStamp.push(remark);
+      continue;
+    }
+    if (batch.length >= MAX_LATE_REMARK_EMITS_PER_TICK) continue;
+    const parts = [String(remark.pr), remark.id, `version=${remark.version}`, `author=${remark.author}`, `updatedAt=${remark.updatedAt}`];
+    if (remark.urgent) parts.push("urgent=true");
+    if (remark.url) parts.push(`url=${remark.url}`);
+    const detail = parts.join(" ");
+    batch.push({ remark, versionKey, entry: { event: "late-remark", target: remark.repo, detail, nowMs } });
+  }
+  if (batch.length > 0) {
+    try {
+      appendEvents(args.root, batch.map(item => item.entry), { nonBlocking: true });
+    } catch (error) {
+      if (error?.code === "ELOCKED") {
+        if (needStamp.length > 0) {
+          try { markLateRemarksEmitted(args.root, needStamp, { nowMs }); } catch {}
+        }
+        return;
+      }
+    }
+    for (const item of batch) {
+      emittedLateRemarks.add(item.versionKey);
+      emittedAt.set(`late-remark:${item.versionKey}`, nowMs);
+      lastEventAtMs = nowMs;
+      console.log(`${new Date(nowMs).toISOString()} EVENT:late-remark ${item.remark.repo} ${item.entry.detail}`);
+      needStamp.push(item.remark);
+    }
+  }
+  if (needStamp.length > 0) {
+    try { markLateRemarksEmitted(args.root, needStamp, { nowMs }); } catch {}
+  }
+}
+
+function emitCombinedLateRemarkFailure(summary, nowMs) {
+  const errKey = "late-remark-error";
+  if (!emittedAt.has(errKey)) console.error(`watch-workers: late-remarks: ${summary}`);
+  emitEvent("warning", "-", `late-remark check failed: ${truncateForDetail(summary)}; will retry`, errKey, nowMs, Infinity);
+}
+
+// MONO-854: In persistent mode, read late-remarks.json once per tick, record
+// firstStartedAt before any gh call, emit only pending remarks missing emittedAt
+// (capped per tick and appended to events.jsonl in one write), and crawl merged PRs
+// (14-day window) asynchronously on the 10-awake-minute cadence.
+function checkLateRemarks(nowMs, getPower) {
+  if (args.once) return;
+  let journal = readLateRemarksJournal(args.root);
+  emitPendingLateRemarks(journal, nowMs);
+
+  const repos = reposFromJournal(journal, configuredRepos);
+  if (repos.length === 0) return;
+  if (!journal.firstStartedAt) {
+    const started = ensureLateRemarksStarted(args.root, { nowMs, journal });
+    if (!started.locked) return;
+    journal = started.journal;
+  }
+
+  if (lateRemarkScanInFlight) return;
+  const dueRepos = repos.filter(repo => isLateRemarkRepoDue(journal.repos[repo], nowMs, args.lateRemarkIntervalSec, getPower));
+  if (dueRepos.length === 0) return;
+
+  lateRemarkScanInFlight = true;
+  scanLateRemarks({
+    root: args.root,
+    repos: dueRepos,
+    journal,
+    nowMs,
+    intervalSec: args.lateRemarkIntervalSec,
+    power: getPower,
+  }).then(result => {
+    if (result.busy) return;
+    if (result.journal) emitPendingLateRemarks(result.journal, Date.now());
+    if (result.errors.length > 0) {
+      const reposFailed = [...new Set(result.errors.map(e => e.repo))].join(",");
+      emitCombinedLateRemarkFailure(`${reposFailed}: ${result.errors[0].error || "gh unavailable"}`, Date.now());
+    } else if (result.scanned.length > 0) {
+      emittedAt.delete("late-remark-error");
+    }
+  }).catch(error => {
+    emitCombinedLateRemarkFailure(error?.message ?? String(error), Date.now());
+  }).finally(() => {
+    lateRemarkScanInFlight = false;
+  });
+}
+
 function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {
   if (!registrySnapshot.valid || Object.keys(registrySnapshot.entries).length !== 0) return;
   const idleSinceMs = Math.max(registrySnapshot.mtimeMs ?? 0, lastEventAtMs ?? 0);
@@ -1705,6 +1826,7 @@ function scan() {
     });
   } catch (error) { warnOnce(`waits scan: ${error.message}`); }
   checkIdle(registrySnapshot, controlState, nowMs, getPower);
+  try { checkLateRemarks(nowMs, getPower); } catch (error) { warnOnce(`late-remarks check: ${error.message}`); }
   if (!args.once && oneShotNeedsRescan && !immediateScanScheduled) {
     immediateScanScheduled = true;
     setImmediate(() => { immediateScanScheduled = false; scan(); });
