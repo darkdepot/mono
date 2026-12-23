@@ -62,7 +62,7 @@
 - Подготовь строку Idea в «Решения и повороты» (дата, решение, почему, временная ссылка для согласия); блок заметок комментария больше не создаётся.
 - Проверь свои разделы по `<корень>/references/writing.md` («Перед публикацией»), не трогая архив и утверждённый снимок.
 
-Проверь форму черновика (`--reference-read` без `--project` запрещён):
+Проверь форму черновика:
 
 ```bash
 node <корень>/scripts/idea-gate.mjs record --draft <папка>/shown.md \
@@ -78,7 +78,7 @@ node <корень>/scripts/idea-gate.mjs record --draft <папка>/shown.md \
 
 ## 2. После согласия: проект
 
-Молча перечитай существующий проект и сверь с версией до показа; при внешней правке выведи «Было / Стало», полный итог и вопрос без записи. Иначе создай `<папка>/approved.md` из `shown.md` (+ только названная мелкая поправка) и пересобери `body.md`:
+Узко проверь `updatedAt` существующего проекта (`selectByType: {"Project":{"updatedAt":true}}`) и сравни с версией до показа; полное тело перечитывай, только если `updatedAt` изменился (при внешней правке выведи «Было / Стало», полный итог и вопрос без записи). Иначе создай `<папка>/approved.md` из `shown.md` (+ только названная мелкая поправка) и пересобери `body.md`:
 
 ```bash
 node <корень>/scripts/idea-gate.mjs record \
@@ -87,21 +87,20 @@ node <корень>/scripts/idea-gate.mjs record \
 
 Дальше работай молча до финальной строки о записи (прерывай одной строкой, только если нужно новое утверждение, стоп или найден дубль).
 
-- **Замена тела существующего проекта**: сначала запиши бриф в Linear по шагу 3 (без комментария) и сохрани чтение в `<папка>/brief-read.json`; проверь, что архив целиком в «Отброшено» и последний блок `mono-brief` содержит UUID проекта. Если запись или чтение сорвались, тело не меняй. Перед самой заменой ещё раз сверь версию проекта.
+- **Замена тела существующего проекта**: сначала запиши бриф в Linear по шагу 3 (без комментария) и сохрани чтение в `<папка>/brief-read.json`; проверь, что архив целиком в «Отброшено» и последний блок `mono-brief` содержит UUID проекта. Если запись или чтение сорвались, тело не меняй.
 - **Запись проекта**:
   - новый: `CreateProject` (показанное название, статус `Idea`, тело из `body.md`, `lead: {id: "<UUID из GetCurrentUser>"}`; при подтверждённой инициативе добавь `initiative: {id: "<uuid инициативы>"}`, для пункта карты также `priority`);
   - существующий: `UpdateProject` только для тела (статус и владельца не меняй); при новой связи с инициативой добавь `initiative: [{"type": "add", "ids": ["<uuid инициативы>"]}]` без удаления других и без дубля.
-- **Обратное чтение связи**: прочитай инициативу (`RetrieveEntities` с `selectByType: {"Initiative":{"projects":true}}`) и убедись, что UUID проекта в её проектах. На повторе сначала перечитай проект и связь, дубль не создавай.
+- **Обратное чтение связи**: прочитай инициативу (`RetrieveEntities` с `selectByType: {"Initiative":{"projects":true}}`) и убедись, что UUID проекта в её проектах. На повторе сначала проверь проект и связь, дубль не создавай.
 
 ## 3. Бриф и комментарий
 
 У нового проекта запиши бриф после создания; у существующего с заменой тела он уже записан на шаге 2.
 
-1. **Бриф**: найди документ по блоку `mono-brief` с UUID проекта (прочитай все страницы документов и полные тела; два документа: спроси, какой действует, третий не создавай). Создай «Бриф: <проект>» или обнови найденный из `brief.md`, привяжи к проекту (`workspaceLevel: false`) и последним непустым блоком поставь ровно один блок `mono-brief` с JSON `{"project":"<uuid>"}` без лишних полей.
+1. **Бриф**: найди документ по блоку `mono-brief` с UUID проекта (узким `grep` по `mono-brief`, не читая полные тела всех документов; два документа: спроси, какой действует, третий не создавай). Создай «Бриф: <проект>» или обнови найденный из `brief.md`, привяжи к проекту (`workspaceLevel: false`) и последним непустым блоком поставь ровно один блок `mono-brief` с JSON `{"project":"<uuid>"}` без лишних полей.
 2. **Сохранённые чтения**:
-   - сразу после записи брифа вызови `RetrieveEntities` (`selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) и сохрани сырой JSON в `<папка>/brief-read.json` (ответ записи не подходит; проверь полноту, привязку и совпадение кода/архива побайтно; для пункта карты проверь `К<n>` со ссылкой на инициативу и `priority` проекта);
-   - прочитай проект через `RetrieveEntities` (`selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`) в `<папка>/project-read.json` (нужен `status.name`); `<id>` это `uuid` проекта, `--brief` это `url` документа;
-   - если Linear заменил в брифе номера других проектов (`P-...`) карточками `<project>`, сначала дождись `project-read.json`, а следующим шагом прочитай каждый упомянутый проект (`RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`) в `<папка>/<номер>.json` и передай через `--reference-read` (уникальные не свои проекты с совпадением `identifier`, `uuid` и `url`).
+   - сразу после записи брифа вызови `RetrieveEntities` (`selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) и сохрани сырой JSON в `<папка>/brief-read.json` (проверяются полнота, привязка, URL и блок `mono-brief`, прозу не сверяем; для пункта карты проверь `К<n>` со ссылкой на инициативу и `priority` проекта);
+   - прочитай проект один раз через `RetrieveEntities` (`selectByType: {"Project":{"identifier":true,"name":true,"createdAt":true,"content":true,"status":true,"teams":true,"url":true}}`) в `<папка>/project-read.json` (нужен `status.name`; этот же файл без нового чтения проекта используй как `<папка>/linear/project.json` на шаге 4); `<id>` это `uuid` проекта, `--brief` это `url` документа. Отдельные чтения `--reference-read` для карточек в брифе не нужны.
 3. **Решение `<папка>/decision.md`**: первая строка строго `Решение владельца: <непустой пересказ>`; ниже при наличии `Поправка: <изменение>`; затем одной строкой вне блока для агента кто ведёт: `Ведёт оркестратор.` или `Ведёт владелец.` (`by` в `mono-idea` не добавляй; нет строки в старом проекте: ведёт оркестратор). Запрещены вторая строка `Решение владельца`, заборы `` ``` ``/`~~~`, строки с `>>>`, `mono-`, `Бриф:` и подстрока `Владелец: ответил ` (иначе `read-failed`). Проверь по `writing.md`.
 4. **Сборка и публикация комментария**:
 
@@ -112,21 +111,21 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
   --config <конфиг> --out <папка>
 ```
 
-При «Ведёт владелец.» или отсрочке старта добавь `--consent defer` (по умолчанию `start`). При любом отказе (`brief-truncated`, `brief-unbound`, `brief-other-project`, `brief-url-mismatch`, `brief-block-invalid`, `brief-block-project`, `brief-mismatch`, `project-read-mismatch`, `project-status-missing`, `reference-read-failed`) ничего не публикуй: исправь, заново прочитай бриф и проект и повтори команду.
+При «Ведёт владелец.» или отсрочке старта добавь `--consent defer` (по умолчанию `start`). При любом отказе (`brief-truncated`, `brief-unbound`, `brief-other-project`, `brief-url-mismatch`, `brief-block-invalid`, `brief-block-project`, `project-read-mismatch`, `project-status-missing`) ничего не публикуй: исправь, обнови чтение и повтори команду.
 
 `comment.md` содержит вводную фразу, строки `decision.md`, снимок `mono-idea-snapshot`, `Бриф: <ссылка>` и блок `>>> **Для агента**` … `>>>` с забором `text` и строкой `mono-idea: approved project=<uuid> sha256=<64 hex> consent=start` (или `defer`). Опубликуй `comment.md` дословно без правок.
 
-5. **Ссылка согласия в брифе** (тот же порядок для любой правки брифа): получи URL комментария, заново прочитай бриф тем же `RetrieveEntities`, вставь ссылку в строку Idea («Решения и повороты») и замени временные ссылки, сохрани и снова прочитай бриф для сверки ссылок и `mono-brief`.
+5. **Ссылка согласия в брифе**: возьми URL комментария из ответа `PostComment`, обнови временную ссылку в строке Idea («Решения и повороты») по своей копии без повторного полного чтения и подтверди правку узким обратным чтением (`selectByType: {"Document":{"updatedAt":true,"body":{"grep":{"pattern":"mono-brief|#comment-","mode":"rich"}}}}`).
 
 ## 4. Проверить
 
-Одним сообщением прочитай проект и все страницы комментариев и сохрани ответы `RetrieveEntities` в `<папка>/linear/`:
+Сохрани в `<папка>/linear/` файл `project.json` (из `<папка>/project-read.json` шага 3, без лишнего повторного чтения проекта) и страницы комментариев из `RetrieveEntities`:
 
-- `project.json`: `selectByType: {"Project":{"identifier":true,"createdAt":true,"status":true,"content":true,"url":true,"teams":true}}` (`id`, `entityName`, `createdAt`, `status`, полный `content`, `trashed`, `identifier`, `url`, `teams`). В `project.json` сохрани полный ответ `{entities:[...]}` без изменений значений полей. Если MCP оборачивает ответ, возьми `structuredContent` либо распакуй JSON из `content[0].text`. Саму обёртку в `project.json` не сохраняй.
+- `project.json`: ответ `{entities:[...]}` шага 3 (`id`, `entityName`, `createdAt`, `status`, полный `content`, `trashed`, `identifier`, `url`, `teams`) без MCP-обёртки (`structuredContent` или распакованный `content[0].text`).
 - `comments-1.json`, `comments-2.json`…: `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"comments":{"offset":0,"limit":50}}}` (`comments: {page, items}`, полные ветки без обрезки ответов; уникальные `id`, ISO `createdAt`, не `trashed: true`, `body`). Сохраняй полный ответ `{entities:[...]}` так же без MCP-обёртки (из `structuredContent` или распакованного `content[0].text`), без изменений значений полей. Для `verify` можно опустить `body` только у комментариев без `mono-idea`; для `check --mode fresh --dump` поле `body` обязательно везде.
 - `comments-N.request.json` рядом с каждой страницей (без пропусков и лишних `comments-*.json`): `{}` или `{"offset":0}` для первой, `{"offset":<предыдущий offset + число элементов>}` для следующих (`hasMore: false` на последней, при наличии `totalCount` сумма совпадает с ним).
 
-Никогда не подставляй `body`/`content` из `comment.md` или `body.md`. Если комментария нет, сохраняй как есть (`no-record`; два одинаковых совпадения дают `read-failed`). Сохрани файлы и запусти `verify` одним шагом:
+Никогда не подставляй `body`/`content` из `comment.md` или `body.md`. Если комментария нет, сохраняй как есть (`no-record`; два одинаковых совпадения дают `read-failed`). `verify` сверяет машинный блок (`mono-idea: approved`, снимок `mono-idea-snapshot`, `sha256`, `consent`) и ссылку `Бриф:`, не прозу вокруг них. Сохрани файлы и запусти `verify` одним шагом:
 
 ```bash
 node <корень>/scripts/idea-gate.mjs verify --project <id> --dump <папка>/linear \

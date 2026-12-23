@@ -4,8 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { isDeepStrictEqual } from 'node:util';
-import { text, elided, normalizedProse, wordTokens } from './linear-readback.mjs';
+import { text, elided } from './linear-readback.mjs';
 import {
   entityTypeOf,
   extractCommentsPayload,
@@ -747,7 +746,6 @@ const BRIEF_ERRORS = {
   'brief-unbound': 'документ не привязан к проекту',
   'brief-other-project': 'документ привязан к другому проекту',
   'brief-url-mismatch': 'ссылка на документ не совпадает с --brief',
-  'brief-mismatch': 'текст или блок кода отличается от brief.md',
   'project-read-mismatch': 'UUID из RetrieveEntities не совпадает с --project',
   'project-status-missing': 'в ответе RetrieveEntities нет названия статуса',
 };
@@ -825,204 +823,28 @@ export function readSnapshotReferences(snapshot, extraFiles) {
   return files.length ? readReferenceFiles(files) : undefined;
 }
 
-// Verified neighboring project reads used to resolve Linear project cards; a reference never becomes the target.
-function projectReferences(files, project) {
-  return normalizeReferences(readReferenceFiles(files) ?? [], { id: project.uuid, key: project.id, url: project.url });
-}
-
-function briefWords(prose, project, refs) {
-  // A previous brief may already contain cards. Apply the same proof on both sides.
-  const literalCards = [];
-  const cards = /<project((?:\s+[\w-]+="[^"<>]*")+)\s*(?:\/\s*>|>[^<>]*<\/project>)/g;
-  prose = prose.replace(cards, (card, attrs, offset, source) => {
-    const fields = new Map();
-    for (const [, key, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
-      if (fields.has(key)) fail('brief-mismatch');
-      fields.set(key, value);
-    }
-    const id = fields.get('id');
-    // Test the original boundary, before a suffix can turn a proved 17 into 170.
-    if ((id === project.uuid || refs.has(id)) &&
-        (/[\p{L}\p{N}]$/u.test(source.slice(0, offset)) || /^[\p{L}\p{N}]/u.test(source.slice(offset + card.length))))
-      fail('brief-mismatch');
-    if (id === project.uuid) {
-      if (fields.has('href') && (!text(project.url) || fields.get('href') !== project.url)) fail('brief-mismatch');
-      return card;
-    }
-    const ref = refs.get(id);
-    if (!ref) {
-      // Without an independent read only an identical literal card can match, never a key.
-      literalCards.push(card);
-      return card;
-    }
-    if (fields.get('href') !== ref.url ||
-        [...fields.keys()].some(key => !['id', 'href', 'label'].includes(key))) fail('brief-mismatch');
-    return ref.id;
-  });
-  // Preserve each key between its neighboring runs of words after link normalization,
-  // including the bound project's own key even when no reference reads are present.
-  const normalized = normalizedProse(prose, project);
-  const selfKey = text(project.id) && project.id !== project.uuid && !PROJECT_KEY.test(project.id)
-    ? project.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    : null;
-  const keySplit = selfKey
-    ? new RegExp(`(?<![\\p{L}\\p{N}])(P-[A-Z0-9]+-\\d+|${selfKey})(?![\\p{L}\\p{N}])`, 'gu')
-    : /(?<![\p{L}\p{N}])(P-[A-Z0-9]+-\d+)(?![\p{L}\p{N}])/gu;
-  const runs = normalized.split(keySplit);
-  const positions = runs.map((run, i) => i % 2 ? run : wordTokens(run).length);
-  return [wordTokens(normalized), positions, literalCards];
-}
-
-// Expand tabs for column measurements only. Fences and indented runs retain the raw lines.
-function layoutLine(raw) {
-  let extra = 0;
-  return raw.replace(/\t/g, (_, offset) => {
-    const width = 4 - (offset + extra) % 4;
-    extra += width - 1;
-    return ' '.repeat(width);
-  });
-}
-
-const quotePrefix = /^ {0,3}> ?/;
-const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|\r?$)/;
-// Markdown blanks allow only spaces and tabs. NBSP can be part of a code line.
-const blankLine = /^[ \t]*\r?$/;
-const thematicRule = /^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
-const atxHeading = /^ {0,3}#{1,6}(?: |\r?$)/;
-
-function listStart(line, paragraph) {
-  const list = line.match(listPrefix);
-  if (!list || thematicRule.test(line)) return null;
-  // Only a nonempty item, numbered 1 for an ordered list, interrupts prose.
-  const marker = list[1].trim();
-  const empty = blankLine.test(line.slice(list[0].length));
-  if (paragraph && (empty || (marker.length > 1 && Number(marker.slice(0, -1)) !== 1))) return null;
-  const padding = !empty && list[2].length <= 4 ? list[2].length : 1;
-  return { marker, indent: ' '.repeat(list[1].length + padding), empty };
-}
-
-// Container prefixes are relative to the enclosing list or quote. Inside a fence
-// consume only its opening containers: deeper quote and list markers are code.
-function briefBlocks(lines) {
-  const parts = [], containers = [];
-  let fence, paragraph = false, indented;
-  for (const raw of lines) {
-    let line = layoutLine(raw);
-    let depth = 0;
-    for (const prefix of containers) {
-      if (prefix === quotePrefix) {
-        if (!quotePrefix.test(line)) break;
-        line = line.replace(quotePrefix, '');
-      } else {
-        // An empty item can start its content on the very next line only.
-        if (blankLine.test(line) ? prefix.empty : !line.startsWith(prefix.indent)) break;
-        prefix.empty = false;
-        line = line.slice(prefix.indent.length);
-      }
-      depth++;
-    }
-    if (fence) {
-      if (depth !== containers.length) fail('brief-block-invalid');
-      if (closesFence(line, fence.mark)) {
-        parts.push({ text: [...fence.lines, raw].join('\n'), fenced: true });
-        fence = null;
-      } else fence.lines.push(raw);
-      continue;
-    }
-
-    let changed = depth !== containers.length;
-    // A lazy continuation omits the item indentation without ending its paragraph.
-    if (changed && paragraph && !blankLine.test(line) && !quotePrefix.test(line) && !listStart(line, false) &&
-        !thematicRule.test(line) && !atxHeading.test(line) && !openingFence(line)) {
-      parts.push({ text: raw });
-      continue;
-    }
-    containers.length = depth;
-    let lastBullet = -1;
-    while (true) {
-      const list = listStart(line, paragraph && !changed);
-      if (list) {
-        if (list.marker.length === 1) lastBullet = raw.indexOf(list.marker, lastBullet + 1);
-        containers.push(list);
-        line = line.slice(list.indent.length);
-      } else if (quotePrefix.test(line)) {
-        containers.push(quotePrefix);
-        line = line.replace(quotePrefix, '');
-      } else break;
-      changed = true;
-    }
-    if (changed) { paragraph = false; indented = null; }
-    if (blankLine.test(line)) {
-      paragraph = false;
-      parts.push({ text: raw });
-      continue;
-    }
-
-    // Normalize only list bullets consumed above, never operators in the code itself.
-    const codeLine = lastBullet < 0 ? raw :
-      raw.slice(0, lastBullet + 1).replace(/[-+*]/g, '*') + raw.slice(lastBullet + 1);
-    const open = openingFence(line);
-    if (open) {
-      fence = { mark: open[1], lines: [codeLine] };
-      paragraph = false;
-      indented = null;
-    } else if (!paragraph && line.startsWith('    ')) {
-      // Preserve internal blank lines, but leave trailing separators outside code.
-      if (indented) {
-        for (const blank of parts.splice(indented.end)) indented.text += '\n' + blank.text;
-        indented.text += '\n' + raw;
-      } else {
-        indented = { text: codeLine, fenced: true, end: parts.length + 1 };
-        parts.push(indented);
-      }
-    } else {
-      indented = null;
-      const underline = paragraph && /^ {0,3}(?:=+|-+) *\r?$/.test(line);
-      paragraph = !underline && !thematicRule.test(line) && !atxHeading.test(line);
-      parts.push({ text: raw });
-    }
-  }
-  if (fence) fail('brief-block-invalid');
-  return parts;
-}
-
-function briefParts(value, project, required, refs) {
-  // Record and trace must agree on the top-level binding before comparing Markdown.
+function checkBriefBlock(body, projectId, emptyCode) {
   let parts;
-  try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
+  try { parts = blocks(body); } catch { fail('brief-block-invalid'); }
   const markers = parts.filter(part => part.info === 'mono-brief');
-  if (required || markers.length) {
-    // Match the trace's last nonempty block without trimming unbound draft code.
-    while (parts.length && !parts.at(-1).text.trim()) parts.pop();
-    if (markers.length !== 1 || parts.pop() !== markers[0]) fail('brief-block-invalid');
-    const content = markers[0].content;
-    let binding;
-    try { binding = JSON.parse(content); } catch { fail('brief-block-invalid'); }
-    if (!uuid(binding?.project) || content.replace(/[ \t\r\n]/g, '') !== JSON.stringify({ project: binding.project }))
-      fail('brief-block-invalid');
-    if (binding.project !== project.uuid) fail('brief-block-project');
-  }
-  if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
-  const result = [], prose = [];
-  const proseWords = () => briefWords(prose.join('\n'), project, refs);
-  const parsed = briefBlocks(parts.flatMap(part => part.text.split('\n')));
-  for (let i = 0; i < parsed.length; i++) {
-    const part = parsed[i];
-    if (!part.fenced) { prose.push(part.text); continue; }
-    // Remove only the CR paired with the LF separating a code block from what follows
-    // (another line/block or the stripped mono-brief binding), never an internal or bare EOF CR.
-    const code = i + 1 < parsed.length || markers.length ? part.text.replace(/\r$/, '') : part.text;
-    result.push(proseWords(), code);
-    prose.length = 0;
-  }
-  result.push(proseWords());
-  return result;
+  while (parts.length && !parts.at(-1).text.trim()) parts.pop();
+  if (markers.length !== 1 || parts.pop() !== markers[0]) fail('brief-block-invalid');
+  const content = markers[0].content;
+  let binding;
+  try { binding = JSON.parse(content); } catch { fail('brief-block-invalid'); }
+  if (!uuid(binding?.project) || content.replace(/[ \t\r\n]/g, '') !== JSON.stringify({ project: binding.project }))
+    fail('brief-block-invalid');
+  if (binding.project !== projectId) fail('brief-block-project');
+  if (!parts.some(part => part.text.trim())) fail(emptyCode);
 }
 
 function checkedBrief(options) {
   if (!options['--brief-draft']) fail('brief-draft-missing');
   let draft;
   try { draft = fs.readFileSync(options['--brief-draft'], 'utf8'); } catch { fail('brief-draft-unreadable'); }
+  let draftParts;
+  try { draftParts = blocks(draft); } catch { fail('brief-block-invalid'); }
+  if (!draftParts.filter(part => part.info !== 'mono-brief').some(part => part.text.trim())) fail('brief-draft-empty');
   const rawDoc = readResponse(options['--brief-read'], 'brief-read-failed', 'Document');
   const rawProject = readResponse(options['--project-read'], 'project-read-failed', 'Project');
   const doc = normalizeDocumentEntity(rawDoc);
@@ -1037,9 +859,7 @@ function checkedBrief(options) {
   if (!binding) fail('brief-unbound');
   if (binding !== proj.uuid || (rawDoc.projectId != null && rawDoc.projectId !== proj.uuid)) fail('brief-other-project');
   if (doc.url !== options['--brief']) fail('brief-url-mismatch');
-  const project = { ...rawProject, uuid: proj.uuid, id: proj.key ?? rawProject.id, url: proj.url };
-  const refs = projectReferences(options['--reference-read'], project);
-  if (!isDeepStrictEqual(briefParts(draft, project, false, refs), briefParts(doc.body, project, true, refs))) fail('brief-mismatch');
+  checkBriefBlock(doc.body, proj.uuid, 'brief-empty');
   return draft;
 }
 
@@ -1172,6 +992,15 @@ export function readCommentDump(root, { elidedBodies = false, entityType = null,
   return comments;
 }
 
+function briefUrlOf(body) {
+  const line = blocks(body, true).filter(block => !block.fenced).map(block => block.text)
+    .find(entry => /^Бриф:(?:\s|$)/.test(entry.trim()));
+  if (!line) return undefined;
+  const value = line.trim().slice('Бриф:'.length).trim();
+  const link = value.match(/^\[[^\]]*\]\((?:<(https:\/\/[^\s<>()`]+)>|(https:\/\/[^\s<>()`]+))\)$|^<(https:\/\/[^\s<>()`]+)>$|^https:\/\/[^\s<>()`]+$/u);
+  return link ? (link[1] ?? link[2] ?? link[3] ?? link[0]) : null;
+}
+
 function verifyDump(options, config) {
   const projectId = options['--project'];
   if (!uuid(projectId) || !options['--dump'] || !options['--expect'] || !options['--config']) fail('read-failed');
@@ -1180,15 +1009,30 @@ function verifyDump(options, config) {
   if (!proj || proj.trashed || !uuid(proj.uuid)) fail('read-failed');
   if (proj.uuid !== projectId) return verdict('other-project', projectId);
   const { project, records, headings } = readDump(options['--dump'], raw, config, { elidedBodies: true });
-  const comments = records.comments;
-  const expected = fs.readFileSync(options['--expect'], 'utf8').replace(/[\r\n]+$/, '');
-  const matches = comments.filter(comment => comment.body.replace(/[\r\n]+$/, '') === expected);
-  if (!matches.length) return verdict('no-record', projectId);
-  if (matches.length !== 1) fail('read-failed');
+  const expected = fs.readFileSync(options['--expect'], 'utf8');
+  const expectedRecord = approvedRecord({ id: 'expected', createdAt: '', body: expected }, projectId, headings);
+  if (!expectedRecord) return verdict('bad-record', projectId);
+  const expectedBrief = briefUrlOf(expected);
+  if (expectedBrief === null) return verdict('no-record', projectId);
+  const sorted = [...records.comments].sort((a, b) => date(b.createdAt) - date(a.createdAt));
+  let latest = null;
+  for (const comment of sorted) {
+    if (!comment.body.includes('mono-idea:') && !comment.body.includes('mono-idea-snapshot')) continue;
+    try {
+      const rec = approvedRecord(comment, projectId, headings);
+      if (rec) { latest = { comment, rec }; break; }
+    } catch {
+      if (comment.body.split(/\r?\n/).some(line => line.trim().startsWith('mono-idea: approved project=')))
+        return verdict('no-record', projectId);
+    }
+  }
+  if (!latest || latest.rec.fingerprint !== expectedRecord.fingerprint ||
+      latest.rec.consent !== expectedRecord.consent || briefUrlOf(latest.comment.body) !== expectedBrief)
+    return verdict('no-record', projectId);
   const references = readReferenceFiles(options['--reference-read']);
-  // Select the exact comment, ignoring only trailing line endings: fresh must not pick another
-  // approval or accept the legacy migration exception for a missing new write.
-  return checkIdea({ mode: 'fresh', project, records: { complete: true, comments: matches },
+  // Match only the latest validated machine block (fingerprint, consent, snapshot) and brief URL,
+  // ignoring Linear Markdown reformatting of human prose outside fences.
+  return checkIdea({ mode: 'fresh', project, records: { complete: true, comments: [latest.comment] },
     headings, since: config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE, references });
 }
 
@@ -1537,7 +1381,7 @@ function authoringMain(argv) {
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
     while (argv.length) {
       const key = argv.shift();
-      if (['record', 'verify'].includes(command) && key === '--reference-read') {
+      if (command === 'verify' && key === '--reference-read') {
         if (!argv.length || argv[0].startsWith('--')) fail('reference-read-failed');
         (options[key] ??= []).push(argv.shift());
         continue;
@@ -1545,7 +1389,6 @@ function authoringMain(argv) {
       if (!allowed.includes(key) || key in options || !argv.length || argv[0].startsWith('--')) fail('read-failed');
       options[key] = argv.shift();
     }
-    if (options['--reference-read'] && command === 'record' && !options['--project']) fail('read-failed');
     const config = options['--config'] ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
     validateIdeaGate(config.ideaGate);
     if (command === 'record') return recordIdea(options, config);
@@ -1726,7 +1569,7 @@ function researchDraftMain(argv) {
 function main(argv) {
   if (argv.length === 1 && argv[0] === '--help') {
     console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
-       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--reference-read FILE ...] [--decision FILE]
+       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--decision FILE]
        idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG [--reference-read FILE ...]
        idea-gate.mjs helper --host claude-code|codex [--config CONFIG]
        idea-gate.mjs check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]
