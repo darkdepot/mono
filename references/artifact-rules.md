@@ -1,13 +1,11 @@
-# Linear Artifact Rules
+# Правила артефактов Linear
 
-Apply `AGENTS.md` source-of-truth, artifact responsibilities, stage ownership and language rules. Linear defaults Russian; repo instructions English. Discovery PRD becomes Linear truth on yes; local scratch needs handoff; worker intake follows `references/worker-contract.md`, never broad home scans.
+Опирайся на `AGENTS.md`: правда в Linear (по умолчанию на русском), машинные токены на английском, черновики не заменяют запись в Linear, входы исполнителя по `references/worker-contract.md` без сканирования домашнего каталога.
 
-Set newly created Project leads and Issue assignees to acting user in every owner stage, including hotfix/follow-up; preserve existing assignments.
+Новым проектам и задачам в любом этапе владельца (включая хотфиксы и наследников) ставь `lead`/`assignee` на текущего пользователя; существующие назначения сохраняй.
 
-Project body: only what/why/outcome (`Что`, `Зачем`, `Образ результата`; scope boundaries live in PRD; legacy packages may keep `Что входит`, `Что не входит`). PRD WHAT; Spec HOW; Issue one PR/snapshot, no full copies. Apply `references/execution-quality.md`; judge responsibility before heading spelling. Attach PRD/Spec only to Project; Issue references/resources follow [references/linear-links.md](linear-links.md). Remove obsolete/closed PR chips; no dashboard/mechanics in durable bodies.
+Тело проекта хранит только `Что`, `Зачем`, `Образ результата` (границы в PRD; старые пакеты могут хранить `Что входит`, `Что не входит`). PRD задаёт ЧТО, Tech Spec задаёт КАК (создаётся только при открытом техвыборе), задача задаёт один PR и снимок контекста без копирования документов. Суди по ответственности (`references/execution-quality.md`), не по заголовкам. PRD и Tech Spec привязывай только к проекту; ссылки и ресурсы задач по [references/linear-links.md](linear-links.md); убирай закрытые чипы PR и не превращай тела в панели процесса.
 
-Record user/package acceptance in comments: package, PRD/Spec links/titles, Issue slices/IDs, start authorization. Legacy: missing/rejected approval or requested changes forbids execution-Issue creation/Delivery (BLOCKED/INCOMPLETE, links). `mono-package`: Issues and Ready precede the owner's recorded start; Handoff records, never grants it; implement verifies it. Raw discovery implementation plans require handoff first.
+По правилу одного согласия утверждённая идея (`consent=start`) ведёт проект до старта без повторных согласий; в старых пакетах без утверждения задачи не создаются и доставка не стартует. Задачи без проекта идут по `references/issue-only-lane.md` (точный SHA-256 тела, правка обнуляет утверждение).
 
-Issue-only: canonical-owner approval of the exact whole-body SHA-256 (non-startable Issue → authenticated approval/comment/read-back → marker/label; intake never activates). Body changes stale approval, renewed by mono:issue; implement re-resolves/checks before activation. The issue-only lane reference owns the protocol.
-
-Project Updates never gate: deploy posts informational per-shipment update and completes only last-shipment Project; errors visible/verdict-neutral. Theme-project issue-only updates complete none. Apply `references/readiness-gates.md`; tiny PRD-lite/no-spec advisory requires recorded exception/reason. Review reports findings/verdict/risk/next; check owns PASS/FAIL/BLOCKED and drift; neither repairs, accepted fixes go to the Ownership owner.
+Апдейты проектов информационны и не блокируют выкладку: `mono:deploy` закрывает проект только последней задачей (тематический проект не закрывается). Используй `references/readiness-gates.md`; добровольное `mono:review` ничего не правит, правки делает этап-владелец.
