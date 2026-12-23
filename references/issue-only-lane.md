@@ -27,7 +27,7 @@ Approval: 3f8a1c0b9d2e4f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c (appr
 
 Маркеры ставит только приёмка «создать, затем утвердить»: нестартуемая задача -> согласие владельца на отпечаток с `Owner principal: <id>` вне блоков кода и вне маркера (`ownerPrincipal` или Linear user ID сессии) -> обратное чтение -> маркер (вне блоков кода) и метка `issue-only`. Приёмка доставку не запускает.
 
-JSON для `--verify-owner` и `--verify-owner-identity` сохраняй напрямую в `~/.mono-agent-workflow/decisions` (свежие, с одной ссылкой). Резолвер проверяет `--verify-owner` (совпадение автора и `ownerPrincipal`), затем `--label issue-only --approval-verified`.
+JSON комментария (`{body, author: {id}}`, без MCP-обёртки) для `--verify-owner` и `--verify-owner-identity` сохраняй напрямую в `~/.mono-agent-workflow/decisions` (свежие, с одной ссылкой). Резолвер проверяет `--verify-owner` (совпадение автора и `ownerPrincipal`), затем `--label issue-only --approval-verified`.
 
 ## Делегированная мелкая починка
 
