@@ -185,7 +185,7 @@ then runs the delegated check for its assigned scout, for example for code
 ```sh
 node "$pack/scripts/agent-launch.mjs" check --host claude-code --role scout --kind code \
   --delegated --session "$session" --caller "$stage_agent_id" --config "$config" \
-  --name "$scout_name" --definition "$scout_definition" --session-started "$started"
+  --name "$scout_name" --session-started "$started"
 ```
 
 Wait for the scout's final reply and check `after` before using it. Wait

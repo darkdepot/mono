@@ -509,57 +509,6 @@ test('mono-e2e test products are not published by normal install and their lefto
   assert.equal(r.agentFilesPruned?.archivedCount, 2);
 });
 
-test('archives legacy unhashed mono-*.md files older than 7 days with matching name and Mono template description, leaving QA, recent, custom or mismatched files untouched', async t => {
-  const f = makeEnv(t, 'mono-prune-legacy-unhashed-');
-  const legacyWrite = (dir, stem, name, desc, mtimeMs = BASE_NOW_MS - 8 * DAY_MS) => {
-    const file = path.join(dir, 'agents', `${stem}.md`);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${desc}\n---\n\nbody\n`);
-    setMtime(file, mtimeMs);
-    return file;
-  };
-  const archivedTargets = [
-    legacyWrite(f.claude, 'mono-callcatch-handoff', 'mono-callcatch-handoff',
-      'Ведёт один этап Mono по заданию оркестратора CallCatch и возвращает подтверждённую запись и выбранный переход.'),
-    legacyWrite(f.claude, 'mono-whatsapp-mcp-design', 'mono-whatsapp-mcp-design',
-      'Ведёт один этап Mono по заданию оркестратора WhatsApp MCP и возвращает подтверждённую запись и выбранный переход.'),
-    legacyWrite(f.claude, 'mono-mono-code-scout', 'mono-mono-code-scout',
-      'Ищет в коде, истории git и PR на GitHub по заданию этапа Mono и возвращает короткий итог со ссылками. Только чтение.'),
-    legacyWrite(f.claude, 'mono-mono-linear-scout', 'mono-mono-linear-scout',
-      'Ищет в Linear по заданию этапа Mono и возвращает короткий итог со ссылками. Только чтение.'),
-    legacyWrite(f.claude, 'mono-mono-web-scout', 'mono-mono-web-scout',
-      'Ищет в интернете по заданию этапа Mono и возвращает короткий итог со ссылками, датами и цитатами. Только чтение.'),
-    legacyWrite(f.claude, 'mono-mono-builder', 'mono-mono-builder',
-      'Строитель Discovery Mono: читает PRD целиком и называет вопросы, где пришлось бы гадать. Только чтение.'),
-  ];
-  const keptForeign = [
-    legacyWrite(f.depot, 'mono-zeni-qa', 'mono-zeni-qa',
-      'Проверяет готовую задачу или проект по mono:qa и публикует сохранённый итог в Linear.'),
-    legacyWrite(f.claude, 'mono-fresh-handoff', 'mono-fresh-handoff',
-      'Ведёт один этап Mono по заданию оркестратора и возвращает подтверждённую запись и выбранный переход.', BASE_NOW_MS - 2 * DAY_MS),
-    legacyWrite(f.claude, 'mono-custom-helper', 'mono-custom-helper', 'Мой личный помощник вне Mono.'),
-    legacyWrite(f.claude, 'mono-mismatched-name', 'mono-other-name',
-      'Ищет в Linear по заданию этапа Mono и возвращает короткий итог со ссылками. Только чтение.'),
-    (() => {
-      const file = path.join(f.depot, 'agents', 'mono-plain-note.md');
-      fs.writeFileSync(file, '# personal note without frontmatter\n');
-      setMtime(file, BASE_NOW_MS - 10 * DAY_MS);
-      return file;
-    })(),
-  ];
-
-  const r = await f.runInstall('v1.1.0', { now: atOffset(0) });
-  assert.equal(r.outcome, 'installed', JSON.stringify(r));
-  assert.equal(r.agentFilesPruned?.archivedCount, archivedTargets.length);
-  for (const file of archivedTargets) {
-    assert.equal(fs.existsSync(file), false, `legacy Mono role must be archived: ${path.basename(file)}`);
-  }
-  for (const file of keptForeign) {
-    assert.equal(fs.existsSync(file), true, `QA, recent, non-Mono or mismatched file must stay untouched: ${path.basename(file)}`);
-  }
-  assert.ok(fs.existsSync(path.join(r.agentFilesPruned.archiveDir, 'claude', 'mono-callcatch-handoff.md')));
-});
-
 test('safety boundaries, shared agents dir, archive collisions, 30-day archive expiry, and .tmp cleanup on write error', t => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-prune-edge.noindex-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

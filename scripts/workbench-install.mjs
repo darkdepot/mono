@@ -10,7 +10,6 @@ import { RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, codexProof, codexRef, codexEntries, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
-import { definitionParts } from './agent-launch.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
 import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
@@ -673,16 +672,6 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 }
 
 const WB_ROLE_FILE_RE = /^mono-([a-z0-9][a-z0-9-]*)-wb-([a-f0-9]{20})-([a-z-]+)\.md$/u;
-const LEGACY_MONO_ROLE_RE = /^mono-[A-Za-z0-9][A-Za-z0-9._-]*\.md$/u;
-const LEGACY_MONO_DESCRIPTIONS = [
-  /^Ведёт один этап Mono по заданию оркестратора(?:\s+[^.\n]+)? и возвращает подтверждённую запись и выбранный переход\.$/u,
-  /^Ищет в коде, истории git и PR на GitHub по заданию этапа Mono и возвращает короткий итог со ссылками\. Только чтение\.$/u,
-  /^Ищет в Linear по заданию этапа Mono и возвращает короткий итог со ссылками\. Только чтение\.$/u,
-  /^Ищет в интернете по заданию этапа Mono и возвращает короткий итог со ссылками, датами и цитатами\. Только чтение\.$/u,
-  /^(?:Строитель Discovery Mono: читает PRD целиком и называет вопросы, где пришлось бы гадать\. Только чтение|Проверяет переданный текст PRD для Discovery только на чтение)\.$/u,
-  /^Готовит самостоятельную задачу без проекта по mono:issue и записывает подтверждённые решения в Linear\.$/u,
-];
-const LEGACY_ROLE_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const ARCHIVE_DATE_DIR_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
 const TEST_E2E_PRODUCT_RE = /^mono-e2e-\d+$/u;
 const AGENT_FILES_LEDGER_SCHEMA = 1;
@@ -795,15 +784,33 @@ function parseWorkbenchRoleFilename(filename) {
   };
 }
 
-function readRoleFrontmatter(rawBytes) {
-  try { return definitionParts(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes)).fields; }
-  catch { return null; }
-}
-
-function isLegacyMonoRoleFile(rawBytes, expectedName) {
-  const fields = readRoleFrontmatter(rawBytes);
-  return Boolean(fields && fields.get('name') === expectedName &&
-    LEGACY_MONO_DESCRIPTIONS.some(re => re.test(fields.get('description') ?? '')));
+function hasMonoRoleFrontmatter(raw, expectedName) {
+  if (typeof raw !== 'string') return false;
+  let bodyStart = 0;
+  if (raw.startsWith('---\n')) bodyStart = 4;
+  else if (raw.startsWith('---\r\n')) bodyStart = 5;
+  else return false;
+  const endIdx = raw.indexOf('\n---', bodyStart);
+  if (endIdx < 0) return false;
+  const afterEnd = raw.slice(endIdx + 4);
+  if (!afterEnd.startsWith('\n') && !afterEnd.startsWith('\r\n')) return false;
+  const header = raw.slice(bodyStart, endIdx).replace(/\r$/u, '');
+  const fields = new Map();
+  for (const line of header.split(/\r?\n/u)) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) return false;
+    const key = line.slice(0, colon);
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/u.test(key)) return false;
+    const rest = line.slice(colon + 1);
+    if (!/^[ \t]+/u.test(rest)) return false;
+    const value = rest.trim();
+    if (!value || fields.has(key)) return false;
+    fields.set(key, value);
+  }
+  return fields.get('name') === expectedName &&
+    Boolean(fields.get('description')) &&
+    Boolean(fields.get('model')) &&
+    Boolean(fields.get('effort'));
 }
 
 function addReadyRolePrefixes(targetSet, pointer, { excludeTestE2e = false } = {}) {
@@ -933,9 +940,10 @@ function isMonoOwnedRoleFile(file, baseName, rawBytes, recordedHashes, ledgerFil
   }
   // Legacy pre-ledger file with no recorded hash: accept valid Mono Workbench frontmatter
   // because moving into the archive is reversible within the 30-day retention window.
-  const fields = readRoleFrontmatter(rawBytes);
-  return Boolean(fields && fields.get('name') === baseName &&
-    fields.get('description') && fields.get('model') && fields.get('effort'));
+  let textContent;
+  try { textContent = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes); }
+  catch { return false; }
+  return hasMonoRoleFrontmatter(textContent, baseName);
 }
 
 function archiveSubdirName(realHome, agents) {
@@ -1224,20 +1232,10 @@ export function pruneWorkbenchAgentFiles({
       const activeByProduct = new Map();
       const prevByProduct = new Map();
       const candidatesByProduct = new Map();
-      const legacyCandidates = [];
       for (const entry of fs.readdirSync(agents, { withFileTypes: true })) {
         if (entry.isDirectory() || entry.isSymbolicLink() || !entry.isFile()) continue;
         const parsed = parseWorkbenchRoleFilename(entry.name);
-        if (!parsed) {
-          if (!entry.name.includes('-wb-') && LEGACY_MONO_ROLE_RE.test(entry.name)) {
-            const file = path.join(agents, entry.name);
-            const info = stat(file);
-            if (info?.isFile() && !info.isSymbolicLink() && info.nlink === 1 && nowMs - info.mtimeMs >= LEGACY_ROLE_MIN_AGE_MS) {
-              legacyCandidates.push({ file, name: entry.name, legacy: true, baseName: entry.name.slice(0, -3) });
-            }
-          }
-          continue;
-        }
+        if (!parsed) continue;
         if (keepPrefixes.has(parsed.prefix)) {
           survivingPrefixes.add(parsed.prefix);
           if (activePrefixes.has(parsed.prefix)) {
@@ -1296,7 +1294,6 @@ export function pruneWorkbenchAgentFiles({
         }
       }
 
-      eligible.push(...legacyCandidates);
       if (eligible.length === 0) continue;
 
       const recheckLock = lockProbeDirsNonBlocking(probesDir, probeLocks);
@@ -1311,8 +1308,8 @@ export function pruneWorkbenchAgentFiles({
       let destReady = false;
       let movedHere = 0;
 
-      for (const { file, name, parsed, legacy, baseName } of eligible) {
-        if (!legacy && keepPrefixes.has(parsed.prefix)) {
+      for (const { file, name, parsed } of eligible) {
+        if (keepPrefixes.has(parsed.prefix)) {
           survivingPrefixes.add(parsed.prefix);
           continue;
         }
@@ -1321,12 +1318,10 @@ export function pruneWorkbenchAgentFiles({
         catch (error) {
           if (error?.code === 'ENOENT') continue;
           errors.push(`${file}: ${error?.message ?? String(error)}`);
-          if (!legacy) survivingPrefixes.add(parsed.prefix);
+          survivingPrefixes.add(parsed.prefix);
           continue;
         }
-        if (legacy) {
-          if (!isLegacyMonoRoleFile(rawBytes, baseName)) continue;
-        } else if (!isMonoOwnedRoleFile(file, parsed.baseName, rawBytes, history.fileHashes, ledger.files)) {
+        if (!isMonoOwnedRoleFile(file, parsed.baseName, rawBytes, history.fileHashes, ledger.files)) {
           skippedUnowned.push(file);
           survivingPrefixes.add(parsed.prefix);
           continue;
@@ -1338,23 +1333,23 @@ export function pruneWorkbenchAgentFiles({
             destReady = true;
           } catch (error) {
             errors.push(`${file}: ${error?.message ?? String(error)}`);
-            for (const item of eligible) if (!item.legacy) survivingPrefixes.add(item.parsed.prefix);
+            for (const item of eligible) survivingPrefixes.add(item.parsed.prefix);
             break;
           }
         }
         try {
           const res = archiveRoleFile(file, destDir, name);
           if (res.moved) {
-            archived.push({ from: file, to: res.dest, product: legacy ? 'legacy' : parsed.product, hash: legacy ? null : parsed.hash20 });
+            archived.push({ from: file, to: res.dest, product: parsed.product, hash: parsed.hash20 });
             movedHere += 1;
           } else if (res.skippedExdev) {
             skippedExdev.push(file);
-            if (!legacy) survivingPrefixes.add(parsed.prefix);
+            survivingPrefixes.add(parsed.prefix);
           }
         } catch (error) {
           if (error?.code === 'ENOENT') continue;
           errors.push(`${file}: ${error?.message ?? String(error)}`);
-          if (!legacy) survivingPrefixes.add(parsed.prefix);
+          survivingPrefixes.add(parsed.prefix);
         }
       }
       if (movedHere > 0) {
