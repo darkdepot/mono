@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // The same PR objects feed Ship and Deploy. Deploy additionally authenticates
 // orchestrator replies against the attempt journal.
-// MONO-854: Also owns the merged-PR late-remarks journal (`<root>/late-remarks.json`),
-// watcher scanner, and `ack` CLI entrypoint.
+// MONO-854: Also owns the bounded 14-day merged-PR late-remarks journal, scanner, and `ack` CLI.
 import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -458,718 +457,504 @@ export function clipRemark(value, limit) {
   return body.length > limit ? `${body.slice(0, limit - 90)}…\n[full text sha256 ${digest(body)}]` : body;
 }
 
-// ---------------------------------------------------------------------------
-// MONO-854 (U17): Post-merge bot remarks journal, watcher scanner, and `ack`.
-// ---------------------------------------------------------------------------
-
+// MONO-854: Bounded 14-day merged-PR bot remarks journal (`<root>/late-remarks.json`).
 export const DEFAULT_LATE_REMARK_INTERVAL_SEC = 600;
-const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
-const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9]*-[1-9]\d*$/;
-const REMARK_ID_PATTERN = /^[^\s\r\n]{1,256}$/;
-const INSPECTED_PR_SETTLE_MS = 5_000;
-const MAX_RETAINED_ACKS = 1000;
-const GH_TIMEOUT_MS = 120_000;
+export const LATE_REMARK_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+export const DEFAULT_LATE_REMARK_GH_TIMEOUT_MS = 15_000;
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+const ISSUE_RE = /^[A-Z][A-Z0-9]*-[1-9]\d*$/;
+const REMARK_ID_RE = /^[^\s\r\n]{1,256}$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const PR_SETTLE_MS = 5_000;
 const execFileAsync = promisify(execFile);
 
 const MERGED_PRS_QUERY =
   'query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number mergedAt updatedAt} pageInfo{hasNextPage endCursor}}}}';
 const PR_REVIEWS_QUERY =
   'query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviews(first:100,after:$after){nodes{id body state submittedAt updatedAt url author{__typename login}} pageInfo{hasNextPage endCursor}}}}}';
-const PROBE_MERGED_PRS_QUERY =
-  'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:1,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number}}}}';
 
 export const lateRemarksFile = root => path.join(root, 'late-remarks.json');
 export const lateRemarksLockFile = root => path.join(root, 'late-remarks.lock');
 
-function expandHomePath(value) {
-  if (typeof value !== 'string') return value;
-  if (value === '~' || value.startsWith('~/')) {
-    const home = process.env.HOME;
-    return home ? path.join(home, value.slice(1)) : value;
-  }
-  return value;
-}
-
-function normalizeIso(value) {
+const expandHomePath = value =>
+  typeof value === 'string' && (value === '~' || value.startsWith('~/')) && process.env.HOME
+    ? path.join(process.env.HOME, value.slice(1))
+    : value;
+const isoOrNull = value => {
   if (typeof value !== 'string' || !value.trim()) return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
-}
-
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function normalizeRemarkId(value) {
+};
+const cleanRemarkId = value => {
   if (value === null || value === undefined) return null;
   const text = String(value).trim();
-  return REMARK_ID_PATTERN.test(text) && !FORBIDDEN_KEYS.has(text) ? text : null;
-}
+  return REMARK_ID_RE.test(text) && !FORBIDDEN_KEYS.has(text) ? text : null;
+};
+const own = (map, key) => (map && Object.hasOwn(map, key) ? map[key] : null);
+const findRepoKey = (repos, repo) =>
+  Object.keys(repos).find(key => key.toLowerCase() === String(repo ?? '').toLowerCase()) ?? null;
 
-function normalizeCursor(raw) {
-  if (!plainObject(raw)) return null;
-  const updatedAt = normalizeIso(raw.updatedAt ?? raw.updated_at);
-  if (!updatedAt) return null;
-  const id = raw.id === null || raw.id === undefined || raw.id === '' ? null : normalizeRemarkId(raw.id);
-  return { updatedAt, id };
+function emptyRepoState() {
+  return { lastScanAt: null, prs: {}, pending: {}, acked: {} };
 }
 
 function normalizeRepoState(raw) {
-  if (!plainObject(raw)) {
-    return { cursor: null, lastScanAt: null, pending: {}, acked: {}, inspectedPrs: {} };
+  if (!plainObject(raw)) return emptyRepoState();
+  const state = { lastScanAt: isoOrNull(raw.lastScanAt), prs: {}, pending: {}, acked: {} };
+  if (plainObject(raw.prs)) {
+    for (const [num, entry] of Object.entries(raw.prs)) {
+      const mergedAt = isoOrNull(entry?.mergedAt);
+      if (!/^[1-9]\d*$/.test(num) || !mergedAt) continue;
+      const seen = {};
+      if (plainObject(entry.seen)) {
+        for (const [k, s] of Object.entries(entry.seen)) {
+          const id = cleanRemarkId(k), updatedAt = isoOrNull(s?.updatedAt);
+          if (id && updatedAt) seen[id] = { updatedAt, ...(typeof s.bodyDigest === 'string' ? { bodyDigest: s.bodyDigest } : {}) };
+        }
+      }
+      state.prs[num] = { mergedAt, updatedAt: isoOrNull(entry.updatedAt), seen };
+    }
   }
-  const cursor = normalizeCursor(raw.cursor) ?? normalizeCursor(raw);
-  const lastScanAt = normalizeIso(raw.lastScanAt);
-  const pending = {};
-  if (plainObject(raw.pending)) {
-    for (const [key, item] of Object.entries(raw.pending)) {
-      const id = normalizeRemarkId(item?.id ?? key);
-      const updatedAt = normalizeIso(item?.updatedAt);
+  for (const bucket of ['pending', 'acked']) {
+    if (!plainObject(raw[bucket])) continue;
+    for (const [k, item] of Object.entries(raw[bucket])) {
+      const id = cleanRemarkId(item?.id ?? k), updatedAt = isoOrNull(item?.updatedAt);
       if (!id || !updatedAt) continue;
-      pending[id] = { ...item, id, updatedAt };
+      state[bucket][id] = { ...item, id, updatedAt, ...(bucket === 'pending' ? { emittedAt: isoOrNull(item.emittedAt) } : {}) };
     }
   }
-  const acked = {};
-  if (plainObject(raw.acked)) {
-    for (const [key, item] of Object.entries(raw.acked)) {
-      const id = normalizeRemarkId(item?.id ?? key);
-      const updatedAt = normalizeIso(item?.updatedAt);
-      if (!id || !updatedAt) continue;
-      acked[id] = { ...item, id, updatedAt };
-    }
-  }
-  const inspectedPrs = {};
-  if (plainObject(raw.inspectedPrs)) {
-    for (const [prNum, ts] of Object.entries(raw.inspectedPrs)) {
-      const iso = normalizeIso(ts);
-      if (/^[1-9]\d*$/.test(prNum) && iso) inspectedPrs[prNum] = iso;
-    }
-  }
-  return { cursor, lastScanAt, pending, acked, inspectedPrs };
+  return state;
 }
 
 export function readLateRemarksJournal(root) {
   need(path.isAbsolute(root ?? ''), 'absolute --root required');
   const file = lateRemarksFile(root);
-  if (!fs.existsSync(file)) return { schemaVersion: 1, repos: {} };
-  const stat = fs.lstatSync(file);
-  need(stat.isFile(), 'late-remarks.json must be a regular file');
+  if (!fs.existsSync(file)) return { schemaVersion: 2, repos: {} };
+  need(fs.lstatSync(file).isFile(), 'late-remarks.json must be a regular file');
   const parsed = readJson(file);
   need(plainObject(parsed), 'late-remarks.json must be a JSON object');
   const rawRepos = plainObject(parsed.repos)
     ? parsed.repos
-    : Object.fromEntries(Object.entries(parsed).filter(([key]) => REPO_PATTERN.test(key)));
+    : Object.fromEntries(Object.entries(parsed).filter(([k]) => REPO_RE.test(k)));
   const repos = {};
   for (const [repo, state] of Object.entries(rawRepos)) {
-    if (!REPO_PATTERN.test(repo)) continue;
-    repos[repo] = normalizeRepoState(state);
+    if (REPO_RE.test(repo)) repos[repo] = normalizeRepoState(state);
   }
-  return { schemaVersion: 1, repos };
+  return { schemaVersion: 2, repos };
 }
 
-function findRepoKey(reposMap, repo) {
-  const needle = String(repo ?? '').toLowerCase();
-  return Object.keys(reposMap).find(key => key.toLowerCase() === needle) ?? null;
-}
-
-export function compareRemarkPoint(a, b) {
-  const aMs = Date.parse(a?.updatedAt ?? '');
-  const bMs = Date.parse(b?.updatedAt ?? '');
-  if (!Number.isFinite(aMs) && !Number.isFinite(bMs)) return 0;
-  if (!Number.isFinite(aMs)) return -1;
-  if (!Number.isFinite(bMs)) return 1;
-  if (aMs !== bMs) return aMs < bMs ? -1 : 1;
-  const aId = a?.id == null ? '' : String(a.id);
-  const bId = b?.id == null ? '' : String(b.id);
-  return aId < bId ? -1 : aId > bId ? 1 : 0;
-}
-
-function repoFromConfigPath(configPath) {
+export function resolveConfigGithubRepo(configPath) {
   if (typeof configPath !== 'string' || !configPath.trim()) return null;
   const resolved = path.resolve(expandHomePath(configPath));
-  if (path.basename(resolved) !== 'mono-workflow.config.json' || path.basename(path.dirname(resolved)) !== '.agents') {
-    return null;
-  }
+  if (path.basename(resolved) !== 'mono-workflow.config.json' || path.basename(path.dirname(resolved)) !== '.agents') return null;
   const repoDir = path.dirname(path.dirname(resolved));
   try {
     if (!fs.existsSync(repoDir) || !fs.statSync(repoDir).isDirectory()) return null;
     const url = execFileSync('git', ['-C', repoDir, 'remote', 'get-url', 'origin'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 5_000,
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
     }).trim();
     const slug = githubRepo(url);
-    return slug && REPO_PATTERN.test(slug) ? slug : null;
-  } catch {
-    return null;
-  }
+    return slug && REPO_RE.test(slug) ? slug : null;
+  } catch { return null; }
 }
 
-export function resolveConfigGithubRepo(configPath) {
-  return repoFromConfigPath(configPath);
-}
-
-export function discoverLateRemarkRepos({ root, repos = [], config = null } = {}) {
-  const found = new Map();
+export function reposFromJournal(journal, extraRepos = []) {
+  const seen = new Map();
   const add = value => {
     if (typeof value !== 'string') return;
     const trimmed = value.trim();
-    if (!REPO_PATTERN.test(trimmed)) return;
-    const key = trimmed.toLowerCase();
-    if (!found.has(key)) found.set(key, trimmed);
+    if (REPO_RE.test(trimmed) && !seen.has(trimmed.toLowerCase())) seen.set(trimmed.toLowerCase(), trimmed);
   };
-  if (root && path.isAbsolute(root) && fs.existsSync(lateRemarksFile(root))) {
-    try {
-      const journal = readLateRemarksJournal(root);
-      for (const repo of Object.keys(journal.repos)) add(repo);
-    } catch {}
-  }
-  for (const repo of repos) add(repo);
-  if (config) add(repoFromConfigPath(config));
-  return [...found.values()];
+  for (const repo of Object.keys(journal?.repos ?? {})) add(repo);
+  for (const repo of extraRepos) add(repo);
+  return [...seen.values()];
 }
 
 export function isLateRemarkRepoDue(repoState, nowMs, intervalSec = DEFAULT_LATE_REMARK_INTERVAL_SEC, getPower = powerEvents) {
   const lastScanMs = Date.parse(repoState?.lastScanAt ?? '');
   if (!Number.isFinite(lastScanMs)) return true;
   const intervalMs = Math.max(1, intervalSec) * 1000;
-  const wallElapsed = nowMs - lastScanMs;
-  if (wallElapsed < intervalMs) return false;
+  if (nowMs - lastScanMs < intervalMs) return false;
   const events = typeof getPower === 'function' ? getPower() : getPower;
   return awakeWindow(lastScanMs, nowMs, events).ms >= intervalMs;
 }
 
-export function hasDueLateRemarkRepos({ root, repos = [], config = null, nowMs = Date.now(), intervalSec = DEFAULT_LATE_REMARK_INTERVAL_SEC, power = powerEvents } = {}) {
-  const candidateRepos = discoverLateRemarkRepos({ root, repos, config });
-  if (candidateRepos.length === 0) return false;
-  let journal;
-  try { journal = readLateRemarksJournal(root); } catch { return true; }
-  for (const repoInput of candidateRepos) {
-    const key = findRepoKey(journal.repos, repoInput);
-    const state = key ? journal.repos[key] : null;
-    if (!state?.cursor || isLateRemarkRepoDue(state, nowMs, intervalSec, power)) return true;
+export function pendingRemarksToEmit(journal, { includeAlreadyEmitted = false } = {}) {
+  const out = [];
+  for (const [repo, state] of Object.entries(journal?.repos ?? {})) {
+    for (const item of Object.values(state?.pending ?? {})) {
+      if (includeAlreadyEmitted || !item.emittedAt) out.push({ ...item, repo });
+    }
   }
-  return false;
+  return out.sort((a, b) => (Date.parse(a.updatedAt) - Date.parse(b.updatedAt)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
-export async function ghJsonAsync(...ghArgs) {
-  const { stdout } = await execFileAsync('gh', ghArgs, {
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: GH_TIMEOUT_MS,
+// Single-try non-blocking lock (reclaims confirmed dead holders, never calls Atomics.wait).
+function tryLockLateRemarks(root, action) {
+  try {
+    return { locked: true, value: withLockSync(lateRemarksLockFile(root), action, { reclaimDead: true, waitMs: 0 }) };
+  } catch (error) {
+    if (error?.code === 'ELOCKED') return { locked: false, value: null };
+    throw error;
+  }
+}
+
+export function markLateRemarksEmitted(root, emitted, { nowMs = Date.now() } = {}) {
+  if (!Array.isArray(emitted) || emitted.length === 0) return { locked: true, updated: 0 };
+  const nowIso = new Date(nowMs).toISOString();
+  const res = tryLockLateRemarks(root, () => {
+    if (!fs.existsSync(lateRemarksFile(root))) return 0;
+    const journal = readLateRemarksJournal(root);
+    let updated = 0;
+    for (const item of emitted) {
+      const key = findRepoKey(journal.repos, item.repo);
+      const pending = key ? own(journal.repos[key].pending, item.id) : null;
+      if (!pending || pending.updatedAt !== item.updatedAt || pending.bodyDigest !== item.bodyDigest) continue;
+      if (!pending.emittedAt) {
+        pending.emittedAt = nowIso;
+        updated += 1;
+      }
+    }
+    if (updated > 0) atomicJson(lateRemarksFile(root), journal);
+    return updated;
   });
-  const text = String(stdout ?? '').trim();
-  return text ? JSON.parse(text) : null;
+  return { locked: res.locked, updated: res.value ?? 0 };
 }
 
-function checkGraphqlResponse(data, label) {
+function defaultGhTimeoutMs() {
+  const env = Number(process.env.MONO_LATE_REMARK_GH_TIMEOUT_MS);
+  return Number.isFinite(env) && env > 0 ? env : DEFAULT_LATE_REMARK_GH_TIMEOUT_MS;
+}
+
+export function createGhJsonAsync(timeoutMs = defaultGhTimeoutMs()) {
+  return async (...ghArgs) => {
+    const { stdout } = await execFileAsync('gh', ghArgs, {
+      encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs,
+    });
+    const text = String(stdout ?? '').trim();
+    return text ? JSON.parse(text) : null;
+  };
+}
+
+function checkGraphql(data, label) {
   if (!plainObject(data)) throw new Error(`${label}: unexpected GraphQL response`);
   if (Array.isArray(data.errors) && data.errors.length > 0) {
-    const messages = data.errors.map(err => err?.message || 'GraphQL error').join('; ');
-    throw new Error(`${label}: ${messages}`);
+    throw new Error(`${label}: ${data.errors.map(e => e?.message || 'GraphQL error').join('; ')}`);
   }
   return data;
 }
 
-async function fetchMergedPrReviews(repo, number, runGhJson) {
+async function fetchPrReviews(repo, number, runGhJson) {
   const [owner, name] = repo.split('/');
-  const reviews = [];
-  const seenCursors = new Set();
-  let cursor = null;
+  const reviews = [], cursors = new Set();
+  let after = null;
   do {
-    const raw = await runGhJson(
-      'api', 'graphql',
-      '-f', `query=${PR_REVIEWS_QUERY}`,
-      '-F', `owner=${owner}`,
-      '-F', `name=${name}`,
-      '-F', `number=${number}`,
-      ...(cursor ? ['-f', `after=${cursor}`] : []),
-    );
-    const data = checkGraphqlResponse(raw, `${repo}#${number} reviews`);
-    const page = data.data?.repository?.pullRequest?.reviews;
-    need(Array.isArray(page?.nodes) && typeof page?.pageInfo?.hasNextPage === 'boolean',
-      `${repo}#${number}: PR reviews page unavailable`);
-    for (const review of page.nodes) {
-      if (review) reviews.push(review);
-    }
+    const raw = await runGhJson('api', 'graphql', '-f', `query=${PR_REVIEWS_QUERY}`,
+      '-F', `owner=${owner}`, '-F', `name=${name}`, '-F', `number=${number}`,
+      ...(after ? ['-f', `after=${after}`] : []));
+    const page = checkGraphql(raw, `${repo}#${number} reviews`).data?.repository?.pullRequest?.reviews;
+    need(Array.isArray(page?.nodes) && typeof page?.pageInfo?.hasNextPage === 'boolean', `${repo}#${number}: reviews unavailable`);
+    for (const r of page.nodes) if (r) reviews.push(r);
     if (page.pageInfo.hasNextPage) {
       const next = page.pageInfo.endCursor;
-      need(typeof next === 'string' && next.length > 0 && !seenCursors.has(next),
-        `${repo}#${number}: PR reviews pagination cursor invalid`);
-      seenCursors.add(next);
-      cursor = next;
-    } else {
-      cursor = null;
-    }
-  } while (cursor);
+      need(typeof next === 'string' && next && !cursors.has(next), `${repo}#${number}: invalid reviews cursor`);
+      cursors.add(next);
+      after = next;
+    } else after = null;
+  } while (after);
   return reviews;
 }
 
-async function fetchRestList(endpoint, runGhJson) {
+async function fetchRestComments(endpoint, runGhJson) {
   const raw = await runGhJson('api', '--paginate', '--slurp', endpoint);
   need(Array.isArray(raw), `${endpoint}: expected array response`);
   return raw.flat().filter(Boolean);
 }
 
-function extractPostMergeBotRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState) {
-  const mergedMs = pr.mergedMs;
-  const prUpdatedMs = pr.updatedMs;
-  const cursor = repoState.cursor;
-  const pending = repoState.pending ?? {};
-  const acked = repoState.acked ?? {};
+function isRemarkChanged(prior, updatedMs, bodyDigest) {
+  if (!prior) return true;
+  if (prior.bodyDigest && prior.bodyDigest !== bodyDigest) return true;
+  return Number.isFinite(updatedMs) && updatedMs > (Date.parse(prior.updatedAt) || 0);
+}
 
+function extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState) {
+  const prKey = String(pr.number);
+  const priorSeen = own(repoState.prs, prKey)?.seen ?? {};
   const candidates = [
     ...issueComments.map(item => ({ kind: 'issue_comment', item })),
     ...reviewComments.map(item => ({ kind: 'review_comment', item })),
     ...reviews.map(item => ({ kind: 'review', item })),
   ];
-
-  const found = [];
-  const seenInPr = new Set();
+  const remarks = [], seen = { ...priorSeen }, seenInPr = new Set();
   for (const { kind, item } of candidates) {
     if (!item || typeof item !== 'object') continue;
     if (kind === 'review' && item.state === 'PENDING') continue;
     if (item.pullRequestReview?.state === 'PENDING') continue;
     const body = typeof item.body === 'string' ? item.body : '';
-    if (!body.trim()) continue;
-    if (!isBot(item)) continue;
-    if (body.includes(SHIP_MARKER) || markedReply(item)) continue;
-
-    const id = normalizeRemarkId(commentId(item));
+    if (!body.trim() || !isBot(item) || body.includes(SHIP_MARKER) || markedReply(item)) continue;
+    const id = cleanRemarkId(commentId(item));
     if (!id || seenInPr.has(id)) continue;
     seenInPr.add(id);
 
-    const createdMs = created(item);
-    const rawUpdatedMs = updated(item);
-    const hasExplicitUpdatedAt = Number.isFinite(Date.parse(item.updated_at ?? item.updatedAt ?? item.lastEditedAt ?? ''));
     const bodyDigest = digest(body);
-    const prior = (Object.hasOwn(pending, id) ? pending[id] : null) ?? (Object.hasOwn(acked, id) ? acked[id] : null);
-    const bodyEdited = Boolean(prior && prior.bodyDigest && prior.bodyDigest !== bodyDigest);
-
-    let effectiveMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : createdMs;
-    if (bodyEdited && !hasExplicitUpdatedAt && Number.isFinite(prUpdatedMs)) {
-      effectiveMs = Math.max(Number.isFinite(effectiveMs) ? effectiveMs : 0, prUpdatedMs, Date.parse(prior.updatedAt) || 0);
+    const prior = own(repoState.pending, id) ?? own(repoState.acked, id) ?? own(priorSeen, id);
+    const hasExplicitUpdatedAt = Number.isFinite(Date.parse(item.updated_at ?? item.updatedAt ?? item.lastEditedAt ?? ''));
+    const bodyEdited = Boolean(prior?.bodyDigest && prior.bodyDigest !== bodyDigest);
+    let effectiveMs = updated(item);
+    if (!Number.isFinite(effectiveMs)) effectiveMs = created(item);
+    if (bodyEdited && !hasExplicitUpdatedAt && Number.isFinite(pr.updatedMs)) {
+      effectiveMs = Math.max(Number.isFinite(effectiveMs) ? effectiveMs : 0, pr.updatedMs, Date.parse(prior.updatedAt) || 0);
     }
-    if (!Number.isFinite(effectiveMs)) continue;
-
-    // Only comments/reviews posted or edited at or after merge count as late post-merge remarks.
-    if (effectiveMs < mergedMs && !bodyEdited) continue;
+    if (!Number.isFinite(effectiveMs) || (effectiveMs < pr.mergedMs && !bodyEdited)) continue;
 
     const updatedAt = new Date(effectiveMs).toISOString();
-    const createdAt = Number.isFinite(createdMs) ? new Date(createdMs).toISOString() : updatedAt;
-    const point = { updatedAt, id };
-
-    if (!bodyEdited && cursor && compareRemarkPoint(point, cursor) <= 0) continue;
-
-    found.push({
+    seen[id] = { updatedAt, bodyDigest };
+    if (!isRemarkChanged(prior, effectiveMs, bodyDigest)) continue;
+    remarks.push({
       repo,
       pr: pr.number,
+      mergedAt: pr.mergedAt,
       id,
       kind,
       author: login(item) ?? 'bot',
       updatedAt,
-      createdAt,
       bodyDigest,
       urgent: urgentRemark(body),
       url: item.html_url ?? item.url ?? null,
-      ...(typeof item.path === 'string' ? { path: item.path } : {}),
-      ...(Number.isSafeInteger(item.line ?? item.original_line) ? { line: item.line ?? item.original_line } : {}),
-      bodyEdited,
     });
   }
-
-  return found.sort(compareRemarkPoint);
+  return { remarks, seen };
 }
 
-export async function fetchMergedPrBotRemarks(repo, repoState, { nowMs = Date.now(), ghJson: runGhJson = ghJsonAsync } = {}) {
-  need(REPO_PATTERN.test(repo ?? ''), `invalid GitHub repo: ${repo}`);
-  const cursor = repoState?.cursor;
-  need(cursor && Number.isFinite(Date.parse(cursor.updatedAt)), `missing cursor for ${repo}`);
-  const cursorMs = Date.parse(cursor.updatedAt);
-  const [owner, name] = repo.split('/');
-  const priorInspected = repoState.inspectedPrs ?? {};
-
-  const mergedPrs = [];
-  const seenCursors = new Set();
-  let pageCursor = null;
-  while (true) {
-    const raw = await runGhJson(
-      'api', 'graphql',
-      '-f', `query=${MERGED_PRS_QUERY}`,
-      '-F', `owner=${owner}`,
-      '-F', `name=${name}`,
-      ...(pageCursor ? ['-f', `after=${pageCursor}`] : []),
-    );
-    const data = checkGraphqlResponse(raw, `${repo} merged PRs`);
-    const page = data.data?.repository?.pullRequests;
-    need(Array.isArray(page?.nodes) && typeof page?.pageInfo?.hasNextPage === 'boolean',
-      `${repo}: merged pullRequests page unavailable`);
-
-    let reachedBeforeCursor = false;
-    for (const node of page.nodes) {
-      if (!node || !Number.isSafeInteger(node.number) || node.number <= 0) continue;
-      const updatedMs = Date.parse(node.updatedAt ?? '');
-      const mergedMs = Date.parse(node.mergedAt ?? '');
-      if (!Number.isFinite(updatedMs) || !Number.isFinite(mergedMs)) continue;
-      if (updatedMs < cursorMs) {
-        reachedBeforeCursor = true;
-        break;
-      }
-      mergedPrs.push({
-        number: node.number,
-        mergedMs,
-        updatedMs,
-        updatedAt: new Date(updatedMs).toISOString(),
-      });
-    }
-    if (reachedBeforeCursor || !page.pageInfo.hasNextPage) break;
-    const next = page.pageInfo.endCursor;
-    need(typeof next === 'string' && next.length > 0 && !seenCursors.has(next),
-      `${repo}: merged pullRequests pagination cursor invalid`);
-    seenCursors.add(next);
-    pageCursor = next;
+function pruneWindow(state, windowStartMs) {
+  for (const [num, pr] of Object.entries(state.prs)) {
+    if (Date.parse(pr.mergedAt) < windowStartMs) delete state.prs[num];
   }
-
-  const remarks = [];
-  const newlyInspected = {};
-  for (const pr of mergedPrs) {
-    const key = String(pr.number);
-    if (priorInspected[key] === pr.updatedAt) continue;
-    const [issueComments, reviewComments, reviews] = await Promise.all([
-      fetchRestList(`repos/${repo}/issues/${pr.number}/comments`, runGhJson),
-      fetchRestList(`repos/${repo}/pulls/${pr.number}/comments`, runGhJson),
-      fetchMergedPrReviews(repo, pr.number, runGhJson),
-    ]);
-    remarks.push(...extractPostMergeBotRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState));
-    if (nowMs - pr.updatedMs >= INSPECTED_PR_SETTLE_MS) {
-      newlyInspected[key] = pr.updatedAt;
-    }
-  }
-
-  remarks.sort(compareRemarkPoint);
-  return { remarks, newlyInspected };
-}
-
-function advanceContiguousCursor(repoState) {
-  const pendingList = Object.values(repoState.pending ?? {});
-  let minPending = null;
-  for (const item of pendingList) {
-    if (!minPending || compareRemarkPoint(item, minPending) < 0) minPending = item;
-  }
-  const eligible = Object.values(repoState.acked ?? {}).filter(
-    item => !minPending || compareRemarkPoint(item, minPending) < 0
-  );
-  let best = repoState.cursor ? { ...repoState.cursor } : null;
-  for (const item of eligible) {
-    const point = { updatedAt: item.updatedAt, id: item.id };
-    if (!best || compareRemarkPoint(point, best) > 0) best = point;
-  }
-  if (best) repoState.cursor = best;
-}
-
-function pruneRepoCaches(repoState) {
-  const cursor = repoState.cursor;
-  if (cursor && Number.isFinite(Date.parse(cursor.updatedAt))) {
-    const cursorMs = Date.parse(cursor.updatedAt);
-    for (const [prNum, ts] of Object.entries(repoState.inspectedPrs ?? {})) {
-      if (Date.parse(ts) < cursorMs) delete repoState.inspectedPrs[prNum];
-    }
-  }
-  const ackEntries = Object.entries(repoState.acked ?? {});
-  if (ackEntries.length > MAX_RETAINED_ACKS) {
-    const sorted = ackEntries.sort(([, a], [, b]) => compareRemarkPoint(a, b));
-    const keep = new Set();
-    for (const [id, item] of sorted) {
-      if (cursor && compareRemarkPoint(item, cursor) > 0) keep.add(id);
-    }
-    for (const [id] of sorted.slice(-MAX_RETAINED_ACKS)) keep.add(id);
-    for (const [id] of ackEntries) {
-      if (!keep.has(id)) delete repoState.acked[id];
-    }
+  for (const [id, ack] of Object.entries(state.acked)) {
+    const refMs = Date.parse(ack.mergedAt ?? ack.updatedAt);
+    if (Number.isFinite(refMs) && refMs < windowStartMs) delete state.acked[id];
   }
 }
 
 export async function scanLateRemarks({
   root,
   repos = [],
-  config = null,
+  journal = null,
   nowMs = Date.now(),
   intervalSec = DEFAULT_LATE_REMARK_INTERVAL_SEC,
+  windowMs = LATE_REMARK_WINDOW_MS,
   force = false,
   power = powerEvents,
-  ghJson: runGhJson = ghJsonAsync,
+  ghTimeoutMs = defaultGhTimeoutMs(),
+  ghJson: runGhJson = null,
 } = {}) {
   need(path.isAbsolute(root ?? ''), 'absolute --root required');
-  const candidateRepos = discoverLateRemarkRepos({ root, repos, config });
-  if (candidateRepos.length === 0) {
-    return { scanned: [], skipped: [], initialized: [], remarks: [], errors: [] };
+  // Non-blocking lock probe: skip pass immediately if another holder owns late-remarks.lock.
+  if (!tryLockLateRemarks(root, () => true).locked) {
+    return { busy: true, scanned: [], skipped: [], errors: [], journal: null };
   }
 
-  let cachedPower = undefined;
-  const getPower = () => {
-    if (cachedPower === undefined) cachedPower = typeof power === 'function' ? power() : power;
-    return cachedPower;
-  };
+  const snapshot = journal ?? readLateRemarksJournal(root);
+  const candidateRepos = reposFromJournal(snapshot, repos);
+  if (candidateRepos.length === 0) {
+    return { busy: false, scanned: [], skipped: [], errors: [], journal: snapshot };
+  }
 
-  const snapshot = readLateRemarksJournal(root);
-  const scanned = [];
-  const skipped = [];
-  const initialized = [];
-  const remarks = [];
-  const errors = [];
+  const ghCall = runGhJson ?? createGhJsonAsync(ghTimeoutMs);
+  let cachedPower;
+  const getPower = () => (cachedPower === undefined ? (cachedPower = typeof power === 'function' ? power() : power) : cachedPower);
+  const windowStartMs = nowMs - windowMs;
+  const scanned = [], skipped = [], errors = [];
+  let latestJournal = snapshot;
 
   for (const repoInput of candidateRepos) {
-    const existingKey = findRepoKey(snapshot.repos, repoInput);
-    const repo = existingKey ?? repoInput;
-    const repoState = existingKey ? snapshot.repos[existingKey] : normalizeRepoState(null);
-
-    if (!force && repoState.cursor && !isLateRemarkRepoDue(repoState, nowMs, intervalSec, getPower)) {
+    const repo = findRepoKey(snapshot.repos, repoInput) ?? repoInput;
+    const repoState = snapshot.repos[repo] ?? emptyRepoState();
+    if (!force && !isLateRemarkRepoDue(repoState, nowMs, intervalSec, getPower)) {
       skipped.push(repo);
       continue;
     }
 
-    if (!repoState.cursor) {
-      // First-time repo discovery: probe gh before initializing the cursor at nowMs
-      // so an unreachable gh never writes a cursor and a healthy repo avoids flooding history.
-      try {
-        const [owner, name] = repo.split('/');
-        const probe = await runGhJson(
-          'api', 'graphql',
-          '-f', `query=${PROBE_MERGED_PRS_QUERY}`,
-          '-F', `owner=${owner}`,
-          '-F', `name=${name}`,
-        );
-        checkGraphqlResponse(probe, `${repo} probe`);
-        withLockSync(lateRemarksLockFile(root), () => {
-          const fresh = readLateRemarksJournal(root);
-          const key = findRepoKey(fresh.repos, repo) ?? repo;
-          if (!fresh.repos[key]?.cursor) {
-            const nowIso = new Date(nowMs).toISOString();
-            fresh.repos[key] = {
-              cursor: { updatedAt: nowIso, id: null },
-              lastScanAt: nowIso,
-              pending: {},
-              acked: {},
-              inspectedPrs: {},
-            };
-            atomicJson(lateRemarksFile(root), fresh);
-          }
-        }, { reclaimDead: true, waitMs: 30_000 });
-        initialized.push(repo);
-        scanned.push(repo);
-      } catch (error) {
-        errors.push({ repo, error: error?.message ?? String(error) });
-      }
-      continue;
-    }
-
-    let fetched;
+    const [owner, name] = repo.split('/');
+    const windowPrs = [];
     try {
-      fetched = await fetchMergedPrBotRemarks(repo, repoState, { nowMs, ghJson: runGhJson });
+      const cursors = new Set();
+      let after = null;
+      while (true) {
+        const raw = await ghCall('api', 'graphql', '-f', `query=${MERGED_PRS_QUERY}`,
+          '-F', `owner=${owner}`, '-F', `name=${name}`, ...(after ? ['-f', `after=${after}`] : []));
+        const page = checkGraphql(raw, `${repo} merged PRs`).data?.repository?.pullRequests;
+        need(Array.isArray(page?.nodes) && typeof page?.pageInfo?.hasNextPage === 'boolean', `${repo}: merged PRs unavailable`);
+        let pastWindow = false;
+        for (const node of page.nodes) {
+          if (!node || !Number.isSafeInteger(node.number) || node.number <= 0) continue;
+          const updatedMs = Date.parse(node.updatedAt ?? ''), mergedMs = Date.parse(node.mergedAt ?? '');
+          if (!Number.isFinite(updatedMs) || !Number.isFinite(mergedMs)) continue;
+          if (updatedMs < windowStartMs) { pastWindow = true; break; }
+          if (mergedMs < windowStartMs) continue;
+          windowPrs.push({
+            number: node.number, mergedMs, updatedMs,
+            mergedAt: new Date(mergedMs).toISOString(),
+            updatedAt: new Date(updatedMs).toISOString(),
+          });
+        }
+        if (pastWindow || !page.pageInfo.hasNextPage) break;
+        const next = page.pageInfo.endCursor;
+        need(typeof next === 'string' && next && !cursors.has(next), `${repo}: invalid merged PRs cursor`);
+        cursors.add(next);
+        after = next;
+      }
     } catch (error) {
-      // On network or gh failure, leave late-remarks.json untouched (cursor & lastScanAt stay put).
       errors.push({ repo, error: error?.message ?? String(error) });
       continue;
     }
 
-    // Merge into fresh disk state under lock so concurrent `ack` updates are preserved.
-    const newlyObserved = withLockSync(lateRemarksLockFile(root), () => {
+    const succeededPrs = [];
+    let repoFailedPrs = 0;
+    for (const pr of windowPrs) {
+      const prKey = String(pr.number);
+      if (own(repoState.prs, prKey)?.updatedAt === pr.updatedAt) continue;
+      try {
+        const [issueComments, reviewComments, reviews] = await Promise.all([
+          fetchRestComments(`repos/${repo}/issues/${pr.number}/comments`, ghCall),
+          fetchRestComments(`repos/${repo}/pulls/${pr.number}/comments`, ghCall),
+          fetchPrReviews(repo, pr.number, ghCall),
+        ]);
+        succeededPrs.push({ pr, ...extractPrRemarks(repo, pr, { issueComments, reviewComments, reviews }, repoState) });
+      } catch (error) {
+        repoFailedPrs += 1;
+        errors.push({ repo, pr: pr.number, error: error?.message ?? String(error) });
+      }
+    }
+
+    const commit = tryLockLateRemarks(root, () => {
       const fresh = readLateRemarksJournal(root);
       const key = findRepoKey(fresh.repos, repo) ?? repo;
-      const state = fresh.repos[key] ?? normalizeRepoState(repoState);
+      const state = fresh.repos[key] ?? emptyRepoState();
       fresh.repos[key] = state;
 
-      const added = [];
-      const observedAt = new Date(nowMs).toISOString();
-      for (const remark of fetched.remarks) {
-        const currentPending = Object.hasOwn(state.pending, remark.id) ? state.pending[remark.id] : null;
-        const currentAcked = Object.hasOwn(state.acked, remark.id) ? state.acked[remark.id] : null;
-        const remarkMs = Date.parse(remark.updatedAt);
-        const isEditOfAcked = Boolean(currentAcked && (
-          (currentAcked.bodyDigest && currentAcked.bodyDigest !== remark.bodyDigest) ||
-          (Number.isFinite(remarkMs) && remarkMs > (Date.parse(currentAcked.updatedAt) || 0))
-        ));
-        const isEditOfPending = Boolean(currentPending && (
-          (currentPending.bodyDigest && currentPending.bodyDigest !== remark.bodyDigest) ||
-          (Number.isFinite(remarkMs) && remarkMs > (Date.parse(currentPending.updatedAt) || 0))
-        ));
-
-        if (currentAcked && !isEditOfAcked) continue;
-        if (currentPending && !isEditOfPending) continue;
-        if (!isEditOfAcked && !isEditOfPending && state.cursor && compareRemarkPoint(remark, state.cursor) <= 0) continue;
-
-        const record = {
-          repo: key,
-          pr: remark.pr,
-          id: remark.id,
-          kind: remark.kind,
-          author: remark.author,
-          updatedAt: remark.updatedAt,
-          createdAt: remark.createdAt,
-          bodyDigest: remark.bodyDigest,
-          urgent: Boolean(remark.urgent),
-          url: remark.url ?? null,
-          ...(remark.path ? { path: remark.path } : {}),
-          ...(Number.isSafeInteger(remark.line) ? { line: remark.line } : {}),
-          observedAt,
+      for (const { pr, remarks, seen } of succeededPrs) {
+        const prKey = String(pr.number);
+        const existingSeen = own(state.prs, prKey)?.seen ?? {};
+        state.prs[prKey] = {
+          mergedAt: pr.mergedAt,
+          updatedAt: nowMs - pr.updatedMs >= PR_SETTLE_MS ? pr.updatedAt : null,
+          seen: { ...existingSeen, ...seen },
         };
-        state.pending[remark.id] = record;
-        added.push(record);
+        for (const remark of remarks) {
+          const acked = own(state.acked, remark.id);
+          const pending = own(state.pending, remark.id);
+          const ms = Date.parse(remark.updatedAt);
+          if (acked && !isRemarkChanged(acked, ms, remark.bodyDigest)) continue;
+          if (pending && !isRemarkChanged(pending, ms, remark.bodyDigest)) continue;
+          state.pending[remark.id] = {
+            pr: remark.pr,
+            mergedAt: remark.mergedAt,
+            id: remark.id,
+            kind: remark.kind,
+            author: remark.author,
+            updatedAt: remark.updatedAt,
+            bodyDigest: remark.bodyDigest,
+            urgent: remark.urgent,
+            url: remark.url,
+            emittedAt: null,
+          };
+        }
       }
 
-      // Never move state.cursor here — only `ack` advances the cursor.
-      state.lastScanAt = observedAt;
-      Object.assign(state.inspectedPrs, fetched.newlyInspected);
-      pruneRepoCaches(state);
+      pruneWindow(state, windowStartMs);
+      if (repoFailedPrs === 0) state.lastScanAt = new Date(nowMs).toISOString();
       atomicJson(lateRemarksFile(root), fresh);
-      return added;
-    }, { reclaimDead: true, waitMs: 30_000 });
+      return fresh;
+    });
 
-    scanned.push(repo);
-    remarks.push(...newlyObserved);
+    if (!commit.locked) {
+      return { busy: true, scanned, skipped, errors, journal: latestJournal };
+    }
+    latestJournal = commit.value;
+    if (repoFailedPrs === 0) scanned.push(repo);
   }
 
-  return { scanned, skipped, initialized, remarks, errors };
+  return { busy: false, scanned, skipped, errors, journal: latestJournal };
 }
 
-export function ackLateRemark({
-  root,
-  remarkId,
-  issue,
-  repo = null,
-  pr = null,
-  updatedAt = null,
-  nowMs = Date.now(),
-} = {}) {
+export function ackLateRemark({ root, remarkId, issue, repo = null, nowMs = Date.now() } = {}) {
   need(path.isAbsolute(root ?? ''), 'absolute --root required');
-  const id = normalizeRemarkId(remarkId);
+  const id = cleanRemarkId(remarkId);
   need(id, 'valid --remark <id> required');
-  need(ISSUE_KEY_PATTERN.test(issue ?? ''), 'valid Linear issue key --issue <KEY> required');
-  if (repo !== null && repo !== undefined) {
-    need(REPO_PATTERN.test(repo), `invalid --repo: ${repo}`);
-  }
-  const explicitUpdatedAt = updatedAt !== null && updatedAt !== undefined ? normalizeIso(updatedAt) : null;
-  if (updatedAt !== null && updatedAt !== undefined) {
-    need(explicitUpdatedAt, `invalid --updated-at ISO timestamp: ${updatedAt}`);
-  }
-  let explicitPr = null;
-  if (pr !== null && pr !== undefined) {
-    const parsedPr = Number(pr);
-    need(Number.isSafeInteger(parsedPr) && parsedPr > 0, `invalid --pr: ${pr}`);
-    explicitPr = parsedPr;
-  }
+  need(ISSUE_RE.test(issue ?? ''), 'valid Linear issue key --issue <KEY> required');
+  if (repo !== null && repo !== undefined) need(REPO_RE.test(repo), `invalid --repo: ${repo}`);
 
   const file = lateRemarksFile(root);
   return withLockSync(lateRemarksLockFile(root), () => {
-    const journalExists = fs.existsSync(file);
-    need(journalExists || (repo && explicitUpdatedAt), `late-remarks.json not found at ${file}`);
-    const journal = journalExists ? readLateRemarksJournal(root) : { schemaVersion: 1, repos: {} };
+    need(fs.existsSync(file), `late-remarks.json not found at ${file}`);
+    const journal = readLateRemarksJournal(root);
 
-    let targetRepoKey = null;
+    let key = null;
     if (repo) {
-      targetRepoKey = findRepoKey(journal.repos, repo) ?? repo;
-      if (!journal.repos[targetRepoKey]) {
-        need(explicitUpdatedAt, `repo ${repo} not found in late-remarks.json`);
-        journal.repos[targetRepoKey] = normalizeRepoState(null);
-      }
+      key = findRepoKey(journal.repos, repo);
+      need(key, `repo ${repo} not found in late-remarks.json`);
     } else {
-      const pendingMatches = Object.entries(journal.repos)
-        .filter(([, state]) => Object.hasOwn(state.pending, id))
-        .map(([key]) => key);
-      if (pendingMatches.length === 1) {
-        targetRepoKey = pendingMatches[0];
-      } else if (pendingMatches.length > 1) {
-        throw new Error(`remark ${id} exists in multiple repos (${pendingMatches.join(', ')}); pass --repo`);
-      } else {
-        const ackedMatches = Object.entries(journal.repos)
-          .filter(([, state]) => Object.hasOwn(state.acked, id))
-          .map(([key]) => key);
-        if (ackedMatches.length === 1) {
-          targetRepoKey = ackedMatches[0];
-        } else if (ackedMatches.length > 1) {
-          throw new Error(`remark ${id} exists in multiple repos (${ackedMatches.join(', ')}); pass --repo`);
-        } else {
-          throw new Error(`remark ${id} not found in pending late remarks`);
-        }
-      }
+      const pendingRepos = Object.entries(journal.repos).filter(([, s]) => Object.hasOwn(s.pending, id)).map(([k]) => k);
+      const matches = pendingRepos.length ? pendingRepos : Object.entries(journal.repos).filter(([, s]) => Object.hasOwn(s.acked, id)).map(([k]) => k);
+      need(matches.length > 0, `remark ${id} not found in pending late remarks`);
+      need(matches.length === 1, `remark ${id} exists in multiple repos (${matches.join(', ')}); pass --repo`);
+      key = matches[0];
     }
 
-    const state = journal.repos[targetRepoKey];
-    const pendingEntry = Object.hasOwn(state.pending, id) ? state.pending[id] : null;
-    const existingAck = Object.hasOwn(state.acked, id) ? state.acked[id] : null;
+    const state = journal.repos[key];
+    const pending = own(state.pending, id);
+    const existing = own(state.acked, id);
+    let alreadyAcked = false, record;
 
-    let alreadyAcked = false;
-    let ackRecord;
-    if (pendingEntry) {
-      ackRecord = {
-        id,
-        pr: pendingEntry.pr ?? explicitPr ?? null,
-        issue,
-        updatedAt: pendingEntry.updatedAt,
-        bodyDigest: pendingEntry.bodyDigest ?? null,
+    if (pending) {
+      record = {
+        id, pr: pending.pr ?? null, mergedAt: pending.mergedAt ?? null, issue,
+        updatedAt: pending.updatedAt, bodyDigest: pending.bodyDigest ?? null,
         ackedAt: new Date(nowMs).toISOString(),
       };
       delete state.pending[id];
-      state.acked[id] = ackRecord;
-    } else if (existingAck) {
-      need(existingAck.issue === issue, `remark ${id} already acknowledged for ${existingAck.issue}, not ${issue}`);
+      state.acked[id] = record;
+      if (pending.pr && own(state.prs, String(pending.pr))) {
+        state.prs[String(pending.pr)].seen[id] = { updatedAt: pending.updatedAt, ...(pending.bodyDigest ? { bodyDigest: pending.bodyDigest } : {}) };
+      }
+    } else if (existing) {
+      need(existing.issue === issue, `remark ${id} already acknowledged for ${existing.issue}, not ${issue}`);
       alreadyAcked = true;
-      ackRecord = existingAck;
+      record = existing;
     } else {
-      need(explicitUpdatedAt, `remark ${id} not found in pending late remarks for ${targetRepoKey}`);
-      ackRecord = {
-        id,
-        pr: explicitPr,
-        issue,
-        updatedAt: explicitUpdatedAt,
-        bodyDigest: null,
-        ackedAt: new Date(nowMs).toISOString(),
-      };
-      state.acked[id] = ackRecord;
+      throw new Error(`remark ${id} not found in pending late remarks for ${key}`);
     }
 
-    advanceContiguousCursor(state);
-    pruneRepoCaches(state);
     atomicJson(file, journal);
-
-    // Read back from disk and verify cursor + ack durability.
-    const verified = readLateRemarksJournal(root);
-    const verifiedState = verified.repos[targetRepoKey];
-    need(verifiedState && canonical(verifiedState.cursor) === canonical(state.cursor),
-      'late-remarks.json cursor read-back mismatch');
-    need(verifiedState.acked[id]?.issue === issue && !Object.hasOwn(verifiedState.pending, id),
+    const verified = readLateRemarksJournal(root).repos[key];
+    need(verified && own(verified.acked, id)?.issue === issue && !Object.hasOwn(verified.pending, id),
       'late-remarks.json ack read-back mismatch');
 
     return {
-      ok: true,
-      repo: targetRepoKey,
-      remark: id,
-      pr: ackRecord.pr ?? null,
-      issue,
-      cursor: verifiedState.cursor,
-      pendingCount: Object.keys(verifiedState.pending).length,
-      alreadyAcked,
-      file,
+      ok: true, repo: key, remark: id, pr: record.pr ?? null, issue,
+      pendingCount: Object.keys(verified.pending).length, alreadyAcked, file,
     };
-  }, { reclaimDead: true, waitMs: 30_000 });
+  }, { reclaimDead: true, waitMs: 5_000 });
 }
 
 const CLI_USAGE = [
   'Usage:',
-  '  node scripts/late-pr-remarks.mjs ack --remark <id> --issue <KEY> --root <dir> [--repo <owner/repo>] [--pr <n>] [--updated-at <ISO>]',
-  '  node scripts/late-pr-remarks.mjs scan --root <dir> [--repo <owner/repo>]... [--config <file>] [--force]',
-  '  node scripts/late-pr-remarks.mjs status --root <dir>',
+  '  node scripts/late-pr-remarks.mjs ack --remark <id> --issue <KEY> [--root <dir>] [--repo <owner/repo>]',
+  '  node scripts/late-pr-remarks.mjs status [--root <dir>]',
   '',
-  'Advances <root>/late-remarks.json cursor only on `ack` and reads it back to confirm.',
+  'Moves a pending post-merge remark to acked in <root>/late-remarks.json and reads it back.',
   'If --root is omitted, falls back to MONO_ORCHESTRATOR_ROOT.',
 ].join('\n');
 
 function parseCliArgs(argv) {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h') return { help: true };
-  const opts = { command, repos: [], force: false };
+  const opts = { command };
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
     if (token === '--help' || token === '-h') return { help: true };
-    if (token === '--force') { opts.force = true; continue; }
     const next = () => {
       if (i + 1 >= rest.length || rest[i + 1].startsWith('--')) throw new Error(`missing value for ${token}`);
       return rest[++i];
@@ -1177,44 +962,19 @@ function parseCliArgs(argv) {
     if (token === '--root') opts.root = path.resolve(expandHomePath(next()));
     else if (token === '--remark') opts.remark = next();
     else if (token === '--issue') opts.issue = next();
-    else if (token === '--repo') opts.repos.push(next());
-    else if (token === '--pr') opts.pr = next();
-    else if (token === '--updated-at') opts.updatedAt = next();
-    else if (token === '--config') opts.config = path.resolve(expandHomePath(next()));
+    else if (token === '--repo') opts.repo = next();
     else throw new Error(`unknown argument: ${token}`);
   }
-  if (!opts.root && process.env.MONO_ORCHESTRATOR_ROOT) {
-    opts.root = path.resolve(expandHomePath(process.env.MONO_ORCHESTRATOR_ROOT));
-  }
+  if (!opts.root && process.env.MONO_ORCHESTRATOR_ROOT) opts.root = path.resolve(expandHomePath(process.env.MONO_ORCHESTRATOR_ROOT));
   return opts;
 }
 
-async function main() {
+function main() {
   try {
     const opts = parseCliArgs(process.argv.slice(2));
-    if (opts.help) {
-      console.log(CLI_USAGE);
-      return;
-    }
+    if (opts.help) { console.log(CLI_USAGE); return; }
     if (opts.command === 'ack') {
-      need(opts.repos.length <= 1, 'ack accepts at most one --repo');
-      const result = ackLateRemark({
-        root: opts.root,
-        remarkId: opts.remark,
-        issue: opts.issue,
-        repo: opts.repos[0] ?? null,
-        pr: opts.pr ?? null,
-        updatedAt: opts.updatedAt ?? null,
-      });
-      console.log(JSON.stringify(result));
-    } else if (opts.command === 'scan') {
-      const result = await scanLateRemarks({
-        root: opts.root,
-        repos: opts.repos,
-        config: opts.config ?? null,
-        force: opts.force,
-      });
-      console.log(JSON.stringify(result));
+      console.log(JSON.stringify(ackLateRemark({ root: opts.root, remarkId: opts.remark, issue: opts.issue, repo: opts.repo ?? null })));
     } else if (opts.command === 'status') {
       const journal = readLateRemarksJournal(opts.root);
       console.log(JSON.stringify({ file: lateRemarksFile(opts.root), ...journal }));
@@ -1227,4 +987,4 @@ async function main() {
   }
 }
 
-if (isMain(import.meta.url)) void main();
+if (isMain(import.meta.url)) main();

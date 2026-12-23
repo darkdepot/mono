@@ -64,9 +64,12 @@ import { appendEvent, readEvents, readWaits, scanWaits } from "./orchestrator/wa
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import {
   DEFAULT_LATE_REMARK_INTERVAL_SEC,
-  discoverLateRemarkRepos,
-  hasDueLateRemarkRepos,
+  isLateRemarkRepoDue,
+  markLateRemarksEmitted,
+  pendingRemarksToEmit,
+  readLateRemarksJournal,
   recordGreenShip,
+  reposFromJournal,
   resolveConfigGithubRepo,
   scanLateRemarks,
 } from "./late-pr-remarks.mjs";
@@ -236,8 +239,9 @@ const commandLimitMs = args.hangSec !== null
 const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake", "late-remark"]);
 const configuredGithubRepo = args.config ? resolveConfigGithubRepo(args.config) : null;
 const configuredRepos = [...args.repos, ...(configuredGithubRepo ? [configuredGithubRepo] : [])];
+const emittedLateRemarks = new Set();
+let lateRemarksStartupEmitted = false;
 let lateRemarkScanInFlight = false;
-let pendingLateRemarkScan = null;
 const emittedAt = new Map();
 const wakeReportedFailed = new Set();
 try {
@@ -1506,76 +1510,69 @@ function checkWake(registry, latestLogs, reportsDir, nowMs, getPower) {
   }
 }
 
-// MONO-854 (U17): every 10 awake minutes, scan merged PRs after the cursor in
-// <root>/late-remarks.json via scripts/late-pr-remarks.mjs and emit one
-// EVENT:late-remark <repo> <pr> <id> per new bot remark. Never writes to Linear,
-// never moves the cursor (only `ack` does), and never stops the watcher on gh/network failure.
-function checkLateRemarks(nowMs, getPower) {
-  if (lateRemarkScanInFlight) return null;
-  const repos = discoverLateRemarkRepos({ root: args.root, repos: configuredRepos });
-  if (repos.length === 0) return null;
-  if (!hasDueLateRemarkRepos({ root: args.root, repos, nowMs, intervalSec: args.lateRemarkIntervalSec, power: getPower })) {
-    return null;
+function emitPendingLateRemarks(journal, nowMs, { includeAlreadyEmitted = false } = {}) {
+  const pending = pendingRemarksToEmit(journal, { includeAlreadyEmitted });
+  const needStamp = [];
+  for (const remark of pending) {
+    const versionKey = `${remark.repo.toLowerCase()}:${remark.id}:${remark.updatedAt}:${remark.bodyDigest ?? ""}`;
+    if (!remark.emittedAt) needStamp.push(remark);
+    if (emittedLateRemarks.has(versionKey)) continue;
+    emittedLateRemarks.add(versionKey);
+    const parts = [String(remark.pr), remark.id, `author=${remark.author}`, `updatedAt=${remark.updatedAt}`];
+    if (remark.urgent) parts.push("urgent=true");
+    if (remark.url) parts.push(`url=${remark.url}`);
+    emitEvent("late-remark", remark.repo, parts.join(" "), `late-remark:${versionKey}`, nowMs, Infinity);
   }
+  if (needStamp.length > 0) {
+    try { markLateRemarksEmitted(args.root, needStamp, { nowMs }); } catch {}
+  }
+}
+
+function emitCombinedLateRemarkFailure(summary, nowMs) {
+  const errKey = "late-remark-error";
+  if (!emittedAt.has(errKey)) console.error(`watch-workers: late-remarks: ${summary}`);
+  emitEvent("warning", "-", `late-remark check failed: ${truncateForDetail(summary)}; will retry`, errKey, nowMs, Infinity);
+}
+
+// MONO-854: In persistent mode, read late-remarks.json once per tick, emit unacked
+// pending remarks (at-least-once on startup), and crawl merged PRs (14-day window)
+// asynchronously on the 10-awake-minute cadence. Never runs a network crawl in --once
+// and never blocks on late-remarks.lock.
+function checkLateRemarks(nowMs, getPower) {
+  if (args.once) return;
+  const journal = readLateRemarksJournal(args.root);
+  const startup = !lateRemarksStartupEmitted;
+  lateRemarksStartupEmitted = true;
+  emitPendingLateRemarks(journal, nowMs, { includeAlreadyEmitted: startup });
+
+  if (lateRemarkScanInFlight) return;
+  const repos = reposFromJournal(journal, configuredRepos);
+  if (repos.length === 0) return;
+  const dueRepos = repos.filter(repo => isLateRemarkRepoDue(journal.repos[repo], nowMs, args.lateRemarkIntervalSec, getPower));
+  if (dueRepos.length === 0) return;
+
   lateRemarkScanInFlight = true;
-  const promise = scanLateRemarks({
+  scanLateRemarks({
     root: args.root,
-    repos,
+    repos: dueRepos,
+    journal,
     nowMs,
     intervalSec: args.lateRemarkIntervalSec,
     power: getPower,
   }).then(result => {
-    for (const repo of result.scanned) {
-      emittedAt.delete(`late-remark-error:${repo}`);
-    }
-    for (const remark of result.remarks) {
-      const parts = [
-        String(remark.pr),
-        remark.id,
-        `author=${remark.author}`,
-        `updatedAt=${remark.updatedAt}`,
-      ];
-      if (remark.urgent) parts.push("urgent=true");
-      if (remark.url) parts.push(`url=${remark.url}`);
-      const detail = parts.join(" ");
-      const dedupKey = `late-remark:${remark.repo.toLowerCase()}:${remark.pr}:${remark.id}:${remark.updatedAt}:${remark.bodyDigest}`;
-      emitEvent("late-remark", remark.repo, detail, dedupKey, nowMs, Infinity);
-    }
-    for (const failure of result.errors) {
-      const msg = truncateForDetail(failure.error || "gh unavailable");
-      const errKey = `late-remark-error:${failure.repo}`;
-      if (!emittedAt.has(errKey)) {
-        console.error(`watch-workers: late-remarks ${failure.repo}: ${failure.error}`);
-      }
-      emitEvent(
-        "warning",
-        failure.repo,
-        `late-remark check failed: ${msg}; cursor unchanged, will retry`,
-        errKey,
-        nowMs,
-        Infinity
-      );
+    if (result.busy) return;
+    if (result.journal) emitPendingLateRemarks(result.journal, Date.now());
+    if (result.errors.length > 0) {
+      const reposFailed = [...new Set(result.errors.map(e => e.repo))].join(",");
+      emitCombinedLateRemarkFailure(`${reposFailed}: ${result.errors[0].error || "gh unavailable"}`, Date.now());
+    } else if (result.scanned.length > 0) {
+      emittedAt.delete("late-remark-error");
     }
   }).catch(error => {
-    const raw = error?.message ?? String(error);
-    const msg = truncateForDetail(raw);
-    const errKey = "late-remark-error:-";
-    if (!emittedAt.has(errKey)) {
-      console.error(`watch-workers: late-remarks scan: ${raw}`);
-    }
-    emitEvent(
-      "warning",
-      "-",
-      `late-remark check failed: ${msg}; cursor unchanged, will retry`,
-      errKey,
-      nowMs,
-      Infinity
-    );
+    emitCombinedLateRemarkFailure(error?.message ?? String(error), Date.now());
   }).finally(() => {
     lateRemarkScanInFlight = false;
   });
-  pendingLateRemarkScan = promise;
-  return promise;
 }
 
 function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {
@@ -1814,11 +1811,6 @@ console.error(
 
 do {
   scan();
-  if (args.once && pendingLateRemarkScan) {
-    const active = pendingLateRemarkScan;
-    pendingLateRemarkScan = null;
-    await active;
-  }
 } while (args.once && oneShotNeedsRescan);
 if (!args.once) {
   setInterval(scan, args.intervalSec * 1000);
