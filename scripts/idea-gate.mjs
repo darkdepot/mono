@@ -108,11 +108,11 @@ export function parsePackageStart(body) {
 }
 
 export function isDirectIdeaApproval(body) {
-  if (typeof body !== 'string' || !body.includes('mono-idea: approved') || body.includes('mono-package: start ')) return false;
+  if (typeof body !== 'string' || !body.includes('mono-idea: approved') || body.includes('mono-package: start ') || /\bapproval_status\s*=/.test(body)) return false;
   let parsed;
   try { parsed = blocks(body, true); } catch { return false; }
   return parsed.some(block => block.fenced && (block.info === 'text' || block.info === '') &&
-    block.content.split(/\r?\n/).some(line => /^mono-idea: approved project=[a-f0-9-]+ sha256=[a-f0-9]{64}(?: consent=(?:start|defer))?$/.test(line.trim())));
+    block.content.split(/\r?\n/).some(line => /^mono-idea: approved project=[a-f0-9-]+ sha256=[a-f0-9]{64} consent=(?:start|defer)$/.test(line.trim())));
 }
 
 export function checkResearch({ ideaVerdict, issueContext, project, document, approval, approvalBody,
@@ -544,22 +544,25 @@ export function evaluateIdeaConsent({
   const start = startComment ? parsePackageStart(startComment.body) : null;
   if (start) {
     if (start.project !== projectId) fail('other-project');
-    if (issueKey && !start.issues.split(',').map(pair => pair.match(START_ISSUE_PAIR)?.[1]).includes(issueKey))
+    if (start.by === 'idea' && issueKey && !start.issues.split(',').map(pair => pair.match(START_ISSUE_PAIR)?.[1]).includes(issueKey))
       fail('issue-not-in-start');
   }
   const directIdea = !start && (approval !== undefined
     ? isDirectIdeaApproval(approval.body)
     : Boolean(requireStart && selected?.consent === 'start'));
+  const autonomous = Boolean(directIdea || start?.by === 'idea');
   const isLegacyProject = date(project.createdAt) < date(since, true);
   const preCutoff = Boolean(requireStart && isLegacyProject && approval && date(approval.createdAt) < date(since, true));
 
   // Rule A: real owner consent on this project's idea (or accepted legacy/short/pre-cutoff format).
-  if (directIdea || start?.by === 'idea') {
+  if (autonomous) {
     if (!selected) return out(false, error ?? 'no-record', { recordId: null, fingerprint: null });
     if (directIdea && approval && approval.commentId !== selected.recordId) return out(false, 'bad-record');
     if (start?.by === 'idea' && start.idea !== selected.recordId) return out(false, 'bad-record');
   } else if (!selected && requireStart && !preCutoff && start &&
-      (start.by === 'owner' ? (start.mode === 'short' || isLegacyProject) : (start.by === 'orchestrator' && start.mode === 'short' && !isLegacyProject))) {
+      (start.by === 'owner'
+        ? (start.mode === 'short' || isLegacyProject || (error !== null && error !== 'other-project'))
+        : (start.by === 'orchestrator' && !isLegacyProject && (start.mode === 'short' || (error !== null && error !== 'other-project'))))) {
     selected = { recordId: startComment.id, createdAt: startComment.createdAt, fingerprint: sha256(startComment.body), syntheticStart: true };
   }
   if (!selected && !preCutoff)
@@ -570,8 +573,9 @@ export function evaluateIdeaConsent({
     return out(false, 'stale');
   if (!requireStart) return out(true, 'pass', { startAllowed: timeline.autoStart, restrictionCode: timeline.restrictionCode });
 
-  // Rule C: project not in Canceled and not returned to Idea (all start paths, including pre-cutoff).
-  if (['Idea', 'Canceled'].includes(project.status)) return out(false, 'idea-status-blocked', { consentValid: true, startAllowed: false });
+  // Rule C: Canceled blocks all start paths; Idea blocks only the autonomous path (by=idea / direct Idea).
+  if (project.status === 'Canceled' || (autonomous && project.status === 'Idea'))
+    return out(false, 'idea-status-blocked', { consentValid: true, startAllowed: false });
 
   // Rule B: latest explicit owner word is not pause, revoke, or owner-only start.
   if (start?.by === 'owner' && start.idea !== undefined && selected && !selected.syntheticStart && start.idea !== selected.recordId)

@@ -181,8 +181,8 @@ test('cutoff requires both dates strictly before since and an approval bound to 
   options.approval = { commentId: approvalComment.id, createdAt: approvalComment.createdAt, bodySha256: hash(approvalComment.body), body: approvalComment.body };
   result = expectCode(options, 'legacy-before-cutoff');
   assert.equal(result.recordId, null); assert.equal(result.fingerprint, null);
-  for (const status of ['Delivery', 'Completed']) { options.project.status = status; expectCode(options, 'legacy-before-cutoff'); }
-  for (const status of ['Idea', 'Canceled']) { options.project.status = status; expectCode(options, 'idea-status-blocked'); }
+  for (const status of ['Idea', 'Delivery', 'Completed']) { options.project.status = status; expectCode(options, 'legacy-before-cutoff'); }
+  options.project.status = 'Canceled'; expectCode(options, 'idea-status-blocked');
   options.project.status = 'Discovery';
   options.project.createdAt = '2026-10-17T00:00:00Z'; expectCode(options, 'no-record');
   expectCode({ ...options, mode: 'fresh' }, 'no-record');

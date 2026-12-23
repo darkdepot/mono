@@ -594,20 +594,15 @@ test('MONO-1124 legacy: projects started on earlier versions with old consent re
   assert.equal(dispatchIdea(snapLegacy, cfgRu, 'MONO-910').ok, true);
   assert.equal(checkResearchSnapshot(snapLegacy, cfgRu).code, 'not-required');
 
-  // 2. Old unrevoked forward-consent and by=owner/by=orchestrator starts pass for their own issue key and refuse a foreign issue key.
-  for (const [issueKey, variant, foreignCheck] of [
-    ['MONO-911', 'approval_status=approved\nРешение владельца: старт по согласию наперёд.\nСогласие наперёд: c-forward', false],
-    ['MONO-911', `\`\`\`text\nmono-package: start project=${ideaProjectId} mode=short issues=T1:MONO-911 by=owner\napproval_status=approved\n\`\`\`\nРешение владельца: начинай.`, true],
-    ['MONO-912', `\`\`\`text\nmono-package: start project=${ideaProjectId} mode=short issues=T1:MONO-912 by=orchestrator\napproval_status=approved\n\`\`\`\nПричина: делегированный проект.`, true],
+  // 2. Old unrevoked forward-consent and by=owner/by=orchestrator starts pass without re-asking.
+  for (const [issueKey, variant] of [
+    ['MONO-911', 'approval_status=approved\nРешение владельца: старт по согласию наперёд.\nСогласие наперёд: c-forward'],
+    ['MONO-911', `\`\`\`text\nmono-package: start project=${ideaProjectId} mode=short issues=T1:MONO-911 by=owner\napproval_status=approved\n\`\`\`\nРешение владельца: начинай.`],
+    ['MONO-912', `\`\`\`text\nmono-package: start project=${ideaProjectId} mode=short issues=T1:MONO-912 by=orchestrator\napproval_status=approved\n\`\`\`\nПричина: делегированный проект.`],
   ]) {
     const dir = fs.mkdtempSync(path.join(root, 'old-start-'));
     ideaDispatchFixture(dir, issueKey, input => { input.body = variant; });
     assert.equal(dispatchIdea(dir, { ideaGate: { since: '2026-10-17' } }, issueKey).ok, true, variant);
-    if (foreignCheck) {
-      const foreignDir = fs.mkdtempSync(path.join(root, 'old-start-foreign-'));
-      ideaDispatchFixture(foreignDir, 'MONO-999', input => { input.body = variant; });
-      assert.throws(() => dispatchIdea(foreignDir, { ideaGate: { since: '2026-10-17' } }, 'MONO-999'), /idea-gate: fail: issue-not-in-start/);
-    }
   }
 });
 
@@ -621,15 +616,13 @@ test('MONO-1124 r2-1: rules A-C apply to all start paths including pre-cutoff le
   const okSnap = writeSnap(path.join(root, 'pre-ok'), { createdAt: '2026-10-16T00:00:00Z', status: 'Delivery', body: ideaDraft, comments: [preApproval], approvalComment: preApproval });
   assert.equal(dispatchIdea(okSnap, cfg, 'MONO-901').code, 'legacy-before-cutoff');
 
-  // Rule C applies to pre-cutoff AND post-cutoff by=owner / by=orchestrator starts.
-  for (const status of ['Idea', 'Canceled']) {
-    const preBlocked = writeSnap(path.join(root, `pre-${status}`), { createdAt: '2026-10-16T00:00:00Z', status, body: ideaDraft, comments: [preApproval], approvalComment: preApproval });
-    assert.throws(() => dispatchIdea(preBlocked, cfg, 'MONO-901'), /idea-gate: fail: idea-status-blocked/, `pre/${status}`);
-    for (const by of ['owner', 'orchestrator']) {
-      const start = { id: `st-${by}-${status}`, createdAt: '2026-12-23T02:00:00Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=${by}\napproval_status=approved\n\`\`\`` };
-      const postBlocked = writeSnap(path.join(root, `post-${by}-${status}`), { status, body: ideaDraft, comments: [start], approvalComment: start });
-      assert.throws(() => dispatchIdea(postBlocked, cfg, 'MONO-901'), /idea-gate: fail: idea-status-blocked/, `post/${by}/${status}`);
-    }
+  // Canceled blocks ALL start paths (pre-cutoff, by=owner, by=orchestrator, by=idea).
+  const preCanceled = writeSnap(path.join(root, 'pre-Canceled'), { createdAt: '2026-10-16T00:00:00Z', status: 'Canceled', body: ideaDraft, comments: [preApproval], approvalComment: preApproval });
+  assert.throws(() => dispatchIdea(preCanceled, cfg, 'MONO-901'), /idea-gate: fail: idea-status-blocked/);
+  for (const by of ['owner', 'orchestrator']) {
+    const start = { id: `st-${by}-Canceled`, createdAt: '2026-12-23T02:00:00Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=${by}\napproval_status=approved\n\`\`\`` };
+    const postCanceled = writeSnap(path.join(root, `post-${by}-Canceled`), { status: 'Canceled', body: ideaDraft, comments: [start], approvalComment: start });
+    assert.throws(() => dispatchIdea(postCanceled, cfg, 'MONO-901'), /idea-gate: fail: idea-status-blocked/, `post/${by}/Canceled`);
   }
 
   // Rule B applies to pre-cutoff projects too (later defer, revoke, or owner-only blocks start).
@@ -823,4 +816,68 @@ test('MONO-1124 r2-extra: partial independent start passes polish-gate and inact
   const techRes = cli(['tech', '--mode', 'fresh', '--dump', dump]);
   assert.equal(techRes.status, 0, techRes.stdout + techRes.stderr);
   assert.equal(JSON.parse(techRes.stdout.trim().split('\n')[1]).code, 'pass');
+});
+
+test('MONO-1124 compat-1: status Idea passes valid by=owner and by=orchestrator starts while Canceled and by=idea still block', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-c1-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const recorded = recordIdeaComment(root, { consent: 'start' });
+  const ideaComment = { id: 'idea-c1', createdAt: '2026-12-23T01:00:00.000Z', body: recorded.comment };
+
+  // Valid by=orchestrator and by=owner starts pass even when project status is still Idea, but fail in Canceled.
+  for (const by of ['orchestrator', 'owner']) {
+    const start = { id: `st-${by}`, createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=${by}\napproval_status=approved\n\`\`\`` };
+    assert.equal(dispatchIdea(writeSnap(path.join(root, `${by}-idea`), { status: 'Idea', body: recorded.body, comments: [start], approvalComment: start }), cfgRu, 'MONO-901').code, 'pass', by);
+    assert.throws(() => dispatchIdea(writeSnap(path.join(root, `${by}-canceled`), { status: 'Canceled', body: recorded.body, comments: [start], approvalComment: start }), cfgRu, 'MONO-901'), /idea-gate: fail: idea-status-blocked/, by);
+  }
+  // Autonomous path (by=idea and direct Idea consent) STILL blocks on status Idea.
+  const ideaStart = { id: 'st-idea', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=idea idea=idea-c1\napproval_status=approved\n\`\`\`` };
+  assert.throws(() => dispatchIdea(writeSnap(path.join(root, 'by-idea-idea'), { status: 'Idea', body: recorded.body, comments: [ideaComment, ideaStart], approvalComment: ideaStart }), cfgRu, 'MONO-901'), /idea-gate: fail: idea-status-blocked/);
+  assert.throws(() => dispatchIdea(writeSnap(path.join(root, 'direct-idea'), { status: 'Idea', body: recorded.body, comments: [ideaComment], approvalComment: ideaComment }), cfgRu, 'MONO-901'), /idea-gate: fail: idea-status-blocked/);
+});
+
+test('MONO-1124 compat-2: task added later outside issues= passes for by=owner and by=orchestrator while by=idea still blocks', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-c2-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const recorded = recordIdeaComment(root, { consent: 'start' });
+  const ideaComment = { id: 'idea-c1', createdAt: '2026-12-23T01:00:00.000Z', body: recorded.comment };
+
+  // Tasks added later to a started by=owner or by=orchestrator package pass (matches 0.81.0).
+  for (const by of ['owner', 'orchestrator']) {
+    const start = { id: `st-${by}`, createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} record=pkg-1 sha256=${'a'.repeat(64)} issues=T1:MONO-901 by=${by}\napproval_status=approved\n\`\`\`` };
+    const snap = writeSnap(path.join(root, `added-${by}`), { body: recorded.body, comments: [ideaComment, start], approvalComment: start, issueKey: 'MONO-950' });
+    assert.equal(dispatchIdea(snap, cfgRu, 'MONO-950').code, 'pass', by);
+  }
+  // Autonomous by=idea STILL blocks an issueKey outside issues=.
+  const ideaStart = { id: 'st-idea', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=idea idea=idea-c1\napproval_status=approved\n\`\`\`` };
+  const snapIdea = writeSnap(path.join(root, 'added-idea'), { body: recorded.body, comments: [ideaComment, ideaStart], approvalComment: ideaStart, issueKey: 'MONO-950' });
+  assert.throws(() => dispatchIdea(snapIdea, cfgRu, 'MONO-950'), /idea-gate: fail: issue-not-in-start/);
+});
+
+test('MONO-1124 compat-3: legacy bundled Idea approval with edited body and unreadable old Idea record pass valid by=owner/by=orchestrator starts', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-c3-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1. Legacy bundled mono-idea: approved + approval_status=approved (no consent=) on a project whose body lacks standard headings.
+  const bundled = {
+    id: 'legacy-bundled', createdAt: '2026-10-18T12:00:00.000Z',
+    body: `approval_status=approved\n\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=${ideaFingerprint(ideaDraft)}\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n${ideaDraft}\n\`\`\``,
+  };
+  const bodyWithoutHeadings = '## Что\nСтарое описание без остальных разделов.\n';
+  const bundledSnap = writeSnap(path.join(root, 'bundled'), { createdAt: '2026-10-10T00:00:00.000Z', status: 'Delivery', body: bodyWithoutHeadings, comments: [bundled], approvalComment: bundled, issueKey: 'MONO-901' });
+  assert.equal(dispatchIdea(bundledSnap, { ideaGate: { since: '2026-10-18' } }, 'MONO-901').code, 'pass');
+
+  // 2. Unreadable old-format mono-idea comment (missing headings) does NOT block a valid by=owner or by=orchestrator start.
+  const oldBrokenIdea = {
+    id: 'old-idea-missing-heading', createdAt: '2026-12-20T01:00:00.000Z',
+    body: `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${'a'.repeat(64)}\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n## Что\nТолько один раздел.\n\`\`\``,
+  };
+  for (const by of ['owner', 'orchestrator']) {
+    const start = { id: `start-over-old-${by}`, createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} record=pkg-1 sha256=${'b'.repeat(64)} issues=T1:MONO-901 by=${by}\napproval_status=approved\n\`\`\`` };
+    const snap = writeSnap(path.join(root, `old-idea-${by}`), { body: bodyWithoutHeadings, comments: [oldBrokenIdea, start], approvalComment: start, issueKey: 'MONO-901' });
+    assert.equal(dispatchIdea(snap, cfgRu, 'MONO-901').code, 'pass', by);
+  }
+  // Autonomous by=idea STILL rejects unreadable Idea record.
+  const startIdea = { id: 'start-over-old-idea', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=idea idea=old-idea-missing-heading\napproval_status=approved\n\`\`\`` };
+  assert.throws(() => dispatchIdea(writeSnap(path.join(root, 'old-idea-by-idea'), { body: bodyWithoutHeadings, comments: [oldBrokenIdea, startIdea], approvalComment: startIdea, issueKey: 'MONO-901' }), cfgRu, 'MONO-901'), /idea-gate: fail: missing-heading/);
 });
