@@ -28,6 +28,9 @@ export function dispatchIdea(directory, config, issue, lane = null) {
       if (!result.ok) refuse(result.code);
       return result;
     }
+    const required = ['idea/project.json', 'idea/idea-records.json', 'approval.json', 'approval.md', 'issue-context.json'];
+    const absent = required.filter(rel => !fs.existsSync(path.join(directory, rel)));
+    if (absent.length) throw new Error(`idea-gate: fail: read-failed project=null (missing: ${absent.join(', ')})`);
     project = readJson(path.join(directory, 'idea/project.json'));
     const records = readJson(path.join(directory, 'idea/idea-records.json'));
     const approval = { ...readJson(path.join(directory, 'approval.json')), body: fs.readFileSync(path.join(directory, 'approval.md'), 'utf8') };
