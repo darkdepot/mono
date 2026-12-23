@@ -109,7 +109,6 @@ function validateReadBudget() {
     const deployBudget = measureReadBudget(root, { skills: ["deploy"] });
     for (const warning of deployBudget.warnings) console.warn(`warning: ${warning}`);
     if (!deployBudget.within_ceiling) console.warn(`warning: Deploy reading corpus exceeds ${DEPLOY_READ_BUDGET_MAX_BYTES} bytes`);
-    if (budget.files.some((entry) => entry.path.startsWith("references/rationale/"))) console.warn("warning: Rationale entered delivery reading corpus");
     for (const stage of RUSSIAN_STAGES) {
       const stageBudget = measureReadBudget(root, { skills: [stage], includeConditional: false });
       console.log(`${stage} mandatory read budget: ${stageBudget.bytes} bytes`);
@@ -820,7 +819,6 @@ function validateArtifactContractParity() {
     project: {
       prefix: "PC",
       contractPath: "references/contracts/project.md",
-      ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
       contractFingerprint: "b2c41f1c139684a657ff867f52f2122abd90a7b42a335111856480b67ed0858a",
       contractConsumers: [
@@ -833,7 +831,6 @@ function validateArtifactContractParity() {
     prd: {
       prefix: "PR",
       contractPath: "references/contracts/prd.md",
-      ledgerSourcePath: "references/contracts/prd.md",
       templatePath: "templates/prd.md",
       contractFingerprint: "a55a2a41399f89f1e83ddbc39bbdf5ca2daf98fc1b4611bbae2320f7a37ae234",
       contractConsumers: [
@@ -845,7 +842,6 @@ function validateArtifactContractParity() {
     "tech-spec": {
       prefix: "TS",
       contractPath: "references/contracts/tech-spec.md",
-      ledgerSourcePath: "references/contracts/tech-spec.md",
       templatePath: "templates/tech-spec.md",
       contractFingerprint: "fafc5372d38e1d033daa6b3baa577f6d17d79b87fdc8f82cf6a0e13d88970767",
       contractConsumers: [
@@ -856,7 +852,6 @@ function validateArtifactContractParity() {
     issue: {
       prefix: "IS",
       contractPath: "references/contracts/issue.md",
-      ledgerSourcePath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
       contractFingerprint: "6015b0d6f13b2800cc728ec0a603d6733601fad1a845fff069c270b5d39e9468",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
@@ -869,8 +864,6 @@ function validateArtifactContractParity() {
   }
 
   const index = read(indexPath);
-  const ledgerRows = new Map();
-  const ledgerRuleOwners = new Map();
   const definedIds = new Map();
 
   for (const [artifact, config] of Object.entries(artifacts)) {
@@ -883,53 +876,30 @@ function validateArtifactContractParity() {
     }
 
     const contract = read(config.contractPath);
-    if (config.contractFingerprint) {
-      const actualContractFingerprint = createHash("sha256").update(contract).digest("hex");
-      if (actualContractFingerprint !== config.contractFingerprint) {
-        fail(`${config.contractPath} normative contract fingerprint changed; update its migrated pin`);
-      }
-      for (const consumerPath of config.contractConsumers) {
-        if (!exists(consumerPath)) {
-          fail(`Missing artifact contract consumer: ${consumerPath}`);
-          continue;
-        }
-        const consumer = read(consumerPath);
-        const { paths } = extractReadFirstEntries(consumer, consumerPath);
-        if (isRussianStage(consumerPath)) {
-          const tier = readTierBounds(consumer, consumerPath);
-          if (tier) for (const line of consumer.slice(tier.start, tier.end).split("\n")) {
-            paths.push(...(conditionalReadPaths(line, consumerPath) ?? []));
-          }
-        }
-        if (!paths.some(named => resolveSkillPath(root, consumerPath, named) === path.join(root, config.contractPath))) {
-          fail(`${consumerPath} must read ${config.contractPath} as its normative artifact source`);
-        }
-      }
-      if (config.adapterContractPin) {
-        const pinError = artifactContractPinError(config.adapterContractPin);
-        if (pinError) fail(pinError);
-      }
-    } else {
-      if (!exists(config.sourcePath)) {
-        fail(`Missing artifact contract source: ${config.sourcePath}`);
+    const actualContractFingerprint = createHash("sha256").update(contract).digest("hex");
+    if (actualContractFingerprint !== config.contractFingerprint) {
+      fail(`${config.contractPath} normative contract fingerprint changed; update its migrated pin`);
+    }
+    for (const consumerPath of config.contractConsumers) {
+      if (!exists(consumerPath)) {
+        fail(`Missing artifact contract consumer: ${consumerPath}`);
         continue;
       }
-      const sourceLines = read(config.sourcePath).replace(/\r\n?/g, "\n").split("\n");
-      const anchoredSource = [];
-      for (const anchor of config.anchors) {
-        const [startToken, endToken = startToken] = String(anchor).split("-");
-        const start = Number(startToken);
-        const end = Number(endToken);
-        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > sourceLines.length) {
-          fail(`${config.sourcePath}:${anchor} is not a valid source anchor`);
-          continue;
+      const consumer = read(consumerPath);
+      const { paths } = extractReadFirstEntries(consumer, consumerPath);
+      if (isRussianStage(consumerPath)) {
+        const tier = readTierBounds(consumer, consumerPath);
+        if (tier) for (const line of consumer.slice(tier.start, tier.end).split("\n")) {
+          paths.push(...(conditionalReadPaths(line, consumerPath) ?? []));
         }
-        anchoredSource.push(`${anchor}\n${sourceLines.slice(start - 1, end).join("\n")}`);
       }
-      const actualSourceFingerprint = createHash("sha256").update(anchoredSource.join("\n---\n")).digest("hex");
-      if (actualSourceFingerprint !== config.sourceFingerprint) {
-        fail(`${config.sourcePath} normative source content fingerprint changed; update its contract and parity ledger`);
+      if (!paths.some(named => resolveSkillPath(root, consumerPath, named) === path.join(root, config.contractPath))) {
+        fail(`${consumerPath} must read ${config.contractPath} as its normative artifact source`);
       }
+    }
+    if (config.adapterContractPin) {
+      const pinError = artifactContractPinError(config.adapterContractPin);
+      if (pinError) fail(pinError);
     }
     const relativeTemplatePath = `../../${config.templatePath}`;
     const templateLink = `[${config.templatePath}](${relativeTemplatePath})`;
@@ -937,69 +907,21 @@ function validateArtifactContractParity() {
     if (contract.includes("```")) fail(`${config.contractPath} must link templates instead of copying fenced template content`);
 
     const rulePattern = new RegExp(`^## (${config.prefix}-\\d{3}) — .+$`, "gm");
+    const ruleIds = [];
     for (const match of contract.matchAll(rulePattern)) {
       const ruleId = match[1];
       if (definedIds.has(ruleId)) {
         fail(`Duplicate artifact contract rule ID ${ruleId} in ${definedIds.get(ruleId)} and ${config.contractPath}`);
       } else {
         definedIds.set(ruleId, config.contractPath);
+        ruleIds.push(ruleId);
       }
     }
-  }
-
-  const ledgerPattern = /^\| `([^`]+)` \| `((?:PC|PR|TS|IS)-\d{3})` \| ([^|]+) \|[ \t]*$/gm;
-  for (const match of index.matchAll(ledgerPattern)) {
-    const [, sourceAnchor, ruleId, consumers] = match;
-    if (ledgerRows.has(sourceAnchor)) fail(`Duplicate parity ledger source anchor ${sourceAnchor}`);
-    if (ledgerRuleOwners.has(ruleId)) {
-      fail(`Duplicate parity ledger rule ID ${ruleId} for ${ledgerRuleOwners.get(ruleId)} and ${sourceAnchor}`);
-    } else {
-      ledgerRuleOwners.set(ruleId, sourceAnchor);
+    if (!ruleIds.length) fail(`${config.contractPath} defines no ${config.prefix}-* rule IDs`);
+    for (const [idx, ruleId] of [...ruleIds].sort().entries()) {
+      const expectedRuleId = `${config.prefix}-${String(idx + 1).padStart(3, "0")}`;
+      if (ruleId !== expectedRuleId) fail(`${config.contractPath}: expected sequential rule ID ${expectedRuleId}, got ${ruleId}`);
     }
-    ledgerRows.set(sourceAnchor, { ruleId, consumers: consumers.trim() });
-  }
-
-  for (const config of Object.values(artifacts)) {
-    const ruleIds = [...definedIds.entries()]
-      .filter(([ruleId, contractPath]) => contractPath === config.contractPath && ruleId.startsWith(`${config.prefix}-`))
-      .map(([ruleId]) => ruleId)
-      .sort();
-    const sourceAnchors = config.ledgerSourcePath
-      ? ruleIds.map((ruleId) => `${config.ledgerSourcePath}#${ruleId}`)
-      : config.legacyAnchors.map((anchor) => `${config.legacySourcePath}:${anchor}`);
-    for (const [anchorIndex, sourceAnchor] of sourceAnchors.entries()) {
-      const expectedRuleId = `${config.prefix}-${String(anchorIndex + 1).padStart(3, "0")}`;
-      const row = ledgerRows.get(sourceAnchor);
-      if (!row) {
-        fail(`${indexPath} missing parity ledger row for ${sourceAnchor}`);
-        continue;
-      }
-      if (!definedIds.has(row.ruleId)) fail(`${sourceAnchor} maps to undefined rule ID ${row.ruleId}`);
-      if (row.ruleId !== expectedRuleId) {
-        fail(`${sourceAnchor} maps to ${row.ruleId}; expected rule ID ${expectedRuleId}`);
-      }
-      if (!row.ruleId.startsWith(`${config.prefix}-`)) {
-        fail(`${sourceAnchor} must map to a ${config.prefix}-* rule ID, got ${row.ruleId}`);
-      }
-      if (!/`[^`]+`/.test(row.consumers)) fail(`${sourceAnchor} must name at least one consumer`);
-    }
-  }
-
-  for (const sourceAnchor of ledgerRows.keys()) {
-    const known = Object.values(artifacts).some((config) => {
-      if (config.ledgerSourcePath) {
-        return sourceAnchor.startsWith(`${config.ledgerSourcePath}#${config.prefix}-`);
-      }
-      return config.legacyAnchors.some(
-        (anchor) => sourceAnchor === `${config.legacySourcePath}:${anchor}`
-      );
-    });
-    if (!known) fail(`${indexPath} has unexpected parity ledger source anchor ${sourceAnchor}`);
-  }
-
-  const mappedIds = new Set([...ledgerRows.values()].map((row) => row.ruleId));
-  for (const [ruleId, contractPath] of definedIds) {
-    if (!mappedIds.has(ruleId)) fail(`${contractPath} defines unmapped rule ID ${ruleId}`);
   }
 }
 

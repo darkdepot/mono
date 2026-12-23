@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежат <!-- count:references -->38<!-- /count --> файлов с правилами для скиллов, требованиями к документам и пояснениями к решениям.
+summary: В папке references/ лежат <!-- count:references -->34<!-- /count --> файла с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -77,12 +77,3 @@ sources:
 | [`qa-claude-launch.md`](../../references/qa-claude-launch.md) | Запуск тестировщика на Claude |
 | [`qa-gpt-launch.md`](../../references/qa-gpt-launch.md) | Запуск тестировщика на GPT |
 | [`qa-skills.md`](../../references/qa-skills.md) | Проверка скиллов по сценариям |
-
-## Почему так устроено
-
-| Файл | Назначение |
-| --- | --- |
-| [`rationale/audience.md`](../../references/rationale/audience.md) | Почему задания для разных исполнителей различаются |
-| [`rationale/delivery.md`](../../references/rationale/delivery.md) | Зачем разделены готовность и старт работ |
-| [`rationale/output.md`](../../references/rationale/output.md) | Почему отчёт начинается с результата |
-| [`rationale/review.md`](../../references/rationale/review.md) | Почему для ревью явно выбирают модель |
