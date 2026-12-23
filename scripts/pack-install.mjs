@@ -3613,7 +3613,6 @@ export async function installAntigravity(input, overrides = {}) {
     }
     return base({ expected: expected?.version ?? null, reason: error.message });
   } finally {
-    stopInstallerHeartbeat();
     releaseRepo?.cleanup();
   }
 }
