@@ -246,7 +246,7 @@ function unwrapIssueList(raw) {
   if (object(raw) && Array.isArray(raw.issues)) return raw.issues;
   return [];
 }
-function extractBlockedBy(issue) {
+export function extractBlockedBy(issue) {
   if (Array.isArray(issue?.blockedBy)) {
     return issue.blockedBy.map(entry => typeof entry === 'string' ? entry : entry?.identifier ?? entry?.id).filter(Boolean);
   }
