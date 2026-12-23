@@ -464,11 +464,11 @@ export function processStartEpoch(pid) {
     return epoch;
   } catch { return null; }
 }
-// Lightweight single-PID probe (`ps -p <pid>`) avoiding full processTable() and python3 sysctl scans.
-// Returns null when the PID does not exist; falls back to command-less processTable() if ps returns
-// a non-6-column test-stub format; throws when ps itself is unavailable.
-export function processInfo(pid, { epoch = false } = {}) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+// Internal single-PID probe (`ps -p <pid>`). Returns `{ fallback: true }` when ps returns
+// a non-6-column test-stub format so callers (e.g. lockTreeDead) can fall back cleanly to
+// command-less processTable() without mixing stub rows with kernel PGID signals.
+function probeSingleProcess(pid, { epoch = false } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { fallback: false, info: null };
   // Pass separate -o flags so both macOS BSD ps and Linux procps-ng suppress headers and emit all
   // six columns cleanly (procps-ng treats commas after `=` inside a single -o as custom header text).
   const result = spawnSync("ps", [
@@ -481,25 +481,36 @@ export function processInfo(pid, { epoch = false } = {}) {
   const line = String(result.stdout ?? "").split("\n").map(part => part.trim()).find(Boolean);
   if (!line) {
     const stderr = String(result.stderr ?? "").trim();
-    if ((result.status === 0 || result.status === 1) && !stderr) return null;
-    if (/process id (?:too large|out of range)|(?:illegal|invalid) process id/i.test(stderr)) return null;
+    if ((result.status === 0 || result.status === 1) && !stderr) return { fallback: false, info: null };
+    if (/process id (?:too large|out of range)|(?:illegal|invalid) process id/i.test(stderr)) return { fallback: false, info: null };
     throw new Error(stderr || `ps -p ${pid} exited ${result.status}`);
   }
   const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
-  if (!match) {
-    return processTable({ commands: false, epochs: epoch }).find(row => row.pid === pid) ?? null;
-  }
+  if (!match) return { fallback: true, info: null };
   const rowPid = Number(match[1]);
   return {
-    pid: rowPid,
-    ppid: Number(match[2]),
-    group: Number(match[3]),
-    state: match[4],
-    uid: Number(match[5]),
-    procStart: match[6].trim(),
-    procStartEpoch: epoch ? processStartEpoch(rowPid) : null,
-    command: "",
+    fallback: false,
+    info: {
+      pid: rowPid,
+      ppid: Number(match[2]),
+      group: Number(match[3]),
+      state: match[4],
+      uid: Number(match[5]),
+      procStart: match[6].trim(),
+      procStartEpoch: epoch ? processStartEpoch(rowPid) : null,
+      command: "",
+    },
   };
+}
+// Lightweight single-PID probe (`ps -p <pid>`) avoiding full processTable() and python3 sysctl scans.
+// Returns null when the PID does not exist; falls back to command-less processTable() if ps returns
+// a non-6-column test-stub format; throws when ps itself is unavailable.
+export function processInfo(pid, { epoch = false } = {}) {
+  const probe = probeSingleProcess(pid, { epoch });
+  if (probe.fallback) {
+    return processTable({ commands: false, epochs: epoch }).find(row => row.pid === pid) ?? null;
+  }
+  return probe.info;
 }
 export const NOINDEX_MARKER = ".metadata_never_index";
 export function findMonoStateRoot(targetPath) {
@@ -933,21 +944,24 @@ export function lockTreeDead(holder, { processes = null } = {}) {
         !Number.isInteger(record.processGroup) || record.processGroup <= 0) return false;
     if (rows === null) {
       // Fast single-PID / PGID path when caller did not supply a pre-read table.
-      const info = processInfo(record.pid);
-      if (info && !info.state.startsWith("Z")) {
-        if (sameLockProcStart(info, record)) return false;
-        if (Number.isFinite(record.procStartEpoch)) {
-          const epoch = processStartEpoch(record.pid);
-          if (Number.isFinite(epoch) && epoch === record.procStartEpoch) return false;
-        }
-        if (record.processGroup === record.pid) {
-          // Live process reused the group-leader PID with a different start time: original group emptied.
-          return !record.gate || dead(record.gate);
-        }
-      } else if (!info && record.processGroup > 1) {
-        try { process.kill(-record.processGroup, 0); }
-        catch (error) {
-          if (error.code === "ESRCH") return !record.gate || dead(record.gate);
+      const probe = probeSingleProcess(record.pid);
+      if (!probe.fallback) {
+        const info = probe.info;
+        if (info && !info.state.startsWith("Z")) {
+          if (sameLockProcStart(info, record)) return false;
+          if (Number.isFinite(record.procStartEpoch)) {
+            const epoch = processStartEpoch(record.pid);
+            if (Number.isFinite(epoch) && epoch === record.procStartEpoch) return false;
+          }
+          if (record.processGroup === record.pid) {
+            // Live process reused the group-leader PID with a different start time: original group emptied.
+            return !record.gate || dead(record.gate);
+          }
+        } else if (!info && record.processGroup > 1) {
+          try { process.kill(-record.processGroup, 0); }
+          catch (error) {
+            if (error.code === "ESRCH") return !record.gate || dead(record.gate);
+          }
         }
       }
     }
