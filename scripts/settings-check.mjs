@@ -20,8 +20,8 @@ import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETT
   settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS,
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
-import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
-import { agyPlaceDir } from './pack-catalog.mjs';
+import { claudeProfiles, codexInstalledFromEntries, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
+import { agyPlaceDir, CODEX_LIST_TIMEOUT_MS, codexEntriesWithMeta, isTimeoutError } from './pack-catalog.mjs';
 import { attemptState, unfinishedCiPinnedAttempts } from './orchestrator/command-state.mjs';
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
@@ -35,6 +35,8 @@ const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 // The full-set marker (S12): a pack whose defaults file carries it reads a rewritten file. Later releases keep it (U17).
 export const FULL_SET_MARKER = 'fullSet';
 export const REFUSALS_FILE = 'settings/refusals.json';
+export const CHECK_CODEX_LIST_TIMEOUT_MS = 30_000;
+export const CHECK_CODEX_SLOW_MS = 5_000;
 // Empty values that mean the same as an absent field; a rewrite drops them. Non-empty ones stay (R6).
 const EMPTY_AS_ABSENT = ['artifactRoots', 'workflows.documentation', 'workflows.deploy', 'workflows.qa'];
 const FIELD_LABELS = {
@@ -116,32 +118,28 @@ const sameSettingsInput = input =>
 // session); a session that started earlier, or whose start, folder or install moment is unknown, is waited for. The
 // one session running this check (the nearest Claude or Codex ancestor) is confirmed by its own pack root. Incomplete
 // evidence (an unreadable inventory, a process without a command) is a wait, never a pass. Other computers are not polled.
-export function readersState({ repo, config, home = os.homedir(), env = process.env, root = null, host = {},
-  supports = hasFullSet, incompatible = 'читает только старый вид файла' } = {}) {
+// Collect host reader inventory once so multiple compatibility rules (fullSet, greptile, stage roles)
+// evaluate the same snapshot without repeating Codex/Antigravity/process probes.
+function collectReadersInventory({ repo, config, home = os.homedir(), env = process.env, root = null, host = {},
+  codexTimeoutMs = CODEX_LIST_TIMEOUT_MS, codexRetries = 1, codexSlowMs = 0, checkAbsentDev = true } = {}) {
   const h = { processes: processTable, cwdOf, installed, profiles: claudeProfiles, copies: pluginCopies, attemptState, ...host };
-  const waits = [], readers = [];
-  const wait = text => { if (!waits.includes(text)) waits.push(text); };
-  const check = (folder, what, version, at) => {
-    if (!folder || !path.isAbsolute(folder) || !fs.existsSync(folder)) return wait(`${what}: папка пака недоступна (${folder ?? 'не указана'})`);
-    if (!supports(folder)) return wait(`${what}: пак ${version ?? 'неизвестной версии'} ${incompatible}; обнови его до этой версии`);
-    // Only the moment the installer recorded counts; a file time can be older than a session that loaded the old pack.
-    readers.push({ what, folder, version: version ?? null, at: Date.parse(at ?? '') || 0 });
-  };
+  const earlyWaits = [], installItems = [], processWaits = [], warnings = [], unfinishedAttempts = [], sessions = [];
+  const pushUnique = (list, text) => { if (!list.includes(text)) list.push(text); };
   const inside = (file, dir) => typeof file === 'string' && (file === dir || file.startsWith(dir + path.sep));
   // The product's folders: the checkout and its worktrees.
   const places = [path.resolve(repo)];
-  try { places.push(...productWorktrees(repo)); } catch (error) { wait(error.message); }
+  try { places.push(...productWorktrees(repo)); } catch (error) { pushUnique(earlyWaits, error.message); }
   // The product's registry: attempts that have not landed, and the profiles of their pack folders.
   const product = productId(config);
   const registryRoot = root ?? (product ? path.join(stateRoot(env), 'orchestrator', product) : null);
   let workers = {};
   if (registryRoot && fs.existsSync(path.join(registryRoot, 'workers.json'))) {
     try { workers = readJson(path.join(registryRoot, 'workers.json')); if (!object(workers)) throw new Error('not an object'); }
-    catch (error) { wait(`реестр попыток ${registryRoot} не прочитан: ${error.message}`); workers = {}; }
+    catch (error) { pushUnique(earlyWaits, `реестр попыток ${registryRoot} не прочитан: ${error.message}`); workers = {}; }
   }
   const claudeDirs = new Set([path.join(home, '.claude')]);
   if (env.CLAUDE_CONFIG_DIR) claudeDirs.add(path.resolve(env.CLAUDE_CONFIG_DIR));
-  try { for (const dir of h.profiles(home)) claudeDirs.add(dir); } catch (error) { wait(`профили Claude не прочитаны: ${error.message}`); }
+  try { for (const dir of h.profiles(home)) claudeDirs.add(dir); } catch (error) { pushUnique(earlyWaits, `профили Claude не прочитаны: ${error.message}`); }
   // Profiles the installer recorded for this product (`--profile`), from its installation records.
   const installDir = registryRoot ? path.join(registryRoot, 'landing/install') : null;
   const codexHomes = new Set([path.resolve(env.CODEX_HOME || path.join(home, '.codex'))]);
@@ -151,7 +149,7 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
       for (const name of fs.readdirSync(installDir).filter(name => /^v.*\.json$/.test(name) && !name.endsWith('.progress.json')))
         for (const place of installRecord(path.join(installDir, name)).places ?? []) if (path.isAbsolute(place?.place ?? ''))
           (place.kind === 'codex' ? codexHomes : place.kind === 'agy' ? agyHomes : claudeDirs).add(place.place);
-    } catch (error) { wait(`записи установки ${installDir} не прочитаны: ${error.message}`); }
+    } catch (error) { pushUnique(earlyWaits, `записи установки ${installDir} не прочитаны: ${error.message}`); }
   }
   for (const [key, entry] of Object.entries(workers)) {
     const at = typeof entry?.packRoot === 'string' ? entry.packRoot.indexOf(`${path.sep}plugins${path.sep}cache${path.sep}`) : -1;
@@ -159,47 +157,77 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
     let state;
     try { state = h.attemptState(registryRoot, entry, config).state; } catch { state = 'active'; }
     if (state === 'landed') continue;
-    const name = `${entry?.issue ?? key} a${entry?.attempt ?? '?'}`;
-    if (typeof entry?.packRoot !== 'string' || !fs.existsSync(entry.packRoot) || !supports(entry.packRoot))
-      wait(`незавершённая попытка ${name} на паке ${entry?.packVersion ?? 'неизвестной версии'}: дождаться её вливания или остановки`);
+    unfinishedAttempts.push({
+      name: `${entry?.issue ?? key} a${entry?.attempt ?? '?'}`,
+      packRoot: entry?.packRoot,
+      packVersion: entry?.packVersion,
+    });
   }
   // (a) installations of the plugin.
   const claudePlaces = [...claudeDirs].filter(dir => fs.existsSync(dir));
   for (const place of claudePlaces) {
     let entries;
-    try { entries = h.installed({ kind: 'claude', place }, env); } catch (error) { wait(`установка Claude в ${place} не прочитана: ${error.message}`); continue; }
-    for (const row of entries) check(row.installPath, `установка Claude в ${place}`, row.version, row.lastUpdated);
+    try { entries = h.installed({ kind: 'claude', place }, env); } catch (error) { installItems.push({ kind: 'wait', text: `установка Claude в ${place} не прочитана: ${error.message}` }); continue; }
+    for (const row of entries) installItems.push({ kind: 'check', folder: row.installPath, what: `установка Claude в ${place}`, version: row.version, at: row.lastUpdated });
   }
+  const useDefaultCodex = !host?.installed && !host?.copies;
+  const codexCache = useDefaultCodex ? new Map() : null;
   const codexPlaces = [];
   for (const codexHome of [...codexHomes].filter(dir => fs.existsSync(dir))) {
+    const place = { kind: 'codex', place: codexHome };
+    const startedAt = Date.now();
     try {
-      for (const row of h.installed({ kind: 'codex', place: codexHome }, env)) check(row.installPath, `установка Codex в ${codexHome}`, row.version, row.lastUpdated);
-      codexPlaces.push({ kind: 'codex', place: codexHome });
+      let rows;
+      if (useDefaultCodex) {
+        const listed = codexEntriesWithMeta(place, env, { marketplace: 'mono-marketplace', timeoutMs: codexTimeoutMs, retries: codexRetries });
+        codexCache.set(codexHome, listed);
+        rows = codexInstalledFromEntries(listed.entries, env);
+      } else {
+        rows = h.installed(place, env);
+      }
+      const elapsedMs = Date.now() - startedAt;
+      if (codexSlowMs > 0 && elapsedMs >= codexSlowMs)
+        pushUnique(warnings, `список плагинов Codex в ${codexHome} отвечал медленно (${(elapsedMs / 1000).toFixed(1)} с)`);
+      for (const row of rows) installItems.push({ kind: 'check', folder: row.installPath, what: `установка Codex в ${codexHome}`, version: row.version, at: row.lastUpdated });
+      codexPlaces.push(place);
     } catch (error) {
-      // Only a host without the Codex program and without plugins in the Codex home has no Codex reader.
-      if (error.code !== 'ENOENT' || fs.existsSync(path.join(codexHome, 'plugins')))
-        wait(`установки Codex в ${codexHome} не прочитаны: ${String(error.message).split('\n')[0]}`);
+      if (isTimeoutError(error)) {
+        const sec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        pushUnique(warnings, `список плагинов Codex в ${codexHome} не ответил вовремя (${sec} с); проверка продолжена без списка Codex`);
+        installItems.push({ kind: 'wait', text: `установки Codex в ${codexHome} не прочитаны: ${String(error.message).split('\n')[0]}` });
+      } else if (error.code !== 'ENOENT' || fs.existsSync(path.join(codexHome, 'plugins'))) {
+        // Only a host without the Codex program and without plugins in the Codex home has no Codex reader.
+        installItems.push({ kind: 'wait', text: `установки Codex в ${codexHome} не прочитаны: ${String(error.message).split('\n')[0]}` });
+      }
     }
   }
   for (const agyHome of [...agyHomes].filter(dir => fs.existsSync(dir))) {
     try {
-      for (const row of h.installed({ kind: 'agy', place: agyHome }, env)) check(row.installPath, `установка Antigravity в ${agyHome}`, row.version, row.lastUpdated);
+      for (const row of h.installed({ kind: 'agy', place: agyHome }, env))
+        installItems.push({ kind: 'check', folder: row.installPath, what: `установка Antigravity в ${agyHome}`, version: row.version, at: row.lastUpdated });
     } catch (error) {
       // Only a host without the Antigravity CLI and without an installed Mono plugin has no Antigravity reader.
       if (error.code !== 'ENOENT' || fs.existsSync(path.join(agyHome, 'plugins/mono')))
-        wait(`установки Antigravity в ${agyHome} не прочитаны: ${String(error.message).split('\n')[0]}`);
+        installItems.push({ kind: 'wait', text: `установки Antigravity в ${agyHome} не прочитаны: ${String(error.message).split('\n')[0]}` });
     }
   }
   // (b) project copies of this product (or user-wide development copies) and open sessions of the product.
   let copies = [];
-  try { copies = h.copies(claudePlaces, codexPlaces, env); } catch (error) { wait(`копии плагина не прочитаны: ${error.message}`); }
+  try {
+    copies = useDefaultCodex
+      ? pluginCopies(claudePlaces, codexPlaces, env, { codexCache, checkAbsentDev, timeoutMs: codexTimeoutMs, retries: codexRetries })
+      : h.copies(claudePlaces, codexPlaces, env);
+  } catch (error) {
+    if (isTimeoutError(error)) pushUnique(warnings, 'список копий плагина Codex не ответил вовремя; проверка продолжена без списка копий Codex');
+    installItems.push({ kind: 'wait', text: `копии плагина не прочитаны: ${error.message}` });
+  }
   for (const copy of copies) {
     const scope = copy.projectPath ? path.resolve(copy.projectPath) : null;
     if (!scope || places.some(dir => inside(scope, dir) || inside(dir, scope)))
-      check(copy.installPath ?? copy.source?.path, `копия плагина ${copy.plugin}${scope ? ` в ${scope}` : ''}`, copy.version, copy.lastUpdated);
+      installItems.push({ kind: 'check', folder: copy.installPath ?? copy.source?.path, what: `копия плагина ${copy.plugin}${scope ? ` в ${scope}` : ''}`, version: copy.version, at: copy.lastUpdated });
   }
   let rows = [];
-  try { rows = h.processes(); } catch (error) { wait(`список открытых сессий не прочитан: ${error.message}`); }
+  try { rows = h.processes(); } catch (error) { pushUnique(processWaits, `список открытых сессий не прочитан: ${error.message}`); }
   const sessionOf = row => /(?:^|[\s/])(claude|codex|agy)(?:\.(?:js|mjs|exe))?(?:\s|$)/.exec(row.command ?? '')?.[1];
   // The checking session: the nearest Claude or Codex ancestor of this process.
   let own = null;
@@ -211,20 +239,49 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   // The process probe reads the commands of this user's processes; others' (root's) stay empty. No command at all
   // means the probe failed: then nothing proves which sessions are open.
   const live = rows.filter(row => !row.state?.startsWith('Z'));
-  if (live.length && live.every(row => !row.command?.trim())) wait('список открытых сессий неполный (команды процессов не прочитаны): повтори проверку позже');
-  const installedAt = readers.length && readers.every(row => row.at > 0) ? Math.max(...readers.map(row => row.at)) : null;
+  if (live.length && live.every(row => !row.command?.trim())) pushUnique(processWaits, 'список открытых сессий неполный (команды процессов не прочитаны): повтори проверку позже');
   for (const row of rows) {
     if (row.state?.startsWith('Z') || row.pid === own || row.pid === process.pid) continue;
     const command = sessionOf(row);
     if (!command) continue;
     let cwd;
-    try { cwd = h.cwdOf(row.pid); } catch { wait(`сессия ${command} (pid ${row.pid}): папка не читается; дождаться её закрытия`); continue; }
+    try { cwd = h.cwdOf(row.pid); } catch { pushUnique(processWaits, `сессия ${command} (pid ${row.pid}): папка не читается; дождаться её закрытия`); continue; }
     if (!places.some(dir => inside(path.resolve(cwd), dir))) continue;
-    if (installedAt === null) wait(`открытая сессия ${command} (pid ${row.pid}) в ${cwd}: момент установки пака неизвестен, неясно, какой пак она загрузила; закрой эту сессию`);
-    else if (!Number.isFinite(row.procStartEpoch) || row.procStartEpoch <= installedAt)
-      wait(`открытая сессия ${command} (pid ${row.pid}) в ${cwd} начата до обновления пака: закрой эту сессию`);
+    sessions.push({ command, pid: row.pid, cwd, procStartEpoch: row.procStartEpoch });
   }
-  return { ok: waits.length === 0, waits, readers, root: registryRoot };
+  return { root: registryRoot, earlyWaits, unfinishedAttempts, installItems, processWaits, sessions, warnings };
+}
+
+function evaluateReaders(inventory, { supports = hasFullSet, incompatible = 'читает только старый вид файла' } = {}) {
+  const waits = [], readers = [];
+  const wait = text => { if (!waits.includes(text)) waits.push(text); };
+  const check = (folder, what, version, at) => {
+    if (!folder || !path.isAbsolute(folder) || !fs.existsSync(folder)) return wait(`${what}: папка пака недоступна (${folder ?? 'не указана'})`);
+    if (!supports(folder)) return wait(`${what}: пак ${version ?? 'неизвестной версии'} ${incompatible}; обнови его до этой версии`);
+    // Only the moment the installer recorded counts; a file time can be older than a session that loaded the old pack.
+    readers.push({ what, folder, version: version ?? null, at: Date.parse(at ?? '') || 0 });
+  };
+  for (const text of inventory.earlyWaits) wait(text);
+  for (const attempt of inventory.unfinishedAttempts) {
+    if (typeof attempt.packRoot !== 'string' || !fs.existsSync(attempt.packRoot) || !supports(attempt.packRoot))
+      wait(`незавершённая попытка ${attempt.name} на паке ${attempt.packVersion ?? 'неизвестной версии'}: дождаться её вливания или остановки`);
+  }
+  for (const item of inventory.installItems) {
+    if (item.kind === 'wait') wait(item.text);
+    else check(item.folder, item.what, item.version, item.at);
+  }
+  for (const text of inventory.processWaits) wait(text);
+  const installedAt = readers.length && readers.every(row => row.at > 0) ? Math.max(...readers.map(row => row.at)) : null;
+  for (const session of inventory.sessions) {
+    if (installedAt === null) wait(`открытая сессия ${session.command} (pid ${session.pid}) в ${session.cwd}: момент установки пака неизвестен, неясно, какой пак она загрузила; закрой эту сессию`);
+    else if (!Number.isFinite(session.procStartEpoch) || session.procStartEpoch <= installedAt)
+      wait(`открытая сессия ${session.command} (pid ${session.pid}) в ${session.cwd} начата до обновления пака: закрой эту сессию`);
+  }
+  return { ok: waits.length === 0, waits, readers, root: inventory.root };
+}
+
+export function readersState({ inventory, supports = hasFullSet, incompatible = 'читает только старый вид файла', ...options } = {}) {
+  return evaluateReaders(inventory ?? collectReadersInventory(options), { supports, incompatible });
 }
 const greptileReaders = options => readersState({ ...options, supports: supportsGreptile, incompatible: 'не поддерживает все три режима Greptile' });
 
@@ -545,8 +602,16 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const product = productKey(input.main, repo), refused = readRefusals(env)[product]?.[input.version] ?? {};
   const result = { product, projectName: input.main.projectName ?? null, version: input.version, consent: input.consent,
     shape: isOldShape(input.main, defaults) ? 'old' : 'new', choicesFile: input.choicesBytes !== null, offers: [], waits: [], errors: [], refused: Object.keys(refused) };
+  let inventory = null;
+  const getInventory = () => inventory ??= collectReadersInventory({
+    repo, config: input.main, home, env, root, host,
+    codexTimeoutMs: host?.codexTimeoutMs ?? CHECK_CODEX_LIST_TIMEOUT_MS,
+    codexRetries: 0,
+    codexSlowMs: host?.codexSlowMs ?? CHECK_CODEX_SLOW_MS,
+    checkAbsentDev: false,
+  });
   let readers = null;
-  const confirm = () => readers ??= readersState({ repo, config: input.main, home, env, root, host });
+  const confirm = () => readers ??= evaluateReaders(getInventory());
   if ((result.shape === 'old' || result.choicesFile) && !refused.rewrite) {
     try {
       const plan = rewritePlan(input.main, input.choices, packRoot);
@@ -566,7 +631,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     result.offers.push({ kind: 'model', ...offer });
   }
   if (input.main.orchestration?.ship?.greptile === undefined && supportsGreptile(packRoot) &&
-      greptileReaders({ repo, config: input.main, home, env, root, host }).ok) {
+      greptileReaders({ inventory: getInventory() }).ok) {
     const { branchConsent, reason } = greptileBranchOffer(repo, host?.github);
     result.offers.push({ kind: 'greptile', branchConsent, reason });
   }
@@ -606,7 +671,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   result.text = [...unavailable, result.text].filter(Boolean).join('\n');
   const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host });
   result.errors.push(...models.errors);
-  result.warnings = models.warnings;
+  result.warnings = [...(inventory?.warnings ?? []), ...models.warnings];
   const toolsWarning = toolConfigWarning(merged);
   if (toolsWarning) result.warnings.push(toolsWarning);
   const [ordinary, complex] = workers;
@@ -820,9 +885,10 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   const output = serialize(plan.after);
   const saved = await checkedSettingsWrite(input, async () => {
     const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, rewrite: true, transport: plan.after.orchestration?.transport });
-    const readers = state();
+    const inventory = collectReadersInventory({ repo, config: input.main, home, env, root, host });
+    const readers = evaluateReaders(inventory);
     if (!readers.ok) throw waitError('переписать', readers);
-    checkStageReaders(input.main, plan.after, { ...options, config: input.main });
+    checkStageReaders(input.main, plan.after, { ...options, config: input.main, inventory });
     return () => {
       if (input.choicesBytes !== null) atomicJson(journal, { consent, repo, output: sha(output), choices: sha(input.choicesBytes), at: new Date().toISOString() });
       writeFileAtomic(input.mainFile, plan.after);

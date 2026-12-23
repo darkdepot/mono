@@ -988,3 +988,106 @@ test('MONO-978: settingsCheck rejects unknown linearEstimates.scale and rewrite 
   assert.deepEqual(old.read().linearEstimates, { scale: 'fibonacci' });
   assert.equal(fs.existsSync(path.join(old.repo, CHOICES_FILE)), false);
 });
+
+test('MONO-1127: settingsCheck makes one Codex plugin list call across rewrite and Greptile and warns without failing on slow Codex', async t => {
+  const f = fixture(t, oldShape(), { greptileUnanswered: true });
+  const codexHome = path.join(f.tmp, 'codex-home'), bin = path.join(f.tmp, 'bin'), log = path.join(f.tmp, 'codex.log');
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(codexHome, 'config.toml'),
+    '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.0.0"\n');
+  const codexBin = path.join(bin, 'codex');
+  fs.writeFileSync(codexBin, `#!${process.execPath}
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CODEX_LOG, args.join(' ') + '\\n');
+const mode = process.env.CODEX_MODE || 'ok';
+if (mode === 'slow') {
+  const end = Date.now() + 60;
+  while (Date.now() < end) {}
+}
+if (mode === 'timeout') {
+  await new Promise(resolve => setTimeout(resolve, 5000));
+}
+if (mode === 'unsupported' && args.includes('--marketplace')) {
+  process.stderr.write("error: unexpected argument '--marketplace' found\\n");
+  process.exit(2);
+}
+const installed = [{ pluginId: 'mono@mono-marketplace', version: '9.9.9', source: { path: process.env.CODEX_PACK } }];
+if (process.env.CODEX_DEV_PACK && (!args.includes('--marketplace') || args[args.indexOf('--marketplace') + 1] === 'mono-dev')) {
+  installed.push({ pluginId: 'mono@mono-dev', version: '0.0.1', source: { path: process.env.CODEX_DEV_PACK } });
+}
+const mktIdx = args.indexOf('--marketplace');
+const filtered = mktIdx === -1 ? installed : installed.filter(row => row.pluginId.endsWith('@' + args[mktIdx + 1]));
+process.stdout.write(JSON.stringify({ installed: filtered }) + '\\n');
+`, { mode: 0o755 });
+  const env = { ...f.env, CODEX_HOME: codexHome, CODEX_LOG: log, CODEX_PACK: OWN, PATH: `${bin}:${process.env.PATH}` };
+  // Use default installed/copies (no host.installed / host.copies mocks) to exercise the real Codex query path.
+  const host = {
+    profiles: () => [],
+    processes: () => [],
+    cwdOf: () => { throw new Error('gone'); },
+    attemptState: () => ({ state: 'landed' }),
+    delivery: () => ({ ok: true }),
+    github: () => { throw Object.assign(new Error('offline'), { status: 1, stderr: 'gh: Forbidden (HTTP 403)' }); },
+  };
+  const readCalls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [];
+
+  // 1. Both rewrite and Greptile active, no mono-dev in config: exactly ONE Codex plugin list call.
+  const first = await settingsCheck({ ...f.options, env, host });
+  assert.equal(rewriteOffer(first)?.waiting, false);
+  assert.ok(greptileOffer(first), 'Greptile offer uses the same compatible inventory');
+  assert.deepEqual(readCalls(), ['plugin list --marketplace mono-marketplace --json']);
+
+  // 2. Older Codex without --marketplace falls back once to unscoped list and sees mono@mono-dev without a second call.
+  fs.rmSync(log, { force: true });
+  const unsupported = await settingsCheck({ ...f.options, env: { ...env, CODEX_MODE: 'unsupported', CODEX_DEV_PACK: f.oldPack }, host });
+  assert.equal(rewriteOffer(unsupported)?.waiting, true, 'incompatible mono@mono-dev from unscoped fallback must wait');
+  assert.equal(greptileOffer(unsupported), undefined);
+  assert.deepEqual(readCalls(), [
+    'plugin list --marketplace mono-marketplace --json',
+    'plugin list --json',
+  ]);
+
+  // 3. When mono-dev IS configured in config.toml, settingsCheck queries mono-dev and catches an incompatible copy.
+  fs.rmSync(log, { force: true });
+  fs.appendFileSync(path.join(codexHome, 'config.toml'), '\n[marketplaces.mono-dev]\nsource_type = "local"\n');
+  const withDev = await settingsCheck({ ...f.options, env: { ...env, CODEX_DEV_PACK: f.oldPack }, host });
+  assert.equal(rewriteOffer(withDev)?.waiting, true);
+  assert.deepEqual(readCalls(), [
+    'plugin list --marketplace mono-marketplace --json',
+    'plugin list --marketplace mono-dev --json',
+  ]);
+  fs.writeFileSync(path.join(codexHome, 'config.toml'),
+    '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.0.0"\n');
+
+  // 4. Slow Codex emits a warning without blocking or failing offers.
+  fs.rmSync(log, { force: true });
+  const slow = await settingsCheck({ ...f.options, env: { ...env, CODEX_MODE: 'slow' }, host: { ...host, codexSlowMs: 20 } });
+  assert.deepEqual(slow.errors, []);
+  assert.equal(rewriteOffer(slow)?.waiting, false);
+  assert.ok(slow.warnings.some(line => /список плагинов Codex .* отвечал медленно/.test(line)), slow.warnings.join('\n'));
+  assert.equal(readCalls().length, 1);
+
+  // 5. Timed-out Codex in settingsCheck does not retry, does not fail, and emits a warning.
+  fs.rmSync(log, { force: true });
+  const timedOut = await settingsCheck({ ...f.options, env: { ...env, CODEX_MODE: 'timeout' }, host: { ...host, codexTimeoutMs: 120 } });
+  assert.deepEqual(timedOut.errors, []);
+  assert.equal(rewriteOffer(timedOut)?.waiting, true);
+  assert.ok(timedOut.warnings.some(line => /список плагинов Codex .* не ответил вовремя/.test(line)), timedOut.warnings.join('\n'));
+  assert.deepEqual(readCalls(), ['plugin list --marketplace mono-marketplace --json']);
+
+  // 6. When mono@mono-dev is visible only via CLI (no config/cache trace), settingsCheck stays 1 call
+  // while settingsApply queries mono-dev, responds WAIT, and leaves the config file untouched.
+  fs.rmSync(log, { force: true });
+  const beforeBytes = f.bytes();
+  const cliOnlyEnv = { ...env, CODEX_DEV_PACK: f.oldPack };
+  const shown = await settingsCheck({ ...f.options, env: cliOnlyEnv, host });
+  assert.equal(rewriteOffer(shown)?.waiting, false);
+  assert.deepEqual(readCalls(), ['plugin list --marketplace mono-marketplace --json']);
+  await assert.rejects(
+    settingsApply({ ...f.options, env: cliOnlyEnv, host, consent: shown.consent, rewrite: true }),
+    error => error.code === 'WAIT' && /mono@mono-dev/.test(error.message),
+  );
+  assert.equal(f.bytes(), beforeBytes);
+});
