@@ -124,6 +124,8 @@ const CODEX_HOME_STRUCTURAL_MARKERS = [
 
 const VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"]);
 const SCREENSHOT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"]);
+const HOSTCHECK_DIR_PREFIX = "hostcheck";
+const HOSTCHECK_ROOT_FILE_EXTS = new Set([".log", ".sh", ".txt"]);
 const TEXT_SECRET_EXTS = new Set([
   ".json", ".jsonl", ".md", ".txt", ".log", ".sh", ".toml", ".yaml", ".yml", ".env", ".pem", ".key", ".conf", ".cfg",
 ]);
@@ -985,7 +987,7 @@ function fileContainsSecret(filePath) {
 
 function scanPlainSecretFiles({ stateRoot, orchestratorRoots, productFilter }) {
   const found = new Set();
-  const scanDir = (rootDir, { skipDirNames = new Set() } = {}) => {
+  const scanDir = (rootDir, { skipDirNames = new Set(), skipDirPrefixes = [] } = {}) => {
     const rootStat = safeLstat(rootDir);
     if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) return;
     const stack = [rootDir];
@@ -995,7 +997,13 @@ function scanPlainSecretFiles({ stateRoot, orchestratorRoots, productFilter }) {
         if (entry.isSymbolicLink()) continue;
         const full = path.join(current, entry.name);
         if (entry.isDirectory()) {
-          if (skipDirNames.has(entry.name) || entry.name === ".git" || entry.name === "node_modules" || CODEX_HOME_NAME_RE.test(entry.name)) {
+          if (
+            skipDirNames.has(entry.name) ||
+            skipDirPrefixes.some(prefix => entry.name.startsWith(prefix)) ||
+            entry.name === ".git" ||
+            entry.name === "node_modules" ||
+            CODEX_HOME_NAME_RE.test(entry.name)
+          ) {
             continue;
           }
           stack.push(full);
@@ -1012,7 +1020,8 @@ function scanPlainSecretFiles({ stateRoot, orchestratorRoots, productFilter }) {
   for (const orchRoot of orchestratorRoots) {
     for (const sub of ["confirmations", "logs", "reports", "consumed", "dispatch"]) {
       scanDir(path.join(orchRoot, sub), {
-        skipDirNames: new Set(["qa", "qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex", "hostcheck", "builds"]),
+        skipDirNames: new Set(["qa", "qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex", "builds"]),
+        skipDirPrefixes: [HOSTCHECK_DIR_PREFIX],
       });
     }
   }
@@ -1677,15 +1686,40 @@ export function housekeep(options = {}) {
       }
     };
 
-    // Helper: orchestrator/<prod>/hostcheck/ duplicates (obeying universal 7-day full-depth + cwd + dirty-git rules).
+    // Helper: orchestrator/<prod>/hostcheck*/ duplicates and stale root *.log/*.sh/*.txt files
+    // (obeying universal 7-day full-depth + cwd + dirty-git rules).
     const scanHostcheckDir = (hostcheckDir, rootAnchor) => {
       const st = safeLstat(hostcheckDir);
       if (!st?.isDirectory() || st.isSymbolicLink() || !livenessAvailable) return;
       for (const entry of safeReaddir(hostcheckDir)) {
-        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        if (entry.isSymbolicLink()) continue;
         if (!matchesIssueFilter(entry.name, issueFilter)) continue;
         const full = path.join(hostcheckDir, entry.name);
         const keys = extractIssueKeys(entry.name);
+        if (entry.isFile()) {
+          if (!HOSTCHECK_ROOT_FILE_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
+          if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
+            skippedActive.push({ path: full, reason: "active issue, live process, or process cwd" });
+            continue;
+          }
+          const fileStat = safeLstat(full);
+          if (!fileStat || fileStat.isSymbolicLink() || !fileStat.isFile()) continue;
+          if (nowMs - fileStat.mtimeMs < minAgeMs) {
+            skippedActive.push({ path: full, reason: "modified within 7 days" });
+            continue;
+          }
+          recordCandidate({
+            category: "hostcheck-copies",
+            targetPath: full,
+            kind: "file",
+            rootAnchor,
+            reason: "stale hostcheck root file (>7d)",
+            issueKeys: keys,
+            rawName: entry.name,
+          });
+          continue;
+        }
+        if (!entry.isDirectory()) continue;
         if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
           skippedActive.push({ path: full, reason: "active issue, live process, or process cwd" });
           continue;
@@ -1899,7 +1933,11 @@ export function housekeep(options = {}) {
           scanCopyContainer(path.join(orchRoot, name), anchor);
         }
         scanQaRoot(path.join(orchRoot, "qa"), anchor);
-        scanHostcheckDir(path.join(orchRoot, "hostcheck"), anchor);
+        for (const entry of safeReaddir(orchRoot)) {
+          if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+          if (!entry.name.startsWith(HOSTCHECK_DIR_PREFIX)) continue;
+          scanHostcheckDir(path.join(orchRoot, entry.name), anchor);
+        }
 
         // Regenerable .app build outputs in orchestrator/<prod>/builds/.
         const buildsDir = path.join(orchRoot, "builds");
@@ -1979,9 +2017,14 @@ export function housekeep(options = {}) {
             }
           }
 
-          // Universal full-depth 7-day age re-check for EVERY directory target.
+          // Universal full-depth 7-day age re-check for EVERY directory and file target.
           if (item.kind === "dir") {
             if (!inspectTreeAgeAndSize(verified.safePath, { nowMs: freshNowMs, minAgeMs, measureSizes: false }).olderThan) {
+              skippedActive.push({ path: verified.safePath, reason: "modified within 7d on pre-delete recheck" });
+              continue;
+            }
+          } else if (item.kind === "file") {
+            if (!verified.leafStat.isFile() || freshNowMs - verified.leafStat.mtimeMs < minAgeMs) {
               skippedActive.push({ path: verified.safePath, reason: "modified within 7d on pre-delete recheck" });
               continue;
             }
