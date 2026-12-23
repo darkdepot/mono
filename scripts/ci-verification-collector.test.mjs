@@ -25,8 +25,11 @@ import {
 import * as collectorModule from "./orchestrator/collector.mjs";
 import { collectOnce } from "./orchestrator/collector.mjs";
 import {
+  CI_EVENT_FAST_POLL_MS,
+  CI_EVENT_FAST_WINDOW_MS,
   CI_EVENT_POLL_MS,
   judgeHeadVerification,
+  reviewCI,
   validatePreflight,
   verifyPreflight,
   watchPinnedCiCheck,
@@ -280,8 +283,10 @@ test("shared check-runs reader filters exact head_sha, paginates, and selects la
   );
 });
 
-test("MONO-1102: CI and review overlap for every non-Mono ciVerification repo, poll every 30s, and removed Mono-only hardcode & serial waitCiBeforeCollection", async t => {
-  assert.equal(CI_EVENT_POLL_MS, 30_000, "CI poll interval must be 30s");
+test("MONO-1102: CI and review overlap for every non-Mono ciVerification repo, poll every 3s for first 2m then 30s, and removed Mono-only hardcode & serial waitCiBeforeCollection", async t => {
+  assert.equal(CI_EVENT_FAST_POLL_MS, 3_000, "initial CI poll interval must be 3s");
+  assert.equal(CI_EVENT_FAST_WINDOW_MS, 120_000, "fast CI poll window must be 2 minutes");
+  assert.equal(CI_EVENT_POLL_MS, 30_000, "steady-state CI poll interval must be 30s");
   assert.equal("isMonoCiReview" in reviewRoundsModule, false, "darkdepot/mono hardcode isMonoCiReview must be removed");
   assert.equal("waitCiBeforeCollection" in collectorModule, false, "serial waitCiBeforeCollection must be removed");
 
@@ -352,7 +357,7 @@ test("MONO-1102: CI and review overlap for every non-Mono ciVerification repo, p
   assert.equal(hostCalls, 0);
   assert.equal(reviewStartedWhileCiOpen, true, "non-Mono repo review must start while CI is still open");
   assert.equal(hostReservedDuringReview, false, "non-Mono ciVerification must not reserve hostVerification");
-  assert.deepEqual(sleepDurations, [30_000], "default CI watch poll must use 30s interval");
+  assert.deepEqual(sleepDurations, [3_000], "initial CI watch poll within first 2 minutes must use 3s interval");
   assert.match(res1.reason, /review clean \(round 1 of 1\) and CI \(ci-tests #4201\) verification verified on head/);
   const rec1 = JSON.parse(fs.readFileSync(res1.receipt.path, "utf8")).receipt;
   assert.equal(rec1.verification.source, "ci");
@@ -1480,4 +1485,141 @@ test("MONO-1119: watchPinnedCiCheck excludes host sleep from waitSec deadline wi
   assert.equal(res.status, "green", `2-hour sleep must not cause 90s CI timeout: ${res.reason}`);
   assert.equal(polls, 6);
   assert.equal(powerCalls, 1, `expected 1 power() call across 4 post-wake polls, got ${powerCalls}`);
+});
+
+test("MONO-1119 Astra #7: CI polling uses 3s for first 2 minutes after push and first 2 workflow-registration retries, then 30s", async t => {
+  const env = makeCollectorEnv(t, {
+    issue: "APP-1120",
+    hostVerification: false,
+    ciVerification: { check: "ci-tests", waitSec: 900 },
+  });
+  const head = env.commit("ci-cadence.txt", "cadence\n");
+
+  // 1. Registered pending CI: polls every 3s during the first 2 minutes (120s), then switches to 30s.
+  {
+    let clock = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const sleeps = [];
+    let polls = 0;
+    const res = await watchPinnedCiCheck({
+      pins: env.pins,
+      repo: env.repo,
+      head,
+      waitSec: 900,
+      now: () => clock,
+      power: () => [],
+      sleep: async ms => { sleeps.push(ms); clock += ms; },
+      readPrHead: () => head,
+      readChecks: () => {
+        polls += 1;
+        // 40 polls * 3s = 120s fast window, then 2 slow polls at 30s -> green on poll 43.
+        if (polls <= 42) {
+          return [{ id: 5200, name: "ci-tests", head_sha: head, status: "in_progress", conclusion: null }];
+        }
+        return [{ id: 5200, name: "ci-tests", head_sha: head, status: "completed", conclusion: "success", completed_at: "2026-12-22T10:03:00Z" }];
+      },
+    });
+    assert.equal(res.status, "green");
+    assert.equal(sleeps.length, 42);
+    assert.equal(sleeps.slice(0, 40).every(ms => ms === 3_000), true, `first 2 minutes must poll every 3s, got: ${sleeps.slice(0, 5)}`);
+    assert.deepEqual(sleeps.slice(40), [30_000, 30_000], `after 2 minutes must step down to 30s, got: ${sleeps.slice(40)}`);
+  }
+
+  // 2. Waiting for workflow registration (absent check-run): first 2 retries at 3s, 3rd+ retry at 30s.
+  {
+    let clock = Date.UTC(2026, 11, 22, 11, 0, 0);
+    const sleeps = [];
+    let polls = 0;
+    const res = await watchPinnedCiCheck({
+      pins: env.pins,
+      repo: env.repo,
+      head,
+      waitSec: 900,
+      now: () => clock,
+      power: () => [],
+      sleep: async ms => { sleeps.push(ms); clock += ms; },
+      readPrHead: () => head,
+      readChecks: () => {
+        polls += 1;
+        if (polls <= 4) return [];
+        return [{ id: 5201, name: "ci-tests", head_sha: head, status: "completed", conclusion: "success", completed_at: "2026-12-22T11:02:00Z" }];
+      },
+    });
+    assert.equal(res.status, "green");
+    assert.deepEqual(sleeps, [3_000, 3_000, 30_000, 30_000], "workflow registration: 2 retries at 3s then 30s");
+  }
+
+  // 3. reviewCI workflow-registration retries use 3s on first 2 retries, and pending run uses 3s for first 2m then 30s.
+  {
+    const reviewRepo = fs.mkdtempSync(path.join(os.tmpdir(), "mono-review-ci-1119-"));
+    t.after(() => fs.rmSync(reviewRepo, { recursive: true, force: true }));
+    const rgit = (...args) => execFileSync("git", args, { cwd: reviewRepo, encoding: "utf8" }).trim();
+    rgit("init", "-q");
+    const rcommit = () => {
+      rgit("add", ".");
+      rgit("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+      return rgit("rev-parse", "HEAD");
+    };
+    const vfiles = [
+      ".github/workflows/validate.yml",
+      "scripts/verify.mjs",
+      "scripts/ci-wait-parts.mjs",
+      "scripts/host-verification-sandbox.mjs",
+      "scripts/host-verification-sandbox.test.mjs",
+    ];
+    for (const name of vfiles) {
+      const f = path.join(reviewRepo, name);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "trusted");
+    }
+    const rBase = rcommit();
+    fs.writeFileSync(path.join(reviewRepo, "change"), "change");
+    const rTip = rcommit();
+    const monoPins = {
+      shipRepo: "darkdepot/mono",
+      branch: "sasha/mono-1121",
+      verification: { command: "node", args: ["scripts/verify.mjs"] },
+      release: false,
+      base: rBase,
+    };
+    const regSleeps = [];
+    let regClock = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const absent = await reviewCI(monoPins, reviewRepo, rTip, rBase, {
+      platform: "darwin",
+      now: () => regClock,
+      power: () => [],
+      sleep: async ms => { regSleeps.push(ms); regClock += ms; },
+      read: async () => ({ workflow_runs: [] }),
+    });
+    assert.equal(absent, null);
+    assert.deepEqual(regSleeps, [3_000, 3_000], "reviewCI registration retries must be 3s each");
+
+    const pendingSleeps = [];
+    let pendingClock = Date.UTC(2026, 11, 22, 13, 0, 0);
+    let pendingPolls = 0;
+    const pendingRes = await reviewCI(monoPins, reviewRepo, rTip, rBase, {
+      platform: "darwin",
+      now: () => pendingClock,
+      power: () => [],
+      sleep: async ms => { pendingSleeps.push(ms); pendingClock += ms; },
+      read: async () => {
+        pendingPolls += 1;
+        return {
+          workflow_runs: [{
+            id: 5202,
+            head_sha: rTip,
+            head_repository: { full_name: "darkdepot/mono" },
+            head_branch: monoPins.branch,
+            event: "pull_request",
+            path: ".github/workflows/validate.yml",
+            status: pendingPolls <= 41 ? "in_progress" : "completed",
+            conclusion: pendingPolls <= 41 ? null : "success",
+            pull_requests: [{ head: { sha: rTip }, base: { ref: "main" } }],
+          }],
+        };
+      },
+    });
+    assert.equal(pendingRes?.conclusion, "success");
+    assert.equal(pendingSleeps.slice(0, 40).every(ms => ms === 3_000), true, "reviewCI first 2 minutes must poll every 3s");
+    assert.deepEqual(pendingSleeps.slice(40), [30_000], "reviewCI after 2 minutes must step down to 30s");
+  }
 });

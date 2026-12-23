@@ -1869,3 +1869,25 @@ test("MONO-1119: hostVerificationInRoot scans dispatch pins without taking launc
   fs.writeFileSync(r2, JSON.stringify({ receipt: { producer: REVIEW_PRODUCER, pins: { file: pinsFile }, head: "b".repeat(40), review: { outcome: "not-converged", spent: true } } }));
   assert.equal(spentRounds(ev, pinsFile), 2);
 });
+
+test("MONO-1119 Astra #6: repeated hostVerificationInRoot calls stay consistent when workers.json points to external pins", t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-rr-1119-repeat-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // External pins file outside root/dispatch/ (so it is only discovered via workers.json).
+  const extPins = path.join(root, "external", "EXT-1-a1", "pins.json");
+  fs.mkdirSync(path.dirname(extPins), { recursive: true });
+  atomicJson(extPins, { evidenceRoot: path.join(root, "evidence"), hostVerification: true });
+  atomicJson(path.join(root, "workers.json"), {
+    "EXT-1": { issue: "EXT-1", attempt: 1, pins: { file: extPins } },
+  });
+
+  // Must return true on call 1, call 2, and call 3 (cached pin meta must be evaluated, not skipped).
+  assert.equal(hostVerificationInRoot(root), true, "first call must detect hostVerification: true");
+  assert.equal(hostVerificationInRoot(root), true, "second call must still return true from cached pin meta");
+  assert.equal(hostVerificationInRoot(root), true, "third call must stay consistent");
+
+  // Once external pins flips to hostVerification: false, cache invalidates on stat change and returns false.
+  atomicJson(extPins, { evidenceRoot: path.join(root, "evidence"), hostVerification: false });
+  assert.equal(hostVerificationInRoot(root), false);
+  assert.equal(hostVerificationInRoot(root), false);
+});

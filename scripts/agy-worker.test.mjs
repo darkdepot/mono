@@ -1820,3 +1820,41 @@ test("MONO-1119: agy-cli incremental log cursor reuses parsed state across appen
   assert.equal(transport.turnState(entry), null);
   assert.equal(transport.runningCommandState(entry), null);
 });
+
+test("MONO-1119 Astra #5: agy-cli detects middle-of-log overwrite (same-size mtime change and grown-file prefix hash mismatch)", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mid-1119-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "AGY-1119M-mono-deliver-a1.jsonl");
+  const transport = workerTransport("agy-cli");
+  const entry = { issue: "AGY-1119M", transport: "agy-cli", attempt: 1, thread_id: "cid-mid", log };
+
+  const headLine = JSON.stringify({ event: "init", conversation_id: "cid-mid", init: { model: "gemini-4-neon-high" }, pad: "x".repeat(120) }) + "\n";
+  const midActive = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 7, step_type: "tool", tool_name: "run_command", state: "ACTIVE", tool_info: { parameters: { CommandLine: "sleep 10" } } } }) + "\n";
+  const midDone = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 7, step_type: "tool", tool_name: "run_command", state: "DONE  ", tool_info: { parameters: { CommandLine: "sleep 10" } } } }) + "\n";
+  const tailLine = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 9, step_type: "thought", state: "DONE" }, pad: "y".repeat(120) }) + "\n";
+  assert.equal(Buffer.byteLength(midActive), Buffer.byteLength(midDone), "middle replacement keeps identical file size");
+
+  fs.writeFileSync(log, headLine + midActive + tailLine);
+  assert.equal(transport.runningCommandState(entry), "cid-mid:0:1:7");
+
+  // 1. Same-size overwrite in the middle of the file (both head 64B and tail 64B untouched!): mtime change invalidates cache.
+  const fd = fs.openSync(log, "r+");
+  try {
+    fs.writeSync(fd, Buffer.from(midDone), 0, Buffer.byteLength(midDone), Buffer.byteLength(headLine));
+  } finally {
+    fs.closeSync(fd);
+  }
+  const bumped = new Date(fs.statSync(log).mtimeMs + 5_000);
+  fs.utimesSync(log, bumped, bumped);
+  assert.equal(transport.runningCommandState(entry), null, "same-size middle overwrite must invalidate cursor and drop closed command");
+
+  // 2. Overwrite middle back to ACTIVE AND append a new trailing line (file size grows -> prefix SHA-256 mismatch forces full rescan).
+  const fd2 = fs.openSync(log, "r+");
+  try {
+    fs.writeSync(fd2, Buffer.from(midActive), 0, Buffer.byteLength(midActive), Buffer.byteLength(headLine));
+  } finally {
+    fs.closeSync(fd2);
+  }
+  fs.appendFileSync(log, JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 10, step_type: "thought", state: "DONE" } }) + "\n");
+  assert.equal(transport.runningCommandState(entry), "cid-mid:0:1:7", "middle overwrite followed by append must fail prefix hash and rescan");
+});

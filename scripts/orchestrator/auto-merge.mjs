@@ -511,11 +511,50 @@ function buildAutoReviewRound(entry, pins, head, ledger = []) {
   };
 }
 
-function statMatch(file, mtimeMs, size) {
-  if (typeof file !== 'string' || !file || !Number.isFinite(mtimeMs) || !Number.isFinite(size)) return false;
+function stampFromStat(stat) {
+  return {
+    dev: stat.dev.toString(),
+    ino: stat.ino.toString(),
+    mtimeNs: stat.mtimeNs.toString(),
+    size: Number(stat.size),
+  };
+}
+
+function sameStamp(a, b) {
+  return Boolean(
+    a && b &&
+    typeof a.dev === 'string' && a.dev === b.dev &&
+    typeof a.ino === 'string' && a.ino === b.ino &&
+    typeof a.mtimeNs === 'string' && a.mtimeNs === b.mtimeNs &&
+    Number.isFinite(a.size) && a.size === b.size,
+  );
+}
+
+// Reads file JSON and captures (dev, ino, mtimeNs, size) from the exact same open file descriptor
+// so cache metadata can never split across a concurrent overwrite of the report or config.
+function readJsonWithStamp(file) {
+  if (typeof file !== 'string' || !file) return null;
+  let fd;
   try {
-    const stat = fs.statSync(file);
-    return stat.isFile() && stat.mtimeMs === mtimeMs && stat.size === size;
+    fd = fs.openSync(file, 'r');
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) return null;
+    const data = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    return { data, stamp: stampFromStat(stat) };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function statStampMatch(file, expected) {
+  if (typeof file !== 'string' || !file || !expected) return false;
+  try {
+    const stat = fs.statSync(file, { bigint: true });
+    return stat.isFile() && sameStamp(stampFromStat(stat), expected);
   } catch {
     return false;
   }
@@ -537,7 +576,8 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
 
   // Fast path: check auto-merge.json closed/stopped/nextAt BEFORE reading workers.json, ledger,
-  // pins.json or phase reports when neither shipFile nor configFile changed.
+  // or pins.json, verifying shipFile's (dev, ino, mtimeNs, size) AND report HEAD from the same fd.
+  // Any HEAD change immediately invalidates the cache and falls through to re-evaluate the new HEAD.
   const stateFile = autoMergeStateFile(root, issue, attempt);
   const previous = readAutoMergeState(stateFile);
   if (previous && SHA40.test(previous.head ?? '')) {
@@ -545,12 +585,17 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       (previous.status === 'stopped' && previous.reviewBlocked !== true);
     const isBackingOff = ['waiting-ci', 'waiting-qa', 'waiting-queue', 'awaiting-validation'].includes(previous.status) &&
       Number.isFinite(previous.nextAt) && nowMs < previous.nextAt;
-    if ((isTerminal || isBackingOff) &&
-        statMatch(previous.shipFile, previous.shipMtimeMs, previous.shipSize) &&
-        (!previous.configFile || statMatch(previous.configFile, previous.configMtimeMs, previous.configSize))) {
-      return isTerminal
-        ? { action: 'skip', reason: previous.status, state: previous }
-        : { action: 'wait', reason: previous.status, nextAt: previous.nextAt };
+    if ((isTerminal || isBackingOff) && previous.shipStamp?.head === previous.head) {
+      const currentShip = readJsonWithStamp(previous.shipFile);
+      const currentShipHead = typeof currentShip?.data?.head === 'string' ? currentShip.data.head : null;
+      if (currentShip &&
+          currentShipHead === previous.head &&
+          sameStamp(currentShip.stamp, previous.shipStamp) &&
+          (!previous.configFile || statStampMatch(previous.configFile, previous.configStamp))) {
+        return isTerminal
+          ? { action: 'skip', reason: previous.status, state: previous }
+          : { action: 'wait', reason: previous.status, nextAt: previous.nextAt };
+      }
     }
   }
 
@@ -562,6 +607,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   }
   const shipFile = shipReportFile(root, entry);
   if (!shipFile) return { action: 'skip', reason: 'no-ship-report' };
+  const shipSnap = readJsonWithStamp(shipFile);
 
   let confirmed;
   try {
@@ -624,16 +670,11 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     { issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo },
     request.repo,
   );
-  const fileStamp = file => {
-    if (typeof file !== 'string' || !file) return {};
-    try {
-      const stat = fs.statSync(file);
-      return stat.isFile() ? { mtimeMs: stat.mtimeMs, size: stat.size } : {};
-    } catch { return {}; }
-  };
-  const shipStamp = fileStamp(shipFile);
+  const shipStamp = shipSnap?.data?.head === request.head
+    ? { ...shipSnap.stamp, head: request.head }
+    : null;
   const configFile = typeof request.config === 'string' ? request.config : null;
-  const configStamp = fileStamp(configFile);
+  const configStamp = configFile ? (readJsonWithStamp(configFile)?.stamp ?? null) : null;
   const EPHEMERAL_STATUSES = new Set(['waiting-ci', 'waiting-qa', 'waiting-queue', 'waiting-review', 'awaiting-validation']);
   const saveState = next => {
     const savedAtMs = now();
@@ -644,9 +685,9 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       pr: binding.pr,
       head: request.head,
       shipFile,
-      ...(shipStamp.mtimeMs !== undefined ? { shipMtimeMs: shipStamp.mtimeMs, shipSize: shipStamp.size } : {}),
+      ...(shipStamp ? { shipStamp } : {}),
       ...(configFile ? { configFile } : {}),
-      ...(configStamp.mtimeMs !== undefined ? { configMtimeMs: configStamp.mtimeMs, configSize: configStamp.size } : {}),
+      ...(configStamp ? { configStamp } : {}),
       updatedAt: new Date(savedAtMs).toISOString(),
       ...next,
     }, { durable: !EPHEMERAL_STATUSES.has(next?.status) });

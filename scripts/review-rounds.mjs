@@ -2076,7 +2076,9 @@ export function hostVerificationInRoot(root, pins = null) {
   if (!root) return false;
   try {
     const state = cachedDispatchState(root);
+    const checked = new Set();
     for (const file of state.pinPaths) {
+      checked.add(file);
       if (readCachedPinMeta(state.files, file)?.hostVerification === true) return true;
     }
     const registryPath = path.join(root, "workers.json");
@@ -2097,8 +2099,13 @@ export function hostVerificationInRoot(root, pins = null) {
     }
     for (const entry of Object.values(regRecord ?? {})) {
       const file = entry?.pins?.file;
-      if (typeof file !== "string" || state.files.has(file)) continue;
+      if (typeof file !== "string" || checked.has(file)) continue;
+      checked.add(file);
       if (readCachedPinMeta(state.files, file)?.hostVerification === true) return true;
+    }
+    const maxPinEntries = Math.max(2048, state.pinPaths.length * 2);
+    while (state.files.size > maxPinEntries) {
+      state.files.delete(state.files.keys().next().value);
     }
     return false;
   } catch { return true; }

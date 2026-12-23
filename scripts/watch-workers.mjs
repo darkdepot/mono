@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump, hasOpenSleep, kernelSleepTimestamps, KERNEL_SLEEP_MARGIN_MS, SLEEP_JUMP_THRESHOLD_MS } from './qa-sleep.mjs';
+import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump, kernelSleepTimestamps, createPowerEventCache, SLEEP_JUMP_THRESHOLD_MS } from './qa-sleep.mjs';
 
 // External heartbeat for `mono:orchestrate` (skills/orchestrate/references/delivery.md,
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
@@ -288,8 +288,10 @@ const watcherStartWallMs = Date.now();
 const watcherStartMonoMs = monoNowMs();
 let prevScanWallMs = watcherStartWallMs;
 let prevScanMonoMs = watcherStartMonoMs;
-let cachedPowerEvents = undefined;
-let lastKernelStamp = !args.once && !process.env.MONO_POWER_LOG_FILE ? kernelSleepTimestamps() : undefined;
+const powerCache = createPowerEventCache();
+if (!args.once && !process.env.MONO_POWER_LOG_FILE) {
+  powerCache.setKernelStamp(kernelSleepTimestamps());
+}
 let lastKernelProbeAtMs = watcherStartWallMs;
 
 function warnOnce(message) {
@@ -1856,16 +1858,17 @@ function scan() {
       nowMs - lastKernelProbeAtMs >= KERNEL_SLEEP_PROBE_INTERVAL_MS) {
     lastKernelProbeAtMs = nowMs;
     const stamp = kernelSleepTimestamps();
-    if (stamp !== null && lastKernelStamp !== undefined &&
-        (lastKernelStamp === null || stamp.sleepMs !== lastKernelStamp.sleepMs || stamp.wakeMs !== lastKernelStamp.wakeMs)) {
+    const prevStamp = powerCache.getKernelStamp();
+    if (stamp !== null && prevStamp !== undefined &&
+        (prevStamp === null || stamp.sleepMs !== prevStamp.sleepMs || stamp.wakeMs !== prevStamp.wakeMs)) {
       sleepSuspected = true;
     }
-    if (stamp !== null) lastKernelStamp = stamp;
+    if (stamp !== null) powerCache.setKernelStamp(stamp);
   }
   if (sleepSuspected) {
-    cachedPowerEvents = undefined;
+    powerCache.invalidate();
     if (!process.env.MONO_POWER_LOG_FILE) {
-      lastKernelStamp = kernelSleepTimestamps() ?? lastKernelStamp;
+      powerCache.setKernelStamp(kernelSleepTimestamps() ?? powerCache.getKernelStamp());
       lastKernelProbeAtMs = nowMs;
     }
   }
@@ -1876,25 +1879,11 @@ function scan() {
       scanPower = powerEvents();
       return scanPower;
     }
-    if (!sleepSuspected && cachedPowerEvents !== undefined && !hasOpenSleep(cachedPowerEvents, nowMs)) {
-      scanPower = cachedPowerEvents;
-      return scanPower;
-    }
-    if (!sleepSuspected && cachedPowerEvents === undefined && Number.isFinite(sinceMs)) {
-      if (lastKernelStamp === undefined) {
-        lastKernelStamp = kernelSleepTimestamps();
-        lastKernelProbeAtMs = nowMs;
-      }
-      if (lastKernelStamp !== null &&
-          lastKernelStamp.wakeMs >= lastKernelStamp.sleepMs &&
-          lastKernelStamp.sleepMs <= sinceMs - KERNEL_SLEEP_MARGIN_MS &&
-          lastKernelStamp.wakeMs <= sinceMs - KERNEL_SLEEP_MARGIN_MS) {
-        return [];
-      }
-    }
-    scanPower = powerEvents({ force: sleepSuspected, sinceMs: null, nowMs, monoMs: nowMono });
-    cachedPowerEvents = scanPower;
-    return scanPower;
+    const events = powerCache.get({ sinceMs, nowMs, monoMs: nowMono, sleepSuspected });
+    // Only memoize a full journal read across the scan; a sinceMs-specific empty kernel shortcut
+    // must not shadow an older sinceMs asked later in the same tick.
+    if (sinceMs === null || events === null || events.length > 0) scanPower = events;
+    return events;
   };
   if (!args.once) atomicJson(path.join(args.root, "watcher.json"), { pid: process.pid, procStart, packVersion, startedAt,
     beatAt: new Date(nowMs).toISOString(), intervalSec: args.intervalSec }, { durable: false });

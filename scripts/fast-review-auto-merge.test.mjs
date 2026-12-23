@@ -1858,3 +1858,92 @@ test('MONO-1119: tryAutoMergeAttempt skips closed and waiting-ci fast without re
     fs.writeFileSync(workersPath, origWorkers);
   }
 });
+
+test('MONO-1119 Astra #2: stopped state for HEAD A is never inherited by HEAD B even if shipFile keeps identical size and mtime', async t => {
+  const env = initRepo(t, 'mono-1119-head-reset-');
+  const issue = 'MONO-1119';
+  const headA = env.commit({ 'a.mjs': 'export const v = 1;\n' }, 'commit A');
+  const headB = env.commit({ 'a.mjs': 'export const v = 2;\n' }, 'commit B');
+  const configFile = path.join(env.repo, '.agents/mono-workflow.config.json');
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  atomicJson(configFile, {
+    schemaVersion: 1,
+    projectName: 'HeadReset Fixture',
+    linearTeam: 'Mono',
+    languages: { linear: 'Russian', repo: 'English' },
+    deploy: { targets: [{ kind: 'pack' }] },
+    qa: { beforeMerge: false },
+  });
+  let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+  const entry = {
+    issue, attempt: 1, stage: 'mono-deliver', worktree: env.repo, config: configFile,
+    evidenceRoot: env.evidenceRoot, spawned_at: new Date(clockMs - 60_000).toISOString(), ...FIXTURE_IDENTITY,
+  };
+  const writePassingReceipt = h => {
+    const rec = {
+      producer: REVIEW_PRODUCER, head: h, base: env.base,
+      review: { outcome: 'clean', round: 1 }, consistency: { passed: true, error: null },
+      verification: { source: 'ci', exitCode: 0 },
+    };
+    atomicJson(path.join(env.evidenceRoot, `${h}.json`), { receipt: rec, checksum: digest(rec) });
+  };
+  writePassingReceipt(headA);
+  writePassingReceipt(headB);
+  atomicJson(path.join(env.root, 'workers.json'), { [issue]: entry });
+  const phaseBase = { issue, attempt: 1, stage: 'mono-deliver', kind: 'phase', ...FIXTURE_IDENTITY };
+  const codeFile = path.join(env.root, 'reports', `${issue}-phase-code.json`);
+  const shipFile = path.join(env.root, 'reports', `${issue}-phase-ship.json`);
+  const writePhases = h => {
+    atomicJson(codeFile, {
+      ...phaseBase, phase: 'code', sequence: 1, status: 'done', head: h, publishedAt: new Date(clockMs - 30_000).toISOString(),
+      capsule: { phase: 'code', head: h, decisions: [], writable_roots: [env.repo] },
+    });
+    const payload = JSON.stringify({
+      ...phaseBase, phase: 'ship', sequence: 2, status: 'green', head: h, publishedAt: new Date(clockMs - 5_000).toISOString(),
+      capsule: { phase: 'ship', head: h, decisions: [], writable_roots: [env.repo] },
+      pr: 889, prReport: { repo: 'darkdepot/mono', number: 889, head: h, checks: { passed: 1, total: 1 }, mergeState: 'CLEAN' },
+    }, null, 2) + '\n';
+    fs.writeFileSync(shipFile, payload);
+  };
+  writePhases(headA);
+
+  // 1. HEAD A hits a terminal stopped error -> recorded in auto-merge.json with shipStamp bound to headA.
+  let deployCalls = 0;
+  const resA = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs,
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; throw new Error('PR has merge conflicts on headA'); },
+  });
+  assert.equal(resA.action, 'stopped');
+  assert.equal(deployCalls, 1);
+
+  // Confirm HEAD A stays cached-stopped while unchanged.
+  const repeatA = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs + 1_000,
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; return { state: 'merged', closed: true }; },
+  });
+  assert.equal(repeatA.action, 'skip');
+  assert.equal(repeatA.reason, 'stopped');
+  assert.equal(deployCalls, 1);
+
+  // 2. Replace shipFile IN-PLACE with HEAD B (exact same byte size and restored mtime/atime!):
+  //    cache MUST invalidate because HEAD changed from A to B, and HEAD B must merge cleanly.
+  const statA = fs.statSync(shipFile);
+  writePhases(headB);
+  assert.equal(fs.statSync(shipFile).size, statA.size, 'headB ship report has identical byte size to headA');
+  fs.utimesSync(shipFile, statA.atime, statA.mtime);
+
+  const resB = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs + 2_000,
+    recordGreenShip: () => {},
+    runDeploy: async (_cmd, req) => {
+      deployCalls += 1;
+      assert.equal(req.head, headB);
+      return { state: 'merged', closed: true, merge: 'f'.repeat(40) };
+    },
+  });
+  assert.equal(resB.action, 'merged', 'new HEAD B must reset stopped cache from HEAD A and merge');
+  assert.equal(deployCalls, 2);
+  assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).head, headB);
+});

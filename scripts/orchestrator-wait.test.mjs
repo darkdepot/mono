@@ -564,3 +564,38 @@ test("MONO-1119: untilEvent avoids post-sleep power() storms and reads appended 
   assert.deepEqual(emitted, []);
   fs.rmSync(waitsLockFile(root), { force: true });
 });
+
+test("MONO-1119 Astra #4: untilEvent detects in-place events.jsonl rewind/rewrite of identical size and reads from start", async t => {
+  const root = makeRoot(t, "mono-1119-rewind-");
+  const file = eventsFile(root);
+  const line1 = JSON.stringify({ seq: 1, at: "2026-12-22T10:00:00.000Z", event: "wait-done", target: "AAA-1", detail: "first" }) + "\n";
+  const line2 = JSON.stringify({ seq: 2, at: "2026-12-22T10:00:01.000Z", event: "wait-done", target: "BBB-2", detail: "after" }) + "\n";
+  assert.equal(Buffer.byteLength(line1), Buffer.byteLength(line2), "rewritten file must have exact same byte size");
+  fs.writeFileSync(file, line1);
+  const origStat = fs.statSync(file);
+
+  const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+  let clock = t0;
+  let polls = 0;
+  const res = await untilEvent({
+    root,
+    since: 1,
+    timeoutSec: 60,
+    pollMs: 1,
+    power: () => [],
+    now: () => {
+      polls += 1;
+      if (polls === 3) {
+        // Rewrite events.jsonl in-place (same inode, exact same byte size, and even restored mtime!).
+        fs.writeFileSync(file, line2);
+        fs.utimesSync(file, origStat.atime, origStat.mtime);
+      }
+      clock += 100;
+      return clock;
+    },
+  });
+  assert.equal(res.reason, "event", "in-place rewind to same size must be detected and read from byte 0");
+  assert.equal(res.events.length, 1);
+  assert.equal(res.events[0].seq, 2);
+  assert.equal(res.events[0].target, "BBB-2");
+});

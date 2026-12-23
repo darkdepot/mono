@@ -578,8 +578,28 @@ const ghJsonAsync = (signal, ...args) => new Promise((resolve, reject) =>
       try { resolve(JSON.parse(stdout.trim() || "null")); } catch (parseError) { reject(parseError); }
     }));
 
+export const CI_EVENT_FAST_POLL_MS = 3_000;
+export const CI_EVENT_FAST_WINDOW_MS = 2 * 60 * 1000;
+export const CI_EVENT_POLL_MS = 30_000;
+export const CI_EVENT_DEFAULT_WAIT_SEC = 60 * 60;
+
+// Fast 3s CI polling for the first 2 awake minutes after push/ready (and for the first
+// 2 workflow-registration retries when no run exists yet), stepping down to 30s afterward.
+export function ciPollIntervalMs({
+  awakeElapsedMs = 0,
+  runRegistered = true,
+  absentRetries = 0,
+  pollMs = undefined,
+} = {}) {
+  if (pollMs !== undefined) return Math.max(1, Number(pollMs) || CI_EVENT_POLL_MS);
+  if (!runRegistered) {
+    return absentRetries < 2 ? CI_EVENT_FAST_POLL_MS : CI_EVENT_POLL_MS;
+  }
+  return awakeElapsedMs < CI_EVENT_FAST_WINDOW_MS ? CI_EVENT_FAST_POLL_MS : CI_EVENT_POLL_MS;
+}
+
 export async function reviewCI(pins, repo, head, base, { platform = process.platform, read,
-  sleep, signal, now = Date.now, power, pollMs = CI_EVENT_POLL_MS,
+  sleep, signal, now = Date.now, power, pollMs = undefined,
   waitSec = pins?.ciVerification?.waitSec ?? CI_EVENT_DEFAULT_WAIT_SEC } = {}) {
   if (!canUseReviewCI(pins, repo, head, base, platform)) return null;
   const fetch = read ?? ((...args) => ghJsonAsync(signal, ...args));
@@ -590,7 +610,6 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
     signal?.addEventListener("abort", done, { once: true });
   }));
   const effectiveWaitMs = Math.max(1, Number(waitSec) || CI_EVENT_DEFAULT_WAIT_SEC) * 1000;
-  const effectivePollMs = Math.max(1, Number(pollMs) || CI_EVENT_POLL_MS);
   const effectivePower = power ?? (now === Date.now ? powerEvents : () => []);
   const startedAt = now();
   const deadline = createAwakeDeadlineChecker({ limitMs: effectiveWaitMs, power: effectivePower });
@@ -617,7 +636,14 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
     const beforeWaitMs = now();
     const check = deadline.check(startedAt, beforeWaitMs);
     if (check.reached || virtualElapsedMs >= effectiveWaitMs) break;
-    const stepMs = Math.min(effectivePollMs, Math.max(1, check.remainingMs));
+    const awakeElapsedMs = Math.max(check.awake.ms, virtualElapsedMs);
+    const intervalMs = ciPollIntervalMs({
+      awakeElapsedMs,
+      runRegistered: Boolean(run),
+      absentRetries: poll,
+      pollMs,
+    });
+    const stepMs = Math.min(intervalMs, Math.max(1, check.remainingMs));
     await wait(stepMs);
     if (signal?.aborted) return null;
     const afterWaitMs = now();
@@ -625,9 +651,6 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
   }
   return { refusal: `validate still pending on ${head}; request again when CI completes` };
 }
-
-export const CI_EVENT_POLL_MS = 30_000;
-export const CI_EVENT_DEFAULT_WAIT_SEC = 60 * 60;
 const VERIFIED_COMMIT_LOG_RE = /Verification passed \(\d+ checks on \d+ machines(, scope docs-only)?, commit ([a-f0-9]{40})\)\./;
 
 const ghTextAsync = (signal, timeoutMs, ...args) => new Promise((resolve, reject) =>
@@ -967,7 +990,7 @@ export async function watchPinnedCiCheck({
   isBaseAncestor,
   verifyCheckTree,
   onEvent,
-  pollMs = CI_EVENT_POLL_MS,
+  pollMs = undefined,
   waitSec = pins?.ciVerification?.waitSec ?? CI_EVENT_DEFAULT_WAIT_SEC,
   now = Date.now,
   power,
@@ -1038,16 +1061,21 @@ export async function watchPinnedCiCheck({
     });
   };
 
+  let sawCheckRun = false;
+  let absentRetries = 0;
   while (true) {
     if (signal?.aborted) {
       return { status: "aborted", check: checkName, head, reason: `CI wait for ${checkName} on ${head} aborted` };
     }
     const stale = await confirmPrHead();
     if (stale) return stale;
+    let pollSawAbsent = false;
     try {
       const runs = await fetchChecks();
       const headRuns = (Array.isArray(runs) ? runs : []).filter(run => run && run.head_sha === head);
       const evaluated = evaluateNamedCheckRuns(headRuns, checkName);
+      if (evaluated.state !== "absent") sawCheckRun = true;
+      else pollSawAbsent = true;
       if (evaluated.state === "completed") {
         const staleAfter = await confirmPrHead();
         if (staleAfter) return staleAfter;
@@ -1100,7 +1128,14 @@ export async function watchPinnedCiCheck({
       emitEvent({ type: "timeout", state: "timeout", reason });
       return { status: "timeout", check: checkName, head, reason };
     }
-    await waitStep(Math.min(Math.max(0, Number(pollMs) || 0), check.remainingMs));
+    const nextPollMs = ciPollIntervalMs({
+      awakeElapsedMs: check.awake.ms,
+      runRegistered: sawCheckRun || !pollSawAbsent,
+      absentRetries,
+      pollMs,
+    });
+    if (!sawCheckRun && pollSawAbsent) absentRetries += 1;
+    await waitStep(Math.min(nextPollMs, check.remainingMs));
   }
 }
 

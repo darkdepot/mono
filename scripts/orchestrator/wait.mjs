@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // MONO-848: orchestrator waits with generous awake-clock deadlines, append-only sequenced events.jsonl,
 // report-end completion markers for in-session agents, wrapped command waits (run), and bounded until.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -170,28 +171,70 @@ function readLastEventSeq(root) {
   return readEvents(root, { since: 0 }).lastSeq;
 }
 
+const EVENTS_HASH_WINDOW_BYTES = 4096;
+
+function hashFileSlice(fd, offset, length) {
+  if (length <= 0) return null;
+  const buf = Buffer.alloc(length);
+  let got = 0;
+  while (got < length) {
+    const n = fs.readSync(fd, buf, got, length - got, offset + got);
+    if (!n) return null;
+    got += n;
+  }
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
 function createIncrementalEventsReader(root, sinceSeq) {
   const file = eventsFile(root);
-  let cursor = { dev: null, ino: null, offset: 0, lastSeq: 0 };
+  const emptyCursor = () => ({
+    dev: null,
+    ino: null,
+    birthtimeNs: null,
+    mtimeNs: null,
+    offset: 0,
+    lastSeq: 0,
+    prefixLen: 0,
+    prefixHash: null,
+    tailOffset: 0,
+    tailLen: 0,
+    tailHash: null,
+  });
+  let cursor = emptyCursor();
   return () => {
-    let stat;
-    try { stat = fs.statSync(file); }
-    catch {
-      cursor = { dev: null, ino: null, offset: 0, lastSeq: 0 };
-      return { lastSeq: 0, events: [] };
-    }
-    if (!stat.isFile()) return { lastSeq: cursor.lastSeq, events: [] };
-    const sameFile = cursor.dev === stat.dev && cursor.ino === stat.ino && stat.size >= cursor.offset;
-    if (sameFile && stat.size === cursor.offset) {
-      return { lastSeq: cursor.lastSeq, events: [] };
-    }
-    if (!sameFile) {
-      cursor = { dev: stat.dev, ino: stat.ino, offset: 0, lastSeq: 0 };
-    }
     let fd;
     try {
       fd = fs.openSync(file, "r");
-      const length = stat.size - cursor.offset;
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile()) return { lastSeq: cursor.lastSeq, events: [] };
+      const size = Number(stat.size);
+      let sameFile = cursor.dev === stat.dev &&
+        cursor.ino === stat.ino &&
+        cursor.birthtimeNs === stat.birthtimeNs &&
+        size >= cursor.offset;
+      if (sameFile && size === cursor.offset && stat.mtimeNs !== cursor.mtimeNs) {
+        sameFile = false;
+      }
+      if (sameFile && cursor.offset > 0) {
+        const prefixOk = cursor.prefixLen === 0 ||
+          hashFileSlice(fd, 0, cursor.prefixLen) === cursor.prefixHash;
+        const tailOk = cursor.tailLen === 0 ||
+          hashFileSlice(fd, cursor.tailOffset, cursor.tailLen) === cursor.tailHash;
+        if (!prefixOk || !tailOk) sameFile = false;
+      }
+      if (sameFile && size === cursor.offset) {
+        return { lastSeq: cursor.lastSeq, events: [] };
+      }
+      if (!sameFile) {
+        cursor = {
+          ...emptyCursor(),
+          dev: stat.dev,
+          ino: stat.ino,
+          birthtimeNs: stat.birthtimeNs,
+          mtimeNs: stat.mtimeNs,
+        };
+      }
+      const length = size - cursor.offset;
       const buf = Buffer.alloc(length);
       let received = 0;
       while (received < length) {
@@ -213,6 +256,12 @@ function createIncrementalEventsReader(root, sinceSeq) {
         }
         cursor.offset += completeBytes;
         cursor.lastSeq = lastSeq;
+        cursor.mtimeNs = stat.mtimeNs;
+        cursor.prefixLen = Math.min(cursor.offset, EVENTS_HASH_WINDOW_BYTES);
+        cursor.prefixHash = hashFileSlice(fd, 0, cursor.prefixLen);
+        cursor.tailLen = cursor.offset > cursor.prefixLen ? Math.min(cursor.offset, EVENTS_HASH_WINDOW_BYTES) : 0;
+        cursor.tailOffset = cursor.tailLen > 0 ? cursor.offset - cursor.tailLen : 0;
+        cursor.tailHash = cursor.tailLen > 0 ? hashFileSlice(fd, cursor.tailOffset, cursor.tailLen) : null;
       }
       if (received > completeBytes) {
         const trailing = parseEventLine(chunk.subarray(completeBytes, received).toString("utf8"));
@@ -222,7 +271,11 @@ function createIncrementalEventsReader(root, sinceSeq) {
         }
       }
       return { lastSeq, events };
-    } catch {
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        cursor = emptyCursor();
+        return { lastSeq: 0, events: [] };
+      }
       return readEvents(root, { since: sinceSeq });
     } finally {
       if (fd !== undefined) {

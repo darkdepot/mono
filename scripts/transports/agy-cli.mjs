@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
@@ -93,7 +94,6 @@ function runStartOffset(entry) {
 
 const currentLogs = new Map();
 const currentLogLimit = 64;
-const BOUNDARY_BYTES = 64;
 
 function reduceConversationEvent(state, event, threadId) {
   if (!event || typeof event !== "object" || Array.isArray(event)) return;
@@ -123,11 +123,20 @@ function reduceConversationEvent(state, event, threadId) {
   }
 }
 
-function readExactSlice(fd, offset, length) {
-  if (length <= 0) return Buffer.alloc(0);
-  const buf = Buffer.alloc(length);
-  const count = fs.readSync(fd, buf, 0, length, offset);
-  return count === length ? buf : null;
+function sha256Range(fd, startOffset, length) {
+  const hash = crypto.createHash("sha256");
+  if (length <= 0) return hash.digest("hex");
+  const buf = Buffer.alloc(Math.min(64 * 1024, length));
+  let offset = startOffset;
+  const end = startOffset + length;
+  while (offset < end) {
+    const toRead = Math.min(buf.length, end - offset);
+    const count = fs.readSync(fd, buf, 0, toRead, offset);
+    if (!count) return null;
+    hash.update(buf.subarray(0, count));
+    offset += count;
+  }
+  return hash.digest("hex");
 }
 
 function scanConversationState(entry) {
@@ -136,31 +145,38 @@ function scanConversationState(entry) {
   let fd;
   try {
     fd = fs.openSync(entry.log, "r");
-    const stat = fs.fstatSync(fd);
-    if (stat.size < startOffset) return null;
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const fileSize = Number(stat.size);
+    if (fileSize < startOffset) return null;
     let state = currentLogs.get(entry.log);
+    const sameIdentity = Boolean(
+      state &&
+      state.dev === stat.dev &&
+      state.ino === stat.ino &&
+      state.startOffset === startOffset &&
+      state.threadId === entry.thread_id,
+    );
     let intact = false;
-    if (state &&
-        state.dev === stat.dev &&
-        state.ino === stat.ino &&
-        state.startOffset === startOffset &&
-        state.threadId === entry.thread_id &&
-        stat.size >= state.offset) {
-      const tailOk = state.tailBoundary.length === 0 ||
-        readExactSlice(fd, state.offset - state.tailBoundary.length, state.tailBoundary.length)?.equals(state.tailBoundary) === true;
-      const headOk = state.headBoundary.length === 0 ||
-        readExactSlice(fd, startOffset, state.headBoundary.length)?.equals(state.headBoundary) === true;
-      intact = tailOk && headOk;
+    if (sameIdentity && fileSize === state.offset &&
+        state.mtimeNs === stat.mtimeNs && state.ctimeNs === stat.ctimeNs) {
+      // Unchanged file (same dev/ino/size/mtimeNs/ctimeNs): zero bytes read.
+      intact = true;
+    } else if (sameIdentity && fileSize > state.offset) {
+      // Append-only tail path: verify the entire consumed prefix hash matches before reading only the tail.
+      const consumedLen = state.offset - startOffset;
+      intact = consumedLen === 0 || sha256Range(fd, startOffset, consumedLen) === state.prefixHash;
     }
     if (!intact) {
       state = {
         dev: stat.dev,
         ino: stat.ino,
+        mtimeNs: stat.mtimeNs,
+        ctimeNs: stat.ctimeNs,
         startOffset,
         threadId: entry.thread_id,
         offset: startOffset,
-        headBoundary: Buffer.alloc(0),
-        tailBoundary: Buffer.alloc(0),
+        hasher: crypto.createHash("sha256"),
+        prefixHash: crypto.createHash("sha256").digest("hex"),
         pending: "",
         decoder: new StringDecoder("utf8"),
         currentConversation: null,
@@ -174,19 +190,15 @@ function scanConversationState(entry) {
     currentLogs.set(entry.log, state);
     while (currentLogs.size > currentLogLimit) currentLogs.delete(currentLogs.keys().next().value);
 
-    if (state.offset < stat.size) {
-      const buffer = Buffer.alloc(Math.min(64 * 1024, stat.size - state.offset));
-      while (state.offset < stat.size) {
-        const toRead = Math.min(buffer.length, stat.size - state.offset);
+    if (state.offset < fileSize) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, fileSize - state.offset));
+      while (state.offset < fileSize) {
+        const toRead = Math.min(buffer.length, fileSize - state.offset);
         const count = fs.readSync(fd, buffer, 0, toRead, state.offset);
         if (!count) break;
         const slice = buffer.subarray(0, count);
-        if (state.headBoundary.length < BOUNDARY_BYTES) {
-          const need = BOUNDARY_BYTES - state.headBoundary.length;
-          state.headBoundary = Buffer.concat([state.headBoundary, Buffer.from(slice.subarray(0, need))]);
-        }
+        state.hasher.update(slice);
         state.offset += count;
-        state.tailBoundary = Buffer.from(Buffer.concat([state.tailBoundary, slice]).subarray(-BOUNDARY_BYTES));
         state.pending += state.decoder.write(slice);
         let newline;
         while ((newline = state.pending.indexOf("\n")) >= 0) {
@@ -197,6 +209,9 @@ function scanConversationState(entry) {
           reduceConversationEvent(state, event, entry.thread_id);
         }
       }
+      state.prefixHash = state.hasher.copy().digest("hex");
+      state.mtimeNs = stat.mtimeNs;
+      state.ctimeNs = stat.ctimeNs;
     }
 
     // If the file ends with a complete JSON event not yet newline-terminated, apply it to a

@@ -1568,8 +1568,10 @@ for that exact head (via a new round request on the same head); without a
 When `ciVerification` is pinned, `collector.mjs` and `gate.mjs` skip any
 sequential pre-collection CI wait or host-run reservation for every repository
 (including CI-fix pushes): `gate.mjs` starts single-pass `code-review`
-immediately in parallel with `watchPinnedCiCheck` (30-second awake-time poll interval,
-`CI_EVENT_POLL_MS`) on the latest GitHub check-run for the requested head
+immediately in parallel with `watchPinnedCiCheck` (3-second poll interval
+for the first 2 awake minutes and first 2 workflow-registration retries, then
+30-second awake-time poll interval, `CI_EVENT_FAST_POLL_MS` / `CI_EVENT_POLL_MS`)
+on the latest GitHub check-run for the requested head
 (`source: "ci"`), logging `ci wait start <sha>` and `ci wait end <sha> <outcome>`
 to the collector log for `measure.mjs`.
 For Mono `scripts/verify.mjs` (`validate`), it verifies exact `head^{tree}` on
