@@ -132,7 +132,7 @@ export function codexRef(place) {
   return refs[0];
 }
 export const CODEX_LIST_TIMEOUT_MS = 300_000;
-function isTimeoutError(error) {
+export function isTimeoutError(error) {
   return error?.code === 'ETIMEDOUT' || (!error?.code && error?.signal === 'SIGTERM');
 }
 function isUnsupportedMarketplaceFlag(error) {
@@ -140,25 +140,45 @@ function isUnsupportedMarketplaceFlag(error) {
   return (error?.status === 1 || error?.status === 2) &&
     /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--marketplace\b/i.test(stderr);
 }
-export function codexEntries(place, env, { marketplace = null } = {}) {
+export function hasCodexMarketplace(place, name) {
+  const root = typeof place === 'string' ? place : place?.place;
+  if (!root || !name) return false;
+  for (const rel of [`plugins/cache/${name}`, `plugins/marketplaces/${name}`, `.tmp/marketplaces/${name}`]) {
+    if (fs.existsSync(path.join(root, rel))) return true;
+  }
+  try {
+    return fs.readFileSync(path.join(root, 'config.toml'), 'utf8').includes(name);
+  } catch (error) {
+    return error.code !== 'ENOENT';
+  }
+}
+export function codexEntriesWithMeta(place, env, { marketplace = null, timeoutMs = CODEX_LIST_TIMEOUT_MS, retries = 1 } = {}) {
   const runList = args => {
-    const options = { env: { ...env, CODEX_HOME: place.place }, timeout: CODEX_LIST_TIMEOUT_MS };
-    try { return run('codex', args, options); }
-    catch (error) {
-      if (!isTimeoutError(error)) throw error;
-      return run('codex', args, options);
+    const options = { env: { ...env, CODEX_HOME: place.place }, timeout: timeoutMs };
+    let attempts = 0;
+    for (;;) {
+      try { return run('codex', args, options); }
+      catch (error) {
+        if (!isTimeoutError(error) || attempts >= retries) throw error;
+        attempts++;
+      }
     }
   };
   const scopedArgs = marketplace ? ['plugin', 'list', '--marketplace', marketplace, '--json'] : ['plugin', 'list', '--json'];
   let output;
+  let scoped = Boolean(marketplace);
   try { output = runList(scopedArgs); }
   catch (error) {
     if (!marketplace || !isUnsupportedMarketplaceFlag(error)) throw error;
+    scoped = false;
     output = runList(['plugin', 'list', '--json']);
   }
   const entries = JSON.parse(output).installed;
   if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');
-  return entries;
+  return { entries, scoped };
+}
+export function codexEntries(place, env, options = {}) {
+  return codexEntriesWithMeta(place, env, options).entries;
 }
 
 export function agyTreeDigest(folder) {
