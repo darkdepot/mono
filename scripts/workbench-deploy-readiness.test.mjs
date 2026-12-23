@@ -171,6 +171,8 @@ function makeFakeWorkbenchEnv(t, prefix = 'mono-t7-wb-') {
   for (const name of ['templates', 'agents']) {
     cloneTree(path.join(REPO_ROOT, name), path.join(repo, name));
   }
+  fs.mkdirSync(path.join(repo, 'skills/qa'), { recursive: true });
+  cloneTree(path.join(REPO_ROOT, 'skills/qa/templates'), path.join(repo, 'skills/qa/templates'));
   fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
   fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
     recursive: true,

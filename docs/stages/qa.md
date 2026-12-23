@@ -7,7 +7,7 @@ tagline: Проверяем продукт независимо
 sources:
   - skills/qa/SKILL.md
   - HANDBOOK.md#qa-перед-вливанием
-  - templates/qa-output.md
+  - skills/qa/templates/qa-output.md
 ---
 
 ## Зачем нужен этап

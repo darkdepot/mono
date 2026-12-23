@@ -101,7 +101,7 @@ const qaHead = 'a'.repeat(40);
 const qaIssue = 'TEST-1';
 const qaChoice = { engine: 'claude', model: other, effort: 'low' };
 const qaAgent = 'mono-fixture-qa';
-const qaSource = fs.readFileSync(path.join(root, 'templates/qa-agent.md'), 'utf8')
+const qaSource = fs.readFileSync(path.join(root, 'skills/qa/templates/qa-agent.md'), 'utf8')
   .replace('{{product}}', 'fixture');
 
 function qaCommands(t) {

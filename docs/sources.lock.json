@@ -113,11 +113,11 @@
       }
     },
     "docs/stages/qa.md": {
-      "version": "0.72.0",
+      "version": "0.82.0",
       "sources": {
-        "HANDBOOK.md#qa-перед-вливанием": "365e884eda60c96916f6c2a59d9b1a1ff974643e3d62f6ee8a0bd7e77377f608",
-        "skills/qa/SKILL.md": "500e0e5aec88c68f326a08c1cd84cf4f9d903d3f93edb5e68c9f9764eb4ed931",
-        "templates/qa-output.md": "2f0614700328b09910a217e3a144ea32196fe1d11003dcf3e204677c28a71880"
+        "HANDBOOK.md#qa-перед-вливанием": "d6ece80735047d211dbafc91674f43f4c456d167b1b591f823758f62ed36681d",
+        "skills/qa/SKILL.md": "700c17d21d5df3be7add9f3acc461ff80a20bcd60736b5950d8df7a00e4a4604",
+        "skills/qa/templates/qa-output.md": "f60c25976fbf3d584901e06b9d1d1b5d82fd624a63435fe5bd29c104b333091d"
       }
     },
     "docs/stages/research.md": {

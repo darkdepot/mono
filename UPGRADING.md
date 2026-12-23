@@ -1665,7 +1665,7 @@ Deploy продолжился с 0.66.0, его проход QA должен б�
 [Выбор транспорта](skills/orchestrate/references/dispatch.md).
 
 В каждом профиле Claude Code, из которого оркестратор запускает QA на Claude,
-соберите определение `mono-<product>-qa` из `templates/qa-agent.md` командой
+соберите определение `mono-<product>-qa` из `skills/qa/templates/qa-agent.md` командой
 `agent-launch.mjs render --host claude-code --role qa` по
 [инструкции запуска](references/qa-claude-launch.md). Сохраните определение в
 `~/.claude/agents/mono-<product>-qa.md` для основного профиля. Для другого

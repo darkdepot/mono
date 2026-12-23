@@ -204,7 +204,7 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
   const options = fixture(t);
   const { productRoot, hookRoot } = options;
   const pack = path.join(productRoot, 'pack');
-  for (const name of ['agents', 'templates', 'scripts', 'VERSION']) {
+  for (const name of ['agents', 'templates', 'skills/qa/templates', 'scripts', 'VERSION']) {
     fs.cpSync(path.join(import.meta.dirname, '..', name), path.join(pack, name), { recursive: true });
   }
   const cli = () => {
@@ -228,7 +228,7 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
   changed(buildWorkbenchRoles({ ...options, hookRoot: path.join(productRoot, 'other') }));
   const moved = fixture(t).productRoot;
   changed(buildWorkbenchRoles({ ...options, productRoot: moved, binding: { ...options.binding, productRoot: moved } }));
-  for (const file of ['VERSION', 'templates/stage-agent.md', 'templates/qa-agent.md',
+  for (const file of ['VERSION', 'templates/stage-agent.md', 'skills/qa/templates/qa-agent.md',
     'templates/stage-helper-hook.mjs', ...kinds.map(kind => 'agents/' + kind + '-scout.md')]) {
     const target = path.join(pack, file);
     const original = fs.readFileSync(target);
