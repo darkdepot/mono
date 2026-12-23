@@ -10,6 +10,8 @@ import { MAC_TESTS, runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
 import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
+import { releaseUpdate as syncReleaseUpdate, triggerReleaseUpdate } from "./linear-sync.mjs";
+import { extractIssueKey } from "./speed-report.mjs";
 
 export const RELEASE_VERIFICATION_CONTEXT = "mono/release-verification";
 export const RELEASE_VERIFICATION_DIR = "landing/release-verification";
@@ -851,6 +853,75 @@ function checkReleaseVersionAtCommit(repo, sha, tag, env) {
   }
 }
 
+export function collectReleaseIssues(repo, commit, tag, env = process.env) {
+  const version = String(tag ?? "").trim().replace(/^v/i, "");
+  const found = [];
+  const add = raw => {
+    const key = extractIssueKey(raw);
+    if (key && !found.includes(key)) found.push(key);
+  };
+  try {
+    const changelog = git(repo, ["show", `${commit}:CHANGELOG.md`], env);
+    if (version) {
+      const lines = changelog.split(/\r?\n/);
+      const heading = `## [${version}]`;
+      const start = lines.findIndex(line => line.replace(/ - \d{4}-\d{2}-\d{2}$/, "") === heading);
+      if (start >= 0) {
+        const end = lines.findIndex((line, index) => index > start && line.startsWith("## "));
+        const section = lines.slice(start + 1, end < 0 ? lines.length : end).join("\n");
+        for (const m of section.matchAll(/^<!-- fragment: ([A-Z][A-Z0-9]*-\d+) sha256:[a-f0-9]{64} -->\r?$/gm)) add(m[1]);
+        for (const m of section.matchAll(/\(([A-Z][A-Z0-9]{0,9}-[1-9][0-9]*)\)/g)) add(m[1]);
+      }
+    }
+  } catch { /* CHANGELOG.md optional for arbitrary products */ }
+  if (found.length === 0) {
+    try {
+      const tags = git(repo, ["tag", "-l", "v*"], env).split(/\r?\n/).filter(Boolean);
+      let prevTag = null;
+      for (const cand of tags) {
+        const cmp = compareSemver(cand, tag);
+        if (cmp === null || cmp >= 0) continue;
+        if (!prevTag || compareSemver(cand, prevTag) > 0) prevTag = cand;
+      }
+      const range = prevTag ? [`${prevTag}..${commit}`] : ["-n", "50", commit];
+      const subjects = git(repo, ["log", "--format=%s", ...range], env);
+      for (const line of subjects.split(/\r?\n/)) add(line);
+    } catch { /* git history fallback best-effort */ }
+  }
+  return found;
+}
+
+export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, pushed = true, background = false, env = process.env, releaseUpdateFn = null } = {}) {
+  if (pushed === false) return { ok: true, skipped: true, reason: "not-pushed" };
+  const version = String(tag ?? "").trim().replace(/^v/i, "");
+  if (!version) return { ok: true, skipped: true, reason: "no-version" };
+  let sha = commit;
+  try { sha = resolveCommit(repo, commit, env); } catch {}
+  const issues = collectReleaseIssues(repo, sha, tag, env);
+  const configPath = path.join(repo, ".agents/mono-workflow.config.json");
+  const resolvedConfig = fs.existsSync(configPath) ? configPath : null;
+  const resolvedRepo = parseGithubRepo(repo, { env, githubRepo });
+  if (background && !releaseUpdateFn) {
+    const launched = triggerReleaseUpdate({
+      version,
+      issues,
+      root,
+      configPath: resolvedConfig,
+      repo: resolvedRepo,
+      env,
+    });
+    return { ok: true, background: true, ...launched };
+  }
+  return (releaseUpdateFn ?? syncReleaseUpdate)({
+    version,
+    issues,
+    root,
+    configPath: resolvedConfig,
+    repo: resolvedRepo,
+    env,
+  });
+}
+
 export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRepo, context = RELEASE_VERIFICATION_CONTEXT, push = true, gh = defaultGh, env = process.env }) {
   if (!path.isAbsolute(root ?? "")) throw new Error("absolute --root required");
   if (!path.isAbsolute(repo ?? "")) throw new Error("absolute --repo required");
@@ -942,6 +1013,21 @@ if (isMain(import.meta.url)) {
     } else if (command === "publish") {
       if (!options.tag) throw new Error("publish requires --tag v<VERSION>");
       const result = publishPackRelease(options);
+      if (result.ok && result.pushed === true) {
+        try {
+          await syncPackReleaseToLinear({
+            root: options.root,
+            repo: options.repo,
+            tag: options.tag,
+            commit: result.commit,
+            githubRepo: options.githubRepo,
+            pushed: result.pushed,
+            background: true,
+          });
+        } catch (error) {
+          console.error(`linear-sync: warning: releaseUpdate(${options.tag}) failed: ${error?.message ?? error}`);
+        }
+      }
       console.log(JSON.stringify(result));
     } else if (command === "check-status") {
       if (!options.tag) throw new Error("check-status requires --tag v<VERSION>");

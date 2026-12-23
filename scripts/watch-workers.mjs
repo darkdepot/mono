@@ -81,6 +81,14 @@ import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
 import { maybeTriggerWatcherHousekeep } from "./housekeep.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
+import {
+  DEFAULT_RECONCILE_INTERVAL_SEC,
+  isReconcileDue,
+  isReconcileLockHeld,
+  linearSyncConfigured,
+  readReconcileState,
+  triggerReconcile,
+} from "./linear-sync.mjs";
 
 const DEFAULT_STALL_SEC = 120;
 const MIN_STALL_SEC = 90;
@@ -131,6 +139,7 @@ function usage(exitCode = 2) {
   console.error("  --config <file>     Product delivery config; validate ackWaitSec against the effective threshold");
   console.error("  --repo <owner/repo> GitHub repo to monitor for late merged-PR bot remarks (repeatable)");
   console.error(`  --late-remark-interval-sec <n> Awake interval for late merged-PR bot remark checks (default ${DEFAULT_LATE_REMARK_INTERVAL_SEC})`);
+  console.error(`  --reconcile-interval-sec <n> Awake interval for daily Linear reconcile without a model (default ${DEFAULT_RECONCILE_INTERVAL_SEC})`);
   console.error(`  --repeat-sec <n>    Do not repeat the same event more often than this (default ${DEFAULT_REPEAT_SEC})`);
   console.error(`  --interval-sec <n>  Scan interval in seconds (default ${DEFAULT_INTERVAL_SEC})`);
   console.error(`  --idle-sec <n>      Emit idle after no active workers for this long (default ${DEFAULT_IDLE_SEC})`);
@@ -166,6 +175,7 @@ function parseArgs(argv) {
     config: null,
     repos: [],
     lateRemarkIntervalSec: DEFAULT_LATE_REMARK_INTERVAL_SEC,
+    reconcileIntervalSec: DEFAULT_RECONCILE_INTERVAL_SEC,
     repeatSec: DEFAULT_REPEAT_SEC,
     repeatExplicit: false,
     intervalSec: DEFAULT_INTERVAL_SEC,
@@ -192,6 +202,8 @@ function parseArgs(argv) {
       args.repos.push(repo);
     } else if (arg === "--late-remark-interval-sec") {
       args.lateRemarkIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
+    } else if (arg === "--reconcile-interval-sec") {
+      args.reconcileIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--repeat-sec") {
       args.repeatSec = parsePositiveInt(arg, argv[(index += 1)]);
       args.repeatExplicit = true;
@@ -244,6 +256,7 @@ const configuredGithubRepo = args.config ? resolveConfigGithubRepo(args.config) 
 const configuredRepos = [...args.repos, ...(configuredGithubRepo ? [configuredGithubRepo] : [])];
 const emittedLateRemarks = new Set();
 let lateRemarkScanInFlight = false;
+let linearReconcileInFlight = false;
 const emittedAt = new Map();
 const wakeReportedFailed = new Set();
 try {
@@ -1604,6 +1617,38 @@ function checkLateRemarks(nowMs, getPower) {
   });
 }
 
+// MONO-1118: Daily Linear reconcile without a model on awake-time cadence.
+// Runs in a detached background child with an on-disk lock so watch-workers never blocks on network or gh.
+function checkLinearReconcile(nowMs, getPower) {
+  if (args.once || linearReconcileInFlight) return;
+  const syncCfg = linearSyncConfigured();
+  if (!syncCfg.configured) return;
+  const state = readReconcileState(args.root);
+  if (!isReconcileDue(state, nowMs, args.reconcileIntervalSec, getPower)) return;
+  if (isReconcileLockHeld(args.root, { nowMs })) return;
+  const launched = triggerReconcile({
+    root: args.root,
+    repos: configuredRepos,
+    configPath: args.config ? path.resolve(expandHome(args.config)) : null,
+  });
+  if (!launched?.spawned) return;
+  linearReconcileInFlight = true;
+  const child = launched.child;
+  if (child && typeof child.once === "function") {
+    const finish = () => {
+      linearReconcileInFlight = false;
+      const nextState = readReconcileState(args.root);
+      if (nextState?.lastSummary) {
+        console.error(`watch-workers: ${nextState.lastSummary}`);
+      }
+    };
+    child.once("exit", finish);
+    child.once("error", () => { linearReconcileInFlight = false; });
+  } else {
+    linearReconcileInFlight = false;
+  }
+}
+
 function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {
   if (!registrySnapshot.valid || Object.keys(registrySnapshot.entries).length !== 0) return;
   const idleSinceMs = Math.max(registrySnapshot.mtimeMs ?? 0, lastEventAtMs ?? 0);
@@ -1838,6 +1883,7 @@ function scan() {
       });
     } catch (error) { warnOnce(`housekeep: ${error.message}`); }
   }
+  try { checkLinearReconcile(nowMs, getPower); } catch (error) { warnOnce(`linear-reconcile check: ${error.message}`); }
   if (!args.once && oneShotNeedsRescan && !immediateScanScheduled) {
     immediateScanScheduled = true;
     setImmediate(() => { immediateScanScheduled = false; scan(); });

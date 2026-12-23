@@ -67,6 +67,7 @@ export const PROTECTED_TOP_DIRS = new Set([
   "workbench-cache",
   "decisions",
   "releases",
+  "linear-sync",
   TRASH_DIR_NAME,
 ]);
 

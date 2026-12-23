@@ -19,6 +19,8 @@ import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } f
 import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   greptileAuthor, urgentBotReplies, threadEvidence, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+import { triggerIssueInReview } from './linear-sync.mjs';
+import { extractIssueKey } from './speed-report.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -489,7 +491,7 @@ export async function remarkContext(request, repo, number) {
       carried.add(item);
   }
   const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !carried.has(item) && !reviewedFix(item, request.prRemarks ?? []));
-  return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks, carried };
+  return { request, proof, repo, number, base: receipt.base, live, snapshot, pr: found.pr ?? null, policy, remarks, carried };
 }
 
 function manualVerdict(file, request, base, live) {
@@ -589,6 +591,18 @@ async function main(argv) {
     return;
   }
   if (command === 'ready') {
+    const resolveReadyIssueKey = ({ issue = null, request = null, pr = null, snapshot = null } = {}) => {
+      const fromPins = request?.pins?.file
+        ? path.basename(path.dirname(request.pins.file)).replace(/-a[1-9]\d*$/, '')
+        : null;
+      return issue
+        ?? request?.issue
+        ?? fromPins
+        ?? extractIssueKey(pr?.head?.ref)
+        ?? extractIssueKey(pr?.title)
+        ?? extractIssueKey(snapshot?.headRefName)
+        ?? extractIssueKey(snapshot?.title);
+    };
     const runAutoMergeIfRequested = async ({
       worktree = args.worktree ?? null,
       baseRef = args['base-ref'] ?? null,
@@ -641,7 +655,19 @@ async function main(argv) {
       requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
       const readyState = ciPin ? checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check }) : null;
       withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
-      const attemptIssue = args.issue ?? request.issue ?? (request.pins?.file ? path.basename(path.dirname(request.pins.file)).replace(/-a[1-9]\d*$/, '') : null);
+      const attemptIssue = resolveReadyIssueKey({
+        issue: args.issue,
+        request,
+        pr: context.pr,
+        snapshot: context.snapshot,
+      });
+      if (attemptIssue) {
+        try {
+          triggerIssueInReview({ issueKey: attemptIssue, root: request.root ?? null, repo: args.repo });
+        } catch (error) {
+          console.error(`linear-sync: warning: issueInReview(${attemptIssue}) failed: ${error?.message ?? error}`);
+        }
+      }
       const autoMerge = await runAutoMergeIfRequested({
         worktree: request.worktree,
         baseRef: request.baseRef,
@@ -663,7 +689,19 @@ async function main(argv) {
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     const readyState = checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
     leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
-    const autoMerge = await runAutoMergeIfRequested();
+    const readyIssue = resolveReadyIssueKey({
+      issue: args.issue,
+      pr: found.pr,
+      snapshot: found.snapshot,
+    });
+    if (readyIssue) {
+      try {
+        triggerIssueInReview({ issueKey: readyIssue, root: args.root ? path.resolve(args.root) : null, configPath: args.config ? path.resolve(args.config) : null, repo: args.repo });
+      } catch (error) {
+        console.error(`linear-sync: warning: issueInReview(${readyIssue}) failed: ${error?.message ?? error}`);
+      }
+    }
+    const autoMerge = await runAutoMergeIfRequested({ issue: readyIssue });
     console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
     if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
     return;
