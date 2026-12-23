@@ -840,6 +840,11 @@ export async function runDeploy(command, request, clock = {}) {
             need(!lateRefusal, lateRefusal);
           }
           if (afkWebTargets.some(target => !browserApprovalFresh(target.browserReady))) return browserWait;
+          if (request.afk) {
+            let halted = false;
+            try { halted = readJson(path.join(request.root, 'control.json'))?.halt === true; } catch {}
+            need(!halted, 'control.halt is true; merge skipped');
+          }
           // Only a merge that passed the last checks reserves the deploy run and rollback target.
           bindRepairs();
           persist(); // Immutable pre-merge rollback target is read back before gh writes.

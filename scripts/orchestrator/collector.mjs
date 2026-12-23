@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
+import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 import { aliveFile } from "../remark-check.mjs";
@@ -87,7 +87,7 @@ const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attemp
 const logPath = ({ root, issue, attempt }) => path.join(root, "reports", `${issue}-collector-a${attempt}.log`);
 const noted = new Map();
 const hostCheckpoints = new WeakMap();
-function log(options, text) { fs.appendFileSync(logPath(options), `${new Date().toISOString()} ${text}\n`); }
+function log(options, text) { fs.appendFileSync(logPath(options), `${new Date().toISOString()} ${redactSecrets(text)}\n`); }
 // Repeated attention for the same subject is logged once per collector process.
 function attention(options, subject, text) {
   if (noted.get(subject) === text) return;
@@ -230,7 +230,33 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
     throw new GateAlive(`gate registration unverified; retry refused: ${error.message}`);
   }
   let output = "";
-  for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { output = (output + data).slice(-64 * 1024); fs.appendFileSync(logPath(options), data); });
+  const streamPending = new Map();
+  const flushStream = (stream, final = false) => {
+    const buffered = streamPending.get(stream) ?? "";
+    if (!buffered) return;
+    if (final) {
+      streamPending.set(stream, "");
+      const safe = redactSecrets(buffered);
+      output = (output + safe).slice(-64 * 1024);
+      fs.appendFileSync(logPath(options), safe);
+      return;
+    }
+    const nl = buffered.lastIndexOf("\n");
+    if (nl < 0) return;
+    const ready = buffered.slice(0, nl + 1);
+    streamPending.set(stream, buffered.slice(nl + 1));
+    const safe = redactSecrets(ready);
+    output = (output + safe).slice(-64 * 1024);
+    fs.appendFileSync(logPath(options), safe);
+  };
+  for (const stream of [child.stdout, child.stderr]) {
+    streamPending.set(stream, "");
+    stream.on("data", data => {
+      streamPending.set(stream, (streamPending.get(stream) ?? "") + String(data));
+      flushStream(stream, false);
+    });
+    stream.on("end", () => flushStream(stream, true));
+  }
   // Wait for the leader to exit, not for its pipes to close: a descendant may hold them open.
   const closed = new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
   let stuck = false, ceiling;
@@ -248,6 +274,7 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   try { dead = lockTreeDead(gate); } catch {} // Force teardown if telemetry is unavailable.
   if (!dead) await stopGate(gate);
   if (!drained) await settle(2000);
+  for (const stream of [child.stdout, child.stderr]) flushStream(stream, true);
   child.stdout.destroy(); child.stderr.destroy();
   for (const lock of locks) if (fs.existsSync(lock)) {
     const holder = readJson(lock);

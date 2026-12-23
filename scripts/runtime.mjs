@@ -1792,6 +1792,78 @@ export function resolveModelRoutes(worktree, base, role, { legacyReviewer = fals
       ? resolveWorkerRole(name, config, workerTransport, routeOptions) : resolveRole(name, config, routeOptions)])) };
 }
 
+const EXPLICIT_SECRET_ENV = new Set([
+  'GH_TOKEN', 'GITHUB_TOKEN',
+  'OPENAI_API_KEY', 'CODEX_API_KEY',
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+  'LINEAR_API_KEY', 'KIMI_API_KEY', 'GEMINI_API_KEY', 'XAI_API_KEY', 'MINIMAX_API_KEY',
+  'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+  'NPM_TOKEN', 'NODE_AUTH_TOKEN',
+]);
+const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|ACCESS_KEY|SECRET_ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|SESSION_TOKEN|OAUTH_TOKEN|REFRESH_TOKEN|TOKEN|PAT|CREDENTIALS|SECRET)$/u;
+
+function collectEnvSecrets(env = process.env, route = null) {
+  const source = env ?? process.env;
+  const explicit = new Set(EXPLICIT_SECRET_ENV);
+  if (typeof route?.credentialEnv === 'string' && route.credentialEnv) explicit.add(route.credentialEnv);
+  if (typeof route?.provider?.credentialEnv === 'string' && route.provider.credentialEnv) explicit.add(route.provider.credentialEnv);
+  const secrets = [];
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value !== 'string' || !value) continue;
+    if (explicit.has(key)) {
+      if (value.length >= 4) secrets.push(value);
+    } else if (SECRET_ENV_PATTERN.test(key) && value.length >= 6 && !/^(?:true|false|null|none|undefined|\d+)$/i.test(value)) {
+      secrets.push(value);
+    }
+  }
+  const codexHome = source?.CODEX_HOME || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  try {
+    const auth = JSON.parse(fs.readFileSync(path.join(codexHome, 'auth.json'), 'utf8'));
+    for (const candidate of [auth?.OPENAI_API_KEY, auth?.tokens?.access_token, auth?.tokens?.refresh_token, auth?.tokens?.id_token]) {
+      if (typeof candidate === 'string' && candidate.length >= 4) secrets.push(candidate);
+    }
+  } catch {}
+  return secrets;
+}
+
+export function redactEnvSecrets(text, env = process.env, route = null) {
+  let out = String(text ?? '');
+  if (!out) return out;
+  const forms = [...new Set(collectEnvSecrets(env, route).flatMap(secret => [
+    secret,
+    JSON.stringify(secret).slice(1, -1),
+    Buffer.from(secret).toString('base64'),
+    encodeURIComponent(secret),
+  ]))].filter(value => value.length >= 4).sort((a, b) => b.length - a.length);
+  for (const value of forms) out = out.split(value).join('[REDACTED]');
+  return out;
+}
+
+const LOG_SECRET_PATTERNS = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, '$1[REDACTED]@'],
+  [/\b((?:set-)?cookie\s*[:=]\s*)([^\r\n)]*)/gi, (_, prefix, rest) => prefix + rest.replace(/=\s*("[^"]*"|[^;\s)]*)/g, '=[REDACTED]')],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]'],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]'],
+  [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, '[REDACTED]'],
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
+  [/\blin_api_[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.?[A-Za-z0-9_-]*/g, '[REDACTED]'],
+  [/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
+  [/\b((?:[A-Za-z_-]*(?:api[_-]?key|token|secret|passw(?:or)?d|authorization|credential|session)[A-Za-z_-]*)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s;,&)]+)/gi, '$1[REDACTED]'],
+];
+
+// Mask both live environment/auth secrets and well-known token shapes before writing findings or logs.
+export function redactSecrets(text, env = process.env, route = null) {
+  let out = redactEnvSecrets(text, env, route);
+  if (!out) return out;
+  for (const [pattern, replacement] of LOG_SECRET_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
 if (isMain(import.meta.url)) {
   try {
     const args = flags(process.argv.slice(2));

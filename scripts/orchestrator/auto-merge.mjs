@@ -2,12 +2,14 @@
 // MONO-1101: automatic merge right after APPROVE / confirmed green Ship + green CI.
 // Runs on the host inside collector.mjs (eliminating idle waits for orchestrator pickup
 // and watch-workers.mjs) and as a direct CLI for any approved GitHub PR.
-// Zero new gates, generous timeouts, respects control.halt and all hard lines.
+// Zero new gates, generous timeouts, respects control.halt, exact approved head, QA,
+// unresolved review threads, and all hard lines. Never enables GitHub native --auto.
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { atomicJson, isMain, readJson, shipBotChecks } from '../runtime.mjs';
-import { deliveryConfig, readGateConfig } from '../settings.mjs';
+import { execFileSync } from 'node:child_process';
+import { atomicJson, isMain, readJson, shipBotChecks, stateRoot } from '../runtime.mjs';
+import { CONFIG_FILE, deliveryConfig, readBaseConfig, readGateConfig } from '../settings.mjs';
 import {
   ShipPending,
   evaluateShip,
@@ -17,6 +19,8 @@ import {
   requiredShipChecks,
   shipPolicyAtBase,
 } from '../gate.mjs';
+import { protectedInput, workerGrants } from '../decision-storage.mjs';
+import { qaDeliveryState, testerMode } from '../qa-gate.mjs';
 import { recordGreenShip } from '../late-pr-remarks.mjs';
 import { gh, ghJson } from '../pr-publications.mjs';
 import { requestFromAttempt, runDeploy } from '../deploy.mjs';
@@ -78,19 +82,162 @@ function canAutoCloseRun(root, head) {
   }
 }
 
-function hasPendingChecksWithoutFailure(snapshot, head, policy = {}) {
+// Require an active APPROVED review on the exact current PR head (commit_id === head)
+// and zero outstanding CHANGES_REQUESTED decisions.
+export function approvedReviewHead(snapshot, head) {
+  if (!Array.isArray(snapshot?.reviews)) {
+    return { ok: false, approvedHead: null, reason: 'PR review evidence unavailable' };
+  }
+  const decisions = new Map();
+  for (const review of [...snapshot.reviews].sort((a, b) =>
+    (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
+    const login = review.user?.login;
+    if (!login) continue;
+    decisions.set(login, {
+      state: review.state,
+      commitId: review.commit_id ?? review.commit?.oid ?? null,
+    });
+  }
+  for (const [reviewer, decision] of decisions) {
+    if (decision.state === 'CHANGES_REQUESTED') {
+      return { ok: false, approvedHead: null, reason: `outstanding changes requested by ${reviewer}` };
+    }
+  }
+  const approvals = [...decisions.values()].filter(decision => decision.state === 'APPROVED');
+  if (!approvals.length) {
+    return { ok: false, approvedHead: null, reason: `no approving review for head ${head}` };
+  }
+  const matching = approvals.find(decision => SHA40.test(decision.commitId ?? '') && decision.commitId === head);
+  if (!matching) {
+    const seen = [...new Set(approvals.map(decision => decision.commitId || 'unknown'))].join(', ');
+    return {
+      ok: false,
+      approvedHead: null,
+      reason: `approval is stale: approved commit ${seen} does not match current head ${head}`,
+    };
+  }
+  return { ok: true, approvedHead: matching.commitId, reason: null };
+}
+
+function unresolvedReviewThread(snapshot) {
+  if (!Array.isArray(snapshot?.threads)) {
+    return { ok: false, reason: 'review thread evidence unavailable' };
+  }
+  const open = snapshot.threads.find(thread => thread?.isResolved !== true);
+  if (open) {
+    return { ok: false, reason: `unresolved review thread ${open.id ?? 'unknown'}` };
+  }
+  return { ok: true, reason: null };
+}
+
+function loadProductConfig({ config = null, configPath = null, worktree = null, head = null, baseRef = null }) {
+  if (config && typeof config === 'object') return config;
+  if (configPath) return readGateConfig(configPath);
+  if (worktree) {
+    const worktreeConfig = path.join(worktree, CONFIG_FILE);
+    if (fs.existsSync(worktreeConfig)) return readGateConfig(worktreeConfig);
+    if (baseRef && SHA40.test(head ?? '')) {
+      try {
+        const base = execFileSync('git', ['merge-base', head, baseRef], { cwd: worktree, encoding: 'utf8' }).trim();
+        if (SHA40.test(base)) return readBaseConfig(worktree, base, CONFIG_FILE, null);
+      } catch {}
+    }
+  }
+  return null;
+}
+
+// When QA is configured for the product (qa.beforeMerge !== false with a recipe, or an
+// explicit failed gate record on this head), require a passed QA result for the exact head.
+export function verifyQaForAutoMerge(
+  { config = null, configPath = null, worktree = null, head, baseRef = null, root = null, issue = null, shipCertificate = null },
+  io = {},
+) {
+  let productConfig;
+  try {
+    productConfig = loadProductConfig({ config, configPath, worktree, head, baseRef });
+  } catch (error) {
+    return { ok: false, blocked: true, state: 'failed', reason: `QA: unreadable product config: ${error.message}` };
+  }
+  if (!productConfig) return { ok: true, state: 'not-configured', reason: null };
+
+  const effectiveRoot = root ?? (() => { try { return stateRoot(productConfig); } catch { return null; } })();
+  if (effectiveRoot && issue) {
+    const gatePath = path.join(effectiveRoot, 'qa', issue, head, 'gate.json');
+    if (fs.existsSync(gatePath)) {
+      try {
+        const gate = readJson(gatePath);
+        if (gate?.head === head && gate.state === 'failed') {
+          return { ok: false, blocked: true, state: 'failed', reason: gate.reason || `QA failed on head ${head}` };
+        }
+      } catch (error) {
+        return { ok: false, blocked: true, state: 'failed', reason: `QA: unreadable gate.json: ${error.message}` };
+      }
+    }
+  }
+
+  let mode;
+  try {
+    mode = testerMode(productConfig, { root: effectiveRoot, issue, head });
+  } catch (error) {
+    return { ok: false, blocked: true, state: 'failed', reason: `QA: invalid config: ${error.message}` };
+  }
+  if (mode !== 'gate') return { ok: true, state: 'not-connected', reason: null };
+
+  if (!effectiveRoot || !issue) {
+    return {
+      ok: false,
+      blocked: true,
+      state: 'missing',
+      reason: `QA is configured for this product; passed QA result for exact head ${head} requires --root and --issue`,
+    };
+  }
+  const qa = (io.qaDeliveryState ?? qaDeliveryState)({
+    root: effectiveRoot,
+    config: productConfig,
+    issue,
+    head,
+    ...(shipCertificate ? { shipCertificate } : {}),
+  });
+  if (qa.state === 'passed' || qa.state === 'not-connected') {
+    return { ok: true, state: qa.state, reason: null };
+  }
+  if (qa.state === 'waiting') {
+    return { ok: false, waiting: true, state: 'waiting', reason: qa.reason || `QA waiting on head ${head}` };
+  }
+  return { ok: false, blocked: true, state: 'failed', reason: qa.reason || `QA failed on head ${head}` };
+}
+
+function resolveJudgment({ judgment = null, judgmentFile = null, head, root = null, grants = null }) {
+  if (judgment && typeof judgment === 'object') return judgment;
+  if (typeof judgmentFile === 'string' && judgmentFile.trim()) {
+    const shipGrants = [
+      ...(Array.isArray(grants) ? grants : []),
+      ...(root ? workerGrants(root) : []),
+    ];
+    return readJson(shipGrants.length ? protectedInput(judgmentFile, 'judgmentFile', shipGrants) : judgmentFile);
+  }
+  return { head };
+}
+
+function hasPendingChecksWithoutFailure(snapshot, head, policy = {}, { requireApproval = false } = {}) {
   if (!snapshot || snapshot.head !== head || snapshot.state !== 'OPEN') return false;
   if (snapshot.mergeable === 'CONFLICTING' || ['DIRTY', 'BEHIND', 'DRAFT', 'HAS_HOOKS'].includes(snapshot.mergeStateStatus)) {
     return false;
   }
-  const decisions = new Map();
-  for (const review of [...(snapshot.reviews ?? [])].sort((a, b) =>
-    (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
-    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
-    if (review.user?.login) decisions.set(review.user.login, review.state);
-  }
-  for (const decision of decisions.values()) {
-    if (decision === 'CHANGES_REQUESTED') return false;
+  if (!unresolvedReviewThread(snapshot).ok) return false;
+  if (requireApproval) {
+    if (!approvedReviewHead(snapshot, head).ok) return false;
+  } else {
+    const decisions = new Map();
+    for (const review of [...(snapshot.reviews ?? [])].sort((a, b) =>
+      (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
+      if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
+      if (review.user?.login) decisions.set(review.user.login, review.state);
+    }
+    for (const decision of decisions.values()) {
+      if (decision === 'CHANGES_REQUESTED') return false;
+    }
   }
   const onHead = latestChecksForHead(snapshot.checks ?? [], head);
   const required = requiredShipChecks(snapshot, policy);
@@ -126,6 +273,7 @@ function shipReportExists(root, entry) {
 
 // Host-side automatic merge for a managed attempt (called by collector.mjs on every loop tick).
 // Fast no-op when Ship is not green, control.halt is true, or delivery.autoMerge is false.
+// Never uses GitHub native --auto: collector polls and re-checks halt, head, QA and threads right before merging.
 export async function tryAutoMergeAttempt(options, io = {}) {
   const { root, issue, attempt } = options;
   const now = io.now ?? Date.now;
@@ -197,6 +345,9 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     return { action: 'skip', reason: `green-ship-record-failed: ${error.message}` };
   }
 
+  // Re-check control.halt right before invoking deploy merge.
+  if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
+
   const binding = shipBinding(
     { issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo },
     request.repo,
@@ -259,6 +410,9 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     return { action: 'stopped', reason };
   } catch (error) {
     const message = String(error?.message ?? error);
+    if (/control\.halt is true/i.test(message)) {
+      return { action: 'skip', reason: 'halted' };
+    }
     if (/another deploy run is open|operation locked|waiting-remarks|final PR remarks read failed/i.test(message)) {
       saveState({ status: 'waiting-queue', reason: message, nextAt: nowMs + pollQueueMs });
       return { action: 'wait', reason: 'waiting-queue', detail: message };
@@ -282,21 +436,31 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   }
 }
 
-// Direct auto-merge for any approved + green GitHub PR (standalone, Workbench, or `ship-pr.mjs ready --auto-merge`).
-// Never bypasses branch protection, red CI, CHANGES_REQUESTED, or control.halt.
+// Direct auto-merge for an approved + green GitHub PR (standalone, Workbench, or `ship-pr.mjs ready --auto-merge`).
+// Never uses GitHub native --auto; always requires:
+//  - control.halt !== true (re-checked right before merge)
+//  - active APPROVED review whose commit_id === head (passed as --match-head-commit)
+//  - zero unresolved review threads + real non-null judgment passed to evaluateShip
+//  - passed QA result for the exact head when QA is configured for the product
 export async function autoMergePr(
   {
     repo,
     pr,
     head,
     root = null,
+    issue = null,
     worktree = null,
     baseRef = null,
+    config = null,
+    configPath = null,
+    judgment = null,
+    judgmentFile = null,
+    grants = null,
+    shipCertificate = null,
     policy = {},
     wait = false,
     waitSec = AUTO_MERGE_DEFAULT_WAIT_SEC,
     pollMs = AUTO_MERGE_POLL_CI_MS,
-    allowGithubAuto = true,
   },
   io = {},
 ) {
@@ -305,27 +469,15 @@ export async function autoMergePr(
   }
   const now = io.now ?? Date.now;
   const sleep = io.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
-  const readSnapshot = io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks: effectivePolicy.botChecks }));
-  const execGh = io.gh ?? gh;
-  const execGhJson = io.ghJson ?? ghJson;
   const trusted = worktree && baseRef ? shipPolicyAtBase(worktree, head, baseRef) : {};
   const effectivePolicy = { ...trusted, ...policy };
   if (trusted.effectiveGreptileMode) effectivePolicy.shipBotMode = trusted.effectiveGreptileMode;
+  const readSnapshot = io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks: effectivePolicy.botChecks }));
+  const execGh = io.gh ?? gh;
+  const execGhJson = io.ghJson ?? ghJson;
 
   const startedMs = now();
   const deadlineMs = startedMs + Math.max(1, Number(waitSec) || AUTO_MERGE_DEFAULT_WAIT_SEC) * 1000;
-  let repoAllowsAutoMerge = null;
-
-  const checkRepoAutoMerge = () => {
-    if (!allowGithubAuto) return false;
-    if (repoAllowsAutoMerge !== null) return repoAllowsAutoMerge;
-    try {
-      repoAllowsAutoMerge = execGhJson('api', `repos/${repo}`)?.allow_auto_merge === true;
-    } catch {
-      repoAllowsAutoMerge = false;
-    }
-    return repoAllowsAutoMerge;
-  };
 
   while (true) {
     if (isControlHalted(root)) {
@@ -351,33 +503,77 @@ export async function autoMergePr(
       return { merged: false, blocked: true, head: snapshot.head, reason: `PR head moved: expected ${head}, found ${snapshot.head}` };
     }
 
+    // 1. Require active APPROVED review on the exact current head (never merge an unapproved later push).
+    const approval = approvedReviewHead(snapshot, head);
+    if (!approval.ok) {
+      return { merged: false, blocked: true, head, reason: approval.reason };
+    }
+
+    // 2. Require zero unresolved review threads on the head.
+    const threadsCheck = unresolvedReviewThread(snapshot);
+    if (!threadsCheck.ok) {
+      return { merged: false, blocked: true, head, reason: threadsCheck.reason };
+    }
+
+    // 3. Always read and pass a real judgment (never null) into evaluateShip.
+    let resolvedJudgment;
+    try {
+      resolvedJudgment = resolveJudgment({ judgment, judgmentFile, head, root, grants });
+    } catch (error) {
+      return { merged: false, blocked: true, head, reason: `judgment unreadable: ${error.message}` };
+    }
+
     let pendingReason = null;
     try {
-      evaluateShip(snapshot, null, effectivePolicy);
+      evaluateShip(snapshot, resolvedJudgment, effectivePolicy);
     } catch (error) {
       if (error instanceof ShipPending) {
         pendingReason = error.message;
-      } else if (hasPendingChecksWithoutFailure(snapshot, head, effectivePolicy)) {
+      } else if (hasPendingChecksWithoutFailure(snapshot, head, effectivePolicy, { requireApproval: true })) {
         pendingReason = error.message;
       } else {
         return { merged: false, blocked: true, head, reason: error.message };
       }
     }
 
+    // 4. Require passed QA for the exact head whenever QA is configured for the product.
+    const qaCheck = verifyQaForAutoMerge(
+      { config, configPath, worktree, head, baseRef, root, issue, shipCertificate },
+      io,
+    );
+    if (!qaCheck.ok) {
+      if (qaCheck.waiting) {
+        pendingReason ??= qaCheck.reason;
+      } else {
+        return { merged: false, blocked: true, qa: qaCheck.state, head, reason: qaCheck.reason };
+      }
+    }
+
     if (!pendingReason) {
-      execGh('pr', 'merge', String(pr), '--repo', repo, '--squash', '--match-head-commit', head);
+      // Re-check control.halt, head === approvedHead, threads, and QA right before calling gh pr merge.
+      if (isControlHalted(root)) {
+        return { merged: false, halted: true, head, reason: 'control.halt is true; auto-merge skipped' };
+      }
+      const finalQa = verifyQaForAutoMerge(
+        { config, configPath, worktree, head: approval.approvedHead, baseRef, root, issue, shipCertificate },
+        io,
+      );
+      if (!finalQa.ok) {
+        return { merged: false, blocked: !finalQa.waiting, pending: Boolean(finalQa.waiting), qa: finalQa.state, head, reason: finalQa.reason };
+      }
+      const finalThreads = unresolvedReviewThread(snapshot);
+      if (!finalThreads.ok || snapshot.head !== approval.approvedHead) {
+        return { merged: false, blocked: true, head, reason: finalThreads.reason ?? `approved head ${approval.approvedHead} !== ${snapshot.head}` };
+      }
+      execGh('pr', 'merge', String(pr), '--repo', repo, '--squash', '--match-head-commit', approval.approvedHead);
       let mergeCommitSha = null;
       try {
         mergeCommitSha = execGhJson('api', `repos/${repo}/pulls/${pr}`)?.merge_commit_sha ?? null;
       } catch {}
-      return { merged: true, head, ...(mergeCommitSha ? { mergeCommitSha } : {}) };
+      return { merged: true, head: approval.approvedHead, ...(mergeCommitSha ? { mergeCommitSha } : {}) };
     }
 
-    if (checkRepoAutoMerge()) {
-      execGh('pr', 'merge', String(pr), '--repo', repo, '--auto', '--squash', '--match-head-commit', head);
-      return { merged: false, autoMergeEnabled: true, head, reason: pendingReason };
-    }
-
+    // Never enable GitHub native --auto: caller/collector polls and re-checks control.halt, head, QA, and threads.
     if (!wait || now() >= deadlineMs) {
       return { merged: false, pending: true, head, reason: pendingReason };
     }
@@ -387,8 +583,8 @@ export async function autoMergePr(
 
 const USAGE = `Usage:
   auto-merge.mjs attempt --root DIR --issue KEY --attempt N [--config FILE] [--repo OWNER/REPO]
-  auto-merge.mjs pr --repo OWNER/REPO --pr N --head SHA [--root DIR] [--worktree DIR --base-ref REF] [--wait] [--wait-sec N] [--poll-sec N] [--no-github-auto]
-Automatically merges an approved/green PR as soon as required checks and hard lines pass.`;
+  auto-merge.mjs pr --repo OWNER/REPO --pr N --head SHA [--root DIR] [--issue KEY] [--worktree DIR --base-ref REF] [--config FILE] [--judgment FILE] [--wait] [--wait-sec N] [--poll-sec N]
+Automatically merges an approved/green PR as soon as required checks, QA, and hard lines pass (never uses GitHub --auto).`;
 
 if (isMain(import.meta.url)) {
   const [command, ...rest] = process.argv.slice(2);
@@ -411,19 +607,21 @@ if (isMain(import.meta.url)) {
       return;
     }
     if (command === 'pr') {
-      const args = commandFlags(rest, ['wait', 'no-github-auto']);
-      allowedFlags(args, ['repo', 'pr', 'head', 'root', 'worktree', 'base-ref', 'wait', 'wait-sec', 'poll-sec', 'no-github-auto']);
+      const args = commandFlags(rest, ['wait']);
+      allowedFlags(args, ['repo', 'pr', 'head', 'root', 'issue', 'worktree', 'base-ref', 'config', 'judgment', 'wait', 'wait-sec', 'poll-sec']);
       const result = await autoMergePr({
         repo: args.repo,
         pr: Number(args.pr),
         head: args.head,
         root: args.root ? path.resolve(args.root) : null,
+        issue: args.issue ?? null,
         worktree: args.worktree ? path.resolve(args.worktree) : null,
         baseRef: args['base-ref'] ?? null,
+        configPath: args.config ? path.resolve(args.config) : null,
+        judgmentFile: args.judgment ? path.resolve(args.judgment) : null,
         wait: Boolean(args.wait),
         waitSec: args['wait-sec'] ? Number(args['wait-sec']) : AUTO_MERGE_DEFAULT_WAIT_SEC,
         pollMs: args['poll-sec'] ? Number(args['poll-sec']) * 1000 : AUTO_MERGE_POLL_CI_MS,
-        allowGithubAuto: !args['no-github-auto'],
       });
       console.log(JSON.stringify(result));
       if (result.blocked || result.halted) process.exitCode = 1;

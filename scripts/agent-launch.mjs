@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
@@ -495,51 +495,8 @@ const conclusionInstructions = [
   'В conclusion запиши вывод, возражения и их основания. Если проверку завершить нельзя, укажи причину и verdict block.',
 ].join('\n') + '\n\n';
 
-const EXPLICIT_SECRET_ENV = new Set([
-  'GH_TOKEN', 'GITHUB_TOKEN',
-  'OPENAI_API_KEY', 'CODEX_API_KEY',
-  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
-  'LINEAR_API_KEY', 'KIMI_API_KEY', 'GEMINI_API_KEY', 'XAI_API_KEY', 'MINIMAX_API_KEY',
-  'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
-  'NPM_TOKEN', 'NODE_AUTH_TOKEN',
-]);
-const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|ACCESS_KEY|SECRET_ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|SESSION_TOKEN|OAUTH_TOKEN|REFRESH_TOKEN|TOKEN|PAT|CREDENTIALS|SECRET)$/u;
-
-function secretValues(env = process.env, route = null) {
-  const source = env ?? process.env;
-  const explicit = new Set(EXPLICIT_SECRET_ENV);
-  if (typeof route?.credentialEnv === 'string' && route.credentialEnv) explicit.add(route.credentialEnv);
-  if (typeof route?.provider?.credentialEnv === 'string' && route.provider.credentialEnv) explicit.add(route.provider.credentialEnv);
-  const secrets = [];
-  for (const [key, value] of Object.entries(source)) {
-    if (typeof value !== 'string' || !value) continue;
-    if (explicit.has(key)) {
-      if (value.length >= 4) secrets.push(value);
-    } else if (SECRET_ENV_PATTERN.test(key) && value.length >= 6 && !/^(?:true|false|null|none|undefined|\d+)$/i.test(value)) {
-      secrets.push(value);
-    }
-  }
-  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-  try {
-    const auth = JSON.parse(fs.readFileSync(path.join(codexHome, 'auth.json'), 'utf8'));
-    for (const candidate of [auth?.OPENAI_API_KEY, auth?.tokens?.access_token, auth?.tokens?.refresh_token, auth?.tokens?.id_token]) {
-      if (typeof candidate === 'string' && candidate.length >= 4) secrets.push(candidate);
-    }
-  } catch {}
-  return secrets;
-}
-
 function redactJournal(text, env = process.env, route = null) {
-  let out = String(text ?? '');
-  if (!out) return out;
-  const forms = [...new Set(secretValues(env, route).flatMap(secret => [
-    secret,
-    JSON.stringify(secret).slice(1, -1),
-    Buffer.from(secret).toString('base64'),
-    encodeURIComponent(secret),
-  ]))].filter(value => value.length >= 4).sort((a, b) => b.length - a.length);
-  for (const value of forms) out = out.split(value).join('[REDACTED]');
-  return out;
+  return redactEnvSecrets(text, env, route);
 }
 
 function hostCodexEnvironment(temp) {

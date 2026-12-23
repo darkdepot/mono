@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, redactSecrets, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
@@ -191,10 +191,10 @@ export function verifyModelPins(request, base) {
 export { ROUND_LIMIT, RECHECK_ROUND };
 export { roundLimit };
 const ACCEPTED = ['clean', 'clean-with-successors'];
-const findingLine = finding => `${finding.weight} ${finding.file}:${finding.line} ${finding.title}`;
+const findingLine = finding => `${finding.weight} ${finding.file}:${finding.line} ${redactSecrets(finding.title)}`;
 // The worker fixes from this line alone: it may not be able to read the receipt.
 const clip = (text, limit) => { const flat = String(text ?? '').replace(/\s+/g, ' ').trim(); return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat; };
-const openLine = finding => `${findingLine(finding)} (when: ${clip(finding.trigger, 200) || 'n/a'}; why: ${clip(finding.reason, 300) || 'n/a'})`;
+const openLine = finding => redactSecrets(`${findingLine(finding)} (when: ${clip(redactSecrets(finding.trigger), 200) || 'n/a'}; why: ${clip(redactSecrets(finding.reason), 300) || 'n/a'})`);
 const leftover = record => (record?.findings ?? []).filter(finding => !['closed', 'rejected'].includes(finding.status));
 // MONO-491: the reviewer may report one defect twice (two keys, different class wording); the checker names one common
 // cause and fix with mergeKey. Open findings it merged in one batch (same key on the same checked head) count once;
@@ -2391,14 +2391,14 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       if (parallelReview?.status === 'fulfilled' && parallelReview.value?.record?.outcome && parallelReview.value.record.outcome !== 'not-reviewed') {
         const { costs: _c, host: _h, cause: _ca, ...stageRecord } = parallelReview.value.record;
         preservedRecord = stageRecord;
-        const defects = openDefects(stageRecord).map(openLine);
+        const defects = openDefects(stageRecord).map(finding => redactSecrets(openLine(finding)));
         if (defects.length) {
           const shown = [];
           for (const line of defects) {
             if (shown.join('; ').length + line.length > 30_000) break;
             shown.push(line);
           }
-          reason = `${reason}; review findings on ${head.slice(0, 8)} (${defects.length} open — fix with CI in one turn): ${shown.join('; ')}`;
+          reason = redactSecrets(`${reason}; review findings on ${head.slice(0, 8)} (${defects.length} open — fix with CI in one turn): ${shown.join('; ')}`);
         }
       }
       review = { ...refuse(reason), ...(preservedRecord ? { record: preservedRecord } : {}) };
@@ -2834,12 +2834,14 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
     decisions.set(review.user.login, review.state);
   }
   for (const [reviewer, decision] of decisions) requireThat(decision !== "CHANGES_REQUESTED", `outstanding changes requested by ${reviewer}`);
+  requireThat(Array.isArray(s.threads), "review thread/reply evidence missing");
+  for (const thread of s.threads) {
+    requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
+  }
   if (judgment) {
     const byNode = new Map(s.inlineComments?.map(comment => [comment.node_id, comment]));
     if (Array.isArray(judgment.closures)) {
-      requireThat(Array.isArray(s.threads), "review thread/reply evidence missing");
       for (const thread of s.threads) {
-        requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
         if (verifiedBotFix) for (const { id, comment, head: origin, at } of urgentBotReplies(thread, byNode)) {
           requireThat(verifiedBotFix(id, comment.body, at, origin), `urgent Greptile thread ${thread.id} needs a reviewed fix`);
         }

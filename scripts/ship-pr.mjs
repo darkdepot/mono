@@ -396,8 +396,8 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   remarks --repo R --pr N [--preflight REQUEST] [--out FILE]                                                open remarks on the head (bot, CI, owner) as JSON
   body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: the Git top level)
   check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            record structured PR remark dispositions (no LLM remark-check pass)
-  ready   --repo R --pr N --head SHA [--preflight REQUEST] [--state-file S] [--auto-merge] [--wait]      leave draft: latest HEAD checks green, no open owner/CI blockers (--auto-merge merges on green)
-  auto-merge --repo R --pr N --head SHA [--root DIR] [--worktree W --base-ref REF] [--wait] [--wait-sec N] [--poll-sec N] [--no-github-auto]  squash-merge immediately on green/approved, arm GitHub --auto if allowed, or wait until green
+  ready   --repo R --pr N --head SHA [--preflight REQUEST] [--state-file S] [--auto-merge] [--wait] [--root DIR] [--issue KEY] [--worktree W] [--base-ref REF] [--config FILE] [--judgment FILE]  leave draft: latest HEAD checks green, no open owner/CI blockers (--auto-merge merges on approved green head + QA)
+  auto-merge --repo R --pr N --head SHA [--root DIR] [--issue KEY] [--worktree W --base-ref REF] [--config FILE] [--judgment FILE] [--wait] [--wait-sec N] [--poll-sec N]  squash-merge on approved green head + QA (polls when --wait; never enables GitHub --auto)
   report  --repo R --pr N [--issue KEY] [--head SHA]                                                       build Ship report directly from the PR
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
   decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual leader decision
@@ -534,7 +534,7 @@ export function matchesThreadReply(reply, row) {
 }
 
 async function main(argv) {
-  const [command, ...rest] = argv, args = commandFlags(rest, ['auto-merge', 'wait', 'no-github-auto']);
+  const [command, ...rest] = argv, args = commandFlags(rest, ['auto-merge', 'wait']);
   if (!command || command === '--help') { console.log(usage); return; }
   const snapshotFor = (request = null) => readRemarks(args.repo, Number(args.pr), request);
   if (command === 'open') return console.log(JSON.stringify(openDraft({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch,
@@ -589,20 +589,32 @@ async function main(argv) {
     return;
   }
   if (command === 'ready') {
-    const runAutoMergeIfRequested = async ({ worktree = args.worktree ?? null, baseRef = args['base-ref'] ?? null, root = args.root ?? null } = {}) => {
+    const runAutoMergeIfRequested = async ({
+      worktree = args.worktree ?? null,
+      baseRef = args['base-ref'] ?? null,
+      root = args.root ?? null,
+      issue = args.issue ?? null,
+      configPath = args.config ?? null,
+      judgmentFile = args.judgment ?? null,
+      grants = null,
+    } = {}) => {
       if (!args['auto-merge']) return null;
       const { autoMergePr } = await import('./orchestrator/auto-merge.mjs');
+      const resolvedWorktree = worktree ? path.resolve(worktree) : productRoot(null);
       return autoMergePr({
         repo: args.repo,
         pr: Number(args.pr),
         head: args.head,
         root: root ? path.resolve(root) : null,
-        worktree: worktree ? path.resolve(worktree) : null,
+        issue,
+        worktree: resolvedWorktree,
         baseRef,
+        configPath: configPath ? path.resolve(configPath) : null,
+        judgmentFile: judgmentFile ? path.resolve(judgmentFile) : null,
+        grants,
         wait: Boolean(args.wait),
         ...(args['wait-sec'] ? { waitSec: Number(args['wait-sec']) } : {}),
         ...(args['poll-sec'] ? { pollMs: Number(args['poll-sec']) * 1000 } : {}),
-        allowGithubAuto: !args['no-github-auto'],
       });
     };
     if (args.preflight) {
@@ -621,8 +633,17 @@ async function main(argv) {
       requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
       const readyState = ciPin ? checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check }) : null;
       withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
-      const autoMerge = await runAutoMergeIfRequested({ worktree: request.worktree, baseRef: request.baseRef, root: request.root });
-      return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
+      const attemptIssue = args.issue ?? request.issue ?? (request.pins?.file ? path.basename(path.dirname(request.pins.file)).replace(/-a[1-9]\d*$/, '') : null);
+      const autoMerge = await runAutoMergeIfRequested({
+        worktree: request.worktree,
+        baseRef: request.baseRef,
+        root: request.root,
+        issue: attemptIssue,
+        grants: request.workerWritableRoots ?? null,
+      });
+      console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
+      if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
+      return;
     }
     const found = await snapshotFor(null);
     requireThat(found.snapshot.head === args.head, `PR head moved: ${found.snapshot.head}`);
@@ -632,7 +653,9 @@ async function main(argv) {
     const readyState = checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
     leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
     const autoMerge = await runAutoMergeIfRequested();
-    return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
+    console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
+    if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
+    return;
   }
   if (command === 'auto-merge') {
     const { autoMergePr } = await import('./orchestrator/auto-merge.mjs');
@@ -641,12 +664,14 @@ async function main(argv) {
       pr: Number(args.pr),
       head: args.head,
       root: args.root ? path.resolve(args.root) : null,
-      worktree: args.worktree ? path.resolve(args.worktree) : null,
+      issue: args.issue ?? null,
+      worktree: args.worktree ? path.resolve(args.worktree) : productRoot(null),
       baseRef: args['base-ref'] ?? null,
+      configPath: args.config ? path.resolve(args.config) : null,
+      judgmentFile: args.judgment ? path.resolve(args.judgment) : null,
       wait: Boolean(args.wait),
       ...(args['wait-sec'] ? { waitSec: Number(args['wait-sec']) } : {}),
       ...(args['poll-sec'] ? { pollMs: Number(args['poll-sec']) * 1000 } : {}),
-      allowGithubAuto: !args['no-github-auto'],
     });
     console.log(JSON.stringify(result));
     if (result.blocked || result.halted) process.exitCode = 1;
