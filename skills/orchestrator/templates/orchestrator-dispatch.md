@@ -53,7 +53,7 @@
 <!-- screen-check:end -->
 ## Запрос сбора
 
-Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` и увеличивай номер сбора при повторе. В каталоге задания исполнителю открыты только `snapshot/design.json`, `snapshot/design/*.{png,json}` и `snapshot/predecessors/*`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с пустым стандартным вводом и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready`.
+Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` (и в `workerVerification.head`, если оно в шаблоне) и увеличивай номер сбора при повторе. В каталоге задания исполнителю открыты только `snapshot/design.json`, `snapshot/design/*.{png,json}` и `snapshot/predecessors/*`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с пустым стандартным вводом и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready` (он же проверяет Ship и возвращает `prReport`).
 
 ```json
 {{collection_request}}

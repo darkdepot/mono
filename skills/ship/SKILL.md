@@ -32,9 +32,7 @@ description: >-
 
 1. Сверь diff, целевую проверку, пройденную квитанцию ревью и статус PR на `HEAD`; передай `--preflight` (лимит: 2 строгих круга + 1 перепроверка правок, остаток уходит в одну задачу Triage).
 2. При необходимости обнови описание PR (`scripts/ship-pr.mjs body`).
-3. Выведи PR из черновика: `scripts/ship-pr.mjs ready --repo <R> --pr <N> --head <SHA>` (без ожидания Greptile и повторного опроса проверок); переведи задачу в In Review.
-4. Проверь PR и защиту ветки одним проходом `gate.mjs ship` (без отдельного `mono:review` `pre-ship` и ожидания ботов).
-5. Построй итог из фактов PR (`scripts/ship-pr.mjs report --repo <R> --pr <N> --issue <KEY>`) без ручного сертификата.
+3. Одним вызовом выведи PR из черновика, проверь защиту ветки и получи готовый `prReport`: `scripts/ship-pr.mjs ready --repo <R> --pr <N> --head <SHA>` (при `ship: "pending"` повтори после завершения проверок; отдельные `gate.mjs ship`, `ship-pr.mjs report` и ручной сертификат не нужны); переведи задачу в In Review.
 
 ## Результат
 

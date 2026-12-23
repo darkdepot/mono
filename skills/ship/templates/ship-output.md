@@ -1,6 +1,6 @@
 # Итог Ship
 
-Отчёт строится прямо из PR (`scripts/ship-pr.mjs report --repo <R> --pr <N> --issue <KEY>`) без ручного сертификата и повторной записи в Linear:
+Готовый `prReport` возвращает `scripts/ship-pr.mjs ready --repo <R> --pr <N> --head <SHA>` (без ручного сертификата и повторной записи в Linear):
 
 ```text
 <1-2 строки: что сделано и статус PR>

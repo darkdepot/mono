@@ -813,7 +813,7 @@ test('MONO-484 review: an early pass on a head that never got green Ship carries
   f.state.tasks[f.issue].head = f.prevHead; f.saveState();
   for (const shipCertificate of [undefined, f.ship(f.head)]) {
     const result = qaDeliveryState({ ...f.input, head: f.prevHead, shipCertificate });
-    assert.equal(result.state, 'failed'); assert.match(result.reason, /ship certificate|Head SHA|head/i);
+    assert.equal(result.state, 'failed'); assert.match(result.reason, /ship (?:report|certificate)|Head SHA|head/i);
   }
   // Even with A's ship certificate, A's own verdict is failed.
   // MONO-503: with B on disk, A also reads as a pass without a recheck block, refused before its verdict.

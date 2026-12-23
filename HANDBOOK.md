@@ -72,11 +72,11 @@ See [collection recovery](skills/orchestrator/references/delivery.md#барье�
 
 ## Один владелец этапа и короткий пакет
 
-Для ясной идеи одна сессия оркестратора может сама написать короткое решение и задачи реализации с целью, зависимостями, ожидаемым результатом и критериями в Linear, без отдельных агентов на каждый этап и жёсткого маршрута Idea → Research → Discovery → Tech → Handoff. Дополнительный навык (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) открывается только при реальном пробеле в фактах, продуктовом выборе, макете или сложной архитектуре.
+После обсуждения и утверждения идеи у оркестратора проект всегда идёт в одной отдельной сессии проекта: для ясной идеи она сама собирает короткий пакет (короткое решение и задачи реализации с целью, зависимостями, результатом и критериями) без лишних этапов и жёсткого маршрута Idea -> Research -> Discovery -> Tech -> Handoff, открывая дополнительный навык (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) только при реальном пробеле.
 
 Когда запускается отдельный этап, он сам пишет и читает обратно свои записи Linear. В implementation, круге ревью доставки и ship исполнитель сам пишет и читает обратно отчёты, комментарии и статусы своей задачи через Linear MCP. Записи оркестратора в задаче доставки описаны в [Барьеры записей и коллектор](skills/orchestrator/references/delivery.md#барьеры-записей-и-коллектор).
 
-Делегирование: в последней записи идеи вне заборов строка «Ведёт оркестратор: владелец принёс идею оркестратору <дата>.» или слова владельца «веди сам» в комментарии проекта со строкой «Решение владельца: …». Без обоих проект ведёт владелец (`by=owner`). В делегированном проекте оркестратор сам утверждает и даёт старт с причиной (`by=orchestrator`). Узкий режим «веди до Handoff» (PC-019) оставляет старт работ владельцу (`by=owner`). Явный стоп владельца, первые эталоны дизайна и новые правила вкуса всегда остаются за владельцем; его слово открывает любое решение заново.
+Кто ведёт проект: одна человеческая строка в комментарии согласия на идею вне блока для агента («Ведёт оркестратор.» с `consent=start` или «Ведёт владелец.» с `consent=defer`; без строки в старом проекте ведёт оркестратор). При «Ведёт оркестратор.» сессия проекта идёт без повторных согласий до старта (`by=idea`, либо `by=orchestrator` с причиной); при «Ведёт владелец.» разговаривает с ним напрямую и ждёт старта `by=owner`. Последнее слово владельца («веди сам» с `mono-idea: resume` или «дальше я сам» с `mono-idea: defer`) меняет режим в той же сессии; явный стоп, эталоны первого продукта и новые правила вкуса всегда остаются за владельцем.
 Слова наперёд (`references/owner-dialog.md`, PC-016): владелец, утверждая PRD при
 `design=not-needed`, макет или страницу техлида, прямо говорит готовить дальше,
 проверять и передавать в работу. Этап пишет в заборе своего утверждения строку
@@ -118,7 +118,7 @@ Handoff идёт дальше с одной строкой причины про
 У нативного Agent модель и усилие подтверждает его транскрипт. Стартовая проба
 через `claude -p` явно передаёт усилие, сверяет модель по `init` и читает
 усилие из записи той же сессии.
-Это разделение ролей, не изоляция. Делегированные этапы в Codex не запускаются.
+Это разделение ролей, не изоляция. Вне Workbench сессия проекта открывается средствами хоста или готовым заданием владельцу.
 В Workbench не копируйте разговор и не давайте ссылку на локальный файл. В других средах разговор дописывается
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
@@ -181,7 +181,7 @@ Handoff идёт дальше с одной строкой причины про
 закрытия выкладки идут в две зоны: первая строка говорит, что случилось и нужно ли
 что-то от владельца, ниже разделы для людей, последним свёрнутый блок с `phase_result=`,
 `head=`, `worktree=` и командами (`human-friendly-output.md`, «Machine Blocks In Linear Comments»).
-Отчёт Ship собирается из фактов PR через `ship-pr.mjs report` без ручного сертификата;
+Отчёт Ship (`prReport`) возвращают `ship-pr.mjs ready` и `gate.mjs ship` без ручного сертификата;
 проверка прежних сертификатов Ship в старых записях сохраняет обратную совместимость.
 Сертификат QA не меняется.
 Перед публикацией писатель сам перечитывает текст и пересказывает по-деловому
@@ -207,9 +207,9 @@ PRD и Tech Spec записываются по версии исправленн
 Ответ относится к заданному вопросу: согласие со стартом начинает следующий
 этап только если о старте спросили или владелец сам прямо попросил. «Да, но позже»
 утверждает без старта; «да» на уточнение ничего не утверждает. Research документ
-не утверждает, только получает старт Discovery. Design утверждает макет в своей
-сессии, следующий этап предлагает родитель. Handoff записывает старт показанного
-пакета. Передача оркестратору требует прямых слов владельца.
+не утверждает. Design идёт в той же сессии проекта и после записи переходит
+к следующему этапу по `next=`. Handoff записывает старт показанного
+пакета. Смена ведущего («веди сам» / «дальше я сам») требует прямых слов владельца.
 
 После согласия молча свежее чтение, запись, обратное чтение, команды проверки,
 закрытие задачи и проверка этапа; затем одна строка о результате. Посторонняя
@@ -364,26 +364,14 @@ Discovery.
 от условно читаемых справок [Paper](skills/design/references/paper.md),
 [Wonder](skills/design/references/wonder.md) и [Figma](skills/design/references/figma.md). PRD меняет Discovery одним касанием с утверждением макета.
 
-После записи PRD с `design=needed next=design` свежая сессия дизайнера получает
-задание с PRD, исследованием и памятью. В делегированном проекте эти этапы идут агентами оркестратора;
-он выбирает направление по эталонам и вкусу, этап пишет `by=orchestrator`
-с причиной (вердикт противовеса, только если он запускался по запросу).
-Нет памяти продукта — один вопрос «на кого равняться» с предложенными эталонами;
-только этот проект ждёт, остальные идут. Итог Handoff показывает решение
-дизайнера рядом с решением техлида. Idea остаётся у владельца; старт работы следует правилу одного согласия выше.
-
-В сессии дизайна макет показан картинкой в чате (вопрос владельцу нужен только для эталонов первого продукта, нового правила вкуса или невыводимого продуктового выбора; иначе запись `by=idea` и показ для сведения). После записи, обратного чтения и проверки дизайнер
-закрывает задачу и пишет строку закрытия. В проекте владельца Claude Code он
-пишет `.claude/session-views/design-<ключ проекта>-round-<n>.done` с «Дизайн
-закончил», итогом и ссылкой; путь исключён из Git через `.git/info/exclude`,
-если ещё не игнорируется. Родитель ставит фоновое ожидание именно этой отметки
-при открытии дизайна и молчит. После пробуждения читает отметку, сверяет
-`mono-design` и показывает краткий итог для сведения, сразу переходя по `next=`.
-Обсуждение идёт у родителя, правка макета новым кругом дизайна. Папка PNG не
-сигнал; межсессионные сообщения не используются. В Codex владелец возвращается
-сам, родитель проверяет запись на первом сообщении. В делегированном проекте
-конец хода агента возвращает результат оркестратору, отметки нет. Дизайн не
-запускает Tech Evaluation или Handoff и не спрашивает о старте следующего этапа.
+После записи PRD с `design=needed next=design` этап Design и всё после него идут
+в той же сессии проекта (помощников сессия может звать, но владельца никуда не
+отправляет). При «Ведёт оркестратор.» макет идёт по согласию на идею (`by=idea`)
+и показывается картинкой для сведения; владельцу выносятся только эталоны первого
+продукта (нет памяти продукта), новые правила вкуса и невыводимый продуктовый выбор.
+При «Ведёт владелец.» макет ждёт его слова (`by=owner`). После обратного чтения
+записи и закрытия задачи этапа сессия проекта сразу переходит к следующему этапу
+по `next=` (`mono:tech-evaluation` или `mono:handoff`).
 
 У каждой части рабочий файл и песочница в `design.parts`. Design читает их
 из эффективных настроек с учётом файла выборов. При первом запуске он создаёт
@@ -1096,7 +1084,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 
 | Gate | What it proves |
 | --- | --- |
-| Package review and approval | Pre-write `mono:review` (artifact quality and readiness modes) and Second Voice are opt-in at every risk and task count (no mandatory repeat rounds to write); when run, hard-capped at 2 rounds (`scripts/orchestrator/rounds.mjs`, new text version does not reset count; after round 2 lead decides and records reason/disagreement); short packages may be written directly in one orchestrator context. Implementation needs start authorization |
+| Package review and approval | Pre-write `mono:review` (artifact quality and readiness modes) and Second Voice are opt-in at every risk and task count (no mandatory repeat rounds to write); when run, hard-capped at 2 rounds (`scripts/orchestrator/rounds.mjs`, new text version does not reset count; after round 2 lead decides and records reason/disagreement); short packages are assembled directly in the project's own session. Implementation needs start authorization |
 | Pack identity / `gate.mjs start` | Installed pack is compatible under [the versioning rule](references/install.md#compatibility); branch, base and clean worktree match the start request |
 | Start handshake / delivery check | The worker checked snapshot, approvals, resolved findings and context seam; the orchestrator applied/read back lifecycle changes; the updated package is ready for code |
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
@@ -1134,10 +1122,9 @@ the latest `HEAD` checks once (`checkReadyChecks`) without polling loops, and
 never waits for Greptile or holds a per-PR lock across network calls. Optional
 bot checks (including `Greptile Review` and Greptile app security checks) never
 block Ready or Ship unless GitHub branch protection requires them; any bot
-remarks already on the PR remain visible in `ship-pr.mjs remarks` and
-`ship-pr.mjs report`. The Ship report is built directly from the PR
-(`ship-pr.mjs report` / `shipReportFromPr`) without a manual certificate or
-second Linear write.
+remarks already on the PR remain visible in `ship-pr.mjs remarks`. `ship-pr.mjs ready`
+returns `ship` (`green | pending | fail`) and `prReport` (`shipReportFromPr`, also
+returned by `gate.mjs ship`) without a manual certificate or second Linear write.
 Urgent Greptile fixes go to the checker even on the fast path. Mandatory CI and owner
 remarks still block. Keep bot checks outside branch-required CI. See
 [Решения по Greptile](skills/orchestrator/references/delivery.md#решения-по-greptile).
@@ -2582,7 +2569,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-12.** Name the theme Project in an issue-only Issue and send its shipment update there, so a projectless result still has a visible home — [Тематический проект](references/issue-only-lane.md#тематический-проект).
 - **K-13.** Assign new agent-created Project leads and Issue assignees to the acting owner while preserving existing assignments, so created work reaches the owner's lists — [Правила артефактов Linear](references/artifact-rules.md#правила-артефактов-linear).
 - **K-14.** Treat project updates as informational closeout results whose absence or failure cannot block delivery or change its verdict, so reporting cannot stop shipment — [Правила артефактов Linear](references/artifact-rules.md#правила-артефактов-linear).
-- **K-15.** Clarify unclear ideas with the owner before delivery; for a clear idea, one orchestrator session may write a short decision and execution Issues directly without separate stage agents, opening extra skills only on a gap — [Порядок и статусы](references/lifecycle.md#порядок-и-статусы).
+- **K-15.** Clarify and sharpen ideas with the owner before approval, then run each project in its own session (short package when clear, extra stages only on a gap) with the owner choosing who leads — [Порядок и статусы](references/lifecycle.md#порядок-и-статусы).
 - **K-16.** Keep package slicing goal-based with clear dependencies, expected outcome and criteria; pre-write package review (`mono:review handoff`) is opt-in at every risk and task count with no mandatory repeat round to write — [Ревью пакета до записи](skills/orchestrator/references/stages.md#ревью-пакета-до-записи).
 - **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Встречная проверка и второе мнение](skills/orchestrator/references/stages.md#встречная-проверка-и-второе-мнение).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Полномочия и решения](skills/orchestrator/references/orchestration.md#полномочия-и-решения).
@@ -2679,7 +2666,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:ship](skills/ship/SKILL.md) | Accepted pre-ship drift, PR, docs, feedback and green Ship report |
 | [mono:qa](skills/qa/SKILL.md) | Независимая проверка готовой задачи или всего проекта на хосте: ожидания до действий, доказательства, баги и сертификат; заданная версия без права вливания |
 | [mono:deploy](skills/deploy/SKILL.md) | Охраняемое слияние, доказательство версии, проверка на проде, откат/возврат и честный итог |
-| [mono:orchestrator](skills/orchestrator/SKILL.md) | Управляющая сессия продукта: короткие пакеты или нужные этапы, запуск исполнителей, ожидания со сроком (`wait.mjs`), решения и выкладка |
+| [mono:orchestrator](skills/orchestrator/SKILL.md) | Управляющая сессия продукта: обсуждение идей и запуск сессий проектов, исполнителей, ожиданий со сроком (`wait.mjs`), решений и выкладки |
 
 ## Documentation Map
 

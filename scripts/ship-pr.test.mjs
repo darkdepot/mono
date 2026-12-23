@@ -9,8 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
-import { evaluateShip } from './gate.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, evaluateReadyShip, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
+import { evaluateShip, shipGateResult } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications, publishGreptileCall } from './greptile-ship.mjs';
@@ -669,4 +669,95 @@ test('MONO-1112: DNS failure on Greptile call POST clears pending and lets retry
     await assert.rejects(h.call(), /Greptile call awaiting read-back/, `retry must block without read-back (${stderr})`);
     assert.equal(h.getPostAttempts(), 1, 'second call must not POST while pending awaits read-back');
   }
+});
+
+test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGES_REQUESTED and null rollup, guards ready_for_review and preflight base', async () => {
+  const baseOid = '9'.repeat(40);
+  const movedHead = '8'.repeat(40);
+  const movedBaseOid = '7'.repeat(40);
+  const greenCheck = { __typename: 'CheckRun', name: 'validate/validate', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:01:00Z', checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } }, head };
+  const queuedReadyCheck = { __typename: 'CheckRun', name: 'deploy-preview', status: 'QUEUED', conclusion: null, startedAt: '2026-12-23T10:02:00Z', completedAt: null, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } }, head };
+  const baseSnap = (overrides = {}) => ({
+    head, headRefOid: head, headRefName: 'sasha/MONO-1125', title: 'MONO-1125 test', state: 'OPEN', isDraft: false,
+    mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRefName: 'main', baseRefOid: baseOid,
+    updatedAt: '2026-12-23T10:01:00Z', viewer: 'owner', requiredChecks: ['validate/validate'],
+    checks: [greenCheck], threads: [], reviews: [], botComments: [], rules: { available: true, reason: null },
+    ...overrides,
+  });
+
+  // 1. Clean draft exit reads one full snapshot and returns ship: green with prReport.
+  let fullReads = 0;
+  const g1 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ isDraft: true, mergeStateStatus: 'DRAFT' }), wasDraft: true, deferred: [] },
+    { readSnapshot: () => { fullReads += 1; return baseSnap(); } },
+  );
+  assert.equal(fullReads, 1);
+  assert.equal(g1.ship, 'green');
+  assert.equal(g1.prReport.pr, 820);
+  assert.equal(g1.prReport.head, head);
+  assert.equal(g1.prReport.checks.passed, 1);
+
+  // 2. Regression #1: CHANGES_REQUESTED arriving between pre-ready read and post-ready snapshot fails Ship.
+  const lateChangesRequested = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ isDraft: true, mergeStateStatus: 'DRAFT', reviews: [] }), wasDraft: true, deferred: [] },
+    { readSnapshot: () => baseSnap({ reviews: [{ id: 1, state: 'CHANGES_REQUESTED', user: { login: 'reviewer' }, submitted_at: '2026-12-23T10:02:00Z' }] }) },
+  );
+  assert.equal(lateChangesRequested.ship, 'fail');
+  assert.match(lateChangesRequested.shipReason, /outstanding changes requested by reviewer/);
+
+  // 3. Regression #2: repeat ready on open PR with empty checks (statusCheckRollup: null) returns pending, never reusing stale green checks.
+  const nullRollup = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ checks: [greenCheck] }), wasDraft: false },
+    { readSnapshot: () => baseSnap({ checks: [] }) },
+  );
+  assert.equal(nullRollup.ship, 'pending');
+  assert.match(nullRollup.shipReason, /checks not created on head/);
+
+  // 4. ready_for_review deferred / DRAFT / newly queued checks stay pending.
+  const p1 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ isDraft: true, mergeStateStatus: 'DRAFT' }), wasDraft: true, deferred: ['ready-only-ci'] },
+    { readSnapshot: () => baseSnap() },
+  );
+  assert.equal(p1.ship, 'pending');
+  assert.match(p1.shipReason, /ready_for_review.*ready-only-ci/);
+
+  const p2 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ isDraft: true, mergeStateStatus: 'DRAFT' }), wasDraft: true, deferred: [] },
+    { readSnapshot: () => baseSnap({ mergeStateStatus: 'BLOCKED', checks: [greenCheck, queuedReadyCheck] }) },
+  );
+  assert.equal(p2.ship, 'pending');
+  assert.match(p2.shipReason, /deploy-preview pending/);
+
+  // 5. Preflight proof is reused only when head and base match; moved head or moved base drops cached proof.
+  const seenProofs = [];
+  const fakeProof = { receipt: { path: '/tmp/r.json', digest: 'd' } };
+  await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), proof: fakeProof },
+    {
+      readSnapshot: () => baseSnap(),
+      shipGateResult: async (_req, io) => { seenProofs.push(io.proof); return { line: 'ok', prReport: { pr: 820 } }; },
+    },
+  );
+  await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), proof: fakeProof },
+    {
+      readSnapshot: () => baseSnap({ baseRefOid: movedBaseOid }),
+      shipGateResult: async (_req, io) => { seenProofs.push(io.proof); return { line: 'ok', prReport: { pr: 820 } }; },
+    },
+  );
+  assert.equal(seenProofs[0], fakeProof, 'same head and base reuses preflight proof');
+  assert.equal(seenProofs[1], null, 'changed baseRefOid must re-verify preflight');
+
+  const moved = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap() },
+    { readSnapshot: () => baseSnap({ head: movedHead, headRefOid: movedHead }) },
+  );
+  assert.equal(moved.ship, 'fail');
+  assert.match(moved.shipReason, /PR head moved/);
+
+  // 6. gate.mjs ship returns structured prReport directly.
+  const gateRes = await shipGateResult({ repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125' }, { snapshot: baseSnap() });
+  assert.match(gateRes.line, /PR darkdepot\/mono#820 ready on/);
+  assert.equal(gateRes.prReport.pr, 820);
+  assert.equal(gateRes.prReport.checks.passed, 1);
 });

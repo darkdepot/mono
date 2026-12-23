@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { QA_MARKER, qaCaptureBindingsFile, qaLists, validateQaCertificate } from './qa-certificate.mjs';
-import { normalizeShipBinding, shipBinding, validateShipCertificate } from './ship-certificate.mjs';
+import { normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
 
@@ -178,8 +178,7 @@ test('rejects missing fields, foreign identity, duplicate/empty and incomplete i
   assert.throws(() => check(cert, { ...expected, taskCriteria: undefined }), /taskCriteria/);
   const shipCertificate = expected.shipCertificate + '\nБот: ответил\nВызовов Greptile: 1, причины в PR\nПростой Greptile: 2 мин';
   assert.doesNotThrow(() => check(cert, { ...expected, shipCertificate }));
-  assert.throws(() => check(cert, { ...expected, shipCertificate: shipCertificate.replace('2 мин', '-1 мин') }), /idle time/);
-  assert.throws(() => check(cert, { ...expected, shipCertificate: undefined }), /ship certificate/);
+  assert.throws(() => check(cert, { ...expected, shipCertificate: undefined }), /green ship report/);
 });
 
 test('green rejects failed/unverified and evidence that is absent, unreadable, empty or outside root', t => {
@@ -1151,7 +1150,7 @@ test('MONO-1132 ship mode accepts canonical Ship binding without legacy certific
   // Foreign incoming repo or PR never overwrites saved binding.
   assert.throws(() => validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: { ...goodShip, pr: 99 }, requireShip: true }), /PR number mismatch/);
   assert.throws(() => validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: { ...goodShip, repo: 'other/repo' }, requireShip: true }), /repository mismatch/);
-  assert.throws(() => check(cert, withoutCert), /ship certificate/);
+  assert.throws(() => check(cert, withoutCert), /green ship report/);
 });
 
 test('MONO-1132 round 2: shipBinding normalizes repo case/.git/URLs, parses PR number/#N/URL with repo check, and preserves original spelling', t => {
@@ -1194,7 +1193,7 @@ test('MONO-1132 round 2: shipBinding normalizes repo case/.git/URLs, parses PR n
   // Legacy certificate with lowercase URL matches mixed-case expected repo and URL in report.pr, preserving original spelling.
   const legacyCert = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/acme/app/pull/42`;
   assert.deepEqual(
-    validateShipCertificate({ issue, head, certificate: legacyCert }, 'ACME/App'),
+    shipBinding({ issue, head, certificate: legacyCert }, 'ACME/App'),
     { repo: 'ACME/App', pr: 42, head },
   );
   assert.deepEqual(

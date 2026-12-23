@@ -986,6 +986,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(count(renderedProject, approvalText), 1, 'approval must appear once (no Решения duplicate)');
       assert.equal(count(renderedProject, 'verify-pack-state.mjs'), 1, 'identity command must appear once');
       assert.equal(count(renderedProject, '"modelRoutes"'), 1, 'modelRoutes must appear once inside collection_request');
+      assert.equal(renderedProject.includes('"workerVerification"'), true, 'non-host/non-CI dispatch must include workerVerification in collection_request');
       assert.equal(count(renderedProject, '# Что сделать'), 1, 'Issue Что сделать must not be duplicated in Договор цели');
       assert.equal(count(renderedProject, '# Как проверить'), 1, 'Issue Как проверить must not be duplicated in Договор цели');
       for (const absent of ['- Preflight pins:', '- Model routes:', '- Решения:', '- Issue-only marker:', '- Бриф:', 'screenCheck: true'])
