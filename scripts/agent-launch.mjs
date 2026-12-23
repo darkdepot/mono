@@ -232,6 +232,19 @@ function checkDefinition(options, route, workbench) {
   }
 }
 
+function pluginRoleDefaults(pluginRole) {
+  const { fields } = definitionParts(fs.readFileSync(path.join(packRoot, pluginRole.file), 'utf8'));
+  return { model: fields.get('model') ?? null, effort: fields.get('effort') ?? null };
+}
+
+function pluginRoleOverrides(pluginRole, route) {
+  const defaults = pluginRoleDefaults(pluginRole);
+  const params = {};
+  if (defaults.model !== route.model) params.model = route.model;
+  if (defaults.effort !== route.effort) params.effort = route.effort;
+  return params;
+}
+
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
   let workbench = options.probe || wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
@@ -242,15 +255,17 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route);
   if (workbench && !voice && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
+  let agentParams;
   if (mode === 'claude-agent') {
     const pluginRole = isPluginRole(options.name) ? PLUGIN_ROLES[options.name] : null;
     if (pluginRole && (pluginRole.role !== options.role || (options.kind && pluginRole.kind !== options.kind))) {
       reject(options.role, route, `имя плагинной роли ${options.name} не совпадает с ролью запуска`);
     }
     if (workbench) checkLaunch(options, route, budget);
-    if (!pluginRole) checkDefinition(options, route, workbench);
+    if (pluginRole) agentParams = pluginRoleOverrides(pluginRole, route);
+    else checkDefinition(options, route, workbench);
   }
-  return { role: options.role, ...route, mode };
+  return { role: options.role, ...route, mode, ...(agentParams ? { agentParams } : {}) };
 }
 
 function observedClaudeModel(observed, requested) {
@@ -367,7 +382,9 @@ async function runStageProbe(options) {
     const prefix = options.definition ? definitionParts(fs.readFileSync(options.definition, 'utf8')).body + '\n\n' : '';
     return runCodexPrint(route, options, prefix);
   }
-  const args = options.name ? ['--agent', options.name] : ['--model', route.model];
+  const args = options.name
+    ? ['--agent', options.name, ...(route.agentParams?.model ? ['--model', route.agentParams.model] : [])]
+    : ['--model', route.model];
   return runClaudePrint(route, options, args);
 }
 
@@ -480,7 +497,10 @@ export function verifyClaudeQaLog(log, agentId, launch, reconcile = false, budge
     return texts.some(text => typeof text === 'string' && text.split(/\r?\n/u, 1)[0] === marker);
   });
   if (!launched) reject(route.role, route, 'в задании помощника нет id текущего запуска');
-  return { ...verified, effort: launch.effort };
+  const pluginRole = isPluginRole(launch.agent) ? PLUGIN_ROLES[launch.agent] : null;
+  const pinnedEffort = pluginRole ? pluginRoleDefaults(pluginRole).effort : launch.effort;
+  const effort = verified.effort ?? (pinnedEffort === launch.effort ? launch.effort : null);
+  return { ...verified, effort };
 }
 
 const conclusionSchema = {

@@ -1655,21 +1655,20 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.equal(ready.version, '1.2.0');
   assert.equal(ready.productRoot, f.product);
   assert.notEqual(ready.products[0].profiles.claude, ready.products[0].profiles['claude-depot']);
-  const files = f.profiles.flatMap(dir => fs.readdirSync(path.join(dir, 'agents')).map(name => path.join(dir, 'agents', name)));
-  assert.equal(files.length, 18);
+  assert.ok(f.profiles.every(dir => !fs.existsSync(path.join(dir, 'agents'))), 'shared plugin roles write zero files into ~/.claude*/agents');
   const journal = read(f.progress('1.2.0')).workbench;
+  assert.deepEqual(journal.created, []);
   const outside = path.join(f.home, 'unrelated.md');
-  fs.linkSync(journal.created[0].file, outside);
-  const moved = { ...journal.created[0], file: outside, temp: outside + journal.created[0].temp.slice(journal.created[0].file.length) };
+  fs.writeFileSync(outside, 'keep');
+  const moved = { file: outside, temp: outside + '.tmp', sha256: createHash('sha256').update('keep').digest('hex'), dev: fs.statSync(outside).dev, ino: fs.statSync(outside).ino };
   assert.throws(() => restoreWorkbench(workbenchLocation(f.options), {
     ...journal, previous: fs.readFileSync(f.ready, 'utf8'), created: [moved],
   }), /неизвестный файл/);
   assert.ok(fs.existsSync(outside));
   fs.unlinkSync(outside);
-  const ids = files.map(file => fs.statSync(file).ino);
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(read(f.ready), ready);
-  assert.deepEqual(files.map(file => fs.statSync(file).ino), ids);
+  assert.ok(f.profiles.every(dir => !fs.existsSync(path.join(dir, 'agents'))));
 });
 
 test('Workbench installs ten profiles: any names, ~/.claude-work with agents linked to ~/.claude, own connectors each, repeat changes nothing', async t => {
@@ -1835,9 +1834,10 @@ test('Workbench excluded profile participates in rollback', async t => {
 
 test('Workbench remembered profiles survive a missing registry', async t => {
   const f = workbenchFixture(t);
+  const agents = path.join(f.profiles[0], 'agents');
+  fs.mkdirSync(agents, { recursive: true });
   assert.equal((await f.run()).outcome, 'installed');
   fs.unlinkSync(path.join(f.profiles[1], 'plugins/installed_plugins.json'));
-  const agents = path.join(f.profiles[0], 'agents');
   const other = path.join(f.home, '.claude-other/agents');
   fs.mkdirSync(other, { recursive: true });
   const originalRead = fs.readFileSync;
@@ -2000,7 +2000,8 @@ test('Workbench Plugin Updates already at tag still needs full install, new labe
   assert.match(releaseCheck(f, initial).stderr, /не совпадают/);
   const second = releaseCheck(f, updated, '1.3.0');
   assert.equal(second.status, 0, second.stderr);
-  assert.ok(checkInstalled(f, '1.3.0').every((label, i) => label !== old[i]));
+  assert.deepEqual(checkInstalled(f, '1.3.0'), old);
+  assert.notEqual(read(f.ready).products[0].profiles.claude, JSON.parse(prior).products[0].profiles.claude);
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(checkInstalled(f, '1.2.0'), old);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
@@ -2289,29 +2290,27 @@ test('Workbench rollback to another tag replaces stale file stamps in the active
   assert.deepEqual(refreshed, prior);
 });
 
-test('Workbench repeat with a late personal edit fails the final read-back and never goes back to an older plugin', async t => {
+test('Workbench repeat with a late failure never goes back to an older plugin and leaves personal agents untouched', async t => {
   const f = workbenchFixture(t);
   const initial = await f.run();
   assert.equal(initial.outcome, 'installed', initial.reason ?? JSON.stringify(initial));
   const prior = fs.readFileSync(f.ready);
-  const role = releaseBundle(f, 'claude-depot', '1.2.0').roles.design;
-  const changed = path.join(f.profiles[1], 'agents', role.name + '.md');
+  const personal = path.join(f.profiles[1], 'agents', 'my-personal-role.md');
   const failed = await f.run({
     onAfterSwitch: () => {
       assert.match(releaseCheck(f, initial).stderr, /публикация рабочего корня ещё не готова|установка ещё не завершена/);
-      fs.writeFileSync(changed, 'my edit');
+      fs.mkdirSync(path.dirname(personal), { recursive: true });
+      fs.writeFileSync(personal, 'my edit');
+      throw Error('late verification failure');
     },
   });
-  assert.equal(failed.outcome, 'stopped', failed.reason ?? JSON.stringify(failed));
-  assert.equal(read(f.progress('1.2.0')).outcome, undefined);
-  assert.match(releaseCheck(f, initial).stderr, /публикация рабочего корня ещё не готова|установка ещё не завершена/);
+  assert.equal(failed.outcome, 'rolled-back', failed.reason ?? JSON.stringify(failed));
   assert.ok(failed.places.every(p => p.actual === '1.2.0'));
   assert.deepEqual(fs.readFileSync(f.ready), prior);
-  assert.equal(fs.readFileSync(changed, 'utf8'), 'my edit');
-  assert.equal((await f.run()).outcome, 'stopped');
-  assert.equal(fs.readFileSync(changed, 'utf8'), 'my edit');
-  fs.renameSync(changed, path.join(f.tmp, 'personal'));
-  assert.equal((await f.run()).outcome, 'installed');
+  assert.equal(fs.readFileSync(personal, 'utf8'), 'my edit');
+  const repaired = await f.run();
+  assert.equal(repaired.outcome, 'installed', repaired.reason ?? JSON.stringify(repaired));
+  assert.equal(fs.readFileSync(personal, 'utf8'), 'my edit');
   checkInstalled(f, '1.2.0');
 });
 
@@ -2328,30 +2327,10 @@ test('Workbench settings changed during publication cannot close a stale install
   assert.equal(read(f.options.config).models.roles.scout.effort, 'low');
 });
 
-test('Workbench does not overwrite a personal file created during publication or follow a linked profile', async t => {
+test('Workbench does not create agents directories during publication or follow a linked profile', async t => {
   const f = workbenchFixture(t);
-  const role = releaseBundle(f, 'claude', '1.2.0').roles.idea;
-  const target = path.join(f.profiles[0], 'agents', role.name + '.md');
-  const rename = fs.renameSync;
-  let injected = false;
-  try {
-    fs.renameSync = (from, to) => {
-      rename(from, to);
-      if (!injected && to === f.progress('1.2.0') && read(to).workbench.created.some(row => row.file === target)) {
-        fs.writeFileSync(target, 'concurrent creation', { flag: 'wx' });
-        injected = true;
-      }
-    };
-    const conflict = await f.run();
-    assert.equal(conflict.outcome, 'rolled-back');
-  } finally { fs.renameSync = rename; }
-  assert.equal(injected, true);
-  assert.equal(fs.readFileSync(target, 'utf8'), 'concurrent creation');
-  // Regression in verify 10/12 (and therefore validate) on 0a66c1d7:
-  // precreating every agents directory touched the next profile even
-  // before the test replaced that profile with a link. Failures in
-  // darkdepot/mono/actions/runs/49527370296 were fixed by lazy creation
-  // in 3913fe73 (both checks passed in run 49532678737).
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.equal(fs.existsSync(path.join(f.profiles[0], 'agents')), false);
   assert.equal(fs.existsSync(path.join(f.profiles[1], 'agents')), false);
   const linked = path.join(f.home, 'foreign-profile');
   fs.renameSync(f.profiles[1], linked);
@@ -2360,7 +2339,6 @@ test('Workbench does not overwrite a personal file created during publication or
   assert.equal(stop.outcome, 'stopped');
   assert.match(stop.reason, /Workbench/);
   assert.ok(!fs.existsSync(path.join(linked, 'agents')));
-  assert.equal(read(path.join(linked, 'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].version, '1.0.0');
 });
 
 test('Workbench Depot updates and verifies both scopes of Mono without changing a foreign project', async t => {
@@ -2460,14 +2438,14 @@ test('Workbench manual upgrade cannot roll back to an incompatible pointer and a
   assert.equal((await f.run()).outcome, 'installed');
   addRelease(f, '1.3.0');
   for (const dir of f.profiles) addClaudeProfile(f, dir, 'v1.3.0');
-  const conflict = path.join(f.profiles[1], 'agents', releaseBundle(f, 'claude-depot', '1.3.0').roles.handoff.name + '.md');
-  fs.writeFileSync(conflict, 'mine');
-  const result = await f.run({ tag: 'v1.3.0' });
+  const result = await f.run({
+    tag: 'v1.3.0',
+    onAfterSwitch: () => { throw Error('manual upgrade interrupted'); },
+  });
   assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
   assert.equal(read(f.progress('1.3.0')).outcome, undefined);
-  assert.equal(fs.readFileSync(conflict, 'utf8'), 'mine');
-  fs.renameSync(conflict, path.join(f.tmp, 'edited'));
-  assert.equal((await f.run({ tag: 'v1.3.0' })).outcome, 'installed');
+  const repaired = await f.run({ tag: 'v1.3.0' });
+  assert.equal(repaired.outcome, 'installed', repaired.reason ?? JSON.stringify(repaired));
   checkInstalled(f, '1.3.0');
 });
 

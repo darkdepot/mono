@@ -131,7 +131,8 @@ async function launchClaudeQa(identity, args, checkExpected, budget) {
   const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: name,
     ...(isWorkbench ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
-  return checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
+  const opened = checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
+  return route.agentParams ? { ...opened, agentParams: route.agentParams } : opened;
 }
 
 function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
@@ -168,7 +169,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--launch-id <id> (Workbench report)]' +
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
       ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
-      ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --definition <file> --name <agent> --session-started <ISO> (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
+      ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
       ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +

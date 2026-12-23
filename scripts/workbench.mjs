@@ -33,10 +33,29 @@ const json = (file, before) => JSON.parse(bytes(file, before));
 const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 const emptyTimeline = () => ({ events: [], tools: new Set(), agents: new Set(), instructions: [], summaries: [], seenLinear: false });
 
-function legacyRoleId(bundle, name) {
+const LEGACY_STAGE_ALIASES = Object.freeze({
+  'design-paper': 'design',
+  'design-wonder': 'design',
+  'design-figma': 'design',
+  'discovery-builder': 'discovery',
+  'handoff-check': 'handoff',
+});
+const LEGACY_SCOUT_SUFFIX = /^(?:(?:idea|research|discovery|design(?:-(?:paper|wonder|figma))?|tech-evaluation|handoff|issue)-)?(linear|code|web)-scout$/;
+
+function legacyRole(bundle, name) {
   if (!wbName(name)) return null;
   const match = /-wb-[a-f0-9]{20}-([a-z-]+)$/.exec(name);
-  return match && Object.hasOwn(bundle.roles ?? {}, match[1]) ? match[1] : null;
+  if (!match) return null;
+  const suffix = match[1];
+  const mapped = LEGACY_STAGE_ALIASES[suffix] ?? suffix;
+  if (Object.hasOwn(bundle.roles ?? {}, mapped)) {
+    return { id: mapped, role: { ...bundle.roles[mapped], name } };
+  }
+  const scout = LEGACY_SCOUT_SUFFIX.exec(suffix);
+  if (scout) {
+    return { id: scout[1] + '-scout', role: { name, role: 'scout', model: null, effort: null, helpers: [] } };
+  }
+  return null;
 }
 
 function uniqueDefinition(ctx, name) {
@@ -46,8 +65,8 @@ function uniqueDefinition(ctx, name) {
     return { role, file: path.join(pack, info.file) };
   }
   const exact = Object.values(ctx.bundle.roles).find(item => item.name === name);
-  const legacyId = exact ? null : legacyRoleId(ctx.bundle, name);
-  const role = exact ?? (legacyId ? { ...ctx.bundle.roles[legacyId], name } : null);
+  const legacy = exact ? null : legacyRole(ctx.bundle, name);
+  const role = exact ?? legacy?.role ?? null;
   need(role, 'неизвестная или устаревшая роль');
   const dirs = [];
   for (const base of [ctx.configDir, ctx.profileDir]) {
@@ -60,7 +79,7 @@ function uniqueDefinition(ctx, name) {
   for (const dir of dirs) {
     const file = path.join(dir, name + '.md');
     if (stat(file)?.isFile()) {
-      if (legacyId) return { role, file };
+      if (legacy) return { role, file };
       try {
         return { role: checkWorkbenchRole(ctx.bundle, name, rawBytes(file)), file };
       } catch (error) {
@@ -653,7 +672,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
 
 function roleFor(bundle, name) {
   if (isPluginRole(name)) return PLUGIN_ROLES[name].id;
-  const id = Object.keys(bundle.roles).find(key => bundle.roles[key].name === name) ?? legacyRoleId(bundle, name);
+  const id = Object.keys(bundle.roles).find(key => bundle.roles[key].name === name) ?? legacyRole(bundle, name)?.id;
   need(id, 'неизвестная или устаревшая роль');
   return id;
 }
@@ -686,12 +705,14 @@ function inspect(ctx, agent, name, input, expected, launch) {
   const target = expected?.target ?? null;
 
   let evidence;
-  try {
-    evidence = rows.length && role.model
-      ? verifyAgentModel(rows, { ...role, engine: 'claude' }, { native: true, agentId: agent })
-      : { model: role.model, effort: role.effort, session: ctx.session };
-  } catch {
-    evidence = { model: role.model, effort: role.effort, session: ctx.session };
+  if (rows.length && role.model) {
+    try {
+      evidence = { ...verifyAgentModel(rows, { ...role, engine: 'claude' }, { native: true, agentId: agent }), modelVerified: true };
+    } catch (error) {
+      evidence = { model: null, effort: null, session: ctx.session, modelVerified: false, modelVerificationError: error.message };
+    }
+  } else {
+    evidence = { model: null, effort: null, session: ctx.session, modelVerified: false };
   }
   const resolvedTarget = replay(log.events, { target });
   const created = target?.create && resolvedTarget && !resolvedTarget.create ? resolvedTarget : null;

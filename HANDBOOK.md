@@ -2931,28 +2931,13 @@ without stopping active work:
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
-Keep the previous complete bundle available for rollback. After `publishWorkbench`
-switches `ready.json` and verifies the new publication, `pruneWorkbenchAgentFiles`
-refreshes durable per-file SHA-256 records and `supersededAt` timestamps in
-`workbench/agent-files.json` (preserving recorded hashes across same-tag
-reinstalls that reset `progress.workbench.created` and keeping them after sets
-are archived). Under a non-blocking shared probe lock (skipping pruning if a
-probe update holds its lock, and re-reading probe hashes inside the lock right
-before moving), it keeps the 3 most recent Mono-owned `mono-<product>-wb-<hash>-*.md`
-role sets per active product in each profile (current + 2 previous) plus active
-probe hashes, and immediately moves older sets as well as retired or `mono-e2e-*`
-test products into `~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/`.
-Normal installs strip `mono-e2e-*` entries from `workbench/products.json` and
-report Mono role file counts per profile in `agentRoles`. Archive date folders
-older than 30 days expire. Going forward, files with a recorded hash move only on exact SHA-256 match so user
-edits stay untouched; legacy files without any recorded hash fall back to Mono
-frontmatter matching because archiving is reversible within the 30-day retention
-window. Cross-volume `EXDEV` moves are skipped in place (never copy+unlink),
-and non-Workbench, symlinked, hardlinked, or unknown-product files remain
-untouched. A rollback to a pack without Workbench support must revoke readiness
-and preserve personal edits.
-A repeat full install before publication keeps each profile's original `agents`
-target from the first attempt so rollback and retries never target a moved folder.
+Keep the previous complete bundle available for rollback. `publishWorkbench`
+does not write or prune role files in `~/.claude*/agents`: all Mono roles live
+inside the plugin cache under `agents/*.md`, and any legacy role files left on
+disk stay untouched for in-flight older sessions. Normal installs strip
+`mono-e2e-*` entries from `workbench/products.json` and report existing Mono
+role file counts per profile in `agentRoles`. A rollback to a pack without
+Workbench support must revoke readiness and preserve personal edits.
 ### Workbench session checks
 
 Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
@@ -3023,9 +3008,10 @@ product’s roles in each profile. A local failure leaves other products availab
 profile's cache. Repeat this pair check before delegation, continuation,
 a parent write and completion. An isolated read-only probe uses its own
 probe pointer and pack. Each session and hook uses its own
-`packRoots` entry, settings, definitions and session logs. Use
-`<root>/hooks` as hookRoot. The hook and `<profile>/agents/<name>.md` must
-match the fresh build and predate the session, as must the pointer. Any
+`packRoots` entry, settings, plugin definitions in `agents/*.md` and session
+logs. The verified plugin cache (`agents/*.md`) and pointer must match the fresh
+build; legacy sessions with pre-existing `~/.claude*/agents` files keep closing
+cleanly without creating new files there. Any
 unfinished `landing/install/*.progress.json` blocks work even after a pointer
 switch. Only installed or rolled-back records with no active pause are final.
 Publishing the pointer and restoring all profiles belong to installation.

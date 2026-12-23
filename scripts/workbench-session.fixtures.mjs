@@ -1783,3 +1783,41 @@ test('MONO-1082 / MONO-1121: switching CLAUDE_CONFIG_DIR to a profile copy retur
   assert.equal(check.status, 0, check.stderr);
   assert.equal(JSON.parse(check.stdout).mode, 'claude-agent');
 });
+
+test('MONO-1121: workbench after closes 0.83.0 legacy role names and reports unconfirmed model honestly', t => {
+  const f = fixture(t, 'claude', 'handoff', 'work', false, 'demo');
+  f.parent.push(f.call);
+  f.sync();
+  f.finish();
+  const hash = '0123456789abcdef0123';
+  const legacyNames = [
+    `mono-demo-wb-${hash}-design-paper`,
+    `mono-demo-wb-${hash}-design-wonder`,
+    `mono-demo-wb-${hash}-design-figma`,
+    `mono-demo-wb-${hash}-discovery-builder`,
+    `mono-demo-wb-${hash}-handoff-check`,
+    `mono-demo-wb-${hash}-idea-linear-scout`,
+    `mono-demo-wb-${hash}-design-paper-code-scout`,
+  ];
+  for (const name of legacyNames) {
+    const res = ok(f.after({ name }, f.agent, 'launch'));
+    assert.equal(res.session, session, name);
+  }
+  refused(f.after({ name: `mono-demo-wb-${hash}-unknown-role` }, f.agent, 'launch'), /неизвестная или устаревшая роль/, 1);
+
+  // Wrong model in child journal: after must report modelVerified=false and model/effort null, never the expected route.
+  const wrongAgent = 'bad-model';
+  write(f.base(wrongAgent) + '.meta.json', { spawnDepth: 1, agentType: f.role.name, toolUseId: 'launch', finished: true });
+  write(f.base(wrongAgent) + '.jsonl', f.logs([use('x', linear + 'RetrieveEntities', reProj(project))], wrongAgent, { model: 'wrong-model', effort: 'low' }));
+  const unconfirmed = ok(f.after(f.role, wrongAgent, 'launch'));
+  assert.equal(unconfirmed.model, null);
+  assert.equal(unconfirmed.effort, null);
+  assert.equal(unconfirmed.modelVerified, false);
+  assert.match(unconfirmed.modelVerificationError, /не подтвердила модель/);
+
+  // Missing child rows: also unconfirmed (never returns expected model/effort as observed).
+  const missing = ok(f.after(f.role, 'missing-agent', 'launch'));
+  assert.equal(missing.model, null);
+  assert.equal(missing.effort, null);
+  assert.equal(missing.modelVerified, false);
+});
