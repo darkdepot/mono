@@ -5387,7 +5387,6 @@ const REVIEW_ROUND_ROLES = ["code-review", "code-review-checker"];
 const LEGACY_REVIEW_EFFORT = [...REVIEW_ROUTES].map(([key, effort]) => `${key === "risky with critical escalation" ? "riskyCritical" : key}: ${effort}`).join("; ");
 const NORMATIVE_MODEL_SECTIONS = [
   ["references/lifecycle.md", "Preflight", REVIEW_ROUND_ROLES],
-  ["references/artifact-quality.md", "Preflight Certificate", REVIEW_ROUND_ROLES],
   ["references/install.md", "Project Policy", REVIEW_ROUND_ROLES],
 ];
 
@@ -5921,7 +5920,7 @@ const STRING_PINS = [
   ["references/contracts/project.md", "by=idea"],
   // MONO-259: entity-format consumers share a path; prose remains unpinned.
   ...["skills/handoff/references/record.md", "templates/issue.md", "references/lifecycle.md",
-    "skills/review/references/review-rubric.md", "references/artifact-quality.md", "references/artifact-rules.md",
+    "skills/review/references/review-rubric.md", "references/artifact-rules.md",
     "skills/review/references/inputs-delivery.md", "skills/issue/references/run.md", "HANDBOOK.md"]
     .map(file => [file, "references/linear-links.md"]),
   ["skills/review/references/inputs-before-work.md", "mono-package: recorded"],
@@ -6358,11 +6357,6 @@ const REQUIRED_HEADINGS = [
   ["examples/consumer-dogfood.md","Anti-Example: Review Mutates Linear"],
   ["examples/consumer-dogfood.md","Anti-Example: Preflight Owns Ship"],
   ["references/readiness-gates.md","Краткий формат вывода"],
-  ["references/artifact-quality.md","PRD"],
-  ["references/artifact-quality.md","Tech Spec"],
-  ["references/artifact-quality.md","Issue"],
-  ["references/artifact-quality.md","Review Findings"],
-  ["references/artifact-quality.md","Preflight Certificate"],
   ["references/human-friendly-output.md","Машинные блоки в комментариях Linear"],
   ["references/human-friendly-output.md","Комментарии об остановке в Linear"],
   ["references/execution-quality.md","Покрытие PRD"],
@@ -6377,8 +6371,6 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/references/delivery.md","Ожидания со сроком и события сторожа"],
   ["skills/orchestrator/references/orchestration.md","Брифы решений"],
   ["skills/orchestrator/references/orchestration.md","Возобновление сессии"],
-  ["references/questioning.md","Autonomy Defaults"],
-  ["references/questioning.md","Orchestrated Mode"],
   ["references/lifecycle.md","Orchestration"],
   ["skills/orchestrator/references/stages.md","Короткий пакет и отдельные этапы"],
   ["skills/orchestrator/references/stages.md","Встречная проверка и второе мнение"],
@@ -6419,7 +6411,7 @@ const REQUIRED_HEADINGS = [
   ["references/issue-only-lane.md","Граница доверия"],
   ["references/issue-only-lane.md","Переход на путь проекта"],
   ["skills/issue/references/decisions.md","Ответы по порядку"],
-  ["references/artifact-rules.md","Linear Artifact Rules"],
+  ["references/artifact-rules.md","Правила артефактов Linear"],
   ["skills/issue/references/run.md","Девять условий"],
   ["skills/issue/SKILL.md","Вход и границы"],
   ["skills/issue/references/decisions.md","Запись и доверие"],
@@ -6454,7 +6446,6 @@ const REQUIRED_HEADINGS = [
   ["references/issue-only-lane.md","Путь задачи без проекта (issue-only)"],
   ["skills/orchestrator/references/orchestration.md","Политика оркестрации"],
   ["references/contracts/issue.md","Issue artifact contract"],
-  ["references/questioning.md","Questioning Policy"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Шаблоны оркестратора: бриф и статус"],
   ["HANDBOOK.md","Mono Agent Workflow"],
   ["references/install.md","Plugin Installation and Compatibility"],
@@ -6915,7 +6906,6 @@ const MACHINE_TOKENS = new Set([
   "recorded",
   "recorded-late",
   "references/artifact-intake.md",
-  "references/artifact-quality.md",
   "references/contracts/issue.md",
   "references/human-friendly-output.md",
   "references/install.md",
@@ -6930,7 +6920,6 @@ const MACHINE_TOKENS = new Set([
   "skills/orchestrator/templates/orchestrator-dispatch.md",
   "skills/orchestrator/templates/orchestrator-report.md",
   "references/worker-contract.md",
-  "references/questioning.md",
   "references/readiness-gates.md",
   "references/repair-machine.md",
   "skills/review/references/review-rubric.md",

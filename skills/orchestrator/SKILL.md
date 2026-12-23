@@ -28,7 +28,6 @@ description: >-
 - `<корень>/references/writing.md`: перед публикацией текста для людей в Linear или GitHub.
 - `<корень>/references/lifecycle.md`: перед сменой статусов Linear.
 - `<корень>/references/readiness-gates.md`: при выборе класса риска или ворот готовности.
-- `<корень>/references/questioning.md`: при эскалации решения владельцу.
 - `<корень>/templates/project-update.md`: перед публикацией или правкой апдейта проекта в Linear.
 
 Условная справка обязательна, как только выполняется её условие.

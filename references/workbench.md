@@ -6,7 +6,7 @@ pack and trusted product config. For `desktop`, `cli` or `legacy` keep the
 ordinary launch instructions. On error stop the affected launch. For
 `workbench`, use the following procedure instead of building agents in the chat.
 For the orchestrator's isolated, read-only pre-release probe only, keep the
-[prepared candidate](../HANDBOOK.md#workbench-role-validation) and its
+prepared candidate (Handbook: Workbench role validation) and its
 independent `mode=probe` pointer. Preserve HOME, `CLAUDE_CONFIG_DIR` and
 session registration. Skip the installed pack resolver. Add `--probe` to
 `workbench.mjs product`, `before`, `after` and `agent-launch.mjs check`.

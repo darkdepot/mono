@@ -16,7 +16,7 @@ sources:
 | [`issue-only-lane.md`](../../references/issue-only-lane.md) | Когда хватит одной задачи без проекта |
 | [`artifact-intake.md`](../../references/artifact-intake.md) | Какие исходные материалы учитывать |
 | [`artifact-rules.md`](../../references/artifact-rules.md) | Как оформлять записи в Linear |
-| [`artifact-quality.md`](../../references/artifact-quality.md) | Что нужно для работы без истории переписки |
+| [`artifact-quality.md`](../../references/artifact-quality.md) | Указатель совместимости для контрактов (правила в `skills/review/references/review-rubric.md`) |
 | [`repair-machine.md`](../../references/repair-machine.md) | Как исправить уже подготовленный набор задач |
 
 ## Требования к документам
@@ -34,7 +34,7 @@ sources:
 | Файл | Назначение |
 | --- | --- |
 | [`owner-dialog.md`](../../references/owner-dialog.md) | Как согласовать итог и следующий шаг |
-| [`questioning.md`](../../references/questioning.md) | Когда задавать вопрос и как показать выбор |
+| [`questioning.md`](../../references/questioning.md) | Указатель совместимости для контракта PRD (правила в `skills/orchestrator/references/orchestration.md`) |
 | [`human-friendly-output.md`](../../references/human-friendly-output.md) | Как объяснить итог или статус работы |
 | [`writing.md`](../../references/writing.md) | Примеры текстов для Linear и GitHub |
 | [`linear-links.md`](../../references/linear-links.md) | Форматы ссылок на записи в Linear |

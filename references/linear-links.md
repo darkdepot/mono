@@ -1,16 +1,11 @@
-# Linear Links
+# Ссылки в Linear
 
-| Entity | Format |
+| Сущность | Формат |
 | --- | --- |
-| Project | Bare `P-<TEAM>-N` |
-| Issue | Bare `<TEAM>-N` |
-| Document or initiative | `[exact title](<url>)` |
+| Проект | Голый `P-<TEAM>-N` |
+| Задача | Голый `<TEAM>-N` |
+| Документ или инициатива | `[точное название](<url>)` |
 
-Linear turns bare Project/Issue IDs into chips; URLs, named links and handwritten
-tags stay plain. Documents/initiatives have no chip IDs. No status beside chips.
-Match by `id` or `uuid`, never title.
+Linear превращает голые идентификаторы проектов и задач в чипы; сырые URL, именованные ссылки и ручные теги остаются текстом. У документов и инициатив нет чип-идентификаторов. Не пиши статус рядом с чипом. Сверяй сущности по `id` или `uuid`, никогда по названию.
 
-In fingerprinted contracts, document “chip” means a named link: IS-019/IS-021
-(`references/contracts/issue.md`) mean this for PRD/Tech Spec; their text stays
-unchanged. Project/PRD/Tech Spec references still forbid issue-only, including
-named links. Its plain `Тематический проект:` theme line remains allowed.
+В зафиксированных контрактах слово “chip” для документа означает именованную ссылку: IS-019/IS-021 (`references/contracts/issue.md`) подразумевают именно её для PRD и Tech Spec, их текст не меняется. Ссылки на проект, PRD и Tech Spec по-прежнему запрещены для задач без проекта (`issue-only`), включая именованные ссылки; обычная строка `Тематический проект:` остаётся разрешённой.

@@ -1,133 +1,44 @@
-# Settings check
+# Проверка настроек
 
-The settings check diagnoses model routes, offers updates for old file shapes and model pins, and
-collects the product's Greptile choice when the installed packs support it.
-The check only reads. Run it at orchestrator session start (and every resume) and at the
-entry of each stage while a person is in the conversation, before your first
-question:
+Диагностика маршрутов моделей, обновление старой формы файла настроек и старых пинов моделей, сбор выбора Greptile. Только чтение; запускай на старте и возобновлении оркестратора и на входе каждого этапа, пока в диалоге человек, до первого вопроса:
 
-`node <pack-root>/scripts/settings-check.mjs --repo <product checkout>`
+`node <pack-root>/scripts/settings-check.mjs --repo <копия продукта>`
 
-- Empty output: say nothing. Tell the owner about lines beginning with
-  `Проверка настроек`. The stage goes on.
-- Otherwise show the owner the text above «Для агента» as printed, and get an
-  answer on each item. The owner alone answers: a stage agent, a worker and the
-  orchestrator never answer for them, delegated work included.
-- Run the lines under «Для агента» only after the owner's own answer to that
-  item: `apply` with the shown `--consent` for the «да» items (`--follow`,
-  `--latest` only for the roles they agreed to), `refuse` for each «нет». A
-  «нет» holds until the next pack release. No answer: nothing runs.
-- `apply` exit 3: the files changed after the show; run the check again and
-  show the new text. Exit 4: a reader of the file is still on an older pack;
-  tell the owner what to wait for.
-- After `apply` the settings file in the working tree changed: commit it the
-  product's usual way. Rolling the pack back after that starts by restoring the
-  file from the previous commit.
-- No rewrite is offered while any installation, project copy, open session of
-  the product or unfinished attempt reads the file with a pack that lacks the
-  `fullSet` marker in `scripts/settings-defaults.json`; the text names what to
-  wait for. Other computers are not polled: the text asks the owner.
-- A stage agent launched by the orchestrator, and a delivery worker, do not run
-  the check: the orchestrator runs it at its session start and carries the text
-  to the owner.
+- Пустой вывод: промолчи. Строки `Проверка настроек:` и `Проверка настроек не удалась:` передай владельцу; вход не блокируется (выход `0`; неверные флаги или нет `--repo`: `2`).
+- Иначе покажи владельцу текст выше «Для агента» дословно и получи ответ по каждому пункту. Отвечает только владелец (агент этапа, исполнитель и оркестратор не отвечают за него, даже при делегировании; агент этапа и исполнитель проверку не запускают).
+- Команды из «Для агента» запускай только после ответа владельца: `apply --consent <token>` для «да» (`--rewrite`, опционально `--follow ROLE,...` только с `--rewrite` и только для ролей со стандартной моделью, `--latest ROLE,...` только для ролей с «да`), `refuse --offer rewrite|model:<ROLE>` для каждого «нет» (хранится до следующего выпуска в `<stateRoot>/settings/refusals.json`). Без ответа ничего не запускай.
+- Коды выхода `apply`/`refuse`: `0` успех; `3` файлы настроек, правила ветки или `.greptile/config.json` изменились после показа, отказ уже записан либо выбор модели/транспорта/оценок/CI отклонён (покажи проверку заново); `4` есть читатель, открытая сессия или незавершённая попытка на паке без нужной поддержки (назови, чего дождаться); `1` прочая ошибка.
+- После `apply` закоммить изменённый файл настроек обычным способом продукта (откат начинается с возврата файла из прошлого коммита).
+- Перепись не предлагается, пока любой локальный читатель, проектная копия, открытая сессия или незавершённая попытка использует пак без `"fullSet": true` в `scripts/settings-defaults.json`; другие компьютеры не опрашиваются.
 
-## Model choices
+## Выбор моделей
 
-The startup check reports configuration problems for the roles the session
-can call. A caller that knows its roles can pass `--roles ROLE,...`.
-Use `--host claude-code|codex` when the session host needs to be explicit.
-The check merges the main file with its choices file before resolving routes
-and reports unknown role names in either file.
+В `check` допустимы `--roles ROLE,...` и `--host claude-code|codex`; основной файл сливается с файлом выборов, неизвестные роли отклоняются.
 
-`settings.mjs choose` and `settings-check.mjs apply` validate changed model
-routes via `checkSettingsModels` (rejecting cross-family engine/model mismatches
-such as a `gpt-*` model on `claude` or a `claude-*` model on `codex`). Review
-route changes also check the reviewer and checker pair (a same-family pair warns
-on save).
-An explicit `orchestration.transport` in the main settings file can conflict
-with the selected family of `worker-default` or `worker-complex`. A change
-to the transport or worker roles must resolve any such conflict. Other saves
-warn that the affected worker will fail to launch until its settings are fixed.
-Startup reports a conflict as an error for each callable worker it affects.
-Without an explicit transport, the ordinary and complex roles select their
-transports independently.
+`settings.mjs choose` и `settings-check.mjs apply` проверяют изменённые маршруты через `checkSettingsModels`: отклоняются кросс-семейные пары (`gpt-*` на `claude`, `claude-*` на `codex`), неизвестные роли и конфликт явного `orchestration.transport` с семьёй `worker-default`/`worker-complex` (без явного транспорта роли выбирают его независимо). Односемейная пара `code-review`/`code-review-checker` или `second-voice` той же семьи даёт предупреждение. Сохранение `stage-*` требует поддержки этих ролей всеми локальными читателями (код `4`). Запись атомарна под блокировкой; при отказе файлы не меняются.
 
-Checks run before the settings lock. Under the lock Mono compares the
-bytes and presence of both product files with what it checked. On a concurrent
-edit, `choose` computes and checks the new result. `apply` needs fresh consent
-when either file changed since the owner saw it. A refused model choice
-leaves both files as they were.
-An approved rewrite can move a saved model, engine or transport, and effort
-from the choices file into the main settings file.
+Ручные проверки подписки запускаются только по явному запросу (Mono не держит списков моделей и не блокирует запуск по логину, о недоступной модели или входе сообщает хост):
 
-Saving a stage role requires every local Mono reader to understand that role.
-The same inventory used for `fullSet` covers installed packs, project copies,
-open sessions, and unfinished attempts. A wait names the affected reader.
-
-Mono uses the existing read-only subscription probes when explicitly requested.
-
-| Engine | Command | Subscription response |
+| Движок | Команда | Признак подписки |
 | --- | --- | --- |
-| Codex | `codex login status` | `Logged in using ChatGPT`, exit 0. |
-| Claude | `claude auth status --json` | `loggedIn: true`, `authMethod: claude.ai`, exit 0. |
-
-Model choices are passed directly to the selected host without Mono-side model
-allowlists, pre-launch login refusals, or GPT role/QA deferrals; the host
-reports unavailable models or missing logins directly at launch.
+| Codex | `codex login status` | `Logged in using ChatGPT`, код `0` |
+| Claude | `claude auth status --json` | `loggedIn: true`, `authMethod: claude.ai`, код `0` |
 
 ## Greptile
 
-The Greptile item can appear while `orchestration.ship.greptile` is absent from
-`.agents/mono-workflow.config.json`. Showing it and running `apply --greptile`
-require the running pack and every local reader to list `none`, `own` and
-`on-demand` in `greptileModes` in `scripts/settings-defaults.json`. The first
-release of the setting supports `none` and `own`, so the item remains hidden
-until the release that supports all three.
+Пункт появляется, пока нет `orchestration.ship.greptile`, а текущий пак и все читатели объявляют `none`, `own` и `on-demand` в `greptileModes` файла `scripts/settings-defaults.json`. `--greptile` не смешивается с `--rewrite`/`--follow`/`--latest`.
 
-- For «нет», use `apply --greptile none` with the displayed consent. It writes
-  `{"mode":"none"}` to the main file, which ends the question across releases.
-- For «оставить свою», use `apply --greptile own`. For «по вызову», use
-  `apply --greptile on-demand` with the displayed `--branch-consent`.
-  Both answers include `--audience external|internal` and
-  `--security-review on|declined`. Ask for these choices if the product uses
-  Greptile. The owner controls Security Review in the repository settings in
-  Greptile. Mono records the answer and treats it as advisory.
-- The check reads classic branch protection and effective rulesets for the
-  default branch. A required Greptile check or unreadable rules hide the
-  on-demand option and show the reason. Before applying on-demand, the
-  command rereads the rules and checks the displayed token. Changed rules or a
-  changed `.greptile/config.json` give exit 3 and require showing the question again.
-- An on-demand answer also sets `autoReview: []` in `.greptile/config.json`
-  and preserves its other keys. The answering session commits the settings
-  through an ordinary product PR. Both files take effect from the default
-  branch when the PR merges.
+- «нет»: `apply --consent <token> --greptile none` (пишет `{"mode":"none"}`, вопрос закрыт между выпусками).
+- «оставить свою»: `apply --consent <token> --greptile own --audience external|internal --security-review on|declined`.
+- «по вызову»: `apply --consent <token> --greptile on-demand --audience external|internal --security-review on|declined --branch-consent <token>` (`--branch-consent` обязателен только для `on-demand`). Пишет `autoReview: []` в `.greptile/config.json`, сохраняя прочие ключи; изменения идут обычным PR продукта.
+- Обязательная проверка Greptile в правилах ветки или нечитаемые правила скрывают `on-demand` с причиной; изменение правил или `.greptile/config.json` после показа даёт код `3`. Security Review настраивает владелец в Greptile (в Mono справочно).
 
-## Linear estimates
+## Оценки Linear
 
-`linearEstimates.scale` in `.agents/mono-workflow.config.json` (or
-`.agents/mono-workflow.choices.json` on old-shape configs, read via
-`settings-show.mjs --repo <product> --json` / `readSettings`) selects the
-Linear estimate mapping table used by Handoff and post-QA polish (`scripts/linear-estimates.mjs`):
-`tshirt` (default when omitted), `fibonacci`, `exponential`, or `linear`.
-The setting is only needed when a team uses a scale other than T-shirt.
-`project-config.mjs --check`, `settings-check.mjs`, `settings-show.mjs`, and
-`settings.mjs choose` reject unknown scale values, `null`, non-objects, and
-unknown keys inside `linearEstimates`. Zero and extended scale values are
-never produced.
+`linearEstimates.scale` в основном файле или `.agents/mono-workflow.choices.json` (чтение: `settings-show.mjs --repo <продукт> --json`) задаёт шкалу `scripts/linear-estimates.mjs`: `tshirt` (по умолчанию), `fibonacci`, `exponential`, `linear`. Неизвестная шкала, `null`, не-объект и лишние ключи отклоняются.
 
-## CI verification boundary
+## Проверка по CI
 
-`orchestration.delivery.ciVerification` (`{ "check": "<name>", "waitSec": <seconds> }`,
-default `null`) lets review rounds read full verification from CI on the exact head
-instead of running full verification on the host. The settings check accepts it only
-when `orchestration.delivery.releaseVerification` is `true` and every releasing target
-in `deploy.targets` goes through a Mono release step (`pack` or `local`, optionally
-alongside `none`, with at least one `pack` or `local` target); merge-released targets
-such as `vercel` and `none`-only target lists are refused with a reason.
+`orchestration.delivery.ciVerification` (`{"check": "<имя>", "waitSec": <сек>}`, по умолчанию `null`) берёт полную проверку из CI на точном `head`. Допускается только при `orchestration.delivery.releaseVerification: true` и целях `deploy.targets` через шаг выпуска Mono (`pack`/`local`, опционально с `none`, минимум одна `pack`/`local`); `vercel` и только `none` отклоняются.
 
-Each attempt pins `ciVerification` from BASE at dispatch; turning it off applies only
-to new attempts while in-flight attempts finish under their pin. Turning off
-`orchestration.delivery.releaseVerification` is refused by the settings check and by
-`dispatch.mjs --preapply` while `ciVerification` is enabled or any unfinished attempt
-in the product registry carries a `ciVerification` pin; `pack-release.mjs` and
-`pack-install.mjs` keep treating release verification as enabled and report the reason.
+Попытка закрепляет `ciVerification` при диспатче. Выключать `releaseVerification` или менять `deploy.targets` на несовместимые нельзя, пока включён `ciVerification` или есть незавершённая попытка с пином CI (отказ в `settings-check.mjs`, `settings.mjs choose`, `dispatch.mjs --preapply`).
