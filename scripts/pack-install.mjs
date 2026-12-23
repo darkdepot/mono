@@ -3840,10 +3840,8 @@ export function cleanupLegacyClaudeU3Hooks({
     try {
       const res = removeLegacyU3Hooks(settingsFile, { tag: null, includePreCompact: true, backup: true });
       if (res.error) errors.push({ file: settingsFile, error: res.error });
-      else if (res.warning) {
-        console.warn(`warning: ${res.warning}`);
-        warnings.push({ file: settingsFile, warning: res.warning });
-      } else if (res.changed) cleaned.push(res);
+      else if (res.warning) warnings.push({ file: settingsFile, warning: res.warning });
+      else if (res.changed) cleaned.push(res);
     } catch (error) {
       errors.push({ file: settingsFile, error: error.message });
     }
@@ -3876,10 +3874,8 @@ export function cleanupLegacyClaudeU3Hooks({
   for (const hookFile of hookFiles) {
     try {
       const res = neutralizeLegacyCompactionHook(hookFile);
-      if (res.warning) {
-        console.warn(`warning: ${res.warning}`);
-        warnings.push({ file: hookFile, warning: res.warning });
-      } else if (res.changed) neutralizedCompactionHooks.push(res);
+      if (res.warning) warnings.push({ file: hookFile, warning: res.warning });
+      else if (res.changed) neutralizedCompactionHooks.push(res);
     } catch (error) {
       errors.push({ file: hookFile, error: error.message });
     }
