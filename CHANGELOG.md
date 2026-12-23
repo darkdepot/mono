@@ -6,6 +6,35 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.84.0] - 2026-12-24
+
+<!-- fragment: MONO-1121 sha256:4fa1890e7d0056fe3c3ecf1c3278f094f6bd0bc3918e4faf7c54b364f0de5817 -->
+- Удалили неиспользуемые модули перехода чатов Workbench (`workbench-transition.mjs`, `workbench-transition-profile.mjs`, `workbench-pair.mjs`) и 4 шарда их тестов, убрали пиннинг `st_dev`/`st_ino` и мёртвые холодные импорты, ускорили `workbench.mjs host` и сжали `references/workbench.md` (MONO-1121)
+
+<!-- fragment: MONO-1124 sha256:593c4923c15c24ddfdde51d9f513877c6870cae8f3b2986c33ae4654ce6f5f9c -->
+- Команда `scripts/orchestrator/prepare-snapshot.mjs` для сборки снимка короткого пути старта из сырых ответов Linear MCP с самопроверкой воротами `dispatch` и перечень отсутствующих файлов при `read-failed` в `dispatchIdea` (MONO-1124).
+
+<!-- fragment: MONO-1125 sha256:6e2d7bc050b77c609fd3173829d77ffa8ef6f92f3f8e35bf712f75902a394038 -->
+- Сокращены задание исполнителю (`dispatch.md`) и выход PR: убраны дубли разделов и служебных блоков, `project-brief.md` при наличии PRD и громоздкие машинные поля из `chain_context` (с доступом к `snapshot/predecessors/*`); удалён форматный парсер `validateShipCertificate` (для старых записей оставлено короткое чтение `PR: #N`), `gate.mjs ship` возвращает готовый `prReport`, `ship-pr.mjs ready` совмещён с проверкой Ship на одном снимке GitHub (`ship: green|pending|fail`), а шаблон `collection_request` включает `workerVerification`, когда у продукта нет `hostVerification`/`ciVerification` (MONO-1125).
+
+<!-- fragment: MONO-1133 sha256:ed6282c26602a50140fc9c806985de98c7df9581ef53b2889eb793b27bec094d -->
+- Переведены на русский и сокращены стартовые и общие справки (`settings-check`, `orchestration`, `artifact-rules`, `linear-links`, `lifecycle`, `second-voice`, `repair-machine`, `delivery`), шаблоны артефактов (`project-update`, `issue`, `prd`, `tech-spec`, `project`) и крупные справки этапов (`issue/decisions`, `issue/run`, `idea/record`); правила `questioning.md` и `artifact-quality.md` перенесены в `orchestration.md` и `review-rubric.md`, а из графа чтения `mono:issue` убран `HANDBOOK.md` (MONO-1133).
+
+<!-- fragment: MONO-1136 sha256:ac1be93a5e6fd9d8da046ab140428e550b14ba4db32f10945b7b6d584094e180 -->
+- Отключать фоновую уборку `spawnHousekeepBackground` при `MONO_HOUSEKEEP_BACKGROUND=0` в тестовом окружении, чтобы отсоединённый `housekeep.mjs` не писал `housekeep.log` в удаляемый временный каталог и не вызывал `ENOTEMPTY` (MONO-1136).
+
+<!-- fragment: MONO-1139 sha256:fb71b6e7ecef63153a19ec552830f48b82eeb76fa06ce81ff95092715ea49642 -->
+- Сократили набор ролей Workbench с 36 до 9 на продукт (единая роль `design`, разведчики из плагина `mono:{linear,code,web}-scout` на `sonnet`/`medium`, строитель Discovery как задание без отдельной роли), оставили при установке три последних набора `-wb-` на продукт и убрали публикацию `mono-e2e-*` (MONO-1139)
+
+<!-- fragment: MONO-1143 sha256:2f5219a98efc6ad64a1a80aafe7d94fecd86deca66852e49a3f03a9109b87627 -->
+- Добавлено общее правило выбора самого простого рабочего решения (`references/simplicity.md`) со ссылками из этапов и шаблонов; сомнение больше не поднимает класс риска и размер проекта, а таблица состояний и намеренная поломка в тестах требуются только для прав, денег, данных пользователей и необратимых действий (MONO-1143)
+
+<!-- fragment: MONO-1144 sha256:ad76d91ed7edbbbd8960fa1b463f6d575008238e6ff2535f7fdf753a7d090921 -->
+- В код-ревью снята презумпция опасности: `danger` со значением `null`, `undefined` или без отметки считается неопасным и закрывается при молчании ревьюера даже на том же коммите; слияние блокируют только доказанные сбои с конкретным путём (потеря данных, дыра безопасности, ошибка с деньгами/на проде, поломка основного сценария), а отказ от замечания без реального случая принимается через сообщение коммита, включая пустой (MONO-1144)
+
+<!-- fragment: MONO-1145 sha256:f81a8e25e24ee544c30ea12ee37630be4078b8e299dca98c0b11c6063b9f46d9 -->
+- Идею обсуждают и разгоняют в сессии оркестратора, после чего одним вопросом утверждают описание и выбирают ведущего («Ведёт оркестратор.» с `consent=start` или «Ведёт владелец.» с `consent=defer`), а исследование, требования, техрешение и нарезка (или короткий пакет) всегда идут в одной отдельной сессии проекта с возможностью сменить ведущего посреди пути в той же сессии (MONO-1145).
+
 ## [0.83.0] - 2026-12-24
 
 <!-- fragment: MONO-1124 sha256:efba8c9daf09a9f1bf66bcf168e435efdd70b8ed4b76ec324b4e44c3bec0ec0e -->
