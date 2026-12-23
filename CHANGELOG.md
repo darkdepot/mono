@@ -6,6 +6,41 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.77.0] - 2026-12-23
+
+<!-- fragment: MONO-721 sha256:e8a8fde55bba70422677199043b0514b9ad01ecd049a14ca6e72a477141b7cb6 -->
+Комментарий публикации тестировщика (`formatQaPublication` / `publication-body`) теперь начинается с понятной строки итога по `verdict` и счётчикам пунктов сертификата (без `excluded`, у `no-behavior` все счётчики равны нулю), а неизменённые блоки отчёта и сертификата убраны ниже в свёрнутый раздел `>>> **Для агента**` … `>>>`; `verifyQaCommentPublication` по-прежнему принимает и ранее подтверждённые комментарии в прежнем виде.
+
+<!-- fragment: MONO-847 sha256:533bbc67e0a0f310602a6443455f0952abaad59866960ccf641d59b3a62cbe8e -->
+- Сторож (`watch-workers.mjs`) отличает настоящее падение от законченного хода, ожидания решения и намеренной остановки (`stop.mjs` / `retire.mjs`), снимает зависших без продвижения 60 минут бодрствования (`EVENT:hung`), шлёт `EVENT:long-command` без снятия для долгих команд и не повторяет события без смены состояния (MONO-847).
+
+<!-- fragment: MONO-848 sha256:ecbaee7eca0de8aa0c3c556dfcf54640dac4668cb5ab3ac44ce5a657c6d4bf61 -->
+- Добавлена команда `scripts/orchestrator/wait.mjs` (`open`, `close`, `extend`, `run`, `events`, `until`), журнал ожиданий `waits.json`, последовательный `events.jsonl`, щедрые сроки бодрствования в `scripts/settings-defaults.json` и переход `watch-workers.mjs` на `EVENT:deadline` / `EVENT:wait-done` без бесконечных ожиданий (MONO-848).
+
+<!-- fragment: MONO-849 sha256:61c84d6b2b11fd3529ce01a8f86462197f788c144ba590c1268dcd526fc16ada -->
+- Сторож (`watch-workers.mjs`) и `scripts/qa-sleep.mjs` исключают сон Mac (включая `DarkWake`) из всех сроков, продвижения и простоя, читают заряд и питание из `pmset -g batt`, а после пробуждения при работе в полёте шлют одно событие `EVENT:wake` с интервалом, причиной, зарядом и упавшими без сжигания попыток и перезапуска задним числом (MONO-849).
+
+<!-- fragment: MONO-1040 sha256:32cd75ef6c07c79b841a28dbdeb7ab1c4f9584717497d767f992d1223007a3af -->
+- MONO-1040: в образце записи одобрения задачи без проекта (`skills/issue/references/decisions.md`) добавлена строка `Отпечаток: <полный отпечаток показанного тела>` и явное правило писать строки отпечатка, решения, старта и `Owner principal:` вне блоков кода и цитат (свёрнутый раздел `>>>` допустим, блок кода в нём нет); в `scripts/validate-workflow.mjs` добавлен пин `Отпечаток:` на шаг `issue-start:approval-comment`, а в `scripts/orchestrator-commands.test.mjs` — тест на отказ при отпечатке только в блоке кода и приём на обычной строке.
+
+<!-- fragment: MONO-1065 sha256:8bd907168e8c29df01a59eacb71689cf9eb0262bb207e41a17354e0ffca8437c -->
+- Removed legacy snake_case Linear MCP tool compatibility code, documentation, templates, fixtures, and parity tests (`scripts/linear-tools.mjs` alias/legacy tables, `scripts/linear-parity.test.mjs`, `scripts/test-fixtures/legacy-window-records.mjs`, legacy Codex Linear MCP probe fixtures, and legacy `skills-records-live3` fixtures), leaving only current PascalCase host-native Linear MCP tools (`RetrieveEntities`, `PostComment`, `CreateProject`, `UpdateProject`, `CreateDocument`, `UpdateDocument`, `CreateIssue`, `UpdateIssue`, etc.) across Mono scripts, skills, and tests (MONO-1065).
+
+<!-- fragment: MONO-1081 sha256:39bd4b4ebf5fc8a4dafc9c5e2c16864986e3f21385183baf041d1d3aba07d818 -->
+- Launch Claude, Codex, and Antigravity workers, helpers, and reviewers with normal host session settings without Mono-added sandboxes, tool/MCP/network/directory overrides, forced approval modes, model allowlists, or pre-launch login/MCP probes (MONO-1081).
+
+<!-- fragment: MONO-1090 sha256:aa28b3f3cc212d4cb2b45acee3ccc28fecb4edfacf3ed1fecd96d897cddf1efa -->
+- Remove U3/U4/U5/U11 adoption ceremony, П5 Codex launch blocks, Deploy open-chat waiting, global product locks, installer `halt`, holder polling, mass watcher restarts (restarting only long-running watchers already running before install with their exact argv, ignoring `--once`), first-install QA task-dir locking, stale unfinished-journal refusals, Workbench unfinished-journal entry locks, queued update bootout on busy operations, and Codex deferral on the side-by-side store path; publish installs to `~/.mono-agent-workflow/releases/current.json` (restoring or removing `current.json` on rollback), install Codex immediately via `mono-entry` with zero `codex` CLI calls whenever the store path is active, respect `MONO_BOUND_PACK_ROOT` in Workbench, preserve `halt: true` unconditionally, and clean up only exact installer-recorded launchd agents without touching `~/Library/LaunchAgents` (MONO-1090).
+
+<!-- fragment: MONO-1100 sha256:7d9205627aabeda2230ceacec81cea95cccad0b00b82738b6d207546fb3c9076 -->
+- Add read-only `scripts/speed-report.mjs` weekly speed report for idea→package, task start→merged, merged PRs/day, and per-step breakdown with 3 slowest steps (MONO-1100)
+
+<!-- fragment: MONO-1103 sha256:1fd93108a01556786a4d4774f187501d97951bb2d8e9b55caa10fc0754a59c79 -->
+- Ускорен путь вливания в `deploy.mjs` и параллельный pre-merge QA: удалена глобальная сериализация вливаний по `openOthers`, снята блокировка `launch.lock` и повторные чтения GitHub перед `gh pr merge`, обычные запуски `kind: "pack"` и `kind: "none"` закрываются сразу при вливании, повторная пост-вливная проверка `main` пропускается при совпадении дерева с зелёным PR CI, а `qa.earlyStart` включён по умолчанию (параллельно ревью при сохранённом `qa.beforeMerge: true`) (MONO-1103).
+
+<!-- fragment: MONO-1104 sha256:3aa41748b102fcd2e7a781800a3d118b7f17982508e3c3bb1dd593ed58434e54 -->
+- Прерванный прогон тестов больше не продолжает писать на диск: каждый тестовый файл сам завершается, как только пропал запустивший его `node --test` или оболочка вокруг него, а копии пакета в фикстурах делаются клонами APFS вместо полной перезаписи (MONO-1104).
+
 ## [0.76.0] - 2026-12-22
 
 <!-- fragment: MONO-690 sha256:bd8076cabb0827fe45c6346f24df835e44cbf1817629a800e5504f22160c11b9 -->
