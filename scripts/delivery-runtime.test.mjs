@@ -1796,6 +1796,10 @@ test('watcher shares configured clocks and bounds wait continuation after consum
       const journal = [[-10, 'Sleep'], [10, 'Wake'], [250, 'Sleep'], [260, 'Wake']]
         .map(([offset, type]) => stamp(offset) + ' ' + type + '\tfixture').join('\n');
       fs.writeFileSync(pmset, "#!/bin/sh\ncat <<'EOF'\n" + journal + "\nEOF\n", { mode: 0o700 });
+      // The watcher asks the kernel first (sysctl kern.sleeptime/waketime) and reads pmset only when a
+      // sleep happened inside the window, so the fixture fakes the kernel stamps for the last journal pair.
+      const timeval = offset => `{ sec = ${Math.floor((start + offset * 1000) / 1000)}, usec = 0 }`;
+      fs.writeFileSync(path.join(root, 'bin', 'sysctl'), `#!/bin/sh\necho '${timeval(250)}'\necho '${timeval(260)}'\n`, { mode: 0o700 });
       assert.doesNotMatch(pass(watch([], warnNow)).stdout, /ackWaitSec exceeded/u);
       fs.writeFileSync(pmset, '#!/bin/sh\nexit 1\n');
       assert.match(pass(watch([], warnNow)).stdout, /ackWaitSec exceeded.*сон не учтён/u);
