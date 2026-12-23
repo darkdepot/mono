@@ -120,7 +120,7 @@ test('MONO-1084: direct start works without watcher PID/pulse, control.state, or
     assert.equal(read(path.join(launched, 'pins.json')).handshake, 'direct');
     assert.equal(read(path.join(launched, 'pins.json')).hostVerification, true);
     assert.equal(Object.hasOwn(read(path.join(launched, 'pins.json')), 'screenCheck'), false);
-    assert.match(fs.readFileSync(path.join(launched, 'dispatch.md'), 'utf8'), /## Проверка на хосте\n\nPinned `hostVerification: true`/);
+    assert.match(fs.readFileSync(path.join(launched, 'dispatch.md'), 'utf8'), /## Проверка на хосте\n\nЗакреплено `hostVerification: true`/);
     assert.equal(f.entry().gates, undefined);
     await stopped(first.pid);
 
