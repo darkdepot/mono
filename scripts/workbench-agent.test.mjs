@@ -20,6 +20,7 @@ import {
   readJson,
   reclaimLock,
   redactSecrets,
+  sanitizeUrlCredentials,
   transferLock,
   withLock,
   withLockSync,
@@ -39,6 +40,7 @@ import {
   readOperation,
   readOperationById,
   recordRollbackIntent,
+  sanitizeOperationPackSource,
   updateOperation,
 } from './workbench-operation.mjs';
 import {
@@ -52,6 +54,7 @@ import {
   INSTALLER_NO_PROGRESS_TIMEOUT_S,
   INSTALLER_STEP_LIMITS_S,
   INSTALLER_STEP_WARN_TIMEOUT_S,
+  KILL_FAIL_WARN_INTERVAL_S,
   agentLabelFor,
   agentLogPath,
   agentOpDir,
@@ -65,6 +68,7 @@ import {
   createRedactedStderrCollector,
   evaluatePulseWatchdog,
   killVerifiedProcessGroup,
+  readAgentContext,
   reconcileTransferredLockOnChildExit,
   recordAgentFailure,
   recordAgentRunStart,
@@ -2285,8 +2289,9 @@ test('MONO-1131 Astra r1: pulse timer keeps live agent alive under real watchdog
   assert.equal(duplicateSpawnCalls, 0, 'restarted agent must wait for live op.child instead of starting a new rollback');
   closeOperation(f.root, opLiveChild.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
 
-  // 2. Important #5: When killGroupFn returns killed: false (without alreadyDead: true), do NOT proceed to recovery:
-  //    log warning and retry on next tick.
+  // 2. Important #5 + Astra r2 #4: When killGroupFn returns killed: false (without alreadyDead: true), do NOT proceed to recovery;
+  //    throttle warning to <= 1/min per (step, reason) and write ONLY to the agent log (NO stderr/warnFn duplicate).
+  assert.equal(KILL_FAIL_WARN_INTERVAL_S, 60);
   const opKillFail = createOperation(f.root, {
     id: 'op-1131-kill-fail', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
     publicationNumber: null, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
@@ -2300,24 +2305,68 @@ test('MONO-1131 Astra r1: pulse timer keeps live agent alive under real watchdog
   const stagedKillFail = stageAgentBundle({ root: f.root, opId: opKillFail.id, sourcePackRoot: REPO_ROOT });
   const killWarnings = [];
   let killFailRollbackSpawns = 0;
-  const kfRes = await runAgentRecoveryStep({
+  const runKillFailTick = (sec, killReason = 'EPERM') => runAgentRecoveryStep({
     root: f.root,
     opId: opKillFail.id,
     pubNumber: 2,
     opDir: stagedKillFail.opDir,
     bundleSha256: stagedKillFail.bundleSha256,
-    readClock: () => makeClock(2000),
+    readClock: () => makeClock(sec),
     isLockTreeDead: () => false,
     warnFn: msg => killWarnings.push(msg),
-    killGroupFn: () => ({ killed: false, reason: 'EPERM' }),
+    killGroupFn: () => ({ killed: false, reason: killReason }),
     spawnRollbackChild: async () => { killFailRollbackSpawns += 1; return { outcome: 'rolled-back' }; },
   });
+  const countKillFailLines = () => (fs.readFileSync(agentLogPath(f.root, opKillFail.id), 'utf8')
+    .match(/не удалось завершить зависший процесс/gu) ?? []).length;
+
+  const kfRes = await runKillFailTick(2000, 'EPERM');
   assert.equal(kfRes.mode, 'monitor', 'failed killGroupFn must stay in monitor and retry next tick');
   assert.equal(kfRes.killFailed, true);
+  assert.equal(kfRes.warningLogged, true);
   assert.equal(killFailRollbackSpawns, 0, 'must NOT spawn rollback when killGroupFn returned killed: false');
   assert.equal(readOperation(f.root)?.rollbackIntent, null, 'must NOT record rollbackIntent when killGroupFn failed');
-  assert.ok(killWarnings.some(w => /не удалось завершить зависший процесс/u.test(w)));
-  assert.match(fs.readFileSync(agentLogPath(f.root, opKillFail.id), 'utf8'), /не удалось завершить зависший процесс/u);
+  assert.equal(killWarnings.filter(w => /не удалось завершить зависший процесс/u.test(w)).length, 0, 'killed:false warning must NOT duplicate to stderr/warnFn');
+  assert.equal(countKillFailLines(), 1);
+
+  // Repeated ticks within 60 s for same step+reason MUST be suppressed (no log spam).
+  const kfRes2 = await runKillFailTick(2015, 'EPERM');
+  const kfRes3 = await runKillFailTick(2059, 'EPERM');
+  assert.equal(kfRes2.killFailed, true);
+  assert.equal(kfRes2.warningLogged, false);
+  assert.equal(kfRes3.warningLogged, false);
+  assert.equal(countKillFailLines(), 1, 'repeated killed:false within 60 s must log at most once');
+
+  // After >= 60 s on U2 clock, next warning for same step+reason IS logged.
+  const kfRes4 = await runKillFailTick(2065, 'EPERM');
+  assert.equal(kfRes4.warningLogged, true);
+  assert.equal(countKillFailLines(), 2, 'killed:false after >= 60 s must log again');
+
+  // Different reason on same step logs immediately (dedup is by step AND reason), then throttles within 60 s.
+  const kfRes5 = await runKillFailTick(2070, 'EACCES');
+  assert.equal(kfRes5.warningLogged, true);
+  assert.equal(countKillFailLines(), 3);
+  const kfRes5b = await runKillFailTick(2075, 'EACCES');
+  assert.equal(kfRes5b.warningLogged, false);
+  assert.equal(countKillFailLines(), 3);
+
+  // Different step stalls after its own 30-min no-progress window, logs on first failure, then throttles within 60 s.
+  updateOperation(f.root, opKillFail.id, d => {
+    d.stepDeadline = { step: 'replace', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.replace };
+  });
+  // Observe the operation update (resets progress clock to 2080), then stall 30+ min later at 3900.
+  const kfStepProgress = await runKillFailTick(2080, 'EPERM');
+  assert.equal(kfStepProgress.mode, 'monitor');
+  assert.equal(kfStepProgress.killFailed, undefined);
+  const kfRes6 = await runKillFailTick(3900, 'EPERM');
+  assert.equal(kfRes6.killFailed, true);
+  assert.equal(kfRes6.warningLogged, true);
+  assert.equal(countKillFailLines(), 4);
+  const kfRes6b = await runKillFailTick(3920, 'EPERM');
+  assert.equal(kfRes6b.killFailed, true);
+  assert.equal(kfRes6b.warningLogged, false);
+  assert.equal(countKillFailLines(), 4);
+  assert.equal(killWarnings.filter(w => /не удалось завершить зависший процесс/u.test(w)).length, 0, 'killed:false warning must never be duplicated to stderr');
   closeOperation(f.root, opKillFail.id, { outcome: 'not-installed', exitKind: 'stopped', removeActiveFile: true });
 
   // 3. Important #3: Emergency rollback reuses already-fetched temporary bare repo (`op.tempRepo`) with ZERO source fetches,
@@ -2430,4 +2479,265 @@ test('MONO-1131 Astra r1: pulse timer keeps live agent alive under real watchdog
   assert.equal(rollingText.includes('entry-01'), false, 'oldest entries must be trimmed from the start');
   assert.equal(rollingText.includes('entry-12'), true, 'newest entries must be retained');
   assert.equal(redactAndTruncateText(signedUrl, { maxBytes: 1024 }).text.includes('deadbeefcafebabe1234'), false);
+});
+
+test('MONO-1131 Astra r2: hung rollback child killed after 30m awake window & lock released, live heartbeat spares child, URL credentials stripped from agent-context and operation', async t => {
+  const f = makeFakeInstallEnv(t);
+  const BOOT_A = 'boot-1131-astra-r2';
+  const makeClock = sec => ({ bootUuid: BOOT_A, freq: '1000', ticks: String(sec * 1000) });
+  const productsRoot = path.dirname(f.root);
+  const installLock = path.join(productsRoot, 'pack-install.lock');
+
+  // Helper: wait until a predicate returns truthy (bounded timeout).
+  const waitUntil = async (fn, timeoutMs = 10_000, stepMs = 30) => {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      const val = fn();
+      if (val) return val;
+      if (Date.now() >= end) return null;
+      await new Promise(resolve => setTimeout(resolve, stepMs));
+    }
+  };
+  const isAlive = pid => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+
+  // --- 1a. Hung rollback child without heartbeat or operation update is killed after 30 min awake (fake U2 clock) ---
+  // Build a real stub pack whose bundle/scripts/pack-install.mjs hangs indefinitely after signaling startup.
+  const hangPack = path.join(f.tmp, 'stub-hung-pack');
+  fs.mkdirSync(path.join(hangPack, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(hangPack, 'VERSION'), '1.2.0\n');
+  fs.writeFileSync(path.join(hangPack, 'package.json'), '{"name":"stub","type":"module"}\n');
+  const hangReadyFile = path.join(f.tmp, 'hung-child-ready.json');
+  fs.writeFileSync(path.join(hangPack, 'scripts/pack-install.mjs'), [
+    'import fs from "node:fs";',
+    `fs.writeFileSync(${JSON.stringify(hangReadyFile)}, JSON.stringify({ pid: process.pid }));`,
+    'setInterval(() => {}, 60_000);',
+  ].join('\n'));
+
+  const opHung = createOperation(f.root, {
+    id: 'op-1131-r2-hung-child', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot, bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999301, procStart: 'dead-inst-r2', processGroup: 999301 },
+  }).operation;
+  updateOperation(f.root, opHung.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+    d.stepDeadline = { step: 'pointer', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.pointer };
+  });
+  const stagedHung = stageAgentBundle({
+    root: f.root,
+    opId: opHung.id,
+    sourcePackRoot: hangPack,
+    context: { root: f.root, productsRoot, repo: f.repo, config: f.config, tag: 'v1.2.0', home: f.home },
+  });
+
+  let fakeSec = 100;
+  const fakeReadClock = () => makeClock(fakeSec);
+  const killTargets = [];
+  const trackedKillGroup = (rec, bUuid) => {
+    killTargets.push({ pid: rec?.pid, procStart: rec?.procStart, processGroup: rec?.processGroup });
+    return killVerifiedProcessGroup(rec, bUuid);
+  };
+
+  let step1Done = false;
+  const step1Promise = runAgentRecoveryStep({
+    root: f.root,
+    opId: opHung.id,
+    pubNumber: 2,
+    opDir: stagedHung.opDir,
+    bundleSha256: stagedHung.bundleSha256,
+    label: agentLabelFor(f.root, 2, opHung.id),
+    productsRoot,
+    readClock: fakeReadClock,
+    childMonitorIntervalMs: 30,
+    killGroupFn: trackedKillGroup,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  }).then(r => { step1Done = true; return r; });
+
+  const childInfo1 = await waitUntil(() => (fs.existsSync(hangReadyFile) ? readJson(hangReadyFile) : null));
+  assert.ok(childInfo1?.pid > 0, 'hung rollback child must start');
+  t.after(() => { try { process.kill(-childInfo1.pid, 'SIGKILL'); } catch {} });
+
+  // Confirm pack-install.lock was transferred to the hung child.
+  const lockDuringHang = await waitUntil(() => {
+    try {
+      const h = readJson(installLock);
+      return h?.pid === childInfo1.pid ? h : null;
+    } catch { return null; }
+  });
+  assert.equal(lockDuringHang?.pid, childInfo1.pid, 'pack-install.lock must be held by the rollback child');
+
+  // At 15 min awake (< 30 min window): hung child must NOT be killed yet.
+  fakeSec = 1000;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(step1Done, false, 'hung child must not be killed before 30 min awake window');
+  assert.equal(isAlive(childInfo1.pid), true, 'child must still be alive at 15 min');
+
+  // Advance past 30 min awake (>= 1800 s since spawn at 100 s): agent kills child's verified process group!
+  fakeSec = 1950;
+  const res1 = await step1Promise;
+  assert.equal(res1.mode, 'rollback');
+  assert.equal(res1.outcome, 'retry');
+  assert.equal(res1.case, 'child-died-after-transfer');
+  assert.equal(res1.failures, 1);
+  assert.equal(isAlive(childInfo1.pid), false, 'hung child process must be terminated after stall window');
+  assert.ok(killTargets.some(k => k.pid === childInfo1.pid && Boolean(k.procStart)), 'killGroupFn must receive child pid and verified procStart');
+  assert.equal(readJson(installLock).pid, process.pid, 'hung child must no longer hold pack-install.lock');
+  assert.match(fs.readFileSync(agentLogPath(f.root, opHung.id), 'utf8'), /нет прогресса дочернего отката/u);
+
+  // On 3rd consecutive failure (exhausted), hung child is killed AND pack-install.lock is completely released!
+  fs.rmSync(hangReadyFile, { force: true });
+  recordAgentFailure(stagedHung.opDir, { kind: 'child-died-after-transfer', reason: 'second stall', step: 'rollback' });
+  fakeSec = 2000;
+  const step3Promise = runAgentRecoveryStep({
+    root: f.root,
+    opId: opHung.id,
+    pubNumber: 2,
+    opDir: stagedHung.opDir,
+    bundleSha256: stagedHung.bundleSha256,
+    label: agentLabelFor(f.root, 2, opHung.id),
+    productsRoot,
+    readClock: fakeReadClock,
+    childMonitorIntervalMs: 30,
+    killGroupFn: trackedKillGroup,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  });
+  const childInfo3 = await waitUntil(() => (fs.existsSync(hangReadyFile) ? readJson(hangReadyFile) : null));
+  assert.ok(childInfo3?.pid > 0, '3rd hung rollback child must start');
+  t.after(() => { try { process.kill(-childInfo3.pid, 'SIGKILL'); } catch {} });
+  fakeSec = 3850;
+  const res3 = await step3Promise;
+  assert.equal(res3.mode, 'rollback');
+  assert.equal(res3.outcome, 'rollback-incomplete');
+  assert.equal(res3.failures, 3);
+  assert.equal(res3.exitCode, 0);
+  assert.equal(isAlive(childInfo3.pid), false, '3rd hung child must be killed');
+  assert.equal(fs.existsSync(installLock), false, 'pack-install.lock must be completely released after hung child exhaustion');
+  closeOperation(f.root, opHung.id, { outcome: 'rollback-incomplete', exitKind: 'stopped', removeActiveFile: true });
+
+  // --- 1b. Rollback child with matching heartbeat is NOT killed past 30 min from spawn, and exits cleanly ---
+  const hbPack = path.join(f.tmp, 'stub-hb-pack');
+  fs.mkdirSync(path.join(hbPack, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(hbPack, 'VERSION'), '1.2.0\n');
+  fs.writeFileSync(path.join(hbPack, 'package.json'), '{"name":"stub","type":"module"}\n');
+  const hbReadyFile = path.join(f.tmp, 'hb-child-ready.json');
+  const hbDoneFlag = path.join(f.tmp, 'hb-child-done.flag');
+  const runtimeUrl = new URL('./runtime.mjs', import.meta.url).href;
+  const opModUrl = new URL('./workbench-operation.mjs', import.meta.url).href;
+  fs.writeFileSync(path.join(hbPack, 'scripts/pack-install.mjs'), [
+    'import fs from "node:fs";',
+    `import { transferLock } from ${JSON.stringify(runtimeUrl)};`,
+    `import { closeOperation } from ${JSON.stringify(opModUrl)};`,
+    'const args = process.argv.slice(2);',
+    'const val = flag => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };',
+    `fs.writeFileSync(${JSON.stringify(hbReadyFile)}, JSON.stringify({ pid: process.pid }));`,
+    'const timer = setInterval(() => {',
+    `  if (!fs.existsSync(${JSON.stringify(hbDoneFlag)})) return;`,
+    '  clearInterval(timer);',
+    '  closeOperation(val("--root"), val("--operation-id"), { outcome: "rolled-back", collected: true, removeActiveFile: true });',
+    `  transferLock(${JSON.stringify(installLock)}, {`,
+    '    expectedLockId: val("--adopted-lock-id"),',
+    '    targetHolder: { pid: Number(val("--agent-pid")), procStart: val("--agent-start"), processGroup: Number(val("--agent-group")), lockId: val("--return-lock-id"), operationId: val("--operation-id") },',
+    '  });',
+    '  process.stdout.write(JSON.stringify({ code: 0, outcome: "rolled-back" }) + "\\n");',
+    '  process.exit(0);',
+    '}, 25);',
+  ].join('\n'));
+
+  const opHb = createOperation(f.root, {
+    id: 'op-1131-r2-hb-child', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot, bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999302, procStart: 'dead-inst-hb', processGroup: 999302 },
+  }).operation;
+  updateOperation(f.root, opHb.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+  });
+  const stagedHb = stageAgentBundle({
+    root: f.root,
+    opId: opHb.id,
+    sourcePackRoot: hbPack,
+    context: { root: f.root, productsRoot, repo: f.repo, config: f.config, tag: 'v1.2.0', home: f.home },
+  });
+
+  fakeSec = 100;
+  let hbDone = false;
+  const hbPromise = runAgentRecoveryStep({
+    root: f.root,
+    opId: opHb.id,
+    pubNumber: 2,
+    opDir: stagedHb.opDir,
+    bundleSha256: stagedHb.bundleSha256,
+    label: agentLabelFor(f.root, 2, opHb.id),
+    productsRoot,
+    readClock: fakeReadClock,
+    childMonitorIntervalMs: 30,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  }).then(r => { hbDone = true; return r; });
+
+  const hbChildInfo = await waitUntil(() => (fs.existsSync(hbReadyFile) ? readJson(hbReadyFile) : null));
+  assert.ok(hbChildInfo?.pid > 0, 'heartbeat rollback child must start');
+  t.after(() => { try { process.kill(-hbChildInfo.pid, 'SIGKILL'); } catch {} });
+  const hbChildStart = processStart(hbChildInfo.pid);
+
+  // Advance to t=1000 (15 min) and emit matching child heartbeat so progress clock advances to 1000.
+  fakeSec = 1000;
+  writeInstallerHeartbeat(stagedHb.opDir, {
+    opId: opHb.id,
+    pid: hbChildInfo.pid,
+    procStart: hbChildStart,
+    step: 'rollback',
+    readClock: fakeReadClock,
+  });
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  // Advance to t=2200 (35 min since spawn, but only 20 min since heartbeat < 30 min window): child MUST stay alive!
+  fakeSec = 2200;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(hbDone, false, 'child with recent heartbeat must NOT be killed at 35 min total / 20 min since heartbeat');
+  assert.equal(isAlive(hbChildInfo.pid), true, 'child with recent heartbeat must remain alive');
+
+  // Let child complete cleanly.
+  fs.writeFileSync(hbDoneFlag, 'ok');
+  const hbRes = await hbPromise;
+  assert.equal(hbRes.mode, 'cleanup');
+  assert.equal(hbRes.outcome, 'rolled-back');
+  assert.equal(fs.existsSync(installLock), false);
+
+  // --- 3. Astra r2 #3: Credentials (userinfo + secret query params) stripped before writing agent-context.json & operation.json ---
+  const dirtySource = 'https://alice:SuperSecretPass99@github.com/darkdepot/mono.git?X-Amz-Signature=deadbeef1234&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE&sig=sigVal1&signature=sigVal2&token=tokVal3&access_token=accVal4&ref=main';
+  const expectedClean = 'https://github.com/darkdepot/mono.git?ref=main';
+  assert.equal(sanitizeUrlCredentials(dirtySource), expectedClean);
+  assert.equal(sanitizeOperationPackSource(dirtySource), expectedClean);
+
+  const opSan = createOperation(f.root, {
+    id: 'op-1131-r2-sanitize', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot, bootUuid: BOOT_A, home: f.home,
+    packSource: dirtySource,
+    installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
+  }).operation;
+  assert.equal(opSan.packSource, expectedClean, 'createOperation must strip credentials from packSource');
+  const updatedSan = updateOperation(f.root, opSan.id, d => { d.packSource = dirtySource; });
+  assert.equal(updatedSan.packSource, expectedClean, 'updateOperation must strip credentials from packSource');
+
+  const stagedSan = stageAgentBundle({
+    root: f.root,
+    opId: opSan.id,
+    sourcePackRoot: REPO_ROOT,
+    context: { root: f.root, productsRoot, source: dirtySource, tag: 'v1.2.0', home: f.home },
+  });
+  const ctxOnDisk = readAgentContext(stagedSan.opDir);
+  assert.equal(ctxOnDisk.source, expectedClean, 'stageAgentBundle must strip credentials before writing agent-context.json');
+  const rawCtx = fs.readFileSync(path.join(stagedSan.opDir, 'agent-context.json'), 'utf8');
+  for (const secret of ['SuperSecretPass99', 'deadbeef1234', 'AKIAIOSFODNN7EXAMPLE', 'sigVal1', 'sigVal2', 'tokVal3', 'accVal4']) {
+    assert.equal(rawCtx.includes(secret), false, `agent-context.json must not contain ${secret}`);
+  }
+  closeOperation(f.root, opSan.id, { outcome: 'not-installed', exitKind: 'stopped', removeActiveFile: true });
+  const archivedSanRaw = fs.readFileSync(path.join(f.root, 'workbench/operations', `${opSan.id}.json`), 'utf8');
+  for (const secret of ['SuperSecretPass99', 'deadbeef1234', 'AKIAIOSFODNN7EXAMPLE', 'sigVal1', 'sigVal2', 'tokVal3', 'accVal4']) {
+    assert.equal(archivedSanRaw.includes(secret), false, `archived operation must not contain ${secret}`);
+  }
 });

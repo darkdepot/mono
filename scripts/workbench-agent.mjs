@@ -24,6 +24,7 @@ import {
   readJson,
   reclaimLock,
   redactSecrets,
+  sanitizeUrlCredentials,
   syncDir,
   transferLock,
   verifyOwnedLock,
@@ -63,6 +64,8 @@ export const AGENT_FIRST_LOCK_WINDOW_MS = 30_000;
 export const AGENT_PULSE_TIMEOUT_S = 30n;
 export const AGENT_PULSE_INTERVAL_MS = 10_000;
 export const AGENT_LOG_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB rolling operation log cap
+export const KILL_FAIL_WARN_INTERVAL_S = 60; // throttle repeated killGroupFn failures to <= 1/min per step+reason
+export const CHILD_STALL_POLL_INTERVAL_MS = 5_000;
 export const INSTALLER_STEP_WARN_TIMEOUT_S = 600; // 10 minutes soft step threshold (warning only)
 export const INSTALLER_NO_PROGRESS_TIMEOUT_S = 1800n; // 30 minutes active (awake) time on U2 clock without progress
 export const INSTALLER_HEARTBEAT_INTERVAL_MS = 15_000;
@@ -662,7 +665,7 @@ export function stageAgentBundle({ root, opId, sourcePackRoot, context = null })
     productsRoot: context?.productsRoot ? path.resolve(context.productsRoot) : path.dirname(realRoot),
     repo: context?.repo ? path.resolve(context.repo) : null,
     ...(context?.tempRepo ? { tempRepo: path.resolve(context.tempRepo) } : {}),
-    ...(context?.source ? { source: String(context.source) } : {}),
+    ...(context?.source ? { source: sanitizeUrlCredentials(String(context.source)) } : {}),
     config: context?.config ? path.resolve(context.config) : null,
     profiles: Array.isArray(context?.profiles)
       ? context.profiles.map(p => (typeof p === 'string' ? { name: path.basename(p), dir: path.resolve(p) } : { name: p.name, dir: path.resolve(p.dir) }))
@@ -1181,6 +1184,43 @@ function writeMonitorState(opDir, state) {
   try {
     atomicJson(path.join(opDir, 'monitor-state.json'), { schema: 1, ...state }, { durable: false });
   } catch { /* best effort */ }
+}
+
+function readMatchingHeartbeat(opDir, opId, proc) {
+  const rawHb = readInstallerHeartbeat(opDir);
+  if (!rawHb) return null;
+  if (rawHb.opId && rawHb.opId !== opId) return null;
+  if (proc?.pid && rawHb.pid !== proc.pid) return null;
+  if (proc?.procStart && rawHb.procStart && rawHb.procStart !== proc.procStart) return null;
+  return rawHb;
+}
+
+function heartbeatFingerprint(hb) {
+  return hb ? `${hb.updatedAt ?? ''}|${hb.clock?.ticks ?? ''}|${hb.step ?? ''}` : null;
+}
+
+function shouldEmitKillFailWarning(warnMap, dedupKey, clock) {
+  const prev = warnMap?.[dedupKey];
+  if (!prev) return true;
+  if (clock?.ok && prev.clock) {
+    const ev = evaluateActiveWindow({
+      baseClock: prev.clock,
+      lastClock: prev.clock,
+      currentClock: clock.reading,
+      limitSeconds: BigInt(KILL_FAIL_WARN_INTERVAL_S),
+    });
+    if (ev.status === 'ok') return ev.expired;
+  }
+  if (Number.isFinite(prev.atMs)) {
+    return Date.now() - prev.atMs >= KILL_FAIL_WARN_INTERVAL_S * 1000;
+  }
+  return true;
+}
+
+function pruneKillFailMap(warnMap) {
+  const entries = Object.entries(warnMap ?? {});
+  if (entries.length <= 64) return warnMap ?? {};
+  return Object.fromEntries(entries.slice(-64));
 }
 
 function operationProgressFingerprint(op) {
@@ -1717,6 +1757,7 @@ export async function runAgentRecoveryStep({
   keepLockForCollect = false,
   noProgressTimeoutSeconds = INSTALLER_NO_PROGRESS_TIMEOUT_S,
   pulseIntervalMs = null,
+  childMonitorIntervalMs = null,
   warnFn = null,
   readClock = null,
   launchctl = defaultLaunchctl,
@@ -1810,6 +1851,7 @@ export async function runAgentRecoveryStep({
   const monitoringChild = Boolean(childAlive);
   let installerStalled = false;
   let stallElapsedSec = null;
+  let monitorSnapshot = null;
   if (monitoredProc) {
     if (op.waitingForHolder === true || !clock.ok) {
       return {
@@ -1819,16 +1861,18 @@ export async function runAgentRecoveryStep({
         exitCode: 0,
       };
     }
-    const prevState = readMonitorState(opDir);
-    const rawHb = readInstallerHeartbeat(opDir);
-    const hb = rawHb &&
-      (!rawHb.opId || rawHb.opId === opId) &&
-      (!monitoredProc.pid || rawHb.pid === monitoredProc.pid) &&
-      (!monitoredProc.procStart || !rawHb.procStart || rawHb.procStart === monitoredProc.procStart)
-      ? rawHb
-      : null;
+    const rawPrevState = readMonitorState(opDir);
+    const sameMonitoredProc = Boolean(
+      rawPrevState && (
+        rawPrevState.monitoredPid === undefined ||
+        (rawPrevState.monitoredPid === monitoredProc.pid &&
+          (rawPrevState.monitoredProcStart ?? null) === (monitoredProc.procStart ?? null))
+      ),
+    );
+    const prevState = sameMonitoredProc ? rawPrevState : null;
+    const hb = readMatchingHeartbeat(opDir, opId, monitoredProc);
     const opFp = operationProgressFingerprint(op);
-    const hbFp = hb ? `${hb.updatedAt ?? ''}|${hb.clock?.ticks ?? ''}|${hb.step ?? ''}` : null;
+    const hbFp = heartbeatFingerprint(hb);
     const sawProgress = Boolean(
       prevState && (
         prevState.lastOpFingerprint !== opFp ||
@@ -1836,7 +1880,9 @@ export async function runAgentRecoveryStep({
       ),
     );
     const diskClock = latestClockMatchingBoot(
-      [op.lastProgressClock, op.stepDeadline?.startedClock, hb?.clock],
+      monitoringChild && !sameMonitoredProc
+        ? [hb?.clock]
+        : [op.lastProgressClock, op.stepDeadline?.startedClock, hb?.clock],
       bootUuid,
       clock.reading.freq,
     );
@@ -1857,6 +1903,9 @@ export async function runAgentRecoveryStep({
           : (latestClockMatchingBoot([prevClock, diskClock], bootUuid, clock.reading.freq) ?? clock.reading);
 
     const warnedSteps = Array.isArray(prevState?.warnedSteps) ? [...prevState.warnedSteps] : [];
+    const killFailWarned = (prevState?.killFailWarned && typeof prevState.killFailWarned === 'object')
+      ? { ...prevState.killFailWarned }
+      : {};
     let stepOverdue = false;
     let stepWarning = null;
     let stepElapsedSec = null;
@@ -1898,13 +1947,17 @@ export async function runAgentRecoveryStep({
       }
     }
 
-    writeMonitorState(opDir, {
+    monitorSnapshot = {
+      monitoredPid: monitoredProc.pid,
+      monitoredProcStart: monitoredProc.procStart ?? null,
       lastOpFingerprint: opFp,
       lastHeartbeatFingerprint: hbFp,
       lastProgressClock: progressClock,
       warnedSteps: warnedSteps.slice(-64),
+      killFailWarned: pruneKillFailMap(killFailWarned),
       updatedAt: new Date().toISOString(),
-    });
+    };
+    writeMonitorState(opDir, monitorSnapshot);
 
     if (!installerStalled) {
       return {
@@ -1921,31 +1974,45 @@ export async function runAgentRecoveryStep({
         exitCode: 0,
       };
     }
-
-    const stallMsg = `нет прогресса ${monitoringChild ? 'дочернего отката' : 'установщика'} ${Math.floor(stallElapsedSec)} с активного времени (порог ${noProgressTimeoutSeconds} с); запускаем восстановление`;
-    appendAgentLog(logFile, stallMsg);
-    emitWarning(stallMsg);
   }
 
-  // Active process stalled (or installer still needed termination) -> kill verified process group first.
+  // Active process stalled -> kill verified process group first.
   // If killGroupFn returns killed: false (without alreadyDead: true), do NOT proceed to recovery:
-  // log a warning and retry on the next tick.
+  // log warning at most once per minute per (step, reason) ONLY to the agent log (no stderr duplicate)
+  // and retry on the next tick.
   if (monitoredProc && installerStalled) {
     const killRes = killGroupFn({ ...monitoredProc, bootUuid: monitoredProc.bootUuid ?? op.bootUuid }, bootUuid);
     if (!killRes || (killRes.killed === false && !killRes.alreadyDead)) {
+      const stepName = op.stepDeadline?.step ?? op.phase ?? 'unknown';
       const killReason = killRes?.reason ?? 'не удалось завершить группу процессов';
-      const warnMsg = `предупреждение: не удалось завершить зависший процесс (${killReason}); восстановление отложено до следующего тика`;
-      appendAgentLog(logFile, warnMsg);
-      emitWarning(warnMsg);
+      const warnMsg = `предупреждение: не удалось завершить зависший процесс на шаге ${stepName} (${killReason}); восстановление отложено до следующего тика`;
+      const dedupKey = `${stepName}:${killReason}`;
+      const prevMap = monitorSnapshot?.killFailWarned ?? {};
+      let warningLogged = false;
+      if (shouldEmitKillFailWarning(prevMap, dedupKey, clock)) {
+        appendAgentLog(logFile, warnMsg);
+        warningLogged = true;
+        if (monitorSnapshot) {
+          monitorSnapshot.killFailWarned = pruneKillFailMap({
+            ...prevMap,
+            [dedupKey]: { clock: clock.ok ? clock.reading : null, atMs: Date.now() },
+          });
+          monitorSnapshot.updatedAt = new Date().toISOString();
+          writeMonitorState(opDir, monitorSnapshot);
+        }
+      }
       return {
         mode: 'monitor',
         ...(monitoringChild ? { childAlive: true } : {}),
         killFailed: true,
+        warningLogged,
         warning: warnMsg,
         reason: warnMsg,
         exitCode: 0,
       };
     }
+    const stallMsg = `нет прогресса ${monitoringChild ? 'дочернего отката' : 'установщика'} ${Math.floor(stallElapsedSec)} с активного времени (порог ${noProgressTimeoutSeconds} с); запускаем восстановление`;
+    appendAgentLog(logFile, stallMsg);
   }
 
   const chosen = selectAgentMode(op);
@@ -2131,7 +2198,8 @@ export async function runAgentRecoveryStep({
 
     const defaultSpawnRollbackChild = async ({ op: targetOp, agentHolder: ah, returnLockId: retId, installerScript, env: childEnv, transferToChild }) => {
       const childLockId = crypto.randomUUID();
-      const effectiveSource = targetOp.packSource ?? ctx.source ?? null;
+      const rawEffectiveSource = targetOp.packSource ?? ctx.source ?? null;
+      const effectiveSource = rawEffectiveSource ? sanitizeUrlCredentials(rawEffectiveSource) : null;
       const tempRepoPath = targetOp.tempRepo ?? ctx.tempRepo ?? null;
       let repoArgs = [];
       if (ctx.repo && stat(ctx.repo)?.isDirectory()) {
@@ -2178,26 +2246,130 @@ export async function runAgentRecoveryStep({
         updateOperation(realRoot, opId, draft => { draft.child = childHolder; });
       } catch { /* ignore if op already updated */ }
       transferToChild(childHolder);
+
+      // Apply the same 30-min awake U2 no-progress check to the running rollback child while awaiting close/error.
+      // Progress = child heartbeat (installer-heartbeat.json matching child PID/procStart) or operation.json update.
+      // Hung child -> kill its verified process group (with procStart check) so lock recovery runs cleanly.
+      const childSpawnClockSample = readMonotonicClock({ readClock });
+      let lastChildProgressClock = childSpawnClockSample.ok ? childSpawnClockSample.reading : null;
+      const initialOpSnap = (() => { try { return readOperation(realRoot); } catch { return targetOp; } })();
+      let lastChildOpFp = initialOpSnap ? operationProgressFingerprint(initialOpSnap) : null;
+      let lastChildHbFp = heartbeatFingerprint(readMatchingHeartbeat(opDir, opId, childHolder));
+      let childHasOpUpdate = false;
+      const childWarnedSteps = [];
+      const childKillFailWarned = {};
+      let childStalledReason = null;
+      let settled = false;
+
+      const checkChildStall = () => {
+        if (settled || childStalledReason) return;
+        const curClock = readMonotonicClock({ readClock });
+        if (!curClock.ok) return;
+        const curOp = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+        if (!curOp || curOp.id !== opId || curOp.open === false) return;
+        if (curOp.waitingForHolder === true) return;
+
+        const curBootUuid = curClock.reading.bootUuid;
+        const hb = readMatchingHeartbeat(opDir, opId, childHolder);
+        const opFp = operationProgressFingerprint(curOp);
+        const hbFp = heartbeatFingerprint(hb);
+        const sawOpProgress = lastChildOpFp !== null && opFp !== lastChildOpFp;
+        const sawHbProgress = Boolean(hbFp && hbFp !== lastChildHbFp);
+        const sawProgress = sawOpProgress || sawHbProgress;
+        if (sawOpProgress) childHasOpUpdate = true;
+        lastChildOpFp = opFp;
+        if (hbFp) lastChildHbFp = hbFp;
+
+        const candidateClocks = [
+          hb?.clock,
+          ...(childHasOpUpdate ? [curOp.lastProgressClock, curOp.stepDeadline?.startedClock] : []),
+        ];
+        const diskClock = latestClockMatchingBoot(candidateClocks, curBootUuid, curClock.reading.freq);
+        const prevClock = latestClockMatchingBoot([lastChildProgressClock], curBootUuid, curClock.reading.freq);
+        const diskAdvanced = Boolean(diskClock && (!prevClock || BigInt(diskClock.ticks) > BigInt(prevClock.ticks)));
+        lastChildProgressClock = !prevClock
+          ? (diskClock ?? curClock.reading)
+          : diskAdvanced
+            ? diskClock
+            : sawProgress
+              ? curClock.reading
+              : prevClock;
+
+        if (childHasOpUpdate && curOp.stepDeadline?.startedClock) {
+          const limitS = BigInt(curOp.stepDeadline.limitSeconds ?? INSTALLER_STEP_WARN_TIMEOUT_S);
+          const ev = evaluateActiveWindow({
+            baseClock: curOp.stepDeadline.startedClock,
+            lastClock: curOp.stepDeadline.startedClock,
+            currentClock: curClock.reading,
+            limitSeconds: limitS,
+          });
+          if (ev.status === 'ok' && ev.expired) {
+            const stepName = curOp.stepDeadline.step ?? 'unknown';
+            const warnKey = `${stepName}:${curOp.stepDeadline.startedClock.bootUuid}:${curOp.stepDeadline.startedClock.ticks}:${limitS}`;
+            if (!childWarnedSteps.includes(warnKey)) {
+              childWarnedSteps.push(warnKey);
+              appendAgentLog(logFile, `предупреждение: шаг дочернего отката ${stepName} выполняется ${Math.floor(ev.activeSec)} с (порог ${limitS} с); процесс жив, продолжаем ждать`);
+            }
+          }
+        }
+
+        if (!lastChildProgressClock) return;
+        const stallEv = evaluateActiveWindow({
+          baseClock: lastChildProgressClock,
+          lastClock: lastChildProgressClock,
+          currentClock: curClock.reading,
+          limitSeconds: BigInt(noProgressTimeoutSeconds),
+        });
+        if (stallEv.status !== 'ok' || !stallEv.expired) return;
+
+        const killRes = killGroupFn({ ...childHolder, bootUuid: childHolder.bootUuid ?? curBootUuid }, curBootUuid);
+        if (!killRes || (killRes.killed === false && !killRes.alreadyDead)) {
+          const stepName = curOp.stepDeadline?.step ?? curOp.phase ?? 'rollback';
+          const killReason = killRes?.reason ?? 'не удалось завершить группу процессов';
+          const dedupKey = `${stepName}:${killReason}`;
+          if (shouldEmitKillFailWarning(childKillFailWarned, dedupKey, curClock)) {
+            childKillFailWarned[dedupKey] = { clock: curClock.reading, atMs: Date.now() };
+            appendAgentLog(logFile, `предупреждение: не удалось завершить зависший дочерний откат на шаге ${stepName} (${killReason}); повторим на следующем тике`);
+          }
+          return;
+        }
+        childStalledReason = `нет прогресса дочернего отката ${Math.floor(stallEv.activeSec)} с активного времени (порог ${noProgressTimeoutSeconds} с)`;
+        appendAgentLog(logFile, `${childStalledReason}; группа процесса завершена`);
+      };
+
       return await new Promise(resolve => {
+        const pollMs = Math.max(25, Number(childMonitorIntervalMs) || CHILD_STALL_POLL_INTERVAL_MS);
+        const stallTimer = setInterval(checkChildStall, pollMs);
+        stallTimer.unref?.();
+        const finish = value => {
+          if (settled) return;
+          settled = true;
+          clearInterval(stallTimer);
+          resolve(value);
+        };
         child.once('error', err => {
           appendAgentLog(logFile, `rollback child spawn error: ${err.message}`, { env: childEnv });
-          resolve({ outcome: 'stopped', reason: err.message, childHolder });
+          finish({ outcome: 'stopped', reason: err.message, childHolder });
         });
         child.once('close', (code, signal) => {
           const safeStderr = stderrCollector.finish().trim();
           if (safeStderr) {
             appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) stderr:\n${safeStderr}`, { env: childEnv });
           }
+          if (childStalledReason) {
+            finish({ outcome: 'stopped', exitCode: code, signal, stalled: true, reason: childStalledReason, childHolder });
+            return;
+          }
           try {
             const parsed = JSON.parse(stdout.trim());
             if (parsed?.outcome !== 'rolled-back' || code !== 0) {
               appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) outcome=${parsed?.outcome ?? 'none'} reason=${parsed?.reason ?? ''}`, { env: childEnv });
             }
-            resolve({ ...parsed, exitCode: code, childHolder });
+            finish({ ...parsed, exitCode: code, childHolder });
           } catch {
             const fallbackReason = safeStderr || `child exit ${signal ?? code}`;
             appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) exited without JSON result`, { env: childEnv });
-            resolve({ outcome: code === 0 ? 'rolled-back' : 'stopped', exitCode: code, reason: fallbackReason, childHolder });
+            finish({ outcome: code === 0 ? 'rolled-back' : 'stopped', exitCode: code, reason: fallbackReason, childHolder });
           }
         });
       });

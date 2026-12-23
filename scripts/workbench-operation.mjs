@@ -280,7 +280,10 @@ export function archiveClosedOperation(root, op) {
   const historyDir = path.join(root, 'workbench/operations');
   durableDir(historyDir);
   const archiveFile = path.join(historyDir, `${op.id}.json`);
-  atomicJson(archiveFile, op);
+  const safeOp = typeof op?.packSource === 'string'
+    ? { ...op, packSource: sanitizeOperationPackSource(op.packSource) }
+    : op;
+  atomicJson(archiveFile, safeOp);
   return archiveFile;
 }
 
@@ -316,6 +319,54 @@ export function nextRollbackPublicationNumber(root, op = null, { home = os.homed
   const prevPubNum = Number.isInteger(op?.previousPublicationNumber) ? op.previousPublicationNumber : 0;
   const intentPubNum = Number.isInteger(op?.rollbackIntent?.publicationNumber) ? op.rollbackIntent.publicationNumber : 0;
   return Math.max(onDiskNum, opPubNum, prevPubNum, intentPubNum) + 1;
+}
+
+const OP_SECRET_QUERY_RE = /^(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)$/i;
+const OP_SECRET_KEY_RE = /(?:api[_-]?key|token|secret|passw(?:or)?d|authorization|credential|session)/i;
+const OP_TOKEN_PATTERNS = [
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]'],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]'],
+  [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, '[REDACTED]'],
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
+  [/\blin_api_[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.?[A-Za-z0-9_-]*/g, '[REDACTED]'],
+];
+
+// Self-contained URL credential stripper for operation.json (no runtime.mjs import so hooks/ stays standalone).
+export function sanitizeOperationPackSource(rawSource) {
+  if (typeof rawSource !== 'string') return null;
+  const trimmed = rawSource.trim();
+  if (!trimmed) return null;
+  let cleaned = trimmed;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'ssh:') {
+        parsed.password = '';
+        if (parsed.username && parsed.username !== 'git') parsed.username = '';
+      } else {
+        parsed.username = '';
+        parsed.password = '';
+      }
+      for (const [key, value] of [...parsed.searchParams.entries()]) {
+        const valueLooksSecret = OP_TOKEN_PATTERNS.some(([pattern]) => {
+          pattern.lastIndex = 0;
+          return pattern.test(value);
+        });
+        if (OP_SECRET_QUERY_RE.test(key) || OP_SECRET_KEY_RE.test(key) || valueLooksSecret) {
+          parsed.searchParams.delete(key);
+        }
+      }
+      cleaned = parsed.toString();
+    } catch {
+      cleaned = trimmed.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/i, '$1');
+    }
+  }
+  for (const [pattern, replacement] of OP_TOKEN_PATTERNS) {
+    cleaned = cleaned.replace(pattern, replacement);
+  }
+  return cleaned;
 }
 
 export function createOperation(root, {
@@ -382,7 +433,7 @@ export function createOperation(root, {
     waitingReportAt: null,
     bootUuid,
     tempRepo: tempRepo ? path.resolve(tempRepo) : null,
-    packSource: packSource ? String(packSource) : null,
+    packSource: packSource ? sanitizeOperationPackSource(packSource) : null,
     installer: installer ?? { pid: process.pid, procStart: null, processGroup: process.pid },
     installerParent: installerParent ?? null,
     agent: null,
@@ -574,6 +625,9 @@ export function updateOperation(root, opId, mutator, { verifyWriter = null } = {
   const next = returned && typeof returned === 'object' ? returned : draft;
   next.schema = OPERATION_SCHEMA;
   next.id = opId;
+  if (typeof next.packSource === 'string') {
+    next.packSource = sanitizeOperationPackSource(next.packSource);
+  }
   next.updatedAt = new Date().toISOString();
   const file = operationPath(realRoot);
   atomicJson(file, next);

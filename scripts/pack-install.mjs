@@ -9,7 +9,7 @@ export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
+import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
 import { verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
@@ -62,6 +62,20 @@ const inside = (file, dir) => file === dir || file?.startsWith(dir + path.sep);
 const installerRoot = fileURLToPath(new URL('../', import.meta.url));
 const workbenchStateRoot = home => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/orchestrator/mono-agent-workflow');
 
+export function buildGitFetchEnv(fetchSource, env = process.env) {
+  const fetchEnv = {
+    ...Object.fromEntries(Object.entries(env ?? {}).filter(([key]) => !key.startsWith('GIT_'))),
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
+  };
+  const runtimeToken = env?.GH_TOKEN || env?.GITHUB_TOKEN;
+  if (runtimeToken && typeof fetchSource === 'string' && /^https:\/\/github\.com\//i.test(fetchSource)) {
+    fetchEnv.GIT_CONFIG_COUNT = '1';
+    fetchEnv.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraHeader';
+    fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${runtimeToken}`).toString('base64')}`;
+  }
+  return fetchEnv;
+}
+
 function openReleaseRepo(options) {
   const configuredSource = options.source ?? options.env?.MONO_PACK_SOURCE ?? null;
   const tagPresentInRepo = (repoDir, tag) => {
@@ -72,10 +86,6 @@ function openReleaseRepo(options) {
       return false;
     }
   };
-  const makeFetchEnv = () => ({
-    ...Object.fromEntries(Object.entries(options.env).filter(([key]) => !key.startsWith('GIT_'))),
-    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
-  });
   const fetchTagInto = (repoDir, sourceUrl, tag) => {
     if (!/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(tag ?? '')) throw new Error('release tag v<VERSION> required');
     if (tagPresentInRepo(repoDir, tag)) return;
@@ -84,7 +94,7 @@ function openReleaseRepo(options) {
     }
     const fetchSource = path.isAbsolute(sourceUrl) ? pathToFileURL(path.resolve(sourceUrl)).href : sourceUrl;
     run('git', ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false',
-      'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: makeFetchEnv() });
+      'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: buildGitFetchEnv(fetchSource, options.env) });
   };
   if (options.repo) {
     if (!path.isAbsolute(options.repo)) throw new Error('absolute --repo required');
@@ -107,7 +117,7 @@ function openReleaseRepo(options) {
   const git = releaseGit(repo, options.env);
   try {
     git('init', '--bare', '-q');
-    if (GITHUB_REMOTE_RE.test(source)) git('remote', 'add', 'origin', source);
+    if (GITHUB_REMOTE_RE.test(source)) git('remote', 'add', 'origin', sanitizeUrlCredentials(source, options.env) ?? source);
   } catch (error) {
     fs.rmSync(repo, { recursive: true, force: true });
     throw error;
@@ -1013,6 +1023,45 @@ export function installRecord(file) {
   return { ...record, places };
 }
 
+const NOTHING_TO_ROLLBACK_REASON = 'откатывать нечего: нет открытой операции с откатом или незавершённого отката';
+
+function hasUnfinishedTagRollbackAt(root, tag) {
+  if (!tag) return false;
+  try {
+    const pf = path.join(root, 'landing/install', `${tag}.progress.json`);
+    if (!fs.existsSync(pf)) return false;
+    const p = readJson(pf);
+    return p?.phase === 'rollback' && p?.outcome !== 'rolled-back';
+  } catch {
+    return false;
+  }
+}
+
+function checkRollbackNeededBeforeOpen({ root, tag = null, opSupported = true, isPidAlive = undefined, readClock = null }) {
+  const existingOp = opSupported ? (() => { try { return readOperation(root); } catch { return null; } })() : null;
+  const bootSamplePre = opSupported ? readMonotonicClock({ readClock }) : { ok: false };
+  const bootUuidPre = bootSamplePre.ok ? bootSamplePre.reading.bootUuid : currentBootUuid();
+  const openOpExists = Boolean(existingOp && existingOp.open !== false);
+  const openOpDead = openOpExists && isOperationProcessDead(existingOp, { isPidAlive, currentBootUuid: bootUuidPre });
+  const openOpHasRollback = openOpExists && (
+    existingOp.outcome === 'rollback-incomplete' ||
+    Boolean(existingOp.rollbackIntent) ||
+    existingOp.phase === 'rollback' ||
+    (openOpDead && !existingOp.readyAt && existingOp.startedReplacement && existingOp.tag && tag && existingOp.tag !== tag)
+  );
+  if (openOpExists && !openOpDead) {
+    return {
+      status: 'busy',
+      openOperationId: existingOp.id,
+      reason: `открыта операция ${existingOp.id} (фаза ${existingOp.phase}${existingOp.outcome ? ', исход ' + existingOp.outcome : ''})`,
+    };
+  }
+  if (!openOpHasRollback && !hasUnfinishedTagRollbackAt(root, tag)) {
+    return { status: 'nothing-to-rollback', reason: NOTHING_TO_ROLLBACK_REASON };
+  }
+  return { status: 'proceed' };
+}
+
 async function installMultiPlace(input, overrides = {}) {
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
   const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
@@ -1227,46 +1276,36 @@ async function installMultiPlace(input, overrides = {}) {
     let resumedPostDecision = false;
     let resumedPostReadyAt = false;
     let u5Selection = null;
-    const configuredPackSource = options.source ?? options.env?.MONO_PACK_SOURCE ?? (releaseRepo.temporary ? releaseRepo.source : null);
-    const hasUnfinishedTagRollback = tag => {
-      try {
-        const pf = path.join(root, 'landing/install', `${tag}.progress.json`);
-        if (!fs.existsSync(pf)) return false;
-        const p = readJson(pf);
-        return p?.phase === 'rollback' && p?.outcome !== 'rolled-back';
-      } catch {
-        return false;
-      }
-    };
+    // Persist ONLY the actually used source (never MONO_PACK_SOURCE or unused --source when `--repo` was used)
+    // and always strip embedded URL credentials (userinfo and secret query params) before writing to disk.
+    const actualPackSource = releaseRepo.temporary
+      ? sanitizeUrlCredentials(releaseRepo.source, options.env)
+      : null;
     const nothingToRollbackResult = () => ({
       ...result,
       code: 0,
       outcome: 'nothing-to-rollback',
-      reason: 'откатывать нечего: нет открытой операции с откатом или незавершённого отката',
+      reason: NOTHING_TO_ROLLBACK_REASON,
     });
     if (options.mode === 'rollback' && !options.operationId) {
-      const existingOp = opSupported ? (() => { try { return readOperation(wb.root); } catch { return null; } })() : null;
-      const bootSamplePre = opSupported ? readMonotonicClock({ readClock: options.readClock }) : { ok: false };
-      const bootUuidPre = bootSamplePre.ok ? bootSamplePre.reading.bootUuid : currentBootUuid();
-      const openOpExists = Boolean(existingOp && existingOp.open !== false);
-      const openOpDead = openOpExists && isOperationProcessDead(existingOp, { isPidAlive: options.isPidAlive, currentBootUuid: bootUuidPre });
-      const openOpHasRollback = openOpExists && (
-        existingOp.outcome === 'rollback-incomplete' ||
-        Boolean(existingOp.rollbackIntent) ||
-        existingOp.phase === 'rollback' ||
-        (openOpDead && !existingOp.readyAt && existingOp.startedReplacement && existingOp.tag && existingOp.tag !== expected.tag)
-      );
-      if (openOpExists && !openOpDead) {
+      const rbPreCheck = checkRollbackNeededBeforeOpen({
+        root: opSupported ? wb.root : root,
+        tag: expected.tag,
+        opSupported,
+        isPidAlive: options.isPidAlive,
+        readClock: options.readClock,
+      });
+      if (rbPreCheck.status === 'busy') {
         return {
           ...result,
           code: 1,
           outcome: 'stopped',
           errorCode: 'EOPOPEN',
-          openOperationId: existingOp.id,
-          reason: `открыта операция ${existingOp.id} (фаза ${existingOp.phase}${existingOp.outcome ? ', исход ' + existingOp.outcome : ''})`,
+          openOperationId: rbPreCheck.openOperationId,
+          reason: rbPreCheck.reason,
         };
       }
-      if (!openOpHasRollback && !hasUnfinishedTagRollback(expected.tag)) {
+      if (rbPreCheck.status === 'nothing-to-rollback') {
         return nothingToRollbackResult();
       }
     }
@@ -1283,6 +1322,29 @@ async function installMultiPlace(input, overrides = {}) {
         }
         resumedPostDecision = Boolean(!activeOp.readyAt && (activeOp.outcome === 'installed' || activeOp.outcome === 'rolled-back'));
         resumedIncompleteRollback = !resumedPostDecision && (activeOp.outcome === 'rollback-incomplete' || Boolean(activeOp.rollbackIntent) || activeOp.phase === 'rollback');
+        if (options.mode === 'rollback') {
+          const preHasFactualRollback = Boolean(
+            hasUnfinishedTagRollbackAt(root, expected.tag) ||
+            resumedIncompleteRollback ||
+            activeOp.rollbackIntent ||
+            activeOp.phase === 'rollback',
+          );
+          if (!preHasFactualRollback) {
+            const nothingRes = nothingToRollbackResult();
+            if (activeOp.open !== false) {
+              try {
+                closeOperation(wb.root, activeOp.id, {
+                  outcome: 'nothing-to-rollback',
+                  exitKind: 'stopped',
+                  reason: nothingRes.reason,
+                  removeActiveFile: true,
+                });
+                activeOp = null;
+              } catch { /* best effort */ }
+            }
+            return nothingRes;
+          }
+        }
         if (verifiedInstallerParent && !activeOp.installerParent) {
           activeOp = updateOperation(wb.root, activeOp.id, op => { op.installerParent = verifiedInstallerParent; });
         }
@@ -1298,7 +1360,7 @@ async function installMultiPlace(input, overrides = {}) {
             profiles: wb.profiles.map(p => p.name),
             bootUuid,
             tempRepo: releaseRepo.temporary ? releaseRepo.repo : null,
-            packSource: configuredPackSource,
+            packSource: actualPackSource,
             installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
             installerParent: verifiedInstallerParent,
             previousControl: {},
@@ -1318,13 +1380,13 @@ async function installMultiPlace(input, overrides = {}) {
         resumedPostDecision = Boolean(opened.resumedPostDecision);
         resumedPostReadyAt = Boolean(opened.resumedPostReadyAt);
       }
-      // Record temporary bare-repo path and configured source (including MONO_PACK_SOURCE) on the operation
+      // Record temporary bare-repo path and actually-used sanitized source on the operation
       // so emergency rollback can reuse already-fetched tags or fall back to the original source.
-      if ((releaseRepo.temporary && activeOp.tempRepo !== releaseRepo.repo) || (configuredPackSource && !activeOp.packSource)) {
+      if ((releaseRepo.temporary && activeOp.tempRepo !== releaseRepo.repo) || (actualPackSource && !activeOp.packSource)) {
         try {
           activeOp = updateOperation(wb.root, activeOp.id, op => {
             if (releaseRepo.temporary) op.tempRepo = releaseRepo.repo;
-            if (configuredPackSource && !op.packSource) op.packSource = configuredPackSource;
+            if (actualPackSource && !op.packSource) op.packSource = actualPackSource;
           });
         } catch { /* best effort */ }
       }
@@ -1609,7 +1671,7 @@ async function installMultiPlace(input, overrides = {}) {
           productsRoot: products,
           repo: releaseRepo.temporary ? null : (options.repo ?? null),
           ...(releaseRepo.temporary ? { tempRepo: releaseRepo.repo } : {}),
-          ...(configuredPackSource ? { source: configuredPackSource } : {}),
+          ...(actualPackSource ? { source: actualPackSource } : {}),
           config: options.config ?? null,
           profiles: wb.profiles.map(p => ({ name: p.name, dir: p.dir })),
           codexHome: activeCodex,
@@ -1707,23 +1769,6 @@ async function installMultiPlace(input, overrides = {}) {
         }
       }
       const installDir = path.join(root, 'landing/install'), baselineFile = path.join(installDir, `${expected.tag}.json`);
-      // MONO-1090: Never refuse on an old unfinished landing/install/v<old>.progress.json and NEVER touch
-      // control.json.halt (owner halt always wins regardless of any leftover operationId).
-      if (!options.checkAdmission && fs.existsSync(installDir)) {
-        for (const file of fs.readdirSync(installDir).filter(name => name.endsWith('.progress.json') && name !== `${expected.tag}.progress.json`).sort()) {
-          const unfinishedFile = path.join(installDir, file);
-          let unfinished;
-          try { unfinished = readJson(unfinishedFile); } catch { continue; }
-          if (['installed', 'rolled-back', 'superseded'].includes(unfinished?.outcome) && !unfinished?.pauseActive) continue;
-          unfinished.pauseActive = false;
-          if (!['installed', 'rolled-back', 'superseded'].includes(unfinished.outcome)) {
-            unfinished.outcome = 'superseded';
-            unfinished.supersededBy = expected.tag;
-            unfinished.supersededAt = new Date().toISOString();
-          }
-          atomicJson(unfinishedFile, unfinished);
-        }
-      }
       progressFile = path.join(installDir, `${expected.tag}.progress.json`);
       baseline = fs.existsSync(baselineFile) ? installRecord(baselineFile) : null;
       progress = optional(progressFile, { phase: 'install', intents: [] });
@@ -1924,7 +1969,19 @@ async function installMultiPlace(input, overrides = {}) {
         activeOp?.phase === 'rollback',
       );
       if (options.mode === 'rollback' && !hasFactualRollback) {
-        return nothingToRollbackResult();
+        const nothingRes = nothingToRollbackResult();
+        if (activeOp && activeOp.open !== false) {
+          try {
+            closeOperation(wb.root, activeOp.id, {
+              outcome: 'nothing-to-rollback',
+              exitKind: 'stopped',
+              reason: nothingRes.reason,
+              removeActiveFile: true,
+            });
+            activeOp = null;
+          } catch { /* best effort */ }
+        }
+        return nothingRes;
       }
       const resumingRollback = hasFactualRollback;
       // Reject an incomplete operator registry before any plugin replacement.
@@ -2005,6 +2062,23 @@ async function installMultiPlace(input, overrides = {}) {
       // Refuse before creating install intent or replaying a closed wave. The
       // final check below also covers time spent verifying the wave.
       admit(() => {});
+      // MONO-1090: Mark older unfinished tag progress journals as superseded ONLY AFTER confirming
+      // this run is real work (never during `--check-admission` or `nothing-to-rollback`).
+      if (!options.checkAdmission && fs.existsSync(installDir)) {
+        for (const file of fs.readdirSync(installDir).filter(name => name.endsWith('.progress.json') && name !== `${expected.tag}.progress.json`).sort()) {
+          const unfinishedFile = path.join(installDir, file);
+          let unfinished;
+          try { unfinished = readJson(unfinishedFile); } catch { continue; }
+          if (['installed', 'rolled-back', 'superseded'].includes(unfinished?.outcome) && !unfinished?.pauseActive) continue;
+          unfinished.pauseActive = false;
+          if (!['installed', 'rolled-back', 'superseded'].includes(unfinished.outcome)) {
+            unfinished.outcome = 'superseded';
+            unfinished.supersededBy = expected.tag;
+            unfinished.supersededAt = new Date().toISOString();
+          }
+          atomicJson(unfinishedFile, unfinished);
+        }
+      }
       const drainArgs = { root, config: options.config, 'install-sha': expected.sha, worktree: options.repo };
       // close writes its archive before removing pending records. Finish that
       // committed cleanup before quiescence counts the same landing twice.
@@ -3770,8 +3844,33 @@ export async function installPack(input, overrides = {}) {
   return outcomeResult;
 }
 
-export function startDetachedInstall(argv, { root, productsRoot = null, tag = null, version = null, sha = null, profiles = [], codexOutsideWorkbench = false, codexIncompatibleWithPrior = false, env = process.env, scriptPath = fileURLToPath(import.meta.url), readClock = null } = {}) {
+export function startDetachedInstall(argv, { root, productsRoot = null, tag = null, version = null, sha = null, mode = null, profiles = [], codexOutsideWorkbench = false, codexIncompatibleWithPrior = false, env = process.env, scriptPath = fileURLToPath(import.meta.url), isPidAlive = undefined, readClock = null } = {}) {
   const realRoot = resolvedLocation(path.resolve(root));
+  const readFlagValue = flag => {
+    if (!Array.isArray(argv)) return null;
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === flag && argv[i + 1]) return argv[i + 1];
+      if (argv[i].startsWith(`${flag}=`)) return argv[i].slice(flag.length + 1);
+    }
+    return null;
+  };
+  const effectiveMode = mode ?? readFlagValue('--mode');
+  const effectiveTag = tag ?? readFlagValue('--tag');
+  if (effectiveMode === 'rollback') {
+    const rbCheck = checkRollbackNeededBeforeOpen({
+      root: realRoot,
+      tag: effectiveTag,
+      opSupported: true,
+      isPidAlive,
+      readClock,
+    });
+    if (rbCheck.status === 'busy') {
+      return { code: 1, started: false, outcome: 'stopped', errorCode: 'EOPOPEN', openOperationId: rbCheck.openOperationId, reason: rbCheck.reason };
+    }
+    if (rbCheck.status === 'nothing-to-rollback') {
+      return { code: 0, started: false, outcome: 'nothing-to-rollback', reason: rbCheck.reason };
+    }
+  }
   const bootSample = readMonotonicClock({ readClock });
   const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : currentBootUuid();
   let opened;
@@ -4033,6 +4132,7 @@ async function runPackInstallCli() {
           root: opRoot,
           productsRoot: options.productsRoot ?? null,
           tag: options.tag ?? null,
+          mode: options.mode ?? null,
           profiles: options.profiles,
           codexOutsideWorkbench: Boolean(options.codexOutsideWorkbench || process.env.MONO_WB_CODEX_OUTSIDE === '1'),
           codexIncompatibleWithPrior: Boolean(options.codexIncompatibleWithPrior),

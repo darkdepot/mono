@@ -20,7 +20,7 @@ import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
-import { installPack, installAntigravity } from './pack-install.mjs';
+import { buildGitFetchEnv, installPack, installAntigravity } from './pack-install.mjs';
 import { agentLogPath, INSTALLER_STEP_LIMITS_S } from './workbench-agent.mjs';
 import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
@@ -5618,4 +5618,92 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
   assert.equal(srcInstall.outcome, 'installed', JSON.stringify(srcInstall));
   assert.equal(observedPackSource, f.repo, 'MONO_PACK_SOURCE must be persisted in operation.json.packSource');
   assert.ok(observedTempRepo && path.basename(observedTempRepo).startsWith('mono-pack-repo-'), `expected tempRepo path recorded on operation.json, got ${observedTempRepo}`);
+
+  // 7. Astra r2 #2: `--detach --mode rollback` checks «откатывать нечего» BEFORE creating an operation
+  //    AND never marks foreign unfinished progress journals `superseded`; pre-opened rollback op closes as
+  //    `nothing-to-rollback` and also leaves foreign journals untouched.
+  const foreignProgressFile = path.join(f.root, 'landing/install/v0.99.0.progress.json');
+  atomicJson(foreignProgressFile, { phase: 'install', intents: [] });
+
+  const detachNoopRb = spawnSync(process.execPath, [
+    packInstallScript,
+    '--detach',
+    '--mode', 'rollback',
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--tag', 'v1.4.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(detachNoopRb.status, 0, `expected --detach --mode rollback exit 0, got ${detachNoopRb.status}\nstdout: ${detachNoopRb.stdout}\nstderr: ${detachNoopRb.stderr}`);
+  const detachNoopOut = JSON.parse(detachNoopRb.stdout.trim());
+  assert.equal(detachNoopOut.code, 0);
+  assert.equal(detachNoopOut.started, false);
+  assert.equal(detachNoopOut.outcome, 'nothing-to-rollback');
+  assert.match(detachNoopOut.reason ?? '', /откатывать нечего/u);
+  assert.equal(readOperation(f.root), null, '--detach --mode rollback must NOT create an operation when nothing is to roll back');
+  assert.equal(read(foreignProgressFile).outcome, undefined, '--detach --mode rollback must NOT mark foreign progress journals superseded');
+
+  // Pre-opened operation with no rollback state -> `--mode rollback --operation-id` closes it with `nothing-to-rollback`
+  // and still does NOT mark foreign journals superseded.
+  const preOpenNoop = createOperation(f.root, {
+    id: 'op-1131-r2-preopen-noop', tag: 'v1.4.0', version: '1.4.0', sha: f.releases['v1.4.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), home: f.home,
+    installer: { pid: process.pid, procStart: null, processGroup: process.pid },
+  }).operation;
+  const preOpenRbRun = spawnSync(process.execPath, [
+    packInstallScript,
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--operation-id', preOpenNoop.id,
+    '--mode', 'rollback',
+    '--tag', 'v1.4.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(preOpenRbRun.status, 0, `expected pre-opened rollback exit 0, got ${preOpenRbRun.status}\nstdout: ${preOpenRbRun.stdout}\nstderr: ${preOpenRbRun.stderr}`);
+  const preOpenRbOut = JSON.parse(preOpenRbRun.stdout.trim());
+  assert.equal(preOpenRbOut.code, 0);
+  assert.equal(preOpenRbOut.outcome, 'nothing-to-rollback');
+  assert.equal(readOperation(f.root), null, 'pre-opened operation with nothing to roll back must be closed and removed');
+  const closedPreOpen = readOperationById(f.root, preOpenNoop.id);
+  assert.equal(closedPreOpen?.open, false);
+  assert.equal(closedPreOpen?.outcome, 'nothing-to-rollback');
+  assert.equal(read(foreignProgressFile).outcome, undefined, 'nothing-to-rollback must NOT mark foreign progress journals superseded');
+  fs.rmSync(foreignProgressFile, { force: true });
+
+  // 8. Astra r2 #3: `--repo` install NEVER saves MONO_PACK_SOURCE into operation.json, and rollback fetches
+  //    take GitHub auth tokens strictly from runtime env (never from persisted files).
+  addRelease(f, '1.5.0');
+  let observedPackSourceWithRepo = 'sentinel';
+  const dirtyEnvSource = 'https://user:leakedPass1131@github.com/darkdepot/mono.git?token=leakedTok1131&X-Amz-Signature=leakedSig1131';
+  const repoInstall = await installPack({
+    root: f.root,
+    repo: f.repo,
+    config: f.options.config,
+    home: f.home,
+    env: { ...cliEnv, MONO_PACK_SOURCE: dirtyEnvSource },
+    tag: 'v1.5.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+    onAfterSwitch: () => {
+      observedPackSourceWithRepo = readOperation(f.root)?.packSource ?? null;
+    },
+  }, f.host);
+  assert.equal(repoInstall.outcome, 'installed', JSON.stringify(repoInstall));
+  assert.equal(observedPackSourceWithRepo, null, '--repo install must NOT persist MONO_PACK_SOURCE into operation.json');
+  const archivedRepoOpRaw = fs.readFileSync(path.join(f.root, 'workbench/operations', `${repoInstall.operationId}.json`), 'utf8');
+  assert.equal(archivedRepoOpRaw.includes('leakedPass1131'), false);
+  assert.equal(archivedRepoOpRaw.includes('leakedTok1131'), false);
+  assert.equal(archivedRepoOpRaw.includes('leakedSig1131'), false);
+
+  const rtToken = 'ghp_Mono1131RuntimeRollbackToken12345';
+  const ghFetchEnv = buildGitFetchEnv('https://github.com/darkdepot/mono.git', { GH_TOKEN: rtToken });
+  assert.equal(ghFetchEnv.GIT_CONFIG_COUNT, '1');
+  assert.equal(ghFetchEnv.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraHeader');
+  assert.equal(ghFetchEnv.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${rtToken}`).toString('base64')}`);
+  assert.equal(buildGitFetchEnv('https://github.com/darkdepot/mono.git', {}).GIT_CONFIG_COUNT, undefined);
+  assert.equal(buildGitFetchEnv('file:///tmp/local-repo', { GH_TOKEN: rtToken }).GIT_CONFIG_COUNT, undefined);
 });

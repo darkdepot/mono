@@ -3041,11 +3041,12 @@ ready mark, runs a 30 s U2-clock pulse watchdog child (refreshing `pulse.json` o
 while awaiting long recovery/rollback steps and waiting on a live `op.child` after restart), never kills a live installer for a slow step
 (all shared step thresholds in `INSTALLER_STEP_LIMITS_S` and `AGENT_COMMAND_TIMEOUT_S` are 10 minutes and log a warning to the
 operation log and stderr; recovery/rollback triggers only when the active process tree is dead or
-has had zero operation-record/heartbeat progress for 30 minutes of awake U2 time, and retries on the
-next tick if `killGroupFn` returns `killed: false`; both `isolated()`
+has had zero operation-record/heartbeat progress for 30 minutes of awake U2 time — applied both to `op.installer` and to a running
+or restarted rollback `op.child`, with `procStart`-verified process-group kill — and retries on the
+next tick if `killGroupFn` returns `killed: false`, throttling repeated failure warnings to at most once per minute per step and reason in the agent log only without duplicating to stderr; both `isolated()`
 in `scripts/pack-install.mjs` and the agent's rollback child redact secrets — including signed URL query
 parameters — before truncating and write to the 2 MiB rolling `<root>/workbench/agent-logs/<opId>.log`,
-emergency rollback reuses any persisted `tempRepo` and `packSource`/`MONO_PACK_SOURCE`, and `rollbackOrigin` / `rollbackIntent.originalReason` &
+emergency rollback reuses any persisted `tempRepo` and sanitized `packSource` — stored only when a source URL was actually used, never from `MONO_PACK_SOURCE` under `--repo`, with URL userinfo/secret query params stripped and runtime auth tokens taken only from env at fetch time — `--detach --mode rollback` checks factual rollback state before creating an operation and leaves foreign progress journals untouched until real work starts, and `rollbackOrigin` / `rollbackIntent.originalReason` &
 `originalStep` remain immutable across rollback retries), supports only `close`, `rollback` and
 `collect` modes (no new tag, never calls a model directly; Mode 3 `collect` verifies completed
 sequential U4 chains via `verifyU4Chain` and records adoptions automatically through
