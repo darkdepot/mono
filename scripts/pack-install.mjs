@@ -40,7 +40,14 @@ import {
   writeInstallerHeartbeat,
 } from './workbench-agent.mjs';
 import { currentPointerPath, defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease, removeReleasePointer, rollbackRelease as rollbackSideBySideRelease } from './pack-releases.mjs';
-import { installCodexStableEntry } from './codex-entry.mjs';
+import { codexEntryDir, installCodexStableEntry, isVerifiedCodexEntryDir } from './codex-entry.mjs';
+import {
+  agyEntryDir,
+  claudeEntryDir,
+  installAgyStableEntry,
+  installClaudeStableEntry,
+  isVerifiedHostEntryDir,
+} from './host-entry.mjs';
 import {
   assertSameGeneration,
   computeExpectedPlacesSha,
@@ -703,7 +710,59 @@ export function processPlaces(host) {
     return [{ pid: row.pid, command, cwd, startedAt: row.procStartEpoch, argv: row.command }];
   });
 }
-function publishToReleaseStore(options, expectedRelease) {
+export function refreshInstalledEntrypoints({
+  home = os.homedir(),
+  env = process.env,
+  places = [],
+  claudeProfiles = [],
+  codexHomes = [],
+  includeAgy = false,
+  excludePlaces = [],
+} = {}) {
+  const resolvedHome = path.resolve(home ?? os.homedir());
+  const canon = dir => { const abs = path.resolve(dir); try { return resolvedLocation(abs); } catch { return abs; } };
+  const excluded = new Set((excludePlaces ?? []).filter(d => typeof d === 'string' && d.trim()).flatMap(d => [path.resolve(d), canon(d)]));
+  const pick = dirs => {
+    const seen = new Set();
+    return dirs.filter(d => typeof d === 'string' && d.trim()).map(d => path.resolve(d)).filter(abs => {
+      const key = canon(abs);
+      if (excluded.has(abs) || excluded.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
+  const targets = [
+    ...pick([...codexHomes, ...places.filter(p => p?.kind === 'codex').map(p => p.place)]).map(place => ({
+      host: 'codex', place, entryDir: codexEntryDir(place),
+      verify: dir => isVerifiedCodexEntryDir(dir),
+      install: () => installCodexStableEntry({ home: resolvedHome, codexHome: place, env, updateEntrypoint: false }),
+    })),
+    ...pick([...claudeProfiles, ...places.filter(p => p?.kind === 'claude').map(p => p.place)]).map(place => ({
+      host: 'claude', place, entryDir: claudeEntryDir(place),
+      verify: dir => isVerifiedHostEntryDir(dir, 'claude'),
+      install: () => installClaudeStableEntry({ home: resolvedHome, profileDir: place, env, updateEntrypoint: false }),
+    })),
+    ...(includeAgy ? pick([agyPlaceDir(resolvedHome)]).map(place => ({
+      host: 'agy', place, entryDir: agyEntryDir(resolvedHome),
+      verify: dir => isVerifiedHostEntryDir(dir, 'agy'),
+      install: () => installAgyStableEntry({ home: resolvedHome, updateEntrypoint: false }),
+    })) : []),
+  ];
+  const refreshed = [];
+  const warnings = [];
+  for (const { host, place, entryDir, verify, install } of targets) {
+    if (!verify(entryDir)) continue;
+    try {
+      const res = install();
+      if (res?.outcome === 'updated') refreshed.push({ host, place, entryDir, entryVersion: res.entryVersion });
+    } catch (error) {
+      warnings.push({ host, place, entryDir, reason: error?.message ?? String(error) });
+    }
+  }
+  return { refreshed, warnings };
+}
+
+function publishToReleaseStore(options, expectedRelease, entryTargets = {}) {
   if (options?.disableReleaseStore === true) return null;
   if (!options?.repo || !expectedRelease?.tag || !expectedRelease?.sha) return null;
   const releasesRoot = options.releasesRoot
@@ -716,6 +775,12 @@ function publishToReleaseStore(options, expectedRelease) {
     releasesRoot,
     env: options.env ?? process.env,
   });
+  const entryRefresh = refreshInstalledEntrypoints({
+    home: options.home ?? os.homedir(),
+    env: options.env ?? process.env,
+    excludePlaces: options.removePlaces ?? [],
+    ...entryTargets,
+  });
   return {
     releasesRoot: resolvedLocation(releasesRoot),
     pointerPath: currentPointerPath(releasesRoot),
@@ -726,6 +791,7 @@ function publishToReleaseStore(options, expectedRelease) {
     sequence: published.current?.sequence ?? published.operationSequence,
     superseded: Boolean(published.superseded),
     alreadyStaged: Boolean(published.alreadyStaged),
+    ...(entryRefresh.warnings.length ? { entrypointWarnings: entryRefresh.warnings } : {}),
   };
 }
 
@@ -1505,7 +1571,7 @@ async function installMultiPlace(input, overrides = {}) {
       let releaseStore = null;
       let codexMeta = null;
       if (activeOp.outcome === 'installed') {
-        releaseStore = publishToReleaseStore(options, expected);
+        releaseStore = publishToReleaseStore(options, expected, { places: resolvedPlaces });
         const recCodex = finalizeRecoveredStoreCodex(pf, prog, resolvedPlaces, releaseStore);
         resolvedPlaces = recCodex.places;
         codexMeta = recCodex.codexMeta;
@@ -1524,6 +1590,7 @@ async function installMultiPlace(input, overrides = {}) {
         places: resolvedPlaces,
         ...(resolvedWorkbench ? { workbench: resolvedWorkbench } : {}),
         ...(releaseStore ? { releaseStore } : {}),
+        ...(releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: releaseStore.entrypointWarnings } : {}),
         ...(codexMeta ?? {}),
         code: activeOp.outcome === 'installed' || (options.mode === 'rollback' && activeOp.outcome === 'rolled-back') ? 0 : 1,
         outcome: activeOp.outcome,
@@ -1566,7 +1633,7 @@ async function installMultiPlace(input, overrides = {}) {
         let releaseStore = null;
         let codexMeta = null;
         if (postRes.outcome === 'installed') {
-          releaseStore = publishToReleaseStore(options, expected);
+          releaseStore = publishToReleaseStore(options, expected, { places: resolvedPlaces });
           const recCodex = finalizeRecoveredStoreCodex(pf, prog, resolvedPlaces, releaseStore);
           resolvedPlaces = recCodex.places;
           codexMeta = recCodex.codexMeta;
@@ -1593,6 +1660,7 @@ async function installMultiPlace(input, overrides = {}) {
           places: resolvedPlaces,
           ...(resolvedWorkbench ? { workbench: resolvedWorkbench } : {}),
           ...(releaseStore ? { releaseStore } : {}),
+          ...(releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: releaseStore.entrypointWarnings } : {}),
           ...(codexMeta ?? {}),
           code: postRes.outcome === 'installed' || (options.mode === 'rollback' && postRes.outcome === 'rolled-back') ? 0 : 1,
           outcome: postRes.outcome,
@@ -2693,9 +2761,15 @@ async function installMultiPlace(input, overrides = {}) {
             }, inspections, current);
             // Publish installed release into side-by-side store (~/.mono-agent-workflow/releases/current.json)
             // so #735/#737 task entries resolve new tasks to the new version while keeping running tasks pinned.
-            releaseStorePublished = publishToReleaseStore(options, expected);
+            releaseStorePublished = publishToReleaseStore(options, expected, {
+              places: [...places, ...deferredCodexPlaces],
+              excludePlaces: removed,
+            });
             if (releaseStorePublished) {
               result.releaseStore = releaseStorePublished;
+              if (releaseStorePublished.entrypointWarnings?.length) {
+                result.entrypointWarnings = releaseStorePublished.entrypointWarnings;
+              }
               progress.releaseStoreRollback = {
                 releasesRoot,
                 hadPointer: Boolean(prevReleasePointer),
@@ -3627,8 +3701,8 @@ export async function installAntigravity(input, overrides = {}) {
             reason: error.message,
           });
         }
-        const releaseStore = publishToReleaseStore(options, expected);
-        return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true, ...(releaseStore ? { releaseStore } : {}) });
+        const releaseStore = publishToReleaseStore(options, expected, { includeAgy: true });
+        return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true, ...(releaseStore ? { releaseStore } : {}), ...(releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: releaseStore.entrypointWarnings } : {}) });
       }
       const { holders, restart } = agyProcessHolders(host, pluginDir);
       if (holders.some(row => row.state !== 'dead')) {
@@ -3771,8 +3845,8 @@ export async function installAntigravity(input, overrides = {}) {
           reason: error.message,
         });
       }
-      const releaseStore = publishToReleaseStore(options, expected);
-      return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true, ...(releaseStore ? { releaseStore } : {}) });
+      const releaseStore = publishToReleaseStore(options, expected, { includeAgy: true });
+      return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true, ...(releaseStore ? { releaseStore } : {}), ...(releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: releaseStore.entrypointWarnings } : {}) });
     }, { reclaim: true });
   } catch (error) {
     if (error.waiting) {
@@ -3947,6 +4021,9 @@ export async function installPack(input, overrides = {}) {
         };
       }
       outcomeResult.antigravity = agy;
+      if (agy.entrypointWarnings?.length) {
+        outcomeResult.entrypointWarnings = [...(outcomeResult.entrypointWarnings ?? []), ...agy.entrypointWarnings];
+      }
       if (agy.outcome === 'installed' && outcomeResult.workbench) {
         const readyRoot = input.root ? path.resolve(input.root) : workbenchStateRoot(input.home ?? os.homedir());
         const readyFile = path.join(readyRoot, 'workbench/ready.json');

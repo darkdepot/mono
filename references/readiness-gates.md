@@ -16,7 +16,7 @@ conflicting credible reviews); importance alone is not one.
 
 ## Review Gate Policy
 
-Pre-write `mono:review`, Second Voice counterchecks and separate `mono:check` before writing or starting are **opt-in** at every risk (`tiny`, `standard`, `deep`, `risky`) and task count, including single-Issue and issue-only work. Check gaps inline; invoke review/check only on request or for a contested decision, with no mandatory repeat rounds to write. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; at round 2 the stage lead decides and records reason and disagreement). `mono:review` is report-only and `mono:check` is readiness-only; issue-only checks only its self-contained contract.
+Pre-write `mono:review` (artifact quality or readiness mode) and Second Voice counterchecks before writing or starting are **opt-in** at every risk (`tiny`, `standard`, `deep`, `risky`) and task count, including single-Issue and issue-only work. Check gaps inline; invoke review only on request or for a contested decision, with no mandatory repeat rounds to write. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; at round 2 the stage lead decides and records reason and disagreement). `mono:review` is report-only across its artifact, readiness, and code modes; issue-only checks only its self-contained contract.
 
 ## Gate Outcomes
 

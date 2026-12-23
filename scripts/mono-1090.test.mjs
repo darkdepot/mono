@@ -12,7 +12,7 @@ import { atomicJson, BOUND_PACK_ENV, processStart, readJson } from './runtime.mj
 import { installPack } from './pack-install.mjs';
 import { currentPointerPath, defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { resolveCodexTaskPack } from './codex-entry.mjs';
-import { resolveHostTaskPack } from './host-entry.mjs';
+import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, installClaudeStableEntry, resolveHostTaskPack } from './host-entry.mjs';
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { checkOperationEntryBan, createOperation, readOperation } from './workbench-operation.mjs';
@@ -835,4 +835,73 @@ process.exit(0);
   assert.equal(rLegacy.code, 0, JSON.stringify(rLegacy));
   assert.equal(rLegacy.codexDeferred, true, 'legacy plugin-cache path without store keeps deferral when ChatGPT/codex runs');
   assert.equal(rLegacy.codexStatus, 'deferred');
+});
+
+test('MONO-1133: installPack refreshes only verified Mono-owned mono-entry in selected profiles, honors --profile and --remove-place, and reports profile refresh errors as warnings', async t => {
+  const f = makeFixture(t, 'mono-1133-pack-refresh-');
+  const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+  const initProfile = dir => {
+    fs.mkdirSync(path.join(dir, 'plugins/marketplaces/mono-marketplace'), { recursive: true });
+    atomicJson(path.join(dir, 'settings.json'), {
+      extraKnownMarketplaces: { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono' }, autoUpdate: false } },
+    });
+    atomicJson(path.join(dir, 'plugins/known_marketplaces.json'), {
+      'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono' }, autoUpdate: false },
+    });
+    atomicJson(path.join(dir, 'plugins/installed_plugins.json'), { plugins: {} });
+  };
+  const customProfile = path.join(f.tmp, 'custom-claude');
+  const removedProfile = path.join(f.tmp, 'removed-claude');
+  const foreignProfile = path.join(f.home, '.claude-foreign');
+  for (const dir of [customProfile, removedProfile, foreignProfile]) initProfile(dir);
+
+  // Initial install remembers removedProfile; then v1.2.0 removes it via --remove-place and adds --profile customProfile.
+  const r1 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env,
+    profiles: [removedProfile], sideBySide: true, readClock: () => makeClock(100),
+  }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+
+  const seedOlderOwn = profileDir => {
+    installClaudeStableEntry({ home: f.home, profileDir });
+    const metaPath = path.join(claudeEntryDir(profileDir), 'entry.json');
+    atomicJson(metaPath, { ...readJson(metaPath), entryVersion: '1.0.0' });
+  };
+  seedOlderOwn(f.claude);
+  seedOlderOwn(customProfile);
+  seedOlderOwn(removedProfile);
+
+  // Foreign mono-entry with spoofed entry.json + extra file must stay untouched by installPack.
+  const foreignEntry = claudeEntryDir(foreignProfile);
+  fs.mkdirSync(foreignEntry, { recursive: true });
+  fs.writeFileSync(path.join(foreignEntry, 'SKILL.md'), '# custom user mono-entry\n');
+  fs.writeFileSync(path.join(foreignEntry, 'user.txt'), 'do not touch\n');
+  atomicJson(path.join(foreignEntry, 'entry.json'), {
+    schema: 1, host: 'claude', name: 'mono-entry', source: 'darkdepot/mono', entryVersion: '1.0.0',
+    pointerPath: currentPointerPath(f.home), resolverScript: claudeEntryResolverPath(foreignProfile),
+    installedAt: '2026-12-22T00:00:00.000Z',
+  });
+
+  // Lock f.claude/skills so its entrypoint refresh fails while customProfile still updates and install succeeds.
+  const lockedSkills = path.join(f.claude, 'skills');
+  fs.chmodSync(lockedSkills, 0o500);
+  t.after(() => { try { fs.chmodSync(lockedSkills, 0o700); } catch {} });
+
+  const r2 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env,
+    profiles: [customProfile], removePlaces: [removedProfile], sideBySide: true, readClock: () => makeClock(200),
+  }, overrides);
+  fs.chmodSync(lockedSkills, 0o700);
+
+  assert.equal(r2.code, 0, JSON.stringify(r2));
+  assert.equal(r2.outcome, 'installed');
+  assert.equal(r2.entrypointWarnings?.length, 1, JSON.stringify(r2.entrypointWarnings));
+  assert.equal(r2.entrypointWarnings[0].place, f.claude);
+  assert.equal(readJson(path.join(claudeEntryDir(customProfile), 'entry.json')).entryVersion, HOST_ENTRY_VERSION);
+  assert.equal(readJson(path.join(claudeEntryDir(removedProfile), 'entry.json')).entryVersion, '1.0.0');
+  assert.equal(fs.readFileSync(path.join(foreignEntry, 'SKILL.md'), 'utf8'), '# custom user mono-entry\n');
+  assert.equal(fs.readFileSync(path.join(foreignEntry, 'user.txt'), 'utf8'), 'do not touch\n');
+  assert.equal(fs.readdirSync(path.dirname(foreignEntry)).filter(name => name.startsWith('mono-entry.backup-')).length, 0);
 });

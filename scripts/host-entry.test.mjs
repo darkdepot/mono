@@ -10,7 +10,7 @@ import { atomicJson, digest, readJson } from './runtime.mjs';
 import { bindingFilePath, bindingKey, normalizeHostName, resolveOrBindPackRoot } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
-import { parsePackCliArgs, shouldSkipFreshCalls } from './pack-install.mjs';
+import { parsePackCliArgs, refreshInstalledEntrypoints, shouldSkipFreshCalls } from './pack-install.mjs';
 import {
   AGY_CONVERSATION_ENV,
   BOUND_PACK_ENV,
@@ -553,4 +553,146 @@ test('MONO-1089 PR3: unknown user entry dirs backed up safely, concurrent consis
   const checked = runCli(['verify', '--home', f.home, '--no-agy']);
   assert.equal(checked.ok, true);
   assert.equal(checked.freshModelCallsPerformed, 0);
+});
+
+test('MONO-1133: Claude and Antigravity entrypoints resolve renamed skills bidirectionally across 0.81.0 and new packs and refresh verified Mono-owned resolvers', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-host-1133-');
+  const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+
+  const pack081 = path.join(f.tmp, 'pack-0.81.0');
+  write(path.join(pack081, 'VERSION'), '0.81.0\n');
+  for (const s of ['deliver', 'implement', 'orchestrate', 'check', 'code-review', 'preflight', 'review', 'ship']) {
+    write(path.join(pack081, `skills/${s}/SKILL.md`), `# ${s} 0.81.0\n`);
+  }
+  const packNew = path.join(f.tmp, 'pack-0.82.0');
+  write(path.join(packNew, 'VERSION'), '0.82.0\n');
+  for (const s of ['delivery', 'implementation', 'orchestrator', 'review', 'ship']) {
+    write(path.join(packNew, `skills/${s}/SKILL.md`), `# ${s} 0.82.0\n`);
+  }
+
+  // Verified Mono-owned older Claude and Antigravity entrypoints refresh cleanly to 1.1.0 without backup or invoking agy CLI.
+  installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  installAgyStableEntry({ home: f.home });
+  for (const dir of [claudeEntryDir(f.claudeMain), agyEntryDir(f.home)]) {
+    const meta = readJson(path.join(dir, 'entry.json'));
+    assert.ok(meta.files?.['SKILL.md']?.startsWith('sha256:'));
+    assert.ok(meta.files?.['resolve.mjs']?.startsWith('sha256:'));
+    atomicJson(path.join(dir, 'entry.json'), { ...meta, entryVersion: '1.0.0' });
+  }
+  const claudeUp = installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  assert.equal(claudeUp.outcome, 'updated');
+  assert.equal(claudeUp.backupDir, undefined);
+  assert.equal(claudeUp.entryVersion, HOST_ENTRY_VERSION);
+  const agyUp = installAgyStableEntry({ home: f.home });
+  assert.equal(agyUp.outcome, 'updated');
+  assert.equal(agyUp.backupDir, undefined);
+  assert.equal(agyUp.entryVersion, HOST_ENTRY_VERSION);
+
+  const runStandalone = (resolver, host, packRoot, skill, extraArgs = []) => {
+    const out = spawnSync(process.execPath, [
+      resolver, 'resolve', '--home', f.home, '--host', host, '--no-bind', '--skill', skill, ...extraArgs,
+    ], { env: { ...process.env, HOME: f.home, ...(packRoot ? { [BOUND_PACK_ENV]: packRoot } : {}) }, encoding: 'utf8' });
+    assert.equal(out.status, 0, `${host} ${skill}: ${out.stderr} ${out.stdout}`);
+    return JSON.parse(out.stdout);
+  };
+
+  for (const [host, resolver, extraArgs] of [
+    ['claude', claudeEntryResolverPath(f.claudeMain), ['--profile', f.claudeMain]],
+    ['agy', agyEntryResolverPath(f.home), []],
+  ]) {
+    for (const [requested, expectedDir] of [['delivery', 'deliver'], ['implementation', 'implement'], ['orchestrator', 'orchestrate']]) {
+      const expectedPath = path.join(pack081, 'skills', expectedDir, 'SKILL.md');
+      const api = resolveHostSkill({ host, home: f.home, profile: host === 'claude' ? f.claudeMain : null, bind: false, skill: requested, env: { [BOUND_PACK_ENV]: pack081 } });
+      assert.equal(api.skillPath, expectedPath);
+      const cli = runStandalone(resolver, host, pack081, requested, extraArgs);
+      assert.equal(cli.skillPath, expectedPath);
+    }
+    for (const [requested, expectedDir] of [
+      ['deliver', 'delivery'], ['implement', 'implementation'], ['orchestrate', 'orchestrator'],
+      ['check', 'review'], ['code-review', 'review'], ['preflight', 'delivery'],
+    ]) {
+      const expectedPath = path.join(packNew, 'skills', expectedDir, 'SKILL.md');
+      const api = resolveHostSkill({ host, home: f.home, profile: host === 'claude' ? f.claudeMain : null, bind: false, skill: requested, env: { [BOUND_PACK_ENV]: packNew } });
+      assert.equal(api.skillPath, expectedPath);
+      const cli = runStandalone(resolver, host, packNew, requested, extraArgs);
+      assert.equal(cli.skillPath, expectedPath);
+    }
+  }
+
+  // Antigravity without current.json (legacy plugins/mono) resolves renamed skills after upgrade.
+  fs.rmSync(currentPointerPath(f.home), { force: true });
+  fs.rmSync(f.agyLegacy, { recursive: true, force: true });
+  fs.cpSync(pack081, f.agyLegacy, { recursive: true });
+  assert.equal(
+    resolveHostSkill({ host: 'agy', home: f.home, bind: false, skill: 'delivery', env: {} }).skillPath,
+    path.join(f.agyLegacy, 'skills/deliver/SKILL.md')
+  );
+  fs.rmSync(f.agyLegacy, { recursive: true, force: true });
+  fs.cpSync(packNew, f.agyLegacy, { recursive: true });
+  assert.equal(
+    resolveHostSkill({ host: 'agy', home: f.home, bind: false, skill: 'deliver', env: {} }).skillPath,
+    path.join(f.agyLegacy, 'skills/delivery/SKILL.md')
+  );
+  assert.equal(
+    resolveHostSkill({ host: 'agy', home: f.home, bind: false, skill: 'preflight', env: {} }).skillPath,
+    path.join(f.agyLegacy, 'skills/delivery/SKILL.md')
+  );
+});
+
+test('MONO-1133: refreshInstalledEntrypoints leaves foreign mono-entry untouched, respects selected/excluded profiles, and isolates errors as warnings', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-refresh-guard-');
+  const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+  const customProfile = path.join(f.tmp, 'custom-claude-profile');
+  const removedProfile = path.join(f.home, '.claude-removed');
+  const foreignProfile = path.join(f.home, '.claude-foreign');
+  for (const dir of [customProfile, removedProfile, foreignProfile]) fs.mkdirSync(dir, { recursive: true });
+
+  const seedOlderOwn = profileDir => {
+    installClaudeStableEntry({ home: f.home, profileDir });
+    const metaPath = path.join(claudeEntryDir(profileDir), 'entry.json');
+    atomicJson(metaPath, { ...readJson(metaPath), entryVersion: '1.0.0' });
+  };
+  seedOlderOwn(f.claudeMain);
+  seedOlderOwn(f.claudeDepot);
+  seedOlderOwn(customProfile);
+  seedOlderOwn(removedProfile);
+
+  // Foreign mono-entry with spoofed entry.json + custom SKILL.md + extra user file must NOT be touched at all.
+  const foreignEntry = claudeEntryDir(foreignProfile);
+  write(path.join(foreignEntry, 'SKILL.md'), '# foreign user mono-entry\n');
+  write(path.join(foreignEntry, 'notes.txt'), 'keep me\n');
+  atomicJson(path.join(foreignEntry, 'entry.json'), {
+    schema: 1, host: 'claude', name: 'mono-entry', source: 'darkdepot/mono', entryVersion: '1.0.0',
+    pointerPath: currentPointerPath(f.home), resolverScript: claudeEntryResolverPath(foreignProfile),
+    installedAt: '2026-12-22T00:00:00.000Z',
+  });
+
+  // Make first profile's skills/ dir read-only so its refresh fails while the second & custom profiles still update.
+  const lockedSkills = path.join(f.claudeMain, 'skills');
+  fs.chmodSync(lockedSkills, 0o500);
+  t.after(() => { try { fs.chmodSync(lockedSkills, 0o700); } catch {} });
+
+  const res = refreshInstalledEntrypoints({
+    home: f.home,
+    claudeProfiles: [f.claudeMain, f.claudeDepot, customProfile, removedProfile, foreignProfile],
+    excludePlaces: [removedProfile],
+  });
+  fs.chmodSync(lockedSkills, 0o700);
+
+  assert.equal(res.warnings.length, 1, `expected 1 warning for locked profile, got ${JSON.stringify(res.warnings)}`);
+  assert.equal(res.warnings[0].place, f.claudeMain);
+  assert.equal(readJson(path.join(claudeEntryDir(f.claudeDepot), 'entry.json')).entryVersion, HOST_ENTRY_VERSION);
+  assert.equal(readJson(path.join(claudeEntryDir(customProfile), 'entry.json')).entryVersion, HOST_ENTRY_VERSION);
+  assert.equal(readJson(path.join(claudeEntryDir(removedProfile), 'entry.json')).entryVersion, '1.0.0', '--remove-place profile must stay untouched');
+
+  // Foreign mono-entry stayed completely untouched (no rewrite, no backup created).
+  assert.equal(fs.readFileSync(path.join(foreignEntry, 'SKILL.md'), 'utf8'), '# foreign user mono-entry\n');
+  assert.equal(fs.readFileSync(path.join(foreignEntry, 'notes.txt'), 'utf8'), 'keep me\n');
+  assert.equal(fs.readdirSync(path.dirname(foreignEntry)).filter(name => name.startsWith('mono-entry.backup-')).length, 0);
+
+  // Explicit install over that foreign mono-entry preserves it in a timestamped backup and never deletes user files.
+  const explicit = installClaudeStableEntry({ home: f.home, profileDir: foreignProfile });
+  assert.equal(explicit.outcome, 'installed');
+  assert.ok(explicit.backupDir);
+  assert.equal(fs.readFileSync(path.join(explicit.backupDir, 'notes.txt'), 'utf8'), 'keep me\n');
 });

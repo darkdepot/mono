@@ -1,22 +1,8 @@
-# Project update
+# Апдейт проекта
 
-Only after proven version reached people: verified/unavailable scenario with proof,
-installed pack release, confirmed repair return. An ordinary pack PR awaiting
-release leaves publication to [Release closeout](pack.md#release-closeout),
-which uses the feed rules below and the ordinary «Выкладка» form.
-No update for failed deploy, rollback, Stop, unreadable domain, no targets or no block.
+Публикуй только после того, как подтверждённая версия дошла до людей: проверенный или недоступный сценарий с доказательством, установленный выпуск пака, подтверждённый возврат после починки. Обычный PR пака до выпуска оставляет публикацию шагу [Закрытие выпуска](pack.md#закрытие-выпуска) по этим же правилам и обычной форме «Выкладка». Не публикуй при упавшей выкладке, откате, Стопе, непрочитанном домене, пустых целях или отсутствии блока `deploy`.
 
-One Issue/result, no duplicate chip. Bold outcome title ≤10 words; body 1–2
-sentences ≤35 words; Issue link last. No process/IDs/dates/PRs/forecasts/links.
-Health On track. Compose with owner line; `scripts/prose-check.mjs --kind update`,
-one fix, a remaining hint to the session report, not the update; read back. Publication failure
-disclosed, never changes the verdict.
+Одна задача и один результат, без дубля карточки. Жирный заголовок об итоге до 10 слов, тело 1-2 предложения до 35 слов, последней строкой ссылка на задачу; без процесса, ID, дат, номеров PR, прогнозов и лишних ссылок. Статус `On track`. Пиши в паре со строкой владельцу, прогони `scripts/prose-check.mjs --kind update` один раз (оставшееся замечание уйдёт в отчёт сессии, не в апдейт) и перечитай обратно. Сбой публикации раскрой в закрытии, вердикт он не меняет.
 
-Project-first: own Project; only shipment of last open Issue, or polish
-`qa.closing` (line verbatim, unreleased too), completes it. All
-tasks count by status TYPE: only completed/canceled/duplicate do not block.
-Write/read back Completed before «Проект завершён: ». Already completed or
-unconfirmed transition: ordinary form. No shipment: no completion sweep.
-Issue-only: resolve one Тематический проект line in configured team/unarchived;
-one exact match: ordinary update, never Project status. Missing/нет/ambiguous:
-record reason, no invented project. Include update/completion state in closeout.
+- **Проект**: публикуй в свой проект. Завершает проект только выкладка последней открытой задачи или строка `qa.closing` доводки (дословно, даже без выпуска). Все задачи считай по типу статуса: не блокируют только `completed`, `canceled`, `duplicate`. Сначала запиши и перечитай `Completed`, только потом добавляй префикс «Проект завершён: ». Если проект уже завершён или переход не подтвердился, используй обычную форму. Без выкладки проверку завершения не делай.
+- **Задача без проекта (issue-only)**: найди одну строку `Тематический проект` в неархивном проекте своей команды. Одно точное совпадение: обычный апдейт, статус проекта не трогай. Пусто, `нет` или несколько совпадений: запиши причину, проект не выдумывай. Статус апдейта и завершения укажи в комментарии закрытия.

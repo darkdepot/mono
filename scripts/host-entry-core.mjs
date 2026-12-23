@@ -26,8 +26,32 @@ const LEGACY_SHORT_HOST = Object.freeze({
   antigravity: 'agy',
 });
 
+export const SKILL_NAME_ALIASES = Object.freeze({
+  deliver: ['delivery'],
+  delivery: ['deliver'],
+  implement: ['implementation'],
+  implementation: ['implement'],
+  orchestrate: ['orchestrator'],
+  orchestrator: ['orchestrate'],
+  check: ['review'],
+  'code-review': ['review'],
+  preflight: ['delivery', 'deliver'],
+});
+
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const isSafeRel = rel => typeof rel === 'string' && rel.length > 0 && !path.isAbsolute(rel) && !rel.split(/[\\/]/).includes('..');
+
+export function resolvePackSkillPath(packRoot, skill) {
+  if (!isSafeRel(skill) || /[\\/]/.test(skill)) throw new Error(`неверное имя навыка: ${skill}`);
+  const rootDir = path.resolve(packRoot);
+  const direct = path.join(rootDir, 'skills', skill, 'SKILL.md');
+  if (stat(direct)?.isFile()) return { skillPath: direct, resolvedSkill: skill };
+  for (const alias of SKILL_NAME_ALIASES[skill] ?? []) {
+    const candidate = path.join(rootDir, 'skills', alias, 'SKILL.md');
+    if (stat(candidate)?.isFile()) return { skillPath: candidate, resolvedSkill: alias };
+  }
+  return { skillPath: null, resolvedSkill: null };
+}
 
 export function normalizeHostName(host) {
   if (typeof host !== 'string' || !host.trim() || /[\0\r\n]/u.test(host)) {
@@ -495,9 +519,9 @@ export function resolveHostTaskPack({
 export function resolveHostSkill({ skill, ...rest } = {}) {
   if (!isSafeRel(skill) || /[\\/]/.test(skill)) throw new Error(`неверное имя навыка: ${skill}`);
   const resolved = resolveHostTaskPack(rest);
-  const skillPath = path.join(resolved.packRoot, 'skills', skill, 'SKILL.md');
-  if (!stat(skillPath)?.isFile()) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
-  return { ...resolved, skill, skillPath };
+  const { skillPath, resolvedSkill } = resolvePackSkillPath(resolved.packRoot, skill);
+  if (!skillPath) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
+  return { ...resolved, skill, skillPath, ...(resolvedSkill !== skill ? { resolvedSkill } : {}) };
 }
 
 export function runHostResolveCli(argv = process.argv.slice(2), defaultHost = 'claude') {

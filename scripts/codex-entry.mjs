@@ -20,13 +20,20 @@ import {
   syncDir,
 } from './runtime.mjs';
 import { bindingFilePath, bindingKey } from './pack-releases.mjs';
+import { SKILL_NAME_ALIASES, resolvePackSkillPath } from './host-entry-core.mjs';
+import {
+  LEGACY_ENTRY_RESOLVER_SHA256,
+  atomicInstallEntryDir,
+  entryFileDigests,
+  verifyOwnEntryDir,
+} from './host-entry.mjs';
 import { codexRef, isChatGptOrCodexProcess } from './pack-catalog.mjs';
 import { compareSemver } from './pack-release.mjs';
 
-export { BOUND_PACK_ENV, isChatGptOrCodexProcess };
+export { BOUND_PACK_ENV, SKILL_NAME_ALIASES, isChatGptOrCodexProcess, resolvePackSkillPath };
 
 export const CODEX_ENTRY_SCHEMA = 1;
-export const CODEX_ENTRY_VERSION = '1.0.0';
+export const CODEX_ENTRY_VERSION = '1.1.0';
 export const CODEX_ENTRY_NAME = 'mono-entry';
 export const CODEX_ENTRY_SOURCE = 'darkdepot/mono';
 export const CODEX_SURFACES = Object.freeze(['cli', 'desktop', 'linear']);
@@ -399,9 +406,9 @@ export function resolveCodexTaskPack({
 export function resolveCodexSkill({ skill, ...rest } = {}) {
   if (!isSafeRel(skill) || /[\\/]/.test(skill)) throw new Error(`неверное имя навыка: ${skill}`);
   const resolved = resolveCodexTaskPack(rest);
-  const skillPath = path.join(resolved.packRoot, 'skills', skill, 'SKILL.md');
-  if (!stat(skillPath)?.isFile()) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
-  return { ...resolved, skill, skillPath };
+  const { skillPath, resolvedSkill } = resolvePackSkillPath(resolved.packRoot, skill);
+  if (!skillPath) throw new Error(`навык mono:${skill} отсутствует в ${resolved.packRoot}`);
+  return { ...resolved, skill, skillPath, ...(resolvedSkill !== skill ? { resolvedSkill } : {}) };
 }
 
 // Self-contained standalone resolver copied into <codexHome>/skills/mono-entry/resolve.mjs so installed
@@ -420,6 +427,7 @@ const SURFACES = new Set(${JSON.stringify(CODEX_SURFACES)});
 const BOUND_ENV = ${JSON.stringify(BOUND_PACK_ENV)};
 const THREAD_ENV = ${JSON.stringify(CODEX_THREAD_ENV)};
 const DEFAULT_PRODUCT = ${JSON.stringify(DEFAULT_BINDING_PRODUCT)};
+const SKILL_ALIASES = ${JSON.stringify(SKILL_NAME_ALIASES)};
 const TAG_RE = /^v(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$/;
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -576,9 +584,17 @@ function main() {
   const finish = res => {
     if (o.skill) {
       if (!isSafeRel(o.skill) || /[\\\\/]/.test(o.skill)) throw new Error('неверное имя навыка: ' + o.skill);
-      const skillPath = path.join(res.packRoot, 'skills', o.skill, 'SKILL.md');
-      if (!stat(skillPath)?.isFile()) throw new Error('навык mono:' + o.skill + ' отсутствует в ' + res.packRoot);
-      res = { ...res, skill: o.skill, skillPath };
+      let skillPath = path.join(res.packRoot, 'skills', o.skill, 'SKILL.md');
+      let resolvedSkill = o.skill;
+      if (!stat(skillPath)?.isFile()) {
+        skillPath = null;
+        for (const alias of SKILL_ALIASES[o.skill] ?? []) {
+          const candidate = path.join(res.packRoot, 'skills', alias, 'SKILL.md');
+          if (stat(candidate)?.isFile()) { skillPath = candidate; resolvedSkill = alias; break; }
+        }
+      }
+      if (!skillPath) throw new Error('навык mono:' + o.skill + ' отсутствует в ' + res.packRoot);
+      res = { ...res, skill: o.skill, skillPath, ...(resolvedSkill !== o.skill ? { resolvedSkill } : {}) };
     }
     console.log(JSON.stringify(res));
   };
@@ -650,7 +666,7 @@ catch (err) { console.log(JSON.stringify({ code: 1, ok: false, reason: err.messa
 `;
 }
 
-function renderEntrySkillMd({ resolverScript, pointerFile }) {
+function renderEntrySkillMd({ resolverScript, pointerFile, entryVersion = CODEX_ENTRY_VERSION }) {
   return [
     '---',
     'name: mono-entry',
@@ -659,13 +675,23 @@ function renderEntrySkillMd({ resolverScript, pointerFile }) {
     '',
     '# Mono Stable Entrypoint',
     '',
-    `Source: \`${CODEX_ENTRY_SOURCE}\`. Entrypoint version: \`${CODEX_ENTRY_VERSION}\` (independent of bundle \`VERSION\`).`,
+    `Source: \`${CODEX_ENTRY_SOURCE}\`. Entrypoint version: \`${entryVersion}\` (independent of bundle \`VERSION\`).`,
     '',
     '1. If `MONO_BOUND_PACK_ROOT` is set, stay on that bound pack root for the entire task.',
     `2. Otherwise resolve the active release via \`node "${resolverScript}" resolve --surface <cli|desktop|linear> [--session-id <id>] [--skill <name>]\` (reads \`${pointerFile}\`; falls back to \`CODEX_THREAD_ID\` when \`--session-id\` is omitted).`,
     '3. Keep the resolved absolute `packRoot` for all subagents, helpers, and resumed turns of this task.',
     '',
   ].join('\n');
+}
+
+export function isVerifiedCodexEntryDir(entryDir, { allowMissingResolver = false } = {}) {
+  const meta = readEntryMeta(entryDir);
+  if (!isOwnEntryMeta(meta)) return false;
+  return verifyOwnEntryDir(entryDir, meta, m => ({
+    'SKILL.md': `sha256:${crypto.createHash('sha256').update(renderEntrySkillMd({ resolverScript: m.resolverScript, pointerFile: m.pointerPath, entryVersion: '1.0.0' })).digest('hex')}`,
+    ...(path.resolve(m.resolverScript) === path.resolve(path.join(entryDir, 'resolve.mjs')) || stat(path.join(entryDir, 'resolve.mjs'))
+      ? { 'resolve.mjs': LEGACY_ENTRY_RESOLVER_SHA256.codex } : {}),
+  }), { allowMissingResolver });
 }
 
 function entryTargetOk(entryDir, meta) {
@@ -689,7 +715,7 @@ export function installCodexStableEntry({
   const entryDir = codexEntryDir(resolvedCodex);
   const existingEntryStat = stat(entryDir);
   const existingMeta = existingEntryStat?.isDirectory() ? readEntryMeta(entryDir) : null;
-  const ownExisting = Boolean(existingEntryStat?.isDirectory() && isOwnEntryMeta(existingMeta));
+  const ownExisting = isVerifiedCodexEntryDir(entryDir, { allowMissingResolver: true });
   const legacy = inspectLegacyCodexCache(resolvedCodex);
 
   // Explicit entrypoint update defers cleanly ONLY when ChatGPT/Codex using THIS CODEX_HOME is running; never kills/restarts owner apps.
@@ -718,52 +744,23 @@ export function installCodexStableEntry({
 
   // Stage into sibling temp dir and swap atomically; NEVER touch <codexHome>/plugins/cache or config.toml!
   // Copy a self-contained resolver into the entry dir by default so installed skills never depend on a worktree path.
-  durableDirectory(path.dirname(entryDir));
-  const staging = path.join(path.dirname(entryDir), `.mono-entry-stage-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  const pointerPath = currentPointerPath(resolvedHome);
   const installedResolver = resolverScript ? path.resolve(resolverScript) : codexEntryResolverPath(resolvedCodex);
+  const writtenFiles = {
+    ...(!resolverScript ? { 'resolve.mjs': renderStandaloneResolverScript() } : {}),
+    'SKILL.md': renderEntrySkillMd({ resolverScript: installedResolver, pointerFile: pointerPath }),
+  };
   const meta = {
     schema: CODEX_ENTRY_SCHEMA,
     name: CODEX_ENTRY_NAME,
     source: CODEX_ENTRY_SOURCE,
     entryVersion: CODEX_ENTRY_VERSION,
-    pointerPath: currentPointerPath(resolvedHome),
+    pointerPath,
     resolverScript: installedResolver,
+    files: entryFileDigests(writtenFiles),
     installedAt: new Date().toISOString(),
   };
-  let backupDir = null;
-  fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
-  try {
-    if (!resolverScript) {
-      fs.writeFileSync(path.join(staging, 'resolve.mjs'), renderStandaloneResolverScript(), { mode: 0o755 });
-    }
-    fs.writeFileSync(path.join(staging, 'SKILL.md'), renderEntrySkillMd({ resolverScript: meta.resolverScript, pointerFile: meta.pointerPath }), { mode: 0o644 });
-    atomicJson(path.join(staging, 'entry.json'), meta);
-    if (stat(entryDir)) {
-      const stamp = new Date().toISOString().replace(/[-:.]/g, '');
-      const movedAside = ownExisting
-        ? `${entryDir}.prev-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
-        : `${entryDir}.backup-${stamp}-${crypto.randomBytes(4).toString('hex')}`;
-      fs.renameSync(entryDir, movedAside);
-      try {
-        fs.renameSync(staging, entryDir);
-        if (ownExisting) {
-          fs.rmSync(movedAside, { recursive: true, force: true });
-        } else {
-          // Unknown user directory: keep preserved at timestamped backup path, never delete!
-          backupDir = movedAside;
-        }
-      } catch (err) {
-        if (!stat(entryDir) && stat(movedAside)) fs.renameSync(movedAside, entryDir);
-        throw err;
-      }
-    } else {
-      fs.renameSync(staging, entryDir);
-    }
-    syncDir(path.dirname(entryDir));
-  } catch (err) {
-    fs.rmSync(staging, { recursive: true, force: true });
-    throw err;
-  }
+  const { backupDir } = atomicInstallEntryDir(entryDir, { ...writtenFiles, 'entry.json': meta }, { ownExisting });
 
   return {
     code: 0, ok: true, outcome: ownExisting ? 'updated' : 'installed', entryDir, entryVersion: CODEX_ENTRY_VERSION,

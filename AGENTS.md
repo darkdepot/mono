@@ -11,6 +11,7 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 - **Bounded review:** Max 2 strict rounds, then recheck-only, then merge. Block only on reachable breakage (user-visible failure, data loss, security hole); note the rest — hypotheticals cause loops.
 - **Delete over add:** Prefer deleting code and prose over adding; fix a false refusal by removing it, not layering another check — defensive layers multiply flakes.
 - **Hard lines only:** Never destroy user data, close owner apps (e.g. ChatGPT), disable OS protection, leak secrets, or message people without the owner's «да» — irreversible or external harms.
+- **No test writes on production:** Never test writes on production data, accounts, or live workspaces (create, edit, delete, or send nothing, even if reverted immediately); test writes only on test environments/accounts (a separate test workspace for Linear), use read-only checks on production, and verify targets are test before the first write — if unsure, do not write and mark the item «не проверено» with a reason (ordinary commissioned work like real Linear tracking or an approved deploy is not a test).
 
 ## Don't
 
@@ -24,7 +25,7 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 ## Source Of Truth
 
 - **Linear** holds Projects, PRDs, Tech Specs, Issues, approvals; **GitHub** holds branches, PRs, reviews, CI, merge history.
-- **Language:** `scripts/russian-stages.mjs`, `references/owner-dialog.md`, Linear artifacts/templates/examples are Russian; other skills and machine tokens are English.
+- **Language:** All pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`, Linear artifacts/templates/examples are Russian; shared references and machine tokens stay English until translated.
 - **Product repos** carry only `.agents/mono-workflow.config.json`; install via GitHub marketplace ([Installation](references/install.md)).
 
 ## Change Discipline

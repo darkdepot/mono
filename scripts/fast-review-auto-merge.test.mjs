@@ -202,7 +202,7 @@ test('MONO-1101: Codex roleInvocation supports persistent session + exec resume,
   });
   const roles = resolveReviewRoles({}, PACK_ROOT);
   const codexRoute = roles['code-review-checker'];
-  const schemaFile = path.join(PACK_ROOT, 'skills/code-review/reviewer.schema.json');
+  const schemaFile = path.join(PACK_ROOT, 'scripts/code-review/reviewer.schema.json');
   const persistHome = path.join(scratch, 'persist-home');
 
   const inv1 = roleInvocation('code-review', codexRoute, {
@@ -1750,10 +1750,10 @@ if (process.argv[2] === 'preflight') {
   assert.equal(fs.existsSync(path.join(env.evidenceRoot, `${headC}.json`)), true, 'review receipt written for headC');
   assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issueE2e, 1), 'utf8')).status, 'closed');
 
-  // 6. Deliver skill requires the review round (not optional).
-  const deliverSkill = fs.readFileSync(path.join(PACK_SRC, 'skills/deliver/SKILL.md'), 'utf8');
-  assert.doesNotMatch(deliverSkill, /Optional Preflight|optional preflight/i);
-  assert.match(deliverSkill, /Preflight \(required before Ship and auto-merge\)/);
+  // 6. Delivery skill requires the review round (not optional).
+  const deliverSkill = fs.readFileSync(path.join(PACK_SRC, 'skills/delivery/SKILL.md'), 'utf8');
+  assert.doesNotMatch(deliverSkill, /Optional Preflight|optional preflight|добровольный круг ревью/i);
+  assert.match(deliverSkill, /\*\*Круг ревью\*\* \(обязателен перед `mono:ship` и автослиянием\)/);
 });
 
 test('MONO-1119: tryAutoMergeAttempt skips closed and waiting-ci fast without reading workers.json, computes nextAt after deployFn, and collector-alive-worker.mjs is removed', async t => {

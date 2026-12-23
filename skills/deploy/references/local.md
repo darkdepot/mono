@@ -1,15 +1,7 @@
-# Local
+# Цель local
 
-Install saves prior build before writes or refuses. Copy and process contain
-merge; process starts after intent. New files alone prove nothing. With
-`releaseVerification`, install the exact passed commit; a later commit needs
-its own green record or restores and Stops.
+Перед записью установщик сохраняет прошлую сборку либо отказывает. Копия и процесс должны содержать коммит слияния, процесс стартует после намерения установки; одни новые файлы ничего не доказывают. При активной `releaseVerification` ставь только точно проверенный коммит; более новый коммит требует своей зелёной записи, иначе откат и Стоп.
 
-local runs install/status/health; red twice restores saved build, checks
-status/health, records rollback. File repair Issue with Прод на откате, pass
-repairIssue; only recorded repair installs on rollback. Green health waits for
-scenario (green archives, red twice restores/Stops; ordinary red twice restores).
+Команда `local` гоняет установку, статус и проверку жизни (`health`): два красных подряд возвращают сохранённую сборку, проверяют статус/жизнь и пишут откат. Заведи задачу починки с меткой `Прод на откате` и передай `repairIssue`; пока прод на откате, ставится только эта задача. Зелёный `health` ждёт проверки сценария (`surface: local`, `id: processCommit`, `kind: scenario`): зелёный закрывает откат, два красных подряд откатывают (при возврате со Стопом).
 
-Scenario: surface local, id processCommit, kind scenario. Owner-only live
-call/send: unavailable with reason/who/date («выкатили, не проверено», one
-owner action). Never place live calls/sends to test.
+Если проверка требует боевого звонка или отправки от лица владельца, записывай `unavailable` с причиной, проверяющим и датой («выкатили, не проверено», одно действие владельца). Боевые звонки и отправки ради теста запрещены.

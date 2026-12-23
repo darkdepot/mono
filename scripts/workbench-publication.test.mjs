@@ -711,3 +711,60 @@ test('Transitioning chat refusals never advise opening a new chat (T2 item 10), 
   // NOT_INSTALLED retains "откройте новый чат" because Mono is not installed yet (adoption cannot help).
   assert.match(NOT_INSTALLED, /откройте новый чат/u);
 });
+
+test('MONO-1133: inspectJournalIdentity recognizes both new mono:orchestrator and 0.81.0 mono:orchestrate sessions', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wb-081-'));
+  try {
+    for (const [label, skill] of [['0.81.0 mono:orchestrate', 'mono:orchestrate'], ['0.81.0 bare orchestrate', 'orchestrate'], ['new mono:orchestrator', 'mono:orchestrator'], ['new bare orchestrator', 'orchestrator']]) {
+      const file = path.join(dir, `${label.replace(/[^a-z0-9]+/gi, '-')}.jsonl`);
+      const row = {
+        sessionId: 'sess-1',
+        timestamp: '2026-12-23T12:00:00.000Z',
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', name: 'Skill', input: { skill } }] },
+      };
+      fs.writeFileSync(file, `${JSON.stringify(row)}\n`);
+      const parsed = inspectJournalIdentity(file, 'sess-1');
+      assert.equal(parsed.readable, true, label);
+      assert.deepEqual(parsed.role, { inScope: true, kind: 'orchestrator', source: 'skill' }, label);
+    }
+    for (const [idx, promptText] of [
+      '/mono:orchestrate',
+      '/mono:orchestrator',
+      'mono:orchestrate',
+      'mono:orchestrator',
+      'mono:orchestrator веди проекты',
+      '<command-message>mono:orchestrator</command-message>\n<command-name>/mono:orchestrator</command-name>',
+      '<command-message>mono:orchestrate</command-message>',
+    ].entries()) {
+      const promptFile = path.join(dir, `prompt-${idx}.jsonl`);
+      fs.writeFileSync(promptFile, `${JSON.stringify({ sessionId: `sess-p-${idx}`, timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: promptText } })}\n`);
+      assert.deepEqual(
+        inspectJournalIdentity(promptFile, `sess-p-${idx}`).role,
+        { inScope: true, kind: 'orchestrator', source: 'first-prompt' },
+        `invocation must assign orchestrator role: ${promptText}`
+      );
+    }
+
+    // Questions or ordinary mentions of mono:orchestrator/orchestrator must NEVER assign orchestrator role.
+    for (const [idx, question] of [
+      'Как устроен mono:orchestrator?',
+      'Как устроен /mono:orchestrator?',
+      'Что делает orchestrator в Mono?',
+      'Объясни mono:orchestrate',
+      '/mono:orchestrator?',
+      'mono:orchestrator?',
+      'mono:orchestrator — как он работает?',
+    ].entries()) {
+      const qFile = path.join(dir, `question-${idx}.jsonl`);
+      fs.writeFileSync(qFile, `${JSON.stringify({ sessionId: `sess-q-${idx}`, timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: question } })}\n`);
+      assert.deepEqual(
+        inspectJournalIdentity(qFile, `sess-q-${idx}`).role,
+        { inScope: false, kind: 'ordinary', source: null },
+        `question must stay ordinary: ${question}`
+      );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

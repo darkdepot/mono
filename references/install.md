@@ -151,11 +151,11 @@ without a shared `codex plugin list --json` warmup and without a separate
 `--check-admission` pass:
 
 ```bash
-node "$PACK/scripts/pack-update.mjs" enqueue --tag "v$RELEASE_VERSION" \
+node "$TAG_COPY/scripts/pack-update.mjs" enqueue --tag "v$RELEASE_VERSION" \
   [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
   --config "$PRODUCT_CONFIG" [--antigravity]
 # Equivalent shorthand:
-node "$PACK/scripts/pack-install.mjs" --background --tag "v$RELEASE_VERSION" \
+node "$TAG_COPY/scripts/pack-install.mjs" --background --tag "v$RELEASE_VERSION" \
   [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
   --config "$PRODUCT_CONFIG" [--antigravity]
 ```

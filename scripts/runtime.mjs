@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
 import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
+import { resolvePackSkillPath } from "./host-entry-core.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -34,7 +35,7 @@ export function packLayout(root = runtimePackRoot()) {
     identity() {
       return { packVersion: fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(), surfaceRevision: SURFACE_REVISION };
     },
-    skill: name => path.join(root, `skills/${name}`, 'SKILL.md'),
+    skill: name => resolvePackSkillPath(root, name).skillPath ?? path.join(root, `skills/${name}`, 'SKILL.md'),
     template: name => path.join(root, 'templates', name),
     file: name => path.join(root, name),
     policyDirectory: path.join(root, 'references'),

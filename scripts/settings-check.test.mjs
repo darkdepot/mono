@@ -357,7 +357,7 @@ test('the command never stops a stage entry and prints nothing for a new-shape f
 
 test('every entry point with a person runs the check (U16)', () => {
   assert.match(fs.readFileSync(path.join(OWN, 'references/settings-check.md'), 'utf8'), /`node <pack-root>\/scripts\/settings-check\.mjs --repo /);
-  for (const skill of ['orchestrate', 'idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'issue', 'implement'])
+  for (const skill of ['orchestrator', 'idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'issue', 'implementation'])
     assert.match(fs.readFileSync(path.join(OWN, 'skills', skill, 'SKILL.md'), 'utf8'), /scripts\/settings-check\.mjs|references\/settings-check\.md/, skill);
 });
 

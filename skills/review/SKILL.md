@@ -1,38 +1,61 @@
 ---
 name: review
-description: Optional report-only quality review of Linear Project, PRD, Tech Spec, Issue, repair class, or pre-ship readiness without mutating Linear or PR state.
+description: >-
+  Проводит добровольную проверку только на чтение в трёх режимах: готовность входов по Linear и GitHub, качество документов и ремонта, независимое код-ревью ветки. Запускается по запросу владельца или при спорном решении, ничего не меняет.
 ---
 
-# Mono Review
+# mono:review
 
-Opt-in, report-only quality review when explicitly requested or when a package/decision is contested. Never mandatory before writing or starting work; never mutates Linear or PR state.
+Добровольная проверка только на чтение по явному запросу или при спорном решении: готовность входов, качество документов Linear или код-ревью ветки. Пути: `references/...` рядом, `<корень>` = `../..`.
 
-Read first:
+Прочитай, когда:
+- `references/inputs-before-work.md`: проверка входов до работы (`idea`, `discovery`, `design`, `tech`, `handoff`, `repair`).
+- `references/inputs-delivery.md`: проверка входов для работы и выпуска (`delivery`, `issue`, `pre-ship`, `project-config`).
+- `references/code.md`: независимое ревью кода (`code`).
+- `<корень>/references/readiness-gates.md`: режим входов или качества документов.
+- `<корень>/templates/check-output.md`: формат отчёта для режима входов.
+- `<корень>/references/review-rubric.md`: режим качества документов Linear.
+- `<корень>/references/artifact-quality.md`: режим качества документов Linear.
+- `<корень>/templates/review-output.md`: формат отчёта для режима качества документов.
+- `<корень>/references/artifact-rules.md`: проверяемое включает тело или комментарий артефакта Linear.
+- `<корень>/references/execution-quality.md`: проверяемое включает diff, реализацию или доказательства проверки.
+- `<корень>/references/human-friendly-output.md`: итог читает человек или он идёт комментарием в Linear.
+- `<корень>/references/repair-machine.md`: режимы ремонта (`repair`, `artifact`).
+- `<корень>/evals/code-review/README.md`: воспроизведение качества ревьюера и проверяющего.
 
-Read now:
-1. `AGENTS.md`
-2. `references/review-rubric.md`
-3. `references/artifact-quality.md`
-4. `references/readiness-gates.md`
-5. `templates/review-output.md`
+## Вход и границы
 
-Read when:
-- `references/artifact-rules.md` — subject includes a Linear artifact body or comment.
-- `references/execution-quality.md` — subject includes a diff, implementation, or verification evidence.
-- `references/human-friendly-output.md` — outcome is rendered for a human or Linear comment.
-- `references/repair-machine.md` — review classifies or checks an artifact repair transaction.
+- Никогда не служит обязательным шлюзом перед записью или стартом. Ничего не меняет в Linear, Git и GitHub, не запускает правки и не выдаёт квитанцию доставки.
+- Задачи реализации исключают метку `Этап`. Отсутствие добровольного `mono:review`, второго мнения или апдейта проекта не делает пакет `FAIL`.
 
-Modes:
-- `handoff`
-- `delivery`
-- `issue`
-- `issue-only`
-- `pre-ship`
-- `artifact`
+Режимы:
 
-## Rules and Output
+| Режим | Когда брать |
+| --- | --- |
+| `idea` | Проверить утверждённую идею и бриф перед Research |
+| `discovery` | Проверить утверждённый PRD и маршрут после Discovery |
+| `design` | Проверить утверждённые макеты и их связь с PRD |
+| `tech` | Проверить утверждённую страницу техлида и Tech Spec |
+| `handoff` | Проверить готовый пакет и задачи перед стартом или качеством до записи |
+| `repair` | Проверить полноту последствий ремонта пакета |
+| `delivery` | Проверить допуск к старту разработки задачи проекта |
+| `issue` | Проверить готовность одной задачи или одобрение задачи без проекта |
+| `issue-only` | Оценить качество черновика задачи без проекта |
+| `pre-ship` | Проверить diff, документацию и готовность PR до выхода |
+| `project-config` | Проверить конфиг продукта `.agents/mono-workflow.config.json` |
+| `artifact` | Оценить качество документов Linear или сверить класс ремонта |
+| `code` | Провести независимое ручное ревью кода на ветке |
 
-- Read the supplied draft bodies directly for pre-write `handoff` / `issue-only`; fetch PR/branch/CI only for `pre-ship`. Execution Issues exclude `Этап` stage tasks.
-- Apply rubric and gates only for real defects (data loss, missing goal/criteria, unresolved owner decision, broken dependencies). In `artifact` mode verify the repair class against `references/repair-machine.md`.
-- Opt-in rounds can be tracked via `scripts/orchestrator/rounds.mjs` (not a write gate; after round 2 the stage lead decides and records reason and disagreement).
-- Report in `templates/review-output.md` (Linear-facing findings in project config language, Russian by default): verdict (`ready` | `advisory-ready` | `needs-fixes` | `blocked` — never `PASS`/`FAIL`/`BLOCKED`), mode/risk, inspected vs not-checked boundary, and findings with impact and location.
+## Порядок работы
+
+1. Определи направление по запросу: **готовность входов** (достаточно ли утверждённых входов в Linear, GitHub или конфиге), **качество документов** (дефекты, риски и класс ремонта) или **ревью кода** (`code`).
+2. **Готовность входов** (`references/inputs-before-work.md`, `references/inputs-delivery.md`): читай свежие Linear и GitHub (`project-config` смотрит конфиг продукта). Форму документа суди по смыслу, не по написанию заголовка. FAIL, когда у документа чужая ответственность (PRD придумывает КАК, Tech Spec придумывает ЧТО, задача копирует PRD/Spec целиком, проект стал панелью процесса) или не хватает обязательного входа.
+3. **Качество документов** (`<корень>/references/review-rubric.md`, `<корень>/references/artifact-quality.md`): для черновиков до записи (`handoff`, `issue-only`) читай переданные тексты напрямую; ветку, PR и CI запрашивай только в `pre-ship`. Поднимай только реальные дефекты (потеря данных, нет цели или критериев, нерешённый выбор владельца, сломанные зависимости); в `artifact` сверь класс ремонта с `<корень>/references/repair-machine.md`. Счёт кругов через `<корень>/scripts/orchestrator/rounds.mjs` добровольный (не ворота записи; после 2 кругов ведущий этапа решает сам и записывает причину и несогласие).
+4. **Ревью кода** (`references/code.md`): собери файл запроса вне репозитория и запусти `scripts/code-review.mjs`.
+
+## Результат
+
+- **Готовность входов**: отчёт по `<корень>/templates/check-output.md` (режим, статус `PASS` | `FAIL` | `BLOCKED`, короткий смысл по-русски и граница «проверено / не проверено»).
+- **Качество документов**: отчёт по `<корень>/templates/review-output.md` на языке конфига продукта (по умолчанию русский): вердикт `ready` | `advisory-ready` | `needs-fixes` | `blocked` (никогда `PASS`/`FAIL`/`BLOCKED` для этого режима), режим и риск, граница «проверено / не проверено», замечания с влиянием и местом.
+- **Ревью кода**: что проверено, что найдено и что осталось; ручной отчёт не заменяет квитанцию доставки.
+- При найденных проблемах назови этап-владелец правки (`mono:handoff`, `mono:issue`, `mono:ship` или нужный этап подготовки), но сам ничего не меняй.

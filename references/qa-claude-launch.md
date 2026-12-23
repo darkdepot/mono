@@ -82,7 +82,7 @@ node <pack>/scripts/agent-launch.mjs render --host claude-code --role qa --confi
    `publication-claude-begin` с тем же id помощника.
 5. Из ответа помощника возьми id комментария и, при наличии видео, id вложения.
    Сам прочитай их обратно и подтверди публикацию по
-   [QA publication](../skills/orchestrate/references/delivery.md#публикация-qa). Подтверждение
+   [QA publication](../skills/orchestrator/references/delivery.md#публикация-qa). Подтверждение
    требует совпавшей итоговой сверки того же помощника и сохранённого отчёта.
    Проверки `verify-claude` служат для сверки по ходу прохода.
 

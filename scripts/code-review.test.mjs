@@ -733,7 +733,7 @@ test('MONO-684 reviewer receives the delivery attempt and its round', async t =>
     assert.match(prompt, /^Сроки помощника .*уведомление о тишине 1800 с.*2026-01-01T00:00:00.000Z.*попытка 2 из 3, круг 2 из 2/u);
 });
 test('C1: checker instructions forbid visible damage and downstream safeguards as danger exemptions within 4 KiB',()=>{
- const prompt=fs.readFileSync(path.join(packRoot,'skills/code-review/checker.md'),'utf8');
+ const prompt=fs.readFileSync(path.join(packRoot,'scripts/code-review/checker.md'),'utf8');
  assert.ok(Buffer.byteLength(prompt)<=4096);
  for(const rule of ['visibility','inspectability','recognizable placeholder','downstream fail-closed','each R7 category'])assert.ok(prompt.includes(rule),rule);
 });
@@ -1086,7 +1086,7 @@ test('role Git reads cannot execute repository helpers, including absolute Git w
   f.git('config',`filter.probe.${driver}`,command);f.git('config','filter.probe.required','true');
   f.git('config','diff.probe.textconv',command);f.git('config','diff.probe.command',command);f.git('config','merge.probe.driver',command);
   fs.writeFileSync(path.join(f.worktree,'input.mjs'),'export const changed = 2;\n');
-  const route=resolveReviewRoles({},packRoot)[role],invocation=roleInvocation(role,route,{scratch,worktree:f.worktree,schemaFile:path.join(packRoot,`skills/code-review/${role==='code-review'?'reviewer':'checker'}.schema.json`)});
+  const route=resolveReviewRoles({},packRoot)[role],invocation=roleInvocation(role,route,{scratch,worktree:f.worktree,schemaFile:path.join(packRoot,`scripts/code-review/${role==='code-review'?'reviewer':'checker'}.schema.json`)});
   const binary=execFileSync('which',['git'],{encoding:'utf8'}).trim();
   for(const args of [['-C',f.worktree,'diff','HEAD'],['--git-dir='+path.join(f.worktree,'.git'),'--work-tree='+f.worktree,'diff','HEAD']]){
    spawnSync(binary,args,{cwd:scratch,env:invocation.env,encoding:'utf8'});
@@ -1169,10 +1169,10 @@ test('unknown, duplicate, contradictory checker answers and unproven closure can
 test('role invocations inherit host settings without Mono rights narrowing; new pairing names reviewer, old pairing remains usable',t=>{
  const neutral=fs.mkdtempSync(path.join(os.tmpdir(),'mono-permissions-'));t.after(()=>fs.rmSync(neutral,{recursive:true,force:true}));
  const roles=resolveReviewRoles({},packRoot);
- const codex=roleInvocation('code-review-checker',roles['code-review-checker'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/checker.schema.json')});
+ const codex=roleInvocation('code-review-checker',roles['code-review-checker'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'scripts/code-review/checker.schema.json')});
  assert.equal(codex.cwd,neutral);assert.ok(Number(codex.env.GIT_CONFIG_COUNT)>2);assert.equal(codex.env.GIT_DIR,undefined);assert.equal(codex.env.GIT_WORK_TREE,undefined);assert.equal(codex.env.GIT_CONFIG_KEY_0,'core.hooksPath');assert.equal(codex.env.GIT_CONFIG_VALUE_0,'/dev/null');assert.equal(codex.env.GIT_CONFIG_KEY_1,'core.fsmonitor');assert.equal(codex.env.GIT_CONFIG_VALUE_1,'false');assert.equal(codex.env.GIT_NO_LAZY_FETCH,'1');
  for(const forbidden of ['--sandbox','read-only','--ignore-user-config','--ignore-rules','mcp_servers={}','project_doc_max_bytes=0','approval_policy="never"'])assert.equal(codex.args.includes(forbidden),false,`MONO-1081: Codex review must not inject ${forbidden}`);
- const claude=roleInvocation('code-review',roles['code-review'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
+ const claude=roleInvocation('code-review',roles['code-review'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'scripts/code-review/reviewer.schema.json')});
  for(const forbidden of ['--tools','--restricted','--safe-mode','--settings','--strict-mcp-config','--setting-sources','--permission-mode'])assert.equal(claude.args.includes(forbidden),false,`MONO-1081: Claude review must not inject ${forbidden}`);
  const cfg={models:{roles:{'code-review-checker':{engine:'claude',model:roles['code-review'].model}}}};
  cfg.models.pairingAccepted=requiredPairings(cfg,{packRoot,reviewerRole:'code-review'}).map(pair=>({...pair,by:'owner',date:'2026-11-01',linearDecision:'https://linear.app/example/issue/TEST-1#decision'}));
@@ -1190,8 +1190,8 @@ test('manual CLI uses shared function, leaves tree untouched, and cannot write L
 });
 
 test('CLI schemas retain the exact response fields accepted by the round parser',()=>{
- const reviewerSchema=JSON.parse(fs.readFileSync(path.join(packRoot,'skills/code-review/reviewer.schema.json'),'utf8'));
- const checkerSchema=JSON.parse(fs.readFileSync(path.join(packRoot,'skills/code-review/checker.schema.json'),'utf8'));
+ const reviewerSchema=JSON.parse(fs.readFileSync(path.join(packRoot,'scripts/code-review/reviewer.schema.json'),'utf8'));
+ const checkerSchema=JSON.parse(fs.readFileSync(path.join(packRoot,'scripts/code-review/checker.schema.json'),'utf8'));
  const fullReview={...review(),separateIssues:[],simplifications:[]};
  const separateItem={...sample,whyNeeded:'Rare edge case worth tracking.',weight:'P2',origin:'task'};
  const simplificationItem={file:'input.mjs',line:1,title:'Simplify branch',suggestion:'Inline single caller.'};
@@ -1230,7 +1230,7 @@ test('the role environment prevents an automatic project fsmonitor hook, with a 
  const f=fixture(t),marker=path.join(f.worktree,'hook-ran'),hook=path.join(f.worktree,'fsmonitor-fixture.cjs');
  fs.writeFileSync(hook,`#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)},'executed');\n`,{mode:0o700});
  f.git('config','core.fsmonitor',hook);
- const route=resolveReviewRoles({},packRoot)['code-review'];const invocation=roleInvocation('code-review',route,{scratch:f.worktree,worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
+ const route=resolveReviewRoles({},packRoot)['code-review'];const invocation=roleInvocation('code-review',route,{scratch:f.worktree,worktree:f.worktree,schemaFile:path.join(packRoot,'scripts/code-review/reviewer.schema.json')});
  t.after(()=>{if(invocation.reviewGitClone)fs.rmSync(invocation.reviewGitClone,{recursive:true,force:true});});
  const status=spawnSync('git',['--git-dir='+path.join(f.worktree,'.git'),'--work-tree='+f.worktree,'status','--porcelain'],{cwd:f.worktree,env:invocation.env,encoding:'utf8'});assert.equal(status.status,0,status.stderr);assert.equal(fs.existsSync(marker),false);
  const broken={...invocation.env};for(const name of Object.keys(broken))if(name.startsWith('GIT_CONFIG_')||['GIT_DIR','GIT_WORK_TREE'].includes(name))delete broken[name];
@@ -1245,7 +1245,7 @@ test('MONO-1081 regression (Astra #758 round 2 item 1): reviewers read git histo
  const sourceGitDir=path.join(fs.realpathSync(f.worktree),'.git');
  const branchesBefore=f.git('branch','--format=%(refname:short)');
  for(const [role,schema] of [['code-review','reviewer.schema.json'],['code-review-checker','checker.schema.json']]){
-  const invocation=roleInvocation(role,roles[role],{scratch,worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review',schema)});
+  const invocation=roleInvocation(role,roles[role],{scratch,worktree:f.worktree,schemaFile:path.join(packRoot,'scripts/code-review',schema)});
   assert.ok(invocation.env.GIT_DIR && invocation.env.GIT_DIR!=='/dev/null',role);
   assert.notEqual(fs.realpathSync(invocation.env.GIT_DIR),sourceGitDir,`${role}: GIT_DIR must point to throwaway clone, not source repo`);
   assert.ok(invocation.reviewGitClone && fs.existsSync(invocation.reviewGitClone),role);
@@ -1298,7 +1298,7 @@ test('D1: native Claude auth retains Unix login identity without inheriting work
  const old={USER:process.env.USER,LOGNAME:process.env.LOGNAME};
  try {process.env.USER='review-login';process.env.LOGNAME='review-login';
  const route=resolveReviewRoles({},packRoot)['code-review'];
- const invocation=roleInvocation('code-review',route,{scratch:os.tmpdir(),worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
+ const invocation=roleInvocation('code-review',route,{scratch:os.tmpdir(),worktree:os.tmpdir(),schemaFile:path.join(packRoot,'scripts/code-review/reviewer.schema.json')});
  assert.equal(invocation.env.USER,'review-login');assert.equal(invocation.env.LOGNAME,'review-login');
  } finally {for(const [name,value] of Object.entries(old))if(value===undefined)delete process.env[name];else process.env[name]=value;}
 });
@@ -1679,7 +1679,7 @@ test('MONO-736: reviewer and remark-check receive pinned ls-tree metadata for bi
  assert.equal(checked.verdicts[0].verdict, 'confirmed');
  assert.deepEqual(remarkContexts[0].binaryObjects, { total: 2, entries: expectedEntries });
  for (const roleFile of ['reviewer.md', 'checker.md', 'remark-check.md'])
-  assert.ok(fs.readFileSync(path.join(packRoot, 'skills/code-review', roleFile), 'utf8').includes('binaryObjects'), roleFile);
+  assert.ok(fs.readFileSync(path.join(packRoot, 'scripts/code-review', roleFile), 'utf8').includes('binaryObjects'), roleFile);
 });
 
 test('MONO-736: deleted-only binary sends empty binaryObjects and binaryObjectsSummary prioritizes changed paths within limit', async t => {
@@ -1791,7 +1791,7 @@ test('Claude checker can open the pinned export and S9 peer grants block review'
   const record = await runReviewRound(f.request, { runRole: async call => {
     if (call.role === 'code-review') {
       const args = roleInvocation(call.role, call.route, {
-        scratch: service, worktree: call.worktree, schemaFile: path.join(packRoot, 'skills/code-review/reviewer.schema.json'),
+        scratch: service, worktree: call.worktree, schemaFile: path.join(packRoot, 'scripts/code-review/reviewer.schema.json'),
       }).args;
       fs.mkdirSync(service, { recursive: true, mode: 0o700 });
       const allowed = args[args.indexOf('--add-dir') + 1];
@@ -2064,7 +2064,7 @@ test('MONO-1027: parser validates separateIssues/simplifications and prompt/rubr
   assert.throws(() => parseReviewer({ ...review(), separateIssues: [{ ...sample, weight: 'P2', origin: 'task' }], simplifications: [] }), /response fields differ from schema/);
   assert.throws(() => parseReviewer({ ...review(), separateIssues: [{ ...sample, whyNeeded: '   ', weight: 'P2', origin: 'task' }], simplifications: [] }), /whyNeeded/);
   assert.throws(() => parseReviewer({ ...review(), separateIssues: [], simplifications: [{ file: '../escape.mjs', line: 1, title: 'x', suggestion: 'y' }] }), /invalid simplification location/);
-  for (const rel of ['skills/code-review/reviewer.md', 'references/review-rubric.md']) {
+  for (const rel of ['scripts/code-review/reviewer.md', 'references/review-rubric.md']) {
     const body = fs.readFileSync(path.join(packRoot, rel), 'utf8');
     assert.match(body, /В отдельную задачу/, `${rel}: missing «В отдельную задачу»`);
     assert.match(body, /точно (?:ли )?нужно/, `${rel}: missing «точно ли нужно» self-check`);

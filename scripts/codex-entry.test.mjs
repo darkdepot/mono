@@ -496,3 +496,74 @@ test('Round 2 regression: symlinked CODEX_HOME (/tmp vs /private/tmp) canonicali
     assert.equal(m2.packRoot, f.r11.packRoot);
   }
 });
+
+test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across 0.81.0 and new packs and refreshes only verified Mono-owned resolvers', t => {
+  const f = makeIsolatedCodexHome(t, 'mono-codex-1133-');
+  const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+
+  const pack081 = path.join(f.tmp, 'pack-0.81.0');
+  write(path.join(pack081, 'VERSION'), '0.81.0\n');
+  for (const s of ['deliver', 'implement', 'orchestrate', 'check', 'code-review', 'preflight', 'review', 'ship']) {
+    write(path.join(pack081, `skills/${s}/SKILL.md`), `# ${s} 0.81.0\n`);
+  }
+  const packNew = path.join(f.tmp, 'pack-0.82.0');
+  write(path.join(packNew, 'VERSION'), '0.82.0\n');
+  for (const s of ['delivery', 'implementation', 'orchestrator', 'review', 'ship']) {
+    write(path.join(packNew, `skills/${s}/SKILL.md`), `# ${s} 0.82.0\n`);
+  }
+
+  // Foreign mono-entry even WITH a spoofed entry.json must be treated as unknown (backed up, never deleted).
+  const entryDir = codexEntryDir(f.codexHome);
+  const standalone = codexEntryResolverPath(f.codexHome);
+  write(path.join(entryDir, 'SKILL.md'), '# foreign user skill\n');
+  write(standalone, '#!/usr/bin/env node\nconsole.log("foreign");\n');
+  fs.chmodSync(standalone, 0o755);
+  atomicJson(path.join(entryDir, 'entry.json'), {
+    schema: 1, name: 'mono-entry', source: 'darkdepot/mono', entryVersion: '1.0.0',
+    pointerPath: currentPointerPath(f.home), resolverScript: standalone, installedAt: '2026-12-22T00:00:00.000Z',
+  });
+  const overForeign = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
+  assert.equal(overForeign.outcome, 'installed');
+  assert.ok(overForeign.backupDir, 'foreign mono-entry with spoofed entry.json must be backed up, not deleted');
+  assert.equal(fs.readFileSync(path.join(overForeign.backupDir, 'SKILL.md'), 'utf8'), '# foreign user skill\n');
+
+  // Verified Mono-owned older entry (matching recorded file digests) refreshes cleanly without backup.
+  const meta = readJson(path.join(entryDir, 'entry.json'));
+  assert.ok(meta.files?.['SKILL.md']?.startsWith('sha256:'));
+  assert.ok(meta.files?.['resolve.mjs']?.startsWith('sha256:'));
+  atomicJson(path.join(entryDir, 'entry.json'), { ...meta, entryVersion: '1.0.0' });
+  const refreshed = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
+  assert.equal(refreshed.outcome, 'updated');
+  assert.equal(refreshed.backupDir, undefined);
+  assert.equal(refreshed.entryVersion, CODEX_ENTRY_VERSION);
+  assert.equal(installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] }).outcome, 'unchanged');
+
+  const runStandalone = (packRoot, skill) => {
+    const out = spawnSync(process.execPath, [
+      standalone, 'resolve', '--home', f.home, '--codex-home', f.codexHome, '--no-bind', '--skill', skill,
+    ], { env: { ...process.env, HOME: f.home, [BOUND_PACK_ENV]: packRoot }, encoding: 'utf8' });
+    assert.equal(out.status, 0, `${skill} on ${packRoot}: ${out.stderr} ${out.stdout}`);
+    return JSON.parse(out.stdout);
+  };
+
+  // 1. Pinned 0.81.0 pack resolves new skill names (`delivery`, `implementation`, `orchestrator`).
+  for (const [requested, expectedDir] of [['delivery', 'deliver'], ['implementation', 'implement'], ['orchestrator', 'orchestrate']]) {
+    const expectedPath = path.join(pack081, 'skills', expectedDir, 'SKILL.md');
+    const api = resolveCodexSkill({ home: f.home, codexHome: f.codexHome, bind: false, skill: requested, env: { [BOUND_PACK_ENV]: pack081 } });
+    assert.equal(api.skillPath, expectedPath);
+    const cli = runStandalone(pack081, requested);
+    assert.equal(cli.skillPath, expectedPath);
+  }
+
+  // 2. New pack resolves old skill names (`deliver`, `implement`, `orchestrate`, `check`, `code-review`, `preflight`).
+  for (const [requested, expectedDir] of [
+    ['deliver', 'delivery'], ['implement', 'implementation'], ['orchestrate', 'orchestrator'],
+    ['check', 'review'], ['code-review', 'review'], ['preflight', 'delivery'],
+  ]) {
+    const expectedPath = path.join(packNew, 'skills', expectedDir, 'SKILL.md');
+    const api = resolveCodexSkill({ home: f.home, codexHome: f.codexHome, bind: false, skill: requested, env: { [BOUND_PACK_ENV]: packNew } });
+    assert.equal(api.skillPath, expectedPath);
+    const cli = runStandalone(packNew, requested);
+    assert.equal(cli.skillPath, expectedPath);
+  }
+});

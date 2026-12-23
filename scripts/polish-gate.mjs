@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // MONO-522 (U8, U13): the polish task of a package with a mockup and the switch of the new tester rules.
-// One rule decides both questions: does `mono:check handoff` require the polish task, and does the host
+// One rule decides both questions: does `mono:review handoff` require the polish task, and does the host
 // write `kind` into a task's expectations. Packages first recorded before the release moment keep the old
 // rules until a repair adds the polish task; nothing here guesses from dates of other records.
 import crypto from 'node:crypto';
@@ -127,7 +127,7 @@ export function packageRules({ comments, since, current, tester = true }) {
     chain: chain.map(entry => entry.id) };
 }
 
-// `mono:check handoff` for the polish task. `issues` is the fresh Linear read of the project's issues
+// `mono:review handoff` for the polish task. `issues` is the fresh Linear read of the project's issues
 // ({identifier, labels:[name], statusType, blockedBy:[identifier]}); on the new rules it is required.
 export function checkPolishPackage({ comments, since, issues, tester = true }) {
   const rules = packageRules({ comments, since, tester });

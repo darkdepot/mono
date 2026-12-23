@@ -29,12 +29,12 @@ The fix is stronger artifact construction, not more template bureaucracy.
 - Project remains Discovery after PRD and Tech Spec creation.
 - `mono:handoff` packages Project, PRD, Tech Spec, and proposed Issue slicing
   for user approval.
-- Delivery starts through `mono:implement` and requires an approved execution
+- Delivery starts through `mono:implementation` and requires an approved execution
   Issue plus explicit implementation-start approval.
 - Implementation starts from the approved Issue, not from `/office-hours`,
   `/brainstorming`, PRD, Tech Spec, or a local review plan.
-- Local branch readiness is proven by `mono:preflight` before `mono:ship`
-  owns formal pre-ship review/check and PR lifecycle.
+- Local branch readiness and mandatory code review are proven inside `mono:delivery` before `mono:ship`
+  owns PR lifecycle.
 
 ## Good Project Fragment
 
@@ -182,7 +182,7 @@ Active Tech Spec: ...
 
 # План задач
 
-Run mono:check delivery, then create a PR.
+Run mono:review delivery, then create a PR.
 ```
 
 Why it fails: Project body became a workflow dashboard.
@@ -192,7 +192,7 @@ Bad Tech Spec body:
 ```markdown
 ## Skill contracts
 
-mono:check design must pass before mono:issue runs.
+mono:review design must pass before mono:issue runs.
 Move Project to Delivery after PRD and Tech Spec exist.
 ```
 

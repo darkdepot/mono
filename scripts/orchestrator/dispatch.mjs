@@ -346,6 +346,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       atomicJson(gateFile, gate);
       fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
       const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
+        delivery_skill: layout.skill("delivery"),
         writable_roots: lockedGrants.extras, workerWritableRoots: roots, gates, lifecycle_moves: moves, config: args.config, product_name: product, handshake, profile,
         pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
       const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;
@@ -365,7 +366,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         wait_round: `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-round --request ${q(path.join(args.root, "reports", `${issue}-round-a${attempt}.json`))}`,
         worktree, branch, pack_version: installed.packVersion, source_commit: installed.sourceCommit ?? "not provided (plugin)", pack_root: packRoot, surface_revision: installed.surfaceRevision,
         outcome: section(body, "Что сделать", true), verification_items: section(body, "Как проверить", true), constraints: section(body, "Ключевые контракты") || section(body, "Что не входит", true),
-        transport: transport.transport, delivery_skill: layout.skill("deliver"), identity_command: identityCommand,
+        transport: transport.transport, delivery_skill: layout.skill("delivery"), identity_command: identityCommand,
         mailbox: path.join(args.root, "reports"), fallback: path.join(worktree, ".orchestrator"),
         project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval, marker: lane?.marker ?? "n/a (project-first)", label: lane?.label ?? "n/a (project-first)",
         fingerprint: issueOnly ? lane.fingerprint : "n/a (project-first)", issue_only_config: lane?.config ?? "n/a (project-first)", owner_approval: lane?.ownerApproval ?? "n/a (project-first)",
@@ -380,7 +381,10 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'Утверждённого макета для этой задачи нет; опирайся на текстовые правила вкуса из контекста задачи.' };
       if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
         landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
-      const template = fs.readFileSync(layout.file("skills/orchestrate/templates/orchestrator-dispatch.md"), "utf8");
+      const dispatchTemplatePath = fs.existsSync(layout.file("skills/orchestrator/templates/orchestrator-dispatch.md"))
+        ? layout.file("skills/orchestrator/templates/orchestrator-dispatch.md")
+        : layout.file("skills/orchestrate/templates/orchestrator-dispatch.md");
+      const template = fs.readFileSync(dispatchTemplatePath, "utf8");
       // Publish the retry request last. A prior spawn.json must never authorize
       // a partially rendered prompt, even when an attempt number is reused.
       let prompt = renderDispatch(template, values);

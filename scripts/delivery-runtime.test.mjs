@@ -122,10 +122,10 @@ async function installedRuntime(t, ship) {
     for (const script of ["gate.mjs", "delivery-state.mjs", "orchestrator/spawn.mjs", "orchestrator/resume.mjs", "orchestrator/consume-gate-ack.mjs"]) {
       pass(run(process.execPath, [path.join(runtime, script), "--help"], root, env));
     }
-    assert.ok(fs.existsSync(path.join(skills, "skills/deliver/SKILL.md")));
+    assert.ok(fs.existsSync(path.join(skills, "skills/delivery/SKILL.md")));
     const budget = jsonFromRun(pass(run(process.execPath, [path.join(runtime, "read-budget.mjs"), "--advisory", "--json"], root, env)));
     assert.equal(budget.ceiling_bytes, 99_882);
-    assert.ok(budget.files.some(file => file.path === "skills/deliver/SKILL.md"));
+    assert.ok(budget.files.some(file => file.path === "skills/delivery/SKILL.md"));
     assert.ok(budget.files.some(file => file.path === "references/worker-contract.md"));
     fs.mkdirSync(repo); pass(run("git", ["init", "-b", "delivery"], repo, env));
     write(path.join(repo, "tracked.txt"), "tracked\n");

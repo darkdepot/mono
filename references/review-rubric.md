@@ -107,7 +107,7 @@ Pre-write `mono:review handoff` and Second Voice are opt-in at every risk and ta
 
 ## Code Review Rubric
 
-For pre-PR code review rounds (`skills/code-review/reviewer.md`, collector and manual review):
+For pre-PR code review rounds (`scripts/code-review/reviewer.md`, collector and manual review):
 
 1. **Hard limit, no exceptions:** 2 strict rounds, then 1 recheck-only pass of the fixes (`recheck-only`, cannot open new blockers), then merge. Anything remaining or new goes into one Triage issue per PR.
 2. **Block only on reachable breakage:** user-visible failure (crash or wrong result), data loss or corruption, or security hole (with concrete breaking input/state -> wrong result, file, and line). "Could be stricter", "missing edge-case test", "incomplete coverage", style, redesign, untouched legacy code, and hypotheticals never block.
@@ -125,13 +125,13 @@ Each finding must include:
 - Evidence: short quote or artifact section reference.
 - Impact: what goes wrong if ignored.
 - Recommendation: concrete next action.
-- Owner workflow: `mono:tech-evaluation`, `mono:discovery`, `mono:handoff`, `mono:implement`, `mono:preflight`, `mono:ship`, `mono:deploy`, `mono:issue`, or human decision.
+- Owner workflow: `mono:tech-evaluation`, `mono:discovery`, `mono:handoff`, `mono:implementation`, `mono:delivery`, `mono:ship`, `mono:deploy`, `mono:issue`, or human decision.
 
 ## Report Shape
 
 Use `templates/review-output.md`.
 
-Do not emit `PASS`, `FAIL`, or `BLOCKED` as the main review status. Those words belong to `mono:check`.
+Do not emit `PASS`, `FAIL`, or `BLOCKED` as the main review status. Those words belong to `mono:review` readiness modes.
 
 Allowed review verdicts:
 

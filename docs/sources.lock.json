@@ -8,23 +8,22 @@
       }
     },
     "docs/internals/checks.md": {
-      "version": "0.72.0",
+      "version": "0.81.0",
       "sources": {
-        ".github/workflows/release.yml": "0bad94fcd06a0b45a8e188d940fc6bb6022685600221de69bb81eff18c6b8b3c",
-        ".github/workflows/validate.yml": "3f0b229df7b0c5a192734792efc43810cd2882eea982e5005e5dc080d38de7f1",
-        "scripts/validate-workflow.mjs": "e1d9e135a035e559d74a084ca571b216bf3bfe762519118f156f7cde51daa8b6",
-        "scripts/verify.mjs": "6ae9b84bf2d0d9ef9c7f1b47a5d8dea80e21948b2a9d35f4eb97ed2c723940a5",
-        "skills/check/SKILL.md": "fc3c4af0e66ae325ebac84cec1330ad369180b4a9a3a85af55506b5f7a66c877",
-        "skills/review/SKILL.md": "6807913dddcbfaf2a7d5c4ffabb367378f1f5097abd46c6bf4ebd285d9f986b4"
+        ".github/workflows/release.yml": "322f4f9e53b5d5fb5ba7c92302dece93338f57d4a463188f8d00aa162ab26573",
+        ".github/workflows/validate.yml": "5418c9988a63a4974efaa7535e800c8269beeed4f56f0ade160779366bd5d74d",
+        "scripts/validate-workflow.mjs": "81114bf05d35fbfe75af13955066836c9409b44c853dfc1448fbae535eb714af",
+        "scripts/verify.mjs": "ec09b677d3763a820bdbdf8f28ea62a9a7fa145df9050ec64f608b587f41d02c",
+        "skills/review/SKILL.md": "d282a26a985371378525d6bd0f86c63b9140b6e6a206ca18286a491c645545d2"
       }
     },
     "docs/internals/roles.md": {
-      "version": "0.79.1",
+      "version": "0.81.0",
       "sources": {
-        "HANDBOOK.md#roles-and-decisions": "bf3fc54b0050a6ca4c28b4d30ecd87a75da14affa83a55b511834fb2b476c0f6",
-        "README.md": "e546a77a8805878f435aa1512a4da034606d98841a906121e5ca9616e80150db",
-        "references/worker-contract.md": "b7de1dbee19b46897d8939751a4c8dc96be829ab13ec5dcc308d21fce2c09957",
-        "skills/orchestrate/references/orchestration.md": "ffc5ddca0552c40f91e175a579324f083e12afd4b2de4e48190e8f66f9163848"
+        "HANDBOOK.md#roles-and-decisions": "ff97046e0409db07ca263b11dc2e1d809731736b64f601263886904a52ecf4c1",
+        "README.md": "736d81e17209da1cbd691c9d8e9707a303a0a1ca24a9ae87202517f47ecc3705",
+        "references/worker-contract.md": "b5b14ef797d42d466b863ca2c4acda2da3eb21bc0dc195ee6a9cae3abf6e5d6b",
+        "skills/orchestrator/references/orchestration.md": "17377b39ff0ed12d18c477918322fcd088b5bd3b5900798e30e49e7fce0f3cf7"
       }
     },
     "docs/internals/storage.md": {
@@ -49,21 +48,21 @@
       }
     },
     "docs/reference/references.md": {
-      "version": "0.79.1",
+      "version": "0.81.0",
       "sources": {
-        "HANDBOOK.md#documentation-map": "472b6cc74bddbabee8f97c5bbc72b7b7299e7e302e609792f2ea2e5dc05c6507"
+        "HANDBOOK.md#documentation-map": "9202569a19277b90697058e87ee4c87608f8dcc2da211bb786c58d0239ac6e60"
       }
     },
     "docs/reference/skills.md": {
-      "version": "0.72.0",
+      "version": "0.81.0",
       "sources": {
-        "HANDBOOK.md#skills": "48e0276c44443f97e2c2a9755ec87dbd96ee7fc21871bfcc5ff876b82494af54"
+        "HANDBOOK.md#skills": "59c34581bc31c93b70c933e662d6372d82825530130d1228ce6a6b1030e015ff"
       }
     },
     "docs/reference/templates.md": {
-      "version": "0.79.1",
+      "version": "0.81.0",
       "sources": {
-        "HANDBOOK.md#documentation-map": "472b6cc74bddbabee8f97c5bbc72b7b7299e7e302e609792f2ea2e5dc05c6507"
+        "HANDBOOK.md#documentation-map": "9202569a19277b90697058e87ee4c87608f8dcc2da211bb786c58d0239ac6e60"
       }
     },
     "docs/stages/deploy.md": {
@@ -106,11 +105,11 @@
       }
     },
     "docs/stages/implement.md": {
-      "version": "0.72.0",
+      "version": "0.81.0",
       "sources": {
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
-        "skills/implement/SKILL.md": "59c49b729f0fc778c22abe0574719a6c65279f933d3a27b8680d8c70afc8b03e"
+        "README.md": "736d81e17209da1cbd691c9d8e9707a303a0a1ca24a9ae87202517f47ecc3705",
+        "references/lifecycle.md": "c0400a68db412260ddbdff4f31ed79db2a227f4b81b13b995d86b73135334046",
+        "skills/implementation/SKILL.md": "3cf9d7686bd9b43d4218b28a4deb023edcbc2261f0d7256c0f653a505f313707"
       }
     },
     "docs/stages/qa.md": {
@@ -129,11 +128,11 @@
       }
     },
     "docs/stages/review.md": {
-      "version": "0.72.0",
+      "version": "0.81.0",
       "sources": {
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "skills/preflight/SKILL.md": "9a72a8bcca9e0d484e481ad16cc70a7803f730a7d5345bd1a9c345aeb14ffa18",
-        "skills/ship/SKILL.md": "5373e1fb4724cdcf981f91561781f3d8634455cece4344e038d153ed8d5287ab"
+        "README.md": "736d81e17209da1cbd691c9d8e9707a303a0a1ca24a9ae87202517f47ecc3705",
+        "skills/delivery/SKILL.md": "617f05d74ee30d84ff0d4e22806279f98e748759306c7be623ba614b9779c39e",
+        "skills/ship/SKILL.md": "5246ce83ba4195fc11cc038c23ed0a6b9ef69caa3ebd065f6036ab9bb46b55ba"
       }
     },
     "docs/stages/tech-evaluation.md": {
@@ -152,11 +151,11 @@
       }
     },
     "docs/workflow.md": {
-      "version": "0.72.0",
+      "version": "0.81.0",
       "sources": {
-        "HANDBOOK.md#workflow": "6e83697a998feab30a28c0c7489481ca1e7eb00dd4a0ec6d0696af1a2ae3600e",
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
+        "HANDBOOK.md#workflow": "b53c1b377b0734bcca206d15196714d480e7ccdaa937cf0cc90ea58e19419c05",
+        "README.md": "736d81e17209da1cbd691c9d8e9707a303a0a1ca24a9ae87202517f47ecc3705",
+        "references/lifecycle.md": "c0400a68db412260ddbdff4f31ed79db2a227f4b81b13b995d86b73135334046"
       }
     }
   }

@@ -18,7 +18,7 @@ Pre-publish: `scripts/prose-check.mjs` advises: one fix, no stop; paraphrase own
 
 Render:
 
-- mono:implement: «пишется код»; mono:preflight: «локальная проверка перед PR».
+- mono:implementation: «пишется код»; круг ревью в mono:delivery: «локальная проверка перед PR».
 - mono:ship: «PR, авто-ревью и проверки»; mono:deploy: «выкладка в прод».
 - closeout: «закрытие задачи в Linear»; certificate: «отметка, что этап пройден»; squash-merge: «влито в main».
 - worktree/registry/thread/nohup/setsid: technical tail only.

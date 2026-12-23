@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { resolvePackSkillPath } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
@@ -19,6 +20,21 @@ import { roundLimit, workerTiming } from "../timing.mjs";
 import { evaluateProcessReturn } from "../workbench-operation.mjs";
 import { readPublication } from "../workbench-publication.mjs";
 import { enqueueIssueStarted } from "../linear-sync.mjs";
+
+function deliverySkillNote(record, packRoot, dispatchText) {
+  let saved = typeof record?.delivery_skill === "string" ? record.delivery_skill.trim() : "";
+  if (!saved && typeof dispatchText === "string") {
+    const section = dispatchText.split(/^## Среда запуска\r?\n/mu)[1]?.split(/^## /mu)[0] ?? "";
+    saved = section.match(/^- Транспорт:[^\r\n|]+\|\s*Скилл доставки:\s*(.+?)(?:\s+\(|\r?$)/mu)?.[1]?.trim() ?? "";
+  }
+  if (!saved || !path.isAbsolute(saved) || fs.existsSync(saved)) return null;
+  const root = resolvedLocation(path.resolve(packRoot));
+  const rel = path.relative(root, resolvedLocation(path.resolve(saved)));
+  const parts = !rel.startsWith("..") && !path.isAbsolute(rel) ? rel.split(path.sep) : null;
+  if (!parts || parts.length !== 3 || parts[0] !== "skills" || parts[2] !== "SKILL.md") return null;
+  const { skillPath } = resolvePackSkillPath(path.resolve(packRoot), parts[1]);
+  return skillPath ? `Скилл доставки теперь здесь: ${skillPath}` : null;
+}
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -553,6 +569,7 @@ export async function spawnWorker(request, preparation = {}) {
         launch.workbenchDispatch = preparedPrompt ?? request.workbenchDispatch;
         if (digest(dispatch) !== launch.workbenchDispatch) throw new Error('Workbench: изменилось поручение dispatch.md');
       }
+      const skillNote = deliverySkillNote(request, request.packRoot, dispatch);
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
@@ -584,7 +601,9 @@ export async function spawnWorker(request, preparation = {}) {
         ...(typeof request.config === 'string' ? { config: path.resolve(request.config) } : {}),
         packVersion: request.packVersion, sourceCommit: request.sourceCommit, surfaceRevision: request.surfaceRevision,
         packRoot: request.packRoot,
-        skillsRoot: request.skillsRoot, spawned_at: new Date().toISOString(), risk: pinned?.risk ?? request.risk,
+        skillsRoot: request.skillsRoot,
+        ...(typeof request.delivery_skill === "string" && request.delivery_skill.trim() ? { delivery_skill: request.delivery_skill.trim() } : {}),
+        spawned_at: new Date().toISOString(), risk: pinned?.risk ?? request.risk,
         last_activity_at: null, log, dispatchFile: request.dispatchFile,
         modelRoutes, model_policy, model_launch, model: model_policy.model, effort: model_policy.effort,
         writable_roots: roots, workerWritableRoots: roots, evidenceRoot: resolvedLocation(request.evidenceRoot), network_access: true, lifecycle_moves: lifecycleMoves,
@@ -597,7 +616,7 @@ export async function spawnWorker(request, preparation = {}) {
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
       let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;
-      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
+      try { return { entry, ...await launchTransport(request.root, entry, [timing, skillNote, dispatch].filter(Boolean).join("\n\n"), false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
         let haltedAfterSpawn = null;
         updateRegistryFiles(request.root, () => {
           if (spawned) {
@@ -772,9 +791,13 @@ export async function resumeWorker(request, options = {}) {
     const resumeText = fs.readFileSync(request.resumeFile, "utf8");
     // A dead writer may have emitted its thread id before the launcher registered it.
     const threadId = entry.thread_id ?? await readCodexThread(entry, transport);
-    const context = threadId ? resumeText : `${fs.readFileSync(entry.dispatchFile, "utf8")}\n\n${resumeText}`;
+    const dispatchText = threadId
+      ? (!entry.delivery_skill && entry.dispatchFile && fs.existsSync(entry.dispatchFile) ? fs.readFileSync(entry.dispatchFile, "utf8") : null)
+      : fs.readFileSync(entry.dispatchFile, "utf8");
+    const context = threadId ? resumeText : `${dispatchText}\n\n${resumeText}`;
+    const skillNote = deliverySkillNote(entry, entry.packRoot, dispatchText);
     const timing = deliveryTiming(request.root, entry.issue, { entry, next: true });
-    const prompt = [timing && workerTiming(timing), context, RESUME_RECONCILIATION].filter(Boolean).join('\n\n');
+    const prompt = [timing && workerTiming(timing), skillNote, context, RESUME_RECONCILIATION].filter(Boolean).join('\n\n');
     if (request.taskChange !== undefined && !entry.pins) throw new Error("taskChange requires a pinned attempt");
     if (request.reviewRetry && !entry.pins) throw new Error("reviewRetry requires a pinned attempt");
     // MONO-482 review: a resume that writes a control file beside the pins waits for every host verification run of the

@@ -237,7 +237,7 @@ for task changes. For an unregistered attempt without a verified prompt,
 refresh the snapshot and repeat dispatch. For a registered legacy worker
 without a Workbench assignment, first check the worker and deploy state.
 Keep the original environment for continuation if available. When a new
-attempt is needed and permitted, follow the [retirement rules](../skills/orchestrate/references/dispatch.md#рабочие-копии-остановка-и-снятие)
+attempt is needed and permitted, follow the [retirement rules](../skills/orchestrator/references/dispatch.md#рабочие-копии-остановка-и-снятие)
 with `retire.mjs --mode retry` for the exact attempt, verify removal and
 then use `dispatch.mjs --approach-changed`. Preserve the pins and registry
 history. An open or merged deploy precludes retry retirement. Run retire

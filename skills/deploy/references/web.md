@@ -1,34 +1,11 @@
-# Web
+# Цель web (Vercel)
 
-Before AFK merge, open current deployment's own URL in owner's Vercel-signed-in
-browser; pass browserReady:{id,at}, or [{target,id,at}] for multiple targets (ISO, ≤10 min old).
-No browser: wait until morning, no merge/outcome. Deploy never signs in.
+Перед ночным слиянием (`afk: true`) открой свой URL текущей сборки в браузере владельца со входом Vercel и передай `browserReady: {id, at}` (или массив `[{target, id, at}]` для нескольких целей; ISO, не старше 10 минут). Нет браузера: жди утра без слияния и исхода. Deploy сам в аккаунты не входит.
 
-Proof: READY production
-at merge or descendant. No build/ERROR/CANCELED: one immediate repeat with link.repoId; active/READY
-build waits 10 minutes from merged_at. Repeat gets 10 more minutes. New main changes inside paths forbid old-code repeat.
-Repair READY/STAGED stays off-domain until explicit promote. Rollback target/own
-URL come from pre-merge run record, never Vercel's lastRollbackTarget.
+Доказательство (`prove`): сборка `READY` в production на коммите слияния или его потомке. Нет сборки, `ERROR` или `CANCELED`: один немедленный повтор с `link.repoId`; активная или `READY` сборка ждёт 10 минут от `merged_at` (повтор даёт ещё 10 минут). Новые правки `main` в затронутых путях запрещают повтор старого кода. Сборка починки (`READY`/`STAGED`) остаётся вне домена до явного `promote`. Цель отката и её URL бери из предслиянной записи прогона, не из `lastRollbackTarget` Vercel.
 
-Script runs quick check by production domain only. Inspect command source: browser
-checks SAME pages/signs plus Issue scenario at own URLs. check adds target, id,
-url, kind quick|scenario, result green|red|unavailable, attempt 1|2, surface
-browser|domain. Unavailable needs reason/who. Only recorded
-IDs/addresses and current domain accepted. No browser: unavailable without
-browserAvailable:true; real-data-only obstacle with browser: set it true. No curl.
-Own URL behind login (e.g. Cloudflare Access): unavailable with blockedBy:"auth";
-green domain quick plus domain scenario on proven id verify with note, else unverified;
-red domain Stops until prove reruns green.
+Скрипт гоняет быструю проверку только по домену прода. Посмотри исход команды: браузер проверяет те же страницы и признаки плюс сценарий задачи на своих URL сборок. В `check` передаются `target`, `id`, `url`, `kind` (`quick|scenario`), `result` (`green|red|unavailable`), `attempt` (`1|2`), `surface` (`browser|domain`); для `unavailable` нужны `reason` и `who`. Принимаются только записанные ID, адреса и текущий домен. Нет браузера: `unavailable` без `browserAvailable: true` (при помехе на боевых данных с браузером ставь `true`); `curl` не используй. Свой URL закрыт входом (например, Cloudflare Access): `unavailable` с `blockedBy: "auth"`; зелёные быстрая и сценарная проверки на домене по подтверждённому `id` подтверждают выкладку с пометкой `note`, иначе «не проверено». Красный домен даёт Стоп до повторного зелёного `prove`.
 
-Domain red: browser-test new own URL twice and saved old own URL. Old also red:
-known breakage, followup, no rollback. New red twice/old green: rollback decides,
-checks restored domain/quick; create repair Issue, pass key as repairIssue.
-Exception: domain red/own URL green keeps the red record, creates a discrepancy
-followup and ends «выкатили, не проверено», never «проверили».
+Если домен красный, проверь в браузере новый свой URL дважды и сохранённый старый URL. Старый тоже красный: известная поломка, задача-хвост без отката. Новый красный дважды, старый зелёный: `rollback` откатывает и проверяет домен, заведи задачу починки и передай `repairIssue`. Исключение: домен красный, а свой URL зелёный сохраняет красную запись, заводит хвост о расхождении и даёт «выкатили, не проверено».
 
-Repair merge uses fix equal to recorded repair Issue. prove; browser quick/scenario
-on repair own URL; return promotes and exits awaiting prod check. Record prod
-scenario, return again: green archives rollback; ONE red cancels return without
-repeat, verifies rollback, Stop until morning. Browser unavailable: record
-unavailable; rollback/return refuse, Stop, no outcome, open run. Then supply
-browser, resume same check. Unknown-result action repeats only after positive proof.
+Слияние починки идёт с `fix` равным ключу задачи починки: `prove`, проверки в браузере на URL починки, `return` выводит сборку на домен и ждёт проверки прода. Запиши сценарий на проде и снова вызови `return`: зелёный закрывает откат; один красный сразу отменяет возврат, проверяет откат и даёт Стоп до утра. Без браузера запиши `unavailable`: `rollback` и `return` отказывают и ждут браузера с открытым прогоном. Действие с неизвестным исходом повторяй только после подтверждения факта.

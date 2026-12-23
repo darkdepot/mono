@@ -25,7 +25,7 @@ const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 export const LOCK_FILE = "docs/sources.lock.json";
 export const SECTIONS = ["Начало", "Этапы", "Устройство", "Справка"];
 // The lifecycle's stages, each owned by one skill folder.
-export const STAGE_SKILLS = ["idea", "research", "discovery", "design", "tech-evaluation", "handoff", "implement", "preflight", "ship", "qa", "deploy"];
+export const STAGE_SKILLS = ["idea", "research", "discovery", "design", "tech-evaluation", "handoff", "implementation", "ship", "qa", "deploy"];
 
 const posix = (file) => file.split(path.sep).join("/");
 

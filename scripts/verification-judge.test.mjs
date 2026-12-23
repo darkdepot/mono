@@ -498,7 +498,7 @@ test("MONO-884 U10: CI-pinned without hostVerification rejects workerVerificatio
 });
 
 test("MONO-884: dispatch template and worker instructions agree on CI-pinned verification rules", () => {
-  const dispatchTemplate = fs.readFileSync(path.join(PACK_ROOT, "skills/orchestrate/templates/orchestrator-dispatch.md"), "utf8");
+  const dispatchTemplate = fs.readFileSync(path.join(PACK_ROOT, "skills/orchestrator/templates/orchestrator-dispatch.md"), "utf8");
   const stripped = renderDispatch("a\n<!-- ci-verification:start -->\nCI {{ci_verification_check}}\n<!-- ci-verification:end -->\nb", {});
   assert.equal(stripped, "a\nb");
   const rendered = renderDispatch("a\n<!-- ci-verification:start -->\nCI {{ci_verification_check}}\n<!-- ci-verification:end -->\nb", {
@@ -509,10 +509,9 @@ test("MONO-884: dispatch template and worker instructions agree on CI-pinned ver
 
   for (const rel of [
     "references/worker-contract.md",
-    "skills/deliver/SKILL.md",
-    "skills/preflight/SKILL.md",
+    "skills/delivery/SKILL.md",
     "references/review-admission.md",
-    "skills/orchestrate/templates/orchestrator-dispatch.md",
+    "skills/orchestrator/templates/orchestrator-dispatch.md",
   ]) {
     const text = fs.readFileSync(path.join(PACK_ROOT, rel), "utf8");
     assert.match(text, /ciVerification/, `${rel} must mention ciVerification`);
