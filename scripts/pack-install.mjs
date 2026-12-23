@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace, isChatGptOrCodexProcess, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexRef, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, isChatGptOrCodexProcess, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
@@ -361,6 +361,15 @@ function installedEntries(place, env, wave) {
   }));
 }
 
+export function codexInstalledFromEntries(entries, env, wave = true) {
+  return entries.filter(row => row.pluginId === plugin).map(row => {
+    const { revision, enabled, tag, source, digest, ...pub } = {
+      version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
+    };
+    return pub;
+  });
+}
+
 // The settings reader consumes the public inventory, without recovery metadata.
 export function installed(place, env) {
   const entries = installedEntries(place, env, true);
@@ -584,17 +593,25 @@ export function claudeProfiles(home) {
   return fs.readdirSync(home).filter(name => name.startsWith('.claude')).map(name => path.join(home, name)).filter(dir => fs.existsSync(path.join(dir, 'plugins/installed_plugins.json')));
 }
 // Project copies of the plugin: a local mono@mono-dev or a project-scoped install, in Claude profiles and Codex homes.
-export function pluginCopies(claudeDirs, codexPlaces, env) {
+export function pluginCopies(claudeDirs, codexPlaces, env, { codexCache = null, checkAbsentDev = true, timeoutMs, retries } = {}) {
   const copies = [];
   for (const dir of [...new Set(claudeDirs)]) {
     const entries = optional(registryFile({ place: dir }), { plugins: {} }).plugins ?? {};
     for (const [id, rows] of Object.entries(entries)) for (const row of rows) if (id === 'mono@mono-dev' || id === plugin && row.projectPath) copies.push({ place: dir, plugin: id, ...row });
   }
+  const listOpts = { ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(retries !== undefined ? { retries } : {}) };
   for (const place of codexPlaces) {
-    for (const row of codexEntries(place, env, { marketplace }))
+    const cached = codexCache?.get(place.place) ?? null;
+    const marketEntries = cached ? cached.entries : codexEntries(place, env, { marketplace, ...listOpts });
+    for (const row of marketEntries)
       if (row.pluginId === plugin && row.projectPath) copies.push({ place: place.place, plugin: row.pluginId, ...row });
-    for (const row of codexEntries(place, env, { marketplace: 'mono-dev' }))
-      if (row.pluginId === 'mono@mono-dev') copies.push({ place: place.place, plugin: row.pluginId, ...row });
+    if (cached && !cached.scoped) {
+      for (const row of marketEntries)
+        if (row.pluginId === 'mono@mono-dev') copies.push({ place: place.place, plugin: row.pluginId, ...row });
+    } else if (checkAbsentDev || hasCodexMarketplace(place, 'mono-dev')) {
+      for (const row of codexEntries(place, env, { marketplace: 'mono-dev', ...listOpts }))
+        if (row.pluginId === 'mono@mono-dev') copies.push({ place: place.place, plugin: row.pluginId, ...row });
+    }
   }
   return copies;
 }
