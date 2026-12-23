@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
 import { protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
 import { submitRemarks, checkedRemarks, decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
-import { verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
+import { ShipPending, verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipGateResult, shipPolicyAtBase } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { effectivePins, pinnedShipPolicy, commandFlags } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -392,6 +392,61 @@ export function leaveDraft({ repo, pr, head }, beforeReady = () => {}) {
   gh('pr', 'ready', String(pr), '--repo', repo);
 }
 
+// Single short GraphQL refresh after leaving draft: verifies head/base stayed put and fetches live merge state + checks.
+export function readFreshReadyPr(repo, number, json = ghJson) {
+  const [owner, name] = repo.split('/');
+  const query = 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid headRefName title createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt checkSuite{commit{oid} app{slug}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage}}}}}}}}}';
+  const pr = json('api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`)?.data?.repository?.pullRequest;
+  requireThat(pr?.headRefOid, 'PR not found');
+  const commit = pr.commits?.nodes?.[0]?.commit;
+  const ctx = commit?.statusCheckRollup?.contexts;
+  const checks = commit?.oid === pr.headRefOid && Array.isArray(ctx?.nodes)
+    ? ctx.nodes.map(check => ({ ...check, head: check.__typename === 'CheckRun' ? check.checkSuite?.commit?.oid : pr.headRefOid }))
+    : null;
+  return { ...pr, checks, checksHasNextPage: ctx?.pageInfo?.hasNextPage === true };
+}
+
+export async function evaluateReadyShip(
+  { repo, number, head, issue = null, snapshot, wasDraft = false, deferred = [], preflight = null, proof = null, publications = null, policy = {} },
+  io = {},
+) {
+  const fallbackReport = snap => shipReportFromPr({ repo, number, issue, head: snap.head, snapshot: snap, preflight: proof?.receipt ?? null });
+  let fresh;
+  try { fresh = (io.readFreshPr ?? readFreshReadyPr)(repo, number); }
+  catch (error) { return { ship: 'pending', shipReason: error.message, prReport: fallbackReport(snapshot) }; }
+  const sameHead = fresh.headRefOid === snapshot.head && fresh.baseRefName === snapshot.baseRefName &&
+    fresh.baseRefOid === snapshot.baseRefOid && !fresh.checksHasNextPage;
+  let shipSnapshot;
+  if (sameHead) {
+    shipSnapshot = {
+      ...snapshot, headRefOid: fresh.headRefOid, headRefName: fresh.headRefName ?? snapshot.headRefName,
+      title: fresh.title ?? snapshot.title, createdAt: fresh.createdAt ?? snapshot.createdAt, updatedAt: fresh.updatedAt ?? snapshot.updatedAt,
+      state: fresh.state, isDraft: fresh.isDraft, author: fresh.author ?? snapshot.author,
+      mergeStateStatus: fresh.mergeStateStatus, mergeable: fresh.mergeable, baseRefName: fresh.baseRefName, baseRefOid: fresh.baseRefOid,
+      ...(Array.isArray(fresh.checks) ? { checks: fresh.checks } : {}),
+    };
+  } else {
+    try { shipSnapshot = (io.readSnapshot ?? readShipSnapshot)(repo, number, Date.now() + 120_000, null, { botChecks: policy.botChecks ?? [] }); }
+    catch (error) { return { ship: error instanceof ShipPending ? 'pending' : 'fail', shipReason: error.message, prReport: fallbackReport(snapshot) }; }
+  }
+  if (wasDraft && shipSnapshot.head === head) {
+    if (deferred.length) return { ship: 'pending', shipReason: `checks awaiting ready_for_review: ${deferred.join(', ')}`, prReport: fallbackReport(shipSnapshot) };
+    if (shipSnapshot.isDraft === true || shipSnapshot.mergeStateStatus === 'DRAFT')
+      return { ship: 'pending', shipReason: 'PR merge state still reflecting draft exit', prReport: fallbackReport(shipSnapshot) };
+    if (sameHead && !Array.isArray(fresh.checks))
+      return { ship: 'pending', shipReason: 'post-ready checks unavailable', prReport: fallbackReport(shipSnapshot) };
+  }
+  try {
+    const { line, prReport } = await (io.shipGateResult ?? shipGateResult)(
+      { repo, number, head, issue, ...(preflight ? { preflight } : {}) },
+      { snapshot: shipSnapshot, proof: sameHead ? proof : null, publications: sameHead ? publications : null },
+    );
+    return { ship: 'green', shipReason: line, prReport };
+  } catch (error) {
+    return { ship: error instanceof ShipPending ? 'pending' : 'fail', shipReason: error.message, prReport: error.prReport ?? fallbackReport(shipSnapshot) };
+  }
+}
+
 const usage = `Usage: ship-pr.mjs <command> [flags]
   open    --worktree W --repo R --remote origin --branch B --base main --title T --issue KEY --issue-url URL   push and open the draft (once)
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
@@ -491,7 +546,9 @@ export async function remarkContext(request, repo, number) {
       carried.add(item);
   }
   const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !carried.has(item) && !reviewedFix(item, request.prRemarks ?? []));
-  return { request, proof, repo, number, base: receipt.base, live, snapshot, pr: found.pr ?? null, policy, remarks, carried };
+  return { request, proof, repo, number, base: receipt.base, live, snapshot, pr: found.pr ?? null,
+    publications: { pr: found.pr, issueComments: found.issueComments, reviewComments: found.reviewComments, reviewBodies: found.reviewBodies },
+    policy, remarks, carried };
 }
 
 function manualVerdict(file, request, base, live) {
@@ -645,89 +702,67 @@ async function main(argv) {
         ...(args['poll-sec'] ? { pollMs: Number(args['poll-sec']) * 1000 } : {}),
       });
     };
+    let request = null, attemptPins = null, snapshot, pr = null, policy = {}, proof = null, publications = null, deferred = [];
     if (args.preflight) {
-      const request = readJson(args.preflight);
+      request = readJson(args.preflight);
       requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
       const context = await remarkContext(request, args.repo, Number(args.pr));
+      ({ snapshot, pr, policy, proof, publications } = context);
       const file = args['state-file'] ? u6File(path.resolve(args['state-file']), args.head) : null;
       const check = file && fs.existsSync(file) ? verdictFor(context, file) : null;
-      const attemptPins = request.pins ? effectivePins({ pins: request.pins }) : null;
+      attemptPins = request.pins ? effectivePins({ pins: request.pins }) : null;
       const ciPin = attemptPins?.ciVerification ?? null;
-      // MONO-1101: with the remark-check LLM pass removed, draft exit blocks on failed CI and owner instructions (plus any urgent unreviewed bot remarks).
       const blockingRemarks = context.remarks
         .filter(item => !context.carried.has(item))
         .filter(item => item.source === 'ci' || item.source === 'owner');
       const blockers = readyBlockers({ head: args.head, remarks: blockingRemarks, sent: request.prRemarks ?? [], check });
       requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-      const readyState = ciPin ? checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check }) : null;
+      deferred = (ciPin ? checkReadyChecks({ snapshot, head: args.head, policy, ciCheck: ciPin.check })
+        : requiredReadyState({ snapshot, head: args.head, policy })).deferred;
       withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
-      const attemptIssue = resolveReadyIssueKey({
-        issue: args.issue,
-        request,
-        pr: context.pr,
-        snapshot: context.snapshot,
-      });
-      const readyRoot = request.root ?? attemptPins?.root ?? (args.root ? path.resolve(args.root) : null);
-      if (attemptIssue) {
-        try {
-          enqueueIssueInReview({
-            issueKey: attemptIssue,
-            attempt: resolveReadyAttempt({ attempt: args.attempt, request, pins: attemptPins }),
-            root: readyRoot,
-            preflight: request,
-            pins: attemptPins,
-            repo: args.repo,
-            pr: Number(args.pr),
-            prUrl: context.pr?.url ?? context.pr?.html_url ?? null,
-            summary: context.snapshot?.title ?? context.pr?.title ?? null,
-          });
-        } catch (error) {
-          console.error(`linear-sync: warning: issueInReview(${attemptIssue}) failed: ${error?.message ?? error}`);
-        }
-      }
-      const autoMerge = await runAutoMergeIfRequested({
-        worktree: request.worktree,
-        baseRef: request.baseRef,
-        root: readyRoot,
-        issue: attemptIssue,
-        preflight: request,
-        receiptFile: context.proof?.receipt?.path ?? null,
-        evidenceRoot: request.evidenceRoot ?? null,
-        grants: request.workerWritableRoots ?? null,
-      });
-      console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
-      if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
-      return;
+    } else {
+      const found = await snapshotFor(null);
+      ({ snapshot, pr } = found);
+      publications = { pr: found.pr, issueComments: found.issueComments, reviewComments: found.reviewComments, reviewBodies: found.reviewBodies };
+      requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
+      const remarks = collectRemarks({ ...found, policy }).filter(item => item.source === 'ci' || item.source === 'owner');
+      const blockers = readyBlockers({ head: args.head, remarks });
+      requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
+      deferred = checkReadyChecks({ snapshot, head: args.head, policy }).deferred;
+      leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
     }
-    const found = await snapshotFor(null);
-    requireThat(found.snapshot.head === args.head, `PR head moved: ${found.snapshot.head}`);
-    const remarks = collectRemarks({ ...found, policy: {} }).filter(item => item.source === 'ci' || item.source === 'owner');
-    const blockers = readyBlockers({ head: args.head, remarks });
-    requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-    const readyState = checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
-    leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
-    const readyIssue = resolveReadyIssueKey({
-      issue: args.issue,
-      pr: found.pr,
-      snapshot: found.snapshot,
-    });
+    const readyIssue = resolveReadyIssueKey({ issue: args.issue, request, pr, snapshot });
+    const readyRoot = request?.root ?? attemptPins?.root ?? (args.root ? path.resolve(args.root) : null);
     if (readyIssue) {
       try {
         enqueueIssueInReview({
           issueKey: readyIssue,
-          attempt: resolveReadyAttempt({ attempt: args.attempt }),
-          root: args.root ? path.resolve(args.root) : null,
+          attempt: resolveReadyAttempt({ attempt: args.attempt, request, pins: attemptPins }),
+          root: readyRoot,
+          ...(request ? { preflight: request, pins: attemptPins } : {}),
           repo: args.repo,
           pr: Number(args.pr),
-          prUrl: found.pr?.url ?? found.pr?.html_url ?? null,
-          summary: found.snapshot?.title ?? found.pr?.title ?? null,
+          prUrl: pr?.url ?? pr?.html_url ?? null,
+          summary: snapshot?.title ?? pr?.title ?? null,
         });
       } catch (error) {
         console.error(`linear-sync: warning: issueInReview(${readyIssue}) failed: ${error?.message ?? error}`);
       }
     }
-    const autoMerge = await runAutoMergeIfRequested({ issue: readyIssue });
-    console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
+    const shipOutcome = await evaluateReadyShip({
+      repo: args.repo, number: Number(args.pr), head: args.head, issue: readyIssue,
+      snapshot, wasDraft: snapshot.isDraft === true, deferred, preflight: request, proof, publications, policy,
+    });
+    const autoMerge = await runAutoMergeIfRequested(request ? {
+      worktree: request.worktree, baseRef: request.baseRef, root: readyRoot, issue: readyIssue,
+      preflight: request, receiptFile: proof?.receipt?.path ?? null,
+      evidenceRoot: request.evidenceRoot ?? null, grants: request.workerWritableRoots ?? null,
+    } : { issue: readyIssue });
+    console.log(JSON.stringify({
+      ready: true, head: args.head, ...shipOutcome,
+      ...(deferred.length ? { awaitingAfterReady: deferred } : {}),
+      ...(autoMerge ? { autoMerge } : {}),
+    }));
     if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
     return;
   }

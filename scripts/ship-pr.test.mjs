@@ -9,8 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
-import { evaluateShip } from './gate.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, readFreshReadyPr, evaluateReadyShip, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
+import { evaluateShip, shipGateResult } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications, publishGreptileCall } from './greptile-ship.mjs';
@@ -669,4 +669,91 @@ test('MONO-1112: DNS failure on Greptile call POST clears pending and lets retry
     await assert.rejects(h.call(), /Greptile call awaiting read-back/, `retry must block without read-back (${stderr})`);
     assert.equal(h.getPostAttempts(), 1, 'second call must not POST while pending awaits read-back');
   }
+});
+
+test('MONO-1125: ready + ship evaluates on one GitHub snapshot, returns prReport, guards ready_for_review and head move', async () => {
+  const baseOid = '9'.repeat(40);
+  const movedHead = '8'.repeat(40);
+  const greenCheck = { __typename: 'CheckRun', name: 'validate/validate', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:01:00Z', checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } }, head };
+  const queuedReadyCheck = { __typename: 'CheckRun', name: 'deploy-preview', status: 'QUEUED', conclusion: null, startedAt: '2026-12-23T10:02:00Z', completedAt: null, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } }, head };
+  const baseSnap = (overrides = {}) => ({
+    head, headRefOid: head, headRefName: 'sasha/MONO-1125', title: 'MONO-1125 test', state: 'OPEN', isDraft: false,
+    mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRefName: 'main', baseRefOid: baseOid,
+    updatedAt: '2026-12-23T10:01:00Z', viewer: 'owner', requiredChecks: ['validate/validate'],
+    checks: [greenCheck], threads: [], reviews: [], botComments: [], rules: { available: true, reason: null },
+    ...overrides,
+  });
+  const recordedGraphql = (prOverrides = {}, ctxNodes = [greenCheck], hasNextPage = false) => ({
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: head, headRefName: 'sasha/MONO-1125', title: 'MONO-1125 test',
+          createdAt: '2026-12-23T09:50:00Z', updatedAt: '2026-12-23T10:02:00Z',
+          state: 'OPEN', isDraft: false, author: { login: 'owner' },
+          mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRefName: 'main', baseRefOid: baseOid,
+          commits: { nodes: [{ commit: { oid: prOverrides.headRefOid ?? head, statusCheckRollup: { contexts: { nodes: ctxNodes, pageInfo: { hasNextPage } } } } }] },
+          ...prOverrides,
+        },
+      },
+    },
+  });
+  const freshFromRecorded = (prOverrides, ctxNodes, hasNextPage) =>
+    readFreshReadyPr('darkdepot/mono', 820, () => recordedGraphql(prOverrides, ctxNodes, hasNextPage));
+
+  let fullReads = 0;
+  const g1 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), wasDraft: false },
+    { readFreshPr: () => freshFromRecorded(), readSnapshot: () => { fullReads += 1; return baseSnap(); } },
+  );
+  assert.equal(fullReads, 0);
+  assert.equal(g1.ship, 'green');
+  assert.equal(g1.prReport.pr, 820);
+  assert.equal(g1.prReport.head, head);
+  assert.equal(g1.prReport.checks.passed, 1);
+
+  const g2 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ isDraft: true, mergeStateStatus: 'DRAFT' }), wasDraft: true, deferred: [] },
+    { readFreshPr: () => freshFromRecorded(), readSnapshot: () => { fullReads += 1; return baseSnap(); } },
+  );
+  assert.equal(fullReads, 0);
+  assert.equal(g2.ship, 'green');
+  assert.equal(g2.prReport.mergeState, 'CLEAN');
+
+  const p1 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ isDraft: true, mergeStateStatus: 'DRAFT' }), wasDraft: true, deferred: ['ready-only-ci'] },
+    { readFreshPr: () => freshFromRecorded() },
+  );
+  assert.equal(p1.ship, 'pending');
+  assert.match(p1.shipReason, /ready_for_review.*ready-only-ci/);
+
+  const p2 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ isDraft: true, mergeStateStatus: 'DRAFT' }), wasDraft: true, deferred: [] },
+    { readFreshPr: () => freshFromRecorded({ mergeStateStatus: 'BLOCKED' }, [greenCheck, queuedReadyCheck]) },
+  );
+  assert.equal(p2.ship, 'pending');
+  assert.match(p2.shipReason, /deploy-preview pending/);
+
+  const f1 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), wasDraft: false },
+    {
+      readFreshPr: () => freshFromRecorded({ headRefOid: movedHead }),
+      readSnapshot: () => { fullReads += 1; return baseSnap({ head: movedHead, headRefOid: movedHead }); },
+    },
+  );
+  assert.equal(fullReads, 1, 'moved head must re-read full snapshot');
+  assert.equal(f1.ship, 'fail');
+  assert.match(f1.shipReason, /PR head moved/);
+
+  const f2 = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap({ reviews: [{ id: 1, state: 'CHANGES_REQUESTED', user: { login: 'rev' }, submitted_at: '2026-12-23T10:00:00Z' }] }), wasDraft: false },
+    { readFreshPr: () => freshFromRecorded() },
+  );
+  assert.equal(f2.ship, 'fail');
+  assert.match(f2.shipReason, /changes requested/i);
+  assert.equal(f2.prReport.pr, 820);
+
+  const gateRes = await shipGateResult({ repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125' }, { snapshot: baseSnap() });
+  assert.match(gateRes.line, /PR darkdepot\/mono#820 ready on/);
+  assert.equal(gateRes.prReport.pr, 820);
+  assert.equal(gateRes.prReport.checks.passed, 1);
 });
