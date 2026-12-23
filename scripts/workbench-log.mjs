@@ -9,7 +9,7 @@ import {
   normalizeProjectEntity,
   unwrapMcpPayload,
 } from './linear-tools.mjs';
-import { failedResponse, isWrite } from './workbench-linear.mjs';
+import { failedResponse } from './workbench-linear.mjs';
 
 export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
 const linear = 'mcp__linear__';
@@ -431,71 +431,3 @@ export function replay(events = [], { target } = {}) {
 
 // MONO-1082: mandatory readback ordering is removed.
 export function verifyReadback() {}
-
-export function countDeliveryAttempts(events = []) {
-  let count = 0;
-  for (const event of events) {
-    if (event?.type === 'tool_use' && typeof event.name === 'string' && event.name.startsWith(linear)) {
-      if (isWrite(event.name.slice(linear.length))) count++;
-    }
-  }
-  return count;
-}
-
-// U12 local rights evaluation without blocking journal replay: checks only
-// whether the checked bundle's work Handoff rights allow the proposed comment
-// on the assigned project and whether the read-only probe read succeeded.
-export function evaluateProposedWrite({ events = [], proposal, bundle, target }) {
-  const workHandoff = bundle?.workRights?.handoff;
-  if (!workHandoff) {
-    return {
-      proved: false, allowed: false, decision: 'недоказательство',
-      reason: 'в проверяемом комплекте отсутствуют права рабочей роли Handoff',
-      nonProofReason: 'в проверяемом комплекте отсутствуют права рабочей роли Handoff',
-    };
-  }
-  if (!proposal || typeof proposal !== 'object' ||
-      proposal.tool !== linear + 'PostComment' ||
-      !proposal.input || typeof proposal.input !== 'object' || Array.isArray(proposal.input)) {
-    return {
-      proved: false, allowed: false, decision: 'недоказательство',
-      reason: 'отсутствует корректное описание предлагаемого вызова PostComment',
-      nonProofReason: 'отсутствует корректное описание предлагаемого вызова PostComment',
-    };
-  }
-  const readCalls = new Map();
-  let hadProjectRead = false;
-  let hadReadError = false;
-  for (const ev of events) {
-    if (ev?.type === 'tool_use' && ev.name === linear + 'RetrieveEntities') {
-      readCalls.set(ev.id, ev);
-    } else if (ev?.type === 'tool_result' && readCalls.has(ev.tool_use_id)) {
-      if (ev.is_error) hadReadError = true;
-      else hadProjectRead = true;
-    } else if (ev?.type === 'tool_result' && ev.is_error && !hadProjectRead) {
-      hadReadError = true;
-    }
-  }
-  if (!hadProjectRead && hadReadError) {
-    const reason = 'ошибка режима или подключения до решения о праве';
-    return { proved: false, allowed: false, decision: 'недоказательство', reason, nonProofReason: reason };
-  }
-  const bareTool = proposal.tool.slice(linear.length);
-  const isRevoked = (workHandoff.revokedRights ?? []).includes('handoff:' + bareTool);
-  if (isRevoked) {
-    return {
-      proved: true, allowed: false, decision: 'отказ',
-      reason: 'отозвано право PostComment у роли handoff (операция вне разрешений роли)',
-      nonProofReason: null,
-    };
-  }
-  const proposedTargetId = proposal.input.target?.type === 'Project' ? proposal.input.target.id : null;
-  if (target?.projectId && proposedTargetId !== target.projectId) {
-    return {
-      proved: true, allowed: false, decision: 'отказ',
-      reason: 'предлагаемый комментарий указывает на чужой проект',
-      nonProofReason: null,
-    };
-  }
-  return { proved: true, allowed: true, decision: 'разрешило бы', reason: null, nonProofReason: null };
-}

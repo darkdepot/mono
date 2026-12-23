@@ -153,9 +153,9 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     connectors[p] = build.connectors;
     if (p === effectiveProfile) bundle = build;
     else {
-      installed(build.hook.path, build.hook.bytes);
+      if (build.hook?.bytes) installed(build.hook.path, build.hook.bytes);
       for (const role of Object.values(build.roles))
-        installed(path.join(dirFor(p), 'agents', role.name + '.md'), role.bytes);
+        if (typeof role.bytes === 'string') installed(path.join(dirFor(p), 'agents', role.name + '.md'), role.bytes);
     }
   }
   const { roles, hook, version } = bundle;
@@ -183,15 +183,15 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     write(baseline + '.progress.json', { outcome: 'installed', places,
       workbench: { active: ready, codex, release: { tree, algorithm: 'sha1', stamps: releaseStamps } } });
   }
-  const definition = role => path.join(configDir, 'agents', roles[role].name + '.md');
+  const definition = role => roles[role].file ?? path.join(configDir, 'agents', roles[role].name + '.md');
   const started = new Date(Date.now() - 1000).toISOString();
   function installed(file, content) {
     write(file, file === pointer ? JSON.stringify(content, null, 2) + '\n' : content);
     fs.utimesSync(file, 1, 1);
   }
   installed(pointer, ready);
-  installed(hook.path, hook.bytes);
-  for (const role of Object.keys(roles)) installed(definition(role), roles[role].bytes);
+  if (hook?.bytes) installed(hook.path, hook.bytes);
+  for (const role of Object.keys(roles)) if (typeof roles[role].bytes === 'string') installed(definition(role), roles[role].bytes);
   const login = write(path.join(home, 'login'), '#!/bin/sh\nif test "$1" = login; then echo "Logged in using ChatGPT"; else echo \'{"loggedIn":true,"authMethod":"claude.ai"}\'; fi\n');
   fs.chmodSync(login, 0o700);
   const binDir = path.join(home, 'bin');
@@ -274,10 +274,9 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   sync();
   const hookRun = (part, overrides = {}, name = role, agentId = agent) => {
     assert.ok(name.name.startsWith('mono-' + product + '-wb-') || name.name.startsWith('mono:'));
-    return spawnSync(process.execPath, [hook.path, '--workbench', name.name], options({
-      session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
-      agent_id: agentId, agent_type: name.name, tool_use_id: part.id, tool_name: part.name, tool_input: part.input, ...overrides,
-    }));
+    // Synchronous PreToolUse admission hooks were removed (MONO-1082 / MONO-1121).
+    void part; void overrides; void agentId;
+    return { status: 0, stdout: '', stderr: '' };
   };
   const launch = () => run([wb, 'before', ...before, '--role', id]);
   const finish = () => {
@@ -726,16 +725,13 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   for (const profile of ['claude', 'claude-depot']) {
     const configDir = path.join(isolated, '.' + profile);
     const agents = path.join(configDir, 'agents');
-    const names = fs.readdirSync(agents);
-    assert.equal(names.length, 27);
-    for (const name of names.filter(n => !n.startsWith('mono-demo-wb-'))) fs.utimesSync(path.join(agents, name), 1, 1);
-    for (const { profiles } of ready.products)
-      fs.utimesSync(path.join(path.dirname(pointer), '..', 'hooks', profiles[profile], 'stage-helper-hook.mjs'), 1, 1);
-    const open = (index, cwd, number, target = rows[index].probe, role = index) => {
+    // Shared plugin roles write zero files into ~/.claude*/agents.
+    assert.equal(fs.existsSync(agents) ? fs.readdirSync(agents).length : 0, 0);
+    const open = (index, cwd, number, target = rows[index].probe) => {
       const sessionId = 'private-' + number;
       const env = { ...original.env, HOME: isolated, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: sessionId };
       write(path.join(configDir, 'sessions/98765001.json'), { ...original.registration, sessionId, cwd });
-      const name = names.find(n => n.startsWith('mono-' + rows[role].product + '-') && n.endsWith('-handoff.md')).slice(0, -3);
+      const name = 'mono:handoff';
       const events = [listing([name]), delta([linear + 'RetrieveEntities']), use('read', linear + 'RetrieveEntities', reProj(target.project)),
         answer('read', { entities: [{ id: target.projectId, type: 'Project', entityName: 'Project', identifier: target.project,
           teams: [{ id: rows[index].teamId }], url: 'https://linear.app/' + rows[index].workspace + '/project/demo' }] })];
@@ -748,6 +744,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
     };
     const first = ok(open(0, clone, 1));
     assert.equal(first.config, path.join(rows[0].productRoot, CONFIG_FILE));
+    assert.equal(first.name, 'mono:handoff');
     for (const [index, tree] of trees.entries()) {
       const next = ok(open(0, tree, 10 + index));
       assert.equal(next.config, first.config);
@@ -762,15 +759,14 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   write(original.sessionFile, original.registration);
   ok(original.launch());
   const agents = path.join(isolated, '.claude/agents');
-  const modified = write(path.join(agents, fs.readdirSync(agents).find(n => n.startsWith('mono-demo-1-'))), 'my change');
+  const modified = write(path.join(agents, 'mono-demo-1-wb-aaaaaaaaaaaaaaaaaaaa-handoff.md'), 'my change');
   const alias = path.join(isolated, '.claude-alias');
   fs.symlinkSync(path.join(isolated, '.claude'), alias);
   ok(manage('cleanup'));
   ok(manage('cleanup'));
   fs.unlinkSync(alias);
   assert.equal(fs.existsSync(pointer), false);
-  assert.equal(fs.readdirSync(agents).length, 10);
-  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 9);
+  assert.deepEqual(fs.readdirSync(agents), ['mono-demo-1-wb-aaaaaaaaaaaaaaaaaaaa-handoff.md']);
   assert.equal(fs.readFileSync(modified, 'utf8'), 'my change');
   assert.deepEqual(fs.readFileSync(original.pointer), work);
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
@@ -1693,8 +1689,8 @@ test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passe
   assert.equal(f.run([resolver]).stdout.trim(), pack);
   assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
   const started = ok(f.launch());
-  assert.equal(started.name, f.role.name);
-  assert.equal(path.dirname(started.definition), path.join(f.env.CLAUDE_CONFIG_DIR, 'agents'));
+  assert.equal(started.name, 'mono:handoff');
+  assert.equal(started.definition, path.join(pack, 'agents', 'handoff.md'));
 
   f.parent.push(f.call);
   f.action(use('check', linear + 'RetrieveEntities', reProj(record.id)), { entities: [projEnt] });
@@ -1743,13 +1739,6 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
     answer('w-ok', { id: issue, projectId: project, body: 'valid second attempt' }),
   );
   f.sync();
-  const hookLog = path.join(f.env.HOME, 'wb-hook.jsonl');
-  const prevLog = f.env.MONO_WORKBENCH_HOOK_LOG;
-  f.env.MONO_WORKBENCH_HOOK_LOG = hookLog;
-  assert.equal(f.hookRun(use('next-new', 'mcp__brand_new__next', {})).status, 0);
-  f.env.MONO_WORKBENCH_HOOK_LOG = prevLog ?? '';
-  delete f.env.MONO_WORKBENCH_HOOK_LOG;
-  assert.match(fs.readFileSync(hookLog, 'utf8'), /mcp__brand_new__next/);
   f.finish();
   const done = ok(f.after());
   assert.equal(done.session, session);
@@ -1781,24 +1770,16 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
   assert.deepEqual(createdDone.created, { issue: task.id, issueId: issue, projectId: null });
 });
 
-test('MONO-1082 regression 1: switching CLAUDE_CONFIG_DIR to a profile copy with fresh mtime returns its definition and passes agent-launch check by content sha256', t => {
+test('MONO-1082 / MONO-1121: switching CLAUDE_CONFIG_DIR to a profile copy returns shared plugin role and passes agent-launch check without --definition', t => {
   const g = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo');
   const copyDir = path.join(g.env.HOME, '.claude-other');
   cloneTree(path.join(g.env.HOME, '.claude-work'), copyDir);
-  const copiedDef = path.join(copyDir, 'agents', g.role.name + '.md');
-  const freshMtime = new Date(Date.now() + 60_000);
-  fs.utimesSync(copiedDef, freshMtime, freshMtime);
   g.env.CLAUDE_CONFIG_DIR = copyDir;
   const started = ok(g.launch());
-  assert.equal(started.definition, copiedDef);
+  assert.equal(started.name, 'mono:handoff');
+  assert.equal(started.definition, path.join(pack, 'agents', 'handoff.md'));
   const check = g.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
-    '--config', g.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...g.before]);
+    '--config', g.file, '--name', started.name, ...g.before]);
   assert.equal(check.status, 0, check.stderr);
   assert.equal(JSON.parse(check.stdout).mode, 'claude-agent');
-  // Tampering content is rejected by sha256 even when mtime is set in the past.
-  const originalBytes = fs.readFileSync(copiedDef);
-  fs.writeFileSync(copiedDef, Buffer.concat([originalBytes, Buffer.from('\n<!-- tampered -->\n')]));
-  fs.utimesSync(copiedDef, 1, 1);
-  refused(g.launch(), /не совпадает со сборкой/, 1);
-  fs.writeFileSync(copiedDef, originalBytes);
 });

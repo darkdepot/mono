@@ -7,41 +7,23 @@
 
 ## Определение помощника
 
-В Workbench возьми `root`, `config` и точное определение QA из [проверки сессии](workbench.md). До открытия прохода прочитай задачу через `RetrieveEntities` и сверь ключ, UUID, проект, команду и пространство. При наличии проекта сначала прочитай его. При подготовке ожиданий перенеси `workbench` из `product`, ключ и UUID задачи, UUID проекта или `null`, версию и область проверки по [правилам Workbench](workbench.md). Добавь к `launch-claude` те же `--session`, `--target` и `--read`. После первой строки запуска добавь `mono-qa scope: <launch.scope> <launch.head>`, затем строку поручения. В этой же сессии передавай `--launch-id <launch.id>` всем командам `progress` и `publish --part report`. Продолжай открытый проход через `progress start`. Для нового прохода повтори `launch-claude`. Сохрани порядок открытия и публикации ниже. Ручная сборка относится к другим средам.
+В обоих режимах (обычном Claude Code и Workbench) используется общая плагинная роль `mono:qa` (`agents/qa.md`): файлы в `~/.claude*/agents` не создаются, а продукт, конфиг, корень установленного пака, ожидания и рецепт передаются в задании запуска. По умолчанию `mono:qa` работает на модели и усилии из шапки `agents/qa.md`; если в настройках продукта для `qa` выбрана другая модель, передай её параметром `model` при вызове `Agent` (иначе вызывай без `model`). Для публикации в Linear используются инструменты текущего подключения оркестратора (`PostComment`, `RetrieveEntities`, `PrepareFileUpload`, `CreateAttachmentFromUpload`).
 
-Собери `skills/qa/templates/qa-agent.md`, подставив slug продукта. Определение наследует
-штатные инструменты и подключения сессии хоста без ручных списков `tools` или
-`disallowedTools`; `render` обновляет в шапке только `model` и `effort` и не меняет
-тело определения. Для публикации в Linear используются инструменты текущего подключения
-оркестратора (`PostComment`, `RetrieveEntities`, `PrepareFileUpload`,
-`CreateAttachmentFromUpload`). Если нужного подключения в сессии нет, останови проход
-с причиной.
-
-```sh
-node <pack>/scripts/agent-launch.mjs render --host claude-code --role qa --config <config> --definition <draft>
-```
-
-Сохрани вывод как `~/.claude/agents/mono-<product>-qa.md`, если байты изменились.
-Используй загруженный файл с учётом приоритета определений и видимое имя.
-После обновления или расхождения пересобери определение и продолжи из новой
-сессии оркестратора. `launch-claude` проверяет, что файл старше сессии и модель
-с усилием совпадают. Перед запуском проверь, что настройки хоста позволяют
-выбранную модель без подмены и не переопределяют усилие помощника.
+В Workbench возьми `root` и `config` из [проверки сессии](workbench.md). До открытия прохода прочитай задачу через `RetrieveEntities` и сверь ключ, UUID, проект, команду и пространство. При наличии проекта сначала прочитай его. При подготовке ожиданий перенеси `workbench` из `product`, ключ и UUID задачи, UUID проекта или `null`, версию и область проверки по [правилам Workbench](workbench.md). Добавь к `launch-claude` те же `--session`, `--target` (с `issue` и `issueId`) и при наличии `--read`. После первой строки запуска добавь `mono-qa scope: <launch.scope> <launch.head>`, затем строку поручения. В этой же сессии передавай `--launch-id <launch.id>` всем командам `progress` и `publish --part report`. Продолжай открытый проход через `progress start`. Для нового прохода повтори `launch-claude`.
 
 ## Открытие и сверка сессии
 
 Сохрани ожидания. Все команды `qa.mjs` ниже используют общие аргументы
 `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`.
 
-1. Запусти `qa.mjs launch-claude --config <config> --definition <loaded-file>
-   --name <agent> --session-started <actual host start ISO> --recording cast`.
+1. Запусти `qa.mjs launch-claude --config <config> --name mono:qa --recording cast`
+   (в Workbench добавь `--session`, `--target` с `issue` и `issueId`, при наличии `--read`).
    Для web и mobile укажи формат записи рецепта (`webm` или `mp4`). Для
    `no-behavior` передай `--video-omission-reason <reason>` вместо `--recording`.
    Команда проверит роль и доступность, откроет проход и до вызова `Agent`
    запишет `<scope>-launch.json`. Из результата возьми `launch.agent`, `launch.id`,
    `launch.mainVideo` или `launch.videoOmissionReason` и, если есть, `progress.pass`.
-2. Вызови точное имя через `Agent` в переднем плане, без параметров `model` и
-   `effort`. Первой строкой первого задания поставь `mono-qa launch: <launch.id>`.
+2. Вызови `mono:qa` через `Agent` в переднем плане (передай `model`, только если модель из настроек отличается от умолчания `agents/qa.md`). Первой строкой первого задания поставь `mono-qa launch: <launch.id>`.
    Попроси только ответить, что помощник готов. Узнай id из вызова `Agent` и
    найди его журнал `subagents/agent-<agent-id>.jsonl` в каталоге этой сессии
    Claude Code. Запусти `qa.mjs verify-claude --launch-id <launch.id>

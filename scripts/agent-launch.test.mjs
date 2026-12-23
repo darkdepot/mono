@@ -23,7 +23,7 @@ const stage = { role: 'stage-research', host: claudeHost };
 const scout = { role: 'scout', kind: 'code', host: 'codex' };
 const exact = defaults.roles['stage-research'].claude.model;
 const other = defaults.legacyNames['idea-helper'].claude[0];
-const definition = fs.readFileSync(path.join(root, 'templates/stage-agent.md'), 'utf8');
+const definition = fs.readFileSync(path.join(root, 'agents/research.md'), 'utf8');
 const config = roles => ({ models: { roles } });
 const goodLogins = {
   login: async () => true,
@@ -43,9 +43,9 @@ function workspace(t) {
   return { dir, write };
 }
 
-test('all stage definitions use the role and keep the original permission fields and hook', t => {
+test('all stage definitions use the role and shared plugin agents launch without --definition', async t => {
   const f = workspace(t);
-  const original = definition.replace('{{product}}', 'fixture').replace('{{stage}}', 'research');
+  const original = definition.replace(/^name: research$/m, 'name: mono-fixture-research');
   const exceptRoute = text => text.replace(/^(model|effort): .*\n/gmu, '');
   const file = f.write(CONFIG_FILE, config({}));
   for (const [role, expected] of Object.entries(defaults.roles).filter(([role]) => role.startsWith('stage-'))) {
@@ -53,6 +53,10 @@ test('all stage definitions use the role and keep the original permission fields
     assert.equal(defaultRoute.model, expected.claude.model);
     assert.equal(defaultRoute.effort, expected.claude.effort);
   }
+  const pluginChecked = await prepareAgentLaunch({ ...stage, file, name: 'mono:research' }, goodLogins);
+  assert.equal(pluginChecked.mode, 'claude-agent');
+  assert.equal(pluginChecked.model, exact);
+  await assert.rejects(prepareAgentLaunch({ ...stage, file, name: 'mono:qa' }, goodLogins), /не совпадает с ролью запуска/);
   f.write(CHOICES_FILE, config({ [stage.role]: { model: other, effort: 'low' } }));
   const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'render', '--role', stage.role, '--host', claudeHost,
     '--config', file, '--definition', f.write('stage.md', original)], { encoding: 'utf8' });
@@ -60,13 +64,12 @@ test('all stage definitions use the role and keep the original permission fields
   assert.match(result.stdout, new RegExp('^model: ' + other + '$', 'm'));
   assert.match(result.stdout, /^effort: low$/m);
   assert.equal(exceptRoute(result.stdout), exceptRoute(original));
-  assert.equal(fs.readFileSync(path.join(root, 'templates/stage-helper-hook.mjs'), 'utf8').includes('tool_input?.subagent_type'), true);
 });
 
-test('settings drift rejects the loaded model and effort until a rebuilt definition is loaded in a new session', async t => {
+test('settings drift rejects legacy custom definitions until rebuilt, while plugin roles pass without --definition', async t => {
   const f = workspace(t);
   const name = 'mono-fixture-research';
-  const source = definition.replace('mono-{{product}}-{{stage}}', name);
+  const source = definition.replace(/^name: research$/m, 'name: ' + name);
   const file = f.write(CONFIG_FILE, config({}));
   let route = agentRoute({ ...stage, file });
   const rendered = f.write('stage.md', renderAgentDefinition(source, route));
@@ -101,8 +104,8 @@ const qaHead = 'a'.repeat(40);
 const qaIssue = 'TEST-1';
 const qaChoice = { engine: 'claude', model: other, effort: 'low' };
 const qaAgent = 'mono-fixture-qa';
-const qaSource = fs.readFileSync(path.join(root, 'skills/qa/templates/qa-agent.md'), 'utf8')
-  .replace('{{product}}', 'fixture');
+const qaSource = fs.readFileSync(path.join(root, 'agents/qa.md'), 'utf8')
+  .replace(/^name: qa$/m, 'name: ' + qaAgent);
 
 function qaCommands(t) {
   const f = workspace(t);
@@ -138,8 +141,8 @@ test('QA renders the selected Claude route and records the assigned recording be
   const render = () => f.run(launcher, 'render', '--role', 'qa', '--host', claudeHost, '--config', f.file, '--definition', draft);
   const compiled = render();
   assert.equal(compiled.status, 0, compiled.stderr);
-  assert.equal(compiled.stdout, qaSource.replace('model: {{model}}\neffort: {{effort}}\n', '')
-    .replace('\n---\n', `\nmodel: ${other}\neffort: low\n---\n`));
+  assert.match(compiled.stdout, new RegExp(`^model: ${other}$`, 'm'));
+  assert.match(compiled.stdout, /^effort: low$/m);
   const loaded = f.write('qa.md', compiled.stdout);
   const startedAfterLoad = () => new Date(Math.ceil(fs.statSync(loaded).mtimeMs) + 1000);
   const started = startedAfterLoad();
@@ -232,19 +235,15 @@ test('QA attests the native Claude helper and rejects a wrong model, fallback or
   refusal(verify(prompt, { ...response, effort: 'high' }), /qa .*усилие не совпадает/);
 });
 
-test('MONO-1080 / MONO-720: QA and stage definitions render and launch without Mono tool lists or Linear tool names', t => {
+test('MONO-1080 / MONO-1121: shared plugin mono:qa launches without --definition or ~/.claude/agents file', t => {
   const f = qaCommands(t);
-  const compiled = f.run(launcher, 'render', '--role', 'qa', '--host', claudeHost, '--config', f.file,
-    '--definition', f.write('draft.md', qaSource));
-  assert.equal(compiled.status, 0, compiled.stderr);
-  assert.doesNotMatch(compiled.stdout, /^(tools|disallowedTools):/m);
-  assert.doesNotMatch(compiled.stdout, /mcp__(linear|claude_ai_Linear)__/);
+  const rawQa = fs.readFileSync(path.join(root, 'agents/qa.md'), 'utf8');
+  assert.doesNotMatch(rawQa, /^(tools|disallowedTools|hooks):/m);
   f.expected('task', 'no-behavior');
-  const loaded = f.write('qa.md', compiled.stdout);
-  const started = new Date(Math.ceil(fs.statSync(loaded).mtimeMs) + 1000).toISOString();
   const launched = success(f.run(qa, 'launch-claude', ...f.common, '--config', f.file,
-    '--definition', loaded, '--name', qaAgent, '--session-started', started, '--video-omission-reason', 'No tools list needed'));
-  assert.equal(launched.launch.agent, qaAgent);
+    '--video-omission-reason', 'Plugin role needs no definition file'));
+  assert.equal(launched.launch.agent, 'mono:qa');
+  assert.equal(launched.launch.workbench, undefined);
 });
 
 test('MONO-669: Claude publication serializes continuation and never confirms an agent submission', t => {
@@ -546,7 +545,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
 
   const name = 'mono-fixture-research';
   const stageDefinition = f.write('stage.md', renderAgentDefinition(
-    definition.replace('mono-{{product}}-{{stage}}', name), agentRoute({ ...stage, file })));
+    definition.replace(/^name: research$/m, 'name: ' + name), agentRoute({ ...stage, file })));
   const started = new Date(Math.ceil(fs.statSync(stageDefinition).mtimeMs) + 1000).toISOString();
   f.write('prompt.md', 'neutral stage probe');
   const stream = path.join(f.dir, 'stage.jsonl');
@@ -1076,7 +1075,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   assert.equal(JSON.parse(checkStage.stdout).engine, 'codex');
   assert.equal(JSON.parse(checkStage.stdout).mode, 'codex-cli');
 
-  const stageDraft = f.write('stage-draft.md', definition.replace('mono-{{product}}-{{stage}}', 'mono-fixture-research'));
+  const stageDraft = f.write('stage-draft.md', definition.replace(/^name: research$/m, 'name: mono-fixture-research'));
   const renderStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'render',
     '--role', 'stage-research', '--host', claudeHost, '--config', file, '--definition', stageDraft], { env, encoding: 'utf8' });
   assert.equal(renderStage.status, 0, renderStage.stderr);
@@ -1158,7 +1157,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
     '--task', task, '--prompt', prompt, '--log', scoutLog], { env, encoding: 'utf8' });
   assert.equal(scoutRes.status, 0, scoutRes.stderr);
 
-  const stageDraft = f.write('stage-draft.md', definition.replace('mono-{{product}}-{{stage}}', 'mono-fixture-research'));
+  const stageDraft = f.write('stage-draft.md', definition.replace(/^name: research$/m, 'name: mono-fixture-research'));
   const renderRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'render',
     '--role', 'stage-research', '--host', claudeHost, '--config', file, '--definition', stageDraft], { env, encoding: 'utf8' });
   assert.equal(renderRes.status, 0, renderRes.stderr);

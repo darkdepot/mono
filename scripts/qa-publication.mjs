@@ -77,6 +77,8 @@ function checkVideoPlan(launch, dir) {
     && launch.videoOmissionReason === null, 'a behavior pass requires an absolute main video path in the pass folder');
 }
 
+const isWorkbenchQa = launch => Boolean(launch?.workbench || wbName(launch?.agent));
+
 function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
   need(typeof launch?.id === 'string' && RUN_ID.test(launch.id) && launch.issue === issue && launch.head === head
     && launch.scope === scope && launch.role === 'qa' && ['gpt', 'claude'].includes(launch.family)
@@ -85,14 +87,14 @@ function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
   if (launch.mode !== undefined) {
     need(['ship', 'given-version', 'main-final'].includes(launch.mode), 'invalid QA launch mode');
   }
-  if (launch.workbench || wbName(launch.agent)) {
+  if (isWorkbenchQa(launch)) {
     const state = path.resolve(dir, '../../..');
     // 0.73.0 only installed Workbench QA in the installer's own state.
     // This exception is for reading completed evidence, never for opening,
     // continuing or confirming a publication.
     const legacy = historical && state === installerState && launch.workbench &&
       !Object.hasOwn(launch.workbench, 'root') && /^mono-mono-wb-[a-f0-9]{20}-qa$/.test(launch.agent);
-    need(wbName(launch.agent) && (legacy || launch.workbench?.root === state) &&
+    need((launch.agent === 'mono:qa' || wbName(launch.agent)) && (legacy || launch.workbench?.root === state) &&
       launch.workbench.order?.target?.issue === issue, 'Workbench: другое состояние или поручение QA');
   }
   checkVideoPlan(launch, dir);
@@ -235,12 +237,12 @@ function recordClaudeVerification(identity, launch, prior, agentId, log, budget)
   checkReportLaunch(report, launch);
   const open = openPassReason(root, issue, head, scope, bytes);
   need(!open, open);
-  if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget, launch.workbench?.session);
+  if (isWorkbenchQa(launch)) budget = beforeStateChange('QA', sessionDirectory(home), budget, launch.workbench?.session);
   clearConfirmation(paths.confirmation);
 
   const result = prior?.agentId && prior.agentId !== agentId
     ? { model: null, reason: 'публикацию продолжает исходный помощник Claude' }
-    : verifyClaudeQaPassLog(log, agentId, launch, report, !!prior && wbName(launch.agent), budget);
+    : verifyClaudeQaPassLog(log, agentId, launch, report, !!prior && isWorkbenchQa(launch), budget);
   atomicJson(claudeVerificationFile(paths.dir, launch.id), {
     // Even a retry against an identical journal requires a fresh confirmation.
     id: crypto.randomUUID(), launchId: launch.id, agentId, report: publicationDigest(bytes),
@@ -518,7 +520,7 @@ export function confirmQaPublication(input, budget) {
     try {
       const launch = readOptional(paths.launch);
       need(launch && launchId === launch.id, 'confirmation request names a different launch');
-      if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget, launch.workbench?.session);
+      if (isWorkbenchQa(launch)) budget = beforeStateChange('QA', sessionDirectory(home), budget, launch.workbench?.session);
       // Invalidate before reading new evidence. A failed or interrupted retry cannot leave stale proof.
       clearConfirmation(paths.confirmation);
       checkLaunch(launch, input, paths.dir);
@@ -529,7 +531,7 @@ export function confirmQaPublication(input, budget) {
       checkReportLaunch(report, launch);
       const hashes = reportPublicationDigests(report, bytes);
       const claudeVerification = launch.agent && requireClaudeVerification(input, launch, paths.dir, hashes.report);
-      if (wbName(launch.agent)) {
+      if (isWorkbenchQa(launch)) {
         const turn = readOptional(publicationTurnFile(input));
         need(turn && !turn.active && launch.workbench, 'завершите ход публикации Workbench');
         const verified = after({ session: launch.workbench.session, agent: turn.agentId, name: launch.agent, launch,

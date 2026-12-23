@@ -15,6 +15,7 @@ import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, proc
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
+import { isPluginRole, PLUGIN_ROLES } from './workbench-roles.mjs';
 import { checkLaunch, after } from './workbench.mjs';
 
 const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
@@ -242,9 +243,12 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
   const mode = launchMode(options, route);
   if (workbench && !voice && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
   if (mode === 'claude-agent') {
-    const isPluginScout = options.role === 'scout' && options.name === `mono:${options.kind}-scout`;
+    const pluginRole = isPluginRole(options.name) ? PLUGIN_ROLES[options.name] : null;
+    if (pluginRole && (pluginRole.role !== options.role || (options.kind && pluginRole.kind !== options.kind))) {
+      reject(options.role, route, `имя плагинной роли ${options.name} не совпадает с ролью запуска`);
+    }
     if (workbench) checkLaunch(options, route, budget);
-    if (!isPluginScout) checkDefinition(options, route, workbench);
+    if (!pluginRole) checkDefinition(options, route, workbench);
   }
   return { role: options.role, ...route, mode };
 }
@@ -464,7 +468,7 @@ export function verifyClaudeQaLog(log, agentId, launch, reconcile = false, budge
     if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
   } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
   const verified = verifyAgentModel(events, route, { native: true, agentId });
-  if (wbName(launch.agent)) {
+  if (launch.workbench || wbName(launch.agent)) {
     const workbench = after({ name: launch.agent, session: verified.session, agent: agentId, log, launch, reconcile }, budget);
     if (workbench.summaries) verified.summaries = workbench.summaries;
   }

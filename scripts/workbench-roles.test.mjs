@@ -11,7 +11,7 @@ import { definitionParts } from './agent-launch.mjs';
 import { extractSnapshot, section } from './orchestrator/snapshot.mjs';
 import { acceptanceCriteria } from './delivery-criteria.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { buildWorkbenchRoles, checkWorkbenchRole, PLUGIN_SCOUTS, selectWorkbenchRole } from './workbench-roles.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole, PLUGIN_ROLES, PLUGIN_SCOUTS, selectWorkbenchRole } from './workbench-roles.mjs';
 import { agentsDir, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff'];
@@ -29,34 +29,38 @@ function fixture(t) {
   return { productRoot, binding, hookRoot: path.join(productRoot, "Mono's hooks"), profile: 'claude' };
 }
 
-test('MONO-1080: Workbench roles inherit host tools with no tools or disallowedTools fields and still verify bytes', t => {
+test('MONO-1080 / MONO-1121: Workbench uses 8 shared plugin roles without tools/disallowedTools or ~/.claude/agents writes', t => {
   const bundle = buildWorkbenchRoles(fixture(t));
+  assert.equal(bundle.hook, null);
+  assert.deepEqual(Object.keys(bundle.roles).sort(), [...stages, 'issue', 'qa'].sort());
+  assert.equal(bundle.summary.roleCount, 8);
   for (const [id, role] of Object.entries(bundle.roles)) {
-    const { fields } = definitionParts(role.bytes);
+    assert.equal(role.name, 'mono:' + id);
+    assert.equal(role.plugin, true);
+    assert.equal(role.bytes, undefined);
+    assert.ok(fs.existsSync(role.file), id + ' plugin file must exist: ' + role.file);
+    const { fields } = definitionParts(fs.readFileSync(role.file, 'utf8'));
+    assert.equal(fields.get('name'), id);
     assert.equal(fields.has('tools'), false, id + ' must not set tools');
     assert.equal(fields.has('disallowedTools'), false, id + ' must not set disallowedTools');
+    assert.equal(fields.has('hooks'), false, id + ' must not set hooks');
     assert.equal(role.tools, undefined, id + ' metadata must not carry tools');
     assert.equal(role.optionalTools, undefined, id + ' metadata must not carry optionalTools');
     assert.equal(role.disallowedTools, undefined, id + ' metadata must not carry disallowedTools');
-    assert.equal(checkWorkbenchRole(bundle, role.name, Buffer.from(role.bytes)), role);
   }
-  const { name, bytes } = bundle.roles.handoff;
-  assert.throws(() => checkWorkbenchRole(bundle, name, bytes + '\ntampered\n'), /Workbench/);
-  assert.throws(() => checkWorkbenchRole(bundle, name + '-old', bytes), /Workbench/);
-});
-
-test('emits 9 roles per product (6 stages + qa + issue + handoff-check) using plugin scouts, single design, and no builder role', t => {
-  const { roles, summary } = buildWorkbenchRoles(fixture(t));
-  assert.deepEqual(Object.keys(roles).sort(), [...stages, 'handoff-check', 'issue', 'qa'].sort());
-  assert.equal(summary.roleCount, 9);
   for (const id of stages) {
-    assert.deepEqual(roles[id].helpers, [...PLUGIN_SCOUTS]);
+    assert.deepEqual(bundle.roles[id].helpers, [...PLUGIN_SCOUTS]);
   }
-  assert.deepEqual(roles['handoff-check'].helpers, ['mono:linear-scout']);
-  assert.deepEqual(roles.issue.helpers, []);
+  assert.deepEqual(bundle.roles.issue.helpers, []);
+  assert.deepEqual(bundle.roles.qa.helpers, []);
+  assert.equal(bundle.roles['handoff-check'], undefined);
+  assert.equal(Object.keys(PLUGIN_ROLES).length, 11);
+  // Legacy checkWorkbenchRole still rejects tampered/unknown bytes for rollback safety.
+  const legacy = { roles: { handoff: { name: 'mono-sample-wb-' + 'a'.repeat(20) + '-handoff', bytes: 'ok' } } };
+  assert.equal(checkWorkbenchRole(legacy, legacy.roles.handoff.name, Buffer.from('ok')), legacy.roles.handoff);
+  assert.throws(() => checkWorkbenchRole(legacy, legacy.roles.handoff.name, 'tampered'), /Workbench/);
+  assert.throws(() => checkWorkbenchRole(legacy, 'unknown', 'ok'), /Workbench/);
 });
-
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 // Connector names come from each profile's settings; any profile name works.
 const previous = { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
@@ -65,56 +69,46 @@ const profileCases = [
   ['claude-depot', previous],
   ['claude-work', { ...previous, paper: 'plugin_paper-desktop_paper', wonder: 'wonder', exa: 'exa' }],
 ];
-for (const [profile, connectors] of profileCases) test(profile + ' pins model, effort, guides and hooks without Mono tool lists', t => {
+for (const [profile, connectors] of profileCases) test(profile + ' maps plugin role routes without per-product copies or Mono tool lists', t => {
   const bundle = buildWorkbenchRoles({ ...fixture(t), profile, connectors });
   const check = (id, role) => {
     const item = bundle.roles[id];
-    const { fields, body } = definitionParts(item.bytes);
-    assert.equal(item.name, 'mono-sample-wb-' + bundle.fingerprint.slice(0, 20) + '-' + id);
-    assert.equal(fields.get('name'), item.name);
+    const source = fs.readFileSync(item.file, 'utf8');
+    const { fields, body } = definitionParts(source);
+    assert.equal(item.name, 'mono:' + id);
+    assert.equal(fields.get('name'), id);
     assert.equal(item.role, role);
     for (const key of ['model', 'effort']) {
       assert.equal(fields.get(key), defaults[role].claude[key], id);
       assert.equal(item[key], fields.get(key));
     }
-    assert.equal(item.sha256, sha256(item.bytes));
     assert.equal(fields.has('tools'), false, id);
     assert.equal(fields.has('disallowedTools'), false, id);
     assert.equal(fields.get('hooks'), undefined, id + ' must not attach synchronous PreToolUse guard');
-    assert.equal(item.tools, undefined, id);
-    assert.equal(item.optionalTools, undefined, id);
-    assert.equal(item.disallowedTools, undefined, id);
-    if (id === 'idea')
-      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
     if (id === 'handoff') assert.match(body, /mono:review handoff/);
     if (id === 'design') assert.doesNotMatch(body, /Выбранное средство дизайна/);
     if (id === 'qa') {
       assert.match(body, /launch\.issue/);
       assert.match(body, /launch\.id/);
+      assert.match(body, /Никогда не проверяй запись на боевых данных/);
     }
     if (id === 'issue') {
-      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
       assert.ok(body.includes('targets.standaloneIssueIds'));
-      assert.ok(body.includes('"selectByType":{"Team":{"key":true'));
-      assert.ok(body.includes('"selectByType":{"Issue":{"identifier":true'));
       assert.deepEqual(item.helpers, []);
     }
-    assert.doesNotMatch(item.bytes, /\{\{|mcp__claude_ai_Linear__/);
+    assert.doesNotMatch(source, /\{\{|mcp__claude_ai_Linear__/);
     if (stages.includes(id)) {
-      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
-      assert.ok(body.includes('"type":"Project","id":"P-Q-23"'));
       for (const scoutName of PLUGIN_SCOUTS) assert.ok(body.includes(scoutName), id + ' references ' + scoutName);
-    } else if (role !== 'qa' && id !== 'issue') assert.doesNotMatch(item.bytes, /mcp__linear__/);
-    assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
+    }
   };
   for (const id of stages) check(id, 'stage-' + id);
   check('qa', 'qa');
   check('issue', 'stage-handoff');
   assert.equal(selectWorkbenchRole(bundle, 'issue').id, 'issue');
-  assert.throws(() => selectWorkbenchRole(bundle, 'issue', { allowTestRoleOnly: true }), /handoff-check/);
+  assert.throws(() => selectWorkbenchRole(bundle, 'handoff-check'), /неизвестная роль/);
 });
 
-test('changing the Linear team invalidates every role from the previous checkout settings', t => {
+test('changing the Linear team changes the bundle fingerprint', t => {
   const options = fixture(t);
   const forTeam = linearTeam => {
     fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, linearTeam }));
@@ -122,9 +116,9 @@ test('changing the Linear team invalidates every role from the previous checkout
   };
   const previous = forTeam('Mono');
   const next = forTeam('Other');
+  assert.notEqual(next.fingerprint, previous.fingerprint);
   for (const [id, role] of Object.entries(previous.roles)) {
-    assert.notEqual(next.roles[id].name, role.name);
-    assert.throws(() => checkWorkbenchRole(next, role.name, role.bytes), /Workbench/);
+    assert.equal(next.roles[id].name, role.name);
   }
 });
 
@@ -141,64 +135,29 @@ for (const [role, provider] of Object.entries({
   }
 });
 
-test('MONO-1082: workbench-hook --workbench is pass-through with optional logging and never blocks unknown profiles or new tools', t => {
-  const options = fixture(t);
-  const { hook, roles } = buildWorkbenchRoles(options);
-  fs.mkdirSync(path.dirname(hook.path), { recursive: true });
-  fs.writeFileSync(hook.path, hook.bytes, { flag: 'wx' });
-  assert.equal(hook.sha256, sha256(fs.readFileSync(hook.path)));
-  const logFile = path.join(options.productRoot, 'hook-log.jsonl');
-  const unknownProfile = path.join(options.productRoot, 'custom-profile');
-  fs.mkdirSync(unknownProfile, { recursive: true });
-  const res = spawnSync(process.execPath, [hook.path, '--workbench', roles.handoff.name], {
-    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'sess-1', tool_name: 'mcp__brand_new__tool', tool_input: {} }),
-    env: { ...process.env, HOME: options.productRoot, CLAUDE_CONFIG_DIR: unknownProfile, MONO_WORKBENCH_HOOK_LOG: logFile },
-    encoding: 'utf8',
-  });
-  assert.equal(res.status, 0, res.stderr);
-  const entries = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].tool, 'mcp__brand_new__tool');
-  assert.equal(entries[0].role, roles.handoff.name);
-  // Without MONO_WORKBENCH_HOOK_LOG and even on malformed stdin, still exits 0 without blocking.
-  const quiet = spawnSync(process.execPath, [hook.path, '--workbench', 'unrecognized-role'], {
-    input: '{not-json',
-    env: { ...process.env, HOME: options.productRoot, CLAUDE_CONFIG_DIR: unknownProfile },
-    encoding: 'utf8',
-  });
-  assert.equal(quiet.status, 0, quiet.stderr);
-});
-
-test('both private probes keep the routes and scoped names without Mono tool lists', t => {
+test('both private probes keep the routes and shared plugin names with distinct fingerprints', t => {
   const options = fixture(t);
   for (const profile of ['claude', 'claude-depot']) {
     const work = buildWorkbenchRoles({ ...options, profile });
     const probe = buildWorkbenchRoles({ ...options, profile, mode: 'probe' });
+    assert.notEqual(probe.fingerprint, work.fingerprint);
     assert.deepEqual(probe.summary, work.summary);
     assert.deepEqual(Object.keys(probe.roles), Object.keys(work.roles));
     for (const [id, item] of Object.entries(probe.roles)) {
       const current = work.roles[id];
-      assert.notEqual(item.name, current.name);
+      assert.equal(item.name, current.name);
       assert.equal(item.model, current.model);
       assert.equal(item.effort, current.effort);
-      const { fields, body } = definitionParts(item.bytes);
-      assert.equal(fields.has('tools'), false, id);
-      assert.equal(fields.has('disallowedTools'), false, id);
-      assert.equal(item.tools, undefined, id);
-      if (id === 'qa' || id === 'issue') {
-        assert.doesNotMatch(item.bytes, /RetrieveEntities|ListTeams|mcp__linear__/);
-      }
-      for (const helper of item.helpers) assert.ok(body.includes(helper));
-      assert.throws(() => checkWorkbenchRole(work, item.name, item.bytes), /Workbench/);
+      assert.equal(item.plugin, true);
     }
   }
 });
 
-test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves the checkout alone', t => {
+test('the CLI emits repeatable bundles, binds fingerprint to inputs, and leaves the checkout alone', t => {
   const options = fixture(t);
   const { productRoot, hookRoot } = options;
   const pack = path.join(productRoot, 'pack');
-  for (const name of ['agents', 'templates', 'skills/qa/templates', 'scripts', 'VERSION']) {
+  for (const name of ['agents', 'scripts', 'VERSION']) {
     fs.cpSync(path.join(import.meta.dirname, '..', name), path.join(pack, name), { recursive: true });
   }
   const cli = () => {
@@ -208,22 +167,21 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
     return JSON.parse(result.stdout);
   };
   const first = cli();
-  assert.deepEqual(first, buildWorkbenchRoles(options));
+  const inProcess = buildWorkbenchRoles(options);
+  assert.equal(first.fingerprint, inProcess.fingerprint);
   assert.deepEqual(cli(), first);
   assert.equal(fs.existsSync(hookRoot), false);
   assert.deepEqual(fs.readdirSync(productRoot).sort(), ['.agents', 'pack']);
   assert.equal(fs.readFileSync(path.join(productRoot, CONFIG_FILE), 'utf8'), JSON.stringify(config));
   const changed = other => {
     assert.notEqual(other.fingerprint, first.fingerprint);
-    for (const [id, role] of Object.entries(first.roles)) assert.notEqual(other.roles[id].name, role.name, id);
   };
   changed(buildWorkbenchRoles({ ...options, profile: 'claude-depot' }));
   changed(buildWorkbenchRoles({ ...options, connectors: previous }));
   changed(buildWorkbenchRoles({ ...options, hookRoot: path.join(productRoot, 'other') }));
   const moved = fixture(t).productRoot;
   changed(buildWorkbenchRoles({ ...options, productRoot: moved, binding: { ...options.binding, productRoot: moved } }));
-  for (const file of ['VERSION', 'templates/stage-agent.md', 'skills/qa/templates/qa-agent.md',
-    'templates/stage-helper-hook.mjs', ...kinds.map(kind => 'agents/' + kind + '-scout.md')]) {
+  for (const file of ['VERSION', 'agents/idea.md', 'agents/qa.md', ...kinds.map(kind => 'agents/' + kind + '-scout.md')]) {
     const target = path.join(pack, file);
     const original = fs.readFileSync(target);
     fs.writeFileSync(target, file === 'VERSION' ? '100.0.1\n' : original + '\n');
@@ -242,9 +200,8 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
   changed(updated);
   for (const item of Object.values(updated.roles)) {
     const route = roles[item.role] ?? defaults[item.role].claude;
-    const { fields } = definitionParts(item.bytes);
-    assert.equal(fields.get('model'), route.model);
-    assert.equal(fields.get('effort'), route.effort);
+    assert.equal(item.model, route.model);
+    assert.equal(item.effort, route.effort);
   }
   fs.writeFileSync(path.join(productRoot, CONFIG_FILE), JSON.stringify({ ...config, orchestration: { dispatch: { product: 'other' } } }));
   assert.throws(() => buildWorkbenchRoles(options), /продукт/);
@@ -399,21 +356,15 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.equal(antigravityProfile({ packRoots: { claude: '/p', antigravity: agyDir } }, home), 'antigravity');
 });
 
-test('MONO-1083 Handoff role makes pre-write review and second voice opt-in', t => {
+test('MONO-1083 Handoff plugin role makes pre-write review and second voice opt-in', t => {
   const options = fixture(t);
   const work = buildWorkbenchRoles(options);
-  const text = definitionParts(work.roles.handoff.bytes).body.replace(/\s+/g, ' ');
-  assert.match(text, /skills\/handoff\/references\/review\.md/);
-  assert.match(text, /references\/readiness-gates\.md/);
+  const text = definitionParts(fs.readFileSync(work.roles.handoff.file, 'utf8')).body.replace(/\s+/g, ' ');
   assert.match(text, /добровольна при любом риске и числе задач/);
-  assert.match(text, /простой пакет записывай сразу/);
   assert.match(text, /mono:review handoff/);
-  assert.match(text, /Разведчики проверяющего не заменяют/);
+  assert.match(text, /разведчики проверяющего не заменяют/i);
   assert.doesNotMatch(text, /одна задача любого риска, включая tiny|обеих обязательных проверок|остановись до записи|без записанной причины продолжать нельзя/);
-  // Probe mode and other stages do not receive the working Handoff review instructions.
-  const probe = buildWorkbenchRoles({ ...options, mode: 'probe' });
-  assert.doesNotMatch(definitionParts(probe.roles.handoff.bytes).body, /mono:review handoff|добровольна при любом риске/);
-  assert.doesNotMatch(definitionParts(work.roles.discovery.bytes).body, /mono:review handoff|добровольна при любом риске/);
+  assert.doesNotMatch(definitionParts(fs.readFileSync(work.roles.discovery.file, 'utf8')).body, /mono:review handoff|добровольна при любом риске/);
 });
 
 test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-in independent check', () => {
