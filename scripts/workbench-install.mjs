@@ -673,11 +673,55 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 
 const WB_ROLE_FILE_RE = /^mono-([a-z0-9][a-z0-9-]*)-wb-([a-f0-9]{20})-([a-z-]+)\.md$/u;
 const ARCHIVE_DATE_DIR_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
+const TEST_E2E_PRODUCT_RE = /^mono-e2e-\d+$/u;
 const AGENT_FILES_LEDGER_SCHEMA = 1;
-export const SUPERSEDED_ROLE_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
-export const LEGACY_ROLE_GRACE_MS = 1 * 24 * 60 * 60 * 1000;
+export const KEEP_RECENT_ROLE_SETS = 3;
 export const ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const agentFilesLedgerPath = root => path.join(root, 'workbench/agent-files.json');
+export const isTestE2eProduct = name => typeof name === 'string' && TEST_E2E_PRODUCT_RE.test(name);
+
+export function stripTestE2eProducts(root) {
+  const file = path.join(root, 'workbench/products.json');
+  const raw = readRegularFile(file);
+  if (raw === null) return [];
+  let source;
+  try { source = JSON.parse(raw); } catch { return []; }
+  if (!Array.isArray(source)) return [];
+  const removed = source.filter(row => isTestE2eProduct(row?.product)).map(row => row.product);
+  const kept = source.filter(row => !isTestE2eProduct(row?.product));
+  if (!removed.length || !kept.length) return [];
+  writeJsonAtomicClean(file, kept);
+  return removed;
+}
+
+export function countWorkbenchAgentFiles(location, ready) {
+  if (!location?.home || !ready) return [];
+  const realHome = fs.realpathSync(location.home);
+  const profiles = Array.isArray(location.profiles) && location.profiles.length
+    ? location.profiles
+    : (() => {
+      const resolved = readyProfiles(ready, realHome);
+      const owners = resolved.map(p => p.dir);
+      return resolved.map(p => ({ ...p, agents: agentsDir(p.dir, { home: realHome, allowedOwners: owners }) }));
+    })();
+  const allowedOwners = profiles.map(p => p.dir);
+  const rows = [];
+  for (const profile of profiles) {
+    let agents;
+    try { agents = profile.agents ?? agentsDir(profile.dir, { home: realHome, allowedOwners }); }
+    catch { continue; }
+    let monoRoleFiles = 0;
+    if (stat(agents)?.isDirectory()) {
+      for (const entry of fs.readdirSync(agents, { withFileTypes: true })) {
+        if (entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith('.md') && entry.name.startsWith('mono-')) {
+          monoRoleFiles += 1;
+        }
+      }
+    }
+    rows.push({ profile: profile.name, agentsDir: agents, monoRoleFiles });
+  }
+  return rows;
+}
 
 function writeJsonAtomicClean(file, value) {
   directory(path.dirname(file));
@@ -702,12 +746,7 @@ function writeJsonAtomicClean(file, value) {
 
 function readAgentFilesLedger(root) {
   const file = agentFilesLedgerPath(root);
-  const empty = {
-    schema: AGENT_FILES_LEDGER_SCHEMA,
-    files: Object.create(null),
-    supersededAt: Object.create(null),
-    legacyAt: Object.create(null),
-  };
+  const empty = { schema: AGENT_FILES_LEDGER_SCHEMA, files: Object.create(null), supersededAt: Object.create(null) };
   try {
     const raw = readRegularFile(file);
     if (raw === null) return empty;
@@ -716,28 +755,16 @@ function readAgentFilesLedger(root) {
     const files = Object.create(null);
     if (parsed.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files)) {
       for (const [key, val] of Object.entries(parsed.files)) {
-        if (typeof key === 'string' && typeof val === 'string' && /^[a-f\d]{64}$/.test(val)) {
-          files[key] = val;
-        }
+        if (typeof key === 'string' && typeof val === 'string' && /^[a-f\d]{64}$/.test(val)) files[key] = val;
       }
     }
-    const readTimestampMap = rawMap => {
-      const out = Object.create(null);
-      if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
-        for (const [key, val] of Object.entries(rawMap)) {
-          if (typeof key === 'string' && typeof val === 'string' && Number.isFinite(Date.parse(val))) {
-            out[key] = val;
-          }
-        }
+    const supersededAt = Object.create(null);
+    if (parsed.supersededAt && typeof parsed.supersededAt === 'object' && !Array.isArray(parsed.supersededAt)) {
+      for (const [key, val] of Object.entries(parsed.supersededAt)) {
+        if (typeof key === 'string' && typeof val === 'string' && Number.isFinite(Date.parse(val))) supersededAt[key] = val;
       }
-      return out;
-    };
-    return {
-      schema: AGENT_FILES_LEDGER_SCHEMA,
-      files,
-      supersededAt: readTimestampMap(parsed.supersededAt),
-      legacyAt: readTimestampMap(parsed.legacyAt),
-    };
+    }
+    return { schema: AGENT_FILES_LEDGER_SCHEMA, files, supersededAt };
   } catch {
     return empty;
   }
@@ -786,23 +813,19 @@ function hasMonoRoleFrontmatter(raw, expectedName) {
     Boolean(fields.get('effort'));
 }
 
-function addReadyRolePrefixes(targetSet, pointer) {
+function addReadyRolePrefixes(targetSet, pointer, { excludeTestE2e = false } = {}) {
   if (!pointer || typeof pointer !== 'object') return;
   if (Array.isArray(pointer.products)) {
     for (const row of pointer.products) {
       const product = row?.binding?.product;
-      if (typeof product !== 'string' || !product) continue;
+      if (typeof product !== 'string' || !product || (excludeTestE2e && isTestE2eProduct(product))) continue;
       for (const id of Object.values(row?.profiles ?? {})) {
-        if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) {
-          targetSet.add(rolePrefix(product, id));
-        }
+        if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) targetSet.add(rolePrefix(product, id));
       }
     }
   } else if (pointer.profiles && typeof pointer.profiles === 'object') {
     for (const id of Object.values(pointer.profiles)) {
-      if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) {
-        targetSet.add(rolePrefix('mono', id));
-      }
+      if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) targetSet.add(rolePrefix('mono', id));
     }
   }
 }
@@ -1049,20 +1072,17 @@ function pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs) {
   return removed.sort();
 }
 
-// Move superseded Mono-owned Workbench role bundles out of each profile's agents
-// folder into ~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/ after
-// the grace period (3 days for tracked superseded publications; 1 day from first
-// prune run for legacy sets with no supersededAt record), preserving current,
-// rollback (previous) and active probe hashes, keeping per-file SHA records across
-// reinstalls and archival, and expiring archive date folders older than 30 days.
+// Keep the 3 most recent Mono-owned Workbench role sets per active product in each
+// profile (current + 2 previous) plus active probe hashes, immediately archiving
+// older sets and retired/test mono-e2e-* sets into ~/.mono-agent-workflow/archive/agent-files/.
 export function pruneWorkbenchAgentFiles({
   location,
   ready,
   previousReady = null,
   publishedFiles = null,
+  retiredProducts = [],
   now = new Date(),
-  supersededGraceMs = SUPERSEDED_ROLE_GRACE_MS,
-  legacyGraceMs = LEGACY_ROLE_GRACE_MS,
+  keepRecent = KEEP_RECENT_ROLE_SETS,
   archiveRetentionMs = ARCHIVE_RETENTION_MS,
 }) {
   if (!location?.home || !location?.root || !ready) {
@@ -1075,7 +1095,6 @@ export function pruneWorkbenchAgentFiles({
       skippedUnowned: [],
       skippedExdev: [],
       skippedBusyProbe: false,
-      deferredGraceCount: 0,
       expiredArchiveDirs: [],
       errors: [],
     };
@@ -1086,8 +1105,7 @@ export function pruneWorkbenchAgentFiles({
   const nowMs = Number.isNaN(date.getTime()) ? Date.now() : date.getTime();
   const nowIso = new Date(nowMs).toISOString();
   const dateStamp = nowIso.slice(0, 10);
-  const graceMs = Number.isFinite(supersededGraceMs) && supersededGraceMs >= 0 ? supersededGraceMs : SUPERSEDED_ROLE_GRACE_MS;
-  const legacyWaitMs = Number.isFinite(legacyGraceMs) && legacyGraceMs >= 0 ? legacyGraceMs : LEGACY_ROLE_GRACE_MS;
+  const keepSets = Number.isInteger(keepRecent) && keepRecent >= 1 ? keepRecent : KEEP_RECENT_ROLE_SETS;
   const retentionMs = Number.isFinite(archiveRetentionMs) && archiveRetentionMs >= 0 ? archiveRetentionMs : ARCHIVE_RETENTION_MS;
   const archiveBaseDir = path.join(realHome, '.mono-agent-workflow/archive/agent-files');
   const archiveRoot = path.join(archiveBaseDir, dateStamp);
@@ -1095,7 +1113,7 @@ export function pruneWorkbenchAgentFiles({
   const activePrefixes = new Set();
   addReadyRolePrefixes(activePrefixes, ready);
   const previousPrefixes = new Set();
-  addReadyRolePrefixes(previousPrefixes, previousReady);
+  addReadyRolePrefixes(previousPrefixes, previousReady, { excludeTestE2e: true });
   const keepPrefixes = new Set([...activePrefixes, ...previousPrefixes]);
 
   const history = collectInstallJournalHistory(realRoot);
@@ -1104,20 +1122,15 @@ export function pruneWorkbenchAgentFiles({
   let ledgerDirty = !stat(ledgerFile);
   const errors = [];
 
-  // Refresh per-file SHA records for every file published in this run so same-tag
-  // reinstalls (which reset progress.workbench.created) never lose ownership hashes.
   if (publishedFiles) {
     const entries = publishedFiles instanceof Map ? publishedFiles.entries() : Object.entries(publishedFiles);
     for (const [file, fileSha] of entries) {
-      if (typeof file === 'string' && typeof fileSha === 'string' && /^[a-f\d]{64}$/.test(fileSha)) {
-        if (ledger.files[file] !== fileSha) {
-          ledger.files[file] = fileSha;
-          ledgerDirty = true;
-        }
+      if (typeof file === 'string' && typeof fileSha === 'string' && /^[a-f\d]{64}$/.test(fileSha) && ledger.files[file] !== fileSha) {
+        ledger.files[file] = fileSha;
+        ledgerDirty = true;
       }
     }
   }
-  // Backfill single-hash journal records into the durable ledger before future reinstalls overwrite progress.json.
   for (const [file, set] of history.fileHashes.entries()) {
     if (set.size === 1 && !Object.hasOwn(ledger.files, file)) {
       const [onlySha] = set;
@@ -1132,39 +1145,23 @@ export function pruneWorkbenchAgentFiles({
       delete ledger.supersededAt[prefix];
       ledgerDirty = true;
     }
-    if (Object.hasOwn(ledger.legacyAt, prefix)) {
-      delete ledger.legacyAt[prefix];
-      ledgerDirty = true;
-    }
   }
   for (const prefix of previousPrefixes) {
-    if (!activePrefixes.has(prefix)) {
-      if (!Object.hasOwn(ledger.supersededAt, prefix)) {
-        ledger.supersededAt[prefix] = nowIso;
-        ledgerDirty = true;
-      }
-      if (Object.hasOwn(ledger.legacyAt, prefix)) {
-        delete ledger.legacyAt[prefix];
-        ledgerDirty = true;
-      }
+    if (!activePrefixes.has(prefix) && !Object.hasOwn(ledger.supersededAt, prefix)) {
+      ledger.supersededAt[prefix] = nowIso;
+      ledgerDirty = true;
     }
   }
 
   const persistLedger = () => {
     if (!ledgerDirty) return;
     try {
-      writeJsonAtomicClean(ledgerFile, {
-        schema: AGENT_FILES_LEDGER_SCHEMA,
-        files: ledger.files,
-        supersededAt: ledger.supersededAt,
-        legacyAt: ledger.legacyAt,
-      });
+      writeJsonAtomicClean(ledgerFile, { schema: AGENT_FILES_LEDGER_SCHEMA, files: ledger.files, supersededAt: ledger.supersededAt });
       ledgerDirty = false;
     } catch (error) {
       errors.push(`${ledgerFile}: ${error?.message ?? String(error)}`);
     }
   };
-  // Always persist refreshed hashes / supersededAt before taking probe locks.
   persistLedger();
 
   const probesDir = probesBaseDir(realHome);
@@ -1182,7 +1179,6 @@ export function pruneWorkbenchAgentFiles({
       skippedUnowned: [],
       skippedExdev: [],
       skippedBusyProbe: true,
-      deferredGraceCount: 0,
       expiredArchiveDirs: [],
       errors,
     };
@@ -1193,12 +1189,14 @@ export function pruneWorkbenchAgentFiles({
   const skippedUnowned = [];
   const skippedExdev = [];
   let skippedBusyProbe = false;
-  let deferredGraceCount = 0;
   let expiredArchiveDirs = [];
 
   try {
     readProbePrefixesFromDirs(probeLocks.lockedDirs, keepPrefixes);
     const knownProducts = collectKnownProducts({ root: realRoot, ready, previousReady, history, ledger });
+    for (const product of retiredProducts ?? []) {
+      if (typeof product === 'string' && product) knownProducts.add(product);
+    }
     let profiles;
     if (Array.isArray(location.profiles) && location.profiles.length) {
       profiles = location.profiles;
@@ -1231,16 +1229,25 @@ export function pruneWorkbenchAgentFiles({
       if (seenDirs.has(agents)) continue;
       seenDirs.add(agents);
 
-      const candidatesByPrefix = new Map();
+      const activeByProduct = new Map();
+      const prevByProduct = new Map();
+      const candidatesByProduct = new Map();
       for (const entry of fs.readdirSync(agents, { withFileTypes: true })) {
         if (entry.isDirectory() || entry.isSymbolicLink() || !entry.isFile()) continue;
         const parsed = parseWorkbenchRoleFilename(entry.name);
         if (!parsed) continue;
         if (keepPrefixes.has(parsed.prefix)) {
           survivingPrefixes.add(parsed.prefix);
+          if (activePrefixes.has(parsed.prefix)) {
+            if (!activeByProduct.has(parsed.product)) activeByProduct.set(parsed.product, new Set());
+            activeByProduct.get(parsed.product).add(parsed.prefix);
+          } else if (previousPrefixes.has(parsed.prefix)) {
+            if (!prevByProduct.has(parsed.product)) prevByProduct.set(parsed.product, new Set());
+            prevByProduct.get(parsed.product).add(parsed.prefix);
+          }
           continue;
         }
-        if (!knownProducts.has(parsed.product)) {
+        if (!knownProducts.has(parsed.product) && !isTestE2eProduct(parsed.product)) {
           skippedUnknownProducts.add(parsed.product);
           continue;
         }
@@ -1252,46 +1259,43 @@ export function pruneWorkbenchAgentFiles({
           survivingPrefixes.add(parsed.prefix);
           continue;
         }
-        let list = candidatesByPrefix.get(parsed.prefix);
-        if (!list) {
-          list = [];
-          candidatesByPrefix.set(parsed.prefix, list);
+        let byPrefix = candidatesByProduct.get(parsed.product);
+        if (!byPrefix) {
+          byPrefix = new Map();
+          candidatesByProduct.set(parsed.product, byPrefix);
         }
-        list.push({ file, name: entry.name, parsed });
+        let bucket = byPrefix.get(parsed.prefix);
+        if (!bucket) {
+          bucket = { prefix: parsed.prefix, items: [], maxMtimeMs: 0 };
+          byPrefix.set(parsed.prefix, bucket);
+        }
+        bucket.items.push({ file, name: entry.name, parsed });
+        if (info.mtimeMs > bucket.maxMtimeMs) bucket.maxMtimeMs = info.mtimeMs;
       }
 
       const eligible = [];
-      for (const [prefix, items] of candidatesByPrefix.entries()) {
-        if (Object.hasOwn(ledger.supersededAt, prefix)) {
-          const sinceMs = Date.parse(ledger.supersededAt[prefix]);
-          if (Number.isFinite(sinceMs) && nowMs - sinceMs < graceMs) {
-            deferredGraceCount += items.length;
-            survivingPrefixes.add(prefix);
-            continue;
-          }
-        } else if (Object.hasOwn(ledger.legacyAt, prefix)) {
-          const sinceMs = Date.parse(ledger.legacyAt[prefix]);
-          if (Number.isFinite(sinceMs) && nowMs - sinceMs < legacyWaitMs) {
-            deferredGraceCount += items.length;
-            survivingPrefixes.add(prefix);
-            continue;
-          }
-        } else {
-          // Legacy set with no supersededAt record: start the 1-day clock on first
-          // prune run instead of trusting file mtime, so live sessions stay safe.
-          ledger.legacyAt[prefix] = nowIso;
-          ledgerDirty = true;
-          deferredGraceCount += items.length;
-          survivingPrefixes.add(prefix);
-          continue;
+      for (const [product, byPrefix] of candidatesByProduct.entries()) {
+        const activeCount = activeByProduct.get(product)?.size ?? 0;
+        const prevCount = prevByProduct.get(product)?.size ?? 0;
+        const extraSlots = isTestE2eProduct(product) || activeCount === 0
+          ? 0
+          : Math.max(0, activeCount * keepSets - activeCount - prevCount);
+        const ordered = [...byPrefix.values()].sort((a, b) => {
+          const aSup = Object.hasOwn(ledger.supersededAt, a.prefix) ? Date.parse(ledger.supersededAt[a.prefix]) : -1;
+          const bSup = Object.hasOwn(ledger.supersededAt, b.prefix) ? Date.parse(ledger.supersededAt[b.prefix]) : -1;
+          return (bSup - aSup) || (b.maxMtimeMs - a.maxMtimeMs) || (b.prefix < a.prefix ? -1 : b.prefix > a.prefix ? 1 : 0);
+        });
+        for (const bucket of ordered.slice(0, extraSlots)) {
+          keepPrefixes.add(bucket.prefix);
+          survivingPrefixes.add(bucket.prefix);
         }
-        for (const item of items) eligible.push(item);
+        for (const bucket of ordered.slice(extraSlots)) {
+          for (const item of bucket.items) eligible.push(item);
+        }
       }
 
       if (eligible.length === 0) continue;
 
-      // Re-check for newly created probe roots and re-read all probe hashes inside
-      // the probe lock right before moving any files.
       const recheckLock = lockProbeDirsNonBlocking(probesDir, probeLocks);
       if (!recheckLock.ok) {
         skippedBusyProbe = true;
@@ -1361,12 +1365,6 @@ export function pruneWorkbenchAgentFiles({
           ledgerDirty = true;
         }
       }
-      for (const prefix of Object.keys(ledger.legacyAt)) {
-        if (!survivingPrefixes.has(prefix)) {
-          delete ledger.legacyAt[prefix];
-          ledgerDirty = true;
-        }
-      }
       expiredArchiveDirs = pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs);
     } else if (!skippedBusyProbe) {
       expiredArchiveDirs = pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs);
@@ -1385,7 +1383,6 @@ export function pruneWorkbenchAgentFiles({
     skippedUnowned: skippedUnowned.sort(),
     skippedExdev: skippedExdev.sort(),
     skippedBusyProbe,
-    deferredGraceCount,
     expiredArchiveDirs,
     errors,
   };
@@ -1512,8 +1509,8 @@ export function publishWorkbench(location, journal, persist, places, expected, p
           ready,
           previousReady,
           publishedFiles,
+          retiredProducts: pubOptions.retiredProducts,
           now: pubOptions.now,
-          ...(pubOptions.supersededGraceMs !== undefined ? { supersededGraceMs: pubOptions.supersededGraceMs } : {}),
           ...(pubOptions.archiveRetentionMs !== undefined ? { archiveRetentionMs: pubOptions.archiveRetentionMs } : {}),
         });
         pubOptions.onPrune?.(pruned);
@@ -1527,7 +1524,6 @@ export function publishWorkbench(location, journal, persist, places, expected, p
           skippedUnowned: [],
           skippedExdev: [],
           skippedBusyProbe: false,
-          deferredGraceCount: 0,
           expiredArchiveDirs: [],
           errors: [error?.message ?? String(error)],
         });
@@ -1644,17 +1640,12 @@ export function restoreWorkbench(location, journal, rollbackOptions = {}) {
             delete ledger.supersededAt[prefix];
             dirty = true;
           }
-          if (Object.hasOwn(ledger.legacyAt, prefix)) {
-            delete ledger.legacyAt[prefix];
-            dirty = true;
-          }
         }
         if (dirty) {
           writeJsonAtomicClean(ledgerFile, {
             schema: AGENT_FILES_LEDGER_SCHEMA,
             files: ledger.files,
             supersededAt: ledger.supersededAt,
-            legacyAt: ledger.legacyAt,
           });
         }
       }
