@@ -973,7 +973,7 @@ Only a named risk warrants a repeat on a new clean head. Run
 The first writer wins. Ship rechecks all calls under the PR lock after draft
 exit and suppresses a duplicate automatic call. It waits up to five minutes
 per call; after that Greptile becomes advisory for that head (`молчал`) and late
-comments go through the late-PR-remarks / late-bot-feedback paths as successors.
+comments go through the pre-merge late-PR-remarks path or post-merge watcher `EVENT:late-remark` as successors.
 A later skip preserves the earlier answer and idle time. Greptile's
 security check is advisory and cannot answer a call. Use normal quiescence
 for upgrade or rollback. Previous packs keep the files and resume manual decisions.
@@ -1009,17 +1009,7 @@ for that head before Deploy. The current head must match the reply. A dangerous
 remark cannot be lowered to `safe`. The head check at the merge call remains
 part of Deploy.
 
-### Late bot feedback
-
-At every product deploy and orchestrator restoration, read bot reviews/comments
-on merged PRs from the last processed point in the journal: last update time and id.
-Read all pages and select updates after that point, with no age window; include inline reviews.
-For reviews without updatedAt, reread prior reviews and compare their bodies and inline
-comments with the last processed version; an edit is new feedback even for an older id.
-Turn every late P1/P2 into a correction Issue, deduplicating by
-PR/review id and finding. Record/read back the Issue before advancing the journal
-cursor. Failed writes leave the point unchanged. On first adoption, create the four
-known outstanding P1 Issues immediately; the PR worker does not own these writes.
+### Launch pins and task changes
 
 Launch pins are immutable with their fingerprint (`effectivePins`, round binding);
 pins versions no longer exist and an amended registry entry from an older pack is
@@ -1106,7 +1096,7 @@ state and, in persistent mode, atomically writes its own `watcher.json` each tic
 procStart, packVersion, startedAt, beatAt, intervalSec; while `workers.json` names a
 worker it also keeps the Claude login fresh every five minutes (stderr only). It emits one stable
 line per watcher event to stdout —
-`<ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
+`<ISO time> EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
 `phase-rejected` names the task and mismatched identity fields when a phase
 report fails strict report-to-task correlation. It never accepts the report or
 suppresses liveness on its strength.
@@ -1118,6 +1108,7 @@ The watcher observes the active registry (`workers.json`), not the
 directory's history; retired Issues' logs are outside its scope.
 
 - The watcher is optional background monitoring, never a startup gate: `dispatch.mjs`, `spawn.mjs` and `resume.mjs` start directly without checking `watcher.json` PID/pulse. When started, run `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product> --config <cfg>` from the installed pack root so watcher and worker share delivery clocks (`stallSec`). Keep it as a tracked background process for continuous monitoring when desired.
+- `late-remark` (`EVENT:late-remark <repo> <pr> <id> ...`) is emitted once per new or edited post-merge bot remark found on merged PRs every 10 awake minutes against `<root>/late-remarks.json` (`scripts/late-pr-remarks.mjs`); the watcher never writes to Linear and leaves the cursor unchanged on `gh`/network failures (warning once and retrying on the next pass). After filing and reading back the follow-up Issue, the orchestrator advances and reads back the cursor with `node '<pack-root>/scripts/late-pr-remarks.mjs' ack --root <root> --remark <id> --issue <KEY>`; only `ack` moves the cursor.
 - `parked` (detail `reason= next= phase=`) and `green` (ship) come from the
   attempt's newest correlated report or capsule and repeat every `--repeat-sec`
   until a resume, a new attempt or deregistration: act on them at once.

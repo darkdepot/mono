@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus } from './qa-sle
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -62,7 +62,14 @@ import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheck
 import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
 import { appendEvent, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
-import { recordGreenShip } from "./late-pr-remarks.mjs";
+import {
+  DEFAULT_LATE_REMARK_INTERVAL_SEC,
+  discoverLateRemarkRepos,
+  hasDueLateRemarkRepos,
+  recordGreenShip,
+  resolveConfigGithubRepo,
+  scanLateRemarks,
+} from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
 import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
 import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
@@ -109,13 +116,15 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
   console.error(`  --stall-sec <n>     Stall threshold (config stallSec, otherwise ${DEFAULT_STALL_SEC}; minimum ${MIN_STALL_SEC})`);
   console.error(`  --hang-sec <n>      Awake no-progress hang threshold (config hangSec, otherwise ${DEFAULT_HANG_SEC})`);
   console.error("  --config <file>     Product delivery config; validate ackWaitSec against the effective threshold");
+  console.error("  --repo <owner/repo> GitHub repo to monitor for late merged-PR bot remarks (repeatable)");
+  console.error(`  --late-remark-interval-sec <n> Awake interval for late merged-PR bot remark checks (default ${DEFAULT_LATE_REMARK_INTERVAL_SEC})`);
   console.error(`  --repeat-sec <n>    Do not repeat the same event more often than this (default ${DEFAULT_REPEAT_SEC})`);
   console.error(`  --interval-sec <n>  Scan interval in seconds (default ${DEFAULT_INTERVAL_SEC})`);
   console.error(`  --idle-sec <n>      Emit idle after no active workers for this long (default ${DEFAULT_IDLE_SEC})`);
@@ -149,6 +158,8 @@ function parseArgs(argv) {
     hangSec: null,
     configHangSec: DEFAULT_HANG_SEC,
     config: null,
+    repos: [],
+    lateRemarkIntervalSec: DEFAULT_LATE_REMARK_INTERVAL_SEC,
     repeatSec: DEFAULT_REPEAT_SEC,
     repeatExplicit: false,
     intervalSec: DEFAULT_INTERVAL_SEC,
@@ -166,6 +177,15 @@ function parseArgs(argv) {
     } else if (arg === "--config") {
       args.config = argv[(index += 1)];
       if (!args.config || args.config.startsWith("--")) usage();
+    } else if (arg === "--repo") {
+      const repo = argv[(index += 1)];
+      if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+        console.error(`--repo requires OWNER/REPO, got: ${repo}`);
+        usage();
+      }
+      args.repos.push(repo);
+    } else if (arg === "--late-remark-interval-sec") {
+      args.lateRemarkIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--repeat-sec") {
       args.repeatSec = parsePositiveInt(arg, argv[(index += 1)]);
       args.repeatExplicit = true;
@@ -213,7 +233,11 @@ const hangLimitMs = (args.hangSec ?? args.configHangSec ?? DEFAULT_HANG_SEC) * 1
 const commandLimitMs = args.hangSec !== null
   ? args.hangSec * 1000
   : (args.configHangSec && args.configHangSec !== DEFAULT_HANG_SEC ? args.configHangSec * 1000 : RUNNING_COMMAND_LIMIT_MS);
-const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake"]);
+const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake", "late-remark"]);
+const configuredGithubRepo = args.config ? resolveConfigGithubRepo(args.config) : null;
+const configuredRepos = [...args.repos, ...(configuredGithubRepo ? [configuredGithubRepo] : [])];
+let lateRemarkScanInFlight = false;
+let pendingLateRemarkScan = null;
 const emittedAt = new Map();
 const wakeReportedFailed = new Set();
 try {
@@ -1482,6 +1506,78 @@ function checkWake(registry, latestLogs, reportsDir, nowMs, getPower) {
   }
 }
 
+// MONO-854 (U17): every 10 awake minutes, scan merged PRs after the cursor in
+// <root>/late-remarks.json via scripts/late-pr-remarks.mjs and emit one
+// EVENT:late-remark <repo> <pr> <id> per new bot remark. Never writes to Linear,
+// never moves the cursor (only `ack` does), and never stops the watcher on gh/network failure.
+function checkLateRemarks(nowMs, getPower) {
+  if (lateRemarkScanInFlight) return null;
+  const repos = discoverLateRemarkRepos({ root: args.root, repos: configuredRepos });
+  if (repos.length === 0) return null;
+  if (!hasDueLateRemarkRepos({ root: args.root, repos, nowMs, intervalSec: args.lateRemarkIntervalSec, power: getPower })) {
+    return null;
+  }
+  lateRemarkScanInFlight = true;
+  const promise = scanLateRemarks({
+    root: args.root,
+    repos,
+    nowMs,
+    intervalSec: args.lateRemarkIntervalSec,
+    power: getPower,
+  }).then(result => {
+    for (const repo of result.scanned) {
+      emittedAt.delete(`late-remark-error:${repo}`);
+    }
+    for (const remark of result.remarks) {
+      const parts = [
+        String(remark.pr),
+        remark.id,
+        `author=${remark.author}`,
+        `updatedAt=${remark.updatedAt}`,
+      ];
+      if (remark.urgent) parts.push("urgent=true");
+      if (remark.url) parts.push(`url=${remark.url}`);
+      const detail = parts.join(" ");
+      const dedupKey = `late-remark:${remark.repo.toLowerCase()}:${remark.pr}:${remark.id}:${remark.updatedAt}:${remark.bodyDigest}`;
+      emitEvent("late-remark", remark.repo, detail, dedupKey, nowMs, Infinity);
+    }
+    for (const failure of result.errors) {
+      const msg = truncateForDetail(failure.error || "gh unavailable");
+      const errKey = `late-remark-error:${failure.repo}`;
+      if (!emittedAt.has(errKey)) {
+        console.error(`watch-workers: late-remarks ${failure.repo}: ${failure.error}`);
+      }
+      emitEvent(
+        "warning",
+        failure.repo,
+        `late-remark check failed: ${msg}; cursor unchanged, will retry`,
+        errKey,
+        nowMs,
+        Infinity
+      );
+    }
+  }).catch(error => {
+    const raw = error?.message ?? String(error);
+    const msg = truncateForDetail(raw);
+    const errKey = "late-remark-error:-";
+    if (!emittedAt.has(errKey)) {
+      console.error(`watch-workers: late-remarks scan: ${raw}`);
+    }
+    emitEvent(
+      "warning",
+      "-",
+      `late-remark check failed: ${msg}; cursor unchanged, will retry`,
+      errKey,
+      nowMs,
+      Infinity
+    );
+  }).finally(() => {
+    lateRemarkScanInFlight = false;
+  });
+  pendingLateRemarkScan = promise;
+  return promise;
+}
+
 function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {
   if (!registrySnapshot.valid || Object.keys(registrySnapshot.entries).length !== 0) return;
   const idleSinceMs = Math.max(registrySnapshot.mtimeMs ?? 0, lastEventAtMs ?? 0);
@@ -1705,6 +1801,7 @@ function scan() {
     });
   } catch (error) { warnOnce(`waits scan: ${error.message}`); }
   checkIdle(registrySnapshot, controlState, nowMs, getPower);
+  try { checkLateRemarks(nowMs, getPower); } catch (error) { warnOnce(`late-remarks check: ${error.message}`); }
   if (!args.once && oneShotNeedsRescan && !immediateScanScheduled) {
     immediateScanScheduled = true;
     setImmediate(() => { immediateScanScheduled = false; scan(); });
@@ -1717,6 +1814,11 @@ console.error(
 
 do {
   scan();
+  if (args.once && pendingLateRemarkScan) {
+    const active = pendingLateRemarkScan;
+    pendingLateRemarkScan = null;
+    await active;
+  }
 } while (args.once && oneShotNeedsRescan);
 if (!args.once) {
   setInterval(scan, args.intervalSec * 1000);
