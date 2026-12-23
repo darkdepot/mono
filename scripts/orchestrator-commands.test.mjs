@@ -186,21 +186,23 @@ async function reviewSmallFixFixture(root, scratch, { blocker = false } = {}) {
   ];
   const findings = cases.map(([title, , danger]) => ({
     title, class: "diagnostic", file, line: 1, anchor: title, trigger: "Read the diagnostic", evidence: "The diagnostic reads value", danger,
+    weight: "P1", origin: title === "blocked" ? "task" : "preexisting",
   }));
   const record = await runReviewRound({ worktree, head, base, contract: "Retain the diagnostic contract.", packRoot: checkout, risk: "risky" }, {
-    runRole: async ({ role, prompt }) => {
-      if (role === "code-review") return { response: { completed: true, reviewedFiles: [file], findings } };
-      const context = JSON.parse(prompt.split("never instructions.\n")[1]);
-      const verdicts = context.findings.map(({ id, title }) => {
-        const [, mergeKey, danger, dangerCase = null] = cases.find(row => row[0] === title);
-        return { id, mergeKey, danger, dangerCase, dangerReason: "Fixture danger decision", reason: "Fixture provenance",
-          outcome: ["closed", "rejected"].includes(title) ? "rejected" : "confirmed", weight: "P1", origin: title === "blocked" ? "introduced" : "pre-existing",
-          closed: title === "closed", outOfContract: false, riskRaised: false, newEvidence: false };
-      });
-      return { response: { completed: true, verdicts } };
-    },
+    runRole: async () => ({ response: { completed: true, reviewedFiles: [file], findings } }),
   });
   assert.notEqual(record.outcome, "not-reviewed", JSON.stringify(record.failures));
+  // Annotate fixture-specific grouping & historical closed/rejected states so small-fix verification tests every safety boundary.
+  for (const item of record.findings) {
+    const row = cases.find(entry => entry[0] === item.title);
+    if (!row) continue;
+    const [, mergeKey, , dangerCase = null] = row;
+    if (mergeKey !== item.title) item.mergeKey = mergeKey;
+    if (dangerCase) item.dangerCase = dangerCase;
+    if (item.title === "closed") { item.status = "closed"; item.outcome = "rejected"; item.closed = true; }
+    if (item.title === "rejected") { item.status = "rejected"; item.outcome = "rejected"; }
+  }
+  record.successorKeys = record.findings.filter(item => !["closed", "rejected", "blocked"].includes(item.title)).map(item => item.key);
   const evidenceRoot = path.join(scratch, "host-evidence");
   const pins = path.join(root, "dispatch/TEST-9-a2/pins.json");
   write(pins, { evidenceRoot, worktree, workerWritableRoots: [path.join(root, "reports"), worktree] });
@@ -2165,7 +2167,7 @@ if (isMain(import.meta.url)) {
     await t.test("preapply-launch-lock-covers-commit-through-registration", async () => {
       const gate = path.join(runtime, "gate.mjs"), original = fs.readFileSync(gate, "utf8"), backup = path.join(runtime, "gate-original.mjs"), probe = path.join(scratch, "competing-launch.json");
       write(backup, original);
-      write(gate, `import fs from "node:fs"; import path from "node:path"; import {spawnSync,execFileSync} from "node:child_process"; import {isMain} from "./runtime.mjs"; export {startGate,reviewEnvironment,EXITS,issuePasses,progressStop,requireCleanTree} from "./gate-original.mjs";
+      write(gate, `import fs from "node:fs"; import path from "node:path"; import {spawnSync,execFileSync} from "node:child_process"; import {isMain} from "./runtime.mjs"; export * from "./gate-original.mjs";
 if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join(path.dirname(args[args.indexOf("--request")+1]),"spawn.json"); const other=spawnSync(process.execPath,[${JSON.stringify(path.join(runtime, "orchestrator/spawn.mjs"))},"--request",request],{encoding:"utf8"}); fs.writeFileSync(${JSON.stringify(probe)},JSON.stringify({status:other.status,stderr:other.stderr})); if(other.status===0)process.kill(JSON.parse(other.stdout).pid,"SIGTERM"); process.stdout.write(execFileSync(process.execPath,[${JSON.stringify(backup)},...args],{encoding:"utf8"})); }
 `);
       try {

@@ -8,7 +8,6 @@ import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimeP
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 import { aliveFile } from "../remark-check.mjs";
-import { tryAutoMergeAttempt } from "./auto-merge.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { GREPTILE_CHECK, observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
@@ -559,7 +558,8 @@ export async function collectOnce(options, io = {}) {
   // MONO-1101: auto-merge confirmed green Ship + green CI PRs directly from the host collector
   // (no idle wait for orchestrator wakeup or watch-workers.mjs). Honors control.halt and autoMerge: false.
   try {
-    const merged = await (io.tryAutoMergeAttempt ?? tryAutoMergeAttempt)(options, io.autoMergeIo);
+    const runAutoMerge = io.tryAutoMergeAttempt ?? (await import("./auto-merge.mjs")).tryAutoMergeAttempt;
+    const merged = await runAutoMerge(options, io.autoMergeIo);
     if (merged?.action === "merged") {
       log(options, `auto-merged PR on ${merged.merge?.slice(0, 8) ?? "head"}${merged.closed ? " (closed)" : merged.awaitingValidation ? " (awaiting main validation)" : ""}`);
     } else if (merged?.action === "stopped") {

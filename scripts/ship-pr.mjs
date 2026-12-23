@@ -504,9 +504,26 @@ function manualVerdict(file, request, base, live) {
   return { ...answer, decisions: proposal };
 }
 
+function directVerdict(file, request, base, live) {
+  const answer = readRegularJson(file, 'direct remark verdict');
+  if (answer?.engine !== 'direct' || answer?.model !== 'none') return null;
+  requireThat(answer.head === request.head && answer.base === base, 'stale direct remark verdict');
+  const proposal = decisions(readRegularJson(answer.input, 'remarks input'));
+  requireThat(digest(proposal) === answer.proposal, 'changed decisions: re-run ship-pr.mjs check');
+  requireThat(
+    proposal.length === live.length && proposal.every(item => live.some(row => row.digest === remarkDigest(item))),
+    'changed decisions: live PR remarks differ from checked proposal',
+  );
+  return { ...answer, decisions: proposal };
+}
+
 export function verdictFor(context, file) {
   const { request, live, base } = context;
   if (!live.length && !fs.existsSync(file)) return null;
+  if (fs.existsSync(file)) {
+    const direct = directVerdict(file, request, base, live);
+    if (direct) return direct;
+  }
   return request.pins ? checkedRemarks(context, file) :
     manualVerdict(file, request, base, live);
 }

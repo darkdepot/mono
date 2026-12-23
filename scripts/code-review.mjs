@@ -821,17 +821,16 @@ function readPinnedTreeBlobs(worktree, policy, revision, files, scratch) {
   for (const item of large) result.set(item.file, readViaFile(item.oid, item.mode));
   if (!small.length) return result;
   const input = small.map(item => `${item.oid}\n`).join('');
-  const batch = spawnSync('git', [...policy.args, 'cat-file', '--batch'], {
-    cwd: worktree,
-    env: policy.env,
-    input,
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  if (batch.error || batch.status !== 0) {
+  let buf;
+  try {
+    buf = readGit(worktree, policy.env, policy.args, ['cat-file', '--batch'], true, null, {
+      input,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  } catch {
     for (const item of small) result.set(item.file, readViaFile(item.oid, item.mode));
     return result;
   }
-  const buf = batch.stdout;
   let offset = 0;
   for (const item of small) {
     const nl = buf.indexOf(10, offset);

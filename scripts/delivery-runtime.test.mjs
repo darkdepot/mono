@@ -280,7 +280,7 @@ async function installedRuntime(t, ship) {
     assert.equal(envelope.receipt.base, head);
     setReview(bin, { findings: blocking });
     write(gateRequest, { ...preflight, collect: true });
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P1 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: Замечание ревьюера без перепроверки\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
@@ -306,12 +306,12 @@ async function installedRuntime(t, ship) {
     write(gateRequest, { ...preflight, collect: true });
     const findingResult = preflightCall();
     assert.equal(findingResult.status, 1);
-    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
+    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P1 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: Замечание ревьюера без перепроверки\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
     const failedReview = json(receiptFile).receipt;
     assert.deepEqual([failedReview.review.outcome, failedReview.review.spent, failedReview.verification.exitCode], ["not-converged", true, null], "no verification after an unaccepted review");
     setReview(bin, { findings: [] });
     write(gateRequest, preflight);
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate\.mjs preflight; 1 open: P1 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: Замечание ревьюера без перепроверки\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
     write(receiptFile, envelope);
     write(receiptFile, envelope); write(gateRequest, preflight);
     const retry = { ...preflight, collectionId: `preflight-collect:${head}:2` };
@@ -1420,7 +1420,7 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
     assert.equal(pinned.modelRoutes.roles['code-review-checker'].engine,'claude');
     write(file,pinned);
     assert.match(pass(call()).stdout,/pass: review clean(?:-with-successors)? \(round 1 of 2\)/);
-    assert.deepEqual(reviewCalls(bin),['reviewer','checker'],'both roles completed with Codex logged out');
+    assert.deepEqual(reviewCalls(bin),['reviewer'],'reviewer completed with Codex logged out');
     assert.equal(request(ancestor,2).modelRoutes.roles['code-review'].engine,'claude');
     assert.equal(request(ancestor,2).modelRoutes.roles['code-review-checker'].engine,'codex');
     const receipt = JSON.parse(fs.readFileSync(path.join(root,'evidence',head+'.json'),'utf8')).receipt;
