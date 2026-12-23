@@ -7,7 +7,7 @@ function deny(reason) {
   process.exit(2);
 }
 const allowed = process.argv.slice(2);
-if (!allowed.length || allowed.some(name => !/^[A-Za-z0-9_-]+$/.test(name))) {
+if (!allowed.length || allowed.some(name => !/^[A-Za-z0-9_:-]+$/.test(name))) {
   deny('stage helper allowlist is missing or invalid');
 }
 let input;

@@ -22,7 +22,6 @@ const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
 const hosts = ['claude-code', 'codex'];
 const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
-export const exaReads = Object.freeze(['web_search_exa', 'web_fetch_exa']);
 export const SECOND_VOICE_STALL_NOTIFY_SEC = 1800;
 const SECOND_VOICE_STALL_NOTIFY_MS = SECOND_VOICE_STALL_NOTIFY_SEC * 1000;
 
@@ -246,8 +245,9 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
   if (workbench && !voice && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
   if (workbench && voice) checkLaunch(options, undefined, budget);
   if (mode === 'claude-agent') {
+    const isPluginScout = options.role === 'scout' && options.name === `mono:${options.kind}-scout`;
     if (workbench) checkLaunch(options, route, budget);
-    checkDefinition(options, route, workbench);
+    if (!isPluginScout) checkDefinition(options, route, workbench);
   }
   return { role: options.role, ...route, mode };
 }

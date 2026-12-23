@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
-import { checkWorkbenchRole, selectWorkbenchRole } from './workbench-roles.mjs';
+import { checkWorkbenchRole, PLUGIN_SCOUT_KINDS, selectWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs, countDeliveryAttempts, evaluateProposedWrite } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
@@ -34,6 +34,9 @@ const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(
 const emptyTimeline = () => ({ events: [], tools: new Set(), agents: new Set(), instructions: [], summaries: [], seenLinear: false });
 
 function uniqueDefinition(ctx, name) {
+  if (Object.hasOwn(PLUGIN_SCOUT_KINDS, name)) {
+    return { role: { name, role: 'scout', model: null, effort: null, helpers: [] }, file: path.join(pack, 'agents', PLUGIN_SCOUT_KINDS[name] + '-scout.md') };
+  }
   const role = Object.values(ctx.bundle.roles).find(item => item.name === name);
   need(role, 'неизвестная или устаревшая роль');
   const dirs = [];
@@ -637,6 +640,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
 }
 
 function roleFor(bundle, name) {
+  if (Object.hasOwn(PLUGIN_SCOUT_KINDS, name)) return PLUGIN_SCOUT_KINDS[name] + '-scout';
   const id = Object.keys(bundle.roles).find(key => bundle.roles[key].name === name);
   need(id, 'неизвестная или устаревшая роль');
   return id;
@@ -666,7 +670,7 @@ function readChildOptional(ctx, agent, name, { throwOnSyntax = false } = {}) {
 function inspect(ctx, agent, name, input, expected, launch) {
   const id = roleFor(ctx.bundle, name);
   if (ctx.allowTestRoleOnly) {
-    need(id === 'handoff-check' || id === 'handoff-linear-scout',
+    need(id === 'handoff-check' || id === 'linear-scout' || id === 'handoff-linear-scout',
       'тестовой сессии доступна только проверочная роль handoff-check');
   }
   const entry = readChildOptional(ctx, agent, name, { throwOnSyntax: Boolean(input) });
@@ -675,7 +679,7 @@ function inspect(ctx, agent, name, input, expected, launch) {
 
   let evidence;
   try {
-    evidence = rows.length
+    evidence = rows.length && role.model
       ? verifyAgentModel(rows, { ...role, engine: 'claude' }, { native: true, agentId: agent })
       : { model: role.model, effort: role.effort, session: ctx.session };
   } catch {
@@ -780,8 +784,13 @@ function launch(ctx, options, route) {
   const { bundle } = ctx;
   const id = roleFor(bundle, options.name);
   if (ctx.allowTestRoleOnly) {
-    need(id === 'handoff-check' || id === 'handoff-linear-scout',
+    need(id === 'handoff-check' || id === 'linear-scout' || id === 'handoff-linear-scout',
       'тестовой сессии доступна только проверочная роль handoff-check');
+  }
+  if (Object.hasOwn(PLUGIN_SCOUT_KINDS, options.name)) {
+    need(options.role === 'scout' && (!options.kind || PLUGIN_SCOUT_KINDS[options.name] === options.kind) &&
+      options.file === path.join(bundle.productRoot, CONFIG_FILE), 'не совпали роль, файл или настройки');
+    return;
   }
   const { role, file } = uniqueDefinition(ctx, options.name);
   need(options.definition && options.file, 'нужны определение роли и настройки продукта');
