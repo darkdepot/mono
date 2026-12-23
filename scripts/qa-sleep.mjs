@@ -275,7 +275,7 @@ export function createAwakeDeadlineChecker({
       }
       if (fetched) {
         const nowOpen = Array.isArray(cachedEvents) && hasOpenSleep(cachedEvents, currentMs);
-        const nextWait = nowOpen ? Math.min(remainingMs, openSleepRefreshMs) : remainingMs;
+        const nextWait = nowOpen ? openSleepRefreshMs : remainingMs;
         nextFetchAtMs = currentMs + Math.max(1, nextWait);
       }
       return { reached: false, remainingMs, awake, events: cachedEvents };

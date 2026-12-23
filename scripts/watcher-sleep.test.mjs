@@ -435,3 +435,28 @@ test("MONO-1119 Astra #1 & #3: open Sleep without Wake re-reads every 15s until 
   assert.equal(cache.get({ nowMs: baseNow + FAILED_POWER_REFRESH_MS + 60_000, monoMs: baseMono + FAILED_POWER_REFRESH_MS + 60_000 }).length, 1);
   assert.equal(attempts, 2);
 });
+
+test("MONO-1119 load guard: open Sleep near deadline refreshes at fixed 15s cadence, never clamped by tiny remainingMs", () => {
+  const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+  // Worker ran awake for 59.8s out of 60s limit (remainingMs = 200ms) right before Sleep began (no Wake yet).
+  const sleepAt = t0 + 59_800;
+  let calls = 0;
+  const checker = createAwakeDeadlineChecker({
+    limitMs: 60_000,
+    openSleepRefreshMs: OPEN_SLEEP_REFRESH_MS,
+    power: () => {
+      calls += 1;
+      return [{ at: sleepAt, type: "Sleep", reason: "Clamshell Sleep" }];
+    },
+  });
+
+  // Poll every 200ms for 44 seconds while Sleep stays open with only 200ms remaining awake budget.
+  // Before the fix, Math.min(remainingMs=200ms, 15_000ms) would call power() ~220 times; fixed 15s calls it only 3 times (at 0s, 15s, 30s).
+  const startPoll = t0 + 120_000;
+  for (let offset = 0; offset <= 44_000; offset += 200) {
+    const res = checker.check(t0, startPoll + offset);
+    assert.equal(res.reached, false);
+    assert.equal(res.remainingMs, 200);
+  }
+  assert.equal(calls, 3, `44s of 200ms polling during open Sleep near deadline must call power() only 3 times (0s, 15s, 30s), got ${calls}`);
+});

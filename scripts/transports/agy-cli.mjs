@@ -94,6 +94,7 @@ function runStartOffset(entry) {
 
 const currentLogs = new Map();
 const currentLogLimit = 64;
+const VERIFY_WINDOW_BYTES = 4096;
 
 function reduceConversationEvent(state, event, threadId) {
   if (!event || typeof event !== "object" || Array.isArray(event)) return;
@@ -123,6 +124,10 @@ function reduceConversationEvent(state, event, threadId) {
   }
 }
 
+function sha256Buf(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
 function sha256Range(fd, startOffset, length) {
   const hash = crypto.createHash("sha256");
   if (length <= 0) return hash.digest("hex");
@@ -139,7 +144,87 @@ function sha256Range(fd, startOffset, length) {
   return hash.digest("hex");
 }
 
-function scanConversationState(entry) {
+function freshLogState(stat, startOffset, threadId) {
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+    startOffset,
+    threadId,
+    offset: startOffset,
+    headBuf: Buffer.alloc(0),
+    tailBuf: Buffer.alloc(0),
+    headLen: 0,
+    headHash: null,
+    tailLen: 0,
+    tailHash: null,
+    hadIncrementalAppend: false,
+    terminalVerifiedKey: null,
+    pending: "",
+    decoder: new StringDecoder("utf8"),
+    currentConversation: null,
+    initCount: 0,
+    lastInit: null,
+    activeCommands: new Map(),
+    lastResult: null,
+  };
+}
+
+function readLogTail(fd, state, fileSize, stat, threadId) {
+  if (state.offset >= fileSize) return;
+  const buffer = Buffer.alloc(Math.min(64 * 1024, fileSize - state.offset));
+  while (state.offset < fileSize) {
+    const toRead = Math.min(buffer.length, fileSize - state.offset);
+    const count = fs.readSync(fd, buffer, 0, toRead, state.offset);
+    if (!count) break;
+    const slice = buffer.subarray(0, count);
+    if (state.headBuf.length < VERIFY_WINDOW_BYTES) {
+      const need = VERIFY_WINDOW_BYTES - state.headBuf.length;
+      state.headBuf = Buffer.concat([state.headBuf, Buffer.from(slice.subarray(0, need))]);
+    }
+    state.tailBuf = slice.length >= VERIFY_WINDOW_BYTES
+      ? Buffer.from(slice.subarray(-VERIFY_WINDOW_BYTES))
+      : Buffer.from(Buffer.concat([state.tailBuf, slice]).subarray(-VERIFY_WINDOW_BYTES));
+    state.offset += count;
+    state.pending += state.decoder.write(slice);
+    let newline;
+    while ((newline = state.pending.indexOf("\n")) >= 0) {
+      const line = state.pending.slice(0, newline);
+      state.pending = state.pending.slice(newline + 1);
+      if (!line.trim()) continue;
+      let event; try { event = JSON.parse(line); } catch { continue; }
+      reduceConversationEvent(state, event, threadId);
+    }
+  }
+  const consumedLen = state.offset - state.startOffset;
+  state.headLen = state.headBuf.length;
+  state.headHash = state.headLen > 0 ? sha256Buf(state.headBuf) : null;
+  // Avoid duplicate 4 KiB verification read when the entire consumed slice already fits inside headBuf.
+  state.tailLen = consumedLen > VERIFY_WINDOW_BYTES ? state.tailBuf.length : 0;
+  state.tailHash = state.tailLen > 0 ? sha256Buf(state.tailBuf) : null;
+  state.mtimeNs = stat.mtimeNs;
+  state.ctimeNs = stat.ctimeNs;
+}
+
+function applyTrailingSnapshot(state, threadId) {
+  if (!state.pending.trim()) return state;
+  let trailing = null;
+  try { trailing = JSON.parse(state.pending); } catch {}
+  if (!trailing || typeof trailing !== "object" || Array.isArray(trailing)) return state;
+  const snapshot = {
+    currentConversation: state.currentConversation,
+    initCount: state.initCount,
+    lastInit: state.lastInit,
+    activeCommands: new Map(state.activeCommands),
+    lastResult: state.lastResult,
+    startOffset: state.startOffset,
+  };
+  reduceConversationEvent(snapshot, trailing, threadId);
+  return snapshot;
+}
+
+function scanConversationState(entry, { verifyTerminal = false } = {}) {
   if (!entry?.log || typeof entry.thread_id !== "string" || !entry.thread_id) return null;
   const startOffset = runStartOffset(entry);
   let fd;
@@ -148,6 +233,7 @@ function scanConversationState(entry) {
     const stat = fs.fstatSync(fd, { bigint: true });
     const fileSize = Number(stat.size);
     if (fileSize < startOffset) return null;
+    const versionKey = `${fileSize}:${stat.mtimeNs}:${stat.ctimeNs}`;
     let state = currentLogs.get(entry.log);
     const sameIdentity = Boolean(
       state &&
@@ -157,82 +243,52 @@ function scanConversationState(entry) {
       state.threadId === entry.thread_id,
     );
     let intact = false;
+    let appended = false;
     if (sameIdentity && fileSize === state.offset &&
         state.mtimeNs === stat.mtimeNs && state.ctimeNs === stat.ctimeNs) {
       // Unchanged file (same dev/ino/size/mtimeNs/ctimeNs): zero bytes read.
       intact = true;
     } else if (sameIdentity && fileSize > state.offset) {
-      // Append-only tail path: verify the entire consumed prefix hash matches before reading only the tail.
-      const consumedLen = state.offset - startOffset;
-      intact = consumedLen === 0 || sha256Range(fd, startOffset, consumedLen) === state.prefixHash;
+      // Append-only tail path: verify only the first 4 KiB and the 4 KiB ending at offset (<= 8 KiB total).
+      const headOk = state.headLen === 0 ||
+        sha256Range(fd, startOffset, state.headLen) === state.headHash;
+      const tailOk = state.tailLen === 0 ||
+        sha256Range(fd, state.offset - state.tailLen, state.tailLen) === state.tailHash;
+      intact = headOk && tailOk;
+      appended = intact;
     }
     if (!intact) {
-      state = {
-        dev: stat.dev,
-        ino: stat.ino,
-        mtimeNs: stat.mtimeNs,
-        ctimeNs: stat.ctimeNs,
-        startOffset,
-        threadId: entry.thread_id,
-        offset: startOffset,
-        hasher: crypto.createHash("sha256"),
-        prefixHash: crypto.createHash("sha256").digest("hex"),
-        pending: "",
-        decoder: new StringDecoder("utf8"),
-        currentConversation: null,
-        initCount: 0,
-        lastInit: null,
-        activeCommands: new Map(),
-        lastResult: null,
-      };
+      state = freshLogState(stat, startOffset, entry.thread_id);
     }
     currentLogs.delete(entry.log);
     currentLogs.set(entry.log, state);
     while (currentLogs.size > currentLogLimit) currentLogs.delete(currentLogs.keys().next().value);
 
     if (state.offset < fileSize) {
-      const buffer = Buffer.alloc(Math.min(64 * 1024, fileSize - state.offset));
-      while (state.offset < fileSize) {
-        const toRead = Math.min(buffer.length, fileSize - state.offset);
-        const count = fs.readSync(fd, buffer, 0, toRead, state.offset);
-        if (!count) break;
-        const slice = buffer.subarray(0, count);
-        state.hasher.update(slice);
-        state.offset += count;
-        state.pending += state.decoder.write(slice);
-        let newline;
-        while ((newline = state.pending.indexOf("\n")) >= 0) {
-          const line = state.pending.slice(0, newline);
-          state.pending = state.pending.slice(newline + 1);
-          if (!line.trim()) continue;
-          let event; try { event = JSON.parse(line); } catch { continue; }
-          reduceConversationEvent(state, event, entry.thread_id);
-        }
+      readLogTail(fd, state, fileSize, stat, entry.thread_id);
+      if (appended) {
+        state.hadIncrementalAppend = true;
+        state.terminalVerifiedKey = null;
+      } else {
+        state.hadIncrementalAppend = false;
+        state.terminalVerifiedKey = versionKey;
       }
-      state.prefixHash = state.hasher.copy().digest("hex");
-      state.mtimeNs = stat.mtimeNs;
-      state.ctimeNs = stat.ctimeNs;
     }
 
-    // If the file ends with a complete JSON event not yet newline-terminated, apply it to a
-    // non-mutating snapshot so the committed cursor stays clean for future appends.
-    if (state.pending.trim()) {
-      let trailing = null;
-      try { trailing = JSON.parse(state.pending); } catch {}
-      if (trailing && typeof trailing === "object" && !Array.isArray(trailing)) {
-        const snapshot = {
-          currentConversation: state.currentConversation,
-          initCount: state.initCount,
-          lastInit: state.lastInit,
-          activeCommands: new Map(state.activeCommands),
-          lastResult: state.lastResult,
-          startOffset: state.startOffset,
-        };
-        reduceConversationEvent(snapshot, trailing, entry.thread_id);
-        return snapshot;
-      }
+    let result = applyTrailingSnapshot(state, entry.thread_id);
+    // Before declaring a terminal turn state on an incrementally-tailed log, run one full rescan
+    // to guard against any undetected mid-log rewrite between the 4 KiB boundaries.
+    if (verifyTerminal && result.currentConversation === entry.thread_id && result.lastResult &&
+        state.hadIncrementalAppend && state.terminalVerifiedKey !== versionKey) {
+      state = freshLogState(stat, startOffset, entry.thread_id);
+      readLogTail(fd, state, fileSize, stat, entry.thread_id);
+      state.hadIncrementalAppend = false;
+      state.terminalVerifiedKey = versionKey;
+      currentLogs.delete(entry.log);
+      currentLogs.set(entry.log, state);
+      result = applyTrailingSnapshot(state, entry.thread_id);
     }
-    return state;
+    return result;
   } catch { return null; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
@@ -264,7 +320,7 @@ function runningCommandState(entry) {
 }
 
 function turnState(entry) {
-  const state = scanConversationState(entry);
+  const state = scanConversationState(entry, { verifyTerminal: true });
   if (!state || state.currentConversation !== entry.thread_id || !state.lastResult) return null;
   return { status: state.lastResult.status === "SUCCESS" ? "completed" : "failed", session: entry.thread_id };
 }

@@ -1858,3 +1858,77 @@ test("MONO-1119 Astra #5: agy-cli detects middle-of-log overwrite (same-size mti
   fs.appendFileSync(log, JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 10, step_type: "thought", state: "DONE" } }) + "\n");
   assert.equal(transport.runningCommandState(entry), "cid-mid:0:1:7", "middle overwrite followed by append must fail prefix hash and rescan");
 });
+
+test("MONO-1119 load guard: growing 32 MiB agy log reads at most 8 KiB verification + appended tail per tick, and verifies once before terminal state", t => {
+  const scratchBase = (() => {
+    const preferred = path.join(os.homedir(), ".mono-agent-workflow", "verify-wt");
+    try { fs.mkdirSync(preferred, { recursive: true }); return preferred; }
+    catch { return os.tmpdir(); }
+  })();
+  const dir = fs.mkdtempSync(path.join(scratchBase, "agy-32mb-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "AGY-32MB-mono-deliver-a1.jsonl");
+  const transport = workerTransport("agy-cli");
+  const entry = { issue: "AGY-32MB", transport: "agy-cli", attempt: 1, thread_id: "cid-32mb", log };
+
+  // Build a 32 MiB log outside /tmp.
+  const initLine = JSON.stringify({ event: "init", conversation_id: "cid-32mb", init: { model: "gemini-4-neon-high" } }) + "\n";
+  const fillerLine = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-32mb", step_index: 2, step_type: "thought", state: "DONE" }, pad: "p".repeat(1000) }) + "\n";
+  const fillerChunk = fillerLine.repeat(64);
+  const targetBytes = 32 * 1024 * 1024;
+  const fd = fs.openSync(log, "w");
+  try {
+    let written = fs.writeSync(fd, initLine);
+    const chunkBuf = Buffer.from(fillerChunk);
+    while (written < targetBytes) {
+      written += fs.writeSync(fd, chunkBuf);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const baseSize = fs.statSync(log).size;
+  assert.ok(baseSize >= targetBytes, `expected >= 32 MiB log, got ${baseSize}`);
+
+  // Cold scan initializes the incremental cursor.
+  assert.equal(transport.runningCommandState(entry), null);
+  assert.equal(transport.turnState(entry), null);
+
+  // Append a new active command line and measure bytes read on the append tick.
+  const appendedLine = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "cid-32mb", step_index: 99, step_type: "tool", tool_name: "run_command", state: "ACTIVE",
+      tool_info: { parameters: { CommandLine: "echo big" } },
+    },
+  }) + "\n";
+  const appendedBytes = Buffer.byteLength(appendedLine);
+  fs.appendFileSync(log, appendedLine);
+
+  const origReadSync = fs.readSync;
+  let bytesRead = 0;
+  fs.readSync = (...args) => { const n = origReadSync.apply(fs, args); bytesRead += n; return n; };
+  try {
+    assert.equal(transport.runningCommandState(entry), "cid-32mb:0:1:99");
+    assert.ok(
+      bytesRead <= 8192 + appendedBytes,
+      `append tick on 32 MiB log must read <= 8 KiB + new tail (${8192 + appendedBytes}B), read ${bytesRead}B`,
+    );
+    // Immediate unchanged turnState call reads 0 bytes.
+    bytesRead = 0;
+    assert.equal(transport.turnState(entry), null);
+    assert.equal(bytesRead, 0, `unchanged tick must read 0B, read ${bytesRead}B`);
+
+    // Terminal result triggers ONE full verification rescan before returning completed, then 0 bytes on repeat.
+    const resultLine = JSON.stringify({ event: "result", result: { conversation_id: "cid-32mb", status: "SUCCESS" } }) + "\n";
+    fs.appendFileSync(log, resultLine);
+    bytesRead = 0;
+    assert.equal(transport.turnState(entry)?.status, "completed");
+    assert.ok(bytesRead >= baseSize, `terminal transition must run one full rescan (>= ${baseSize}B), read ${bytesRead}B`);
+
+    bytesRead = 0;
+    assert.equal(transport.turnState(entry)?.status, "completed");
+    assert.equal(bytesRead, 0, `repeated terminal check on unchanged file must read 0B, read ${bytesRead}B`);
+  } finally {
+    fs.readSync = origReadSync;
+  }
+});
