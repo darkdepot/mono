@@ -36,7 +36,7 @@ import {
   verifyQaForAutoMerge,
 } from './orchestrator/auto-merge.mjs';
 import { collectOnce, collectorStart, collectorStop } from './orchestrator/collector.mjs';
-import { REVIEW_PRODUCER, digest, redactSecrets, resolveModelRoutes } from './runtime.mjs';
+import { REVIEW_PRODUCER, digest, lockTreeDead, redactSecrets, resolveModelRoutes } from './runtime.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { deliveryConfig } from './settings.mjs';
 
@@ -857,10 +857,26 @@ test('MONO-1101 step 2: single-pass risky review (no checker pass), 700 KB / 8 c
 
 test('MONO-1101 regression: live foreground collector dynamically imports auto-merge.mjs on ship report without ESM top-level-await deadlock', async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-col-tla-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const worktree = path.join(root, 'wt');
   fs.mkdirSync(worktree, { recursive: true });
   const issue = 'MONO-1109';
+  let holder = null;
+  const waitCollectorExit = async (identity, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (lockTreeDead(identity)) return true;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return lockTreeDead(identity);
+  };
+  t.after(async () => {
+    if (holder && !lockTreeDead(holder)) {
+      try { collectorStop({ root, issue, attempt: 1 }, 'SIGKILL'); } catch {}
+      try { if (!lockTreeDead(holder)) process.kill(holder.pid, 'SIGKILL'); } catch {}
+      await waitCollectorExit(holder, 15_000);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   atomicJson(path.join(root, 'workers.json'), {
     [issue]: {
       issue,
@@ -876,16 +892,14 @@ test('MONO-1101 regression: live foreground collector dynamically imports auto-m
   // Presence of a ship phase report forces the very first collectOnce() tick to dynamically import auto-merge.mjs
   // (which statically imports deploy.mjs -> retire.mjs -> collector.mjs).
   atomicJson(path.join(root, 'reports', `${issue}-phase-ship.json`), { phase: 'ship', result: 'not-green' });
-  const holder = await collectorStart({ root, issue, attempt: 1 });
-  t.after(() => {
-    try { collectorStop({ root, issue, attempt: 1 }, 'SIGKILL'); } catch {}
-  });
+  holder = await collectorStart({ root, issue, attempt: 1 });
   assert.equal(holder.ready, true);
   // Wait long enough for the first collectOnce() tick (including dynamic import of auto-merge.mjs) to finish.
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.doesNotThrow(() => process.kill(holder.pid, 0), 'collector must stay alive after importing auto-merge.mjs');
   const stop = collectorStop({ root, issue, attempt: 1 }, 'SIGTERM');
   assert.equal(stop.status, 'stopping');
+  assert.equal(await waitCollectorExit(holder, 15_000), true, 'collector must exit before temp directory cleanup');
 });
 
 test('Astra #768 blocker 1: autoMergePr refuses stale approval for SHA A after SHA B is pushed and passes --match-head-commit <approved head>', async () => {

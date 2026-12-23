@@ -833,7 +833,7 @@ test('MONO-512: without a checker a finding the reviewer marks preexisting is a 
  assert.equal(runner.calls.some(call=>call.role==='code-review-checker'),false);
  assert.deepEqual([record.findings[0].origin,record.findings[0].reviewerOrigin,record.successorKeys],['pre-existing','preexisting',[key]]);
  const outcome=roundOutcome(record,1);
- assert.deepEqual([outcome.outcome,outcome.successors.map(item=>item.line)],['clean-with-successors',['P1 input.mjs:1 Invalid input is accepted']],'listed as a non-dangerous successor, the round passes');
+ assert.deepEqual([outcome.outcome,outcome.successors.map(item=>item.line)],['clean-with-successors',['must-file P1 input.mjs:1 Invalid input is accepted']],'listed as a must-file successor, the round passes');
  const task=await runReviewRound({...f.request,risk:'standard'},responder({findings:[{...old,origin:'task'}]}));
  assert.deepEqual([task.successorKeys,roundOutcome(task,1).outcome],[[],'not-converged'],'a task P1 still blocks');
 });
@@ -2274,4 +2274,65 @@ test('MONO-1144: empty commit with refusal reason passes the round and closes pr
   assert.equal(seenContext.openFindings.length, 2);
   assert.ok(r2.findings.every(item => item.status === 'closed' && item.closed === true));
   assert.equal(roundOutcome(r2, 2, true).outcome, 'clean');
+});
+
+test('MONO-1147: repeated urgent bot remark with edited text stays open on the already-checked head when reviewer is silent', async t => {
+  const f = fixture(t);
+  const older = f.request.base;
+  const remark = (extra = {}) => ({
+    id: 'PRRT_1147',
+    source: 'bot',
+    file: 'input.mjs',
+    line: 1,
+    title: 'Negative input corrupts balance',
+    body: 'value(-1) writes negative total',
+    urgent: true,
+    head: older,
+    ...extra,
+  });
+  const r1 = await runReviewRound(
+    { ...f.request, remarks: [remark()] },
+    responder({
+      findings: [{
+        class: 'pr-remark',
+        file: 'input.mjs',
+        anchor: 'bot PRRT_1147',
+        line: 1,
+        title: 'Negative input corrupts balance',
+        trigger: 'value(-1) writes negative total',
+        evidence: 'input.mjs returns n',
+        weight: 'P1',
+        danger: true,
+      }],
+    }),
+  );
+  assert.equal(r1.outcome, 'not-converged');
+  assert.equal(r1.findings[0].danger, true);
+  assert.equal(r1.findings[0].lastCheckedHead, f.request.head);
+
+  const sameHeadEdited = await runReviewRound(
+    { ...f.request, stageRecord: r1, remarks: [remark({ body: 'value(-2) still writes negative total' })] },
+    responder({ findings: [] }),
+  );
+  assert.equal(sameHeadEdited.outcome, 'not-converged', 'already-checked dangerous remark must not close on the same head');
+  assert.equal(sameHeadEdited.findings[0].status, 'unresolved');
+
+  fs.writeFileSync(path.join(f.worktree, 'input.mjs'), 'export function value(n) { return Math.max(0, n); }\n');
+  f.git('add', 'input.mjs');
+  f.git('commit', '-qm', 'clamp negative balance');
+  const head2 = f.git('rev-parse', 'HEAD');
+
+  const raisedOnHead2 = await runReviewRound(
+    { ...f.request, head: head2, stageRecord: r1, remarks: [remark({ head: head2, body: 'value(-3) still fails on head2' })] },
+    responder({ findings: [] }),
+  );
+  assert.equal(raisedOnHead2.outcome, 'not-converged', 'remark re-raised on the new head must not close on that same head');
+  assert.equal(raisedOnHead2.findings[0].status, 'unresolved');
+
+  const closedOnHead2 = await runReviewRound(
+    { ...f.request, head: head2, stageRecord: r1, remarks: [remark({ body: 'value(-2) still writes negative total' })] },
+    responder({ findings: [] }),
+  );
+  assert.equal(closedOnHead2.outcome, 'clean', 'edited remark from an earlier head closes on a new commit when reviewer is silent');
+  assert.equal(closedOnHead2.findings[0].status, 'closed');
 });

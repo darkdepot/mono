@@ -219,6 +219,9 @@ test("review refusal and successor lines: an older dangerous defect must be file
   assert.equal(older.outcome, 'clean-with-successors');
   assert.equal(older.successors[0].line, 'must-file P2 a.mjs:3 Leftover');
   assert.equal(roundOutcome({ outcome: 'clean', findings: [reviewed({ origin: 'pre-existing' })] }, 1).successors[0].line, 'P2 a.mjs:3 Leftover');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', weight: 'P0', danger: false })] }, 1).successors[0].line, 'must-file P0 a.mjs:3 Leftover', 'MONO-1147: pre-existing P0 without danger mark must still get must-file');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', weight: 'P1', danger: false })] }, 1).successors[0].line, 'must-file P1 a.mjs:3 Leftover', 'MONO-1147: pre-existing P1 without danger mark must still get must-file');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', weight: 'P2', gateWeight: 'P1', danger: false })] }, 1).successors[0].line, 'must-file P2 a.mjs:3 Leftover', 'MONO-1147: pre-existing finding gated as P1 without danger mark gets must-file');
   const owner = reviewed({ class: 'pr-remark', source: 'owner', weight: 'P3', danger: false });
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 1).outcome, 'not-converged', 'an owner instruction blocks in round 1');
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 3).outcome, 'clean-with-successors', 'hard cap at round 3 moves leftovers to Triage');

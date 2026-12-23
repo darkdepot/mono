@@ -364,7 +364,7 @@ export function roundOutcome(record, round, strict = false) {
   const ordered = openItems(open).sort((a, b) => Number(priority(b)) - Number(priority(a)));
   return { outcome: 'clean-with-successors', successors: ordered.map(item => {
     const separate = item.members.find(isSeparateIssue);
-    const mustFile = capReached || (minorAtRoundTwo && item.members.some(finding => finding.origin !== 'pre-existing')) || Boolean(separate) || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3'));
+    const mustFile = capReached || (minorAtRoundTwo && item.members.some(finding => finding.origin !== 'pre-existing')) || Boolean(separate) || item.members.some(finding => finding.outOfContract || ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight) || (finding.danger !== false && finding.weight !== 'P3'));
     return {
       key: item.key,
       origin: item.origin,
