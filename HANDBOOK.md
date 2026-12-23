@@ -122,9 +122,11 @@ Handoff идёт дальше с одной строкой причины про
 [Проверка сессии](references/workbench.md) сверяет рабочую папку, роль,
 модель, усилие и цель записи. При несовпадении она останавливает
 затронутый запуск и подсказывает, что проверить. После первой установки откройте
-новый чат; после обычного обновления открытый чат оркестратора в Claude сам
-перечитывает свой скилл в том же чате в начале хода (для Codex и Antigravity
-перечитывание в открытой сессии не проверено). Desktop и терминал используют те же плагинные роли.
+новый чат; после обычного обновления открытый чат оркестратора в Claude в начале
+хода напрямую перечитывает `<current.packRoot>/skills/orchestrator/SKILL.md` и
+переключает `<корень>` на `current.packRoot` без повторного вызова скилла (для
+Codex и Antigravity перечитывание в открытой сессии не проверено). Desktop и
+терминал используют те же плагинные роли.
 
 В Workbench этап и его разведчик Linear используют `RetrieveEntities` (до создания
 проекта в Idea `RetrieveEntities` или `ListTeams`; при отложенной загрузке схемы
@@ -1933,10 +1935,13 @@ from a staged `git archive v<VERSION>` (skipped cleanly on machines without
 `agy -p --no-server` session, and rolls back only its own verified copy on
 failure. It compares every version cache with `git archive v<VERSION>` and
 checks that a fresh `claude -p` and `codex exec` load the new version; in Claude,
-an open orchestrator chat checks `pack-releases.mjs current` at turn start and
-re-reads `mono:orchestrator` in the same chat without opening a new one (live
-workers stay on their bound version), while in Codex and Antigravity in-session
-reload is unverified so running sessions there need a restart to load new rules.
+an open orchestrator chat checks `pack-releases.mjs current` at turn start and,
+when `current.version` differs from `<pack-root>/VERSION`, reads
+`<current.packRoot>/skills/orchestrator/SKILL.md` directly and switches its
+`<pack-root>` to `current.packRoot` instead of re-invoking the skill (which may
+return the cached old version; live workers stay on their bound version), while
+in Codex and Antigravity in-session reload is unverified so running sessions
+there need a restart to load new rules.
 Exact commands and allowed service files:
 [Plugin Updates](references/install.md#plugin-updates).
 
