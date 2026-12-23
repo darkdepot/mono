@@ -4,7 +4,7 @@ import { isMain, runtimePackRoot } from './runtime.mjs';
 import { isRussianStage } from './russian-stages.mjs';
 
 export function resolveSkillPath(root, file, named) {
-  if (named.startsWith('<корень>/') && isRussianStage(file)) return path.resolve(root, named.slice('<корень>/'.length));
+  if (named.startsWith('<корень>/')) return path.resolve(root, named.slice('<корень>/'.length));
   if (named.startsWith('<pack-root>/')) return path.resolve(root, named.slice('<pack-root>/'.length));
   const skill = /^skills\/[^/]+\//.exec(file)?.[0];
   if (skill && named.startsWith('references/') && (isRussianStage(file) || fs.existsSync(path.join(root, skill, 'references'))))

@@ -20,7 +20,7 @@
   },
   "packInstallDirs": ["~/.claude*/plugins", "~/.claude*/skills", "~/.codex/plugins", "~/.codex/skills", "~/.agents/skills"],
   "kinds": {
-    "orchestratorSkills": ["orchestrate"],
+    "orchestratorSkills": ["orchestrator", "orchestrate"],
     "reviewSkills": ["review", "code-review"],
     "claudeHeadlessEntrypoints": ["sdk-cli", "sdk-ts", "sdk-py"],
     "codexHeadlessOriginators": ["codex_exec"]

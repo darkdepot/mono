@@ -7,7 +7,7 @@ tagline: Как делят работу владелец, оркестратор
 sources:
   - README.md
   - HANDBOOK.md#roles-and-decisions
-  - skills/orchestrate/references/orchestration.md
+  - skills/orchestrator/references/orchestration.md
   - references/worker-contract.md
 ---
 

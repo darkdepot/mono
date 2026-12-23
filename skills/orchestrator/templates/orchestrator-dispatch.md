@@ -1,13 +1,13 @@
 # Шаблон задания исполнителю
 
 <!-- generator:start -->
-Генератору: заполни плейсхолдеры по `skills/orchestrate/references/dispatch.md`, не смягчая правила скилла. Передавай точные факты, пути, хэши, критерии проверки и команду `scripts/verify-pack-state.mjs identity`. Для Codex прогони `scripts/orchestrator/spawn.mjs --pins {{spawn_request}}`; для Claude `scripts/runtime.mjs --role worker-claude --worktree {{worktree}} --base {{base}}`. Копируй `modelRoutes` из базового конфига без изменений. При `--preapply` добавь блок «Предприменённые изменения» с ревизией и таблицей путей/sha256.
+Генератору: заполни плейсхолдеры по `skills/orchestrator/references/dispatch.md`, не смягчая правила скилла. Передавай точные факты, пути, хэши, критерии проверки и команду `scripts/verify-pack-state.mjs identity`. Для Codex прогони `scripts/orchestrator/spawn.mjs --pins {{spawn_request}}`; для Claude `scripts/runtime.mjs --role worker-claude --worktree {{worktree}} --base {{base}}`. Копируй `modelRoutes` из базового конфига без изменений. При `--preapply` добавь блок «Предприменённые изменения» с ревизией и таблицей путей/sha256.
 <!-- generator:end -->
 
 ## Задание
 
 - Issue: {{issue}} ({{title}})
-- Скилл доставки: mono:deliver
+- Скилл доставки: mono:delivery
 - Попытка: {{attempt}}
 - handshake: {{handshake}} (по умолчанию direct; опционально legacy wait|resume)
 - profile: {{profile}} (по умолчанию full; short: tiny/standard, critical null, afk true, openDecisions 0)

@@ -34,4 +34,4 @@ tests, incomplete coverage, new restrictions/checks, `separateIssues`, and
 `simplifications` never block. Fixed PR remarks go in `prRemarks`; open green
 CI findings drop. Record successors by priority in the report.
 After merge, the task's Linear writer files all `must-file` entries in Triage
-as one Issue per PR ([review rounds](../skills/orchestrate/references/delivery.md#круги-ревью-и-доработка)).
+as one Issue per PR ([review rounds](../skills/orchestrator/references/delivery.md#круги-ревью-и-доработка)).

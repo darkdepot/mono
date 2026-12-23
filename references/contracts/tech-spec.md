@@ -131,12 +131,12 @@ Do not write historical repair language or transcript archaeology.
 
 ## TS-025 — No workflow mechanics
 
-Keep `mono:check`, lifecycle, readiness criteria, and agent-contract
+Keep `mono:review`, lifecycle, readiness criteria, and agent-contract
 instructions out of the Linear Tech Spec body.
 
 ## TS-026 — No Delivery transition
 
-Only `mono:implement` owns Delivery Start.
+Only `mono:implementation` owns Delivery Start.
 
 ## TS-027 — No PR creation
 
@@ -176,5 +176,5 @@ instructions.
 
 ## TS-035 — Transition check
 
-Read back the Tech Spec after writing; `mono:check discovery` and `mono:check tech` are opt-in diagnostics, not mandatory gates. Handoff
+Read back the Tech Spec after writing; `mono:review discovery` and `mono:review tech` are opt-in diagnostics, not mandatory gates. Handoff
 checks `mono-tech` at entry/start; after start, repair/pre-PR drift applies.

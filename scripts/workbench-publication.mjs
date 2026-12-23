@@ -30,7 +30,7 @@ const VALID_ID_RE = /^[\w-]+$/u;
 const VALID_LABEL_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const VALID_RECEIPT_RE = /^([\w-]+)__([\w-]+)\.receipt$/u;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/u;
-const ORCHESTRATOR_ASSIGN_RE = /(?:^|[\s`«"'(])(?:\/?mono:orchestrate|веди\s+проекты|resume\s+orchestration|orchestrate)(?:$|[\s`»"').,!?])/iu;
+const ORCHESTRATOR_ASSIGN_RE = /(?:^|[\s`«"'(])(?:\/?mono:orchestrat(?:or|e)|веди\s+проекты|resume\s+orchestration|orchestrat(?:or|e))(?:$|[\s`»"').,!?])/iu;
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 
@@ -1185,7 +1185,7 @@ function stripQuotesAndCode(text) {
     .join('\n');
 }
 
-// U8: Orchestrator role is established ONLY by a Skill call to mono:orchestrate
+// U8: Orchestrator role is established ONLY by a Skill call to mono:orchestrator (or legacy mono:orchestrate)
 // or an explicit owner assignment in the first user prompt (never quotes,
 // assistant prose, or command history).
 export function inspectJournalIdentity(journalFile, expectedSessionId = null) {
@@ -1213,7 +1213,7 @@ export function inspectJournalIdentity(journalFile, expectedSessionId = null) {
       for (const part of row.message.content) {
         if (part?.type === 'tool_use' && part.name === 'Skill') {
           const skill = String(part.input?.skill ?? '').trim();
-          if (skill === 'mono:orchestrate' || skill === 'orchestrate') {
+          if (['mono:orchestrator', 'orchestrator', 'mono:orchestrate', 'orchestrate'].includes(skill)) {
             role = { inScope: true, kind: 'orchestrator', source: 'skill' };
           }
         }

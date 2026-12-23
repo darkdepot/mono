@@ -186,7 +186,7 @@ set, IS-008) are current.
 
 ## IS-027 — No Delivery transition
 
-`mono:issue` never moves the Project to Delivery. `mono:implement` owns Delivery
+`mono:issue` never moves the Project to Delivery. `mono:implementation` owns Delivery
 Start after approval to execute from the Issue.
 
 ## IS-028 — Durable instructions
@@ -223,4 +223,4 @@ Project-first instead of renewing it in place.
 
 ## IS-034 — Issue check
 
-`mono:check issue` is an opt-in diagnostic for checking Issue readiness; it is not required before finishing an Issue mutation.
+`mono:review issue` is an opt-in diagnostic for checking Issue readiness; it is not required before finishing an Issue mutation.

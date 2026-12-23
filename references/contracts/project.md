@@ -20,7 +20,7 @@ to `mono:research` when the owner starts Research in words in reply to an explic
 or the orchestrator starts it for a delegated Project defined in PC-019. An existing Project in Discovery without a Research document routes
 to `mono:research`, except a package approved strictly before `researchGate.since` (config, otherwise `RESEARCH_GATE_DEFAULT_SINCE` in
 `scripts/idea-gate.mjs`); without an approved PRD, a Project on the old path
-(`skills/check/SKILL.md`, mode `discovery`, Old path) routes to `mono:handoff` unless
+(`skills/review/SKILL.md`, mode `discovery`, Old path) routes to `mono:handoff` unless
 the owner explicitly requests Discovery, any other to `mono:discovery`. An approved PRD routes by one approval containing `design=needed|not-needed`
 and `next=design|tech-evaluation|handoff`, with the design reason below it.
 Needed always goes to Design; its approval then routes by PRD size: ordinary
@@ -138,13 +138,13 @@ path skip it. A legacy Tech Spec remains a valid input. These coexist before Del
 While the package is assembled, keep the Project in Discovery or an equivalent
 configured pre-delivery state. After the package record and execution Issues
 are written, Handoff sets Ready before the owner's start; pre-write package
-review and `mono:check handoff` are opt-in diagnostics, and Ready never
+review and `mono:review handoff` are opt-in diagnostics, and Ready never
 authorizes implementation. Record readiness in comments or check output, not
 in the Project body.
 
 ## PC-016 — Delivery state
 
-Delivery begins only after `mono:implement` verifies the Project, current PRD,
+Delivery begins only after `mono:implementation` verifies the Project, current PRD,
 the current package record (a legacy package: Tech Spec or explicit no-spec
 exception), execution Issue set, the start record bound to that Issue set and,
 by one of two paths, to the owner (a legacy package: its approval), and readiness
@@ -169,7 +169,7 @@ state mechanism.
 
 ## PC-018 — Transition check
 
-`mono:check <mode>` is an opt-in diagnostic for checking transition readiness;
+`mono:review <mode>` is an opt-in diagnostic for checking transition readiness;
 it does not mutate artifacts and is not required before finishing a Project mutation.
 
 ## PC-019 — Delegated Project

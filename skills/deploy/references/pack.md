@@ -1,31 +1,17 @@
-# Pack
+# Цель pack
 
-Ordinary pack PR: outcome «влито, ждёт выпуска»; Issue Done on merge. A registered
-attempt's pending-install record stays open and does not block retirement.
+Обычный PR пака даёт исход «влито, ждёт выпуска»; задача закрывается при слиянии. Открытая запись ожидания установки у зарегистрированной попытки не мешает снять исполнителя.
 
-Release PR: [Claude launch](../../../references/qa-claude-launch.md) or
-[`qa.mjs launch-gpt`](../../../references/qa-gpt-launch.md). When
-`releaseVerification` is active, run `scripts/pack-release.mjs` (`verify`, `publish`).
-Update via `scripts/pack-update.mjs enqueue` per `references/install.md` (background launchd; Codex deferred while ChatGPT runs).
-Pass full `packResult` after cache/fresh checks for Claude profiles and Codex.
-Mono checks Workbench profiles, private checks, Plugin Updates, tag merge -> «выкатили и проверили».
-On `waiting` (`open: true`), repeat `outcome`, do not close.
-Refusal/mismatch -> `stopped` (open); `rolled-back` -> «откатили».
+Релизный PR: `<корень>/references/qa-claude-launch.md` или `qa.mjs launch-gpt` (`<корень>/references/qa-gpt-launch.md`). При включённой `releaseVerification` прогони `scripts/pack-release.mjs` (`verify`, `publish`). Обновляй через `scripts/pack-update.mjs enqueue` по `<корень>/references/install.md` (в фоне через launchd; Codex ждёт, пока открыт ChatGPT). После проверок кэша и свежих сессий профилей Claude и Codex передай полный `packResult`. Mono сверяет профили Workbench, приватные проверки, Plugin Updates и слияние тега → «выкатили и проверили». При `waiting` (`open: true`) повторяй `outcome` и не закрывай. Отказ или расхождение → `stopped` (задача открыта); `rolled-back` → «откатили».
 
-## Release closeout
+## Закрытие выпуска
 
-If the release PR's `outcome` returns `projectUpdateAllowed: true`, run in the
-verified `v<VERSION>` checkout:
+Если `outcome` релизного PR вернул `projectUpdateAllowed: true`, выполни в проверенной копии тега `v<VERSION>`:
 
 ```bash
 node scripts/changelog-assemble.mjs --worktree . --config .agents/mono-workflow.config.json --issues <VERSION>
 ```
 
-Use the [feed rules](project-update.md) for each key in `issues` except the
-release Issue. Read every page of that feed. Match the exact Issue key in the last
-line of an update (link or chip). A match gives «уже был». Otherwise publish and
-read back an ordinary «Выкладка». Skip project completion and its title prefix.
+По правилам [апдейта проекта](project-update.md) пройди каждый ключ из `issues`, кроме самой задачи выпуска. Прочитай все страницы ленты и ищи точный ключ задачи в последней строке апдейта (ссылка или карточка). Совпало: «уже был». Иначе опубликуй и перечитай обычную «Выкладку», без закрытия проекта и его префикса.
 
-Write a new closeout comment on the release Issue on every run. List each Issue
-as «опубликован» or «уже был» with the link, or «не опубликован» with its reason.
-Record command failure there. Continue after individual failures. Keep the outcome.
+На каждый прогон пиши новый комментарий закрытия в задаче выпуска: по каждой задаче укажи «опубликован» или «уже был» со ссылкой либо «не опубликован» с причиной. Ошибку команды тоже запиши туда, после частного сбоя продолжай, исход выпуска не меняй.

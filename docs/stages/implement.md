@@ -5,7 +5,7 @@ order: 9
 summary: Исполнитель берёт одну утверждённую задачу, меняет код и отчитывается по каждому критерию готовности.
 tagline: Подтверждаем каждый критерий
 sources:
-  - skills/implement/SKILL.md
+  - skills/implementation/SKILL.md
   - README.md
   - references/lifecycle.md
 ---

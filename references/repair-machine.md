@@ -3,7 +3,7 @@
 Use this contract for targeted repair of an existing **Project-first** package.
 `mono:handoff` owns the mutation; optional `mono:review artifact` checks the proposed
 classification report-only (on request or when class is contested), and optional
-`mono:check repair` reports whether the repair effects are complete. This mode is additive: ordinary handoff creation and every
+`mono:review repair` reports whether the repair effects are complete. This mode is additive: ordinary handoff creation and every
 existing lifecycle route keep their current behavior.
 
 ## Routing boundary
@@ -114,7 +114,7 @@ this effect; it requires `mono:issue` renewal.
 
 ## Class 2 effect fixture: stale-preflight-cert
 
-Any review receipt / preflight result (or legacy `mono-preflight certificate`) issued before the repair mutation is stale. Mark it stale in repair evidence: the affected branch must rerun `mono:preflight`; an older green or ready result cannot authorize
+Any review receipt / preflight result (or legacy `mono-preflight certificate`) issued before the repair mutation is stale. Mark it stale in repair evidence: the affected branch must rerun the `mono:delivery` code-review round; an older green or ready result cannot authorize
 ship after the repair. A review receipt issued after the repair against the current
 Issue snapshot fingerprint remains eligible.
 
@@ -130,7 +130,7 @@ thread memory or an in-place verbal update is not a substitute.
 
 Class 3 cannot mutate product scope under an old approval. First stop affected workers before rollback. Then supersede the package approval and supersede the implementation-start approval, invalidate dependent Tech Spec or record version, Issue snapshots, review receipts/certificates, and [execution Issues](lifecycle.md#задачи-этапов) slicing, and move a Delivery or Ready Project back to Discovery (a package record: back to Ready while it is rebuilt). Preserve the proposed stable-ID diff as evidence, obtain owner
 re-approval of the rebuilt package, and start Delivery again only through
-`mono:implement`.
+`mono:implementation`.
 
 The order is safety-critical: stop workers -> supersede approvals -> invalidate dependants -> Delivery or Ready to Discovery (package record: Ready) -> rebuild -> optional review/check -> owner re-approval (package record: a new owner start). Never keep Delivery active, or a legacy Ready, while a class 3 repair is pending.
 

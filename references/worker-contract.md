@@ -81,7 +81,7 @@ Readiness-only: no findings/writes/repair/install; PASS/FAIL/BLOCKED per
 human-friendly-output. Return mode/meaning/boundary/unblock;
 failure: FAIL - Linear <mode> not ready.
 Delivery: Delivery Project/current PRD/Spec-record-or-exception/approved Issues/start/
-risk class (pre-write `mono:review` and `mono:check` are opt-in); docs alone fail. Issue-only pre-activation: oracle/marker/
+risk class (pre-write `mono:review` is opt-in); docs alone fail. Issue-only pre-activation: oracle/marker/
 label/fresh authenticated approval; started/terminal fails. Retry/read-back:
 configured started/nonterminal, no Project for issue-only.
 Pre-ship: diff/Issue match, passing review receipt on HEAD and current artifacts, synced

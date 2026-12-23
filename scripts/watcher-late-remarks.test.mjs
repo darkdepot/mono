@@ -772,8 +772,8 @@ test("MONO-854: config git origin discovery, manual rule removal, and no Linear 
   execFileSync("git", ["-C", productDir, "remote", "add", "origin", "https://github.com/example/product.git"]);
   assert.equal(resolveConfigGithubRepo(cfgPath), "example/product");
 
-  const deliveryDoc = fs.readFileSync(path.join(checkout, "skills", "orchestrate", "references", "delivery.md"), "utf8");
-  const orchestrateSkill = fs.readFileSync(path.join(checkout, "skills", "orchestrate", "SKILL.md"), "utf8");
+  const deliveryDoc = fs.readFileSync(path.join(checkout, "skills", "orchestrator", "references", "delivery.md"), "utf8");
+  const orchestrateSkill = fs.readFileSync(path.join(checkout, "skills", "orchestrator", "SKILL.md"), "utf8");
   const watcherSrc = fs.readFileSync(watchScript, "utf8");
   const remarksSrc = fs.readFileSync(remarksScript, "utf8");
 

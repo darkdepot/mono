@@ -1,8 +1,8 @@
-# Deploy output
+# Вывод и закрытие Deploy
 
 ## Строки владельцу
 
-Три–пять строк языком продукта, без номеров и коммитов; «От тебя» только когда без владельца нельзя, одно действие. Несколько целей: строка на каждую цель, первая строка по худшему исходу. В угловых скобках подставляется.
+Три-пять строк языком продукта, без номеров и коммитов; «От тебя» только когда без владельца нельзя, одно действие. Несколько целей: строка на каждую цель, первая строка по худшему исходу. В угловых скобках подставляется.
 
 Выкатили и проверили:
 
@@ -61,20 +61,15 @@
 От тебя: <одно действие>.
 ```
 
-## Closeout
+## Закрытие задачи
 
-Close Issue at confirmed merge; comment outcome/owner need first, each check,
-unverified reason/checker/date, rollback/repair, project update, then
-`>>> **Для агента**`, a `text` fence with version ID/address, `>>>`; human part
-through `scripts/prose-check.mjs` before assembly, one fix; read back.
-QA `blocked`: no merge; comment `lists`, `holding` first. Merge
-`tester`/`sizeLine`: add line. Outcome
-`qa.lists`: comment all five (`passed`, `holding`, `polish`, `standGap`, `separate`); `standGap` adds «Влито с пометкой: <что>».
-Ungated polish without code changes closes via `qa.mjs close-polish` on current `main` SHA.
-Original rolled-back Issue stays closed and links repair; update awaits delivery.
+- Закрывай задачу после подтверждённого слияния. В комментарии сначала итог и нужно ли что-то от владельца, затем каждая проверка, причина/проверяющий/дата для непроверенного, откат или починка, статус апдейта проекта; внизу блок `>>> **Для агента**` с забором `text` (ID версии и адрес) и строкой `>>>`. Человеческую часть прогони один раз через `scripts/prose-check.mjs`, поправь и перечитай запись обратно.
+- QA `blocked`: слияния нет; в комментарии списки `lists`, начиная с `holding`.
+- Если слияние вернуло `tester` или `sizeLine`, добавь их строкой. Из `outcome` по `qa.lists` перечисли все пять списков (`passed`, `holding`, `polish`, `standGap`, `separate`); при `standGap` добавь «Влито с пометкой: <что>».
+- Доводку без правок кода закрывай командой `qa.mjs close-polish` на текущем SHA ветки `main`.
+- Исходная откаченная задача остаётся закрытой со ссылкой на задачу починки; апдейт проекта ждёт выкладки.
+- Если домен красный, а свой URL сборки зелёный, строку «Проверил на проде» не пиши. Если нет браузера со входом Vercel, в сообщении «Стоп до утра» замени только строку `Сделал:`:
 
-Domain red/own URL green: no «Проверил» line. No signed-in browser: Stop
-replaces ONLY its Сделал line:
 ```text
 Сделал: не откатывал, проверить <прошлую сборку | сборку починки> без браузера со входом Vercel не смог; прод сейчас <на какой версии>.
 От тебя: дай браузер со входом Vercel.

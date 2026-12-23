@@ -24,7 +24,7 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 ## Source Of Truth
 
 - **Linear** holds Projects, PRDs, Tech Specs, Issues, approvals; **GitHub** holds branches, PRs, reviews, CI, merge history.
-- **Language:** `scripts/russian-stages.mjs`, `references/owner-dialog.md`, Linear artifacts/templates/examples are Russian; other skills and machine tokens are English.
+- **Language:** All pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`, Linear artifacts/templates/examples are Russian; shared references and machine tokens stay English until translated.
 - **Product repos** carry only `.agents/mono-workflow.config.json`; install via GitHub marketplace ([Installation](references/install.md)).
 
 ## Change Discipline

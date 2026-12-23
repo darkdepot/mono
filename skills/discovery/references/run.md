@@ -5,7 +5,7 @@
 
 ## Старый путь
 
-Одобренный пакет прежнего Handoff (`mono:check discovery`, Old path), явной просьбы
+Одобренный пакет прежнего Handoff (`mono:review discovery`, Old path), явной просьбы
 о Discovery нет: ничего не пиши, дальше `mono:handoff`. Есть `mono-prd: approved`:
 вход всегда.
 

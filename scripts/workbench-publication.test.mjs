@@ -711,3 +711,30 @@ test('Transitioning chat refusals never advise opening a new chat (T2 item 10), 
   // NOT_INSTALLED retains "откройте новый чат" because Mono is not installed yet (adoption cannot help).
   assert.match(NOT_INSTALLED, /откройте новый чат/u);
 });
+
+test('MONO-1133: inspectJournalIdentity recognizes both new mono:orchestrator and 0.81.0 mono:orchestrate sessions', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wb-081-'));
+  try {
+    for (const [label, skill] of [['0.81.0 mono:orchestrate', 'mono:orchestrate'], ['0.81.0 bare orchestrate', 'orchestrate'], ['new mono:orchestrator', 'mono:orchestrator'], ['new bare orchestrator', 'orchestrator']]) {
+      const file = path.join(dir, `${label.replace(/[^a-z0-9]+/gi, '-')}.jsonl`);
+      const row = {
+        sessionId: 'sess-1',
+        timestamp: '2026-12-23T12:00:00.000Z',
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', name: 'Skill', input: { skill } }] },
+      };
+      fs.writeFileSync(file, `${JSON.stringify(row)}\n`);
+      const parsed = inspectJournalIdentity(file, 'sess-1');
+      assert.equal(parsed.readable, true, label);
+      assert.deepEqual(parsed.role, { inScope: true, kind: 'orchestrator', source: 'skill' }, label);
+    }
+    const promptFile = path.join(dir, 'prompt-081.jsonl');
+    fs.writeFileSync(promptFile, `${JSON.stringify({ sessionId: 'sess-2', timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: '/mono:orchestrate' } })}\n`);
+    assert.deepEqual(inspectJournalIdentity(promptFile, 'sess-2').role, { inScope: true, kind: 'orchestrator', source: 'first-prompt' });
+    const promptNew = path.join(dir, 'prompt-new.jsonl');
+    fs.writeFileSync(promptNew, `${JSON.stringify({ sessionId: 'sess-3', timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: '/mono:orchestrator' } })}\n`);
+    assert.deepEqual(inspectJournalIdentity(promptNew, 'sess-3').role, { inScope: true, kind: 'orchestrator', source: 'first-prompt' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

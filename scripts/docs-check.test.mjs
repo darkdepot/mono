@@ -255,7 +255,7 @@ test("ordinary prose is not mistaken for emphasis, HTML or a broken table", () =
     "",
     "| Скилл | Что делает |",
     "| :--- | ---: |",
-    "| [`mono:check`](../skills/check/SKILL.md) | Пишет `a | b` и \\| в ячейке. |",
+    "| [`mono:review`](../skills/review/SKILL.md) | Пишет `a | b` и \\| в ячейке. |",
   ].join("\n");
   assert.deepEqual(markupErrors("docs/sample.md", body), []);
 });

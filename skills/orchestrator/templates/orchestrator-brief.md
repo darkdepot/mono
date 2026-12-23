@@ -1,6 +1,6 @@
 # Шаблоны оркестратора: бриф и статус
 
-Формы сообщений владельцу для `mono:orchestrate` на языке конфига (`languages.linear`, по умолчанию русский) в словах продукта (`<корень>/references/human-friendly-output.md`).
+Формы сообщений владельцу для `mono:orchestrator` на языке конфига (`languages.linear`, по умолчанию русский) в словах продукта (`<корень>/references/human-friendly-output.md`).
 
 ## Бриф решения
 

@@ -426,9 +426,9 @@ test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-i
   const packRoot = path.resolve(import.meta.dirname, '..');
   const read = rel => fs.readFileSync(path.join(packRoot, rel), 'utf8');
   // Single-context short package path, opt-in Second Voice/Review/Check, owner explicit stop kept.
-  assert.match(read('skills/orchestrate/SKILL.md'), /короткий пакет прямо в этой сессии/i);
-  assert.match(read('skills/orchestrate/SKILL.md'), /явный стоп владельца/i);
-  assert.match(read('skills/orchestrate/references/stages.md'), /Короткий пакет в одном контексте/);
+  assert.match(read('skills/orchestrator/SKILL.md'), /короткий пакет прямо в этой сессии/i);
+  assert.match(read('skills/orchestrator/SKILL.md'), /явный стоп владельца/i);
+  assert.match(read('skills/orchestrator/references/stages.md'), /Короткий пакет в одном контексте/);
   assert.match(read('references/second-voice.md'), /opt-in/i);
   assert.match(read('skills/handoff/references/review.md'), /добровольн/i);
   assert.match(read('skills/handoff/references/review.md'), /second-voice\.md/);

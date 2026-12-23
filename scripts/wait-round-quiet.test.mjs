@@ -489,8 +489,8 @@ test("MONO-1085 / MONO-888: draft-exit check (checkReadyChecks) evaluates latest
 
 test("MONO-888: worker contract, deliver skill, dispatch template, HANDBOOK and UPGRADING align on quiet wait for all 3 transports", () => {
   const contract = fs.readFileSync(path.join(repoRoot, "references/worker-contract.md"), "utf8");
-  const deliver = fs.readFileSync(path.join(repoRoot, "skills/deliver/SKILL.md"), "utf8");
-  const dispatch = fs.readFileSync(path.join(repoRoot, "skills/orchestrate/templates/orchestrator-dispatch.md"), "utf8");
+  const deliver = fs.readFileSync(path.join(repoRoot, "skills/delivery/SKILL.md"), "utf8");
+  const dispatch = fs.readFileSync(path.join(repoRoot, "skills/orchestrator/templates/orchestrator-dispatch.md"), "utf8");
   const handbook = fs.readFileSync(path.join(repoRoot, "HANDBOOK.md"), "utf8");
   const upgrading = fs.readFileSync(path.join(repoRoot, "UPGRADING.md"), "utf8");
 

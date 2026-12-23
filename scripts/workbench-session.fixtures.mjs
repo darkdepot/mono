@@ -43,7 +43,7 @@ const releaseDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wb-pac
 after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
 const pack = path.join(releaseDir, 'claude');
 const depot = path.join(releaseDir, 'claude-depot');
-for (const name of ['scripts', 'agents', 'templates', 'skills/orchestrate/templates', 'VERSION', 'references/qa-recipes.md']) {
+for (const name of ['scripts', 'agents', 'templates', 'skills/orchestrator/templates', 'VERSION', 'references/qa-recipes.md']) {
   fs.cpSync(path.resolve(import.meta.dirname, '..', name), path.join(pack, name), { recursive: true,
     filter: file => !['fixtures', 'test-fixtures'].includes(path.basename(file)) && !file.endsWith('.test.mjs') });
 }

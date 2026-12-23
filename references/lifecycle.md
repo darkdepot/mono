@@ -2,9 +2,9 @@
 
 ## Order And Statuses
 
-For a clear idea, one orchestrator session may prepare a short task package directly (short decision plus execution Issues with goal, dependencies, expected outcome and criteria) without running separate Idea → Research → Discovery → Tech → Handoff stages or mandatory separate `mono:review` / `mono:check` before start. Open dedicated stage skills only when a real gap in facts, product choice, UI mockup or complex architecture exists. Delivery runs Implement → Preflight → Ship → QA (when configured) → Deploy.
+For a clear idea, one orchestrator session may prepare a short task package directly (short decision plus execution Issues with goal, dependencies, expected outcome and criteria) without running separate Idea → Research → Discovery → Tech → Handoff stages or mandatory separate `mono:review` before start. Open dedicated stage skills only when a real gap in facts, product choice, UI mockup or complex architecture exists. Delivery runs Implementation → review round (inside `mono:delivery`) → Ship → QA (when configured) → Deploy.
 
-Project statuses: `Idea` until work/discovery starts; `Ready` once the package/Issues are ready (a workspace without `Ready` keeps `Discovery`); `mono:implement` moves it to `Delivery`; `mono:deploy` completes it after the last shipment. Close sets `Canceled`; defer keeps the status. Ordinary Projects and «веди до Handoff» need owner start (`by=owner`); delegated Projects allow orchestrator start (`by=orchestrator`) with a reason (Second Voice countercheck is opt-in). The owner's explicit stop always holds. Stage sessions and the orchestrator follow `references/owner-dialog.md` and `skills/orchestrate/references/stages.md`.
+Project statuses: `Idea` until work/discovery starts; `Ready` once the package/Issues are ready (a workspace without `Ready` keeps `Discovery`); `mono:implementation` moves it to `Delivery`; `mono:deploy` completes it after the last shipment. Close sets `Canceled`; defer keeps the status. Ordinary Projects and «веди до Handoff» need owner start (`by=owner`); delegated Projects allow orchestrator start (`by=orchestrator`) with a reason (Second Voice countercheck is opt-in). The owner's explicit stop always holds. Stage sessions and the orchestrator follow `references/owner-dialog.md` and `skills/orchestrator/references/stages.md`.
 
 ## Initiative
 
@@ -30,14 +30,14 @@ body/Brief exception is in PC-005/PC-013; stage writing and recovery live in
 
 `mono:idea` (`skills/idea/SKILL.md`): turns a raw idea into an Idea Project with an
 owner-approved, read-back `mono-idea` record and Brief, or routes one-PR
-projectless work to `mono:issue`. Optional check: `mono:check idea`.
+projectless work to `mono:issue`. Optional check: `mono:review idea`.
 
 ## Research
 
 `mono:research` (`skills/research/SKILL.md`): after an authorized start, moves the
 Project to Discovery and writes one «Исследование» document. Next:
 `mono:discovery`, or `mono:handoff` for a Project on the old path
-(`skills/check/SKILL.md`, mode `discovery`).
+(`skills/review/SKILL.md`, mode `discovery`).
 
 ## Discovery
 
@@ -45,17 +45,17 @@ Project to Discovery and writes one «Исследование» document. Next:
 and writes the PRD with one `mono-prd: approved` record that decides `design=`
 and the route, or closes/defers the Project. The old path is decided by records, never
 dates; product `discoveryGate.since` no longer changes routing. Optional diagnostic:
-`skills/check/SKILL.md`, mode `discovery`.
+`skills/review/SKILL.md`, mode `discovery`.
 
 ## Design
 
 `mono:design` (`skills/design/SKILL.md`): mockups for a PRD with
 `design=needed next=design`, then one `mono-design: approved` record routing
-ordinary/large work to Tech Evaluation and tiny work to Handoff. Optional check: `mono:check design`.
+ordinary/large work to Tech Evaluation and tiny work to Handoff. Optional check: `mono:review design`.
 
 ### Record chain
 
-When checking chain integrity on request or doubt (including opt-in `mono:check` modes
+When checking chain integrity on request or doubt (including opt-in `mono:review` readiness modes
 `discovery`, `tech`, `handoff` and `delivery`), save raw Project and
 complete comment responses with `offset` pagination and run:
 `node <pack-root>/scripts/idea-gate.mjs route --mode fresh --dump <dir> --config <path>`.
@@ -84,7 +84,7 @@ consent rules live in `references/brief.md`.
 
 ## Tech Evaluation
 
-`mono:tech-evaluation` (`skills/tech-evaluation/SKILL.md`): when complex/risky architecture needs an explicit choice (`next=tech-evaluation` or owner request), chooses one technical solution, gets the page approved and writes the Tech Spec and its `mono-tech: approved` record (`mono-tech-page`). Optional check: `mono:check tech`.
+`mono:tech-evaluation` (`skills/tech-evaluation/SKILL.md`): when complex/risky architecture needs an explicit choice (`next=tech-evaluation` or owner request), chooses one technical solution, gets the page approved and writes the Tech Spec and its `mono-tech: approved` record (`mono-tech-page`). Optional check: `mono:review tech`.
 
 ## Задачи этапов
 
@@ -127,7 +127,7 @@ summary for the start. It writes no PRD or Tech Spec, changes no code and never 
 the Project to Delivery. A legacy package (approved by the earlier Handoff, no
 package record) keeps its Tech Spec, approval and repair rules.
 
-Optional diagnostics: `mono:review handoff` and `mono:check handoff` on request only.
+Optional diagnostics: `mono:review handoff` on request only.
 
 ## Artifact Repair
 
@@ -159,7 +159,7 @@ Forbidden:
 - Letting a stale-contract worker continue or shipping on a pre-repair
   review receipt.
 
-Optional diagnostics: `mono:review artifact` and `mono:check repair` on request or when class is contested.
+Optional diagnostics: `mono:review artifact` and `mono:review repair` on request or when class is contested.
 
 ## Issue
 
@@ -184,20 +184,20 @@ Forbidden:
 - Bare document URLs without their exact titles (`references/linear-links.md`).
 - Code changes before the Issue is sufficient for another agent.
 
-Optional diagnostic: `mono:check issue` on request only.
+Optional diagnostic: `mono:review issue` on request only.
 
 ## Delivery
 
-`mono:implement` (`skills/implement/SKILL.md`) starts Delivery from approved
+`mono:implementation` (`skills/implementation/SKILL.md`) starts Delivery from approved
 execution Issue(s) after the authorized start per PC-016/019 (legacy: package
 approval) covers the current Issue set. Start from Ready; Discovery is accepted for a
 legacy Project or a workspace without Ready, with package checks passed. It moves the
 Project to Delivery and never creates PRs, runs pre-ship review/check, deploys or
-closes out. The code review round (`mono:code-review` roles) runs inside Preflight;
+closes out. The code review round (`scripts/code-review.mjs` roles) runs inside `mono:delivery`;
 independent QA (`mono:qa`) starts in parallel with review from the confirmed code
 report by default (`qa.earlyStart`, opt out with `false`), and merge waits for both.
 
-Optional diagnostic: `mono:check delivery` on request only.
+Optional diagnostic: `mono:review delivery` on request only.
 
 ## Preflight
 
@@ -213,7 +213,7 @@ Required:
 - Commit state reported, with commits created only when safe and configured.
 - Passing review receipt and preflight status reported (`ready`, `blocked`, `drift-candidate`, or `needs-human`; no manual Linear certificate).
 
-In orchestrated delivery (`mono:deliver`), the code review round (`gate.mjs preflight`) is mandatory before `mono:ship` and auto-merge to produce a passing review receipt for `HEAD`; standalone `gate.mjs ship` accepts optional `preflight` in the JSON request without a manual Linear certificate.
+In orchestrated delivery (`mono:delivery`), the code review round (`gate.mjs preflight`) is mandatory before `mono:ship` and auto-merge to produce a passing review receipt for `HEAD`; standalone `gate.mjs ship` accepts optional `preflight` in the JSON request without a manual Linear certificate.
 
 ## Ship
 
@@ -228,7 +228,7 @@ Rules, outcomes and owner lines live in [skills/deploy/SKILL.md](../skills/deplo
 
 ## Orchestration
 
-Optional mode: `mono:orchestrate` runs one control-plane session per
+Optional mode: `mono:orchestrator` runs one control-plane session per
 product, prepares short task packages directly for clear ideas (opening stage
 skills only on real gaps), and sequences delivery through delegated workers.
 
@@ -238,7 +238,7 @@ Required:
   statuses. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …», and confirms QA publications (each tester publishes its own saved report, certificate and main recording; the orchestrator reads back and runs `confirm-publication`).
   When optional pre-delivery stage agents run, they write and read back their own records.
 - Honor the owner's explicit stop at any point. Unclear scope/Idea, new taste rules and first-product exemplars stay with the owner. Delegated Projects allow autonomous decisions and work start with a reason; ordinary Projects and «веди до Handoff» leave work start with the owner (`by=owner`).
-- Second Voice / countercheck, `mono:review` and `mono:check` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; after round 2 the stage lead decides and records reason/disagreement); record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
+- Second Voice / countercheck and `mono:review` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; after round 2 the stage lead decides and records reason/disagreement); record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
 - In Workbench never store chats or link conversation files.
 - Deploy approval follows configured policy.
 
@@ -246,9 +246,9 @@ Forbidden:
 
 - The orchestrator performing implement/preflight/ship feature-code work itself.
 - Workers orchestrating: spawning sub-workers or managing other sessions.
-- Moving delivery stage ownership: Delivery Start stays with `mono:implement`, PR
+- Moving delivery stage ownership: Delivery Start stays with `mono:implementation`, PR
   lifecycle with `mono:ship`, merge/deploy and closeout with `mono:deploy`.
 
 ## One Delivery Context
 
-For orchestrated work dispatch mono:deliver once. Its code, preflight and ship phases retain the owners and order above. Each phase publishes its capsule; the worker writes its Linear records and advances only after reading them back, and a review round request waits for its result with `wait-round`. In-phase barriers preserve drift-before-ready, ready-before-review and In-Review-after-ready ordering. Recover the same phase after interruption; final status is green or parked with a dictionary reason, read back from Linear in the same orchestrator turn.
+For orchestrated work dispatch `mono:delivery` once. Its code, preflight and ship phases retain the owners and order above. Each phase publishes its capsule; the worker writes its Linear records and advances only after reading them back, and a review round request waits for its result with `wait-round`. In-phase barriers preserve drift-before-ready, ready-before-review and In-Review-after-ready ordering. Recover the same phase after interruption; final status is green or parked with a dictionary reason, read back from Linear in the same orchestrator turn.

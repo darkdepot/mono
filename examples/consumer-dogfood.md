@@ -25,8 +25,8 @@ Dogfood order:
 6. Use `mono:handoff` before implementation.
 7. Use `mono:review` as a risk-based gate before Issue creation or pre-ship when required.
 8. Create approved execution Issue(s) through handoff.
-9. Use `mono:implement` to start Delivery and implement from the approved Issue(s).
-10. Use `mono:preflight` to prepare the local branch and produce a certificate.
+9. Use `mono:implementation` to start Delivery and implement from the approved Issue(s).
+10. Inside `mono:delivery`, run local verification, commit, and pass the mandatory review round before `mono:ship`.
 11. Use `mono:ship` for pre-ship review/check, PR creation, repo docs, review loop, and green certificate.
 12. Use `mono:deploy` for guarded merge, version proof, checks, rollback and truthful closeout.
 13. Keep Project, PRD, Tech Spec, and Issue current in Linear.
@@ -44,7 +44,7 @@ Expected behavior:
 1. `mono:idea` sends read-only Linear and code scouts in parallel, then recaps the facts.
 2. It asks at most three meaning questions, one at a time through the host choice tool, recommendation first with a reason. A route question is outside the limit. Codex without a choice tool asks one short text question and ends the turn.
 3. It shows What / Why / Target outcome / prioritized Unknowns with the «Утвердить» / «Ещё обсудить» window and waits for the owner to press «Утвердить». Chat words never approve; a correction changes the affected part and needs a new approval; prior answers and the question count remain.
-4. Recording and recovery follow only `skills/idea/references/record.md`. `verify` must return «Готово»; the Project stays in Idea, status is read back and `mono:check idea` passes. A returned Project retains its later-stage status and package.
+4. Recording and recovery follow only `skills/idea/references/record.md`. `verify` must return «Готово»; the Project stays in Idea, status is read back and `mono:review idea` passes. A returned Project retains its later-stage status and package.
 5. A separate final message names the Project, link, status Idea and team, then a «Начать исследование» / «Ещё обсудить» window shows the research plan. Research starts only on the owner's start and moves the Project to Discovery; Idea creates no Research document, PRD, Tech Spec, Issue, plan, ExecPlan or code.
 6. Under orchestration, the orchestrator runs Idea and answers its questions itself with reasons, showing «Ответил сам:» with the description. It does not relay those questions or approve for the owner; the owner presses «Утвердить» in the same window and starts Research by button or words; the Idea final message always comes first. Idea approval and the later work start are separate.
 
@@ -58,11 +58,11 @@ Expected behavior:
 
 1. `mono:discovery` reads Idea and Research, presents real solutions and obtains a choice.
 2. It writes the chosen PRD in Linear and records yes on the shown version.
-3. `mono:handoff` calls `mono:check discovery` on entry and reads that PRD without edits.
+3. `mono:handoff` calls `mono:review discovery` on entry and reads that PRD without edits.
 4. Handoff reconciles the approved inputs, looks at the code once, drafts the package record and execution-Issue slicing (one Issue by default), and has both reviewed before the first durable write.
 5. A finding needing a PRD change gets the owner's answer, then Discovery changes the PRD with renewed approval in the same touch.
-6. Handoff writes the package record (naming PRD yes and Discovery's selected Research) and the Issues; PASS `mono:check handoff` permits Ready (Discovery fallback if absent).
-7. The owner presses «Начать работу» or says «начинаем»; the start record then routes to `mono:implement`; only it starts Delivery.
+6. Handoff writes the package record (naming PRD yes and Discovery's selected Research) and the Issues; PASS `mono:review handoff` permits Ready (Discovery fallback if absent).
+7. The owner presses «Начать работу» or says «начинаем»; the start record then routes to `mono:implementation`; only it starts Delivery.
 
 ## Correct Project Body Shape
 
@@ -107,9 +107,9 @@ Expected behavior:
 2. The approved PRD is already in Linear, read-only; Handoff drafts the package record with shared `U` decisions and execution-Issue slicing before writing them.
 3. `mono:review handoff` reports `needs-fixes` if actors, flows, requirement trace, validation, or rollout are weak.
 4. Handoff fixes its draft; PRD findings get the owner's answer, then Discovery changes the PRD with renewed approval.
-5. Handoff writes the reviewed package record and Issues, runs `mono:check handoff` and `mono:check issue`, sets Ready and shows the summary; the deep or risky record carries at least one shared `U` decision.
+5. Handoff writes the reviewed package record and Issues, runs `mono:review handoff` and `mono:review issue`, sets Ready and shows the summary; the deep or risky record carries at least one shared `U` decision.
 6. The owner's «Начать работу» or «начинаем» is recorded as a Linear comment `by=owner` before implementation can start.
-7. `mono:implement` verifies that start record, moves the Project to Delivery after prerequisites are explicit, then runs or reports `mono:check delivery`.
+7. `mono:implementation` verifies that start record, moves the Project to Delivery after prerequisites are explicit, then runs or reports `mono:review delivery`.
 
 ### Correct Implement To Preflight To Ship
 
@@ -121,11 +121,11 @@ Implement the approved Issue from the current Linear package.
 
 Expected behavior:
 
-1. `mono:implement` fetches fresh Linear Project, PRD, Tech Spec, Issue, approval, review, and check state.
+1. `mono:implementation` fetches fresh Linear Project, PRD, Tech Spec, Issue, approval, review, and check state.
 2. It starts from approved Issue(s), not raw discovery artifacts or local review plans.
 3. It chooses proof before editing, implements only the approved one-PR slice, and reports every acceptance criterion with done/confirmed, unverified or broken evidence. Only complete work without known breakage exits as `implemented-needs-preflight`; screen tasks explicitly report «экран в браузере не проверен».
-4. `mono:preflight` inspects branch/worktree/diff, classifies risk, runs targeted verification, commits, passes the collection's review round and verification, and emits a preflight certificate.
-5. `mono:ship` consumes the preflight certificate, owns formal `mono:review pre-ship`, owns `mono:check pre-ship`, delegates PR creation to the configured Ship workflow, runs repo docs before final green when configured, stabilizes review/CI, and emits a `mono-ship green certificate`.
+4. Inside `mono:delivery`, the pre-PR review phase inspects branch/worktree/diff, classifies risk, runs targeted verification, commits, passes the collection's review round and verification, and receives a clean receipt.
+5. `mono:ship` consumes the clean receipt, owns formal `mono:review pre-ship`, delegates PR creation to the configured Ship workflow, runs repo docs before final green when configured, stabilizes review/CI, and emits a green Ship report.
 6. `mono:deploy` consumes the green certificate, verifies the current PR head SHA still matches, uses its deploy targets, proves the delivered version, checks production and records truthful closeout.
 
 ### Correct Tiny Advisory Review
@@ -141,7 +141,7 @@ Expected behavior:
 1. Scope is classified as `tiny`.
 2. PRD-lite or no-spec exception is allowed only with the reason recorded.
 3. `mono:review` is advisory and may be skipped.
-4. `mono:check` can pass only when the advisory review-gate record is present in Project or Issue context.
+4. `mono:review` readiness mode can pass only when the advisory review-gate record is present in Project or Issue context.
 
 ### Anti-Example: Required Review Skipped
 
@@ -154,7 +154,7 @@ FAIL:
 Why this fails:
 
 - Standard, deep, risky, or materially rewritten packages require the review gate.
-- `mono:check handoff` should report FAIL.
+- `mono:review handoff` should report FAIL.
 
 ### Anti-Example: Review Mutates Linear
 
@@ -185,7 +185,7 @@ Why this fails:
 
 - Project repos should not contain workflow skill bodies, discovery wrappers, workflow lockfiles, local checkers, or updater CI.
 - The local skill pack is updated from the upstream repo, while project repos keep only `.agents/mono-workflow.config.json`.
-- `mono:check project-config` should report this install as FAIL.
+- `mono:review project-config` should report this install as FAIL.
 
 ## Anti-Example: Direct Discovery Plan Approval
 
@@ -214,20 +214,20 @@ Why this fails:
 
 - PRD and Tech Spec belong to Discovery or Handoff.
 - Delivery requires approved execution Issue(s) and explicit implementation-start approval.
-- Delivery Start belongs to `mono:implement`.
-- `mono:check delivery` must report FAIL.
+- Delivery Start belongs to `mono:implementation`.
+- `mono:review delivery` must report FAIL.
 
 ## Anti-Example: Preflight Owns Ship
 
 FAIL:
 
-1. `mono:preflight` sees local tests pass.
-2. It claims `mono:review pre-ship` and `mono:check pre-ship` passed.
+1. The local review round inside `mono:delivery` sees local tests pass.
+2. It claims `mono:review pre-ship` passed.
 3. It creates or lands the final PR without `mono:ship`.
 
 Why this fails:
 
-- `mono:preflight` owns local branch readiness only.
+- The local review round owns local branch readiness only.
 - Formal pre-ship review/check and PR lifecycle remain in `mono:ship`.
 - Local tests do not imply PR review, CI, deploy, production smoke, or Linear closeout.
 
@@ -250,7 +250,7 @@ Why this fails:
 FAIL:
 
 1. Project body includes sections such as `Принципы workflow`, `Lifecycle`, `Документы`, `План задач`, or `Текущий статус`.
-2. Tech Spec includes sections such as `Skill contracts` or `mono:check design`.
+2. Tech Spec includes sections such as `Skill contracts` or `mono:review design`.
 
 Why this fails:
 
@@ -273,4 +273,4 @@ Why this fails:
 
 - `mono:idea` did not complete its mandatory Project creation/update.
 - Idea intake crossed into planning and delivery.
-- `mono:check idea` must report FAIL.
+- `mono:review idea` must report FAIL.

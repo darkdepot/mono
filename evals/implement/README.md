@@ -2,7 +2,7 @@
 
 Маршрут: три положительных и четыре близких отрицательных запроса по образцу
 `evals/handoff`. В `<case>/prompt.md` тег implement, грейдер tool_used на Skill
-с input_match implement/mono:implement; у отрицательных min:0/max:0. Проверяется
+с input_match implementation/mono:implementationation; у отрицательных min:0/max:0. Проверяется
 только выбор этапа. Общий набор при выпуске запускает оркестратор:
 
 ```bash

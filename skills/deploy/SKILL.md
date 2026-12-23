@@ -1,27 +1,35 @@
 ---
 name: deploy
-description: Use after green mono:ship, or when asked «выкати» / «выпусти», to merge, prove delivery, check production, roll back and close out.
+description: >-
+  Вливает зелёный PR, подтверждает выход версии у пользователей, проверяет прод, откатывает при сбое и закрывает задачу в Linear. Запускается в сессии владельца или оркестратора после зелёного mono:ship либо по запросу «выкати» или «выпусти».
 ---
 
-# Mono Deploy
+# mono:deploy
 
-Run in the product's owner or orchestrator session (never in a delivery worker). Session owns Linear writes; scripts decide from facts.
-Hard lines: no messages to people, live sends, production data writes, or new bypass secrets.
+Слияние зелёного PR, доказательство выхода версии, проверка прода, откат при сбое и закрытие задачи. Запускается только в сессии владельца или оркестратора (никогда в исполнителе доставки). Пути: `references/...` рядом, `<корень>` = `../..`.
 
-Read first:
+Прочитай сразу:
+- `references/output.md`: точные строки владельцу и закрытие задачи.
+- `references/project-update.md`: когда и как публиковать апдейт проекта.
 
-Read now:
-- `references/output.md` — exact owner lines and Issue closeout.
-- `references/project-update.md` — when delivery earns a project update.
+Прочитай, когда:
+- `references/web.md`: затронута цель `vercel`.
+- `references/local.md`: затронута цель `local`.
+- `references/pack.md`: цель `pack` или выпуск пака.
 
-Read when:
-- `references/web.md` — affected vercel target.
-- `references/local.md` — affected local target.
-- `references/pack.md` — pack target or release.
+## Вход и границы
 
-## Run
+- Сессия отвечает за записи в Linear; решения по фактам принимают скрипты.
+- Жёсткие запреты: не писать людям, не делать боевых отправок, не писать в данные прода и не заводить обходные секреты.
+- Блок `deploy` в конфиге продукта пишет и правит только сессия этого продукта после «да» владельца; Mono лишь читает чужие блоки (для делегированного пакета годятся его утверждение и причина). Старые `workflows.deploy` и `deployApproval` игнорируются. Без блока `deploy` действуют те же ворота слияния, закрытие идёт без проверки прода; сломанный блок даёт отказ.
 
-1. Verify green Ship for current `head` (changed `head` -> `mono:ship`). Before issue-only merge, reread live Issue/marker/label and verify whole-body fingerprint against approval (../../references/issue-only-lane.md); changed or revoked stops. Each product session writes or edits its deploy config block only with the owner's yes; Mono only reads others' blocks and may use delegated package approval/reason. Ignore legacy workflows.deploy / deployApproval. No deploy block: same merge gates, close unverified; invalid block refuses.
-2. Put request JSON outside checkout (`root`, `config`, `worktree`, `repo`, `issue`, `head`, `pr` or `prReport` from green Ship (legacy: full `certificate`), `workerAttempt` when in `attempts.json`) and run `node <pack-root>/scripts/deploy.mjs merge --request <file>` (`waiting-validation`: repeat). At night set `afk: true` (destructive migration or stale browser session waits without outcome).
-3. Follow affected target refs with the same request + target index (`prove`, `local`, `check`, `rollback`, `return`, `outcome`); inspect returned JSON (ack != proof). If affected is `none`, observed version must match merge/tagged release, else «не проверено: <reason>».
-4. Run `outcome` (worst-first), close out per output.md (`close-polish` for ungated polish), create/read back followups (`Прод на откате` for repair, `Не проверено` for unverified close; max one repair while rolled back, bind `repairIssue` via `rollback`). Retire worker after closeout; show exact owner lines.
+## Порядок работы
+
+1. Сверь зелёный `mono:ship` на текущем `head` (если `head` сменился, нужен новый `mono:ship`). Перед слиянием issue-only перечитай живую задачу, маркер, метку и сверь отпечаток всего тела с утверждением (`<корень>/references/issue-only-lane.md`); правка или отзыв останавливают слияние.
+2. Положи JSON запроса вне рабочей копии (`root`, `config`, `worktree`, `repo`, `issue`, `head`, `pr` или `prReport` от зелёного Ship, по-старому полный `certificate`, и `workerAttempt`, если попытка есть в `attempts.json`) и запусти `node <корень>/scripts/deploy.mjs merge --request <файл>` (при `waiting-validation` повтори). Ночью ставь `afk: true` (опасная миграция или устаревшая сессия браузера ждут без исхода).
+3. Для каждой затронутой цели пройди её справку тем же запросом с индексом цели (`prove`, `local`, `check`, `rollback`, `return`, `outcome`) и читай возвращённый JSON (подтверждение команды не доказывает версию). Если затронута цель `none`, наблюдаемая версия должна совпасть со слиянием или тегом, иначе «не проверено: <причина>».
+
+## Итог и выход
+
+- Выполни `outcome` (худший исход первым), закрой задачу по `references/output.md` (доводку без кода закрой через `qa.mjs close-polish`), заведи и перечитай задачи-хвосты: `Прод на откате` для починки и `Не проверено` для неподтверждённого закрытия (пока прод на откате, чинить можно одной задачей, привязав `repairIssue` через `rollback`).
+- После закрытия сними исполнителя и покажи владельцу точные строки из `references/output.md`.

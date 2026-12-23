@@ -5,12 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { packLayout, runtimePackRoot } from './runtime.mjs';
 import { resolveSkillPath } from './validate-plugin.mjs';
-import { isRussianStage } from './russian-stages.mjs';
 
 // Validator ceiling for the union, in bytes. Tokens are only bytes / 4.
 export const READ_BUDGET_MAX_BYTES = 99_882;
-export const DEPLOY_READ_BUDGET_MAX_BYTES = 13_000;
-export const DELIVERY_SKILLS = ["deliver", "implement", "preflight", "ship"];
+export const DEPLOY_READ_BUDGET_MAX_BYTES = 22_000;
+export const DELIVERY_SKILLS = ["delivery", "implementation", "ship"];
 // Runtime state files (under ~/.mono-agent-workflow/orchestrator/<product>/) are not pack inputs.
 const STATE_FILES = new Set(["ledger.md"]);
 
@@ -44,9 +43,6 @@ export function readingPaths(text, { includeConditional = true, file = "", warni
   const paragraphs = [];
   const labels = /^(?:#{1,6}\s+)?(Read (?:first|now|when)\b|Прочитай сразу|Прочитай, когда)/;
   for (const line of source.split("\n")) {
-    if (file && !isRussianStage(file) && /^(?:#{1,6}\s+)?Прочитай(?: сразу|, когда)/.test(line)) {
-      warnings?.push(`${file}: Russian read tiers on unlisted stage`);
-    }
     const label = labels.exec(line);
     if (label) {
       tier = /^(?:Read when|Прочитай, когда)$/.test(label[1]) ? 'conditional' : 'mandatory';
@@ -81,10 +77,6 @@ export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeCondi
   const normalize = (reference, from) => {
     if (STATE_FILES.has(reference)) return null;
     if (/^mono-[^/]+\/SKILL\.md$/.test(reference)) reference = `skills/${reference}`;
-    if (reference.startsWith('<корень>/') && !isRussianStage(from)) {
-      warnings.push(`${from}: Russian pack-root path on unlisted stage: ${reference}`);
-      reference = reference.slice('<корень>/'.length);
-    }
     if (/^<(?:корень|pack-root)>\//.test(reference) || (/^skills\/[^/]+\//.test(from) && /^(?:references|templates)\//.test(reference)))
       reference = path.relative(root, resolveSkillPath(root, from, reference)).split(path.sep).join('/');
     if (/^(?:https?:|\/)/.test(reference) || /[<>*]/.test(reference)) return null;

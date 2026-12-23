@@ -24,6 +24,14 @@ export function boundPackRoot(env = process.env) {
 export function runtimePackRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 }
+const LEGACY_SKILL_FALLBACKS = {
+  delivery: 'deliver',
+  deliver: 'delivery',
+  implementation: 'implement',
+  implement: 'implementation',
+  orchestrator: 'orchestrate',
+  orchestrate: 'orchestrator',
+};
 export function packLayout(root = runtimePackRoot()) {
   if (!path.isAbsolute(root ?? '')) throw new Error('absolute packRoot required');
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory())
@@ -34,7 +42,12 @@ export function packLayout(root = runtimePackRoot()) {
     identity() {
       return { packVersion: fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(), surfaceRevision: SURFACE_REVISION };
     },
-    skill: name => path.join(root, `skills/${name}`, 'SKILL.md'),
+    skill: name => {
+      const direct = path.join(root, `skills/${name}`, 'SKILL.md');
+      if (fs.existsSync(direct) || !Object.hasOwn(LEGACY_SKILL_FALLBACKS, name)) return direct;
+      const fallback = path.join(root, `skills/${LEGACY_SKILL_FALLBACKS[name]}`, 'SKILL.md');
+      return fs.existsSync(fallback) ? fallback : direct;
+    },
     template: name => path.join(root, 'templates', name),
     file: name => path.join(root, name),
     policyDirectory: path.join(root, 'references'),

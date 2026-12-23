@@ -50,7 +50,7 @@ Create-then-approve intake alone writes markers: create a non-startable Issue,
 record owner approval of the full-contract fingerprint with `Owner principal: <id>`
 outside the marker (`--owner-principal`: ownerPrincipal, else the session's
 Linear user ID), read back, verify, write marker and issue-only label. Intake
-never activates delivery; mono:implement owns its check and move.
+never activates delivery; mono:implementation owns its check and move.
 
 Save `--verify-owner` / `--verify-owner-identity` JSON directly in `~/.mono-agent-workflow/decisions` (fresh, single-link).
 The resolver checks structure, freshness, eligibility, provenance: `--verify-owner <comment.json>` first (author.id equals the line, and ownerPrincipal when set; without the line, author must be ownerPrincipal; an orchestrator approves only a delegated small fix or delegated release), then `--label issue-only --approval-verified`.
