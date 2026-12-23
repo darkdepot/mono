@@ -677,6 +677,38 @@ test('MONO-1126 r1-3: verify compares Markdown link destination of brief URL and
   }
 }));
 
+test('MONO-1126 r2-1: verify skips newer comments merely mentioning mono-idea marker', () => sandbox(root => {
+  const s = setup(root, 'claude-code');
+  const base = s.pages[0].comments[0];
+  const single = {
+    comments: [
+      { ...base, id: 'c-code', createdAt: '2026-10-19T12:00:00.000Z', updatedAt: '2026-10-19T12:00:00.000Z', body: 'Пример:\n```text\nmono-idea: что это за маркер?\n```' },
+      { ...base, id: 'c-ask', createdAt: '2026-10-18T12:00:00.000Z', updatedAt: '2026-10-18T12:00:00.000Z', body: 'mono-idea: что это за маркер?' },
+      { ...base, id: 'c-ok', createdAt: '2026-10-17T12:00:00.000Z', updatedAt: '2026-10-17T12:00:00.000Z', body: s.comment },
+    ],
+    hasNextPage: false,
+  };
+  write(root, 'dump/comments-1.json', single);
+  for (const n of [2, 3]) for (const suffix of ['.json', '.request.json']) fs.unlinkSync(path.join(root, `dump/comments-${n}${suffix}`));
+  assert.equal(verify(s.verify, 'pass').recordId, 'c-ok');
+}));
+
+test('MONO-1126 r2-2: verify keeps no-record when a newer approval record is damaged', () => sandbox(root => {
+  const s = setup(root, 'claude-code');
+  const base = s.pages[0].comments[0];
+  const damaged = s.comment.replace(s.draft, s.draft + '\nОбрезано');
+  const single = {
+    comments: [
+      { ...base, id: 'c-bad', createdAt: '2026-10-18T12:00:00.000Z', updatedAt: '2026-10-18T12:00:00.000Z', body: damaged },
+      { ...base, id: 'c-old', createdAt: '2026-10-17T12:00:00.000Z', updatedAt: '2026-10-17T12:00:00.000Z', body: s.comment },
+    ],
+    hasNextPage: false,
+  };
+  write(root, 'dump/comments-1.json', single);
+  for (const n of [2, 3]) for (const suffix of ['.json', '.request.json']) fs.unlinkSync(path.join(root, `dump/comments-${n}${suffix}`));
+  verify(s.verify, 'no-record');
+}));
+
 test('MONO-931: a returning project accepts archives, nested examples and a multiline final binding', () => sandbox(root => {
   const stored = archive + '\n\n```mono-brief\n{\n\t"project" : "' + projectId + '"\n}\n```\n \n';
   const inputs = briefInputs(root, storedBrief, stored);

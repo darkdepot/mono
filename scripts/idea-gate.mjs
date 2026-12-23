@@ -994,8 +994,8 @@ export function readCommentDump(root, { elidedBodies = false, entityType = null,
 
 function briefUrlOf(body) {
   const line = blocks(body, true).filter(block => !block.fenced).map(block => block.text)
-    .find(entry => /^Бриф:\s*\S+/.test(entry.trim()));
-  if (!line) return null;
+    .find(entry => /^Бриф:(?:\s|$)/.test(entry.trim()));
+  if (!line) return undefined;
   const value = line.trim().slice('Бриф:'.length).trim();
   const link = value.match(/^\[[^\]]*\]\((?:<(https:\/\/[^\s<>()`]+)>|(https:\/\/[^\s<>()`]+))\)$|^<(https:\/\/[^\s<>()`]+)>$|^https:\/\/[^\s<>()`]+$/u);
   return link ? (link[1] ?? link[2] ?? link[3] ?? link[0]) : null;
@@ -1013,6 +1013,7 @@ function verifyDump(options, config) {
   const expectedRecord = approvedRecord({ id: 'expected', createdAt: '', body: expected }, projectId, headings);
   if (!expectedRecord) return verdict('bad-record', projectId);
   const expectedBrief = briefUrlOf(expected);
+  if (expectedBrief === null) return verdict('no-record', projectId);
   const sorted = [...records.comments].sort((a, b) => date(b.createdAt) - date(a.createdAt));
   let latest = null;
   for (const comment of sorted) {
@@ -1021,7 +1022,8 @@ function verifyDump(options, config) {
       const rec = approvedRecord(comment, projectId, headings);
       if (rec) { latest = { comment, rec }; break; }
     } catch {
-      return verdict('no-record', projectId);
+      if (comment.body.split(/\r?\n/).some(line => line.trim().startsWith('mono-idea: approved project=')))
+        return verdict('no-record', projectId);
     }
   }
   if (!latest || latest.rec.fingerprint !== expectedRecord.fingerprint ||
