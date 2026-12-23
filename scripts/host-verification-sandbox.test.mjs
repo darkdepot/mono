@@ -15,6 +15,7 @@ import {
   releaseWarmVerificationVolumes,
   createHostVerificationTemp,
   darwinUserTemp,
+  detectWarmCacheKeepPatterns,
   hostVerificationSandbox,
   probeHostVerificationSandboxOnce,
   resetSandboxBootIdCache,
@@ -1058,7 +1059,14 @@ for (const ownVolume of [true, false]) for (const outcome of ["success", "early 
   });
 }
 
-test("MONO-1102: warm host verification reuses git checkout without fresh git init, keeps .gitignore caches, resets files, and hardens .git", async t => {
+test("MONO-1102: warm host verification reuses git checkout without fresh git init, wipes stale ignored artifacts, keeps detected toolchain caches, and hardens .git", async t => {
+  // Verify toolchain keep-list detection keeps only self-invalidating build caches and never output dirs.
+  assert.deepEqual(detectWarmCacheKeepPatterns(["Package.swift", "Sources/App.swift"]), [".build/"]);
+  assert.deepEqual(detectWarmCacheKeepPatterns(["apps/web/package.json"]), ["node_modules/", ".pnpm-store/", "**/.yarn/cache/"]);
+  assert.deepEqual(detectWarmCacheKeepPatterns(["build.gradle.kts"]), [".gradle/"]);
+  assert.deepEqual(detectWarmCacheKeepPatterns(["Cargo.toml"]), ["target/"]);
+  assert.deepEqual(detectWarmCacheKeepPatterns(["README.md", "src/main.txt"]), []);
+
   const { root, checkout, tempRoot } = layout(t);
   if (!usableHostVerificationSandbox(t, checkout, tempRoot)) return;
   const repo = path.join(root, "repo"), evidence = path.join(root, "evidence");
@@ -1070,12 +1078,17 @@ test("MONO-1102: warm host verification reuses git checkout without fresh git in
   const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
   const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
   git("init", "-q");
-  fs.writeFileSync(path.join(repo, ".gitignore"), ".build/\n");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".build/\ndist/\n*.log\n");
+  fs.writeFileSync(path.join(repo, "Package.swift"), "// swift-tools-version: 5.9\n");
   fs.writeFileSync(path.join(repo, "app.txt"), "v1\n");
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "src/module.js"), "export const v = 1;\n");
   git("add", "."); git(...author, "commit", "-qm", "v1");
   const head1 = git("rev-parse", "HEAD");
+  // PR B updates app.txt and deletes src/module.js; any stale ignored dist/module.js from PR A must be wiped.
   fs.writeFileSync(path.join(repo, "app.txt"), "v2\n");
-  git("add", "."); git(...author, "commit", "-qm", "v2");
+  fs.rmSync(path.join(repo, "src/module.js"));
+  git("add", "-A"); git(...author, "commit", "-qm", "v2");
   const head2 = git("rev-parse", "HEAD");
 
   let gitInits = 0;
@@ -1090,9 +1103,12 @@ test("MONO-1102: warm host verification reuses git checkout without fresh git in
     const r1 = await runHostVerification({
       command: process.execPath,
       args: ["-e", `
-        const fs = require("node:fs"), path = require("node:path");
+        const fs = require("node:fs");
         fs.mkdirSync(".build", { recursive: true });
         fs.writeFileSync(".build/cached.o", "warm-artifact");
+        fs.mkdirSync("dist", { recursive: true });
+        fs.writeFileSync("dist/module.js", "stale-compiled-from-pr-a");
+        fs.writeFileSync("stale.log", "ignored-log");
         fs.writeFileSync("junk.tmp", "untracked");
         fs.writeFileSync("app.txt", "dirty-tracked");
         fs.mkdirSync(".git/hooks", { recursive: true });
@@ -1114,7 +1130,11 @@ test("MONO-1102: warm host verification reuses git checkout without fresh git in
         console.log(JSON.stringify({
           cwd: process.cwd(),
           app: fs.readFileSync("app.txt", "utf8").trim(),
+          srcModule: fs.existsSync("src/module.js"),
           cached: fs.existsSync(".build/cached.o") ? fs.readFileSync(".build/cached.o", "utf8") : null,
+          staleDist: fs.existsSync("dist/module.js"),
+          staleDistDir: fs.existsSync("dist"),
+          staleLog: fs.existsSync("stale.log"),
           junk: fs.existsSync("junk.tmp"),
           hook: fs.existsSync(".git/hooks/post-checkout"),
           configHasEvil: fs.readFileSync(".git/config", "utf8").includes("evil"),
@@ -1127,7 +1147,11 @@ test("MONO-1102: warm host verification reuses git checkout without fresh git in
     assert.equal(gitInits, 1, "second warm run must not call git init again");
     assert.equal(info2.cwd, info1.cwd, "second run reuses exact warm checkout path");
     assert.equal(info2.app, "v2", "tracked file updated cleanly to head2");
-    assert.equal(info2.cached, "warm-artifact", ".gitignore build cache preserved across runs");
+    assert.equal(info2.srcModule, false, "deleted source file removed on head2");
+    assert.equal(info2.cached, "warm-artifact", "SwiftPM .build cache preserved across runs");
+    assert.equal(info2.staleDist, false, "stale ignored dist/module.js from prior PR must be removed");
+    assert.equal(info2.staleDistDir, false, "stale ignored dist/ directory must be removed");
+    assert.equal(info2.staleLog, false, "stale ignored log file must be removed");
     assert.equal(info2.junk, false, "untracked non-ignored file removed");
     assert.equal(info2.hook, false, "tampered .git/hooks removed before checkout");
     assert.equal(info2.configHasEvil, false, "tampered .git/config reset before checkout");
@@ -1201,7 +1225,8 @@ test("MONO-1102: warm macOS APFS volume reuses mounted sparseimage with zero hdi
   const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
   const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
   git("init", "-q");
-  fs.writeFileSync(path.join(repo, ".gitignore"), ".build/\n");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".build/\ndist/\n");
+  fs.writeFileSync(path.join(repo, "Package.swift"), "// swift-tools-version: 5.9\n");
   fs.writeFileSync(path.join(repo, "Sources.swift"), "let v = 1\n");
   git("add", "."); git(...author, "commit", "-qm", "v1");
   const head1 = git("rev-parse", "HEAD");
@@ -1238,6 +1263,8 @@ test("MONO-1102: warm macOS APFS volume reuses mounted sparseimage with zero hdi
         assert.throws(() => fs.writeFileSync(path.join(path.dirname(process.cwd()), "root-escape"), "no"), { code: /^(EPERM|EACCES)$/ });
         fs.mkdirSync(".build", { recursive: true });
         fs.writeFileSync(".build/swift-warm.o", "compiled-v1");
+        fs.mkdirSync("dist", { recursive: true });
+        fs.writeFileSync("dist/stale.js", "stale-v1");
         fs.writeFileSync(path.join(process.env.TMPDIR, "stale-temp"), "run1");
         console.log(JSON.stringify({ cwd: process.cwd(), tmp: process.env.TMPDIR, src: fs.readFileSync("Sources.swift", "utf8").trim() }));
       `, hostSentinel],
@@ -1264,6 +1291,7 @@ test("MONO-1102: warm macOS APFS volume reuses mounted sparseimage with zero hdi
           tmp: process.env.TMPDIR,
           src: fs.readFileSync("Sources.swift", "utf8").trim(),
           warmCache: fs.existsSync(".build/swift-warm.o") ? fs.readFileSync(".build/swift-warm.o", "utf8") : null,
+          staleDist: fs.existsSync("dist/stale.js"),
           staleTemp: fs.existsSync(path.join(process.env.TMPDIR, "stale-temp")),
         }));
       `, hostSentinel],
@@ -1278,6 +1306,7 @@ test("MONO-1102: warm macOS APFS volume reuses mounted sparseimage with zero hdi
     assert.equal(info2.tmp, info1.tmp, "warm run 2 reuses the exact mounted APFS temp dir");
     assert.equal(info2.src, "let v = 2", "warm run 2 checked out head2");
     assert.equal(info2.warmCache, "compiled-v1", "Swift .build cache survives across warm APFS runs");
+    assert.equal(info2.staleDist, false, "ignored dist/stale.js is wiped across warm APFS runs");
     assert.equal(info2.staleTemp, false, "temp dir cleaned between runs");
     assert.equal(fs.readFileSync(hostSentinel, "utf8"), "untouched");
 

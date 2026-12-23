@@ -1570,9 +1570,12 @@ For Mono `scripts/verify.mjs` (`validate`), it verifies exact `head^{tree}` on
 `push` runs and accepts `pull_request` merge commits whose parents are `head` and
 a base-branch commit; for other repositories it verifies matching `head_sha` and
 workflow run metadata without requiring Mono's `verify.mjs` log line. It never
-trusts a stale cached `ci-verified` over a newer red re-run, fails fast by
-aborting the reviewer on red, mismatched or stale-head CI without spending a
-round, and keeps waiting when CI responses are absent or temporarily unavailable.
+trusts a stale cached `ci-verified` over a newer red re-run, re-reads the latest
+check runs for the exact head SHA after review completes before accepting in every
+mode (using the latest conclusion per check name so a failing or pending rerun on
+the same SHA overrides an earlier green run), fails fast by aborting the reviewer
+on red, mismatched or stale-head CI without spending a round, and keeps waiting
+when CI responses are absent or temporarily unavailable.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
@@ -1604,9 +1607,11 @@ lock on `~/.mono-agent-workflow/verification-disk-queue` with a 15-minute wait
 after verifying free space `MIN_VOLUME_FREE_BYTES`, and linking `.TemporaryItems`
 to `t/.ti` inside the writable temp subtree), then keeps that per-slot APFS image
 and Git checkout warm under `<evidenceRoot>/verification/warm/` between runs so
-subsequent rounds reuse the mounted volume and `.gitignore`d build caches without
-fresh `git init` or fresh DMG creation, wiping `t/` and sanitizing `.git` before
-each run. Host verification runs in parallel with model review (aborting review
+subsequent rounds reuse the mounted volume without fresh `git init` or fresh DMG
+creation, wiping `t/`, sanitizing `.git`, and running `git clean -ffdx` with an
+explicit per-toolchain keep-list of self-invalidating build caches (`.build/`,
+`node_modules/`, `.gradle/`, `target/`, etc.) so stale ignored outputs such as
+`dist/` never leak across heads. Host verification runs in parallel with model review (aborting review
 fast on host failure without spending a round), and unrelated attempts in the
 same product dispatch and collect concurrently without product-wide
 `hostRunsInProgress` freezes. Dispatch, launch and resume still reject worker

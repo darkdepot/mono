@@ -15,6 +15,7 @@ import {
   readCiVerified,
   readLedger,
   recordResult,
+  writeCiFallback,
   writeCiVerified,
 } from "./review-rounds.mjs";
 import {
@@ -1039,7 +1040,7 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest verifie
   recordResult(missingEnv.root, "MONO-1089", 1, admMissing, { status: "done" });
   assert.equal(hostCalls, 0, "missing CI responses must not fall back to host verification");
   assert.equal(reviewCount, 1, "completed parallel review must be reused once CI recovers");
-  assert.equal(pollCount, 4);
+  assert.equal(pollCount, 5, "4 polls until green plus 1 fresh post-review check-runs re-read");
   assert.equal(missingEvents.some(e => e.type === "waiting" && e.state === "unavailable"), true);
   assert.equal(missingEvents.some(e => e.type === "waiting" && e.state === "absent"), true);
   assert.equal(missingEvents.some(e => e.type === "pending"), true);
@@ -1196,4 +1197,221 @@ process.exit(1);
   assert.equal(ciEv.sawReview, true, "CI poll observed concurrent reviewer start before returning");
   assert.ok(Math.max(ciEv.start, revEv.start) < Math.min(ciEv.end, revEv.end),
     `CI (${ciEv.start}-${ciEv.end}) and review (${revEv.start}-${revEv.end}) must overlap concurrently`);
+});
+
+test("MONO-1102 Astra #2: post-review check-runs re-read catches failing/pending rerun #102 on the same SHA after green #101 and updates to newer green #102", async t => {
+  const cleanReviewRecord = { outcome: "clean", findings: [], failures: [], unreviewedFiles: [] };
+  const forbidHost = async () => { throw new Error("host verification must not run under ciVerification"); };
+
+  const makeCheckRun = ({ id, name = "ci-tests", head, status = "completed", conclusion = "success", completed_at = "2026-12-23T01:00:00Z", wfRunId = 90000 + id }) => ({
+    id,
+    name,
+    head_sha: head,
+    status,
+    conclusion,
+    completed_at: status === "completed" ? completed_at : null,
+    app: { slug: "github-actions" },
+    details_url: `https://github.com/${REPO_SLUG}/actions/runs/${wfRunId}/job/${id}`,
+  });
+
+  // 1. Run #101 finishes green while review is still running; rerun #102 on the SAME SHA fails
+  //    before review finishes. Gate must re-read check runs after review and refuse without spending a round.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1121",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: FAIL_CMD,
+    });
+    const head = env.commit("race-fail.txt", "v1\n");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "APP-1121", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let rerunFailed = false;
+    let checkReads = 0;
+
+    await assert.rejects(
+      () => verifyPreflight({ ...req, collect: true }, null, false, {
+        runHostVerification: forbidHost,
+        readPrHead: () => head,
+        readCiChecks: async () => {
+          checkReads += 1;
+          if (!rerunFailed) {
+            // Return green #101 during initial parallel watch, then simulate rerun #102 failing while review runs.
+            rerunFailed = true;
+            setImmediate(() => releaseReview());
+            return [
+              makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+              makeCheckRun({ id: 501, name: "lint", head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+            ];
+          }
+          return [
+            makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+            makeCheckRun({ id: 102, head, conclusion: "failure", completed_at: "2026-12-23T01:02:00Z" }),
+            makeCheckRun({ id: 501, name: "lint", head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+          ];
+        },
+        readWorkflowRun: (_slug, wfId) => ({
+          id: wfId,
+          event: "pull_request",
+          path: ".github/workflows/ci.yml",
+          head_sha: head,
+          head_repository: { full_name: REPO_SLUG },
+          pull_requests: [{ number: 42, head: { sha: head }, base: { ref: "review-base", sha: env.base } }],
+          status: "completed",
+          conclusion: "success",
+        }),
+        runReviewRound: async () => {
+          await reviewGate;
+          return cleanReviewRecord;
+        },
+      }),
+      new RegExp(`CI check ci-tests on ${head} concluded failure \\(run #102\\) while review ran`),
+    );
+    recordResult(env.root, "APP-1121", 1, adm, { status: "done" });
+    assert.equal(checkReads, 2, "must re-read check runs after review completes");
+    const receipt = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${head}.json`), "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "refused");
+    assert.equal(receipt.review.spent, false, "late failing rerun must spend no review round");
+    assert.equal(receipt.verification.exitCode, null, "refused receipt must not record stale exitCode 0");
+    assert.equal(receipt.verification.ci, undefined, "refused receipt must not store stale #101 success");
+    assert.equal(readCiVerified(head, "ci-tests", env.binding), null, "stale ci-verified #101 must be cleared");
+  }
+
+  // 2. Run #101 is green while review runs, then rerun #102 starts (in_progress) on the same SHA
+  //    before review finishes. Gate must refuse rather than accepting superseded #101.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1122",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: FAIL_CMD,
+    });
+    const head = env.commit("race-pending.txt", "v1\n");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "APP-1122", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let rerunStarted = false;
+
+    await assert.rejects(
+      () => verifyPreflight({ ...req, collect: true }, null, false, {
+        runHostVerification: forbidHost,
+        readPrHead: () => head,
+        readCiChecks: async () => {
+          if (!rerunStarted) {
+            rerunStarted = true;
+            setImmediate(() => releaseReview());
+            return [makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" })];
+          }
+          return [
+            makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+            makeCheckRun({ id: 102, head, status: "in_progress", conclusion: null }),
+          ];
+        },
+        readWorkflowRun: (_slug, wfId) => ({
+          id: wfId,
+          event: "pull_request",
+          path: ".github/workflows/ci.yml",
+          head_sha: head,
+          head_repository: { full_name: REPO_SLUG },
+          pull_requests: [{ number: 42, head: { sha: head }, base: { ref: "review-base", sha: env.base } }],
+          status: "completed",
+          conclusion: "success",
+        }),
+        runReviewRound: async () => {
+          await reviewGate;
+          return cleanReviewRecord;
+        },
+      }),
+      new RegExp(`CI check ci-tests on ${head} has a newer run in progress after review completed`),
+    );
+    recordResult(env.root, "APP-1122", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${head}.json`), "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "refused");
+    assert.equal(receipt.review.spent, false);
+    assert.equal(readCiVerified(head, "ci-tests", env.binding), null);
+  }
+
+  // 3. Run #101 is green while review runs, then rerun #102 also finishes green on the same SHA.
+  //    Gate accepts and records the latest verified runId #102.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1123",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: FAIL_CMD,
+    });
+    const head = env.commit("race-green.txt", "v1\n");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "APP-1123", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let rerunDone = false;
+
+    const result = await verifyPreflight({ ...req, collect: true }, null, false, {
+      runHostVerification: forbidHost,
+      readPrHead: () => head,
+      readCiChecks: async () => {
+        if (!rerunDone) {
+          rerunDone = true;
+          setImmediate(() => releaseReview());
+          return [makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" })];
+        }
+        return [
+          makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+          makeCheckRun({ id: 102, head, conclusion: "success", completed_at: "2026-12-23T01:02:00Z" }),
+        ];
+      },
+      readWorkflowRun: (_slug, wfId) => ({
+        id: wfId,
+        event: "pull_request",
+        path: ".github/workflows/ci.yml",
+        head_sha: head,
+        head_repository: { full_name: REPO_SLUG },
+        pull_requests: [{ number: 42, head: { sha: head }, base: { ref: "review-base", sha: env.base } }],
+        status: "completed",
+        conclusion: "success",
+      }),
+      runReviewRound: async () => {
+        await reviewGate;
+        return cleanReviewRecord;
+      },
+    });
+    recordResult(env.root, "APP-1123", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(result.receipt.path, "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "clean");
+    assert.deepEqual(receipt.verification.ci, { check: "ci-tests", head, runId: 102 });
+    assert.equal(readCiVerified(head, "ci-tests", env.binding)?.runId, 102);
+  }
+
+  // 4. Worker fallback mode (source: "worker"): async post-review re-read catches failing rerun #102
+  //    that superseded earlier skipped/green #101 while review ran.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1124",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: PASS_CMD,
+    });
+    const head = env.commit("race-worker.txt", "v1\n");
+    writeCiFallback(head, "CI skipped", env.binding);
+    const req = env.makeRequest(head, { n: 1, workerVerification: { head, exitCode: 0 } });
+    const adm = admitRound(env.root, "APP-1124", 1, req);
+    await assert.rejects(
+      () => verifyPreflight({ ...req, collect: true }, null, false, {
+        readCiChecks: async () => [
+          makeCheckRun({ id: 101, head, conclusion: "skipped", completed_at: "2026-12-23T01:00:00Z" }),
+          makeCheckRun({ id: 102, head, conclusion: "failure", completed_at: "2026-12-23T01:02:00Z" }),
+        ],
+        runReviewRound: async () => cleanReviewRecord,
+      }),
+      new RegExp(`CI check ci-tests on ${head} concluded failure during worker verification`),
+    );
+    recordResult(env.root, "APP-1124", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${head}.json`), "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "refused");
+    assert.equal(receipt.review.spent, false);
+  }
 });

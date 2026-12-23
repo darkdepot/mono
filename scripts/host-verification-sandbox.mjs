@@ -716,6 +716,51 @@ function sanitizeWarmGitDir(gitDir, objects) {
   return true;
 }
 
+// Build-tool caches that perform their own dependency/content invalidation per detected toolchain.
+// Compiled output directories (dist/, build/, out/, .next/, coverage/, etc.) are never kept so
+// deleted sources cannot leave stale artifacts across PRs sharing a warm verification slot.
+const WARM_TOOLCHAIN_CACHES = [
+  {
+    detect: files => files.some(f => f === "Package.swift" || f.endsWith("/Package.swift")),
+    keep: [".build/"],
+  },
+  {
+    detect: files => files.some(f => f === "package.json" || f.endsWith("/package.json")),
+    keep: ["node_modules/", ".pnpm-store/", "**/.yarn/cache/"],
+  },
+  {
+    detect: files => files.some(f => /^(?:.*\/)?(?:build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?)$/.test(f)),
+    keep: [".gradle/"],
+  },
+  {
+    detect: files => files.some(f => f === "Cargo.toml" || f.endsWith("/Cargo.toml")),
+    keep: ["target/"],
+  },
+  {
+    detect: files => files.some(f => /^(?:.*\/)?(?:pyproject\.toml|requirements\.txt|setup\.py|setup\.cfg)$/.test(f)),
+    keep: [".venv/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/"],
+  },
+  {
+    detect: files => files.some(f => f === "turbo.json" || f.endsWith("/turbo.json")),
+    keep: [".turbo/"],
+  },
+  {
+    detect: files => files.some(f => f === "nx.json" || f.endsWith("/nx.json")),
+    keep: [".nx/"],
+  },
+];
+
+export function detectWarmCacheKeepPatterns(files) {
+  const list = Array.isArray(files) ? files : [];
+  const patterns = new Set();
+  for (const rule of WARM_TOOLCHAIN_CACHES) {
+    if (rule.detect(list)) {
+      for (const pattern of rule.keep) patterns.add(pattern);
+    }
+  }
+  return [...patterns];
+}
+
 export function prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs, gitEnv }) {
   const runGit = (...args) => execFileSync("git", [...gitArgs, ...args], {
     cwd: checkout,
@@ -730,10 +775,16 @@ export function prepareWarmVerificationCheckout(checkout, objects, head, { gitAr
   if (fs.lstatSync(gitDir, { throwIfNoEntry: false })) {
     try {
       if (sanitizeWarmGitDir(gitDir, objects)) {
-        runGit("clean", "-ffd", "--quiet");
+        const treeRaw = runGit("ls-tree", "-r", "--name-only", head);
+        const keepPatterns = detectWarmCacheKeepPatterns(treeRaw ? treeRaw.split("\n") : []);
+        const keepArgs = keepPatterns.flatMap(pattern => ["-e", pattern]);
+        // Remove all untracked and ignored artifacts (e.g. dist/module.js) except explicit
+        // toolchain caches that invalidate themselves; then drop any kept dir not ignored on head.
+        runGit("clean", "-ffdx", "--quiet", ...keepArgs);
         runGit("-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", "--detach", head);
+        runGit("clean", "-ffdx", "--quiet", ...keepArgs);
         runGit("clean", "-ffd", "--quiet");
-        if (isCleanHead()) return { reused: true };
+        if (isCleanHead()) return { reused: true, keepPatterns };
       }
     } catch {
       // Self-heal a damaged warm checkout by falling through to a clean init.
@@ -746,5 +797,5 @@ export function prepareWarmVerificationCheckout(checkout, objects, head, { gitAr
   fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n", { mode: 0o600 });
   runGit("-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
   if (!isCleanHead()) throw new Error("the checkout is not the clean head");
-  return { reused: false };
+  return { reused: false, keepPatterns: [] };
 }

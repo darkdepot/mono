@@ -535,7 +535,9 @@ Host verification (pinned `hostVerification` from BASE
 `orchestration.delivery.hostVerification`): the collection runs the pinned
 verification in parallel with the review round using a warm Seatbelt/bwrap
 sandbox checkout (reusing per-slot Git checkouts and opt-in macOS APFS volumes
-without fresh `git init`/DMG and probing once per boot),
+without fresh `git init`/DMG, cleaning ignored artifacts via `git clean -ffdx`
+except detected toolchain caches such as `.build/`/`node_modules/`/`.gradle/`,
+and probing once per boot),
 in its own process group (stopped whole when the command exits) with a private
 temporary directory and a `.running` marker, and records
 `verification {host: true, exitCode, log, tail}`; a red head aborts review fast
@@ -552,9 +554,10 @@ repository with `ciVerification` (`orchestration.delivery.ciVerification`),
 `collector.mjs` and `gate.mjs` start the selected review immediately in parallel
 with `watchPinnedCiCheck` (3s poll, logging `ci wait start <sha>` / `ci wait end <sha> <outcome>`)
 on the latest GitHub run for the requested head without a serial pre-collection
-wait or host-run reservation: green CI records `source: "ci"`, any red/mismatched/stale
-check aborts review and refuses without spending a round, and absent/missing CI
-responses keep waiting.
+wait or host-run reservation: green CI records `source: "ci"` after re-reading
+the latest check runs for the exact head SHA once review completes, any
+red/mismatched/stale/superseded check aborts review and refuses without spending
+a round, and absent/missing CI responses keep waiting.
 At draft exit under a `ciVerification` pin, `ship-pr.mjs ready` waits up to 60
 minutes while required checks (pinned check plus Ship required checks) are
 queued or running, stops after 10 minutes with a distinct `never appeared`

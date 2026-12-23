@@ -597,9 +597,12 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
     try { runs = (await fetch("api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`))?.workflow_runs; }
     catch { return null; }
     if (signal?.aborted || !Array.isArray(runs)) return null;
-    const run = runs.find(r => Number.isSafeInteger(r.id) && r.id > 0 && r.head_sha === head && r.event === "pull_request" && r.path === VALIDATION_FILES[0] &&
+    const matchingRuns = runs.filter(r => Number.isSafeInteger(r.id) && r.id > 0 && r.head_sha === head && r.event === "pull_request" && r.path === VALIDATION_FILES[0] &&
       r.head_repository?.full_name === MONO_REPO && r.head_branch === pins.branch &&
       r.pull_requests?.some(pr => pr.head?.sha === head && pr.base?.ref === "main"));
+    matchingRuns.sort((a, b) =>
+      (Date.parse(b.created_at ?? b.updated_at ?? "") || 0) - (Date.parse(a.created_at ?? a.updated_at ?? "") || 0) || b.id - a.id);
+    const run = matchingRuns[0];
     if (run?.status === "completed") {
       if (run.conclusion !== "success") return { refusal: `validate run ${run.id} on ${head}: ${run.conclusion}; fix or rerun CI and request again` };
       return { id: run.id, head, base, conclusion: run.conclusion };
@@ -1717,7 +1720,7 @@ export async function verifyPreflight(request, live = null, allowPending = false
   } finally { running?.end(false); }
 }
 
-function recheckRedCiAfterHost(pins, repo, head, io = {}) {
+async function recheckRedCiAfterHost(pins, repo, head, io = {}) {
   if (!pins?.ciVerification) return null;
   let slug = typeof pins.shipRepo === "string" && pins.shipRepo.trim() ? pins.shipRepo.trim() : null;
   if (!slug) {
@@ -1725,8 +1728,9 @@ function recheckRedCiAfterHost(pins, repo, head, io = {}) {
   }
   if (!slug) return null;
   try {
-    const runs = io.readCiChecks ? io.readCiChecks(slug, head) : readCommitCheckRuns(slug, head);
-    const evaluated = evaluateNamedCheckRuns(runs, pins.ciVerification.check);
+    const rawRuns = io.readCiChecks ? await io.readCiChecks(slug, head) : await readCommitCheckRunsAsync(slug, head);
+    const headRuns = (Array.isArray(rawRuns) ? rawRuns : []).filter(run => run && run.head_sha === head);
+    const evaluated = evaluateNamedCheckRuns(headRuns, pins.ciVerification.check);
     if (evaluated.state === "completed" && !["success", "skipped", "neutral"].includes(evaluated.conclusion)) {
       return {
         conclusion: evaluated.conclusion,
@@ -1735,6 +1739,120 @@ function recheckRedCiAfterHost(pins, repo, head, io = {}) {
       };
     }
   } catch { /* CI API may be unavailable (the very reason host fallback ran); keep host result */ }
+  return null;
+}
+
+// Re-read the latest check runs (or Mono workflow runs for reviewCI) for the exact head SHA after
+// review completes and before accepting the receipt, using the latest conclusion per check name.
+async function recheckLatestCiAfterReview({ pins, repo, head, baseRef, verification, binding, io = {} }) {
+  if (pins?.ciVerification) {
+    const checkName = pins.ciVerification.check;
+    let slug = typeof pins.shipRepo === "string" && pins.shipRepo.trim() ? pins.shipRepo.trim() : null;
+    if (!slug) {
+      try { slug = githubRepo(git(repo, "remote", "get-url", "origin")); } catch { slug = null; }
+    }
+    if (!slug) return null;
+    let rawRuns;
+    try {
+      rawRuns = io.readCiChecks ? await io.readCiChecks(slug, head) : await readCommitCheckRunsAsync(slug, head);
+    } catch {
+      // Transient GitHub API error after CI/host/worker already passed: do not falsely fail on an API blip.
+      return null;
+    }
+    const headRuns = (Array.isArray(rawRuns) ? rawRuns : []).filter(run => run && run.head_sha === head);
+    const evaluated = evaluateNamedCheckRuns(headRuns, checkName);
+    if (verification.source === "ci") {
+      if (evaluated.state === "pending") {
+        if (binding) clearCiVerified(head, binding);
+        return {
+          refuse: true,
+          reason: `CI check ${checkName} on ${head} has a newer run in progress after review completed; request again when CI completes`,
+        };
+      }
+      if (evaluated.state === "completed") {
+        if (evaluated.conclusion !== "success") {
+          if (binding) clearCiVerified(head, binding);
+          return {
+            refuse: true,
+            conclusion: evaluated.conclusion,
+            runId: evaluated.selected.id,
+            reason: `CI check ${checkName} on ${head} concluded ${evaluated.conclusion} (run #${evaluated.selected.id}) while review ran; fix or manually rerun CI and request again`,
+          };
+        }
+        if (evaluated.selected.id !== verification.ci?.runId) {
+          let expectedTree = null;
+          try { expectedTree = (await resolveCommitInfoAsync(slug, repo, head, { readCommit: io.readCommit, readCommitTree: io.readCommitTree }))?.tree ?? null; }
+          catch { expectedTree = null; }
+          if (expectedTree) {
+            const treeCheck = io.verifyCheckTree
+              ? await io.verifyCheckTree({ repoSlug: slug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected })
+              : await verifyCheckRunTree({
+                pins, repoSlug: slug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected,
+                readWorkflowRun: io.readWorkflowRun, readJobLogs: io.readJobLogs, readCommit: io.readCommit,
+                readCommitTree: io.readCommitTree, isBaseAncestor: io.isBaseAncestor,
+              });
+            if (!treeCheck?.ok && !treeCheck?.transient) {
+              if (binding) clearCiVerified(head, binding);
+              return {
+                refuse: true,
+                conclusion: "tree-mismatch",
+                runId: evaluated.selected.id,
+                reason: treeCheck?.reason ?? `CI check ${checkName} #${evaluated.selected.id} on ${head} does not match tree ${expectedTree.slice(0, 12)}`,
+              };
+            }
+          }
+          if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id }, binding);
+          return { refuse: false, updatedRunId: evaluated.selected.id };
+        }
+      }
+      return null;
+    }
+    // Host or worker fallback under a ciVerification pin: any terminal red rerun overrides the local pass.
+    if (evaluated.state === "completed" && !["success", "skipped", "neutral"].includes(evaluated.conclusion)) {
+      if (binding) clearCiVerified(head, binding);
+      const sourceLabel = verification.source === "worker" ? "worker" : "host";
+      return {
+        refuse: true,
+        conclusion: evaluated.conclusion,
+        runId: evaluated.selected.id,
+        reason: `CI check ${checkName} on ${head} concluded ${evaluated.conclusion} during ${sourceLabel} verification; red CI overrides local ${sourceLabel} pass, fix or manually rerun CI and request again`,
+      };
+    }
+    return null;
+  }
+
+  // Non-ciVerification Mono parallel reviewCI mode: confirm the latest validate.yml run for this head is still green.
+  if (verification?.ci?.id && standardMono(pins)) {
+    let runs;
+    try {
+      runs = (await ghJsonAsync(undefined, "api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`))?.workflow_runs;
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(runs)) return null;
+    const matching = runs.filter(r => Number.isSafeInteger(r.id) && r.id > 0 && r.head_sha === head && r.event === "pull_request" && r.path === VALIDATION_FILES[0] &&
+      r.head_repository?.full_name === MONO_REPO && r.head_branch === pins.branch &&
+      r.pull_requests?.some(pr => pr.head?.sha === head && pr.base?.ref === "main"));
+    matching.sort((a, b) =>
+      (Date.parse(b.created_at ?? b.updated_at ?? "") || 0) - (Date.parse(a.created_at ?? a.updated_at ?? "") || 0) || b.id - a.id);
+    const latest = matching[0];
+    if (!latest) return null;
+    if (latest.status !== "completed") {
+      return {
+        refuse: true,
+        reason: `validate run ${latest.id} on ${head} is in progress after review completed; request again when CI completes`,
+      };
+    }
+    if (latest.conclusion !== "success") {
+      return {
+        refuse: true,
+        conclusion: latest.conclusion,
+        runId: latest.id,
+        reason: `validate run ${latest.id} on ${head}: ${latest.conclusion} while review ran; fix or rerun CI and request again`,
+      };
+    }
+    if (latest.id !== verification.ci.id) return { refuse: false, updatedWorkflowId: latest.id };
+  }
   return null;
 }
 
@@ -2232,7 +2350,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     // MONO-885 (U8): when host verification ran as fallback on a CI-pinned attempt, re-read CI before accepting it;
     // a red CI check on the same head wins over the local host pass.
     const redCiAfterHost = ciPinned && verification.source === "host" && verificationVerdict.ok
-      ? recheckRedCiAfterHost(pins, repo, head, io)
+      ? await recheckRedCiAfterHost(pins, repo, head, io)
       : null;
     if (verification.busy !== undefined) review = refuse(verification.busy);
     else if (!consistency.passed) review = refuse(`collection consistency failed: ${consistency.error}`);
@@ -2276,11 +2394,27 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         spentGroups = null;
       }
     }
-    if (ciPinned && (verification.source === "host" || verification.source === "worker") && review.outcome !== "refused" && review.outcome !== "not-reviewed") {
-      const lateRedCi = recheckRedCiAfterHost(pins, repo, head, io);
-      if (lateRedCi) {
-        review = refuse(lateRedCi.reason);
+    if ((ciPinned || verification?.ci?.id) && review.outcome !== "refused" && review.outcome !== "not-reviewed") {
+      const lateCi = await recheckLatestCiAfterReview({
+        pins,
+        repo,
+        head,
+        baseRef: request.baseRef,
+        verification,
+        binding: request.pins,
+        io,
+      });
+      if (lateCi?.refuse) {
+        if (verification.source === "ci") {
+          const { ci: _staleCi, ...restVerification } = verification;
+          verification = { ...restVerification, exitCode: null, busy: lateCi.reason };
+        }
+        review = refuse(lateCi.reason);
         spentGroups = null;
+      } else if (lateCi?.updatedRunId && verification.ci) {
+        verification = { ...verification, ci: { ...verification.ci, runId: lateCi.updatedRunId } };
+      } else if (lateCi?.updatedWorkflowId && verification.ci) {
+        verification = { ...verification, ci: { ...verification.ci, id: lateCi.updatedWorkflowId } };
       }
     }
     // A task change keeps the attempt count and records the reviewed additions.
