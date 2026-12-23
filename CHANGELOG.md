@@ -8,6 +8,9 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [0.77.0] - 2026-12-23
 
+<!-- fragment: MONO-1106 sha256:47520ac13eda2b78b9498da8dd5a6cdf1e4eba929ab332b457bfa220a31e78b7 -->
+- Removed the stale `Claude refuses a write grant` pattern and `scripts/claude-worker.test.mjs` from the host-only macOS checks in `scripts/gate.mjs` (`MAC_TESTS`), so release verification and macOS review no longer fail with «no passing macOS test» after MONO-1081 removed that test (MONO-1106).
+
 <!-- fragment: MONO-721 sha256:e8a8fde55bba70422677199043b0514b9ad01ecd049a14ca6e72a477141b7cb6 -->
 Комментарий публикации тестировщика (`formatQaPublication` / `publication-body`) теперь начинается с понятной строки итога по `verdict` и счётчикам пунктов сертификата (без `excluded`, у `no-behavior` все счётчики равны нулю), а неизменённые блоки отчёта и сертификата убраны ниже в свёрнутый раздел `>>> **Для агента**` … `>>>`; `verifyQaCommentPublication` по-прежнему принимает и ранее подтверждённые комментарии в прежнем виде.
 

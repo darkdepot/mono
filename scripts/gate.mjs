@@ -541,10 +541,10 @@ const MONO_REPO = "darkdepot/mono";
 const VALIDATION_FILES = [".github/workflows/validate.yml", "scripts/verify.mjs", "scripts/ci-wait-parts.mjs",
   "scripts/host-verification-sandbox.mjs", "scripts/host-verification-sandbox.test.mjs"];
 const SANDBOX_TEST = "macOS sandbox permits";
-const MAC_PATTERNS = ["watcher shares configured clocks", "Claude refuses a write grant", "cleanup after parent exit", "MONO-585: recipe leaves", "MONO-666"];
+const MAC_PATTERNS = ["watcher shares configured clocks", "cleanup after parent exit", "MONO-585: recipe leaves", "MONO-666"];
 export const MAC_TESTS = ["--test", "--test-reporter=tap", "--test-concurrency=2",
   `--test-name-pattern=^(${MAC_PATTERNS.join("|")})`,
-  "scripts/delivery-runtime.test.mjs", "scripts/claude-worker.test.mjs", "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
+  "scripts/delivery-runtime.test.mjs", "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
 // Node can report a passing file when its name filter selects no tests.
 function requireMacTests(tap, patterns) {
   const passed = [...tap.matchAll(/^ok \d+ - (.+)$/gm)].map(match => match[1]).filter(name => !/ # (SKIP|TODO)\b/i.test(name));
