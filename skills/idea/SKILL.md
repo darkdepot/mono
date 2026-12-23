@@ -21,7 +21,7 @@ description: >-
 - `references/record.md`: перед показом описания и записью (сразу, если проект уже есть в Linear);
 - `<корень>/references/contracts/project.md`: вместе с `references/record.md`;
 - `<корень>/references/owner-dialog.md`: до показа итога;
-- `<корень>/skills/research/references/plan.md`: перед вопросом о старте исследования;
+- `<корень>/skills/research/references/plan.md`: перед вопросом об утверждении идеи и старте;
 - `<корень>/skills/research/references/find-on-web.md`: перед внешним поиском;
 - `<корень>/references/scout-launch.md`: перед запуском разведчика.
 
