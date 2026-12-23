@@ -196,16 +196,53 @@ export function readOperation(root) {
   return op;
 }
 
-export function isOperationProcessDead(op, { isPidAlive = pidAlive, currentBootUuid = null } = {}) {
+function readLocalProcessStart(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    const res = spawnSync('ps', ['-p', String(pid), '-o', 'stat=,lstart='], {
+      encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.error || res.status !== 0) return null;
+    const line = String(res.stdout ?? '').trim();
+    if (!line) return null;
+    const m = /^(\S+)\s+(.+)$/.exec(line);
+    if (!m) return null;
+    if (m[1].startsWith('Z')) return false;
+    return m[2].trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function isProcessRecordAlive(record, { isPidAlive, readProcessStart }) {
+  if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 0) return false;
+  if (!isPidAlive(record.pid)) return false;
+  const shouldCheckStart = typeof readProcessStart === 'function' || isPidAlive === pidAlive;
+  if (!shouldCheckStart) return true;
+  const expectedStart = typeof record.procStart === 'string' && record.procStart.trim()
+    ? record.procStart.trim()
+    : null;
+  if (!expectedStart) return true;
+  const actual = typeof readProcessStart === 'function'
+    ? readProcessStart(record.pid)
+    : readLocalProcessStart(record.pid);
+  if (actual === false) return false;
+  if (typeof actual === 'string' && actual.trim()) {
+    return actual.trim() === expectedStart;
+  }
+  return Boolean(isPidAlive(record.pid));
+}
+
+export function isOperationProcessDead(op, { isPidAlive = pidAlive, readProcessStart = null, currentBootUuid = null } = {}) {
   if (!op) return true;
   if (currentBootUuid && op.bootUuid && currentBootUuid !== op.bootUuid) return true;
-  const agentAlive = op.agent?.pid ? Boolean(isPidAlive(op.agent.pid)) : false;
-  if (agentAlive) return false;
+  const alive = rec => isProcessRecordAlive(rec, { isPidAlive, readProcessStart });
+  if (alive(op.agent)) return false;
+  if (alive(op.child)) return false;
   // Installer explicitly recorded clean exit ('waiting' or 'stopped') before returning:
   // no live installer process remains even if an in-process caller stays alive.
   if (op.exitKind === 'waiting' || op.exitKind === 'stopped') return true;
-  const instAlive = op.installer?.pid ? Boolean(isPidAlive(op.installer.pid)) : false;
-  return !instAlive;
+  return !alive(op.installer);
 }
 
 function createOperationAtomic(root, op) {
@@ -243,7 +280,10 @@ export function archiveClosedOperation(root, op) {
   const historyDir = path.join(root, 'workbench/operations');
   durableDir(historyDir);
   const archiveFile = path.join(historyDir, `${op.id}.json`);
-  atomicJson(archiveFile, op);
+  const safeOp = typeof op?.packSource === 'string'
+    ? { ...op, packSource: sanitizeOperationPackSource(op.packSource) }
+    : op;
+  atomicJson(archiveFile, safeOp);
   return archiveFile;
 }
 
@@ -281,6 +321,54 @@ export function nextRollbackPublicationNumber(root, op = null, { home = os.homed
   return Math.max(onDiskNum, opPubNum, prevPubNum, intentPubNum) + 1;
 }
 
+const OP_SECRET_QUERY_RE = /^(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)$/i;
+const OP_SECRET_KEY_RE = /(?:api[_-]?key|token|secret|passw(?:or)?d|authorization|credential|session)/i;
+const OP_TOKEN_PATTERNS = [
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]'],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]'],
+  [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, '[REDACTED]'],
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
+  [/\blin_api_[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.?[A-Za-z0-9_-]*/g, '[REDACTED]'],
+];
+
+// Self-contained URL credential stripper for operation.json (no runtime.mjs import so hooks/ stays standalone).
+export function sanitizeOperationPackSource(rawSource) {
+  if (typeof rawSource !== 'string') return null;
+  const trimmed = rawSource.trim();
+  if (!trimmed) return null;
+  let cleaned = trimmed;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'ssh:') {
+        parsed.password = '';
+        if (parsed.username && parsed.username !== 'git') parsed.username = '';
+      } else {
+        parsed.username = '';
+        parsed.password = '';
+      }
+      for (const [key, value] of [...parsed.searchParams.entries()]) {
+        const valueLooksSecret = OP_TOKEN_PATTERNS.some(([pattern]) => {
+          pattern.lastIndex = 0;
+          return pattern.test(value);
+        });
+        if (OP_SECRET_QUERY_RE.test(key) || OP_SECRET_KEY_RE.test(key) || valueLooksSecret) {
+          parsed.searchParams.delete(key);
+        }
+      }
+      cleaned = parsed.toString();
+    } catch {
+      cleaned = trimmed.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/i, '$1');
+    }
+  }
+  for (const [pattern, replacement] of OP_TOKEN_PATTERNS) {
+    cleaned = cleaned.replace(pattern, replacement);
+  }
+  return cleaned;
+}
+
 export function createOperation(root, {
   id = `op-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
   tag,
@@ -298,8 +386,11 @@ export function createOperation(root, {
   packRoots = {},
   adapterFiles = null,
   isPidAlive = pidAlive,
+  readProcessStart = null,
   currentBootUuid = null,
   home = os.homedir(),
+  tempRepo = null,
+  packSource = null,
 } = {}) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
   const resolvedProductsRoot = productsRoot
@@ -330,6 +421,7 @@ export function createOperation(root, {
     locksTaken: false,
     startedReplacement: false,
     rollbackIntent: null,
+    rollbackOrigin: null,
     exitKind: null,
     outcome: null,
     readyAt: null,
@@ -340,6 +432,8 @@ export function createOperation(root, {
     waitingSinceClock: null,
     waitingReportAt: null,
     bootUuid,
+    tempRepo: tempRepo ? path.resolve(tempRepo) : null,
+    packSource: packSource ? sanitizeOperationPackSource(packSource) : null,
     installer: installer ?? { pid: process.pid, procStart: null, processGroup: process.pid },
     installerParent: installerParent ?? null,
     agent: null,
@@ -375,7 +469,7 @@ export function createOperation(root, {
         syncDir(path.dirname(operationPath(realRoot)));
         continue;
       }
-      const dead = isOperationProcessDead(existing, { isPidAlive, currentBootUuid });
+      const dead = isOperationProcessDead(existing, { isPidAlive, readProcessStart, currentBootUuid });
       // T7 (Probe 19, «Фаза отката в файле» row 4): dead operation WITH a recorded decision
       // (`installed` or `rolled-back`) and WITHOUT `readyAt` must finish finalization with 0 replacements,
       // never force a rollback or start a fresh installation!
@@ -432,13 +526,20 @@ export function createOperation(root, {
           draft.installerParent = payload.installerParent ?? null;
           draft.exitKind = null;
           if (!draft.rollbackIntent) {
+            const initialReason = draft.reason ?? 'возврат после гибели операции';
+            const initialStep = draft.stepDeadline?.step ?? draft.phase ?? null;
+            const recordedAt = new Date().toISOString();
             draft.rollbackIntent = {
-              reason: draft.reason ?? 'возврат после гибели операции',
+              reason: initialReason,
+              originalReason: initialReason,
+              originalStep: initialStep,
+              ...(draft.stepDeadline?.limitSeconds !== undefined ? { originalStepLimitSeconds: draft.stepDeadline.limitSeconds } : {}),
               publicationNumber: rbPubNum,
               attempt: 1,
-              recordedAt: new Date().toISOString(),
+              recordedAt,
             };
           }
+          preserveRollbackOrigin(draft);
           draft.phase = 'rollback';
         });
         return {
@@ -524,6 +625,9 @@ export function updateOperation(root, opId, mutator, { verifyWriter = null } = {
   const next = returned && typeof returned === 'object' ? returned : draft;
   next.schema = OPERATION_SCHEMA;
   next.id = opId;
+  if (typeof next.packSource === 'string') {
+    next.packSource = sanitizeOperationPackSource(next.packSource);
+  }
   next.updatedAt = new Date().toISOString();
   const file = operationPath(realRoot);
   atomicJson(file, next);
@@ -569,21 +673,72 @@ export function markOperationCollected(root, opId, options = {}) {
   }, options);
 }
 
+// Freeze original rollback trigger reason and step separately from mutable `reason` / `stepDeadline`,
+// so rollback retries and child steps never erase what originally triggered rollback.
+export function preserveRollbackOrigin(op, {
+  reason = null,
+  step = null,
+  stepLimitSeconds = null,
+  stepElapsedSeconds = null,
+} = {}) {
+  if (!op || typeof op !== 'object') return null;
+  const fallbackStep = step ?? op.stepDeadline?.step ?? op.phase ?? null;
+  const fallbackLimit = stepLimitSeconds ?? op.stepDeadline?.limitSeconds ?? null;
+  if (op.rollbackIntent && typeof op.rollbackIntent === 'object') {
+    if (op.rollbackIntent.originalReason === undefined) {
+      op.rollbackIntent.originalReason = op.rollbackIntent.reason ?? reason ?? op.reason ?? 'сбой установки';
+    }
+    if (op.rollbackIntent.originalStep === undefined) {
+      op.rollbackIntent.originalStep = op.rollbackOrigin?.step ?? fallbackStep;
+    }
+    if (op.rollbackIntent.originalStepLimitSeconds === undefined && fallbackLimit !== null) {
+      op.rollbackIntent.originalStepLimitSeconds = fallbackLimit;
+    }
+    if (op.rollbackIntent.originalStepElapsedSeconds === undefined && stepElapsedSeconds !== null) {
+      op.rollbackIntent.originalStepElapsedSeconds = stepElapsedSeconds;
+    }
+  }
+  if (!op.rollbackOrigin) {
+    const originReason = op.rollbackIntent?.originalReason ?? op.rollbackIntent?.reason ?? reason ?? op.reason ?? 'сбой установки';
+    const originStep = op.rollbackIntent?.originalStep ?? fallbackStep;
+    const originLimit = op.rollbackIntent?.originalStepLimitSeconds ?? fallbackLimit;
+    const originElapsed = op.rollbackIntent?.originalStepElapsedSeconds ?? stepElapsedSeconds;
+    op.rollbackOrigin = {
+      reason: originReason,
+      step: originStep,
+      ...(originLimit !== null && originLimit !== undefined ? { stepLimitSeconds: originLimit } : {}),
+      ...(originElapsed !== null && originElapsed !== undefined ? { stepElapsedSeconds: originElapsed } : {}),
+      recordedAt: op.rollbackIntent?.recordedAt ?? new Date().toISOString(),
+    };
+  }
+  return op.rollbackOrigin;
+}
+
 // Record rollback intent under pack-install.lock BEFORE touching pause, places or pointer.
-// Once rollbackIntent is recorded, direction and N+1 publication number are immutable across crashes.
+// Once rollbackIntent is recorded, direction, original trigger reason/step, and N+1 publication number are immutable across crashes.
 export function recordRollbackIntent(root, opId, {
   reason,
   publicationNumber,
   attempt = 1,
+  step = null,
+  stepLimitSeconds = null,
+  stepElapsedSeconds = null,
   priorVersion = null,
   priorSha = null,
   priorPackRoots = null,
   priorReadySha256 = null,
 }, options = {}) {
   return updateOperation(root, opId, op => {
+    const initialStep = step ?? op.stepDeadline?.step ?? op.phase ?? null;
+    const initialStepLimit = stepLimitSeconds ?? op.stepDeadline?.limitSeconds ?? null;
     if (!op.rollbackIntent) {
+      const initialReason = reason ?? 'сбой установки';
       op.rollbackIntent = {
-        reason: reason ?? 'сбой установки',
+        reason: initialReason,
+        originalReason: initialReason,
+        originalStep: initialStep,
+        ...(initialStepLimit !== null && initialStepLimit !== undefined ? { originalStepLimitSeconds: initialStepLimit } : {}),
+        ...(stepElapsedSeconds !== null && stepElapsedSeconds !== undefined ? { originalStepElapsedSeconds: stepElapsedSeconds } : {}),
         publicationNumber,
         attempt,
         priorVersion,
@@ -592,9 +747,27 @@ export function recordRollbackIntent(root, opId, {
         priorReadySha256,
         recordedAt: new Date().toISOString(),
       };
-    } else if (attempt > (op.rollbackIntent.attempt ?? 1)) {
-      op.rollbackIntent.attempt = attempt;
+    } else {
+      preserveRollbackOrigin(op, {
+        reason,
+        step: initialStep,
+        stepLimitSeconds: initialStepLimit,
+        stepElapsedSeconds,
+      });
+      if (attempt > (op.rollbackIntent.attempt ?? 1)) {
+        op.rollbackIntent.attempt = attempt;
+      }
+      if (reason && reason !== (op.rollbackIntent.originalReason ?? op.rollbackIntent.reason)) {
+        op.rollbackIntent.lastFailureReason = reason;
+        if (initialStep !== null) op.rollbackIntent.lastFailureStep = initialStep;
+      }
     }
+    preserveRollbackOrigin(op, {
+      reason,
+      step: initialStep,
+      stepLimitSeconds: initialStepLimit,
+      stepElapsedSeconds,
+    });
     op.holdU3 = true;
     op.phase = 'rollback';
     op.reason = op.rollbackIntent.reason;

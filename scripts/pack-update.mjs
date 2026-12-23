@@ -732,7 +732,7 @@ export function readBackgroundUpdateStatus(root, requestId = null) {
 
 export { isChatGptOrCodexProcess, inspectCodexLocalState };
 
-if (isMain(import.meta.url)) {
+async function runPackUpdateCli() {
   let resolvedRoot = null;
   let resolvedRequestId = null;
   let shouldCleanOneShot = false;
@@ -766,4 +766,11 @@ if (isMain(import.meta.url)) {
       try { cleanupSelfOneShotLaunchAgent({ env: process.env, root: resolvedRoot, requestId: resolvedRequestId }); } catch { /* best effort */ }
     }
   }
+}
+
+if (isMain(import.meta.url)) {
+  Promise.resolve().then(() => runPackUpdateCli()).catch(error => {
+    console.log(JSON.stringify({ code: 1, ok: false, state: 'failed', reason: error?.message ?? String(error) }));
+    process.exitCode = 1;
+  });
 }

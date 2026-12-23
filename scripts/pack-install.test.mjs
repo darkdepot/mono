@@ -20,7 +20,9 @@ import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
-import { installPack, installAntigravity } from './pack-install.mjs';
+import { buildGitFetchEnv, installPack, installAntigravity } from './pack-install.mjs';
+import { agentLogPath, INSTALLER_STEP_LIMITS_S } from './workbench-agent.mjs';
+import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
 import { pinAgents, publishProbe, restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
@@ -5396,4 +5398,312 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
     assert.equal(res.code, 0, JSON.stringify(res));
     assert.deepEqual(restarted, [{ root: f.root, argv: monoArgs, version: '1.1.0' }]);
   });
+});
+
+test('MONO-1131: pack-install CLI after handover, --mode rollback, and --background exit 0 without unsettled top-level await when workbench/updates/requests exists', async t => {
+  const f = workbenchFixture(t);
+  addRelease(f, '1.3.0');
+  const packInstallScript = path.resolve('scripts/pack-install.mjs');
+  const cliEnv = {
+    ...f.env,
+    PACK_REAL_GROUPS: '1',
+    MONO_DISABLE_TEMP_AGENT: '1',
+    MONO_CLAUDE_LOGIN_CHECK: 'off',
+  };
+  // Pre-create workbench/updates/requests — the exact on-disk condition that caused
+  // `await import('./pack-update.mjs')` inside top-level await to deadlock with exit code 13!
+  fs.mkdirSync(path.join(f.root, 'workbench/updates/requests'), { recursive: true });
+
+  // 1. Direct CLI install through isolated() + handover completes with exit code 0 (never code 13),
+  //    AND isolated() writes redacted child stderr to the operation log (never drops stderr or leaks secrets).
+  const leakedEnvSecret = 'mono1131-env-secret-value-xyz987';
+  const leakedGhToken = 'ghp_Mono1131IsolatedToken1234567890';
+  const leakedBearer = 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJtb25vIn0.sig1131';
+  const stderrHookFile = path.join(f.tmp, 'emit-child-stderr-1131.mjs');
+  fs.writeFileSync(stderrHookFile, [
+    'if (Number(process.env.MONO_PACK_INSTALL_PARENT) === process.ppid) {',
+    `  process.stderr.write(${JSON.stringify(`mono-1131-isolated-stderr env=${leakedEnvSecret} gh=${leakedGhToken} auth=${leakedBearer}\n`)});`,
+    '}',
+  ].join('\n'));
+  const installRun = spawnSync(process.execPath, [
+    packInstallScript,
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--tag', 'v1.2.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], {
+    env: {
+      ...cliEnv,
+      ANTHROPIC_API_KEY: leakedEnvSecret,
+      NODE_OPTIONS: `--import=${pathToFileURL(stderrHookFile).href}`,
+    },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  assert.equal(installRun.status, 0, `expected exit 0 after handover, got ${installRun.status}\nstdout: ${installRun.stdout}\nstderr: ${installRun.stderr}`);
+  assert.doesNotMatch(installRun.stderr, /unsettled top-level await/i);
+  const installOut = JSON.parse(installRun.stdout.trim());
+  assert.equal(installOut.code, 0);
+  assert.equal(installOut.outcome, 'installed');
+  assert.ok(installOut.operationId);
+  const archivedInstall = readOperationById(f.root, installOut.operationId);
+  assert.equal(archivedInstall?.open, false);
+  assert.equal(archivedInstall?.exitKind, 'handedOver');
+  assert.equal(archivedInstall?.outcome, 'installed');
+  const opLogPath = agentLogPath(f.root, installOut.operationId);
+  assert.equal(fs.existsSync(opLogPath), true, 'isolated() must write child stderr to operation log');
+  const opLogText = fs.readFileSync(opLogPath, 'utf8');
+  assert.match(opLogText, /mono-1131-isolated-stderr/u);
+  assert.match(opLogText, /\[REDACTED\]/u);
+  assert.equal(opLogText.includes(leakedEnvSecret), false, 'env secret must be redacted in operation log');
+  assert.equal(opLogText.includes(leakedGhToken), false, 'GitHub token must be redacted in operation log');
+  assert.equal(opLogText.includes('eyJhbGciOiJIUzI1NiJ9'), false, 'Bearer JWT must be redacted in operation log');
+
+  // 2. Rollback CLI (`--mode rollback --operation-id ...`) exits with code 0 and valid JSON, no code 13.
+  const mkPins = dir => ['settings.json', 'plugins/known_marketplaces.json'].map(name => {
+    const file = path.join(dir, name);
+    const doc = fs.existsSync(file) ? read(file) : {};
+    const isSettings = name === 'settings.json';
+    const cont = isSettings ? (doc.extraKnownMarketplaces ?? {}) : doc;
+    return {
+      file, exists: fs.existsSync(file), settings: isSettings,
+      hadContainer: isSettings && Object.hasOwn(doc, 'extraKnownMarketplaces'),
+      hadEntry: Object.hasOwn(cont, 'mono-marketplace'),
+      entry: cont['mono-marketplace'] ?? null,
+    };
+  });
+  const basePlaces = [
+    ...f.profiles.map(dir => ({
+      kind: 'claude', place: dir, existed: true, profileRecords: mkPins(dir),
+      previous: { tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha, folders: [path.join(dir, 'plugins/cache/mono-marketplace/mono/1.2.0')] },
+    })),
+    {
+      kind: 'codex', place: f.env.CODEX_HOME, existed: true,
+      previous: { tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha, folders: [path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.2.0')] },
+    },
+  ];
+  atomicJson(path.join(f.root, 'landing/install/v1.3.0.json'), {
+    tag: 'v1.3.0', sha: f.releases['v1.3.0'].sha, version: '1.3.0', createdAt: new Date().toISOString(),
+    snapshot: path.join(f.root, 'control.json.pre-update-1.3.0'),
+    places: basePlaces,
+  });
+  atomicJson(path.join(f.root, 'control.json.pre-update-1.3.0'), { state: 'idle' });
+  const readyPrevRaw = fs.readFileSync(f.ready, 'utf8');
+  atomicJson(f.progress('1.3.0'), {
+    phase: 'install', intents: [], pauseActive: false,
+    workbench: {
+      productRoot: f.product, rolesOnly: false, codex: f.env.CODEX_HOME,
+      codexOutsideWorkbench: true,
+      previous: readyPrevRaw,
+      active: JSON.parse(readyPrevRaw),
+      created: [],
+      places: basePlaces,
+    },
+  });
+  const opRb = createOperation(f.root, {
+    id: 'op-1131-cli-rb', tag: 'v1.3.0', version: '1.3.0', sha: f.releases['v1.3.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), home: f.home,
+    installer: { pid: 999133, procStart: 'Wed Dec 23 16:05:00 2026', processGroup: 999133 },
+  }).operation;
+  updateOperation(f.root, opRb.id, d => {
+    d.phase = 'rollback';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+    d.codexOutsideWorkbench = true;
+    d.stepDeadline = { step: 'pointer', startedClock: null, limitSeconds: INSTALLER_STEP_LIMITS_S.pointer };
+    d.rollbackIntent = { reason: 'исходная причина отката pointer MONO-1131', publicationNumber: 2, attempt: 1, recordedAt: new Date().toISOString() };
+  });
+
+  const rbRun = spawnSync(process.execPath, [
+    packInstallScript,
+    '--root', f.root,
+    '--products-root', path.dirname(f.root),
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--operation-id', opRb.id,
+    '--mode', 'rollback',
+    '--tag', 'v1.3.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(rbRun.status, 0, `expected rollback CLI exit 0, got ${rbRun.status}\nstdout: ${rbRun.stdout}\nstderr: ${rbRun.stderr}`);
+  assert.doesNotMatch(rbRun.stderr, /unsettled top-level await/i);
+  const rbOut = JSON.parse(rbRun.stdout.trim());
+  assert.equal(rbOut.code, 0);
+  assert.equal(rbOut.outcome, 'rolled-back');
+  assert.equal(readOperation(f.root), null);
+  const archivedRb = readOperationById(f.root, opRb.id);
+  assert.equal(archivedRb?.outcome, 'rolled-back');
+  assert.equal(archivedRb?.rollbackOrigin?.reason, 'исходная причина отката pointer MONO-1131');
+  assert.equal(archivedRb?.rollbackOrigin?.step, 'pointer');
+  assert.equal(archivedRb?.rollbackIntent?.originalReason, 'исходная причина отката pointer MONO-1131');
+  assert.equal(archivedRb?.rollbackIntent?.originalStep, 'pointer');
+  assert.equal(read(f.ready).version, '1.2.0');
+
+  // 3. `pointer` step deadline recorded during installPack uses the shared 10-minute constant (never 10 s).
+  let observedPointerLimit = null;
+  const pointerCheck = await f.run({
+    tag: 'v1.3.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+    onAfterSwitch: () => {
+      observedPointerLimit = readOperation(f.root)?.stepDeadline?.limitSeconds ?? null;
+    },
+  });
+  assert.equal(pointerCheck.outcome, 'installed', JSON.stringify(pointerCheck));
+  assert.equal(observedPointerLimit, INSTALLER_STEP_LIMITS_S.pointer);
+  assert.ok(observedPointerLimit >= 600, `pointer step limit must be >= 600 s, got ${observedPointerLimit}`);
+
+  // 4. `--background --detached` CLI also exits cleanly with code 0 (no top-level await deadlock).
+  const bgRun = spawnSync(process.execPath, [
+    packInstallScript,
+    '--background',
+    '--detached',
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--tag', 'v1.3.0',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(bgRun.status, 0, `expected --background exit 0, got ${bgRun.status}\nstdout: ${bgRun.stdout}\nstderr: ${bgRun.stderr}`);
+  assert.doesNotMatch(bgRun.stderr, /unsettled top-level await/i);
+  const bgOut = JSON.parse(bgRun.stdout.trim());
+  assert.equal(bgOut.code, 0);
+  assert.equal(bgOut.started, true);
+  if (Number.isSafeInteger(bgOut.pid) && bgOut.pid > 0) {
+    try { process.kill(-bgOut.pid, 'SIGTERM'); } catch {}
+    try { await waitForPidExit(bgOut.pid, { signal: 'SIGTERM', graceMs: 5_000, timeoutMs: DEFAULT_CHILD_EMERGENCY_MS }); } catch {}
+  }
+
+  // 5. Astra r1 Blocker #2: `--mode rollback` WITHOUT `--operation-id` on a new tag (no open rollback op,
+  //    no unfinished rollback in progress.json) installs NOTHING and returns exit 0 with «откатывать нечего».
+  addRelease(f, '1.4.0');
+  const readyBeforeNoopRb = read(f.ready);
+  const noopRbRun = spawnSync(process.execPath, [
+    packInstallScript,
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--mode', 'rollback',
+    '--tag', 'v1.4.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(noopRbRun.status, 0, `expected exit 0 for nothing-to-rollback, got ${noopRbRun.status}\nstdout: ${noopRbRun.stdout}\nstderr: ${noopRbRun.stderr}`);
+  const noopRbOut = JSON.parse(noopRbRun.stdout.trim());
+  assert.equal(noopRbOut.code, 0);
+  assert.equal(noopRbOut.outcome, 'nothing-to-rollback');
+  assert.match(noopRbOut.reason ?? '', /откатывать нечего/u);
+  assert.equal(read(f.ready).version, readyBeforeNoopRb.version, '--mode rollback with nothing to roll back must NOT install the new tag');
+  assert.equal(readOperation(f.root), null, '--mode rollback with nothing to roll back must NOT create an open operation');
+
+  // 6. Astra r1 Important #3: Standalone install via MONO_PACK_SOURCE records both `tempRepo` and `packSource` on operation.json.
+  let observedTempRepo = null;
+  let observedPackSource = null;
+  const srcInstall = await installPack({
+    root: f.root,
+    config: f.options.config,
+    home: f.home,
+    env: { ...cliEnv, MONO_PACK_SOURCE: f.repo },
+    tag: 'v1.4.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+    onAfterSwitch: () => {
+      const cur = readOperation(f.root);
+      observedTempRepo = cur?.tempRepo ?? null;
+      observedPackSource = cur?.packSource ?? null;
+    },
+  }, f.host);
+  assert.equal(srcInstall.outcome, 'installed', JSON.stringify(srcInstall));
+  assert.equal(observedPackSource, f.repo, 'MONO_PACK_SOURCE must be persisted in operation.json.packSource');
+  assert.ok(observedTempRepo && path.basename(observedTempRepo).startsWith('mono-pack-repo-'), `expected tempRepo path recorded on operation.json, got ${observedTempRepo}`);
+
+  // 7. Astra r2 #2: `--detach --mode rollback` checks «откатывать нечего» BEFORE creating an operation
+  //    AND never marks foreign unfinished progress journals `superseded`; pre-opened rollback op closes as
+  //    `nothing-to-rollback` and also leaves foreign journals untouched.
+  const foreignProgressFile = path.join(f.root, 'landing/install/v0.99.0.progress.json');
+  atomicJson(foreignProgressFile, { phase: 'install', intents: [] });
+
+  const detachNoopRb = spawnSync(process.execPath, [
+    packInstallScript,
+    '--detach',
+    '--mode', 'rollback',
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--tag', 'v1.4.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(detachNoopRb.status, 0, `expected --detach --mode rollback exit 0, got ${detachNoopRb.status}\nstdout: ${detachNoopRb.stdout}\nstderr: ${detachNoopRb.stderr}`);
+  const detachNoopOut = JSON.parse(detachNoopRb.stdout.trim());
+  assert.equal(detachNoopOut.code, 0);
+  assert.equal(detachNoopOut.started, false);
+  assert.equal(detachNoopOut.outcome, 'nothing-to-rollback');
+  assert.match(detachNoopOut.reason ?? '', /откатывать нечего/u);
+  assert.equal(readOperation(f.root), null, '--detach --mode rollback must NOT create an operation when nothing is to roll back');
+  assert.equal(read(foreignProgressFile).outcome, undefined, '--detach --mode rollback must NOT mark foreign progress journals superseded');
+
+  // Pre-opened operation with no rollback state -> `--mode rollback --operation-id` closes it with `nothing-to-rollback`
+  // and still does NOT mark foreign journals superseded.
+  const preOpenNoop = createOperation(f.root, {
+    id: 'op-1131-r2-preopen-noop', tag: 'v1.4.0', version: '1.4.0', sha: f.releases['v1.4.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), home: f.home,
+    installer: { pid: process.pid, procStart: null, processGroup: process.pid },
+  }).operation;
+  const preOpenRbRun = spawnSync(process.execPath, [
+    packInstallScript,
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--operation-id', preOpenNoop.id,
+    '--mode', 'rollback',
+    '--tag', 'v1.4.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(preOpenRbRun.status, 0, `expected pre-opened rollback exit 0, got ${preOpenRbRun.status}\nstdout: ${preOpenRbRun.stdout}\nstderr: ${preOpenRbRun.stderr}`);
+  const preOpenRbOut = JSON.parse(preOpenRbRun.stdout.trim());
+  assert.equal(preOpenRbOut.code, 0);
+  assert.equal(preOpenRbOut.outcome, 'nothing-to-rollback');
+  assert.equal(readOperation(f.root), null, 'pre-opened operation with nothing to roll back must be closed and removed');
+  const closedPreOpen = readOperationById(f.root, preOpenNoop.id);
+  assert.equal(closedPreOpen?.open, false);
+  assert.equal(closedPreOpen?.outcome, 'nothing-to-rollback');
+  assert.equal(read(foreignProgressFile).outcome, undefined, 'nothing-to-rollback must NOT mark foreign progress journals superseded');
+  fs.rmSync(foreignProgressFile, { force: true });
+
+  // 8. Astra r2 #3: `--repo` install NEVER saves MONO_PACK_SOURCE into operation.json, and rollback fetches
+  //    take GitHub auth tokens strictly from runtime env (never from persisted files).
+  addRelease(f, '1.5.0');
+  let observedPackSourceWithRepo = 'sentinel';
+  const dirtyEnvSource = 'https://user:leakedPass1131@github.com/darkdepot/mono.git?token=leakedTok1131&X-Amz-Signature=leakedSig1131';
+  const repoInstall = await installPack({
+    root: f.root,
+    repo: f.repo,
+    config: f.options.config,
+    home: f.home,
+    env: { ...cliEnv, MONO_PACK_SOURCE: dirtyEnvSource },
+    tag: 'v1.5.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+    onAfterSwitch: () => {
+      observedPackSourceWithRepo = readOperation(f.root)?.packSource ?? null;
+    },
+  }, f.host);
+  assert.equal(repoInstall.outcome, 'installed', JSON.stringify(repoInstall));
+  assert.equal(observedPackSourceWithRepo, null, '--repo install must NOT persist MONO_PACK_SOURCE into operation.json');
+  const archivedRepoOpRaw = fs.readFileSync(path.join(f.root, 'workbench/operations', `${repoInstall.operationId}.json`), 'utf8');
+  assert.equal(archivedRepoOpRaw.includes('leakedPass1131'), false);
+  assert.equal(archivedRepoOpRaw.includes('leakedTok1131'), false);
+  assert.equal(archivedRepoOpRaw.includes('leakedSig1131'), false);
+
+  const rtToken = 'ghp_Mono1131RuntimeRollbackToken12345';
+  const ghFetchEnv = buildGitFetchEnv('https://github.com/darkdepot/mono.git', { GH_TOKEN: rtToken });
+  assert.equal(ghFetchEnv.GIT_CONFIG_COUNT, '1');
+  assert.equal(ghFetchEnv.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraHeader');
+  assert.equal(ghFetchEnv.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${rtToken}`).toString('base64')}`);
+  assert.equal(buildGitFetchEnv('https://github.com/darkdepot/mono.git', {}).GIT_CONFIG_COUNT, undefined);
+  assert.equal(buildGitFetchEnv('file:///tmp/local-repo', { GH_TOKEN: rtToken }).GIT_CONFIG_COUNT, undefined);
 });

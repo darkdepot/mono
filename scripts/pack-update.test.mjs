@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, readJson } from './runtime.mjs';
+import { atomicJson, processStart, readJson } from './runtime.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 import {
   buildUpdateEnv,
@@ -427,7 +427,7 @@ test('MONO-1090: newer request B arriving while live operation A runs stays queu
         createOperation(f.root, {
           tag: f.v11.tag, version: '1.1.0', sha: f.v11.sha, mode: 'work',
           productsRoot: path.dirname(f.root), profiles: ['.claude'], bootUuid: BOOT_A,
-          installer: { pid: process.pid, procStart: 'T1', processGroup: process.pid },
+          installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid },
           currentBootUuid: BOOT_A, home: f.home,
         });
         aStarted();

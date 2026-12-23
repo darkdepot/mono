@@ -2024,9 +2024,12 @@ export function redactEnvSecrets(text, env = process.env, route = null) {
   return out;
 }
 
+export const SECRET_QUERY_PARAM_RE = /^(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)$/i;
+
 const LOG_SECRET_PATTERNS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, '$1[REDACTED]@'],
+  [/([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)=)[^&#\s"'<>)]+/gi, '$1[REDACTED]'],
   [/\b((?:set-)?cookie\s*[:=]\s*)([^\r\n)]*)/gi, (_, prefix, rest) => prefix + rest.replace(/=\s*("[^"]*"|[^;\s)]*)/g, '=[REDACTED]')],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]'],
   [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]'],
@@ -2047,6 +2050,35 @@ export function redactSecrets(text, env = process.env, route = null) {
     out = out.replace(pattern, replacement);
   }
   return out;
+}
+
+// Strip embedded credentials (userinfo and secret query parameters) from URLs before persisting to state files.
+export function sanitizeUrlCredentials(rawUrl, env = process.env) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let cleaned = trimmed;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'ssh:') {
+        parsed.password = '';
+        if (parsed.username && parsed.username !== 'git') parsed.username = '';
+      } else {
+        parsed.username = '';
+        parsed.password = '';
+      }
+      for (const [key, value] of [...parsed.searchParams.entries()]) {
+        if (SECRET_QUERY_PARAM_RE.test(key) || redactSecrets(`?${key}=${value}`, env) !== `?${key}=${value}`) {
+          parsed.searchParams.delete(key);
+        }
+      }
+      cleaned = parsed.toString();
+    } catch {
+      cleaned = trimmed.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/i, '$1');
+    }
+  }
+  return redactSecrets(cleaned, env);
 }
 
 if (isMain(import.meta.url)) {
