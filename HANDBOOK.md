@@ -3086,25 +3086,25 @@ UUID and the rejection. Do not copy chats. Missing proof stops the release.
 Keep the previous complete bundle available for rollback. After `publishWorkbench`
 switches `ready.json` and verifies the new publication, `pruneWorkbenchAgentFiles`
 refreshes durable per-file SHA-256 records and `supersededAt` timestamps in
-`workbench/agent-files.json` (preserving recorded hashes even across same-tag
-reinstalls that reset `progress.workbench.created`). Under a non-blocking shared
-probe lock (skipping pruning if a probe update holds its lock, and re-reading
-probe hashes inside the lock right before moving), it moves superseded Mono-owned
-`mono-<product>-wb-<hash>-*.md` role sets (both older hashes of active products
-and leftover sets of products retired from `workbench/products.json`) into
+`workbench/agent-files.json` (preserving recorded hashes across same-tag
+reinstalls that reset `progress.workbench.created` and keeping them after sets
+are archived). Under a non-blocking shared probe lock (skipping pruning if a
+probe update holds its lock, and re-reading probe hashes inside the lock right
+before moving), it moves superseded Mono-owned `mono-<product>-wb-<hash>-*.md`
+role sets (both older hashes of active products and leftover sets of products
+retired from `workbench/products.json`) into
 `~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/` once they have
-been superseded for at least 7 days (legacy sets with no `supersededAt` record
-and file `mtime` older than 7 days are eligible right away), and expires archive
-date folders older than 30 days. Going forward, files with a recorded hash move
-only on exact SHA-256 match so user edits stay untouched; legacy files without
-any recorded hash fall back to Mono frontmatter matching because archiving is
-reversible. Cross-volume `EXDEV` moves are skipped in place (never copy+unlink),
+been superseded for at least 14 days (legacy sets with no `supersededAt` record
+start their 14-day clock on the first prune run rather than trusting file
+`mtime`), always keeping the active `ready.json`, rollback (`previous`), and
+probe hashes, and expires archive date folders older than 30 days. Going
+forward, files with a recorded hash move only on exact SHA-256 match so user
+edits stay untouched; legacy files without any recorded hash fall back to Mono
+frontmatter matching because archiving is reversible within the 30-day retention
+window. Cross-volume `EXDEV` moves are skipped in place (never copy+unlink),
 and non-Workbench, symlinked, hardlinked, or unknown-product files remain
-untouched. If a long-lived session bound to an older publication reads a role
-file that was already archived, `workbench.mjs` (`uniqueDefinition`) verifies
-and restores it in place from `~/.mono-agent-workflow/archive/agent-files/`
-automatically. A rollback to a pack without Workbench support must revoke
-readiness and preserve personal edits.
+untouched. A rollback to a pack without Workbench support must revoke readiness
+and preserve personal edits.
 A repeat full install before publication keeps each profile's original `agents`
 target from the first attempt so rollback and retries never target a moved folder.
 ### Workbench session checks

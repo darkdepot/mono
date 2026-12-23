@@ -674,7 +674,7 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 const WB_ROLE_FILE_RE = /^mono-([a-z0-9][a-z0-9-]*)-wb-([a-f0-9]{20})-([a-z-]+)\.md$/u;
 const ARCHIVE_DATE_DIR_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
 const AGENT_FILES_LEDGER_SCHEMA = 1;
-export const SUPERSEDED_ROLE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+export const SUPERSEDED_ROLE_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
 export const ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const agentFilesLedgerPath = root => path.join(root, 'workbench/agent-files.json');
 
@@ -902,7 +902,7 @@ function isMonoOwnedRoleFile(file, baseName, rawBytes, recordedHashes, ledgerFil
     return actualSha === ledgerSha || Boolean(journalSet?.has(actualSha));
   }
   // Legacy pre-ledger file with no recorded hash: accept valid Mono Workbench frontmatter
-  // because moving into the archive is reversible.
+  // because moving into the archive is reversible within the 30-day retention window.
   let textContent;
   try { textContent = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes); }
   catch { return false; }
@@ -1037,9 +1037,10 @@ function pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs) {
 
 // Move superseded Mono-owned Workbench role bundles out of each profile's agents
 // folder into ~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/ after
-// the 7-day grace period, preserving current, rollback (previous) and active
-// probe hashes, keeping per-file SHA records across reinstalls, and expiring
-// archive date folders older than 30 days.
+// the 14-day grace period (legacy sets start their clock on first prune),
+// preserving current, rollback (previous) and active probe hashes, keeping
+// per-file SHA records across reinstalls and archival, and expiring archive date
+// folders older than 30 days.
 export function pruneWorkbenchAgentFiles({
   location,
   ready,
@@ -1104,7 +1105,7 @@ export function pruneWorkbenchAgentFiles({
   for (const [file, set] of history.fileHashes.entries()) {
     if (set.size === 1 && !Object.hasOwn(ledger.files, file)) {
       const [onlySha] = set;
-      if (/^[a-f\d]{64}$/.test(onlySha) && stat(file)?.isFile()) {
+      if (/^[a-f\d]{64}$/.test(onlySha)) {
         ledger.files[file] = onlySha;
         ledgerDirty = true;
       }
@@ -1204,7 +1205,6 @@ export function pruneWorkbenchAgentFiles({
       seenDirs.add(agents);
 
       const candidatesByPrefix = new Map();
-      const prefixMaxMtimeMs = new Map();
       for (const entry of fs.readdirSync(agents, { withFileTypes: true })) {
         if (entry.isDirectory() || entry.isSymbolicLink() || !entry.isFile()) continue;
         const parsed = parseWorkbenchRoleFilename(entry.name);
@@ -1231,8 +1231,6 @@ export function pruneWorkbenchAgentFiles({
           candidatesByPrefix.set(parsed.prefix, list);
         }
         list.push({ file, name: entry.name, parsed });
-        const prevMax = prefixMaxMtimeMs.get(parsed.prefix) ?? -Infinity;
-        if (info.mtimeMs > prevMax) prefixMaxMtimeMs.set(parsed.prefix, info.mtimeMs);
       }
 
       const eligible = [];
@@ -1245,14 +1243,13 @@ export function pruneWorkbenchAgentFiles({
             continue;
           }
         } else {
-          const maxMtimeMs = prefixMaxMtimeMs.get(prefix) ?? nowMs;
-          if (nowMs - maxMtimeMs < graceMs) {
-            ledger.supersededAt[prefix] = nowIso;
-            ledgerDirty = true;
-            deferredGraceCount += items.length;
-            survivingPrefixes.add(prefix);
-            continue;
-          }
+          // Legacy set with no supersededAt record: start the grace clock on first
+          // prune run instead of trusting file mtime, so old bound sessions stay safe.
+          ledger.supersededAt[prefix] = nowIso;
+          ledgerDirty = true;
+          deferredGraceCount += items.length;
+          survivingPrefixes.add(prefix);
+          continue;
         }
         for (const item of items) eligible.push(item);
       }
@@ -1306,10 +1303,6 @@ export function pruneWorkbenchAgentFiles({
           const res = archiveRoleFile(file, destDir, name);
           if (res.moved) {
             archived.push({ from: file, to: res.dest, product: parsed.product, hash: parsed.hash20 });
-            if (Object.hasOwn(ledger.files, file)) {
-              delete ledger.files[file];
-              ledgerDirty = true;
-            }
             movedHere += 1;
           } else if (res.skippedExdev) {
             skippedExdev.push(file);
@@ -1331,12 +1324,6 @@ export function pruneWorkbenchAgentFiles({
       for (const prefix of Object.keys(ledger.supersededAt)) {
         if (!survivingPrefixes.has(prefix)) {
           delete ledger.supersededAt[prefix];
-          ledgerDirty = true;
-        }
-      }
-      for (const file of Object.keys(ledger.files)) {
-        if (seenDirs.has(path.dirname(file)) && !stat(file)) {
-          delete ledger.files[file];
           ledgerDirty = true;
         }
       }

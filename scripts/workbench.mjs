@@ -13,7 +13,7 @@ import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs, 
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
-import { agentsDir, antigravityProfile, customProfileName, NOT_INSTALLED, profileName, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { classifySession, probesBaseDir, readProbeManifest, readPublication, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { boundPackRoot, digest, isMain } from './runtime.mjs';
@@ -33,130 +33,14 @@ const json = (file, before) => JSON.parse(bytes(file, before));
 const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 const emptyTimeline = () => ({ events: [], tools: new Set(), agents: new Set(), instructions: [], summaries: [], seenLinear: false });
 
-function restoreRoleFromArchive(ctx, name, targetDir) {
-  let archiveHome;
-  try { archiveHome = fs.realpathSync(ctx.home ?? home); }
-  catch { return null; }
-  const archiveBase = path.join(archiveHome, '.mono-agent-workflow/archive/agent-files');
-  const baseInfo = stat(archiveBase);
-  if (!baseInfo?.isDirectory() || baseInfo.isSymbolicLink()) return null;
-  if (fs.realpathSync(archiveBase) !== archiveBase) return null;
-
-  const targetFile = path.join(targetDir, name + '.md');
-  const expectedName = name + '.md';
-  const collisionPrefix = name + '.';
-  const owner = path.dirname(targetDir);
-  const preferredSubdir = profileName(archiveHome, owner) ?? customProfileName(owner);
-
-  let dateDirs;
-  try {
-    dateDirs = fs.readdirSync(archiveBase, { withFileTypes: true })
-      .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && /^\d{4}-\d{2}-\d{2}$/u.test(entry.name))
-      .map(entry => entry.name)
-      .sort()
-      .reverse();
-  } catch { return null; }
-
-  for (const dateName of dateDirs) {
-    const dateDir = path.join(archiveBase, dateName);
-    let subdirs;
-    try {
-      subdirs = fs.readdirSync(dateDir, { withFileTypes: true })
-        .filter(entry => entry.isDirectory() && !entry.isSymbolicLink())
-        .map(entry => entry.name);
-    } catch { continue; }
-    subdirs.sort((a, b) => (a === preferredSubdir ? -1 : b === preferredSubdir ? 1 : a.localeCompare(b)));
-
-    for (const sub of subdirs) {
-      const subDir = path.join(dateDir, sub);
-      let entries;
-      try { entries = fs.readdirSync(subDir, { withFileTypes: true }); }
-      catch { continue; }
-      const candidates = entries
-        .filter(e => e.isFile() && !e.isSymbolicLink() &&
-          (e.name === expectedName || (e.name.startsWith(collisionPrefix) && e.name.endsWith('.md'))))
-        .map(e => e.name)
-        .sort((a, b) => (a === expectedName ? -1 : b === expectedName ? 1 : a.localeCompare(b)));
-
-      for (const candName of candidates) {
-        const cand = path.join(subDir, candName);
-        const info = stat(cand);
-        if (!info?.isFile() || info.isSymbolicLink()) continue;
-        let realCand;
-        try { realCand = fs.realpathSync(cand); } catch { continue; }
-        if (realCand !== cand) continue;
-        let candBytes;
-        try { candBytes = fs.readFileSync(cand); } catch { continue; }
-        try { checkWorkbenchRole(ctx.bundle, name, candBytes); }
-        catch { continue; }
-
-        const dirInfo = stat(targetDir);
-        if (dirInfo && (!dirInfo.isDirectory() || dirInfo.isSymbolicLink())) return null;
-        if (!dirInfo) {
-          try { fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 }); }
-          catch { return null; }
-        }
-        try {
-          fs.linkSync(cand, targetFile);
-          try { fs.unlinkSync(cand); } catch {}
-        } catch (error) {
-          if (error?.code === 'EEXIST') {
-            // Concurrent restore already placed the file; verify below.
-          } else if (error?.code === 'EXDEV') {
-            const temp = `${targetFile}.${crypto.randomUUID()}.tmp`;
-            let linked = false;
-            try {
-              const fd = fs.openSync(temp, 'wx', 0o600);
-              try {
-                try {
-                  fs.writeFileSync(fd, candBytes);
-                  fs.fsyncSync(fd);
-                } finally {
-                  fs.closeSync(fd);
-                }
-                try {
-                  fs.linkSync(temp, targetFile);
-                  linked = true;
-                } catch (linkErr) {
-                  if (linkErr?.code !== 'EEXIST') throw linkErr;
-                }
-              } finally {
-                try { fs.unlinkSync(temp); } catch {}
-              }
-            } catch {
-              return null;
-            }
-            if (linked) { try { fs.unlinkSync(cand); } catch {} }
-          } else {
-            return null;
-          }
-        }
-        try {
-          const nowDate = new Date();
-          fs.utimesSync(targetFile, nowDate, nowDate);
-        } catch {}
-        try {
-          const restoredRole = checkWorkbenchRole(ctx.bundle, name, rawBytes(targetFile));
-          console.error(`Workbench: восстановлено определение роли из архива ${cand} -> ${targetFile}`);
-          return { role: restoredRole, file: targetFile };
-        } catch {
-          return null;
-        }
-      }
-    }
-  }
-  return null;
-}
-
 function uniqueDefinition(ctx, name) {
   const role = Object.values(ctx.bundle.roles).find(item => item.name === name);
   need(role, 'неизвестная или устаревшая роль');
-  const resolveHome = ctx.home ? fs.realpathSync(ctx.home) : home;
   const dirs = [];
   for (const base of [ctx.configDir, ctx.profileDir]) {
     if (!base) continue;
     let dir;
-    try { dir = agentsDir(base, { home: resolveHome, allowedOwners: ctx.allowedOwners }); }
+    try { dir = agentsDir(base, { home, allowedOwners: ctx.allowedOwners }); }
     catch { dir = path.join(stat(base) ? fs.realpathSync(base) : base, 'agents'); }
     if (!dirs.includes(dir)) dirs.push(dir);
   }
@@ -170,10 +54,6 @@ function uniqueDefinition(ctx, name) {
         throw error;
       }
     }
-  }
-  for (const dir of dirs) {
-    const restored = restoreRoleFromArchive(ctx, name, dir);
-    if (restored) return restored;
   }
   return { role, file: '' };
 }
