@@ -6,6 +6,14 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.78.0] - 2026-12-23
+
+<!-- fragment: MONO-1101 sha256:e907965bb6d2f93434c551d8a9044d6f894566335813f7f3c7751180447640df -->
+- Cut review round time (single-pass review dropping serial `code-review-checker` and `remark-check` passes, `GROUP_DIFF_BYTES` 200 KB → 700 KB, `GROUP_CONCURRENCY` 2 → 8, reviewer session reuse via `codex exec resume`/`claude --resume` with delta-only prompts, parallel CI+review for all `ciVerification` repos and CI-fix pushes, preserving finished reviews and `reviewGroupStore` on red CI, batched diff and GraphQL reads) and auto-merge green approved PRs via `scripts/orchestrator/auto-merge.mjs` (`collector.mjs`, `ship-pr.mjs ready --auto-merge`, `deploy.mjs merge --no-wait-landing`) (MONO-1101)
+
+<!-- fragment: MONO-1102 sha256:e76ffa04c286db05ef3b81c1e7f17612659755b90ee1871eaa17f12984a874f6 -->
+- Overlapped CI and review with 3-second polling for every `ciVerification` repository by removing the `darkdepot/mono` hardcode (`isMonoCiReview`) and serial `waitCiBeforeCollection`, removed product-wide `hostRunsInProgress` freezes from dispatch and `beginCollection`, and parallelized host verification with review using warm Seatbelt APFS volumes, reused Git checkouts, and once-per-boot sandbox probes (MONO-1102).
+
 ## [0.77.0] - 2026-12-23
 
 <!-- fragment: MONO-1106 sha256:47520ac13eda2b78b9498da8dd5a6cdf1e4eba929ab332b457bfa220a31e78b7 -->
