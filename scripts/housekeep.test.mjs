@@ -456,6 +456,19 @@ test("R2-6: background spawn attaches error handler for async EAGAIN and catches
   fs.mkdirSync(stateRoot, { recursive: true });
   const logFile = path.join(stateRoot, "housekeep.log");
 
+  const bgEnabledEnv = { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "1" };
+  // 0. Disabled via MONO_HOUSEKEEP_BACKGROUND=0 -> no spawn and no housekeep.log created.
+  const disabledRes = spawnHousekeepBackground({
+    stateRoot,
+    reason: "retire",
+    retireAttempt: true,
+    issue: "MONO-9",
+    attempt: 1,
+    env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "0" },
+  });
+  assert.deepEqual(disabledRes, { spawned: false, reason: "disabled" });
+  assert.equal(fs.existsSync(logFile), false, "disabled background spawn must not touch housekeep.log");
+
   // 1. Async EventEmitter 'error' event (EAGAIN) on next tick -> handled, logged, no crash!
   let fakeChild = null;
   const asyncRes = spawnHousekeepBackground({
@@ -464,6 +477,7 @@ test("R2-6: background spawn attaches error handler for async EAGAIN and catches
     retireAttempt: true,
     issue: "MONO-9",
     attempt: 1,
+    env: bgEnabledEnv,
     spawnFn: () => {
       fakeChild = new EventEmitter();
       fakeChild.pid = undefined;
@@ -485,6 +499,7 @@ test("R2-6: background spawn attaches error handler for async EAGAIN and catches
   const syncRes = spawnHousekeepBackground({
     stateRoot,
     reason: "watcher-daily",
+    env: bgEnabledEnv,
     spawnFn: () => {
       const err = new Error("spawn EMFILE");
       err.code = "EMFILE";
@@ -870,19 +885,27 @@ test("B8b: retire.mjs triggers cheap attempt-only cleanup (exact issue+attempt, 
   const res = spawnSync(
     process.execPath,
     [retireScript, "--root", orchRoot, "--issue", "MONO-777", "--attempt", "1", "--mode", "retry"],
-    { cwd: tmp, encoding: "utf8", timeout: 30_000, env: { ...process.env, MONO_HOST: "cli" } },
+    { cwd: tmp, encoding: "utf8", timeout: 30_000, env: { ...process.env, MONO_HOST: "cli", MONO_HOUSEKEEP_BACKGROUND: "1" } },
   );
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /^retire: MONO-777 a1 retired \(retry\)/u);
 
   const logFile = path.join(stateRoot, "housekeep.log");
-  const deadline = Date.now() + 8_000;
+  const lockFile = path.join(stateRoot, "housekeep.lock");
+  const bgStillRunning = () => {
+    const ps = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+    if (ps.status !== 0) return false;
+    return ps.stdout.split("\n").some(line => line.includes("housekeep.mjs") && line.includes(stateRoot));
+  };
+  const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
-    if (fs.existsSync(logFile) && fs.readFileSync(logFile, "utf8").includes("housekeep(retire)") && !fs.existsSync(copy777a1Old)) {
+    const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
+    if (/housekeep\(retire\).*\n/.test(logText) && !fs.existsSync(copy777a1Old) && !fs.existsSync(lockFile) && !bgStillRunning()) {
       break;
     }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
+  assert.equal(bgStillRunning(), false, "background housekeep process must exit before temp cleanup");
   assert.equal(fs.existsSync(copy777a1Old), false, "retired MONO-777 a1 >7d QA copy cleaned in background");
   assert.equal(fs.existsSync(copy777a1Fresh), true, "fresh <7d copy kept by universal 7-day rule");
   assert.equal(fs.existsSync(copy777a2Old), true, "a2 copy untouched when a1 is retired");

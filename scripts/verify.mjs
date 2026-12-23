@@ -182,7 +182,10 @@ function parseArgs(argv) {
   return options;
 }
 
-const verificationEnv = disableGitAutoMaintenance(verificationEnvironment());
+const verificationEnv = {
+  ...disableGitAutoMaintenance(verificationEnvironment()),
+  MONO_HOUSEKEEP_BACKGROUND: "0",
+};
 
 // In CI (GITHUB_BASE_REF set, base ref fetched) the working tree is clean, so a
 // bare `git diff --check` is a no-op; check the committed PR range instead.

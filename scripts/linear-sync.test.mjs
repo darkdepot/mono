@@ -75,7 +75,7 @@ function makeWatcherRoot(t, prefix = "ls-watch-") {
 }
 
 function envWithoutLinearKey(extra = {}) {
-  const env = { ...verificationEnvironment(process.env), ...extra };
+  const env = { ...verificationEnvironment(process.env), MONO_HOUSEKEEP_BACKGROUND: "0", ...extra };
   delete env.LINEAR_API_KEY;
   delete env.MONO_ORCHESTRATOR_ROOT;
   delete env.MONO_LINEAR_SYNC_DIR;

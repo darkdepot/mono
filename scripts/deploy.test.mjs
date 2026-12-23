@@ -1332,7 +1332,7 @@ function manage(f, attempt, { head = H, certificate = cert(head), ship = true, o
   return entry;
 }
 const retire = (f, attempt, mode, more = []) => spawnSync(process.execPath, [retireScript, '--root', f.root, '--issue', f.request.issue, '--attempt', String(attempt), '--mode', mode,
-  ...(mode === 'closeout' ? ['--closeout', 'https://linear.app/darkdepot/issue/MONO-423#comment-x'] : []), ...more], { encoding: 'utf8' });
+  ...(mode === 'closeout' ? ['--closeout', 'https://linear.app/darkdepot/issue/MONO-423#comment-x'] : []), ...more], { encoding: 'utf8', env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: '0' } });
 const merges = f => f.read().calls.filter(c => c[1] === 'pr' && c[2] === 'merge').length;
 
 test('AE3 managed Issue: no workerAttempt, a retired attempt and a foreign certificate never merge; a2 with its own Ship merges', async t => {
@@ -1426,7 +1426,7 @@ test('AE4 closeout: only the closed run of the confirmed Ship head, with --close
   await f.call('merge', { workerAttempt: 1 });
   let r = retire(f, 1, 'closeout');
   assert.equal(r.status, 2); assert.match(r.stdout, /not closed with an outcome/);
-  const noLink = spawnSync(process.execPath, [retireScript, '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--mode', 'closeout'], { encoding: 'utf8' });
+  const noLink = spawnSync(process.execPath, [retireScript, '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--mode', 'closeout'], { encoding: 'utf8', env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: '0' } });
   assert.equal(noLink.status, 1);
   assert.equal((await f.call('outcome')).noTargets, true);
   r = retire(f, 1, 'closeout');
