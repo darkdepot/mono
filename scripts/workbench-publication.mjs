@@ -143,9 +143,6 @@ export const u4ManifestPath = (root, pubNumber, profile, claudeId) =>
   path.join(u4Dir(root, pubNumber, profile, claudeId), 'manifest.json');
 export const adoptionPath = (root, pubNumber, claudeId) =>
   path.join(root, 'workbench/adoptions', String(pubNumber), `${claudeId}.json`);
-export const boundaryDir = monoRoot => path.join(monoRoot, 'hooks');
-export const boundaryScriptPath = monoRoot => path.join(boundaryDir(monoRoot), 'workbench-boundary.mjs');
-export const boundaryManifestPath = monoRoot => path.join(boundaryDir(monoRoot), 'workbench-boundary.manifest.json');
 
 export function compareSemver(left, right) {
   const a = SEMVER_RE.exec(String(left ?? '').trim());
@@ -2302,56 +2299,6 @@ export function neutralizeLegacyCompactionHook(hookFile, {
 
 export function removeSettingsHook(settingsFile, tag = null, { backup = false, removeEmptyFile = false, preserveHooks = false, preservePreToolUse = false } = {}) {
   return removeLegacyU3Hooks(settingsFile, { tag, backup, removeEmptyFile, preserveHooks, preservePreToolUse }).changed;
-}
-
-const BOUNDARY_FILES = [
-  'linear-tools.mjs',
-  'workbench-boundary.mjs',
-  'workbench-operation.mjs',
-  'workbench-publication.mjs',
-  'workbench-transition-proof.mjs',
-];
-
-export function installBoundaryScript(monoRoot, sourceScriptsDir = import.meta.dirname) {
-  const destDir = boundaryDir(monoRoot);
-  durableDir(destDir);
-  const hashes = {};
-  for (const name of BOUNDARY_FILES) {
-    const src = path.join(sourceScriptsDir, name);
-    const bytes = readRegularFile(src, { allowMultiLink: true });
-    if (bytes === null) throw new Error('Workbench: отсутствует файл обработчика границы ' + src);
-    const dest = path.join(destDir, name);
-    const temp = `${dest}.${crypto.randomUUID()}.tmp`;
-    const fd = fs.openSync(temp, 'wx', 0o600);
-    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(temp, dest);
-    hashes[name] = sha(bytes);
-  }
-  syncDir(destDir);
-  const manifest = { schema: PUBLICATION_SCHEMA, files: hashes };
-  atomicJson(boundaryManifestPath(monoRoot), manifest);
-  for (const [name, expected] of Object.entries(hashes)) {
-    const actual = readRegularFile(path.join(destDir, name));
-    if (actual === null || sha(actual) !== expected) {
-      throw new Error('Workbench: не совпал отпечаток установленного обработчика ' + name);
-    }
-  }
-  return { script: boundaryScriptPath(monoRoot), manifest };
-}
-
-export function verifyInstalledBoundaryScript(monoRoot) {
-  const mRaw = readRegularFile(boundaryManifestPath(monoRoot));
-  if (mRaw === null) return false;
-  let manifest;
-  try { manifest = JSON.parse(mRaw); } catch { return false; }
-  if (!manifest?.files || typeof manifest.files !== 'object') return false;
-  for (const name of BOUNDARY_FILES) {
-    const expected = manifest.files[name];
-    if (typeof expected !== 'string') return false;
-    const actual = readRegularFile(path.join(boundaryDir(monoRoot), name));
-    if (actual === null || sha(actual) !== expected) return false;
-  }
-  return true;
 }
 
 // Discover known Claude orchestrator session IDs across profiles (including
