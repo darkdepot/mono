@@ -7,7 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processGroupOf, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
+import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processGroupOf, processInfo, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, confirmedShip, retireFiles, attemptDeployContext } from "./command-state.mjs";
 import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
@@ -171,6 +171,38 @@ export function groupState(record, table) {
   }
   return possibleMembers(record, live).length ? "unconfirmed" : "stopped";
 }
+// Light single-group probe avoiding full processTable() + python3 on the common paths
+// (dead/empty group -> 0 spawns via kill(0); live leader -> single `ps -p`).
+export function probeGroupState(record) {
+  const pid = record?.pid;
+  const group = record?.group;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(group) || group <= 0) {
+    return groupState(record, processTable({ commands: false, epochs: true }));
+  }
+  let info;
+  try {
+    info = processInfo(pid, { epoch: Number.isFinite(record.procStartEpoch) });
+  } catch (error) {
+    // Some ps wrappers (e.g. test stubs) only implement `-p <pid> -o lstart=` and `-axo ...`;
+    // fall back to command-less processTable() on format mismatch while still failing closed on ps errors.
+    if (error?.code === "EFORMAT") {
+      return groupState(record, processTable({ commands: false, epochs: true }));
+    }
+    throw error;
+  }
+  if (info && !info.state.startsWith("Z")) {
+    if (!record.procStart || pid !== group) return "unconfirmed";
+    if (!sameIdentity(info, record)) return "stopped";
+    return info.group === group ? "live" : "unconfirmed";
+  }
+  if (group > 1) {
+    try { process.kill(-group, 0); }
+    catch (error) {
+      if (error.code === "ESRCH") return "stopped";
+    }
+  }
+  return groupState(record, processTable({ commands: false, epochs: true }));
+}
 // A record known only from the worker-writable reports/ (a collector lock without its host-owned record, the gate of a
 // reconciliation run) is confirmed only when the live process's arguments name the given path of this root or attempt.
 const referenced = (record, table) => !record.reference ||
@@ -217,23 +249,35 @@ const until = async (done, ms) => {
   return true;
 };
 // Every signal follows a fresh identity check of the same group; an identity that stops being confirmed is never signalled.
-async function stopGroup(record, table, signals = ["SIGTERM", "SIGKILL"]) {
+async function stopGroup(record, checkState, signals = ["SIGTERM", "SIGKILL"]) {
   const { graceMs, killMs } = waits();
   for (const [index, signal] of signals.entries()) {
-    const state = groupState(record, table());
+    const state = checkState(record);
     if (state === "stopped") return true;
     if (state !== "live") return false;
     try { process.kill(-record.group, signal); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) throw error; }
-    if (await until(() => groupState(record, table()) === "stopped", index ? killMs : graceMs)) return true;
+    if (await until(() => checkState(record) === "stopped", index ? killMs : graceMs)) return true;
   }
-  return groupState(record, table()) === "stopped";
+  return checkState(record) === "stopped";
 }
 // Identity of every process is checked before the first signal. The collector is stopped first (SIGKILL through
 // collectorStop, so its own cleanup never touches reports/ and it launches no new gate), then gates, then reviewers
 // read again after the gates are gone, host checks and the worker. Passes repeat until one finds nothing live, so a
 // process registered meanwhile (a collector started by an earlier resume, a reviewer of a dying gate) is caught too.
 export async function stopAttempt(root, issue, attempt, entry, { readProcessTable = processTable, beforeSignal = null } = {}) {
-  const table = () => { try { return readProcessTable(); } catch (error) { refuse(`process table unavailable: ${error.message}`); } };
+  const defaultTable = readProcessTable === processTable;
+  const table = () => {
+    try { return defaultTable ? processTable({ commands: false, epochs: true }) : readProcessTable(); }
+    catch (error) { refuse(`process table unavailable: ${error.message}`); }
+  };
+  const detailTable = () => {
+    try { return defaultTable ? processTable({ commands: true, epochs: true }) : readProcessTable(); }
+    catch { return []; }
+  };
+  const checkGroup = record => {
+    try { return defaultTable ? probeGroupState(record) : groupState(record, readProcessTable()); }
+    catch (error) { refuse(`process table unavailable: ${error.message}`); }
+  };
   const stopped = new Map();
   const state = (record, rows) => record.host ? hostState(record, rows) : groupState(record, rows);
   const named = () => stopped.size ? `; stopped: ${[...stopped.keys()].join(", ")}` : "";
@@ -249,7 +293,7 @@ export async function stopAttempt(root, issue, attempt, entry, { readProcessTabl
       if (record.host ? !Number.isSafeInteger(record.group) || record.group <= 0 || !record.procStart :
         !Number.isSafeInteger(record.pid) || record.pid <= 0 || !Number.isSafeInteger(record.group) || record.group <= 0) refuse(`${record.name}: identity unavailable`);
       if (state(record, rows) === "unconfirmed" || !referenced(record, rows)) {
-        const details = record.host ? "" : memberDetails(record, rows);
+        const details = record.host ? "" : memberDetails(record, defaultTable ? detailTable() : rows);
         refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${details}${named()}`);
       }
     }
@@ -264,18 +308,18 @@ export async function stopAttempt(root, issue, attempt, entry, { readProcessTabl
         // A collector that died since the scan is stopped; its lock stays for the planned move (no reclaim).
         // collectorStop signals only the identity verified here: a lock replaced in reports/ since then refuses before
         // any signal. Without a lock the verified host record alone is signalled below.
-        if (record.collector && groupState(record, table()) === "live")
+        if (record.collector && checkGroup(record) === "live")
           try { collectorStop({ root, issue, attempt }, "SIGKILL", { reclaimStale: false, expect: { pid: record.pid, procStart: record.procStart } }); }
           catch (error) {
             if (error instanceof CollectorChanged) { if (collectorHolder(root, issue, attempt)) refuse(`collector: ${error.message}${named()}`); }
-            else if (groupState(record, table()) !== "stopped") refuse(`collector: ${error.message}${named()}`);
+            else if (checkGroup(record) !== "stopped") refuse(`collector: ${error.message}${named()}`);
           }
-        done = await stopGroup(record, table, record.collector ? ["SIGKILL"] : undefined);
+        done = await stopGroup(record, checkGroup, record.collector ? ["SIGKILL"] : undefined);
       }
       if (first) { first = false; crashPoint("after-first-stop"); }
       // A later record may depend on this one being gone (gates after the collector, reviewers after their gate).
       if (!done) {
-        const details = record.host ? "" : memberDetails(record, table());
+        const details = record.host ? "" : memberDetails(record, detailTable());
         refuse(`not stopped within the wait: ${record.name}${details}${named()}`);
       }
       stopped.set(record.name, "stopped");

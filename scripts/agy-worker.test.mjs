@@ -1774,3 +1774,161 @@ test("regression(astra-r2 #13): worker-deaths rejects RetrieveEntities Issue re-
   ].join("\n");
   assert.equal(confirmedLinearWrites(matchingUuidLog, "Q-1").length, 1);
 });
+
+test("MONO-1119: agy-cli incremental log cursor reuses parsed state across appends, handles partial trailing lines, and resets on truncation", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cursor-1119-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "AGY-1119-mono-deliver-a1.jsonl");
+  const transport = workerTransport("agy-cli");
+  const entry = { issue: "AGY-1119", transport: "agy-cli", attempt: 1, thread_id: "cid-1119", log };
+
+  fs.writeFileSync(log, [
+    JSON.stringify({ event: "init", conversation_id: "cid-1119", init: { model: "gemini-4-neon-high" } }),
+    JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-1119", step_index: 1, step_type: "tool", tool_name: "run_command", state: "ACTIVE", tool_info: { parameters: { CommandLine: "npm test" } } } }),
+  ].join("\n") + "\n");
+
+  // Running command + turnState share the cached incremental cursor on unchanged file.
+  const cmd1 = transport.runningCommandState(entry);
+  assert.equal(cmd1, "cid-1119:0:1:1");
+  const origReadSync = fs.readSync;
+  let bytesRead = 0;
+  fs.readSync = (...args) => { const n = origReadSync.apply(fs, args); bytesRead += n; return n; };
+  try {
+    assert.equal(transport.turnState(entry), null);
+    assert.ok(bytesRead <= 128, `unchanged cursor hit should only check boundaries (<=128B), read ${bytesRead}B`);
+  } finally {
+    fs.readSync = origReadSync;
+  }
+
+  // Partial trailing line (no newline yet) does not drop active command and completes once flushed.
+  const doneStep = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-1119", step_index: 1, step_type: "tool", tool_name: "run_command", state: "DONE" } });
+  const splitAt = Math.floor(doneStep.length / 2);
+  fs.appendFileSync(log, doneStep.slice(0, splitAt));
+  assert.equal(transport.runningCommandState(entry), "cid-1119:0:1:1", "incomplete JSON line must not drop open command");
+  fs.appendFileSync(log, doneStep.slice(splitAt) + "\n");
+  assert.equal(transport.runningCommandState(entry), null, "completed appended step_update closes open command");
+
+  // Appending final result without trailing newline is visible immediately and stays valid once newline arrives.
+  const doneLine = JSON.stringify({ event: "result", result: { conversation_id: "cid-1119", status: "SUCCESS" } });
+  fs.appendFileSync(log, doneLine);
+  assert.equal(transport.turnState(entry)?.status, "completed");
+  fs.appendFileSync(log, "\n");
+  assert.equal(transport.turnState(entry)?.status, "completed");
+
+  // Truncating/rewriting the log file resets the incremental cursor cleanly.
+  fs.writeFileSync(log, JSON.stringify({ event: "init", conversation_id: "cid-1119", init: { model: "gemini-4-neon-high" } }) + "\n");
+  assert.equal(transport.turnState(entry), null);
+  assert.equal(transport.runningCommandState(entry), null);
+});
+
+test("MONO-1119 Astra #5: agy-cli detects middle-of-log overwrite (same-size mtime change and grown-file prefix hash mismatch)", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mid-1119-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "AGY-1119M-mono-deliver-a1.jsonl");
+  const transport = workerTransport("agy-cli");
+  const entry = { issue: "AGY-1119M", transport: "agy-cli", attempt: 1, thread_id: "cid-mid", log };
+
+  const headLine = JSON.stringify({ event: "init", conversation_id: "cid-mid", init: { model: "gemini-4-neon-high" }, pad: "x".repeat(120) }) + "\n";
+  const midActive = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 7, step_type: "tool", tool_name: "run_command", state: "ACTIVE", tool_info: { parameters: { CommandLine: "sleep 10" } } } }) + "\n";
+  const midDone = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 7, step_type: "tool", tool_name: "run_command", state: "DONE  ", tool_info: { parameters: { CommandLine: "sleep 10" } } } }) + "\n";
+  const tailLine = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 9, step_type: "thought", state: "DONE" }, pad: "y".repeat(120) }) + "\n";
+  assert.equal(Buffer.byteLength(midActive), Buffer.byteLength(midDone), "middle replacement keeps identical file size");
+
+  fs.writeFileSync(log, headLine + midActive + tailLine);
+  assert.equal(transport.runningCommandState(entry), "cid-mid:0:1:7");
+
+  // 1. Same-size overwrite in the middle of the file (both head 64B and tail 64B untouched!): mtime change invalidates cache.
+  const fd = fs.openSync(log, "r+");
+  try {
+    fs.writeSync(fd, Buffer.from(midDone), 0, Buffer.byteLength(midDone), Buffer.byteLength(headLine));
+  } finally {
+    fs.closeSync(fd);
+  }
+  const bumped = new Date(fs.statSync(log).mtimeMs + 5_000);
+  fs.utimesSync(log, bumped, bumped);
+  assert.equal(transport.runningCommandState(entry), null, "same-size middle overwrite must invalidate cursor and drop closed command");
+
+  // 2. Overwrite middle back to ACTIVE AND append a new trailing line (file size grows -> prefix SHA-256 mismatch forces full rescan).
+  const fd2 = fs.openSync(log, "r+");
+  try {
+    fs.writeSync(fd2, Buffer.from(midActive), 0, Buffer.byteLength(midActive), Buffer.byteLength(headLine));
+  } finally {
+    fs.closeSync(fd2);
+  }
+  fs.appendFileSync(log, JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-mid", step_index: 10, step_type: "thought", state: "DONE" } }) + "\n");
+  assert.equal(transport.runningCommandState(entry), "cid-mid:0:1:7", "middle overwrite followed by append must fail prefix hash and rescan");
+});
+
+test("MONO-1119 load guard: growing 32 MiB agy log reads at most 8 KiB verification + appended tail per tick, and verifies once before terminal state", t => {
+  const scratchBase = (() => {
+    const preferred = path.join(os.homedir(), ".mono-agent-workflow", "verify-wt");
+    try { fs.mkdirSync(preferred, { recursive: true }); return preferred; }
+    catch { return os.tmpdir(); }
+  })();
+  const dir = fs.mkdtempSync(path.join(scratchBase, "agy-32mb-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "AGY-32MB-mono-deliver-a1.jsonl");
+  const transport = workerTransport("agy-cli");
+  const entry = { issue: "AGY-32MB", transport: "agy-cli", attempt: 1, thread_id: "cid-32mb", log };
+
+  // Build a 32 MiB log outside /tmp.
+  const initLine = JSON.stringify({ event: "init", conversation_id: "cid-32mb", init: { model: "gemini-4-neon-high" } }) + "\n";
+  const fillerLine = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-32mb", step_index: 2, step_type: "thought", state: "DONE" }, pad: "p".repeat(1000) }) + "\n";
+  const fillerChunk = fillerLine.repeat(64);
+  const targetBytes = 32 * 1024 * 1024;
+  const fd = fs.openSync(log, "w");
+  try {
+    let written = fs.writeSync(fd, initLine);
+    const chunkBuf = Buffer.from(fillerChunk);
+    while (written < targetBytes) {
+      written += fs.writeSync(fd, chunkBuf);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const baseSize = fs.statSync(log).size;
+  assert.ok(baseSize >= targetBytes, `expected >= 32 MiB log, got ${baseSize}`);
+
+  // Cold scan initializes the incremental cursor.
+  assert.equal(transport.runningCommandState(entry), null);
+  assert.equal(transport.turnState(entry), null);
+
+  // Append a new active command line and measure bytes read on the append tick.
+  const appendedLine = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "cid-32mb", step_index: 99, step_type: "tool", tool_name: "run_command", state: "ACTIVE",
+      tool_info: { parameters: { CommandLine: "echo big" } },
+    },
+  }) + "\n";
+  const appendedBytes = Buffer.byteLength(appendedLine);
+  fs.appendFileSync(log, appendedLine);
+
+  const origReadSync = fs.readSync;
+  let bytesRead = 0;
+  fs.readSync = (...args) => { const n = origReadSync.apply(fs, args); bytesRead += n; return n; };
+  try {
+    assert.equal(transport.runningCommandState(entry), "cid-32mb:0:1:99");
+    assert.ok(
+      bytesRead <= 8192 + appendedBytes,
+      `append tick on 32 MiB log must read <= 8 KiB + new tail (${8192 + appendedBytes}B), read ${bytesRead}B`,
+    );
+    // Immediate unchanged turnState call reads 0 bytes.
+    bytesRead = 0;
+    assert.equal(transport.turnState(entry), null);
+    assert.equal(bytesRead, 0, `unchanged tick must read 0B, read ${bytesRead}B`);
+
+    // Terminal result triggers ONE full verification rescan before returning completed, then 0 bytes on repeat.
+    const resultLine = JSON.stringify({ event: "result", result: { conversation_id: "cid-32mb", status: "SUCCESS" } }) + "\n";
+    fs.appendFileSync(log, resultLine);
+    bytesRead = 0;
+    assert.equal(transport.turnState(entry)?.status, "completed");
+    assert.ok(bytesRead >= baseSize, `terminal transition must run one full rescan (>= ${baseSize}B), read ${bytesRead}B`);
+
+    bytesRead = 0;
+    assert.equal(transport.turnState(entry)?.status, "completed");
+    assert.equal(bytesRead, 0, `repeated terminal check on unchanged file must read 0B, read ${bytesRead}B`);
+  } finally {
+    fs.readSync = origReadSync;
+  }
+});

@@ -52,7 +52,7 @@ export function readPrPublications(repo, number, { includeReviews = false } = {}
 // This command runs at the orchestrator, with the same attempt write boundary
 // as review retries. The protected intent makes a lost POST response recoverable.
 export async function publishLateReply(binding, input, { json = ghJson, post = gh, load } = {}) {
-  const { hostRunsInProgress } = await import('./review-rounds.mjs');
+  const { dispatchEvidenceRoots, hostRunsInProgress } = await import('./review-rounds.mjs');
   const { REPLY_LABELS, remarkBody, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
   requireThat(path.isAbsolute(binding.root) && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(binding.issue) &&
     /^[\w.-]+\/[\w.-]+$/.test(binding.repo) && [binding.attempt, binding.pr].every(n => Number.isSafeInteger(n) && n > 0), 'root, issue, attempt, repo and PR required');
@@ -61,6 +61,7 @@ export async function publishLateReply(binding, input, { json = ghJson, post = g
   'reply requires a remark id, class, reason and head for fixed');
   const file = replyJournalFile(binding);
   const scope = { issue: binding.issue, attempt: binding.attempt, repo: binding.repo.toLowerCase(), pr: binding.pr };
+  try { dispatchEvidenceRoots(binding.root); } catch {}
   return withLock(path.join(binding.root, 'launch.lock'), async () => {
     requireThat(!hostRunsInProgress(binding.root).length, 'host verification is running; repeat pr-publications.mjs reply after it finishes');
     const { data, publications, receipt, grants, hasWrite } = await load();

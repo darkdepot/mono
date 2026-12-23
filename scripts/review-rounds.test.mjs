@@ -8,11 +8,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
-import { beginCollection, admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
+import { beginCollection, admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold, hostVerificationInRoot, dispatchEvidenceRoots, spentRounds, writeCollectorHeartbeat } from "./review-rounds.mjs";
 import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { designArtifactFingerprint } from "./design-artifacts.mjs";
-import { processStart, SURFACE_REVISION } from "./runtime.mjs";
+import { atomicJson, currentBootUuid, processStart, processStartEpoch, REVIEW_PRODUCER, SURFACE_REVISION } from "./runtime.mjs";
 import { ideaAttemptFixture } from "./fixtures/idea-dispatch.mjs";
 import { dispatchIdea, ideaBinding } from "./orchestrator/command-state.mjs";
 
@@ -1823,4 +1823,71 @@ test("MONO-908: receiptHistoryEntries rejects hard-linked receipts and reapHostT
   assert.deepEqual(signals, [[-501, "SIGKILL"]]);
   assert.ok(seenRefs.includes(volumeTemp));
   assert.ok(seenRefs.includes("/System/Volumes/Data" + volumeTemp));
+});
+
+test("MONO-1119: hostVerificationInRoot scans dispatch pins without taking launch.lock; writeCollectorHeartbeat skips fsync; spentRounds cache invalidates on change", t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-rr-1119-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ev = path.join(root, "evidence");
+  const pinsFile = path.join(root, "dispatch", "MONO-1119-a1", "pins.json");
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  fs.mkdirSync(path.join(ev, "history"), { recursive: true });
+  atomicJson(pinsFile, { evidenceRoot: ev, hostVerification: true });
+  atomicJson(path.join(root, "workers.json"), { "MONO-1119": { issue: "MONO-1119", attempt: 1, evidenceRoot: ev } });
+
+  // Plant a live launch.lock held by our own PID: hostVerificationInRoot must NOT block or throw ELOCKED.
+  const launchLock = path.join(root, "launch.lock");
+  atomicJson(launchLock, {
+    pid: process.pid,
+    procStart: processStart(process.pid),
+    procStartEpoch: processStartEpoch(process.pid),
+    bootUuid: currentBootUuid(),
+    lockId: "live-launch-holder",
+    createdAt: new Date().toISOString(),
+  }, { durable: false });
+  assert.equal(hostVerificationInRoot(root), true);
+  assert.deepEqual([...dispatchEvidenceRoots(root)], [ev]);
+  fs.rmSync(launchLock, { force: true });
+
+  // writeCollectorHeartbeat skips fsyncSync.
+  const origFsync = fs.fsyncSync;
+  let fsyncs = 0;
+  fs.fsyncSync = (...args) => { fsyncs += 1; return origFsync.apply(fs, args); };
+  try {
+    writeCollectorHeartbeat(root, "MONO-1119", 1, { pid: process.pid });
+    assert.equal(fsyncs, 0, "collector heartbeat must be ephemeral without fsync");
+  } finally {
+    fs.fsyncSync = origFsync;
+  }
+
+  // spentRounds caches per-file stats and notices newly added receipts immediately.
+  const r1 = path.join(ev, "history", "r1.json");
+  const r2 = path.join(ev, "history", "r2.json");
+  fs.writeFileSync(r1, JSON.stringify({ receipt: { producer: REVIEW_PRODUCER, pins: { file: pinsFile }, head: "a".repeat(40), review: { outcome: "not-converged", spent: true } } }));
+  assert.equal(spentRounds(ev, pinsFile), 1);
+  assert.equal(spentRounds(ev, pinsFile), 1);
+  fs.writeFileSync(r2, JSON.stringify({ receipt: { producer: REVIEW_PRODUCER, pins: { file: pinsFile }, head: "b".repeat(40), review: { outcome: "not-converged", spent: true } } }));
+  assert.equal(spentRounds(ev, pinsFile), 2);
+});
+
+test("MONO-1119 Astra #6: repeated hostVerificationInRoot calls stay consistent when workers.json points to external pins", t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-rr-1119-repeat-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // External pins file outside root/dispatch/ (so it is only discovered via workers.json).
+  const extPins = path.join(root, "external", "EXT-1-a1", "pins.json");
+  fs.mkdirSync(path.dirname(extPins), { recursive: true });
+  atomicJson(extPins, { evidenceRoot: path.join(root, "evidence"), hostVerification: true });
+  atomicJson(path.join(root, "workers.json"), {
+    "EXT-1": { issue: "EXT-1", attempt: 1, pins: { file: extPins } },
+  });
+
+  // Must return true on call 1, call 2, and call 3 (cached pin meta must be evaluated, not skipped).
+  assert.equal(hostVerificationInRoot(root), true, "first call must detect hostVerification: true");
+  assert.equal(hostVerificationInRoot(root), true, "second call must still return true from cached pin meta");
+  assert.equal(hostVerificationInRoot(root), true, "third call must stay consistent");
+
+  // Once external pins flips to hostVerification: false, cache invalidates on stat change and returns false.
+  atomicJson(extPins, { evidenceRoot: path.join(root, "evidence"), hostVerification: false });
+  assert.equal(hostVerificationInRoot(root), false);
+  assert.equal(hostVerificationInRoot(root), false);
 });

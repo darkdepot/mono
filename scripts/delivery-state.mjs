@@ -8,7 +8,7 @@ export { qaDeliveryState } from './qa-gate.mjs';
 import path from "node:path";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, isMain, flags, deliveryConfig } from "./runtime.mjs";
 import { waitForRound } from "./review-rounds.mjs";
-import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
+import { awakeWindow, createAwakeDeadlineChecker, powerEvents } from "./qa-sleep.mjs";
 import { elapsed } from "./timing.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
@@ -177,6 +177,7 @@ export async function waitForGateAck({ root, issue, attempt, ack, moves, config 
   const { ackWaitSec, pollSec } = deliveryConfig(config);
   const interval = ackWaitSec * 1000;
   let warnedAt = ackMtime;
+  const deadline = createAwakeDeadlineChecker({ limitMs: interval, power: journal });
   const file = path.join(root, "consumed", `${issue}-gate-ack-a${attempt}.json`);
   while (true) {
     if (fs.existsSync(file)) {
@@ -191,10 +192,10 @@ export async function waitForGateAck({ root, issue, attempt, ack, moves, config 
       return record;
     }
     const time = now();
-    const events = time - warnedAt >= interval ? journal() : null;
-    const remaining = interval - awakeWindow(warnedAt, time, events).ms;
-    if (remaining <= 0) {
-      warn(`warning: ackWaitSec (${ackWaitSec}s) exceeded; waiting for lifecycle read-back; ${awakeWindow(ackMtime, time, events).text}`);
+    const checked = deadline.check(warnedAt, time);
+    const remaining = checked.remainingMs;
+    if (checked.reached) {
+      warn(`warning: ackWaitSec (${ackWaitSec}s) exceeded; waiting for lifecycle read-back; ${awakeWindow(ackMtime, time, checked.events).text}`);
       warnedAt = time;
     }
     await sleep(Math.min(pollSec * 1000, remaining > 0 ? remaining : interval));

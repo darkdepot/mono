@@ -8,9 +8,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
 import crypto from "node:crypto";
-import { publishPhase, validatePhase } from "./delivery-state.mjs";
+import { publishPhase, validatePhase, waitForGateAck } from "./delivery-state.mjs";
 import { admitRound, recordResult } from "./review-rounds.mjs";
-import { atomicJson, canonical, currentBootUuid, digest, processStart, processStartEpoch, readJson, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, canonical, currentBootUuid, digest, processInfo, processStart, processStartEpoch, readJson, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { consumeAck } from "./orchestrator/consume-gate-ack.mjs";
 import {
   appendLedgerLine,
@@ -880,4 +880,93 @@ test('MONO-1084 blocker 5: append-only PREAPPLY rollback preserves concurrent DI
     assert.equal(hasActivePreapplyLedger(ledger, preapplyA), true);
     assert.ok(fs.readFileSync(ledger, 'utf8').includes(dispatchedB));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MONO-1119: waitForGateAck avoids post-sleep journal storms; atomicJson durable:false skips fsync; withLockSync fsyncs once across retries', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1119-ds-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'consumed'), { recursive: true });
+
+  // 1. waitForGateAck calls journal() once across 20 post-wake polls before ackWaitSec elapses.
+  const ackFile = path.join(root, 'reports', 'MONO-1119-gate-ack.json');
+  const ackPayload = { issue: 'MONO-1119', phase: 'gate', status: 'gates-passed', gates: [] };
+  atomicJson(ackFile, ackPayload);
+  const ackMtime = Date.UTC(2026, 11, 22, 10, 0, 0);
+  fs.utimesSync(ackFile, new Date(ackMtime), new Date(ackMtime));
+  const consumedFile = path.join(root, 'consumed', 'MONO-1119-gate-ack-a1.json');
+  let clock = ackMtime + 3_610_000;
+  let journalCalls = 0;
+  let polls = 0;
+  const warnings = [];
+  const sleepEvents = [
+    { at: ackMtime + 10_000, type: 'Sleep', reason: 'Clamshell Sleep' },
+    { at: ackMtime + 3_610_000, type: 'Wake', reason: null },
+  ];
+  const ackRes = await waitForGateAck(
+    { root, issue: 'MONO-1119', attempt: 1, ack: ackFile, moves: [], config: { orchestration: { delivery: { ackWaitSec: 60, pollSec: 1 } } } },
+    {
+      now: () => clock,
+      journal: () => { journalCalls += 1; return sleepEvents; },
+      warn: msg => warnings.push(msg),
+      sleep: async () => {
+        polls += 1;
+        clock += 1_000;
+        if (polls === 20) {
+          atomicJson(consumedFile, { issue: 'MONO-1119', attempt: 1, ackDigest: digest(ackPayload), outcome: 'applied', readback: [] });
+        }
+      },
+    },
+  );
+  assert.equal(ackRes.outcome, 'applied');
+  assert.equal(journalCalls, 1, `expected 1 journal() call across 20 post-wake polls, got ${journalCalls}`);
+  assert.deepEqual(warnings, [], 'awake time remained below ackWaitSec (30s < 60s)');
+
+  // 2. atomicJson({ durable: false }) skips fsyncSync; withLockSync contended retries fsync tmp only once.
+  const origFsync = fs.fsyncSync;
+  let fsyncCount = 0;
+  fs.fsyncSync = (...args) => { fsyncCount += 1; return origFsync.apply(fs, args); };
+  try {
+    atomicJson(path.join(root, 'ephemeral.json'), { beat: 1 }, { durable: false });
+    assert.equal(fsyncCount, 0, 'durable:false must not call fsyncSync');
+
+    const lockFile = path.join(root, 'contended.lock');
+    atomicJson(lockFile, {
+      pid: process.pid,
+      procStart: processStart(process.pid),
+      procStartEpoch: processStartEpoch(process.pid),
+      bootUuid: currentBootUuid(),
+      lockId: 'holder-a',
+      createdAt: new Date().toISOString(),
+    }, { durable: false });
+    fsyncCount = 0;
+    const origOpen = fs.openSync;
+    let tmpCreates = 0;
+    fs.openSync = (p, ...rest) => {
+      if (typeof p === 'string' && p.endsWith('.tmp')) tmpCreates += 1;
+      return origOpen.call(fs, p, ...rest);
+    };
+    let retries = 0;
+    try {
+      const lockOut = withLockSync(lockFile, () => 'locked-ok', {
+        reclaimDead: true,
+        waitMs: 5_000,
+        onWait({ attempt }) {
+          retries = attempt;
+          if (attempt === 5) fs.unlinkSync(lockFile);
+          return true;
+        },
+      });
+      assert.equal(lockOut, 'locked-ok');
+      assert.equal(retries, 5);
+      assert.equal(tmpCreates, 1, `contended withLockSync must create temp lock file once across retries, got ${tmpCreates}`);
+      assert.equal(fsyncCount, 3, `contended withLockSync must fsync temp once + acquire/release syncDir (3 total), got ${fsyncCount}`);
+    } finally {
+      fs.openSync = origOpen;
+    }
+    assert.equal(processInfo(999_999_999), null, 'out-of-range dead PID must return null instead of throwing');
+    assert.equal(processInfo(process.pid)?.pid, process.pid);
+  } finally {
+    fs.fsyncSync = origFsync;
+  }
 });

@@ -11,8 +11,74 @@ import { spawnSync } from "node:child_process";
 import { elapsed } from "./timing.mjs";
 
 export const SLEEP_GAP_MS = 10 * 60 * 1000;
+export const SLEEP_JUMP_THRESHOLD_MS = 5_000;
+export const KERNEL_SLEEP_MARGIN_MS = 60_000;
+export const OPEN_SLEEP_REFRESH_MS = 15_000;
+export const FAILED_POWER_REFRESH_MS = 30_000;
+const KERNEL_CHECK_COOLDOWN_MS = 1_000;
 const LINE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2}) (.*)$/;
 const TYPES = ["Sleep", "Wake", "DarkWake", "Start"];
+
+const monotonicMs = () => Number(process.hrtime.bigint() / 1_000_000n);
+const MODULE_START_WALL_MS = Date.now();
+const MODULE_START_MONO_MS = monotonicMs();
+let livePowerCache = null;
+let lastObservedWallMs = MODULE_START_WALL_MS;
+let lastObservedMonoMs = MODULE_START_MONO_MS;
+
+export function parseKernelTimevalList(text) {
+  const matches = [...String(text ?? "").matchAll(/sec\s*=\s*(\d+)(?:\s*,\s*usec\s*=\s*(\d+))?/g)];
+  if (matches.length < 2) return null;
+  const toMs = match => Number(match[1]) * 1000 + Math.floor(Number(match[2] ?? 0) / 1000);
+  const sleepMs = toMs(matches[0]);
+  const wakeMs = toMs(matches[1]);
+  return Number.isFinite(sleepMs) && Number.isFinite(wakeMs) ? { sleepMs, wakeMs } : null;
+}
+
+// On macOS, process.hrtime.bigint() / CLOCK_MONOTONIC_RAW advances during sleep,
+// so sysctl kern.sleeptime + kern.waketime (~2.5 ms) is the authoritative cheap probe
+// for whether any kernel sleep/wake occurred since a given timestamp.
+export function kernelSleepTimestamps(run = null) {
+  if (process.platform !== "darwin") return null;
+  const exec = run ?? spawnSync;
+  const result = exec("sysctl", ["-n", "kern.sleeptime", "kern.waketime"], { encoding: "utf8", timeout: 5_000 });
+  if (result?.status !== 0 || result.error || typeof result.stdout !== "string") return null;
+  return parseKernelTimevalList(result.stdout);
+}
+
+export function hasOpenSleep(events, to = Infinity) {
+  if (!Array.isArray(events) || events.length === 0) return false;
+  const end = to === Infinity ? Infinity : time(to);
+  let asleep = false;
+  for (const event of events) {
+    if (event.at > end) break;
+    if (event.type === "Sleep") asleep = true;
+    else if (event.type === "Wake" || event.type === "Start") asleep = false;
+  }
+  return asleep;
+}
+
+export function detectClockJump({
+  prevWallMs,
+  prevMonoMs,
+  nowWallMs = Date.now(),
+  nowMonoMs = monotonicMs(),
+  thresholdMs = SLEEP_JUMP_THRESHOLD_MS,
+  maxExpectedWallDeltaMs = null,
+} = {}) {
+  if (!Number.isFinite(prevWallMs) || !Number.isFinite(prevMonoMs)) return false;
+  const wallDelta = nowWallMs - prevWallMs;
+  const monoDelta = nowMonoMs - prevMonoMs;
+  if (Math.abs(wallDelta - monoDelta) > thresholdMs) return true;
+  if (Number.isFinite(maxExpectedWallDeltaMs) && wallDelta > maxExpectedWallDeltaMs) return true;
+  return false;
+}
+
+export function resetPowerEventsCache() {
+  livePowerCache = null;
+  lastObservedWallMs = Date.now();
+  lastObservedMonoMs = monotonicMs();
+}
 
 // [{at (ms UTC), type, reason, line}] for Sleep, Wake and DarkWake lines, in log order.
 export function parsePmsetLog(text) {
@@ -74,13 +140,202 @@ export function sleepDuration(events, from, to) {
   return slept + (asleep === null ? 0 : overlap(end));
 }
 
-export function powerEvents() {
-  if (process.env.MONO_POWER_LOG_FILE) {
+export function powerEvents(options = {}) {
+  const {
+    force = false,
+    sinceMs = null,
+    nowMs = Date.now(),
+    monoMs = monotonicMs(),
+    kernelStamp,
+    readLog,
+  } = options ?? {};
+  if (!readLog && process.env.MONO_POWER_LOG_FILE) {
     const log = readPmsetLog();
     return log === null ? null : parsePmsetLog(log);
   }
-  const log = readPmsetLog((command, args, options) => spawnSync(command, args, { ...options, timeout: 10_000 }));
-  return log === null ? null : parsePmsetLog(log);
+  const jumpedSinceLast = detectClockJump({
+    prevWallMs: lastObservedWallMs,
+    prevMonoMs: lastObservedMonoMs,
+    nowWallMs: nowMs,
+    nowMonoMs: monoMs,
+  });
+  const jumpedSinceAnchor = livePowerCache
+    ? detectClockJump({
+      prevWallMs: livePowerCache.wallMs,
+      prevMonoMs: livePowerCache.monoMs,
+      nowWallMs: nowMs,
+      nowMonoMs: monoMs,
+    })
+    : detectClockJump({
+      prevWallMs: MODULE_START_WALL_MS,
+      prevMonoMs: MODULE_START_MONO_MS,
+      nowWallMs: nowMs,
+      nowMonoMs: monoMs,
+    });
+  const jumped = jumpedSinceLast || jumpedSinceAnchor;
+  lastObservedWallMs = nowMs;
+  lastObservedMonoMs = monoMs;
+
+  if (!force && !jumped && livePowerCache !== null) {
+    if (livePowerCache.events !== null && !livePowerCache.openSleep &&
+        Math.abs(nowMs - livePowerCache.checkedAtWallMs) < KERNEL_CHECK_COOLDOWN_MS) {
+      return livePowerCache.events;
+    }
+    if (livePowerCache.events === null &&
+        Math.abs(nowMs - livePowerCache.fetchedAtWallMs) < FAILED_POWER_REFRESH_MS) {
+      return null;
+    }
+  }
+
+  const stamp = kernelStamp !== undefined
+    ? kernelStamp()
+    : (process.platform === "darwin" ? kernelSleepTimestamps() : null);
+
+  if (!force && !jumped) {
+    if (stamp !== null) {
+      if (livePowerCache !== null) {
+        const sameKernel = livePowerCache.kernelStamp !== null &&
+          stamp.sleepMs === livePowerCache.kernelStamp.sleepMs &&
+          stamp.wakeMs === livePowerCache.kernelStamp.wakeMs;
+        if (sameKernel) {
+          livePowerCache.checkedAtWallMs = nowMs;
+          if (livePowerCache.events !== null && !livePowerCache.openSleep) return livePowerCache.events;
+          if (livePowerCache.events !== null && livePowerCache.openSleep &&
+              Math.abs(nowMs - livePowerCache.fetchedAtWallMs) < OPEN_SLEEP_REFRESH_MS) {
+            return livePowerCache.events;
+          }
+        }
+      } else if (
+        Number.isFinite(sinceMs) &&
+        stamp.wakeMs >= stamp.sleepMs &&
+        stamp.sleepMs <= sinceMs - KERNEL_SLEEP_MARGIN_MS &&
+        stamp.wakeMs <= sinceMs - KERNEL_SLEEP_MARGIN_MS
+      ) {
+        return [];
+      }
+    } else if (livePowerCache !== null) {
+      const ageMs = Math.abs(nowMs - livePowerCache.fetchedAtWallMs);
+      if (livePowerCache.events !== null && !livePowerCache.openSleep) return livePowerCache.events;
+      if (livePowerCache.events !== null && livePowerCache.openSleep && ageMs < OPEN_SLEEP_REFRESH_MS) {
+        return livePowerCache.events;
+      }
+    }
+  }
+
+  const log = readLog
+    ? readLog()
+    : readPmsetLog((command, args, opts) => spawnSync(command, args, { ...opts, timeout: 10_000 }));
+  const events = log === null ? null : parsePmsetLog(log);
+  livePowerCache = {
+    events,
+    wallMs: nowMs,
+    monoMs,
+    fetchedAtWallMs: nowMs,
+    checkedAtWallMs: nowMs,
+    kernelStamp: stamp,
+    openSleep: hasOpenSleep(events, nowMs),
+  };
+  return events;
+}
+
+// Reusable throttle for awake-clock polling loops (wait.mjs, delivery-state.mjs, gate.mjs):
+// avoids calling power() on every poll after wake while awake time is still short of limitMs.
+// Only advances nextFetchAtMs after actually reading the journal so an open Sleep without Wake
+// is re-read at least every openSleepRefreshMs (15s) instead of drifting forever.
+export function createAwakeDeadlineChecker({
+  limitMs,
+  power = powerEvents,
+  openSleepRefreshMs = OPEN_SLEEP_REFRESH_MS,
+} = {}) {
+  let cachedEvents = undefined;
+  let nextFetchAtMs = -Infinity;
+  const readPower = (fromMs, force = false) => (power === powerEvents ? powerEvents({ sinceMs: fromMs, force }) : power());
+  return {
+    check(fromMs, currentMs) {
+      const wallElapsed = Math.max(0, currentMs - fromMs);
+      if (wallElapsed < limitMs) {
+        return {
+          reached: false,
+          remainingMs: limitMs - wallElapsed,
+          awake: { ms: wallElapsed, text: elapsed(fromMs, currentMs, wallElapsed) },
+          events: null,
+        };
+      }
+      let fetched = false;
+      if (cachedEvents === undefined || currentMs >= nextFetchAtMs) {
+        const refreshingOpenSleep = Array.isArray(cachedEvents) && hasOpenSleep(cachedEvents, currentMs);
+        cachedEvents = readPower(fromMs, refreshingOpenSleep);
+        fetched = true;
+      }
+      const awake = awakeWindow(fromMs, currentMs, cachedEvents);
+      const remainingMs = limitMs - awake.ms;
+      if (remainingMs <= 0) {
+        nextFetchAtMs = -Infinity;
+        return { reached: true, remainingMs: 0, awake, events: cachedEvents };
+      }
+      if (fetched) {
+        const nowOpen = Array.isArray(cachedEvents) && hasOpenSleep(cachedEvents, currentMs);
+        const nextWait = nowOpen ? openSleepRefreshMs : remainingMs;
+        nextFetchAtMs = currentMs + Math.max(1, nextWait);
+      }
+      return { reached: false, remainingMs, awake, events: cachedEvents };
+    },
+    reset() {
+      cachedEvents = undefined;
+      nextFetchAtMs = -Infinity;
+    },
+  };
+}
+
+// Per-watcher power-log cache: reuses valid non-open-sleep journals between ticks without
+// pinning pmset errors (null) forever — failed reads retry after failedRefreshMs (30s).
+export function createPowerEventCache({
+  power = powerEvents,
+  kernelStamp = kernelSleepTimestamps,
+  openSleepRefreshMs = OPEN_SLEEP_REFRESH_MS,
+  failedRefreshMs = FAILED_POWER_REFRESH_MS,
+  kernelMarginMs = KERNEL_SLEEP_MARGIN_MS,
+} = {}) {
+  let cachedEvents = undefined;
+  let fetchedAtMs = -Infinity;
+  let lastKernelStamp = undefined;
+  return {
+    setKernelStamp(stamp) {
+      lastKernelStamp = stamp;
+    },
+    getKernelStamp() {
+      return lastKernelStamp;
+    },
+    invalidate() {
+      cachedEvents = undefined;
+      fetchedAtMs = -Infinity;
+    },
+    get({ sinceMs = null, nowMs = Date.now(), monoMs = monotonicMs(), sleepSuspected = false } = {}) {
+      if (!sleepSuspected && Array.isArray(cachedEvents)) {
+        if (!hasOpenSleep(cachedEvents, nowMs)) return cachedEvents;
+        if (Math.abs(nowMs - fetchedAtMs) < openSleepRefreshMs) return cachedEvents;
+      }
+      if (!sleepSuspected && cachedEvents === null && Math.abs(nowMs - fetchedAtMs) < failedRefreshMs) {
+        return null;
+      }
+      if (!sleepSuspected && cachedEvents === undefined && Number.isFinite(sinceMs)) {
+        if (lastKernelStamp === undefined) lastKernelStamp = kernelStamp();
+        if (lastKernelStamp !== null &&
+            lastKernelStamp.wakeMs >= lastKernelStamp.sleepMs &&
+            lastKernelStamp.sleepMs <= sinceMs - kernelMarginMs &&
+            lastKernelStamp.wakeMs <= sinceMs - kernelMarginMs) {
+          return [];
+        }
+      }
+      const force = sleepSuspected || cachedEvents === null || (Array.isArray(cachedEvents) && hasOpenSleep(cachedEvents, nowMs));
+      const events = power === powerEvents
+        ? powerEvents({ force, sinceMs: null, nowMs, monoMs })
+        : power({ force, sinceMs: null, nowMs, monoMs });
+      cachedEvents = events;
+      fetchedAtMs = nowMs;
+      return events;
+    },
+  };
 }
 
 export function awakeWindow(from, to, events) {

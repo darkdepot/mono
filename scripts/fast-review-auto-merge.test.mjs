@@ -1754,3 +1754,196 @@ if (process.argv[2] === 'preflight') {
   assert.doesNotMatch(deliverSkill, /Optional Preflight|optional preflight/i);
   assert.match(deliverSkill, /Preflight \(required before Ship and auto-merge\)/);
 });
+
+test('MONO-1119: tryAutoMergeAttempt skips closed and waiting-ci fast without reading workers.json, computes nextAt after deployFn, and collector-alive-worker.mjs is removed', async t => {
+  assert.equal(fs.existsSync(path.join(PACK_SRC, 'scripts/orchestrator/collector-alive-worker.mjs')), false, 'dead collector-alive-worker.mjs must be deleted');
+
+  const env = initRepo(t, 'mono-1119-am-');
+  const issue = 'MONO-1119';
+  const head = env.commit({ 'a.mjs': 'export const x = 1;\n' }, 'ready');
+  const configFile = path.join(env.repo, '.agents/mono-workflow.config.json');
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  atomicJson(configFile, {
+    schemaVersion: 1,
+    projectName: 'FastSkip Fixture',
+    linearTeam: 'Mono',
+    languages: { linear: 'Russian', repo: 'English' },
+    deploy: { targets: [{ kind: 'pack' }] },
+    qa: { beforeMerge: false },
+  });
+  let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+  const entry = {
+    issue, attempt: 1, stage: 'mono-deliver', worktree: env.repo, config: configFile,
+    evidenceRoot: env.evidenceRoot, spawned_at: new Date(clockMs - 60_000).toISOString(), ...FIXTURE_IDENTITY,
+  };
+  const passingReceipt = {
+    producer: REVIEW_PRODUCER, head, base: env.base,
+    review: { outcome: 'clean', round: 1 }, consistency: { passed: true, error: null },
+    verification: { source: 'ci', exitCode: 0 },
+  };
+  atomicJson(path.join(env.evidenceRoot, `${head}.json`), { receipt: passingReceipt, checksum: digest(passingReceipt) });
+  atomicJson(path.join(env.root, 'workers.json'), { [issue]: entry });
+  const phaseBase = { issue, attempt: 1, stage: 'mono-deliver', kind: 'phase', ...FIXTURE_IDENTITY };
+  atomicJson(path.join(env.root, 'reports', `${issue}-phase-code.json`), {
+    ...phaseBase, phase: 'code', sequence: 1, status: 'done', head, publishedAt: new Date(clockMs - 30_000).toISOString(),
+    capsule: { phase: 'code', head, decisions: [], writable_roots: [env.repo] },
+  });
+  atomicJson(path.join(env.root, 'reports', `${issue}-phase-ship.json`), {
+    ...phaseBase, phase: 'ship', sequence: 2, status: 'green', head, publishedAt: new Date(clockMs - 5_000).toISOString(),
+    capsule: { phase: 'ship', head, decisions: [], writable_roots: [env.repo] },
+    pr: 888, prReport: { repo: 'darkdepot/mono', number: 888, head, checks: { passed: 1, total: 1 }, mergeState: 'CLEAN' },
+  });
+
+  // 1. Slow deploy returning pending CI -> nextAt must be computed AFTER deployFn finishes (not before).
+  let deployCalls = 0;
+  const first = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs,
+    pollCiMs: 15_000,
+    recordGreenShip: () => {},
+    readShipSnapshot: () => ({
+      head, state: 'OPEN', mergeStateStatus: 'BLOCKED', mergeable: 'MERGEABLE',
+      threads: [], reviews: [],
+      checks: [{ __typename: 'CheckRun', name: 'ci-tests', head_sha: head, commit: { oid: head }, status: 'IN_PROGRESS', conclusion: null }],
+    }),
+    runDeploy: async () => {
+      deployCalls += 1;
+      clockMs += 20_000; // simulate 20s slow deploy call
+      throw new Error('checks unfinished or red');
+    },
+  });
+  assert.equal(first.action, 'wait');
+  assert.equal(first.reason, 'waiting-ci');
+  assert.equal(deployCalls, 1);
+  const savedWait = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+  assert.equal(savedWait.nextAt, clockMs + 15_000, 'nextAt must be offset from post-deploy completion time');
+
+  // 2. While nowMs < nextAt and ship/config files are unchanged, fast skip returns without reading workers.json.
+  const workersPath = path.join(env.root, 'workers.json');
+  const origWorkers = fs.readFileSync(workersPath, 'utf8');
+  fs.writeFileSync(workersPath, '{INVALID JSON SHOULD NOT BE READ');
+  try {
+    clockMs += 5_000;
+    const fastWait = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+      now: () => clockMs,
+      recordGreenShip: () => {},
+      runDeploy: async () => { deployCalls += 1; return { state: 'merged' }; },
+    });
+    assert.equal(fastWait.action, 'wait');
+    assert.equal(fastWait.reason, 'waiting-ci');
+    assert.equal(deployCalls, 1);
+  } finally {
+    fs.writeFileSync(workersPath, origWorkers);
+  }
+
+  // 3. Once merged & closed, subsequent calls fast-skip without touching workers.json.
+  clockMs = savedWait.nextAt + 1_000;
+  const merged = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs,
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; return { state: 'merged', closed: true, merge: 'e'.repeat(40) }; },
+  });
+  assert.equal(merged.action, 'merged');
+  assert.equal(deployCalls, 2);
+  fs.writeFileSync(workersPath, '{INVALID JSON SHOULD NOT BE READ');
+  try {
+    const fastClosed = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+      now: () => clockMs + 1_000,
+      recordGreenShip: () => {},
+      runDeploy: async () => { deployCalls += 1; return { state: 'merged' }; },
+    });
+    assert.equal(fastClosed.action, 'skip');
+    assert.equal(fastClosed.reason, 'closed');
+    assert.equal(deployCalls, 2);
+  } finally {
+    fs.writeFileSync(workersPath, origWorkers);
+  }
+});
+
+test('MONO-1119 Astra #2: stopped state for HEAD A is never inherited by HEAD B even if shipFile keeps identical size and mtime', async t => {
+  const env = initRepo(t, 'mono-1119-head-reset-');
+  const issue = 'MONO-1119';
+  const headA = env.commit({ 'a.mjs': 'export const v = 1;\n' }, 'commit A');
+  const headB = env.commit({ 'a.mjs': 'export const v = 2;\n' }, 'commit B');
+  const configFile = path.join(env.repo, '.agents/mono-workflow.config.json');
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  atomicJson(configFile, {
+    schemaVersion: 1,
+    projectName: 'HeadReset Fixture',
+    linearTeam: 'Mono',
+    languages: { linear: 'Russian', repo: 'English' },
+    deploy: { targets: [{ kind: 'pack' }] },
+    qa: { beforeMerge: false },
+  });
+  let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+  const entry = {
+    issue, attempt: 1, stage: 'mono-deliver', worktree: env.repo, config: configFile,
+    evidenceRoot: env.evidenceRoot, spawned_at: new Date(clockMs - 60_000).toISOString(), ...FIXTURE_IDENTITY,
+  };
+  const writePassingReceipt = h => {
+    const rec = {
+      producer: REVIEW_PRODUCER, head: h, base: env.base,
+      review: { outcome: 'clean', round: 1 }, consistency: { passed: true, error: null },
+      verification: { source: 'ci', exitCode: 0 },
+    };
+    atomicJson(path.join(env.evidenceRoot, `${h}.json`), { receipt: rec, checksum: digest(rec) });
+  };
+  writePassingReceipt(headA);
+  writePassingReceipt(headB);
+  atomicJson(path.join(env.root, 'workers.json'), { [issue]: entry });
+  const phaseBase = { issue, attempt: 1, stage: 'mono-deliver', kind: 'phase', ...FIXTURE_IDENTITY };
+  const codeFile = path.join(env.root, 'reports', `${issue}-phase-code.json`);
+  const shipFile = path.join(env.root, 'reports', `${issue}-phase-ship.json`);
+  const writePhases = h => {
+    atomicJson(codeFile, {
+      ...phaseBase, phase: 'code', sequence: 1, status: 'done', head: h, publishedAt: new Date(clockMs - 30_000).toISOString(),
+      capsule: { phase: 'code', head: h, decisions: [], writable_roots: [env.repo] },
+    });
+    const payload = JSON.stringify({
+      ...phaseBase, phase: 'ship', sequence: 2, status: 'green', head: h, publishedAt: new Date(clockMs - 5_000).toISOString(),
+      capsule: { phase: 'ship', head: h, decisions: [], writable_roots: [env.repo] },
+      pr: 889, prReport: { repo: 'darkdepot/mono', number: 889, head: h, checks: { passed: 1, total: 1 }, mergeState: 'CLEAN' },
+    }, null, 2) + '\n';
+    fs.writeFileSync(shipFile, payload);
+  };
+  writePhases(headA);
+
+  // 1. HEAD A hits a terminal stopped error -> recorded in auto-merge.json with shipStamp bound to headA.
+  let deployCalls = 0;
+  const resA = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs,
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; throw new Error('PR has merge conflicts on headA'); },
+  });
+  assert.equal(resA.action, 'stopped');
+  assert.equal(deployCalls, 1);
+
+  // Confirm HEAD A stays cached-stopped while unchanged.
+  const repeatA = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs + 1_000,
+    recordGreenShip: () => {},
+    runDeploy: async () => { deployCalls += 1; return { state: 'merged', closed: true }; },
+  });
+  assert.equal(repeatA.action, 'skip');
+  assert.equal(repeatA.reason, 'stopped');
+  assert.equal(deployCalls, 1);
+
+  // 2. Replace shipFile IN-PLACE with HEAD B (exact same byte size and restored mtime/atime!):
+  //    cache MUST invalidate because HEAD changed from A to B, and HEAD B must merge cleanly.
+  const statA = fs.statSync(shipFile);
+  writePhases(headB);
+  assert.equal(fs.statSync(shipFile).size, statA.size, 'headB ship report has identical byte size to headA');
+  fs.utimesSync(shipFile, statA.atime, statA.mtime);
+
+  const resB = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => clockMs + 2_000,
+    recordGreenShip: () => {},
+    runDeploy: async (_cmd, req) => {
+      deployCalls += 1;
+      assert.equal(req.head, headB);
+      return { state: 'merged', closed: true, merge: 'f'.repeat(40) };
+    },
+  });
+  assert.equal(resB.action, 'merged', 'new HEAD B must reset stopped cache from HEAD A and merge');
+  assert.equal(deployCalls, 2);
+  assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).head, headB);
+});

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // MONO-848: orchestrator waits with generous awake-clock deadlines, append-only sequenced events.jsonl,
 // report-end completion markers for in-session agents, wrapped command waits (run), and bounded until.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import { atomicJson, isMain, readJson, syncDir, withLockSync } from "../runtime.mjs";
 import { packDefaults } from "../settings.mjs";
-import { awakeWindow, powerEvents } from "../qa-sleep.mjs";
+import { awakeWindow, createAwakeDeadlineChecker, powerEvents } from "../qa-sleep.mjs";
 import { commandFlags, allowedFlags } from "./command-state.mjs";
 
 export const REPORT_END_MARKER = "<!-- mono:report-end -->";
@@ -113,6 +114,22 @@ function writeWaitsUnlocked(root, waits) {
   atomicJson(waitsFile(root), { schemaVersion: 1, waits });
 }
 
+function parseEventLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  let parsed = null;
+  try { parsed = JSON.parse(trimmed); }
+  catch {
+    // Recover if a prior crash left a torn prefix glued before a valid JSON event object.
+    const idx = trimmed.lastIndexOf('{"seq":');
+    if (idx > 0) {
+      try { parsed = JSON.parse(trimmed.slice(idx)); } catch { parsed = null; }
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || !Number.isSafeInteger(parsed.seq)) return null;
+  return parsed;
+}
+
 export function readEvents(root, { since = 0 } = {}) {
   const file = eventsFile(root);
   const sinceSeq = Number.isSafeInteger(since) && since >= 0 ? since : 0;
@@ -120,22 +137,152 @@ export function readEvents(root, { since = 0 } = {}) {
   const events = [];
   let lastSeq = 0;
   for (const line of fs.readFileSync(file, "utf8").split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let parsed = null;
-    try { parsed = JSON.parse(trimmed); }
-    catch {
-      // Recover if a prior crash left a torn prefix glued before a valid JSON event object.
-      const idx = trimmed.lastIndexOf('{"seq":');
-      if (idx > 0) {
-        try { parsed = JSON.parse(trimmed.slice(idx)); } catch { parsed = null; }
-      }
-    }
-    if (!parsed || typeof parsed !== "object" || !Number.isSafeInteger(parsed.seq)) continue;
+    const parsed = parseEventLine(line);
+    if (!parsed) continue;
     if (parsed.seq > lastSeq) lastSeq = parsed.seq;
     if (parsed.seq > sinceSeq) events.push(parsed);
   }
   return { lastSeq, events };
+}
+
+function readLastEventSeq(root) {
+  const file = eventsFile(root);
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return 0;
+    const windowBytes = Math.min(stat.size, 64 * 1024);
+    const buf = Buffer.alloc(windowBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, windowBytes, stat.size - windowBytes);
+    const lines = buf.subarray(0, bytesRead).toString("utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const parsed = parseEventLine(lines[i]);
+      if (parsed) return parsed.seq;
+    }
+    if (windowBytes === stat.size) return 0;
+  } catch {
+    return 0;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+  return readEvents(root, { since: 0 }).lastSeq;
+}
+
+const EVENTS_HASH_WINDOW_BYTES = 4096;
+
+function hashFileSlice(fd, offset, length) {
+  if (length <= 0) return null;
+  const buf = Buffer.alloc(length);
+  let got = 0;
+  while (got < length) {
+    const n = fs.readSync(fd, buf, got, length - got, offset + got);
+    if (!n) return null;
+    got += n;
+  }
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function createIncrementalEventsReader(root, sinceSeq) {
+  const file = eventsFile(root);
+  const emptyCursor = () => ({
+    dev: null,
+    ino: null,
+    birthtimeNs: null,
+    mtimeNs: null,
+    offset: 0,
+    lastSeq: 0,
+    prefixLen: 0,
+    prefixHash: null,
+    tailOffset: 0,
+    tailLen: 0,
+    tailHash: null,
+  });
+  let cursor = emptyCursor();
+  return () => {
+    let fd;
+    try {
+      fd = fs.openSync(file, "r");
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile()) return { lastSeq: cursor.lastSeq, events: [] };
+      const size = Number(stat.size);
+      let sameFile = cursor.dev === stat.dev &&
+        cursor.ino === stat.ino &&
+        cursor.birthtimeNs === stat.birthtimeNs &&
+        size >= cursor.offset;
+      if (sameFile && size === cursor.offset && stat.mtimeNs !== cursor.mtimeNs) {
+        sameFile = false;
+      }
+      if (sameFile && cursor.offset > 0) {
+        const prefixOk = cursor.prefixLen === 0 ||
+          hashFileSlice(fd, 0, cursor.prefixLen) === cursor.prefixHash;
+        const tailOk = cursor.tailLen === 0 ||
+          hashFileSlice(fd, cursor.tailOffset, cursor.tailLen) === cursor.tailHash;
+        if (!prefixOk || !tailOk) sameFile = false;
+      }
+      if (sameFile && size === cursor.offset) {
+        return { lastSeq: cursor.lastSeq, events: [] };
+      }
+      if (!sameFile) {
+        cursor = {
+          ...emptyCursor(),
+          dev: stat.dev,
+          ino: stat.ino,
+          birthtimeNs: stat.birthtimeNs,
+          mtimeNs: stat.mtimeNs,
+        };
+      }
+      const length = size - cursor.offset;
+      const buf = Buffer.alloc(length);
+      let received = 0;
+      while (received < length) {
+        const count = fs.readSync(fd, buf, received, length - received, cursor.offset + received);
+        if (!count) break;
+        received += count;
+      }
+      const chunk = buf.subarray(0, received);
+      const lastNewline = chunk.lastIndexOf(0x0a);
+      const completeBytes = lastNewline >= 0 ? lastNewline + 1 : 0;
+      const events = [];
+      let lastSeq = cursor.lastSeq;
+      if (completeBytes > 0) {
+        for (const line of chunk.subarray(0, completeBytes).toString("utf8").split("\n")) {
+          const parsed = parseEventLine(line);
+          if (!parsed) continue;
+          if (parsed.seq > lastSeq) lastSeq = parsed.seq;
+          if (parsed.seq > sinceSeq) events.push(parsed);
+        }
+        cursor.offset += completeBytes;
+        cursor.lastSeq = lastSeq;
+        cursor.mtimeNs = stat.mtimeNs;
+        cursor.prefixLen = Math.min(cursor.offset, EVENTS_HASH_WINDOW_BYTES);
+        cursor.prefixHash = hashFileSlice(fd, 0, cursor.prefixLen);
+        cursor.tailLen = cursor.offset > cursor.prefixLen ? Math.min(cursor.offset, EVENTS_HASH_WINDOW_BYTES) : 0;
+        cursor.tailOffset = cursor.tailLen > 0 ? cursor.offset - cursor.tailLen : 0;
+        cursor.tailHash = cursor.tailLen > 0 ? hashFileSlice(fd, cursor.tailOffset, cursor.tailLen) : null;
+      }
+      if (received > completeBytes) {
+        const trailing = parseEventLine(chunk.subarray(completeBytes, received).toString("utf8"));
+        if (trailing) {
+          if (trailing.seq > lastSeq) lastSeq = trailing.seq;
+          if (trailing.seq > sinceSeq) events.push(trailing);
+        }
+      }
+      return { lastSeq, events };
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        cursor = emptyCursor();
+        return { lastSeq: 0, events: [] };
+      }
+      return readEvents(root, { since: sinceSeq });
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+  };
 }
 
 function needsLeadingNewline(file) {
@@ -162,7 +309,7 @@ export function appendEvents(root, entries, { nonBlocking = false } = {}) {
   const lockOpts = nonBlocking ? { waitMs: 0 } : {};
   return withWaitLock(eventsLockFile(root), () => {
     const file = eventsFile(root);
-    let { lastSeq } = readEvents(root, { since: 0 });
+    let lastSeq = readLastEventSeq(root);
     const records = entries.map(({ event, target = "-", detail = "", nowMs = Date.now() }) => {
       lastSeq += 1;
       const at = new Date(nowMs).toISOString();
@@ -342,17 +489,19 @@ export async function untilEvent({
     ? parsePositiveSec(timeoutSec, "--timeout-sec")
     : defaultSec;
   const startMs = now();
+  const limitMs = boundedSec * 1000;
+  const sinceSeq = Number.isSafeInteger(since) && since >= 0 ? since : 0;
+  const readNewEvents = createIncrementalEventsReader(root, sinceSeq);
+  const deadline = createAwakeDeadlineChecker({ limitMs, power });
   while (true) {
-    const { lastSeq, events } = readEvents(root, { since });
+    const { lastSeq, events } = readNewEvents();
     if (events.length > 0) {
       return { reason: "event", since, lastSeq, events, openWaits: openWaitsSummary(root) };
     }
     const currentMs = now();
-    if (currentMs - startMs >= boundedSec * 1000) {
-      const awake = awakeWindow(startMs, currentMs, power());
-      if (awake.ms >= boundedSec * 1000) {
-        return { reason: "deadline", since, lastSeq, events: [], openWaits: openWaitsSummary(root), elapsed: awake.text };
-      }
+    const check = deadline.check(startMs, currentMs);
+    if (check.reached) {
+      return { reason: "deadline", since, lastSeq, events: [], openWaits: openWaitsSummary(root), elapsed: check.awake.text };
     }
     await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, 1000)));
   }
@@ -495,12 +644,36 @@ export async function runWait({
 export function scanWaits(root, nowMs = Date.now(), { power = powerEvents, emit = null } = {}) {
   const file = waitsFile(root);
   if (!fs.existsSync(file)) return [];
-  const emitted = [];
   let cachedPower = undefined;
-  const getPower = () => {
-    if (cachedPower === undefined) cachedPower = power();
+  const getPower = sinceMs => {
+    if (cachedPower === undefined) {
+      cachedPower = power === powerEvents ? powerEvents({ sinceMs }) : power(sinceMs);
+    }
     return cachedPower;
   };
+  // Fast lock-free pre-check: avoid taking waits.lock (process spawns + fsync) on every scan
+  // when there are no open waits or none currently needs closing/deadline emission.
+  const snapshot = readWaits(root);
+  let needsUpdate = false;
+  for (const wait of Object.values(snapshot)) {
+    if (!wait || wait.status !== "open") continue;
+    if (wait.reportPath && reportHasEndMarker(wait.reportPath)) {
+      needsUpdate = true;
+      break;
+    }
+    if (wait.deadlineEmittedAt) continue;
+    const openedMs = Date.parse(wait.openedAt);
+    const limitMs = Number(wait.timeoutSec) * 1000;
+    if (!Number.isFinite(openedMs) || !Number.isFinite(limitMs) || limitMs <= 0) continue;
+    if (nowMs - openedMs < limitMs) continue;
+    if (awakeWindow(openedMs, nowMs, getPower(openedMs)).ms >= limitMs) {
+      needsUpdate = true;
+      break;
+    }
+  }
+  if (!needsUpdate) return [];
+
+  const emitted = [];
   withWaitLock(waitsLockFile(root), () => {
     const waits = readWaits(root);
     let dirty = false;
@@ -521,7 +694,7 @@ export function scanWaits(root, nowMs = Date.now(), { power = powerEvents, emit 
       const limitMs = Number(wait.timeoutSec) * 1000;
       if (!Number.isFinite(openedMs) || !Number.isFinite(limitMs) || limitMs <= 0) continue;
       if (nowMs - openedMs < limitMs) continue;
-      const awake = awakeWindow(openedMs, nowMs, getPower());
+      const awake = awakeWindow(openedMs, nowMs, getPower(openedMs));
       if (awake.ms < limitMs) continue;
       wait.deadlineEmittedAt = new Date(nowMs).toISOString();
       dirty = true;

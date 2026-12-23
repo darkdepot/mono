@@ -1568,8 +1568,10 @@ for that exact head (via a new round request on the same head); without a
 When `ciVerification` is pinned, `collector.mjs` and `gate.mjs` skip any
 sequential pre-collection CI wait or host-run reservation for every repository
 (including CI-fix pushes): `gate.mjs` starts single-pass `code-review`
-immediately in parallel with `watchPinnedCiCheck` (3-second poll interval,
-`CI_EVENT_POLL_MS`) on the latest GitHub check-run for the requested head
+immediately in parallel with `watchPinnedCiCheck` (3-second poll interval
+for the first 2 awake minutes and first 2 workflow-registration retries, then
+30-second awake-time poll interval, `CI_EVENT_FAST_POLL_MS` / `CI_EVENT_POLL_MS`)
+on the latest GitHub check-run for the requested head
 (`source: "ci"`), logging `ci wait start <sha>` and `ci wait end <sha> <outcome>`
 to the collector log for `measure.mjs`.
 For Mono `scripts/verify.mjs` (`validate`), it verifies exact `head^{tree}` on
@@ -1668,17 +1670,11 @@ the current result in `evidenceRoot/remark-checks/<digest>.json`. Keep the
 proposal and state file through Ship; both `ready` and `gate.mjs ship` verify
 every bot disposition against the protected receipt and reject forged, stale or
 changed inputs. Each new proposal supersedes the previous verdict immediately,
-while pre-admission refusals preserve an earlier verdict. The collector runs a
-separate Node worker thread (`collector-alive-worker.mjs`, `unref()`'d and
-respawned on exit) that atomically updates `consumed/<KEY>-a<N>/collector-alive.json`
-every 10 seconds (first write completed before `ready: true` in the lock) with
-`pid`, `procStart`, `lockId`, `issue`, `attempt`, `packRoot`, `requestId`
-(cleared only after the final receipt is published) and a monotonic `counter`.
-`submitRemarks` waits using only `collector-alive.json` counter changes and
-accumulated poll pauses (`COLLECTOR_START_GRACE_MS` = 60,000 ms, never `ps` or
-wall clocks) and stops with `сборщик перестал подавать признак жизни` if the
-counter stalls past the threshold; `waitForRound` and `watch-workers.mjs` keep
-their existing checks unchanged.
+while pre-admission refusals preserve an earlier verdict. Since `ship-pr.mjs check`
+now records structured remark dispositions directly, `collector.mjs` no longer
+spawns the unused `collector-alive-worker.mjs` worker thread; `waitForRound` and
+`watch-workers.mjs` keep using the lightweight collector process check and
+ephemeral `collector-heartbeat.json` pulse.
 
 On a macOS host outside the worker, run the pinned check and ready fixture with
 `MONO_REQUIRE_WORKER_SANDBOX=1 node --test --test-name-pattern='bot P2.*\(standard\)' scripts/ship-fix.test.mjs`.
@@ -1755,7 +1751,9 @@ See [Учёт цены](skills/orchestrate/references/orchestration.md#учёт-
 Attempt launch and resume start the installed collector; `collector.mjs
 start|stop|status --root DIR --issue KEY --attempt N` restarts or inspects it, and
 it exits when the attempt leaves the registry. It refreshes a host-owned pulse
-in `consumed/<KEY>-a<N>/collector-heartbeat.json` every 10 seconds while running.
+in `consumed/<KEY>-a<N>/collector-heartbeat.json` (ephemeral write without
+`fsync`) every 10 seconds while running, skipping `launch.lock`,
+`collection-running.json` rewrites, and history rescans on idle ticks.
 `waitForRound` (`delivery-state.mjs wait-round`) runs quietly until the round
 result is recorded, and exits non-zero with a reason if the collector is dead
 more than 60 seconds awake past its last heartbeat (checking the collector
