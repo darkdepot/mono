@@ -3118,7 +3118,7 @@ export function shipPolicyAtBase(worktree, head, baseRef, base = null) {
 }
 // Single-pass Ship gate: preflight and judgment are optional; respects host branch protection
 // and latest check events for HEAD; no Greptile wait, quiet pause, or second checks polling loop.
-export async function shipGateResult(request, { readSnapshot = readShipSnapshot, snapshot: providedSnapshot = null, proof: providedProof = null, publications: providedPublications = null } = {}) {
+export async function shipGateResult(request, { readSnapshot = readShipSnapshot, snapshot: providedSnapshot = null, proof: providedProof = null } = {}) {
   const preflight = request.preflight ?? null;
   if (preflight !== null) requireThat(preflight.collect === false, "ship requires preflight collect:false request");
   const head = preflight?.head ?? request.head;
@@ -3153,7 +3153,7 @@ export async function shipGateResult(request, { readSnapshot = readShipSnapshot,
     grants: preflight.workerWritableRoots }) : [];
   const checked = shipPublications.length && proof ? readJson(proof.receipt.path).receipt : null;
   requireThat(!checked || digest(checked) === proof.receipt.digest, "review receipt changed while checking late remarks");
-  const shipSnapshot = shipPublications.length ? lateShipSnapshot(snapshot, providedPublications ?? readPrPublications(request.repo, request.number, { includeReviews: true }), {
+  const shipSnapshot = shipPublications.length ? lateShipSnapshot(snapshot, readPrPublications(request.repo, request.number, { includeReviews: true }), {
     publications: shipPublications, receipt: checked, hasWrite: writeAccess(request.repo)
   }) : snapshot;
   const prReport = shipReportFromPr({

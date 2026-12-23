@@ -181,7 +181,7 @@ Handoff идёт дальше с одной строкой причины про
 закрытия выкладки идут в две зоны: первая строка говорит, что случилось и нужно ли
 что-то от владельца, ниже разделы для людей, последним свёрнутый блок с `phase_result=`,
 `head=`, `worktree=` и командами (`human-friendly-output.md`, «Machine Blocks In Linear Comments»).
-Отчёт Ship собирается из фактов PR через `ship-pr.mjs report` без ручного сертификата;
+Отчёт Ship (`prReport`) возвращают `ship-pr.mjs ready` и `gate.mjs ship` без ручного сертификата;
 проверка прежних сертификатов Ship в старых записях сохраняет обратную совместимость.
 Сертификат QA не меняется.
 Перед публикацией писатель сам перечитывает текст и пересказывает по-деловому
@@ -1134,10 +1134,9 @@ the latest `HEAD` checks once (`checkReadyChecks`) without polling loops, and
 never waits for Greptile or holds a per-PR lock across network calls. Optional
 bot checks (including `Greptile Review` and Greptile app security checks) never
 block Ready or Ship unless GitHub branch protection requires them; any bot
-remarks already on the PR remain visible in `ship-pr.mjs remarks` and
-`ship-pr.mjs report`. The Ship report is built directly from the PR
-(`ship-pr.mjs report` / `shipReportFromPr`) without a manual certificate or
-second Linear write.
+remarks already on the PR remain visible in `ship-pr.mjs remarks`. `ship-pr.mjs ready`
+returns `ship` (`green | pending | fail`) and `prReport` (`shipReportFromPr`, also
+returned by `gate.mjs ship`) without a manual certificate or second Linear write.
 Urgent Greptile fixes go to the checker even on the fast path. Mandatory CI and owner
 remarks still block. Keep bot checks outside branch-required CI. See
 [Решения по Greptile](skills/orchestrator/references/delivery.md#решения-по-greptile).

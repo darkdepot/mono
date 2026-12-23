@@ -356,9 +356,12 @@ test('MONO-1125: shipBinding uses pr/prReport without certificate format validat
     shipBinding({ issue: 'MONO-1125', head, pr: 42, repo: 'owner/repo', certificate: null }),
     { repo: 'owner/repo', pr: 42, head },
   );
-  // Old records without pr/prReport still resolve PR: #N and PR URL, checking Head SHA if present.
+  // Old records without pr/prReport still resolve PR: #N, URL, and combined #N/URL, checking mismatches.
   assert.deepEqual(shipBinding({ issue: 'MONO-559', head, certificate: `PR: https://github.com/owner/repo/pull/7\n` }), { repo: 'owner/repo', pr: 7, head });
   assert.deepEqual(shipBinding({ issue: 'MONO-559', head, certificate: `PR: #7` }, 'owner/repo'), { repo: 'owner/repo', pr: 7, head });
+  assert.deepEqual(shipBinding({ issue: 'MONO-559', head, certificate: `PR: #10/https://github.com/test/repo/pull/10\n` }), { repo: 'test/repo', pr: 10, head });
+  assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: `PR: #10/https://github.com/test/repo/pull/11\n` }), /PR number mismatch/);
+  assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: `PR: #10/https://github.com/test/repo/pull/10\n` }, 'other/repo'), /repository mismatch/);
   assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: `Head SHA: ${'b'.repeat(40)}\nPR: #7` }), /head mismatch/);
   assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: 'no pr here' }), /requires a valid PR number/);
 });

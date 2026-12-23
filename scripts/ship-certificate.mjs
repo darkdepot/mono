@@ -125,11 +125,18 @@ export function shipBinding(report, repo) {
     if (certIssue && certIssue !== report.issue) throw new Error("green ship report issue mismatch");
     const certHead = /^Head SHA:[ \t]*([a-f0-9]{40})$/mu.exec(report.certificate)?.[1];
     if (certHead && certHead !== report.head) throw new Error("green ship report head mismatch");
-    const token = /^PR:[ \t]*(.+)$/mu.exec(report.certificate)?.[1]?.trim().split(/[\s,()[\]]+/).filter(Boolean)[0];
-    if (token) {
-      const parsed = parsePrRef(token);
-      prCandidates.push(parsed.pr);
-      urlRepos.push(...parsed.repos);
+    const prLine = /^PR:[ \t]*(.+)$/mu.exec(report.certificate)?.[1]?.trim();
+    if (prLine) {
+      const refs = [
+        ...Array.from(prLine.matchAll(/https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*\b/gi), m => m[0]),
+        ...Array.from(prLine.matchAll(/(?:^|[\s(/[])(#[1-9][0-9]*)\b/g), m => m[1]),
+      ];
+      if (!refs.length && PR_NUM_RE.test(prLine)) refs.push(prLine);
+      for (const ref of refs) {
+        const parsed = parsePrRef(ref);
+        prCandidates.push(parsed.pr);
+        urlRepos.push(...parsed.repos);
+      }
     }
   }
   if (!prCandidates.length) throw new Error("green ship report requires a valid PR number");
