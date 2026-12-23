@@ -14,7 +14,7 @@ import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
 import { spawnHousekeepBackground } from "../housekeep.mjs";
-import { issueCanceled as syncIssueCanceled } from "../linear-sync.mjs";
+import { triggerIssueCanceled } from "../linear-sync.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
@@ -576,22 +576,37 @@ export async function retire(options, runtimeOptions = {}) {
   let retiredConfigPath = null;
   let retiredReason = options.reason ?? null;
   let didRetire = false;
+  let shouldCancelLinear = false;
   const result = await underLocks(root, async () => {
     const entry = readRegistrySafe(root)[issue];
     const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
     retiredConfigPath = entry?.config ?? plan?.entry?.config ?? null;
     if (!retiredReason && plan?.reason) retiredReason = plan.reason;
+    const attemptsFile = path.join(root, "attempts.json");
+    let latestRecordedAttempt = 0;
+    try {
+      if (fs.existsSync(attemptsFile)) {
+        const val = Number(readJson(attemptsFile)?.[issue] ?? 0);
+        if (Number.isFinite(val)) latestRecordedAttempt = val;
+      }
+    } catch {}
+    const effectiveLatestAttempt = Math.max(latestRecordedAttempt, Number.isFinite(entry?.attempt) ? entry.attempt : 0);
+    const hasMergedDeploy = deployRuns(root, issue).some(run => Boolean(run?.merge));
+    const isCurrentUnfinishedAttempt = attempt >= effectiveLatestAttempt && !hasMergedDeploy;
     if (owner) checkRetirement(owner, options, files, entry, plan);
     // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
     if (fs.existsSync(files.receipt)) {
+      const receipt = readJson(files.receipt);
       const alreadyDone = entry?.attempt !== attempt && Boolean(plan?.completedAt);
       didRetire = !alreadyDone;
-      return finalize(options, readJson(files.receipt), runtimeOptions);
+      shouldCancelLinear = !alreadyDone && options.mode === "cancel" && receipt?.mode === "cancel" && isCurrentUnfinishedAttempt;
+      return finalize(options, receipt, runtimeOptions);
     }
     if (plan && !plan.completedAt) {
       if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
       if (!owner) checkStandaloneWorktree(plan.entry);
       didRetire = true;
+      shouldCancelLinear = options.mode === "cancel" && plan.mode === "cancel" && isCurrentUnfinishedAttempt;
       return finish(options, plan, runtimeOptions); // The mode was checked before the plan; it is not checked again.
     }
     if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
@@ -617,19 +632,29 @@ export async function retire(options, runtimeOptions = {}) {
     const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, ...(retiredReason ? { reason: retiredReason } : {}), entry: currentEntry, stopped, moves, left, createdAt: new Date().toISOString() };
     atomicJson(files.plan, next);
     didRetire = true;
+    shouldCancelLinear = options.mode === "cancel" && isCurrentUnfinishedAttempt;
     return finish(options, next, runtimeOptions);
   });
   if (didRetire && runtimeOptions.housekeep !== false) {
     try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
   }
-  if (didRetire && options.mode === "cancel") {
+  if (didRetire && shouldCancelLinear) {
     try {
-      await (runtimeOptions.issueCanceled ?? syncIssueCanceled)({
-        issueKey: issue,
-        reason: retiredReason || "Попытка снята, задача отменена",
-        root,
-        configPath: retiredConfigPath,
-      });
+      if (runtimeOptions.issueCanceled) {
+        await runtimeOptions.issueCanceled({
+          issueKey: issue,
+          reason: retiredReason || "Попытка снята, задача отменена",
+          root,
+          configPath: retiredConfigPath,
+        });
+      } else {
+        triggerIssueCanceled({
+          issueKey: issue,
+          reason: retiredReason || "Попытка снята, задача отменена",
+          root,
+          configPath: retiredConfigPath,
+        });
+      }
     } catch (error) {
       console.error(`linear-sync: warning: issueCanceled(${issue}) failed: ${error?.message ?? error}`);
     }

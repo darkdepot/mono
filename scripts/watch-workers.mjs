@@ -84,9 +84,10 @@ import { workerTransport } from "./worker-transport.mjs";
 import {
   DEFAULT_RECONCILE_INTERVAL_SEC,
   isReconcileDue,
+  isReconcileLockHeld,
   linearSyncConfigured,
   readReconcileState,
-  reconcile as runLinearReconcile,
+  triggerReconcile,
 } from "./linear-sync.mjs";
 
 const DEFAULT_STALL_SEC = 120;
@@ -1617,28 +1618,35 @@ function checkLateRemarks(nowMs, getPower) {
 }
 
 // MONO-1118: Daily Linear reconcile without a model on awake-time cadence.
-// Writes Linear only, never stops or modifies workers, and logs one line per run.
+// Runs in a detached background child with an on-disk lock so watch-workers never blocks on network or gh.
 function checkLinearReconcile(nowMs, getPower) {
   if (args.once || linearReconcileInFlight) return;
   const syncCfg = linearSyncConfigured();
   if (!syncCfg.configured) return;
   const state = readReconcileState(args.root);
   if (!isReconcileDue(state, nowMs, args.reconcileIntervalSec, getPower)) return;
-  linearReconcileInFlight = true;
-  runLinearReconcile({
+  if (isReconcileLockHeld(args.root, { nowMs })) return;
+  const launched = triggerReconcile({
     root: args.root,
     repos: configuredRepos,
     configPath: args.config ? path.resolve(expandHome(args.config)) : null,
-    nowMs,
-  }).then(result => {
-    if (result?.logLine && !result.skipped) {
-      console.error(`watch-workers: ${result.logLine}`);
-    }
-  }).catch(error => {
-    console.error(`watch-workers: linear-sync reconcile warning: ${error?.message ?? String(error)}`);
-  }).finally(() => {
-    linearReconcileInFlight = false;
   });
+  if (!launched?.spawned) return;
+  linearReconcileInFlight = true;
+  const child = launched.child;
+  if (child && typeof child.once === "function") {
+    const finish = () => {
+      linearReconcileInFlight = false;
+      const nextState = readReconcileState(args.root);
+      if (nextState?.lastSummary) {
+        console.error(`watch-workers: ${nextState.lastSummary}`);
+      }
+    };
+    child.once("exit", finish);
+    child.once("error", () => { linearReconcileInFlight = false; });
+  } else {
+    linearReconcileInFlight = false;
+  }
 }
 
 function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {

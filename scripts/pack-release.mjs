@@ -10,7 +10,7 @@ import { MAC_TESTS, runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
 import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
-import { releaseUpdate as syncReleaseUpdate } from "./linear-sync.mjs";
+import { releaseUpdate as syncReleaseUpdate, triggerReleaseUpdate } from "./linear-sync.mjs";
 import { extractIssueKey } from "./speed-report.mjs";
 
 export const RELEASE_VERIFICATION_CONTEXT = "mono/release-verification";
@@ -891,19 +891,33 @@ export function collectReleaseIssues(repo, commit, tag, env = process.env) {
   return found;
 }
 
-export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, env = process.env, releaseUpdateFn = syncReleaseUpdate } = {}) {
+export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, pushed = true, background = false, env = process.env, releaseUpdateFn = null } = {}) {
+  if (pushed === false) return { ok: true, skipped: true, reason: "not-pushed" };
   const version = String(tag ?? "").trim().replace(/^v/i, "");
   if (!version) return { ok: true, skipped: true, reason: "no-version" };
   let sha = commit;
   try { sha = resolveCommit(repo, commit, env); } catch {}
   const issues = collectReleaseIssues(repo, sha, tag, env);
   const configPath = path.join(repo, ".agents/mono-workflow.config.json");
-  return releaseUpdateFn({
+  const resolvedConfig = fs.existsSync(configPath) ? configPath : null;
+  const resolvedRepo = parseGithubRepo(repo, { env, githubRepo });
+  if (background && !releaseUpdateFn) {
+    const launched = triggerReleaseUpdate({
+      version,
+      issues,
+      root,
+      configPath: resolvedConfig,
+      repo: resolvedRepo,
+      env,
+    });
+    return { ok: true, background: true, ...launched };
+  }
+  return (releaseUpdateFn ?? syncReleaseUpdate)({
     version,
     issues,
     root,
-    configPath: fs.existsSync(configPath) ? configPath : null,
-    repo: parseGithubRepo(repo, { env, githubRepo }),
+    configPath: resolvedConfig,
+    repo: resolvedRepo,
     env,
   });
 }
@@ -999,7 +1013,7 @@ if (isMain(import.meta.url)) {
     } else if (command === "publish") {
       if (!options.tag) throw new Error("publish requires --tag v<VERSION>");
       const result = publishPackRelease(options);
-      if (result.ok) {
+      if (result.ok && result.pushed === true) {
         try {
           await syncPackReleaseToLinear({
             root: options.root,
@@ -1007,6 +1021,8 @@ if (isMain(import.meta.url)) {
             tag: options.tag,
             commit: result.commit,
             githubRepo: options.githubRepo,
+            pushed: result.pushed,
+            background: true,
           });
         } catch (error) {
           console.error(`linear-sync: warning: releaseUpdate(${options.tag}) failed: ${error?.message ?? error}`);

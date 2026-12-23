@@ -4,9 +4,12 @@
 // using LINEAR_API_KEY via Linear GraphQL (reusing scripts/speed-report.mjs client helpers).
 // Any Linear failure logs a warning only and never blocks work; no new gates.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   LINEAR_GRAPHQL_URL,
@@ -23,20 +26,27 @@ import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { resolveConfigGithubRepo, readLateRemarksJournal, reposFromJournal } from "./late-pr-remarks.mjs";
 
 export const DEFAULT_RECONCILE_INTERVAL_SEC = 86_400; // 24 awake hours
+export const DEFAULT_RECONCILE_RETRY_SEC = 3_600; // 1 hour backoff after failed reconcile
 export const STALE_IN_PROGRESS_HOURS = 24;
 export const PROJECT_UPDATE_QUIET_HOURS = 24;
 export const MERGED_PR_LOOKBACK_DAYS = 14;
-export const DEFAULT_TIMEOUT_MS = 120_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+export const DEFAULT_BUDGET_MS = 30_000;
+export const DEFAULT_RECONCILE_BUDGET_MS = 120_000;
+export const DEFAULT_LOCK_MAX_AGE_MS = 3_600_000;
+export const LINEAR_PAGE_SIZE = 50;
 
 export const STALE_COMMENT_MARKER = "<!-- mono:linear-sync stale-in-progress -->";
 export const CANCEL_COMMENT_MARKER = "<!-- mono:linear-sync canceled -->";
 
+const SELF_PATH = fileURLToPath(import.meta.url);
 const ISSUE_KEY_EXACT_RE = /^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]*$/i;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISSUE_KEY_PARTS_RE = /^([A-Z][A-Z0-9]{0,9})-([1-9][0-9]*)$/i;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const CLOSED_ISSUE_TYPES = new Set(["completed", "canceled", "duplicate"]);
 const CLOSED_PROJECT_TYPES = new Set(["completed", "canceled"]);
-const REVIEW_STATE_NAME_RE = /^(?:in\s*review|code\s*review|review|на\s*проверке|на\s*ревью)$/i;
+const NON_COMPLETABLE_PROJECT_TYPES = new Set(["completed", "canceled", "backlog", "paused"]);
+const REVIEW_STATE_NAME_RE = /(?:review|ревью|проверк)/i;
 const IN_PROGRESS_NAME_RE = /^(?:in\s*progress|в\s*работе)$/i;
 const DONE_NAME_RE = /^(?:done|готово|выполнено)$/i;
 const CANCELED_NAME_RE = /^(?:canceled|cancelled|отменено|отменена)$/i;
@@ -253,7 +263,7 @@ export function formatReleaseUpdateBody({ version, issues = [], dateMs = Date.no
   return stripLongDashes(`${title}\n\n${body}`);
 }
 
-// ---- Product / repo / client resolution ---------------------------------------------------
+// ---- Local dedup journal (O_EXCL before create) & log paths -------------------------------
 
 function readJsonSafe(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
@@ -262,6 +272,93 @@ function readJsonSafe(file) {
 function isDir(p) {
   try { return fs.statSync(p).isDirectory(); } catch { return false; }
 }
+
+export function linearSyncBaseDir(opts = {}) {
+  const env = opts.env ?? process.env;
+  if (typeof env.MONO_LINEAR_SYNC_DIR === "string" && env.MONO_LINEAR_SYNC_DIR.trim()) {
+    return path.resolve(env.MONO_LINEAR_SYNC_DIR.trim());
+  }
+  if (env.NODE_TEST_CONTEXT) {
+    if (typeof opts.root === "string" && opts.root && isDir(opts.root)) {
+      return path.join(path.resolve(opts.root), ".linear-sync");
+    }
+    return path.join(os.tmpdir(), `mono-linear-sync-test-${process.pid}`);
+  }
+  return path.join(os.homedir(), ".mono-agent-workflow", "linear-sync");
+}
+
+export function postedJournalDir(opts = {}) {
+  if (typeof opts.journalDir === "string" && opts.journalDir.trim()) {
+    return path.resolve(opts.journalDir.trim());
+  }
+  return path.join(linearSyncBaseDir(opts), "posted");
+}
+
+function safeKeyPart(raw) {
+  const text = String(raw ?? "").trim().toLowerCase();
+  const safe = text.replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+  if (!safe || safe.length > 80 || safe !== text.replace(/[^a-z0-9._-]+/g, "_")) {
+    const hash = crypto.createHash("sha256").update(text).digest("hex").slice(0, 12);
+    return `${(safe || "item").slice(0, 48)}_${hash}`;
+  }
+  return safe;
+}
+
+export function journalKeyProjectIssueUpdate(projectId, issueKey) {
+  return `project-update--${safeKeyPart(projectId)}--${safeKeyPart(issueKey)}`;
+}
+
+export function journalKeyProjectCompleted(projectId) {
+  return `project-completed--${safeKeyPart(projectId)}`;
+}
+
+export function journalKeyStaleComment(issueKey, periodKey) {
+  return `stale-comment--${safeKeyPart(issueKey)}--${safeKeyPart(periodKey)}`;
+}
+
+export function journalKeyIssueCanceled(issueKey) {
+  return `issue-canceled--${safeKeyPart(issueKey)}`;
+}
+
+export function journalKeyReleaseUpdate(projectId, version) {
+  const clean = String(version ?? "").trim().replace(/^v/i, "");
+  return `release-update--${safeKeyPart(projectId)}--${safeKeyPart(clean)}`;
+}
+
+export function journalKeyProjectProgress(projectId, dateIso) {
+  return `project-progress--${safeKeyPart(projectId)}--${safeKeyPart(dateIso)}`;
+}
+
+function claimPostedKey(key, metadata = {}, opts = {}) {
+  const dir = postedJournalDir(opts);
+  const file = path.join(dir, key);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    try {
+      const payload = JSON.stringify({
+        key,
+        pid: process.pid,
+        claimedAt: new Date(opts.nowMs ?? Date.now()).toISOString(),
+        ...metadata,
+      });
+      fs.writeSync(fd, `${payload}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { claimed: true, file };
+  } catch (err) {
+    if (err?.code === "EEXIST") return { claimed: false, file };
+    return { claimed: true, file: null };
+  }
+}
+
+function releasePostedKey(claim) {
+  if (!claim?.file) return;
+  try { fs.unlinkSync(claim.file); } catch {}
+}
+
+// ---- Product / repo / client resolution ---------------------------------------------------
 
 export function resolveApiUrl(opts = {}) {
   const env = opts.env ?? process.env;
@@ -286,23 +383,66 @@ export function linearSyncConfigured(opts = {}) {
   return { configured: true, apiKey: rawKey, cleanKey, apiUrl };
 }
 
-function createLinearClient(opts = {}) {
+function resolveClientTiming(opts = {}, defaultBudgetMs = DEFAULT_BUDGET_MS) {
+  const env = opts.env ?? process.env;
+  const envReq = Number(env.MONO_LINEAR_SYNC_TIMEOUT_MS);
+  const envBudget = Number(env.MONO_LINEAR_SYNC_BUDGET_MS);
+  const requestTimeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? opts.timeoutMs
+    : (Number.isFinite(envReq) && envReq > 0 ? envReq : DEFAULT_REQUEST_TIMEOUT_MS);
+  const budgetMs = Number.isFinite(opts.budgetMs) && opts.budgetMs > 0
+    ? opts.budgetMs
+    : (Number.isFinite(envBudget) && envBudget > 0 ? envBudget : defaultBudgetMs);
+  return { requestTimeoutMs, budgetMs };
+}
+
+function createLinearClient(opts = {}, { defaultBudgetMs = DEFAULT_BUDGET_MS } = {}) {
   const check = linearSyncConfigured(opts);
-  if (!check.configured) return { ...check, request: null };
+  if (!check.configured) return { ...check, request: null, mutate: null };
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const { requestTimeoutMs, budgetMs } = resolveClientTiming(opts, defaultBudgetMs);
+  const deadlineMs = Date.now() + budgetMs;
+
+  async function requestPayload(query, variables = {}) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`Linear sync budget exceeded (${budgetMs}ms)`);
+    }
+    const effectiveTimeout = Math.max(1, Math.min(requestTimeoutMs, remaining));
+    const payload = await linearGraphql({
+      query,
+      variables,
+      apiKey: check.apiKey,
+      fetchImpl,
+      timeoutMs: effectiveTimeout,
+      apiUrl: check.apiUrl,
+    });
+    if (!payload || typeof payload !== "object") {
+      throw new Error("Linear API returned empty response");
+    }
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+      throw new Error(formatSafeLinearError(
+        new Error(payload.errors.map((e) => e?.message ?? String(e)).join("; ")),
+        check.apiKey,
+        check.cleanKey,
+      ));
+    }
+    return payload;
+  }
+
   return {
     ...check,
     async request(query, variables = {}) {
-      const payload = await linearGraphql({
-        query,
-        variables,
-        apiKey: check.apiKey,
-        fetchImpl,
-        timeoutMs,
-        apiUrl: check.apiUrl,
-      });
-      return payload?.data ?? {};
+      const payload = await requestPayload(query, variables);
+      return payload.data ?? {};
+    },
+    async mutate(fieldName, query, variables = {}) {
+      const payload = await requestPayload(query, variables);
+      const result = payload.data?.[fieldName];
+      if (!result || result.success !== true) {
+        throw new Error(`Linear mutation ${fieldName} failed (success=${String(result?.success ?? "missing")})`);
+      }
+      return result;
     },
   };
 }
@@ -315,6 +455,12 @@ function emitWarning(opts, message, err = null, secrets = []) {
   return full;
 }
 
+function readProductConfig(opts = {}) {
+  if (opts.config && typeof opts.config === "object") return opts.config;
+  if (typeof opts.configPath === "string" && opts.configPath) return readJsonSafe(opts.configPath);
+  return null;
+}
+
 export function resolveTeamScope({ root = null, repo = null, config = null, configPath = null, teamKey = null, teamId = null, teamName = null } = {}) {
   if (teamKey || teamId || teamName) {
     return {
@@ -325,9 +471,7 @@ export function resolveTeamScope({ root = null, repo = null, config = null, conf
       source: "explicit",
     };
   }
-  const cfg = config && typeof config === "object"
-    ? config
-    : (typeof configPath === "string" && configPath ? readJsonSafe(configPath) : null);
+  const cfg = readProductConfig({ config, configPath });
   if (cfg && typeof cfg === "object") {
     const key = typeof cfg.teamKey === "string" && cfg.teamKey.trim() ? cfg.teamKey.trim().toUpperCase() : null;
     const id = typeof cfg.teamId === "string" && cfg.teamId.trim() ? cfg.teamId.trim().toLowerCase() : null;
@@ -398,7 +542,9 @@ export function pickIssueState(states = [], target) {
       ?? null;
   }
   if (target === "in_review") {
-    return list.find((s) => REVIEW_STATE_NAME_RE.test(s?.name ?? "")) ?? null;
+    // Only states of type `started` whose name matches Review/Ревью/Проверка; never other types.
+    const started = list.filter((s) => s?.type === "started");
+    return started.find((s) => REVIEW_STATE_NAME_RE.test(s?.name ?? "")) ?? null;
   }
   if (target === "done") {
     const completed = list.filter((s) => s?.type === "completed");
@@ -425,14 +571,10 @@ export function pickProjectStatus(statuses = [], targetType) {
 }
 
 function projectStatusType(project) {
-  const raw = String(project?.status?.type ?? project?.state ?? "").toLowerCase();
-  if (raw === "completed" || raw === "canceled" || raw === "started" || raw === "planned" || raw === "backlog" || raw === "paused") {
-    return raw;
-  }
-  return raw;
+  return String(project?.status?.type ?? project?.state ?? "").toLowerCase();
 }
 
-// ---- GraphQL queries and mutations --------------------------------------------------------
+// ---- Low-complexity paginated GraphQL queries & mutations (well under 10 000 complexity) --
 
 const ISSUE_QUERY = `
   query LinearSyncIssue($id: String!) {
@@ -482,13 +624,6 @@ const ISSUE_QUERY = `
         createdAt
         updatedAt
       }
-      comments(first: 50) {
-        nodes {
-          id
-          body
-          createdAt
-        }
-      }
     }
   }
 `;
@@ -510,39 +645,92 @@ const PROJECT_QUERY = `
       targetDate
       createdAt
       updatedAt
-      teams(first: 20) {
-        nodes {
+    }
+  }
+`;
+
+const PROJECT_ISSUES_PAGE_QUERY = `
+  query LinearSyncProjectIssues($projectId: ID!, $after: String) {
+    issues(first: 50, after: $after, filter: { project: { id: { eq: $projectId } } }) {
+      nodes {
+        id
+        identifier
+        title
+        url
+        dueDate
+        estimate
+        startedAt
+        completedAt
+        canceledAt
+        updatedAt
+        state {
           id
-          key
           name
+          type
         }
       }
-      issues(first: 100) {
-        nodes {
-          id
-          identifier
-          title
-          url
-          dueDate
-          estimate
-          startedAt
-          completedAt
-          canceledAt
-          updatedAt
-          state {
-            id
-            name
-            type
-          }
-        }
+      pageInfo {
+        hasNextPage
+        endCursor
       }
-      projectUpdates(first: 25) {
+    }
+  }
+`;
+
+const PROJECT_UPDATES_PAGE_QUERY = `
+  query LinearSyncProjectUpdates($id: String!, $after: String) {
+    project(id: $id) {
+      id
+      projectUpdates(first: 50, after: $after) {
         nodes {
           id
           body
           health
           createdAt
         }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
+`;
+
+const ISSUE_COMMENTS_PAGE_QUERY = `
+  query LinearSyncIssueComments($id: String!, $after: String) {
+    issue(id: $id) {
+      id
+      comments(first: 50, after: $after) {
+        nodes {
+          id
+          body
+          createdAt
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
+`;
+
+const RELEASE_ISSUES_BATCH_QUERY = `
+  query LinearSyncReleaseIssues($filter: IssueFilter!, $after: String) {
+    issues(first: 50, after: $after, filter: $filter) {
+      nodes {
+        id
+        identifier
+        title
+        url
+        project {
+          id
+        }
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
       }
     }
   }
@@ -631,7 +819,9 @@ function teamFilterFragment(scope, kind) {
       varDecl: "$teamKey: String!",
       filter: kind === "projects"
         ? "accessibleTeams: { some: { key: { eq: $teamKey } } }"
-        : "team: { key: { eq: $teamKey } }",
+        : kind === "teams"
+          ? "key: { eq: $teamKey }"
+          : "team: { key: { eq: $teamKey } }",
       variables: { teamKey: scope.teamKey },
     };
   }
@@ -640,7 +830,9 @@ function teamFilterFragment(scope, kind) {
       varDecl: "$teamId: ID!",
       filter: kind === "projects"
         ? "accessibleTeams: { some: { id: { eq: $teamId } } }"
-        : "team: { id: { eq: $teamId } }",
+        : kind === "teams"
+          ? "id: { eq: $teamId }"
+          : "team: { id: { eq: $teamId } }",
       variables: { teamId: scope.teamId },
     };
   }
@@ -649,19 +841,71 @@ function teamFilterFragment(scope, kind) {
       varDecl: "$teamName: String!",
       filter: kind === "projects"
         ? "accessibleTeams: { some: { name: { eqIgnoreCase: $teamName } } }"
-        : "team: { name: { eqIgnoreCase: $teamName } }",
+        : kind === "teams"
+          ? "name: { eqIgnoreCase: $teamName }"
+          : "team: { name: { eqIgnoreCase: $teamName } }",
       variables: { teamName: scope.teamName },
     };
   }
   return null;
 }
 
+async function paginateConnection(fetchPage) {
+  const all = [];
+  const seenCursors = new Set();
+  let after = null;
+  for (;;) {
+    const conn = await fetchPage(after);
+    const nodes = Array.isArray(conn?.nodes) ? conn.nodes : [];
+    for (const node of nodes) all.push(node);
+    const hasNext = Boolean(conn?.pageInfo?.hasNextPage);
+    const endCursor = conn?.pageInfo?.endCursor ?? null;
+    if (!hasNext || !endCursor || seenCursors.has(endCursor)) break;
+    seenCursors.add(endCursor);
+    after = endCursor;
+  }
+  return all;
+}
+
+async function fetchTeamWorkflowStates(client, scope) {
+  const tf = teamFilterFragment(scope, "teams");
+  if (!tf) return { byId: new Map(), byKey: new Map() };
+  const query = `
+    query LinearSyncTeamStates(${tf.varDecl}) {
+      teams(first: 5, filter: { ${tf.filter} }) {
+        nodes {
+          id
+          key
+          name
+          states(first: 50) {
+            nodes {
+              id
+              name
+              type
+              position
+            }
+          }
+        }
+      }
+    }
+  `;
+  const data = await client.request(query, tf.variables);
+  const byId = new Map();
+  const byKey = new Map();
+  for (const team of Array.isArray(data?.teams?.nodes) ? data.teams.nodes : []) {
+    const states = Array.isArray(team?.states?.nodes) ? team.states.nodes : [];
+    if (team?.id) byId.set(team.id, states);
+    if (team?.key) byKey.set(team.key.toUpperCase(), states);
+  }
+  return { byId, byKey };
+}
+
 async function fetchTeamProjects(client, scope) {
   const tf = teamFilterFragment(scope, "projects");
   if (!tf) return [];
   const query = `
-    query LinearSyncTeamProjects(${tf.varDecl}) {
-      projects(first: 100, filter: { ${tf.filter} }) {
+    query LinearSyncTeamProjects(${tf.varDecl}, $after: String) {
+      projects(first: 50, after: $after, filter: { ${tf.filter} }) {
         nodes {
           id
           slugId
@@ -677,46 +921,18 @@ async function fetchTeamProjects(client, scope) {
           targetDate
           createdAt
           updatedAt
-          teams(first: 20) {
-            nodes {
-              id
-              key
-              name
-            }
-          }
-          issues(first: 100) {
-            nodes {
-              id
-              identifier
-              title
-              url
-              dueDate
-              estimate
-              startedAt
-              completedAt
-              canceledAt
-              updatedAt
-              state {
-                id
-                name
-                type
-              }
-            }
-          }
-          projectUpdates(first: 20) {
-            nodes {
-              id
-              body
-              health
-              createdAt
-            }
-          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
         }
       }
     }
   `;
-  const data = await client.request(query, tf.variables);
-  const nodes = Array.isArray(data?.projects?.nodes) ? data.projects.nodes : [];
+  const nodes = await paginateConnection(async (after) => {
+    const data = await client.request(query, { ...tf.variables, after });
+    return data?.projects;
+  });
   if (Array.isArray(scope?.projectIds) && scope.projectIds.length) {
     const allowed = new Set(scope.projectIds.map((id) => String(id).toLowerCase()));
     return nodes.filter((p) => allowed.has(String(p?.id ?? "").toLowerCase()));
@@ -728,8 +944,8 @@ async function fetchTeamIssues(client, scope) {
   const tf = teamFilterFragment(scope, "issues");
   if (!tf) return [];
   const query = `
-    query LinearSyncTeamIssues(${tf.varDecl}) {
-      issues(first: 100, filter: { ${tf.filter} }) {
+    query LinearSyncTeamIssues(${tf.varDecl}, $after: String) {
+      issues(first: 50, after: $after, filter: { ${tf.filter} }) {
         nodes {
           id
           identifier
@@ -750,34 +966,80 @@ async function fetchTeamIssues(client, scope) {
           team {
             id
             key
-            name
-            states(first: 50) {
-              nodes {
-                id
-                name
-                type
-                position
-              }
-            }
           }
           project {
             id
-            name
-            url
           }
-          comments(first: 30) {
-            nodes {
-              id
-              body
-              createdAt
-            }
-          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
         }
       }
     }
   `;
-  const data = await client.request(query, tf.variables);
-  return Array.isArray(data?.issues?.nodes) ? data.issues.nodes : [];
+  return paginateConnection(async (after) => {
+    const data = await client.request(query, { ...tf.variables, after });
+    return data?.issues;
+  });
+}
+
+async function fetchProjectIssues(client, projectId) {
+  return paginateConnection(async (after) => {
+    const data = await client.request(PROJECT_ISSUES_PAGE_QUERY, { projectId, after });
+    return data?.issues;
+  });
+}
+
+async function fetchAllProjectUpdates(client, projectId) {
+  return paginateConnection(async (after) => {
+    const data = await client.request(PROJECT_UPDATES_PAGE_QUERY, { id: projectId, after });
+    return data?.project?.projectUpdates;
+  });
+}
+
+async function fetchAllIssueComments(client, issueId) {
+  return paginateConnection(async (after) => {
+    const data = await client.request(ISSUE_COMMENTS_PAGE_QUERY, { id: issueId, after });
+    return data?.issue?.comments;
+  });
+}
+
+async function fetchIssuesBatch(client, keys) {
+  const parsed = [];
+  const seen = new Set();
+  for (const raw of keys) {
+    const key = String(raw ?? "").trim().toUpperCase();
+    if (!key || seen.has(key)) continue;
+    const m = ISSUE_KEY_PARTS_RE.exec(key);
+    if (!m) continue;
+    seen.add(key);
+    parsed.push({ key, teamKey: m[1].toUpperCase(), number: Number(m[2]) });
+  }
+  if (parsed.length === 0) return new Map();
+
+  const byKey = new Map();
+  for (let i = 0; i < parsed.length; i += LINEAR_PAGE_SIZE) {
+    const chunk = parsed.slice(i, i + LINEAR_PAGE_SIZE);
+    const byTeam = new Map();
+    for (const item of chunk) {
+      if (!byTeam.has(item.teamKey)) byTeam.set(item.teamKey, []);
+      byTeam.get(item.teamKey).push(item.number);
+    }
+    const clauses = [...byTeam.entries()].map(([teamKey, numbers]) => ({
+      team: { key: { eq: teamKey } },
+      number: { in: numbers },
+    }));
+    const filter = clauses.length === 1 ? clauses[0] : { or: clauses };
+    const nodes = await paginateConnection(async (after) => {
+      const data = await client.request(RELEASE_ISSUES_BATCH_QUERY, { filter, after });
+      return data?.issues;
+    });
+    for (const node of nodes) {
+      if (node?.identifier) byKey.set(node.identifier.toUpperCase(), node);
+    }
+  }
+  return byKey;
 }
 
 async function fetchProjectStatuses(client) {
@@ -787,11 +1049,13 @@ async function fetchProjectStatuses(client) {
 
 // ---- Project date & update helpers --------------------------------------------------------
 
-export function computeProjectTargetDate(project, { extraIssueDueDates = [], nowMs = Date.now() } = {}) {
-  const issues = Array.isArray(project?.issues?.nodes)
-    ? project.issues.nodes
-    : (Array.isArray(project?.issues) ? project.issues : []);
-  const activeIssues = issues.filter((i) => !["canceled", "duplicate"].includes(i?.state?.type));
+export function computeProjectTargetDate(project, { issues = null, extraIssueDueDates = [], nowMs = Date.now() } = {}) {
+  const list = Array.isArray(issues)
+    ? issues
+    : (Array.isArray(project?.issues?.nodes)
+      ? project.issues.nodes
+      : (Array.isArray(project?.issues) ? project.issues : []));
+  const activeIssues = list.filter((i) => !["canceled", "duplicate"].includes(i?.state?.type));
   const dueDates = [];
   for (const item of activeIssues) {
     if (typeof item?.dueDate === "string" && ISO_DATE_RE.test(item.dueDate.trim())) {
@@ -805,25 +1069,12 @@ export function computeProjectTargetDate(project, { extraIssueDueDates = [], now
     dueDates.sort();
     return dueDates.at(-1);
   }
+  if (activeIssues.length === 0) return null;
   const startIso = (typeof project?.startDate === "string" && ISO_DATE_RE.test(project.startDate.trim()))
     ? project.startDate.trim()
     : formatDateIso(nowMs);
-  const totalDays = activeIssues.length > 0
-    ? activeIssues.reduce((sum, item) => sum + estimateDays(item), 0)
-    : 1;
+  const totalDays = activeIssues.reduce((sum, item) => sum + estimateDays(item), 0);
   return addDaysIso(startIso, Math.max(1, totalDays));
-}
-
-function projectUpdatesList(project) {
-  if (Array.isArray(project?.projectUpdates?.nodes)) return project.projectUpdates.nodes;
-  if (Array.isArray(project?.projectUpdates)) return project.projectUpdates;
-  return [];
-}
-
-function projectIssuesList(project) {
-  if (Array.isArray(project?.issues?.nodes)) return project.issues.nodes;
-  if (Array.isArray(project?.issues)) return project.issues;
-  return [];
 }
 
 function hasIssueUpdateAlready(updates, issueKey) {
@@ -858,6 +1109,34 @@ function extractThemeProjectName(description) {
   return raw;
 }
 
+// Single shared release project resolver used identically by publish and deploy.
+export async function resolveReleaseTargetProject(client, opts = {}, enrichedIssues = []) {
+  const explicitId = opts.projectId ?? readProductConfig(opts)?.linearReleaseProjectId ?? readProductConfig(opts)?.releaseProjectId ?? null;
+  if (typeof explicitId === "string" && explicitId.trim()) {
+    return explicitId.trim();
+  }
+  const counts = new Map();
+  for (const item of Array.isArray(enrichedIssues) ? enrichedIssues : []) {
+    const pid = item?.project?.id;
+    if (pid) counts.set(pid, (counts.get(pid) ?? 0) + 1);
+  }
+  if (counts.size > 0) {
+    return [...counts.entries()]
+      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))[0][0];
+  }
+  const scope = resolveTeamScope(opts);
+  if (scope) {
+    const projects = await fetchTeamProjects(client, scope);
+    const active = projects
+      .filter((p) => !CLOSED_PROJECT_TYPES.has(projectStatusType(p)))
+      .sort((a, b) => ((Date.parse(b.updatedAt || "") || 0) - (Date.parse(a.updatedAt || "") || 0)) || String(a.id).localeCompare(String(b.id)));
+    if (active[0]?.id) return active[0].id;
+    const ordered = [...projects].sort((a, b) => ((Date.parse(b.updatedAt || "") || 0) - (Date.parse(a.updatedAt || "") || 0)) || String(a.id).localeCompare(String(b.id)));
+    if (ordered[0]?.id) return ordered[0].id;
+  }
+  return null;
+}
+
 // ---- Core idempotent event functions ------------------------------------------------------
 
 export async function issueStarted(issueKeyOrOpts, maybeOpts = {}) {
@@ -884,12 +1163,13 @@ export async function issueStarted(issueKeyOrOpts, maybeOpts = {}) {
 
     const updated = {};
     const issueInput = {};
+    const pendingIssueUpdates = {};
     const curType = issue.state?.type;
     if (!["started", "completed", "canceled", "duplicate"].includes(curType)) {
       const targetState = pickIssueState(issue.team?.states?.nodes, "in_progress");
       if (targetState && targetState.id !== issue.state?.id) {
         issueInput.stateId = targetState.id;
-        updated.issueState = targetState.name;
+        pendingIssueUpdates.issueState = targetState.name;
       }
     }
     let effectiveIssueDueDate = issue.dueDate || null;
@@ -897,10 +1177,11 @@ export async function issueStarted(issueKeyOrOpts, maybeOpts = {}) {
       const days = opts.dueDate ? null : estimateDays({ estimate: issue.estimate, sizeForecast: opts.sizeForecast });
       effectiveIssueDueDate = opts.dueDate ? formatDateIso(opts.dueDate) : addDaysIso(todayIso, days);
       issueInput.dueDate = effectiveIssueDueDate;
-      updated.issueDueDate = effectiveIssueDueDate;
+      pendingIssueUpdates.issueDueDate = effectiveIssueDueDate;
     }
     if (Object.keys(issueInput).length > 0) {
-      await client.request(ISSUE_UPDATE_MUTATION, { id: issue.id, input: issueInput });
+      await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: issueInput });
+      Object.assign(updated, pendingIssueUpdates);
     }
 
     const projectId = issue.project?.id ?? opts.projectId ?? null;
@@ -908,30 +1189,34 @@ export async function issueStarted(issueKeyOrOpts, maybeOpts = {}) {
       const projData = await client.request(PROJECT_QUERY, { id: projectId });
       const project = projData?.project;
       if (project && !CLOSED_PROJECT_TYPES.has(projectStatusType(project))) {
+        const projectIssues = await fetchProjectIssues(client, project.id);
         const projInput = {};
+        const pendingProjUpdates = {};
         if (projectStatusType(project) !== "started") {
           const statuses = await fetchProjectStatuses(client);
           const startedStatus = pickProjectStatus(statuses, "started");
           if (startedStatus && startedStatus.id !== project.status?.id) {
             projInput.statusId = startedStatus.id;
-            updated.projectStatus = startedStatus.name;
+            pendingProjUpdates.projectStatus = startedStatus.name;
           }
         }
         if (!project.startDate) {
           projInput.startDate = todayIso;
-          updated.projectStartDate = todayIso;
+          pendingProjUpdates.projectStartDate = todayIso;
         }
         const projectForDate = { ...project, startDate: project.startDate || projInput.startDate || todayIso };
         const computedTarget = computeProjectTargetDate(projectForDate, {
+          issues: projectIssues,
           extraIssueDueDates: effectiveIssueDueDate ? [effectiveIssueDueDate] : [],
           nowMs,
         });
-        if (!project.targetDate || (computedTarget && computedTarget > project.targetDate)) {
+        if (computedTarget && (!project.targetDate || computedTarget > project.targetDate)) {
           projInput.targetDate = computedTarget;
-          updated.projectTargetDate = computedTarget;
+          pendingProjUpdates.projectTargetDate = computedTarget;
         }
         if (Object.keys(projInput).length > 0) {
-          await client.request(PROJECT_UPDATE_MUTATION, { id: project.id, input: projInput });
+          await client.mutate("projectUpdate", PROJECT_UPDATE_MUTATION, { id: project.id, input: projInput });
+          Object.assign(updated, pendingProjUpdates);
         }
       }
     }
@@ -975,7 +1260,7 @@ export async function issueInReview(issueKeyOrOpts, maybeOpts = {}) {
     if (issue.state?.id === reviewState.id) {
       return { ok: true, skipped: true, reason: "already-in-review", issueKey: issue.identifier };
     }
-    await client.request(ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: reviewState.id } });
+    await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: reviewState.id } });
     return { ok: true, issueKey: issue.identifier, updated: { issueState: reviewState.name } };
   } catch (err) {
     return {
@@ -1006,10 +1291,14 @@ export async function projectUpdate(summaryOrOpts, nextOrOpts = null, maybeOpts 
     }
     return { ok: true, skipped: true, reason: client.reason };
   }
+  let claim = null;
   try {
     const project = opts.project ?? (await client.request(PROJECT_QUERY, { id: projectId }))?.project;
     if (!project) return { ok: true, skipped: true, reason: "project-not-found" };
-    const existingUpdates = projectUpdatesList(project);
+
+    const existingUpdates = Array.isArray(opts.existingUpdates)
+      ? opts.existingUpdates
+      : await fetchAllProjectUpdates(client, project.id);
     if (opts.issueKey && hasIssueUpdateAlready(existingUpdates, opts.issueKey)) {
       return { ok: true, skipped: true, reason: "already-posted", projectId: project.id };
     }
@@ -1025,18 +1314,28 @@ export async function projectUpdate(summaryOrOpts, nextOrOpts = null, maybeOpts 
     if (existingUpdates.some((u) => String(u?.body ?? "").trim() === body.trim())) {
       return { ok: true, skipped: true, reason: "duplicate-body", projectId: project.id };
     }
+
+    const journalKey = opts.journalKey ?? (opts.issueKey ? journalKeyProjectIssueUpdate(project.id, opts.issueKey) : null);
+    if (journalKey) {
+      claim = claimPostedKey(journalKey, { kind: "project-update", projectId: project.id, issueKey: opts.issueKey ?? null }, opts);
+      if (!claim.claimed) {
+        return { ok: true, skipped: true, reason: "already-posted-journal", projectId: project.id };
+      }
+    }
+
     const health = ["onTrack", "atRisk", "offTrack"].includes(opts.health) ? opts.health : "onTrack";
-    const res = await client.request(PROJECT_UPDATE_CREATE_MUTATION, {
+    const res = await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
       input: { projectId: project.id, body, health },
     });
     return {
       ok: true,
       projectId: project.id,
-      projectUpdateId: res?.projectUpdateCreate?.projectUpdate?.id ?? null,
+      projectUpdateId: res?.projectUpdate?.id ?? null,
       body,
       health,
     };
   } catch (err) {
+    releasePostedKey(claim);
     return {
       ok: false,
       projectId,
@@ -1060,49 +1359,76 @@ export async function projectCompleted(projectIdOrOpts, maybeOpts = {}) {
   }
   const nowMs = opts.nowMs ?? Date.now();
   const todayIso = formatDateIso(nowMs);
+  let claim = null;
   try {
     const project = opts.project ?? (await client.request(PROJECT_QUERY, { id: projectId }))?.project;
     if (!project) return { ok: true, skipped: true, reason: "project-not-found" };
 
+    // Never transition a Canceled project to Completed.
+    if (projectStatusType(project) === "canceled") {
+      return { ok: true, skipped: true, reason: "project-canceled", projectId: project.id };
+    }
+
+    // Unless explicitly forced by a manual owner CLI call, verify full paginated project issues are all closed.
+    if (opts.manual !== true) {
+      const allIssues = Array.isArray(opts.projectIssues)
+        ? opts.projectIssues
+        : await fetchProjectIssues(client, project.id);
+      if (allIssues.length === 0) {
+        return { ok: true, skipped: true, reason: "empty-project", projectId: project.id };
+      }
+      if (allIssues.some((i) => !CLOSED_ISSUE_TYPES.has(i?.state?.type))) {
+        return { ok: true, skipped: true, reason: "open-issues-remain", projectId: project.id };
+      }
+    }
+
     const updated = {};
     const projInput = {};
+    const pendingProjUpdates = {};
     if (projectStatusType(project) !== "completed") {
       const statuses = opts.projectStatuses ?? await fetchProjectStatuses(client);
       const completedStatus = pickProjectStatus(statuses, "completed");
       if (completedStatus && completedStatus.id !== project.status?.id) {
         projInput.statusId = completedStatus.id;
-        updated.projectStatus = completedStatus.name;
+        pendingProjUpdates.projectStatus = completedStatus.name;
       }
     }
     if (!project.targetDate) {
       projInput.targetDate = todayIso;
-      updated.projectTargetDate = todayIso;
+      pendingProjUpdates.projectTargetDate = todayIso;
     }
     if (Object.keys(projInput).length > 0) {
-      await client.request(PROJECT_UPDATE_MUTATION, { id: project.id, input: projInput });
+      await client.mutate("projectUpdate", PROJECT_UPDATE_MUTATION, { id: project.id, input: projInput });
+      Object.assign(updated, pendingProjUpdates);
     }
 
-    const existingUpdates = projectUpdatesList(project);
+    const existingUpdates = Array.isArray(opts.existingUpdates)
+      ? opts.existingUpdates
+      : await fetchAllProjectUpdates(client, project.id);
     let postedUpdate = false;
     let body = null;
     if (!hasCompletionUpdateAlready(existingUpdates)) {
-      const closing = opts.closingIssue ?? null;
-      const summary = opts.summary
-        ?? (closing
-          ? `Все задачи проекта выполнены. Последним вошло изменение: ${sanitizeProductText(closing.title)}.`
-          : `Все задачи проекта ${sanitizeProductText(project.name)} выполнены.`);
-      body = formatProjectUpdateBody({
-        title: opts.title ?? project.name,
-        summary,
-        issueKey: opts.issueKey ?? closing?.identifier ?? null,
-        issueUrl: opts.issueUrl ?? closing?.url ?? null,
-        completed: true,
-      });
-      await client.request(PROJECT_UPDATE_CREATE_MUTATION, {
-        input: { projectId: project.id, body, health: "onTrack" },
-      });
-      postedUpdate = true;
-      updated.finalUpdate = true;
+      const key = journalKeyProjectCompleted(project.id);
+      claim = claimPostedKey(key, { kind: "project-completed", projectId: project.id }, opts);
+      if (claim.claimed) {
+        const closing = opts.closingIssue ?? null;
+        const summary = opts.summary
+          ?? (closing
+            ? `Все задачи проекта выполнены. Последним вошло изменение: ${sanitizeProductText(closing.title)}.`
+            : `Все задачи проекта ${sanitizeProductText(project.name)} выполнены.`);
+        body = formatProjectUpdateBody({
+          title: opts.title ?? project.name,
+          summary,
+          issueKey: opts.issueKey ?? closing?.identifier ?? null,
+          issueUrl: opts.issueUrl ?? closing?.url ?? null,
+          completed: true,
+        });
+        await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
+          input: { projectId: project.id, body, health: "onTrack" },
+        });
+        postedUpdate = true;
+        updated.finalUpdate = true;
+      }
     }
     return {
       ok: true,
@@ -1113,6 +1439,7 @@ export async function projectCompleted(projectIdOrOpts, maybeOpts = {}) {
       skipped: Object.keys(updated).length === 0,
     };
   } catch (err) {
+    releasePostedKey(claim);
     return {
       ok: false,
       projectId,
@@ -1144,11 +1471,13 @@ export async function issueMerged(issueKeyOrOpts, maybeOpts = {}) {
     if (!issue) return { ok: true, skipped: true, reason: "issue-not-found" };
 
     const updated = {};
-    if (issue.state?.type !== "completed") {
+    let issueConfirmedClosed = issue.state?.type === "completed";
+    if (!issueConfirmedClosed) {
       const doneState = pickIssueState(issue.team?.states?.nodes, "done");
       if (doneState && doneState.id !== issue.state?.id) {
-        await client.request(ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: doneState.id } });
+        await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: doneState.id } });
         updated.issueState = doneState.name;
+        issueConfirmedClosed = true;
       }
     }
 
@@ -1181,20 +1510,27 @@ export async function issueMerged(issueKeyOrOpts, maybeOpts = {}) {
       return { ok: true, issueKey: issue.identifier, updated };
     }
 
-    const projectIssues = projectIssuesList(targetProject).map((item) =>
-      item?.id === issue.id || item?.identifier === issue.identifier
+    // Full pagination of project issues before deciding whether all issues are closed.
+    const rawProjectIssues = await fetchProjectIssues(client, targetProject.id);
+    const projectIssues = rawProjectIssues.map((item) =>
+      (issueConfirmedClosed && (item?.id === issue.id || item?.identifier === issue.identifier))
         ? { ...item, state: { ...(item.state ?? {}), type: "completed" } }
         : item,
     );
     const openIssues = projectIssues.filter((item) => !CLOSED_ISSUE_TYPES.has(item?.state?.type));
-    const allClosed = isOwnProject && projectIssues.length > 0 && openIssues.length === 0;
+    const allClosed = isOwnProject
+      && issueConfirmedClosed
+      && projectStatusType(targetProject) !== "canceled"
+      && projectIssues.length > 0
+      && openIssues.length === 0;
     const { headline, bodyBase } = deriveIssueSummary(issue, opts.summary);
 
     if (allClosed) {
       const completedRes = await projectCompleted({
         ...opts,
-        project: { ...targetProject, issues: { nodes: projectIssues } },
+        project: targetProject,
         projectId: targetProject.id,
+        projectIssues,
         closingIssue: issue,
         title: targetProject.name,
         summary: opts.summary
@@ -1209,11 +1545,13 @@ export async function issueMerged(issueKeyOrOpts, maybeOpts = {}) {
     }
 
     // Recalculate project targetDate if missing or overdue while open tasks remain.
-    if (isOwnProject && !CLOSED_PROJECT_TYPES.has(projectStatusType(targetProject))) {
-      const openProjectView = { ...targetProject, issues: { nodes: openIssues.length ? openIssues : projectIssues } };
-      const computedTarget = computeProjectTargetDate(openProjectView, { nowMs });
-      if (!targetProject.targetDate || (targetProject.targetDate < todayIso && computedTarget > targetProject.targetDate)) {
-        await client.request(PROJECT_UPDATE_MUTATION, { id: targetProject.id, input: { targetDate: computedTarget } });
+    if (isOwnProject && !CLOSED_PROJECT_TYPES.has(projectStatusType(targetProject)) && projectIssues.length > 0) {
+      const computedTarget = computeProjectTargetDate(targetProject, {
+        issues: openIssues.length ? openIssues : projectIssues,
+        nowMs,
+      });
+      if (computedTarget && (!targetProject.targetDate || (targetProject.targetDate < todayIso && computedTarget > targetProject.targetDate))) {
+        await client.mutate("projectUpdate", PROJECT_UPDATE_MUTATION, { id: targetProject.id, input: { targetDate: computedTarget } });
         updated.projectTargetDate = computedTarget;
       }
     }
@@ -1274,6 +1612,7 @@ export async function issueCanceled(issueKeyOrOpts, reasonOrOpts = null, maybeOp
   }
   const nowMs = opts.nowMs ?? Date.now();
   const cleanReason = stripLongDashes(String(opts.reason ?? "Задача снята").trim()) || "Задача снята";
+  let claim = null;
   try {
     const data = await client.request(ISSUE_QUERY, { id: issueKey });
     const issue = data?.issue;
@@ -1286,25 +1625,30 @@ export async function issueCanceled(issueKeyOrOpts, reasonOrOpts = null, maybeOp
     if (issue.state?.type !== "canceled") {
       const canceledState = pickIssueState(issue.team?.states?.nodes, "canceled");
       if (canceledState && canceledState.id !== issue.state?.id) {
-        await client.request(ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: canceledState.id } });
+        await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: canceledState.id } });
         updated.issueState = canceledState.name;
       }
     }
 
-    const comments = Array.isArray(issue.comments?.nodes) ? issue.comments.nodes : [];
+    // Check all paginated comments as cross-machine backup dedup.
+    const comments = await fetchAllIssueComments(client, issue.id);
     const normalizedReason = cleanReason.toLowerCase();
     const alreadyCommented = comments.some((c) => {
       const body = String(c?.body ?? "");
       return body.includes(CANCEL_COMMENT_MARKER) || body.toLowerCase().includes(normalizedReason);
     });
     if (!alreadyCommented) {
-      const body = `Задача снята (${formatDateRu(nowMs)}): ${cleanReason}.\n${CANCEL_COMMENT_MARKER}`;
-      await client.request(COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
-      updated.comment = true;
+      claim = claimPostedKey(journalKeyIssueCanceled(issue.identifier), { kind: "issue-canceled", issueKey: issue.identifier }, opts);
+      if (claim.claimed) {
+        const body = `Задача снята (${formatDateRu(nowMs)}): ${cleanReason}.\n${CANCEL_COMMENT_MARKER}`;
+        await client.mutate("commentCreate", COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
+        updated.comment = true;
+      }
     }
 
     return { ok: true, issueKey: issue.identifier, updated, skipped: Object.keys(updated).length === 0 };
   } catch (err) {
+    releasePostedKey(claim);
     return {
       ok: false,
       issueKey,
@@ -1334,54 +1678,46 @@ export async function releaseUpdate(versionOrOpts, issuesOrOpts = null, maybeOpt
     return { ok: true, skipped: true, reason: client.reason };
   }
   const nowMs = opts.nowMs ?? Date.now();
+  let claim = null;
   try {
     const rawIssues = Array.isArray(opts.issues) ? opts.issues : [];
-    const enrichedIssues = [];
-    const discoveredProjectIds = [];
+    const keysToFetch = [];
+    const preEnriched = new Map();
+    const orderedKeys = [];
     for (const item of rawIssues) {
       if (typeof item === "object" && item?.identifier && item?.url) {
-        enrichedIssues.push(item);
-        if (item.project?.id) discoveredProjectIds.push(item.project.id);
+        const upper = item.identifier.toUpperCase();
+        if (!orderedKeys.includes(upper)) orderedKeys.push(upper);
+        preEnriched.set(upper, item);
         continue;
       }
-      const key = typeof item === "string" ? (extractIssueKey(item) || item.trim().toUpperCase()) : item?.identifier;
+      const key = typeof item === "string"
+        ? (extractIssueKey(item) || item.trim().toUpperCase())
+        : item?.identifier?.toUpperCase();
       if (!key || !ISSUE_KEY_EXACT_RE.test(key)) continue;
+      if (!orderedKeys.includes(key)) orderedKeys.push(key);
+      if (!preEnriched.has(key)) keysToFetch.push(key);
+    }
+
+    // Batch-read all release issues in one GraphQL query (chunked at 50) instead of sequential per-issue reads.
+    let fetchedByKey = new Map();
+    if (keysToFetch.length > 0) {
       try {
-        const res = await client.request(ISSUE_QUERY, { id: key });
-        const found = res?.issue;
-        if (found) {
-          enrichedIssues.push({ identifier: found.identifier, title: found.title, url: found.url, project: found.project });
-          if (found.project?.id) discoveredProjectIds.push(found.project.id);
-        } else {
-          enrichedIssues.push({ identifier: key, url: null });
-        }
+        fetchedByKey = await fetchIssuesBatch(client, keysToFetch);
       } catch {
-        enrichedIssues.push({ identifier: key, url: null });
+        fetchedByKey = new Map();
       }
     }
 
-    // Resolve target project(s) without hardcoding any Mono project or team.
-    let targetProjectId = opts.projectId ?? null;
-    if (!targetProjectId && opts.releaseIssue && ISSUE_KEY_EXACT_RE.test(String(opts.releaseIssue))) {
-      const rel = await client.request(ISSUE_QUERY, { id: String(opts.releaseIssue).toUpperCase() });
-      if (rel?.issue?.project?.id) targetProjectId = rel.issue.project.id;
-    }
-    if (!targetProjectId && discoveredProjectIds.length > 0) {
-      // Pick the most frequent project among the release's issues.
-      const counts = new Map();
-      for (const id of discoveredProjectIds) counts.set(id, (counts.get(id) ?? 0) + 1);
-      targetProjectId = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
-    }
-    if (!targetProjectId) {
-      const scope = resolveTeamScope(opts);
-      if (scope) {
-        const projects = await fetchTeamProjects(client, scope);
-        const active = projects
-          .filter((p) => !CLOSED_PROJECT_TYPES.has(projectStatusType(p)))
-          .sort((a, b) => (Date.parse(b.updatedAt || "") || 0) - (Date.parse(a.updatedAt || "") || 0));
-        targetProjectId = (active[0] ?? projects[0])?.id ?? null;
-      }
-    }
+    const enrichedIssues = orderedKeys.map((key) => {
+      const pre = preEnriched.get(key);
+      if (pre) return pre;
+      const found = fetchedByKey.get(key);
+      if (found) return { identifier: found.identifier, title: found.title, url: found.url, project: found.project };
+      return { identifier: key, url: null };
+    });
+
+    const targetProjectId = await resolveReleaseTargetProject(client, opts, enrichedIssues);
     if (!targetProjectId) {
       return { ok: true, skipped: true, reason: "no-target-project", version: cleanVersion };
     }
@@ -1390,13 +1726,22 @@ export async function releaseUpdate(versionOrOpts, issuesOrOpts = null, maybeOpt
     const project = projData?.project;
     if (!project) return { ok: true, skipped: true, reason: "project-not-found", version: cleanVersion };
 
-    const existingUpdates = projectUpdatesList(project);
+    const existingUpdates = await fetchAllProjectUpdates(client, project.id);
     if (hasReleaseUpdateAlready(existingUpdates, cleanVersion)) {
       return { ok: true, skipped: true, reason: "already-posted", projectId: project.id, version: cleanVersion };
     }
 
+    claim = claimPostedKey(journalKeyReleaseUpdate(project.id, cleanVersion), {
+      kind: "release-update",
+      projectId: project.id,
+      version: cleanVersion,
+    }, opts);
+    if (!claim.claimed) {
+      return { ok: true, skipped: true, reason: "already-posted-journal", projectId: project.id, version: cleanVersion };
+    }
+
     const body = formatReleaseUpdateBody({ version: cleanVersion, issues: enrichedIssues, dateMs: nowMs });
-    const res = await client.request(PROJECT_UPDATE_CREATE_MUTATION, {
+    const res = await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
       input: { projectId: project.id, body, health: "onTrack" },
     });
     return {
@@ -1404,10 +1749,11 @@ export async function releaseUpdate(versionOrOpts, issuesOrOpts = null, maybeOpt
       version: cleanVersion,
       projectId: project.id,
       issues: enrichedIssues.map((i) => i.identifier),
-      projectUpdateId: res?.projectUpdateCreate?.projectUpdate?.id ?? null,
+      projectUpdateId: res?.projectUpdate?.id ?? null,
       body,
     };
   } catch (err) {
+    releasePostedKey(claim);
     return {
       ok: false,
       version: cleanVersion,
@@ -1435,7 +1781,7 @@ export async function setDates(targetOrOpts, maybeOpts = {}) {
   try {
     const updated = {};
     let projectId = opts.projectId ?? null;
-    let extraDueDates = [];
+    const extraDueDates = [];
 
     if (opts.issueKey && ISSUE_KEY_EXACT_RE.test(String(opts.issueKey).trim())) {
       const key = String(opts.issueKey).trim().toUpperCase();
@@ -1449,7 +1795,7 @@ export async function setDates(targetOrOpts, maybeOpts = {}) {
             ? addDaysIso(todayIso, estimateDays({ estimate: issue.estimate, sizeForecast: opts.sizeForecast }))
             : issue.dueDate);
         if (desiredDue && desiredDue !== issue.dueDate && !CLOSED_ISSUE_TYPES.has(issue.state?.type)) {
-          await client.request(ISSUE_UPDATE_MUTATION, { id: issue.id, input: { dueDate: desiredDue } });
+          await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { dueDate: desiredDue } });
           updated.issueDueDate = desiredDue;
         }
         if (desiredDue) extraDueDates.push(desiredDue);
@@ -1460,17 +1806,23 @@ export async function setDates(targetOrOpts, maybeOpts = {}) {
       const projData = await client.request(PROJECT_QUERY, { id: projectId });
       const project = projData?.project;
       if (project) {
+        const projectIssues = await fetchProjectIssues(client, project.id);
         const projInput = {};
+        const pendingProjUpdates = {};
         const desiredStart = opts.startDate
           ? formatDateIso(opts.startDate)
           : (project.startDate || (projectStatusType(project) === "started" || opts.ensureStart ? todayIso : null));
         if (desiredStart && desiredStart !== project.startDate && (opts.startDate || !project.startDate)) {
           projInput.startDate = desiredStart;
-          updated.projectStartDate = desiredStart;
+          pendingProjUpdates.projectStartDate = desiredStart;
         }
         const computedTarget = opts.targetDate
           ? formatDateIso(opts.targetDate)
-          : computeProjectTargetDate({ ...project, startDate: desiredStart || project.startDate }, { extraIssueDueDates: extraDueDates, nowMs });
+          : computeProjectTargetDate({ ...project, startDate: desiredStart || project.startDate }, {
+            issues: projectIssues,
+            extraIssueDueDates: extraDueDates,
+            nowMs,
+          });
         const shouldSetTarget = Boolean(
           computedTarget &&
           computedTarget !== project.targetDate &&
@@ -1478,10 +1830,11 @@ export async function setDates(targetOrOpts, maybeOpts = {}) {
         );
         if (shouldSetTarget) {
           projInput.targetDate = computedTarget;
-          updated.projectTargetDate = computedTarget;
+          pendingProjUpdates.projectTargetDate = computedTarget;
         }
         if (Object.keys(projInput).length > 0) {
-          await client.request(PROJECT_UPDATE_MUTATION, { id: project.id, input: projInput });
+          await client.mutate("projectUpdate", PROJECT_UPDATE_MUTATION, { id: project.id, input: projInput });
+          Object.assign(updated, pendingProjUpdates);
         }
       }
     }
@@ -1495,19 +1848,36 @@ export async function setDates(targetOrOpts, maybeOpts = {}) {
   }
 }
 
-// ---- Reconcile state & awake-time cadence -------------------------------------------------
+// ---- Reconcile state, lock & awake-time cadence -------------------------------------------
 
 export function reconcileStateFile(root) {
   return path.join(root, "linear-reconcile.json");
 }
 
+export function reconcileLockFile(root) {
+  return path.join(root, "linear-reconcile.lock");
+}
+
 export function readReconcileState(root) {
-  if (!root || !isDir(root)) return { schemaVersion: 1, lastRunAt: null, lastSummary: null, lastCounts: null };
+  const empty = {
+    schemaVersion: 1,
+    lastRunAt: null,
+    lastAttemptAt: null,
+    lastFailedAt: null,
+    lastError: null,
+    lastSummary: null,
+    lastCounts: null,
+  };
+  if (!root || !isDir(root)) return empty;
   const raw = readJsonSafe(reconcileStateFile(root));
-  if (!raw || typeof raw !== "object") return { schemaVersion: 1, lastRunAt: null, lastSummary: null, lastCounts: null };
+  if (!raw || typeof raw !== "object") return empty;
+  const validIso = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : null);
   return {
     schemaVersion: 1,
-    lastRunAt: typeof raw.lastRunAt === "string" && Number.isFinite(Date.parse(raw.lastRunAt)) ? raw.lastRunAt : null,
+    lastRunAt: validIso(raw.lastRunAt),
+    lastAttemptAt: validIso(raw.lastAttemptAt),
+    lastFailedAt: validIso(raw.lastFailedAt),
+    lastError: typeof raw.lastError === "string" ? raw.lastError : null,
     lastSummary: typeof raw.lastSummary === "string" ? raw.lastSummary : null,
     lastCounts: raw.lastCounts && typeof raw.lastCounts === "object" ? raw.lastCounts : null,
   };
@@ -1519,19 +1889,43 @@ export function writeReconcileState(root, state) {
     atomicJson(reconcileStateFile(root), {
       schemaVersion: 1,
       lastRunAt: state.lastRunAt ?? null,
+      lastAttemptAt: state.lastAttemptAt ?? null,
+      lastFailedAt: state.lastFailedAt ?? null,
+      lastError: state.lastError ?? null,
       lastSummary: state.lastSummary ?? null,
       lastCounts: state.lastCounts ?? null,
     });
   } catch {}
 }
 
-export function isReconcileDue(state, nowMs = Date.now(), intervalSec = DEFAULT_RECONCILE_INTERVAL_SEC, getPower = powerEvents) {
-  const lastMs = Date.parse(state?.lastRunAt ?? "");
-  if (!Number.isFinite(lastMs)) return true;
+export function isReconcileDue(
+  state,
+  nowMs = Date.now(),
+  intervalSec = DEFAULT_RECONCILE_INTERVAL_SEC,
+  getPower = powerEvents,
+  retryIntervalSec = DEFAULT_RECONCILE_RETRY_SEC,
+) {
+  const lastSuccessMs = Date.parse(state?.lastRunAt ?? "");
+  const lastFailedMs = Date.parse(state?.lastFailedAt ?? "");
+  const retryMs = Math.max(1, Number(retryIntervalSec) || DEFAULT_RECONCILE_RETRY_SEC) * 1000;
+  let cachedEvents = undefined;
+  const loadPower = () => {
+    if (cachedEvents === undefined) {
+      cachedEvents = typeof getPower === "function" ? getPower() : getPower;
+    }
+    return cachedEvents;
+  };
+
+  // Backoff after a failed reconcile: do not retry more often than retryIntervalSec (default 1 hour).
+  if (Number.isFinite(lastFailedMs) && (!Number.isFinite(lastSuccessMs) || lastFailedMs >= lastSuccessMs)) {
+    if (nowMs - lastFailedMs < retryMs) return false;
+    if (awakeWindow(lastFailedMs, nowMs, loadPower()).ms < retryMs) return false;
+  }
+
+  if (!Number.isFinite(lastSuccessMs)) return true;
   const intervalMs = Math.max(1, Number(intervalSec) || DEFAULT_RECONCILE_INTERVAL_SEC) * 1000;
-  if (nowMs - lastMs < intervalMs) return false;
-  const events = typeof getPower === "function" ? getPower() : getPower;
-  return awakeWindow(lastMs, nowMs, events).ms >= intervalMs;
+  if (nowMs - lastSuccessMs < intervalMs) return false;
+  return awakeWindow(lastSuccessMs, nowMs, loadPower()).ms >= intervalMs;
 }
 
 function isLiveWorkerEntry(entry, { kill = process.kill, readEpoch = processStartEpoch, readStart = processStart, readBoot = currentBootUuid } = {}) {
@@ -1550,6 +1944,56 @@ function isLiveWorkerEntry(entry, { kill = process.kill, readEpoch = processStar
     if (actual && actual !== entry.procStart) return false;
   }
   return true;
+}
+
+export function isReconcileLockHeld(root, { nowMs = Date.now(), maxAgeMs = DEFAULT_LOCK_MAX_AGE_MS, checkLive = isLiveWorkerEntry } = {}) {
+  if (!root || !isDir(root)) return false;
+  const file = reconcileLockFile(root);
+  const lock = readJsonSafe(file);
+  if (!lock) return false;
+  const startedMs = Date.parse(lock.startedAt ?? "");
+  if (Number.isFinite(startedMs) && nowMs - startedMs > maxAgeMs) return false;
+  return checkLive(lock);
+}
+
+function acquireReconcileLock(root, { nowMs = Date.now(), maxAgeMs = DEFAULT_LOCK_MAX_AGE_MS } = {}) {
+  if (!root || !isDir(root)) return { acquired: true, file: null };
+  const file = reconcileLockFile(root);
+  const payload = JSON.stringify({
+    pid: process.pid,
+    procStart: processStart(process.pid),
+    procStartEpoch: processStartEpoch(process.pid),
+    bootUuid: currentBootUuid(),
+    startedAt: new Date(nowMs).toISOString(),
+  });
+  const tryCreate = () => {
+    const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    try { fs.writeSync(fd, `${payload}\n`); } finally { fs.closeSync(fd); }
+    return { acquired: true, file, pid: process.pid };
+  };
+  try {
+    return tryCreate();
+  } catch (err) {
+    if (err?.code !== "EEXIST") return { acquired: true, file: null };
+    if (isReconcileLockHeld(root, { nowMs, maxAgeMs })) {
+      return { acquired: false, file };
+    }
+    try { fs.unlinkSync(file); } catch {}
+    try {
+      return tryCreate();
+    } catch (retryErr) {
+      if (retryErr?.code === "EEXIST") return { acquired: false, file };
+      return { acquired: true, file: null };
+    }
+  }
+}
+
+function releaseReconcileLock(lock) {
+  if (!lock?.file) return;
+  try {
+    const current = readJsonSafe(lock.file);
+    if (!current || current.pid === lock.pid) fs.unlinkSync(lock.file);
+  } catch {}
 }
 
 function scanLocalAttempts(root) {
@@ -1613,11 +2057,12 @@ function appendReconcileLedger(root, logLine, nowMs) {
 // Daily reconcile pass (no model; writes Linear only; never stops workers).
 //   1. Merged PRs whose issue is not Done -> Done
 //   2. In Progress issues with no live attempt for >24h -> one comment and keep status
-//   3. Projects whose issues are all closed -> Completed with a final update
-//   4. Projects without target date -> set from issue due dates or start date + estimate
-//   5. Projects with moved issues and no update for >24h -> post a short update
+//   3. Projects whose issues are all closed (full pagination, not Backlog/Paused/Canceled) -> Completed + final update
+//   4. Non-empty active projects without target date -> set from issue due dates or start date + estimate
+//   5. Active projects with moved issues and no update for >24h -> post a short update
 export async function reconcile(opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const todayIso = formatDateIso(nowMs);
   const staleMs = (opts.staleHours ?? STALE_IN_PROGRESS_HOURS) * 3600_000;
   const quietMs = (opts.updateQuietHours ?? PROJECT_UPDATE_QUIET_HOURS) * 3600_000;
@@ -1632,7 +2077,27 @@ export async function reconcile(opts = {}) {
       appendReconcileLedger(opts.root, logLine, nowMs);
     }
     if (!skipped && opts.root && opts.persistState !== false) {
-      writeReconcileState(opts.root, { lastRunAt: new Date(nowMs).toISOString(), lastSummary: logLine, lastCounts: counts });
+      const prev = readReconcileState(opts.root);
+      if (ok) {
+        writeReconcileState(opts.root, {
+          lastRunAt: nowIso,
+          lastAttemptAt: nowIso,
+          lastFailedAt: null,
+          lastError: null,
+          lastSummary: logLine,
+          lastCounts: counts,
+        });
+      } else {
+        // Failed reconcile must NOT advance lastRunAt; record lastFailedAt for 1h retry backoff.
+        writeReconcileState(opts.root, {
+          lastRunAt: prev.lastRunAt,
+          lastAttemptAt: nowIso,
+          lastFailedAt: nowIso,
+          lastError: warnings[0] ?? "reconcile failed",
+          lastSummary: logLine,
+          lastCounts: counts,
+        });
+      }
     }
     return {
       ok,
@@ -1645,7 +2110,7 @@ export async function reconcile(opts = {}) {
     };
   };
 
-  const client = createLinearClient(opts);
+  const client = createLinearClient(opts, { defaultBudgetMs: DEFAULT_RECONCILE_BUDGET_MS });
   if (!client.configured) {
     if (client.reason === "invalid-api-key") {
       warnings.push(emitWarning(opts, "reconcile: LINEAR_API_KEY invalid"));
@@ -1660,12 +2125,26 @@ export async function reconcile(opts = {}) {
     return finish({ ok: false });
   }
 
+  let lock = null;
+  if (opts.root && opts.useLock !== false) {
+    lock = acquireReconcileLock(opts.root, { nowMs });
+    if (!lock.acquired) {
+      return finish({ ok: true, skipped: true, reason: "lock-held" });
+    }
+  }
+
   try {
-    const [teamIssues, teamProjects, projectStatuses] = await Promise.all([
+    const [teamStates, teamIssues, teamProjects, projectStatuses] = await Promise.all([
+      fetchTeamWorkflowStates(client, scope),
       fetchTeamIssues(client, scope),
       fetchTeamProjects(client, scope),
       fetchProjectStatuses(client),
     ]);
+
+    const statesForIssue = (issue) =>
+      teamStates.byId.get(issue?.team?.id)
+      ?? teamStates.byKey.get(issue?.team?.key?.toUpperCase())
+      ?? [];
 
     const issuesByKey = new Map();
     for (const issue of teamIssues) {
@@ -1674,7 +2153,7 @@ export async function reconcile(opts = {}) {
     const local = scanLocalAttempts(opts.root);
     const workerCheck = opts.isLiveWorker ?? isLiveWorkerEntry;
 
-    // Track in-memory updates so project checks see issues closed in step 1.
+    // Only record issues whose Done mutation was confirmed (success === true).
     const movedIssuesInPass = new Set();
 
     // 1. Merged PRs whose issue is not Done -> Done
@@ -1697,13 +2176,13 @@ export async function reconcile(opts = {}) {
         const issue = issuesByKey.get(key.toUpperCase());
         if (!issue) continue;
         if (CLOSED_ISSUE_TYPES.has(issue.state?.type)) continue;
-        const doneState = pickIssueState(issue.team?.states?.nodes, "done");
+        const doneState = pickIssueState(statesForIssue(issue), "done");
         if (!doneState || doneState.id === issue.state?.id) continue;
         try {
-          await client.request(ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: doneState.id } });
+          await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: doneState.id } });
           issue.state = { id: doneState.id, name: doneState.name, type: "completed" };
-          issue.completedAt = pr.mergedAt || new Date(nowMs).toISOString();
-          issue.updatedAt = new Date(nowMs).toISOString();
+          issue.completedAt = pr.mergedAt || nowIso;
+          issue.updatedAt = nowIso;
           movedIssuesInPass.add(issue.identifier.toUpperCase());
           counts.done += 1;
           actions.push({ kind: "done", issueKey: issue.identifier });
@@ -1726,52 +2205,74 @@ export async function reconcile(opts = {}) {
       const createdMs = Date.parse(issue.createdAt || "") || 0;
       const lastActivity = Math.max(localAct, startedMs, updatedMs, createdMs);
       if (!lastActivity || nowMs - lastActivity < staleMs) continue;
-      const comments = Array.isArray(issue.comments?.nodes) ? issue.comments.nodes : [];
-      const alreadyNoted = comments.some((c) => {
-        const body = String(c?.body ?? "");
-        const cMs = Date.parse(c?.createdAt || "") || 0;
-        return (body.includes(STALE_COMMENT_MARKER) || /без активной попытки/i.test(body)) && cMs >= localAct;
-      });
-      if (alreadyNoted) continue;
+
+      // Stable episode key anchored on local activity or startedAt/createdAt so Linear bumping updatedAt doesn't spam.
+      const episodeAnchor = Math.max(localAct, startedMs) || createdMs || lastActivity;
+      const periodKey = formatDateIso(episodeAnchor);
+      let claim = null;
       try {
+        // Cross-machine backup check across ALL paginated comments.
+        const comments = await fetchAllIssueComments(client, issue.id);
+        const alreadyNoted = comments.some((c) => {
+          const body = String(c?.body ?? "");
+          const cMs = Date.parse(c?.createdAt || "") || 0;
+          return (body.includes(STALE_COMMENT_MARKER) || /без активной попытки/i.test(body)) && cMs >= Math.max(localAct, startedMs);
+        });
+        if (alreadyNoted) continue;
+
+        claim = claimPostedKey(journalKeyStaleComment(issue.identifier, periodKey), {
+          kind: "stale-comment",
+          issueKey: issue.identifier,
+          periodKey,
+        }, opts);
+        if (!claim.claimed) continue;
+
         const body = `Задача в работе больше 24 часов без активной попытки (${formatDateRu(nowMs)}). Статус сохранён: проверь, нужно ли продолжить или снять задачу.\n${STALE_COMMENT_MARKER}`;
-        await client.request(COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
+        await client.mutate("commentCreate", COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
         counts.stale += 1;
         actions.push({ kind: "stale", issueKey: issue.identifier });
       } catch (err) {
+        releasePostedKey(claim);
         warnings.push(emitWarning(opts, `reconcile: failed to comment stale issue ${issue.identifier}`, err, [client.apiKey, client.cleanKey]));
       }
     }
 
-    // Propagate step-1 Done updates into each project's issue list.
+    // Fetch full paginated issues per open project once for steps 3, 4, 5 (never infer on partial pages).
+    const projectIssuesMap = new Map();
     for (const project of teamProjects) {
-      const pIssues = projectIssuesList(project);
-      for (const item of pIssues) {
-        const upper = item?.identifier?.toUpperCase();
-        if (upper && movedIssuesInPass.has(upper)) {
-          const fresh = issuesByKey.get(upper);
-          if (fresh) {
-            item.state = fresh.state;
-            item.completedAt = fresh.completedAt;
-            item.updatedAt = fresh.updatedAt;
+      if (CLOSED_PROJECT_TYPES.has(projectStatusType(project))) continue;
+      try {
+        const fetched = await fetchProjectIssues(client, project.id);
+        const merged = fetched.map((item) => {
+          const upper = item?.identifier?.toUpperCase();
+          if (upper && movedIssuesInPass.has(upper)) {
+            const fresh = issuesByKey.get(upper);
+            if (fresh) {
+              return { ...item, state: fresh.state, completedAt: fresh.completedAt, updatedAt: fresh.updatedAt };
+            }
           }
-        }
+          return item;
+        });
+        projectIssuesMap.set(project.id, merged);
+      } catch (err) {
+        warnings.push(emitWarning(opts, `reconcile: failed to paginate issues for project ${project.name}`, err, [client.apiKey, client.cleanKey]));
       }
     }
 
     const completedProjectIds = new Set();
 
     // 3. Projects whose issues are all closed -> Completed with a final update
+    //    Never completes Backlog, Paused, Canceled, Completed, or empty projects.
     for (const project of teamProjects) {
-      if (CLOSED_PROJECT_TYPES.has(projectStatusType(project))) continue;
-      const pIssues = projectIssuesList(project);
-      if (pIssues.length === 0) continue;
-      const allClosed = pIssues.every((i) => CLOSED_ISSUE_TYPES.has(i?.state?.type));
-      if (!allClosed) continue;
+      if (NON_COMPLETABLE_PROJECT_TYPES.has(projectStatusType(project))) continue;
+      const pIssues = projectIssuesMap.get(project.id);
+      if (!pIssues || pIssues.length === 0) continue;
+      if (!pIssues.every((i) => CLOSED_ISSUE_TYPES.has(i?.state?.type))) continue;
       const res = await projectCompleted({
         ...opts,
         project,
         projectId: project.id,
+        projectIssues: pIssues,
         projectStatuses,
         nowMs,
       });
@@ -1784,19 +2285,20 @@ export async function reconcile(opts = {}) {
       }
     }
 
-    // 4. Projects without target date -> set from issue due dates or start date + estimate
+    // 4. Non-empty active projects without target date -> set from issue due dates or start date + estimate
     for (const project of teamProjects) {
-      if (completedProjectIds.has(project.id) || CLOSED_PROJECT_TYPES.has(projectStatusType(project))) continue;
+      if (completedProjectIds.has(project.id) || NON_COMPLETABLE_PROJECT_TYPES.has(projectStatusType(project))) continue;
       if (project.targetDate) continue;
-      const targetDate = computeProjectTargetDate(project, { nowMs });
+      const pIssues = projectIssuesMap.get(project.id);
+      if (!pIssues || pIssues.length === 0) continue;
+      const targetDate = computeProjectTargetDate(project, { issues: pIssues, nowMs });
       if (!targetDate) continue;
       const input = { targetDate };
-      const pIssues = projectIssuesList(project);
       if (!project.startDate && (projectStatusType(project) === "started" || pIssues.some((i) => i?.startedAt || i?.state?.type === "started" || i?.state?.type === "completed"))) {
         input.startDate = todayIso;
       }
       try {
-        await client.request(PROJECT_UPDATE_MUTATION, { id: project.id, input });
+        await client.mutate("projectUpdate", PROJECT_UPDATE_MUTATION, { id: project.id, input });
         project.targetDate = targetDate;
         counts.dates += 1;
         actions.push({ kind: "targetDate", projectId: project.id, targetDate });
@@ -1805,12 +2307,19 @@ export async function reconcile(opts = {}) {
       }
     }
 
-    // 5. Projects with moved issues and no update for >24h -> post a short update
+    // 5. Active projects with moved issues and no update for >24h -> post a short update
     for (const project of teamProjects) {
-      if (completedProjectIds.has(project.id) || CLOSED_PROJECT_TYPES.has(projectStatusType(project))) continue;
-      const pIssues = projectIssuesList(project);
-      if (pIssues.length === 0) continue;
-      const updates = projectUpdatesList(project);
+      if (completedProjectIds.has(project.id) || NON_COMPLETABLE_PROJECT_TYPES.has(projectStatusType(project))) continue;
+      const pIssues = projectIssuesMap.get(project.id);
+      if (!pIssues || pIssues.length === 0) continue;
+
+      let updates;
+      try {
+        updates = await fetchAllProjectUpdates(client, project.id);
+      } catch (err) {
+        warnings.push(emitWarning(opts, `reconcile: failed to read updates for project ${project.name}`, err, [client.apiKey, client.cleanKey]));
+        continue;
+      }
       const lastUpdateMs = updates.reduce((max, u) => {
         const ms = Date.parse(u?.createdAt || "") || 0;
         return ms > max ? ms : max;
@@ -1858,13 +2367,22 @@ export async function reconcile(opts = {}) {
         issueUrl: nextIssue?.url ?? null,
         stateOnly: true,
       });
+
+      let claim = null;
       try {
-        await client.request(PROJECT_UPDATE_CREATE_MUTATION, {
+        claim = claimPostedKey(journalKeyProjectProgress(project.id, todayIso), {
+          kind: "project-progress",
+          projectId: project.id,
+          date: todayIso,
+        }, opts);
+        if (!claim.claimed) continue;
+        await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
           input: { projectId: project.id, body, health: isOverdue ? "atRisk" : "onTrack" },
         });
         counts.updates += 1;
         actions.push({ kind: "update", projectId: project.id, projectName: project.name });
       } catch (err) {
+        releasePostedKey(claim);
         warnings.push(emitWarning(opts, `reconcile: failed to post update for project ${project.name}`, err, [client.apiKey, client.cleanKey]));
       }
     }
@@ -1873,21 +2391,158 @@ export async function reconcile(opts = {}) {
   } catch (err) {
     warnings.push(emitWarning(opts, "reconcile failed", err, [client.apiKey, client.cleanKey]));
     return finish({ ok: false });
+  } finally {
+    releaseReconcileLock(lock);
   }
+}
+
+// ---- Non-blocking detached background spawners --------------------------------------------
+
+function defaultSyncLogFile(opts = {}) {
+  if (typeof opts.logFile === "string" && opts.logFile.trim()) return path.resolve(opts.logFile.trim());
+  if (typeof opts.root === "string" && opts.root && isDir(path.join(opts.root, "logs"))) {
+    return path.join(path.resolve(opts.root), "logs", "linear-sync.log");
+  }
+  return path.join(linearSyncBaseDir(opts), "sync.log");
+}
+
+function appendLogBestEffort(file, line) {
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(file, line, { mode: 0o600 });
+  } catch {}
+}
+
+export function spawnLinearSync(command, cliArgs = [], opts = {}) {
+  const env = opts.env ?? process.env;
+  const cfg = linearSyncConfigured({ env, apiKey: opts.apiKey, apiUrl: opts.apiUrl });
+  if (!cfg.configured) {
+    return { spawned: false, skipped: true, reason: cfg.reason };
+  }
+  const logFile = defaultSyncLogFile(opts);
+  const spawnFn = opts.spawn ?? spawn;
+  let logFd = null;
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+    logFd = fs.openSync(logFile, "a", 0o600);
+    const child = spawnFn(process.execPath, [SELF_PATH, command, ...cliArgs], {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env,
+    });
+    if (child && typeof child.on === "function") {
+      child.on("error", (err) => {
+        const msg = err?.code || err?.message || "spawn-error";
+        appendLogBestEffort(logFile, `${new Date().toISOString()} linear-sync(${command}) spawn-error=${msg}\n`);
+      });
+    }
+    try { child?.unref?.(); } catch {}
+    return { spawned: true, pid: child?.pid ?? null, logFile, child };
+  } catch (err) {
+    const msg = err?.code || err?.message || "spawn-error";
+    appendLogBestEffort(logFile, `${new Date().toISOString()} linear-sync(${command}) spawn-error=${msg}\n`);
+    return { spawned: false, reason: msg, logFile };
+  } finally {
+    if (logFd !== null) {
+      try { fs.closeSync(logFd); } catch {}
+    }
+  }
+}
+
+function pushFlag(args, flag, value) {
+  if (typeof value === "string" && value.trim()) {
+    args.push(flag, value.trim());
+  }
+}
+
+export function triggerIssueStarted({ issueKey, root = null, configPath = null, sizeForecast = null, projectId = null, repo = null, dueDate = null, env = process.env, spawn: spawnFn = spawn } = {}) {
+  if (!issueKey || !ISSUE_KEY_EXACT_RE.test(String(issueKey).trim())) {
+    return { spawned: false, skipped: true, reason: "invalid-issue-key" };
+  }
+  const args = ["--issue", String(issueKey).trim().toUpperCase()];
+  pushFlag(args, "--root", root);
+  pushFlag(args, "--config", configPath);
+  pushFlag(args, "--size", sizeForecast);
+  pushFlag(args, "--project", projectId);
+  pushFlag(args, "--repo", repo);
+  pushFlag(args, "--due-date", dueDate);
+  return spawnLinearSync("issue-started", args, { root, env, spawn: spawnFn });
+}
+
+export function triggerIssueInReview({ issueKey, root = null, configPath = null, repo = null, env = process.env, spawn: spawnFn = spawn } = {}) {
+  if (!issueKey || !ISSUE_KEY_EXACT_RE.test(String(issueKey).trim())) {
+    return { spawned: false, skipped: true, reason: "invalid-issue-key" };
+  }
+  const args = ["--issue", String(issueKey).trim().toUpperCase()];
+  pushFlag(args, "--root", root);
+  pushFlag(args, "--config", configPath);
+  pushFlag(args, "--repo", repo);
+  return spawnLinearSync("issue-in-review", args, { root, env, spawn: spawnFn });
+}
+
+export function triggerIssueMerged({ issueKey, root = null, configPath = null, repo = null, summary = null, next = null, projectId = null, env = process.env, spawn: spawnFn = spawn } = {}) {
+  if (!issueKey || !ISSUE_KEY_EXACT_RE.test(String(issueKey).trim())) {
+    return { spawned: false, skipped: true, reason: "invalid-issue-key" };
+  }
+  const args = ["--issue", String(issueKey).trim().toUpperCase()];
+  pushFlag(args, "--root", root);
+  pushFlag(args, "--config", configPath);
+  pushFlag(args, "--repo", repo);
+  pushFlag(args, "--project", projectId);
+  pushFlag(args, "--summary", summary);
+  pushFlag(args, "--next", next);
+  return spawnLinearSync("issue-merged", args, { root, env, spawn: spawnFn });
+}
+
+export function triggerIssueCanceled({ issueKey, reason = null, root = null, configPath = null, env = process.env, spawn: spawnFn = spawn } = {}) {
+  if (!issueKey || !ISSUE_KEY_EXACT_RE.test(String(issueKey).trim())) {
+    return { spawned: false, skipped: true, reason: "invalid-issue-key" };
+  }
+  const args = ["--issue", String(issueKey).trim().toUpperCase(), "--reason", String(reason ?? "Попытка снята, задача отменена").trim() || "Попытка снята, задача отменена"];
+  pushFlag(args, "--root", root);
+  pushFlag(args, "--config", configPath);
+  return spawnLinearSync("issue-canceled", args, { root, env, spawn: spawnFn });
+}
+
+export function triggerReleaseUpdate({ version, issues = [], projectId = null, root = null, configPath = null, repo = null, env = process.env, spawn: spawnFn = spawn } = {}) {
+  const clean = String(version ?? "").trim().replace(/^v/i, "");
+  if (!clean) return { spawned: false, skipped: true, reason: "no-version" };
+  const args = ["--version", clean];
+  const keys = (Array.isArray(issues) ? issues : [])
+    .map((item) => (typeof item === "string" ? item.trim().toUpperCase() : item?.identifier?.toUpperCase()))
+    .filter((key) => key && ISSUE_KEY_EXACT_RE.test(key));
+  if (keys.length > 0) args.push("--issues", [...new Set(keys)].join(","));
+  pushFlag(args, "--project", projectId);
+  pushFlag(args, "--root", root);
+  pushFlag(args, "--config", configPath);
+  pushFlag(args, "--repo", repo);
+  return spawnLinearSync("release-update", args, { root, env, spawn: spawnFn });
+}
+
+export function triggerReconcile({ root = null, configPath = null, repos = [], teamKey = null, env = process.env, spawn: spawnFn = spawn } = {}) {
+  const args = [];
+  pushFlag(args, "--root", root);
+  pushFlag(args, "--config", configPath);
+  pushFlag(args, "--team-key", teamKey);
+  for (const r of Array.isArray(repos) ? repos : []) {
+    pushFlag(args, "--repo", r);
+  }
+  return spawnLinearSync("reconcile", args, { root, env, spawn: spawnFn });
 }
 
 // ---- CLI ----------------------------------------------------------------------------------
 
 const USAGE = `Usage: node scripts/linear-sync.mjs <command> [flags]
-  issue-started   --issue KEY [--root DIR] [--config FILE] [--size XS|S|M|L|XL] [--due-date YYYY-MM-DD]
-  issue-in-review --issue KEY
-  issue-merged    --issue KEY [--summary TEXT] [--next TEXT]
-  issue-canceled  --issue KEY --reason TEXT
-  project-update  --project ID --summary TEXT [--next TEXT] [--issue KEY] [--health onTrack|atRisk|offTrack]
-  project-completed --project ID [--summary TEXT] [--issue KEY]
-  release-update  --version VER [--issues KEY1,KEY2] [--project ID] [--root DIR] [--config FILE]
-  set-dates       [--issue KEY] [--project ID] [--due-date YYYY-MM-DD] [--start-date YYYY-MM-DD] [--target-date YYYY-MM-DD]
-  reconcile       --root DIR [--config FILE] [--repo OWNER/REPO] [--team-key KEY]
+  issue-started     --issue KEY [--root DIR] [--config FILE] [--size XS|S|M|L|XL] [--due-date YYYY-MM-DD]
+  issue-in-review   --issue KEY [--root DIR] [--config FILE] [--repo OWNER/REPO]
+  issue-merged      --issue KEY [--root DIR] [--config FILE] [--repo OWNER/REPO] [--summary TEXT] [--next TEXT]
+  issue-canceled    --issue KEY --reason TEXT [--root DIR] [--config FILE]
+  project-update    --project ID --summary TEXT [--next TEXT] [--issue KEY] [--health onTrack|atRisk|offTrack]
+  project-completed --project ID [--summary TEXT] [--issue KEY] [--manual]
+  release-update    --version VER [--issues KEY1,KEY2] [--project ID] [--root DIR] [--config FILE] [--repo OWNER/REPO]
+  set-dates         [--issue KEY] [--project ID] [--due-date YYYY-MM-DD] [--start-date YYYY-MM-DD] [--target-date YYYY-MM-DD]
+  reconcile         --root DIR [--config FILE] [--repo OWNER/REPO] [--team-key KEY]
 All Linear failures log a warning only and never block work.`;
 
 function parseCliArgs(argv) {
@@ -1897,6 +2552,7 @@ function parseCliArgs(argv) {
   for (let i = 0; i < rest.length; i += 1) {
     const flag = rest[i];
     if (flag === "--help" || flag === "-h") return { help: true };
+    if (flag === "--manual") { opts.manual = true; continue; }
     const next = () => {
       if (i + 1 >= rest.length) throw new Error(`${flag} requires a value`);
       return rest[++i];
@@ -1917,8 +2573,10 @@ function parseCliArgs(argv) {
     else if (flag === "--due-date") opts.dueDate = next();
     else if (flag === "--start-date") opts.startDate = next();
     else if (flag === "--target-date") opts.targetDate = next();
+    else if (flag === "--journal-dir") opts.journalDir = path.resolve(next());
     else throw new Error(`unknown argument: ${flag}`);
   }
+  if (!opts.repo && opts.repos.length > 0) opts.repo = opts.repos[0];
   return opts;
 }
 
@@ -1934,7 +2592,7 @@ async function runCli(argv) {
   else if (opts.command === "issue-merged") res = await issueMerged(opts);
   else if (opts.command === "issue-canceled") res = await issueCanceled(opts);
   else if (opts.command === "project-update") res = await projectUpdate(opts);
-  else if (opts.command === "project-completed") res = await projectCompleted(opts);
+  else if (opts.command === "project-completed") res = await projectCompleted({ ...opts, manual: opts.manual !== false });
   else if (opts.command === "release-update") res = await releaseUpdate(opts);
   else if (opts.command === "set-dates") res = await setDates(opts);
   else if (opts.command === "reconcile") res = await reconcile(opts);

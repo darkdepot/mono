@@ -19,7 +19,7 @@ import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } f
 import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   greptileAuthor, urgentBotReplies, threadEvidence, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
-import { issueInReview as syncIssueInReview } from './linear-sync.mjs';
+import { triggerIssueInReview } from './linear-sync.mjs';
 import { extractIssueKey } from './speed-report.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
@@ -643,10 +643,15 @@ async function main(argv) {
       requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
       const readyState = ciPin ? checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check }) : null;
       withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
-      const attemptIssue = args.issue ?? request.issue ?? (request.pins?.file ? path.basename(path.dirname(request.pins.file)).replace(/-a[1-9]\d*$/, '') : null);
+      const attemptIssue = args.issue
+        ?? request.issue
+        ?? (request.pins?.file ? path.basename(path.dirname(request.pins.file)).replace(/-a[1-9]\d*$/, '') : null)
+        ?? extractIssueKey(context.pr?.head?.ref)
+        ?? extractIssueKey(context.pr?.title)
+        ?? extractIssueKey(context.snapshot?.headRefName);
       if (attemptIssue) {
         try {
-          await syncIssueInReview({ issueKey: attemptIssue, root: request.root ?? null, repo: args.repo });
+          triggerIssueInReview({ issueKey: attemptIssue, root: request.root ?? null, repo: args.repo });
         } catch (error) {
           console.error(`linear-sync: warning: issueInReview(${attemptIssue}) failed: ${error?.message ?? error}`);
         }
@@ -672,15 +677,19 @@ async function main(argv) {
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     const readyState = checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
     leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
-    const readyIssue = args.issue ?? extractIssueKey(found.pr?.head?.ref) ?? extractIssueKey(found.pr?.title) ?? extractIssueKey(found.snapshot?.headRefName);
+    const readyIssue = args.issue
+      ?? extractIssueKey(found.pr?.head?.ref)
+      ?? extractIssueKey(found.pr?.title)
+      ?? extractIssueKey(found.snapshot?.headRefName)
+      ?? extractIssueKey(found.snapshot?.title);
     if (readyIssue) {
       try {
-        await syncIssueInReview({ issueKey: readyIssue, root: args.root ? path.resolve(args.root) : null, configPath: args.config ? path.resolve(args.config) : null, repo: args.repo });
+        triggerIssueInReview({ issueKey: readyIssue, root: args.root ? path.resolve(args.root) : null, configPath: args.config ? path.resolve(args.config) : null, repo: args.repo });
       } catch (error) {
         console.error(`linear-sync: warning: issueInReview(${readyIssue}) failed: ${error?.message ?? error}`);
       }
     }
-    const autoMerge = await runAutoMergeIfRequested();
+    const autoMerge = await runAutoMergeIfRequested({ issue: readyIssue });
     console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
     if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
     return;
