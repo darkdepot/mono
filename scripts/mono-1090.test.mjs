@@ -242,7 +242,7 @@ test('MONO-1090: stale unfinished v0.75.1.progress.json never blocks --check-adm
   const oldOp = createOperation(f.root, {
     tag: 'v0.75.1', version: '0.75.1', sha: '1'.repeat(40), mode: 'work',
     productsRoot: f.products, profiles: ['.claude'], bootUuid: BOOT_A,
-    installer: { pid: process.pid, procStart: 'T1', processGroup: process.pid },
+    installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid },
     currentBootUuid: BOOT_A, home: f.home,
   });
   const opFile = path.join(f.root, 'workbench/operation.json');

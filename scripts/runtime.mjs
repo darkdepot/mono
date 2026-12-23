@@ -2027,6 +2027,7 @@ export function redactEnvSecrets(text, env = process.env, route = null) {
 const LOG_SECRET_PATTERNS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, '$1[REDACTED]@'],
+  [/([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)=)[^&#\s"'<>)]+/gi, '$1[REDACTED]'],
   [/\b((?:set-)?cookie\s*[:=]\s*)([^\r\n)]*)/gi, (_, prefix, rest) => prefix + rest.replace(/=\s*("[^"]*"|[^;\s)]*)/g, '=[REDACTED]')],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]'],
   [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]'],

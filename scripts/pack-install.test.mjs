@@ -5575,4 +5575,47 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
     try { process.kill(-bgOut.pid, 'SIGTERM'); } catch {}
     try { await waitForPidExit(bgOut.pid, { signal: 'SIGTERM', graceMs: 5_000, timeoutMs: DEFAULT_CHILD_EMERGENCY_MS }); } catch {}
   }
+
+  // 5. Astra r1 Blocker #2: `--mode rollback` WITHOUT `--operation-id` on a new tag (no open rollback op,
+  //    no unfinished rollback in progress.json) installs NOTHING and returns exit 0 with «откатывать нечего».
+  addRelease(f, '1.4.0');
+  const readyBeforeNoopRb = read(f.ready);
+  const noopRbRun = spawnSync(process.execPath, [
+    packInstallScript,
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.options.config,
+    '--mode', 'rollback',
+    '--tag', 'v1.4.0',
+    '--codex-outside-workbench',
+    '--skip-fresh',
+  ], { env: cliEnv, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(noopRbRun.status, 0, `expected exit 0 for nothing-to-rollback, got ${noopRbRun.status}\nstdout: ${noopRbRun.stdout}\nstderr: ${noopRbRun.stderr}`);
+  const noopRbOut = JSON.parse(noopRbRun.stdout.trim());
+  assert.equal(noopRbOut.code, 0);
+  assert.equal(noopRbOut.outcome, 'nothing-to-rollback');
+  assert.match(noopRbOut.reason ?? '', /откатывать нечего/u);
+  assert.equal(read(f.ready).version, readyBeforeNoopRb.version, '--mode rollback with nothing to roll back must NOT install the new tag');
+  assert.equal(readOperation(f.root), null, '--mode rollback with nothing to roll back must NOT create an open operation');
+
+  // 6. Astra r1 Important #3: Standalone install via MONO_PACK_SOURCE records both `tempRepo` and `packSource` on operation.json.
+  let observedTempRepo = null;
+  let observedPackSource = null;
+  const srcInstall = await installPack({
+    root: f.root,
+    config: f.options.config,
+    home: f.home,
+    env: { ...cliEnv, MONO_PACK_SOURCE: f.repo },
+    tag: 'v1.4.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+    onAfterSwitch: () => {
+      const cur = readOperation(f.root);
+      observedTempRepo = cur?.tempRepo ?? null;
+      observedPackSource = cur?.packSource ?? null;
+    },
+  }, f.host);
+  assert.equal(srcInstall.outcome, 'installed', JSON.stringify(srcInstall));
+  assert.equal(observedPackSource, f.repo, 'MONO_PACK_SOURCE must be persisted in operation.json.packSource');
+  assert.ok(observedTempRepo && path.basename(observedTempRepo).startsWith('mono-pack-repo-'), `expected tempRepo path recorded on operation.json, got ${observedTempRepo}`);
 });

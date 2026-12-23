@@ -19,6 +19,7 @@ import {
   processStart,
   readJson,
   reclaimLock,
+  redactSecrets,
   transferLock,
   withLock,
   withLockSync,
@@ -42,8 +43,11 @@ import {
 } from './workbench-operation.mjs';
 import {
   AGENT_COMMAND_TIMEOUT_S,
+  AGENT_LOG_MAX_BYTES,
   AGENT_MAX_BOOTOUT_ATTEMPTS,
   AGENT_MAX_FAILURES,
+  AGENT_PULSE_INTERVAL_MS,
+  AGENT_PULSE_TIMEOUT_S,
   AGENT_THROTTLE_INTERVAL_S,
   INSTALLER_NO_PROGRESS_TIMEOUT_S,
   INSTALLER_STEP_LIMITS_S,
@@ -52,21 +56,26 @@ import {
   agentLogPath,
   agentOpDir,
   agentOutcomePath,
+  appendAgentLog,
   buildAgentEnv,
   buildAgentPlist,
   cleanupAgent,
   cleanupLeftoverAgents,
   collectPublicationAdoptions,
+  createRedactedStderrCollector,
   evaluatePulseWatchdog,
   killVerifiedProcessGroup,
   reconcileTransferredLockOnChildExit,
   recordAgentFailure,
   recordAgentRunStart,
+  redactAndTruncateText,
   registerTemporaryAgent,
   runAgentReadinessChecks,
   runAgentRecoveryStep,
   selectAgentMode,
+  spawnPulseWatchdogChild,
   stageAgentBundle,
+  startAgentPulseTimer,
   verifyAgentBundleIntegrity,
   verifyAgentReadyMark,
   writeAgentPulse,
@@ -2161,4 +2170,264 @@ test('MONO-1131: slow pointer step warns without killing live installer, heartbe
   // Clean up test lock & open op so fixture teardown stays tidy.
   fs.rmSync(path.join(path.dirname(f.root), 'pack-install.lock'), { force: true });
   closeOperation(f.root, opFailLog.id, { outcome: 'rollback-incomplete', exitKind: 'stopped', removeActiveFile: true });
+});
+
+test('MONO-1131 Astra r1: pulse timer keeps live agent alive under real watchdog, restart waits on live op.child, killGroupFn failure retries, tempRepo/source reuse, and redact-before-truncate / rolling 2 MiB log', async t => {
+  const f = makeFakeInstallEnv(t);
+  assert.equal((await f.runInstall('v1.1.0')).outcome, 'installed');
+  const BOOT_A = 'boot-1131-astra-r1';
+  const makeClock = sec => ({ bootUuid: BOOT_A, freq: '1000', ticks: String(sec * 1000) });
+
+  // 1a. Blocker #1: Pulse timer keeps pulse.json fresh during a rollback longer than the watchdog timeout.
+  //     Verify BOTH with a REAL spawnPulseWatchdogChild subprocess AND with fake U2 clock > 30 s (AGENT_PULSE_TIMEOUT_S).
+  const opPulse = createOperation(f.root, {
+    id: 'op-1131-pulse-wd', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999201, procStart: 'dead-pulse-start', processGroup: 999201 },
+  }).operation;
+  updateOperation(f.root, opPulse.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+  });
+  const stagedPulse = stageAgentBundle({ root: f.root, opId: opPulse.id, sourcePackRoot: REPO_ROOT });
+  assert.equal(AGENT_PULSE_INTERVAL_MS, 10_000);
+  assert.equal(AGENT_PULSE_TIMEOUT_S, 30n);
+
+  // Real watchdog child with 2 s timeout; rollback awaits 2.6 s while pulseIntervalMs=250 refreshes pulse.json.
+  writeAgentPulse(stagedPulse.opDir);
+  const initialPulseAt = readJson(path.join(stagedPulse.opDir, 'pulse.json')).updatedAt;
+  const realWd = spawnPulseWatchdogChild({ opDir: stagedPulse.opDir, timeoutSeconds: 2 });
+  t.after(() => { try { realWd.kill('SIGKILL'); } catch {} });
+  let pulseRefreshesSeen = 0;
+  let lastSeenAt = initialPulseAt;
+  const wdRes = await runAgentRecoveryStep({
+    root: f.root,
+    opId: opPulse.id,
+    pubNumber: 2,
+    opDir: stagedPulse.opDir,
+    bundleSha256: stagedPulse.bundleSha256,
+    label: agentLabelFor(f.root, 2, opPulse.id),
+    pulseIntervalMs: 250,
+    isLockTreeDead: () => true,
+    spawnRollbackChild: async ({ installLock, agentHolder, returnLockId, transferToChild }) => {
+      const ch = { pid: 77801, procStart: 'T801', processGroup: 77801, lockId: 'ch-wd-1', operationId: opPulse.id };
+      transferToChild(ch);
+      for (let i = 0; i < 6; i++) {
+        await new Promise(resolve => setTimeout(resolve, 450));
+        const curAt = readJson(path.join(stagedPulse.opDir, 'pulse.json')).updatedAt;
+        if (curAt !== lastSeenAt) { pulseRefreshesSeen += 1; lastSeenAt = curAt; }
+      }
+      closeOperation(f.root, opPulse.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+      transferLock(installLock, { expectedLockId: ch.lockId, targetHolder: { ...agentHolder, lockId: returnLockId } });
+      return { outcome: 'rolled-back', code: 0, childHolder: ch };
+    },
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  });
+  try { realWd.kill('SIGTERM'); } catch {}
+  assert.equal(wdRes.mode, 'cleanup');
+  assert.equal(wdRes.outcome, 'rolled-back');
+  assert.ok(pulseRefreshesSeen >= 3, `expected >= 3 pulse refreshes while awaiting rollback child, saw ${pulseRefreshesSeen}`);
+
+  // Fake U2 clock test across > 30 s (0 -> 10 -> 20 -> 30 -> 45 s) with default AGENT_PULSE_TIMEOUT_S = 30n.
+  const fakePulseDir = path.join(f.tmp, 'fake-pulse-dir');
+  fs.mkdirSync(fakePulseDir, { recursive: true });
+  let fakeSec = 100;
+  const fakeReadClock = () => makeClock(fakeSec);
+  const stopFakePulse = startAgentPulseTimer(fakePulseDir, { intervalMs: 50, readClock: fakeReadClock });
+  try {
+    let lastWdClock = null;
+    for (const nextSec of [110, 120, 130, 145]) {
+      fakeSec = nextSec;
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const ev = evaluatePulseWatchdog({
+        opDir: fakePulseDir,
+        targetPid: process.pid,
+        targetProcStart: processStart(process.pid),
+        readClock: fakeReadClock,
+        lastClock: lastWdClock,
+        timeoutSeconds: AGENT_PULSE_TIMEOUT_S,
+      });
+      if (ev.clock) lastWdClock = ev.clock;
+      assert.equal(ev.action, 'ok', `pulse watchdog must stay ok at t=${nextSec}s (>30s), got ${JSON.stringify(ev)}`);
+    }
+  } finally {
+    stopFakePulse();
+  }
+
+  // 1b. Blocker #1: On agent restart, live `op.child` must be waited on (mode: 'monitor'), NOT start a second rollback!
+  const opLiveChild = createOperation(f.root, {
+    id: 'op-1131-live-child', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999202, procStart: 'dead-inst', processGroup: 999202 },
+  }).operation;
+  updateOperation(f.root, opLiveChild.id, d => {
+    d.phase = 'rollback';
+    d.startedReplacement = true;
+    d.rollbackIntent = { reason: 'гибель установщика', publicationNumber: 2, attempt: 1, recordedAt: new Date().toISOString() };
+    d.child = { pid: 888202, procStart: 'live-child-start', processGroup: 888202, lockId: 'ch-live-lock', operationId: opLiveChild.id, bootUuid: BOOT_A };
+    d.stepDeadline = { step: 'replace:~/.claude', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.replace };
+  });
+  const stagedLiveChild = stageAgentBundle({ root: f.root, opId: opLiveChild.id, sourcePackRoot: REPO_ROOT });
+  let duplicateSpawnCalls = 0;
+  const waitChildRes = await runAgentRecoveryStep({
+    root: f.root,
+    opId: opLiveChild.id,
+    pubNumber: 2,
+    opDir: stagedLiveChild.opDir,
+    bundleSha256: stagedLiveChild.bundleSha256,
+    readClock: () => makeClock(120),
+    isLockTreeDead: holder => holder.pid !== 888202,
+    spawnRollbackChild: async () => { duplicateSpawnCalls += 1; return { outcome: 'stopped' }; },
+  });
+  assert.equal(waitChildRes.mode, 'monitor');
+  assert.equal(waitChildRes.childAlive, true);
+  assert.equal(duplicateSpawnCalls, 0, 'restarted agent must wait for live op.child instead of starting a new rollback');
+  closeOperation(f.root, opLiveChild.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+
+  // 2. Important #5: When killGroupFn returns killed: false (without alreadyDead: true), do NOT proceed to recovery:
+  //    log warning and retry on next tick.
+  const opKillFail = createOperation(f.root, {
+    id: 'op-1131-kill-fail', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999203, procStart: 'live-stall-inst', processGroup: 999203 },
+  }).operation;
+  updateOperation(f.root, opKillFail.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.stepDeadline = { step: 'pointer', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.pointer };
+  });
+  const stagedKillFail = stageAgentBundle({ root: f.root, opId: opKillFail.id, sourcePackRoot: REPO_ROOT });
+  const killWarnings = [];
+  let killFailRollbackSpawns = 0;
+  const kfRes = await runAgentRecoveryStep({
+    root: f.root,
+    opId: opKillFail.id,
+    pubNumber: 2,
+    opDir: stagedKillFail.opDir,
+    bundleSha256: stagedKillFail.bundleSha256,
+    readClock: () => makeClock(2000),
+    isLockTreeDead: () => false,
+    warnFn: msg => killWarnings.push(msg),
+    killGroupFn: () => ({ killed: false, reason: 'EPERM' }),
+    spawnRollbackChild: async () => { killFailRollbackSpawns += 1; return { outcome: 'rolled-back' }; },
+  });
+  assert.equal(kfRes.mode, 'monitor', 'failed killGroupFn must stay in monitor and retry next tick');
+  assert.equal(kfRes.killFailed, true);
+  assert.equal(killFailRollbackSpawns, 0, 'must NOT spawn rollback when killGroupFn returned killed: false');
+  assert.equal(readOperation(f.root)?.rollbackIntent, null, 'must NOT record rollbackIntent when killGroupFn failed');
+  assert.ok(killWarnings.some(w => /не удалось завершить зависший процесс/u.test(w)));
+  assert.match(fs.readFileSync(agentLogPath(f.root, opKillFail.id), 'utf8'), /не удалось завершить зависший процесс/u);
+  closeOperation(f.root, opKillFail.id, { outcome: 'not-installed', exitKind: 'stopped', removeActiveFile: true });
+
+  // 3. Important #3: Emergency rollback reuses already-fetched temporary bare repo (`op.tempRepo`) with ZERO source fetches,
+  //    even when `ctx.repo` is null and `packSource` points to a non-existent path!
+  const tempBare = path.join(f.tmp, 'mono-pack-repo-1131-bare');
+  execFileSync('git', ['clone', '--bare', '-q', f.repo, tempBare], { env: f.env, stdio: 'ignore' });
+  const mkPins = dir => ['settings.json', 'plugins/known_marketplaces.json'].map(name => {
+    const file = path.join(dir, name);
+    const doc = fs.existsSync(file) ? readJson(file) : {};
+    const isSettings = name === 'settings.json';
+    const cont = isSettings ? (doc.extraKnownMarketplaces ?? {}) : doc;
+    return {
+      file, exists: fs.existsSync(file), settings: isSettings,
+      hadContainer: isSettings && Object.hasOwn(doc, 'extraKnownMarketplaces'),
+      hadEntry: Object.hasOwn(cont, 'mono-marketplace'),
+      entry: cont['mono-marketplace'] ?? null,
+    };
+  });
+  const basePlaces = [
+    { kind: 'claude', place: f.claude, existed: true, profileRecords: mkPins(f.claude), previous: { tag: 'v1.1.0', version: '1.1.0', sha: f.releases['v1.1.0'].sha, folders: [path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+    { kind: 'claude', place: f.depot, existed: true, profileRecords: mkPins(f.depot), previous: { tag: 'v1.1.0', version: '1.1.0', sha: f.releases['v1.1.0'].sha, folders: [path.join(f.depot, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+    { kind: 'codex', place: f.codex, existed: true, previous: { tag: 'v1.1.0', version: '1.1.0', sha: f.releases['v1.1.0'].sha, folders: [path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+  ];
+  atomicJson(path.join(f.root, 'landing/install/v1.2.0.json'), {
+    tag: 'v1.2.0', sha: f.releases['v1.2.0'].sha, version: '1.2.0', createdAt: new Date().toISOString(),
+    snapshot: path.join(f.root, 'control.json.pre-update-1.2.0'),
+    places: basePlaces,
+  });
+  atomicJson(path.join(f.root, 'control.json.pre-update-1.2.0'), { state: 'idle' });
+  const readyPrevRaw = fs.readFileSync(path.join(f.root, 'workbench/ready.json'), 'utf8');
+  atomicJson(path.join(f.root, 'landing/install/v1.2.0.progress.json'), {
+    phase: 'install', intents: [], pauseActive: false,
+    workbench: { productRoot: f.product, rolesOnly: false, codex: f.codex, previous: readyPrevRaw, active: JSON.parse(readyPrevRaw), created: [], places: basePlaces },
+  });
+  const unreachableSource = path.join(f.tmp, 'unreachable-offline-source');
+  const opTempRepo = createOperation(f.root, {
+    id: 'op-1131-temp-bare-rb', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    tempRepo: tempBare, packSource: unreachableSource,
+    installer: { pid: 999204, procStart: 'dead-temp-repo', processGroup: 999204 },
+  }).operation;
+  updateOperation(f.root, opTempRepo.id, d => {
+    d.phase = 'replace';
+    d.startedReplacement = true;
+    d.locksTaken = true;
+    d.stepDeadline = { step: 'pointer', startedClock: makeClock(100), limitSeconds: INSTALLER_STEP_LIMITS_S.pointer };
+  });
+  const stagedTempRepo = stageAgentBundle({
+    root: f.root,
+    opId: opTempRepo.id,
+    sourcePackRoot: REPO_ROOT,
+    context: {
+      root: f.root,
+      productsRoot: path.dirname(f.root),
+      repo: null,
+      tempRepo: tempBare,
+      source: unreachableSource,
+      config: f.config,
+      profiles: [{ name: 'claude', dir: f.claude }, { name: 'claude-depot', dir: f.depot }],
+      codexHome: f.codex,
+      binDirs: [f.binDir],
+      tag: 'v1.2.0',
+      home: f.home,
+    },
+  });
+  const tempRepoRes = await runAgentRecoveryStep({
+    root: f.root,
+    opId: opTempRepo.id,
+    pubNumber: 2,
+    opDir: stagedTempRepo.opDir,
+    bundleSha256: stagedTempRepo.bundleSha256,
+    label: agentLabelFor(f.root, 2, opTempRepo.id),
+    readClock: () => makeClock(105),
+    isLockTreeDead: () => true,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  });
+  const tempRepoLog = fs.existsSync(agentLogPath(f.root, opTempRepo.id)) ? fs.readFileSync(agentLogPath(f.root, opTempRepo.id), 'utf8') : '';
+  assert.equal(tempRepoRes.mode, 'cleanup', `rollback must reuse tempRepo without network fetch: ${JSON.stringify(tempRepoRes)}\n${tempRepoLog}`);
+  assert.equal(tempRepoRes.outcome, 'rolled-back');
+
+  // 4. Important #6: Redact BEFORE truncate, mask signature query params, and cap operation log (2 MiB rolling shift).
+  const secretCrossingBoundary = 'ghp_BoundarySecret1234567890ABCDEFGH';
+  const rawCrossing = 'A'.repeat(115) + ' ' + secretCrossingBoundary + ' tail-after-boundary';
+  const collector = createRedactedStderrCollector({ maxOutputBytes: 128 });
+  collector.push(Buffer.from(rawCrossing, 'utf8'));
+  const redactedTrunc = collector.finish();
+  assert.match(redactedTrunc, /\[REDACTED\]/u);
+  assert.equal(redactedTrunc.includes('ghp_Boundary'), false, 'partial secret prefix across truncation boundary must NEVER leak');
+  assert.equal(redactedTrunc.includes('BoundarySecret'), false);
+
+  const sha40 = '0123456789abcdef0123456789abcdef01234567';
+  const signedUrl = `https://s3.example.com/obj?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261223%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=deadbeefcafebabe1234&sig=sigVal99&signature=longSigVal88&token=tokVal77&access_token=accVal66&sha=${sha40}`;
+  const maskedUrl = redactSecrets(signedUrl);
+  assert.equal(maskedUrl.includes('AKIAIOSFODNN7EXAMPLE'), false);
+  assert.equal(maskedUrl.includes('deadbeefcafebabe1234'), false);
+  assert.equal(maskedUrl.includes('sigVal99'), false);
+  assert.equal(maskedUrl.includes('longSigVal88'), false);
+  assert.equal(maskedUrl.includes('tokVal77'), false);
+  assert.equal(maskedUrl.includes('accVal66'), false);
+  assert.ok(maskedUrl.includes(`sha=${sha40}`), '40-char git SHA must stay intact');
+
+  assert.equal(AGENT_LOG_MAX_BYTES, 2 * 1024 * 1024);
+  const rollingLog = path.join(f.tmp, 'rolling-op.log');
+  for (let i = 1; i <= 12; i++) {
+    appendAgentLog(rollingLog, `entry-${String(i).padStart(2, '0')} ${'x'.repeat(30)}`, { maxBytes: 256 });
+  }
+  const rollingBytes = fs.statSync(rollingLog).size;
+  const rollingText = fs.readFileSync(rollingLog, 'utf8');
+  assert.ok(rollingBytes <= 256, `rolling log must stay <= maxBytes (256), got ${rollingBytes}`);
+  assert.equal(rollingText.includes('entry-01'), false, 'oldest entries must be trimmed from the start');
+  assert.equal(rollingText.includes('entry-12'), true, 'newest entries must be retained');
+  assert.equal(redactAndTruncateText(signedUrl, { maxBytes: 1024 }).text.includes('deadbeefcafebabe1234'), false);
 });

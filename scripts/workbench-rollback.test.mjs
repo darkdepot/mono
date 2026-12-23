@@ -10,6 +10,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installPack, startDetachedInstall } from './pack-install.mjs';
+import { processStart } from './runtime.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 import {
   JQ_DEFAULT_BIN,
@@ -46,6 +47,7 @@ import {
   evaluateAdapterRecovery,
   executeThroughAdapter,
   inspectSessionTurnBoundary,
+  isOperationProcessDead,
   markOperationCollected,
   pub0ReservePath,
   publishRollbackPublication,
@@ -283,6 +285,41 @@ test('T4.1: Single machine operation record (linkSync), concurrent refusal in ev
   });
   assert.equal(afterDeadWait.created, true);
   assert.equal(afterDeadWait.operation.id, 'op-live-2');
+
+  // 3b. MONO-1131 Astra r1 #4: isOperationProcessDead verifies procStart (reused PID != live) for installer, agent, and child.
+  const reusedPidOp = {
+    id: 'op-reused-pid',
+    bootUuid: BOOT_A,
+    installer: { pid: process.pid, procStart: 'Mon Jan  1 00:00:00 2024', processGroup: process.pid },
+    agent: null,
+    child: null,
+    exitKind: null,
+  };
+  assert.equal(isOperationProcessDead(reusedPidOp, { currentBootUuid: BOOT_A }), true, 'live PID with mismatched procStart must be treated as dead');
+  const realSelfStart = processStart(process.pid);
+  assert.equal(
+    isOperationProcessDead({ ...reusedPidOp, installer: { pid: process.pid, procStart: realSelfStart, processGroup: process.pid } }, { currentBootUuid: BOOT_A }),
+    false,
+    'live PID with matching procStart must be treated as alive',
+  );
+  assert.equal(
+    isOperationProcessDead({
+      ...reusedPidOp,
+      exitKind: 'stopped',
+      child: { pid: process.pid, procStart: realSelfStart, processGroup: process.pid },
+    }, { currentBootUuid: BOOT_A }),
+    false,
+    'live op.child with matching procStart keeps operation alive even after installer stopped',
+  );
+  assert.equal(
+    isOperationProcessDead({
+      ...reusedPidOp,
+      exitKind: 'stopped',
+      child: { pid: process.pid, procStart: 'Mon Jan  1 00:00:00 2024', processGroup: process.pid },
+    }, { currentBootUuid: BOOT_A }),
+    true,
+    'op.child with reused PID (mismatched procStart) must be treated as dead',
+  );
 
   // 4. Dead rollback-incomplete («возврат не завершён»): next launch continues THAT rollback with same N+1 and does NOT install its own tag!
   recordRollbackIntent(root, 'op-live-2', { reason: 'сбой сверки', publicationNumber: 4, attempt: 1, priorVersion: '1.2.0' });

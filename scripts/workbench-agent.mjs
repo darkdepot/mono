@@ -61,6 +61,8 @@ export const AGENT_THROTTLE_INTERVAL_S = 1;
 export const AGENT_READY_TIMEOUT_MS = 60_000;
 export const AGENT_FIRST_LOCK_WINDOW_MS = 30_000;
 export const AGENT_PULSE_TIMEOUT_S = 30n;
+export const AGENT_PULSE_INTERVAL_MS = 10_000;
+export const AGENT_LOG_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB rolling operation log cap
 export const INSTALLER_STEP_WARN_TIMEOUT_S = 600; // 10 minutes soft step threshold (warning only)
 export const INSTALLER_NO_PROGRESS_TIMEOUT_S = 1800n; // 30 minutes active (awake) time on U2 clock without progress
 export const INSTALLER_HEARTBEAT_INTERVAL_MS = 15_000;
@@ -130,13 +132,95 @@ export function agentLeftoversPath(root) {
   return path.join(realRoot, 'workbench/agent-leftovers.json');
 }
 
-export function appendAgentLog(logFile, message, { env = null } = {}) {
+function sliceUtf8Head(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+// Always redact BEFORE truncating so secrets crossing the truncation boundary can never leak a partial prefix.
+export function redactAndTruncateText(rawText, { env = null, maxBytes = 256 * 1024 } = {}) {
+  let safe = redactSecrets(String(rawText ?? ''), process.env);
+  if (env && env !== process.env) safe = redactSecrets(safe, env);
+  const { text, truncated } = sliceUtf8Head(safe, maxBytes);
+  return { text: truncated ? `${text}\n...[stderr truncated]` : text, truncated };
+}
+
+// Bounded stderr collector that retains enough raw context to redact BEFORE truncating.
+export function createRedactedStderrCollector({ env = null, maxOutputBytes = 256 * 1024, maxRawBytes = 4 * 1024 * 1024 } = {}) {
+  const chunks = [];
+  let rawBytes = 0;
+  let compactedPrefix = null;
+  let rawTruncated = false;
+  const effectiveRawCap = Math.max(maxRawBytes, maxOutputBytes * 2);
+  return {
+    push(chunk) {
+      if (compactedPrefix !== null) {
+        rawTruncated = true;
+        return;
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      chunks.push(buf);
+      rawBytes += buf.length;
+      if (rawBytes >= effectiveRawCap) {
+        const fullRaw = Buffer.concat(chunks).toString('utf8');
+        chunks.length = 0;
+        compactedPrefix = redactAndTruncateText(fullRaw, { env, maxBytes: maxOutputBytes }).text;
+        rawTruncated = true;
+      }
+    },
+    finish() {
+      if (compactedPrefix !== null) {
+        return compactedPrefix.endsWith('...[stderr truncated]')
+          ? compactedPrefix
+          : `${compactedPrefix}\n...[stderr truncated]`;
+      }
+      if (!chunks.length) return '';
+      const fullRaw = Buffer.concat(chunks).toString('utf8');
+      const { text, truncated } = redactAndTruncateText(fullRaw, { env, maxBytes: maxOutputBytes });
+      if (rawTruncated && !truncated) return `${text}\n...[stderr truncated]`;
+      return text;
+    },
+  };
+}
+
+function trimLogFileFromStart(logFile, maxBytes) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) return;
+  const info = stat(logFile);
+  if (!info?.isFile() || info.size <= maxBytes) return;
+  const readLen = Math.min(info.size, maxBytes);
+  const startOffset = info.size - readLen;
+  const tail = Buffer.allocUnsafe(readLen);
+  const fd = fs.openSync(logFile, 'r');
+  try {
+    let filled = 0;
+    while (filled < readLen) {
+      const n = fs.readSync(fd, tail, filled, readLen - filled, startOffset + filled);
+      if (n <= 0) break;
+      filled += n;
+    }
+    let start = 0;
+    while (start < filled && (tail[start] & 0xc0) === 0x80) start += 1;
+    const nl = tail.indexOf(0x0a, start);
+    const sliced = nl >= 0 && nl + 1 < filled ? tail.subarray(nl + 1, filled) : tail.subarray(start, filled);
+    const tmp = `${logFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, sliced, { mode: 0o600 });
+    fs.renameSync(tmp, logFile);
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+export function appendAgentLog(logFile, message, { env = null, maxBytes = AGENT_LOG_MAX_BYTES } = {}) {
   try {
     let safe = redactSecrets(String(message ?? ''), process.env);
     if (env && env !== process.env) safe = redactSecrets(safe, env);
     if (!safe.trim()) return;
     durableDirectory(path.dirname(logFile));
     fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${safe}\n`, { mode: 0o600 });
+    trimLogFileFromStart(logFile, maxBytes);
   } catch { /* logging must not crash agent */ }
 }
 
@@ -577,6 +661,7 @@ export function stageAgentBundle({ root, opId, sourcePackRoot, context = null })
     root: realRoot,
     productsRoot: context?.productsRoot ? path.resolve(context.productsRoot) : path.dirname(realRoot),
     repo: context?.repo ? path.resolve(context.repo) : null,
+    ...(context?.tempRepo ? { tempRepo: path.resolve(context.tempRepo) } : {}),
     ...(context?.source ? { source: String(context.source) } : {}),
     config: context?.config ? path.resolve(context.config) : null,
     profiles: Array.isArray(context?.profiles)
@@ -999,6 +1084,28 @@ export function writeAgentPulse(opDir, { pid = process.pid, procStart = processS
   };
   atomicJson(path.join(opDir, 'pulse.json'), payload);
   return payload;
+}
+
+// Keep pulse.json fresh while awaiting long-running recovery work (e.g. rollback child > 30 s)
+// so the pulse watchdog never kills a live agent. Timer is unref'd so it never blocks exit.
+export function startAgentPulseTimer(opDir, {
+  intervalMs = AGENT_PULSE_INTERVAL_MS,
+  pid = process.pid,
+  procStart = processStart(process.pid),
+  readClock = null,
+} = {}) {
+  if (!opDir || !stat(opDir)?.isDirectory()) return () => {};
+  const beat = () => {
+    try {
+      if (stat(opDir)?.isDirectory()) {
+        writeAgentPulse(opDir, { pid, procStart, readClock });
+      }
+    } catch { /* pulse refresh must not crash agent */ }
+  };
+  beat();
+  const timer = setInterval(beat, Math.max(50, Number(intervalMs) || AGENT_PULSE_INTERVAL_MS));
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 export function installerHeartbeatPath(opDir) {
@@ -1609,6 +1716,7 @@ export async function runAgentRecoveryStep({
   countRestart = true,
   keepLockForCollect = false,
   noProgressTimeoutSeconds = INSTALLER_NO_PROGRESS_TIMEOUT_S,
+  pulseIntervalMs = null,
   warnFn = null,
   readClock = null,
   launchctl = defaultLaunchctl,
@@ -1681,29 +1789,42 @@ export async function runAgentRecoveryStep({
 
   const clock = readMonotonicClock({ readClock });
   const bootUuid = clock.ok ? clock.reading.bootUuid : currentBootUuid();
+  const emitWarning = typeof warnFn === 'function'
+    ? warnFn
+    : msg => process.stderr.write(`${msg}\n`);
 
-  // Check if installer is still alive. A slow step writes a warning and NEVER kills a live installer;
-  // recovery/rollback triggers ONLY when the installer is dead or has zero progress (operation update
-  // or heartbeat) for the full active-time stall window (default 30 min on U2 clock).
+  // Check if an already-spawned rollback child (`op.child`) or the original installer (`op.installer`)
+  // is still alive. On agent restart, a live rollback child must be waited on rather than starting a
+  // second rollback. A slow step writes a warning and NEVER kills a live process; recovery triggers
+  // ONLY when the active process is dead or has zero progress (operation update or heartbeat) for
+  // the full active-time stall window (default 30 min on U2 clock).
+  const childRecorded = Boolean(op.child && Number.isInteger(op.child.pid) && op.child.pid > 0);
+  const childAlive = childRecorded &&
+    (!op.child.bootUuid || !bootUuid || op.child.bootUuid === bootUuid) &&
+    !isLockTreeDead(op.child);
   const installerDead = !op.installer ||
     ['handedOver', 'stopped', 'waiting'].includes(op.exitKind) ||
     isLockTreeDead(op.installer);
 
+  const monitoredProc = childAlive ? op.child : (!installerDead ? op.installer : null);
+  const monitoringChild = Boolean(childAlive);
   let installerStalled = false;
   let stallElapsedSec = null;
-  if (!installerDead) {
+  if (monitoredProc) {
     if (op.waitingForHolder === true || !clock.ok) {
-      return { mode: 'monitor', reason: 'установщик ещё работает', exitCode: 0 };
+      return {
+        mode: 'monitor',
+        ...(monitoringChild ? { childAlive: true } : {}),
+        reason: monitoringChild ? 'дочерний откат ещё работает' : 'установщик ещё работает',
+        exitCode: 0,
+      };
     }
-    const emitWarning = typeof warnFn === 'function'
-      ? warnFn
-      : msg => process.stderr.write(`${msg}\n`);
     const prevState = readMonitorState(opDir);
     const rawHb = readInstallerHeartbeat(opDir);
     const hb = rawHb &&
       (!rawHb.opId || rawHb.opId === opId) &&
-      (!op.installer?.pid || rawHb.pid === op.installer.pid) &&
-      (!op.installer?.procStart || !rawHb.procStart || rawHb.procStart === op.installer.procStart)
+      (!monitoredProc.pid || rawHb.pid === monitoredProc.pid) &&
+      (!monitoredProc.procStart || !rawHb.procStart || rawHb.procStart === monitoredProc.procStart)
       ? rawHb
       : null;
     const opFp = operationProgressFingerprint(op);
@@ -1788,7 +1909,8 @@ export async function runAgentRecoveryStep({
     if (!installerStalled) {
       return {
         mode: 'monitor',
-        reason: 'установщик ещё работает',
+        ...(monitoringChild ? { childAlive: true } : {}),
+        reason: monitoringChild ? 'дочерний откат ещё работает' : 'установщик ещё работает',
         ...(stepOverdue ? {
           stepOverdue: true,
           warning: stepWarning,
@@ -1800,14 +1922,30 @@ export async function runAgentRecoveryStep({
       };
     }
 
-    const stallMsg = `нет прогресса установщика ${Math.floor(stallElapsedSec)} с активного времени (порог ${noProgressTimeoutSeconds} с); запускаем восстановление`;
+    const stallMsg = `нет прогресса ${monitoringChild ? 'дочернего отката' : 'установщика'} ${Math.floor(stallElapsedSec)} с активного времени (порог ${noProgressTimeoutSeconds} с); запускаем восстановление`;
     appendAgentLog(logFile, stallMsg);
     emitWarning(stallMsg);
   }
 
-  // Installer died or had zero progress for the full stall window -> kill verified installer process group first.
-  if (op.installer && (!installerDead || installerStalled)) {
-    killGroupFn({ ...op.installer, bootUuid: op.bootUuid }, bootUuid);
+  // Active process stalled (or installer still needed termination) -> kill verified process group first.
+  // If killGroupFn returns killed: false (without alreadyDead: true), do NOT proceed to recovery:
+  // log a warning and retry on the next tick.
+  if (monitoredProc && installerStalled) {
+    const killRes = killGroupFn({ ...monitoredProc, bootUuid: monitoredProc.bootUuid ?? op.bootUuid }, bootUuid);
+    if (!killRes || (killRes.killed === false && !killRes.alreadyDead)) {
+      const killReason = killRes?.reason ?? 'не удалось завершить группу процессов';
+      const warnMsg = `предупреждение: не удалось завершить зависший процесс (${killReason}); восстановление отложено до следующего тика`;
+      appendAgentLog(logFile, warnMsg);
+      emitWarning(warnMsg);
+      return {
+        mode: 'monitor',
+        ...(monitoringChild ? { childAlive: true } : {}),
+        killFailed: true,
+        warning: warnMsg,
+        reason: warnMsg,
+        exitCode: 0,
+      };
+    }
   }
 
   const chosen = selectAgentMode(op);
@@ -1993,9 +2131,16 @@ export async function runAgentRecoveryStep({
 
     const defaultSpawnRollbackChild = async ({ op: targetOp, agentHolder: ah, returnLockId: retId, installerScript, env: childEnv, transferToChild }) => {
       const childLockId = crypto.randomUUID();
-      const repoArgs = ctx.repo && stat(ctx.repo)?.isDirectory()
-        ? ['--repo', ctx.repo]
-        : (ctx.source ? ['--source', ctx.source] : []);
+      const effectiveSource = targetOp.packSource ?? ctx.source ?? null;
+      const tempRepoPath = targetOp.tempRepo ?? ctx.tempRepo ?? null;
+      let repoArgs = [];
+      if (ctx.repo && stat(ctx.repo)?.isDirectory()) {
+        repoArgs = ['--repo', ctx.repo];
+      } else if (tempRepoPath && stat(tempRepoPath)?.isDirectory()) {
+        repoArgs = ['--repo', tempRepoPath, ...(effectiveSource ? ['--source', effectiveSource] : [])];
+      } else if (effectiveSource) {
+        repoArgs = ['--source', effectiveSource];
+      }
       const childArgs = [
         installerScript,
         '--root', realRoot,
@@ -2018,22 +2163,9 @@ export async function runAgentRecoveryStep({
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let stdout = '';
-      const stderrChunks = [];
-      let stderrBytes = 0;
-      let stderrTruncated = false;
-      const MAX_STDERR_BYTES = 256 * 1024;
+      const stderrCollector = createRedactedStderrCollector({ env: childEnv, maxOutputBytes: 256 * 1024 });
       child.stdout?.on('data', d => { stdout += d; });
-      child.stderr?.on('data', chunk => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-        if (stderrBytes < MAX_STDERR_BYTES) {
-          const take = Math.min(buf.length, MAX_STDERR_BYTES - stderrBytes);
-          stderrChunks.push(take === buf.length ? buf : buf.subarray(0, take));
-          stderrBytes += take;
-          if (take < buf.length) stderrTruncated = true;
-        } else {
-          stderrTruncated = true;
-        }
-      });
+      child.stderr?.on('data', chunk => { stderrCollector.push(chunk); });
       const childHolder = {
         pid: child.pid,
         procStart: processStart(child.pid),
@@ -2052,9 +2184,9 @@ export async function runAgentRecoveryStep({
           resolve({ outcome: 'stopped', reason: err.message, childHolder });
         });
         child.once('close', (code, signal) => {
-          const rawStderr = (Buffer.concat(stderrChunks).toString('utf8') + (stderrTruncated ? '\n...[stderr truncated]' : '')).trim();
-          if (rawStderr) {
-            appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) stderr:\n${rawStderr}`, { env: childEnv });
+          const safeStderr = stderrCollector.finish().trim();
+          if (safeStderr) {
+            appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) stderr:\n${safeStderr}`, { env: childEnv });
           }
           try {
             const parsed = JSON.parse(stdout.trim());
@@ -2063,7 +2195,7 @@ export async function runAgentRecoveryStep({
             }
             resolve({ ...parsed, exitCode: code, childHolder });
           } catch {
-            const fallbackReason = redactSecrets(rawStderr || `child exit ${signal ?? code}`, childEnv);
+            const fallbackReason = safeStderr || `child exit ${signal ?? code}`;
             appendAgentLog(logFile, `rollback child (pid ${child.pid ?? 'unknown'}, exit ${signal ?? code}) exited without JSON result`, { env: childEnv });
             resolve({ outcome: code === 0 ? 'rolled-back' : 'stopped', exitCode: code, reason: fallbackReason, childHolder });
           }
@@ -2073,6 +2205,12 @@ export async function runAgentRecoveryStep({
 
     const agentHolder = acquireRollbackLock();
     const returnLockId = crypto.randomUUID();
+    const shouldPulseDuringRollback = Boolean(
+      opDir && stat(opDir)?.isDirectory() && (pulseIntervalMs !== null || stat(path.join(opDir, 'pulse.json'))),
+    );
+    const stopRollbackPulse = shouldPulseDuringRollback
+      ? startAgentPulseTimer(opDir, { intervalMs: pulseIntervalMs ?? AGENT_PULSE_INTERVAL_MS, readClock })
+      : () => {};
     try {
       let childRes;
       try {
@@ -2107,6 +2245,8 @@ export async function runAgentRecoveryStep({
         }
         // Keep agent's own lock continuously intact across non-terminal retry (never create a lockless gap!).
         return { mode: 'rollback', outcome: 'retry', failures: fail.state.failures, reason: error.message, exitCode: 1 };
+      } finally {
+        stopRollbackPulse();
       }
 
       // Active holder on rollback -> NOT a failure, agent does NOT wait: releases its own pack-install.lock,
@@ -2468,6 +2608,7 @@ if (isMain(import.meta.url)) {
         if (!ready.ok) process.exit(0);
       }
       writeAgentPulse(opDir);
+      const stopPulseTimer = startAgentPulseTimer(opDir, { intervalMs: AGENT_PULSE_INTERVAL_MS });
       let watchdog = spawnPulseWatchdogChild({ opDir });
       const ensureWatchdog = () => {
         if (!watchdog || watchdog.exitCode !== null || watchdog.signalCode !== null) {
@@ -2504,6 +2645,7 @@ if (isMain(import.meta.url)) {
             await new Promise(resolve => setTimeout(resolve, 500));
             continue;
           }
+          stopPulseTimer();
           try { watchdog?.kill('SIGTERM'); } catch { /* ignore */ }
           const exitCode = step.exitCode ?? 0;
           if (exitCode === 0) {
@@ -2513,6 +2655,7 @@ if (isMain(import.meta.url)) {
           process.exit(exitCode);
         }
       } finally {
+        stopPulseTimer();
         try { watchdog?.kill('SIGTERM'); } catch { /* ignore */ }
         // Only release lock on terminal exit 0; on crash/retry exit 1, keep dead agent's lock on disk
         // so launchd's restarted agent reclaims it via lockTreeDead with zero lockless gap!

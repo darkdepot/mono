@@ -196,16 +196,53 @@ export function readOperation(root) {
   return op;
 }
 
-export function isOperationProcessDead(op, { isPidAlive = pidAlive, currentBootUuid = null } = {}) {
+function readLocalProcessStart(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    const res = spawnSync('ps', ['-p', String(pid), '-o', 'stat=,lstart='], {
+      encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.error || res.status !== 0) return null;
+    const line = String(res.stdout ?? '').trim();
+    if (!line) return null;
+    const m = /^(\S+)\s+(.+)$/.exec(line);
+    if (!m) return null;
+    if (m[1].startsWith('Z')) return false;
+    return m[2].trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function isProcessRecordAlive(record, { isPidAlive, readProcessStart }) {
+  if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 0) return false;
+  if (!isPidAlive(record.pid)) return false;
+  const shouldCheckStart = typeof readProcessStart === 'function' || isPidAlive === pidAlive;
+  if (!shouldCheckStart) return true;
+  const expectedStart = typeof record.procStart === 'string' && record.procStart.trim()
+    ? record.procStart.trim()
+    : null;
+  if (!expectedStart) return true;
+  const actual = typeof readProcessStart === 'function'
+    ? readProcessStart(record.pid)
+    : readLocalProcessStart(record.pid);
+  if (actual === false) return false;
+  if (typeof actual === 'string' && actual.trim()) {
+    return actual.trim() === expectedStart;
+  }
+  return Boolean(isPidAlive(record.pid));
+}
+
+export function isOperationProcessDead(op, { isPidAlive = pidAlive, readProcessStart = null, currentBootUuid = null } = {}) {
   if (!op) return true;
   if (currentBootUuid && op.bootUuid && currentBootUuid !== op.bootUuid) return true;
-  const agentAlive = op.agent?.pid ? Boolean(isPidAlive(op.agent.pid)) : false;
-  if (agentAlive) return false;
+  const alive = rec => isProcessRecordAlive(rec, { isPidAlive, readProcessStart });
+  if (alive(op.agent)) return false;
+  if (alive(op.child)) return false;
   // Installer explicitly recorded clean exit ('waiting' or 'stopped') before returning:
   // no live installer process remains even if an in-process caller stays alive.
   if (op.exitKind === 'waiting' || op.exitKind === 'stopped') return true;
-  const instAlive = op.installer?.pid ? Boolean(isPidAlive(op.installer.pid)) : false;
-  return !instAlive;
+  return !alive(op.installer);
 }
 
 function createOperationAtomic(root, op) {
@@ -298,8 +335,11 @@ export function createOperation(root, {
   packRoots = {},
   adapterFiles = null,
   isPidAlive = pidAlive,
+  readProcessStart = null,
   currentBootUuid = null,
   home = os.homedir(),
+  tempRepo = null,
+  packSource = null,
 } = {}) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
   const resolvedProductsRoot = productsRoot
@@ -341,6 +381,8 @@ export function createOperation(root, {
     waitingSinceClock: null,
     waitingReportAt: null,
     bootUuid,
+    tempRepo: tempRepo ? path.resolve(tempRepo) : null,
+    packSource: packSource ? String(packSource) : null,
     installer: installer ?? { pid: process.pid, procStart: null, processGroup: process.pid },
     installerParent: installerParent ?? null,
     agent: null,
@@ -376,7 +418,7 @@ export function createOperation(root, {
         syncDir(path.dirname(operationPath(realRoot)));
         continue;
       }
-      const dead = isOperationProcessDead(existing, { isPidAlive, currentBootUuid });
+      const dead = isOperationProcessDead(existing, { isPidAlive, readProcessStart, currentBootUuid });
       // T7 (Probe 19, «Фаза отката в файле» row 4): dead operation WITH a recorded decision
       // (`installed` or `rolled-back`) and WITHOUT `readyAt` must finish finalization with 0 replacements,
       // never force a rollback or start a fresh installation!
