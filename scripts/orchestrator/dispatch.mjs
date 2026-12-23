@@ -69,6 +69,7 @@ export function renderDispatch(template, values) {
   if (values.live_run !== true) source = source.replace(/<!-- live-run:start -->[\s\S]*?<!-- live-run:end -->\s*/u, "");
   if (values.screen_check !== true) source = source.replace(/<!-- screen-check:start -->[\s\S]*?<!-- screen-check:end -->\s*/u, "");
   if (values.issue_only !== true) source = source.replace(/<!-- issue-only:start -->[\s\S]*?<!-- issue-only:end -->\s*/u, "");
+  if (values.include_brief !== true) source = source.replace(/<!-- project-brief:start -->[\s\S]*?<!-- project-brief:end -->\s*/u, "");
   const rendered = source.replace(/\{\{([^{}]*)\}\}/gu, (_, key) => {
     if (!Object.hasOwn(values, key) || values[key] === undefined || values[key] === null || String(values[key]).trim() === "")
       throw new Error(`unfilled dispatch placeholder: ${key}`);
@@ -178,9 +179,9 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const briefFile = issueOnly ? null : (isShortPackage ? optionalDoc("project-brief.md") : read(args.snapshot, "project-brief.md"));
   const prdFile = issueOnly ? null : (isShortPackage ? optionalDoc("prd.md") : read(args.snapshot, "prd.md"));
   const specFile = issueOnly ? null : (isShortPackage ? optionalDoc("tech-spec.md") : read(args.snapshot, "tech-spec.md"));
-  const brief = issueOnly ? "n/a (issue-only)" : (briefFile ?? "n/a (short package)");
   const prd = issueOnly ? "n/a (issue-only)" : (prdFile ?? "n/a (short package)");
   const spec = issueOnly ? "n/a (issue-only)" : (specFile ?? "n/a (short package)");
+  const includeBrief = !issueOnly && prdFile === null && Boolean(briefFile?.trim());
   const manifest = preapplyManifest(body, prd, spec, issueOnly), mandate = preapplyMandate(config);
   if (manifest && !mandate) throw new Error("preapply section requires orchestration.preapply.mandate");
   if (manifest && !args.preapply) throw new Error("preapply section requires --preapply before spawn");
@@ -365,7 +366,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, handshake, profile, pins_file: pinsFile, pins_digest: pinsDigest,
         collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true,
         ci_verification: Boolean(pins.ciVerification), ...(pins.ciVerification ? { ci_verification_check: pins.ciVerification.check } : {}),
-        live_run: pins.liveRun === true, screen_check: pins.screenCheck === true, issue_only: issueOnly,
+        live_run: pins.liveRun === true, screen_check: pins.screenCheck === true, issue_only: issueOnly, include_brief: includeBrief,
         gate_request: gateFile, runtime_scripts: path.resolve(directory, ".."), product, evidence_root: evidenceRoot,
         writable_roots: JSON.stringify(roots),
         round_request: path.join(args.root, "reports", `${issue}-round-a${attempt}.json`),
@@ -373,7 +374,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         worktree, branch, pack_version: installed.packVersion, source_commit: installed.sourceCommit ?? "not provided (plugin)", pack_root: packRoot, surface_revision: installed.surfaceRevision,
         transport: transport.transport, delivery_skill: layout.skill("delivery"), identity_command: identityCommand,
         mailbox: path.join(args.root, "reports"), fallback: path.join(worktree, ".orchestrator"),
-        project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval,
+        ...(includeBrief ? { project_brief: briefFile } : {}), prd: extracts.prd, spec: extracts.spec, issue_body: body, approval,
         ...(issueOnly ? {
           marker: lane.marker,
           label: lane.label,

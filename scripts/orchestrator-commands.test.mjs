@@ -698,6 +698,8 @@ test("dispatch-placeholder-scope: inserted Issue fields stay literal and templat
   assert.match(renderDispatch("a\n<!-- screen-check:start -->\nSC\n<!-- screen-check:end -->\nb", { screen_check: true }), /SC/u);
   assert.equal(renderDispatch("a\n<!-- issue-only:start -->\n- Marker: {{marker}}\n<!-- issue-only:end -->\nb", {}), "a\nb");
   assert.match(renderDispatch("a\n<!-- issue-only:start -->\n- Marker: {{marker}}\n<!-- issue-only:end -->\nb", { issue_only: true, marker: "m1" }), /- Marker: m1/u);
+  assert.equal(renderDispatch("a\n<!-- project-brief:start -->\n- Бриф: {{project_brief}}\n<!-- project-brief:end -->\nb", {}), "a\nb");
+  assert.match(renderDispatch("a\n<!-- project-brief:start -->\n- Бриф: {{project_brief}}\n<!-- project-brief:end -->\nb", { include_brief: true, project_brief: "Краткий бриф" }), /- Бриф: Краткий бриф/u);
 });
 
 test("accept-rejected-incomplete-ack: rejection consumes without allowing applied or blocked", async t => {
@@ -974,8 +976,9 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(count(renderedProject, '"modelRoutes"'), 1, 'modelRoutes must appear once inside collection_request');
       assert.equal(count(renderedProject, '# Что сделать'), 1, 'Issue Что сделать must not be duplicated in Договор цели');
       assert.equal(count(renderedProject, '# Как проверить'), 1, 'Issue Как проверить must not be duplicated in Договор цели');
-      for (const absent of ['- Preflight pins:', '- Model routes:', '- Решения:', '- Issue-only marker:', 'screenCheck: true'])
+      for (const absent of ['- Preflight pins:', '- Model routes:', '- Решения:', '- Issue-only marker:', '- Бриф:', 'screenCheck: true'])
         assert.equal(renderedProject.includes(absent), false, `project-first dispatch must omit ${absent}`);
+      assert.equal(fs.existsSync(path.join(preparedSnapshot, 'project-brief.md')), true, 'project-brief.md stays archived in snapshot even when omitted from dispatch.md');
       assert.match(renderedProject, new RegExp(`Worktree/branch/base: .* / ${merged}`), 'base SHA stays visible without Preflight pins');
       const laneSource = path.join(scratch, "refused-lane-snapshot");
       write(path.join(laneSource, "issue-MONO-999.md"), body); write(path.join(laneSource, "approval.md"), "Approved lane fixture.");
@@ -989,6 +992,18 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       for (const present of ['- Issue-only marker: fixture marker', '- Verified label: issue-only', '- Scope fingerprint:', '- Issue-only config: enabled=true', '"id":"approval-fixture"'])
         assert.equal(renderedLane.includes(present), true, `issue-only dispatch must keep ${present}`);
       assert.equal(renderedLane.includes('[object Object]'), false, 'object ownerApproval must serialize cleanly');
+      assert.equal(renderedLane.includes('- Бриф:'), false, 'issue-only dispatch must omit project-brief line');
+      const shortNoPrd = path.join(scratch, "refused-short-brief-snapshot");
+      fs.cpSync(snapshot, shortNoPrd, { recursive: true });
+      fs.unlinkSync(path.join(shortNoPrd, "prd.md"));
+      fs.unlinkSync(path.join(shortNoPrd, "tech-spec.md"));
+      ideaDispatchFixture(shortNoPrd, "MONO-999", input => {
+        input.context.blockedBy = [];
+        input.body = `Старт короткого пакета.\n\n>>> **Для агента**\n\`\`\`text\nmono-package: start project=${ideaProjectId} mode=short issues=T1:MONO-999 by=idea idea=idea-1\napproval_status=approved\n\`\`\`\n>>>`;
+      });
+      retry(shortNoPrd, "full");
+      const renderedShort = fs.readFileSync(path.join(root, 'dispatch/MONO-999-a1/dispatch.md'), 'utf8');
+      assert.match(renderedShort, /- Бриф: # Fixture\nBrief/u, 'short package without PRD keeps project-brief in dispatch.md');
       retry(snapshot, "short");
       assert.deepEqual(names(), ["approval.json", "approval.md", "idea", "issue-MONO-999.md", "issue-context.json", "prd-extract.md", "project-brief.md", "spec-extract.md"]);
     });
