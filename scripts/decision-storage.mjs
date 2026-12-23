@@ -67,7 +67,7 @@ export function localGrantStamp(root, { home = os.homedir(), extraFiles = [] } =
     if (typeof extra === 'string' && path.isAbsolute(extra)) parts.push(`extra:${extra}:${pathIdentityToken(extra)}`);
   }
   const dispatch = path.join(root, 'dispatch');
-  parts.push(`disp:${pathIdentityToken(dispatch)}`);
+  parts.push(`disp:${statToken(dispatch)}`);
   try {
     const workers = readJson(registry);
     if (isPlainObject(workers)) {
@@ -256,7 +256,7 @@ export function readProductCatalogs(grants = [], { home = os.homedir(), platform
   return { version: 1, catalogs };
 }
 
-function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env = process.env, platform = process.platform, cache } = {}) {
+function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env = process.env, platform = process.platform, cache, collectAllEvidence = true } = {}) {
   const pathCache = cache ?? createPathCache(platform);
   const roots = new Set(extraRoots);
   for (const parent of catalogs) {
@@ -272,7 +272,7 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
     }
   }
 
-  const grants = [], registries = [], dispatchDirs = [], pinsFiles = [], evidence = new Set(), attemptRecords = [];
+  const grants = [], registries = [], dispatchDirs = [], pinsFiles = [], livePinsSet = new Set(), evidence = new Set(), attemptRecords = [];
   const grantOpts = { home, env, platform, cache: pathCache };
   const implicitByTransport = new Map();
   const cachedImplicit = transport => {
@@ -312,9 +312,11 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
 
         const pinsFile = livePinsFile(dir, key, entry);
         if (pinsFile && pathCache.lstat(pinsFile)) {
-          const pins = readJson(protectedInput(pinsFile, 'saved pins', [], false, { platform, cache: pathCache }));
+          const realPins = protectedInput(pinsFile, 'saved pins', [], false, { platform, cache: pathCache });
+          const pins = readJson(realPins);
           if (!isPlainObject(pins)) throw new Error('invalid saved pins: ' + pinsFile);
           pinsFiles.push(pinsFile);
+          livePinsSet.add(realPins);
           const pinsExplicit = [
             ...stringGrants(pins.workerWritableRoots, pinsFile),
             ...stringGrants(pins.writable_roots, pinsFile),
@@ -337,9 +339,21 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
     const dispatch = path.join(dir, 'dispatch');
     const dispatchStat = pathCache.lstat(dispatch);
     if (dispatchStat) {
-      protectedLocation(dispatch, 'dispatch directory', [], { platform, cache: pathCache });
+      const realDispatch = protectedLocation(dispatch, 'dispatch directory', [], { platform, cache: pathCache });
       if (!dispatchStat.isDirectory()) throw new Error('dispatch directory must be a directory: ' + dispatch);
       dispatchDirs.push(dispatch);
+      if (collectAllEvidence) {
+        for (const item of fs.readdirSync(realDispatch, { withFileTypes: true })) {
+          if (!ATTEMPT_DIR_RE.test(item.name) || (!item.isDirectory() && !item.isSymbolicLink())) continue;
+          const file = path.join(realDispatch, item.name, 'pins.json');
+          if (livePinsSet.has(file)) continue;
+          let ev;
+          try { ev = readJson(file)?.evidenceRoot; } catch { continue; }
+          if (typeof ev === 'string' && path.isAbsolute(ev) && !ev.includes('\0') && !evidence.has(ev) && pathCache.exists(ev)) {
+            evidence.add(ev);
+          }
+        }
+      }
     }
   }
   return { grants, registries, dispatchDirs, pinsFiles, evidence, attemptRecords };
@@ -374,7 +388,7 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
     for (const dir of candidates) {
       if (!catalogs.some(prior => cache.samePhysicalPath(prior, dir))) catalogs.push(dir);
     }
-    const collected = collectCatalogGrants(catalogs, [], { home, env, platform, cache });
+    const collected = collectCatalogGrants(catalogs, [], { home, env, platform, cache, collectAllEvidence: false });
     const grants = [...new Set(collected.grants)];
     const grantIndex = createGrantIndex(grants, { platform, cache });
     grantIndex.validateTarget(file, 'product catalogs');
@@ -395,8 +409,9 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
   });
 }
 
-// Called on the host. Reads active workers.json entries and their live pins.json
-// across every product catalog registered by pack-install.
+// Called on the host. Collects write grants from active workers.json entries
+// and their live pins.json across every product catalog registered by pack-install,
+// while protecting existing evidenceRoot directories from other dispatch/*/pins.json.
 export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], transport, home = os.homedir(), env = process.env, platform = process.platform } = {}) {
   const cache = createPathCache(platform);
   const grantOpts = { home, env, platform, cache };

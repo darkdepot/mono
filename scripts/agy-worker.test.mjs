@@ -1500,8 +1500,8 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
   const registryFile = path.join(root, "workers.json");
   const poisonFile = path.join(root, "dispatch", "POISON-1-a1", "pins.json");
 
-  // Seed retired attempts (not in workers.json) to prove workerGrants skips them completely,
-  // plus one live peer attempt in workers.json to prove live pins are read once outside the lock and NEVER under it.
+  // Seed retired attempts (not in workers.json) and one live peer attempt in workers.json
+  // to prove workerGrants runs once outside the per-attempt lock and NEVER re-runs under it.
   const retiredPins = new Set();
   for (let i = 1; i <= 5; i++) {
     const file = path.join(root, "dispatch", `OLD-${i}-a1`, "pins.json");
@@ -1533,11 +1533,11 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
 
   let liveReadsOutsideLock = 0;
   let liveReadsUnderLock = 0;
-  let retiredReads = 0;
+  let retiredReadsUnderLock = 0;
   const origReadFileSync = fs.readFileSync;
   fs.readFileSync = function wrappedReadFileSync(file, ...rest) {
     if (typeof file === "string") {
-      if (retiredPins.has(file)) retiredReads++;
+      if (retiredPins.has(file) && fs.existsSync(attemptLock)) retiredReadsUnderLock++;
       if (file === realLivePeerFile) {
         if (fs.existsSync(attemptLock)) liveReadsUnderLock++;
         else liveReadsOutsideLock++;
@@ -1583,12 +1583,12 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
   );
   assert.equal(JSON.parse(fs.readFileSync(registryFile, "utf8"))["AGY-14"], undefined);
 
-  // 3. Clean spawn succeeds with ZERO live-pin reads under per-attempt lock and ZERO retired-pin reads ever —
-  // even when lock creation and beforeStart mutate directory mtimes.
+  // 3. Clean spawn succeeds with ZERO pin reads under per-attempt lock —
+  // even when lock creation and beforeStart mutate attempt-dir/evidence mtimes.
   dropPoison();
   liveReadsOutsideLock = 0;
   liveReadsUnderLock = 0;
-  retiredReads = 0;
+  retiredReadsUnderLock = 0;
   const spawned = await spawnWorker(request, {
     beforeStart() {
       assert.equal(fs.existsSync(attemptLock), true, "beforeStart must run under per-attempt lock");
@@ -1599,7 +1599,7 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
   });
   assert.equal(liveReadsOutsideLock, 1, "spawnWorker must read live peer pins once before per-attempt lock");
   assert.equal(liveReadsUnderLock, 0, "spawnWorker must NOT re-run workerGrants under per-attempt lock when local grants did not drift");
-  assert.equal(retiredReads, 0, "spawnWorker must never read retired dispatch/*/pins.json");
+  assert.equal(retiredReadsUnderLock, 0, "spawnWorker must not re-read retired pins under per-attempt lock");
   assert.equal(await waitForExit(spawned.pid), true);
   const resumeFile = path.join(scratch, "resume-14.md");
   write(resumeFile, "Continue.\n");
@@ -1620,14 +1620,14 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
   fs.rmSync(attemptLock, { force: true });
   dropPoison();
 
-  // 5. Clean resume succeeds with ZERO live-pin reads under per-attempt lock and ZERO retired-pin reads.
+  // 5. Clean resume succeeds with ZERO pin reads under per-attempt lock.
   liveReadsOutsideLock = 0;
   liveReadsUnderLock = 0;
-  retiredReads = 0;
+  retiredReadsUnderLock = 0;
   const resumed = await resumeWorker({ root, issue: "AGY-14", resumeFile });
   assert.equal(liveReadsOutsideLock, 1, "resumeWorker must read live peer pins once before per-attempt lock");
   assert.equal(liveReadsUnderLock, 0, "resumeWorker must NOT re-run workerGrants under per-attempt lock when local grants did not drift");
-  assert.equal(retiredReads, 0, "resumeWorker must never read retired dispatch/*/pins.json");
+  assert.equal(retiredReadsUnderLock, 0, "resumeWorker must not re-read retired pins under per-attempt lock");
   assert.equal(await waitForExit(resumed.pid), true);
 });
 

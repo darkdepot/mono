@@ -22,6 +22,7 @@ import {
   decisionScratch,
   evidenceStorage,
   implicitWorkerGrants,
+  localGrantStamp,
   outsideUserTemp,
   productCatalogsFile,
   protectedInput,
@@ -711,7 +712,7 @@ test('createGrantIndex and validateEvidenceGrants match pairwise pathsOverlap an
   );
 });
 
-test('MONO-1127: workerGrants and recordProductCatalog skip 2000 retired pins.json and enforce all verdicts on live attempts', t => {
+test('MONO-1127: workerGrants skips grants from 2000 retired pins.json while protecting existing evidenceRoot and enforcing all verdicts on live attempts', t => {
   const dir = makeScratch(t, 'mono-2k-');
   const home = path.join(dir, 'home');
   const catalog = path.join(dir, 'catalog');
@@ -794,7 +795,6 @@ test('MONO-1127: workerGrants and recordProductCatalog skip 2000 retired pins.js
   const tWgStart = performance.now();
   const grants = workerGrants(products[0], { home, env, platform: 'darwin' });
   const wgMs = performance.now() - tWgStart;
-  assert.equal(retiredReads, 0, 'workerGrants must not read retired dispatch/*/pins.json');
   assert.ok(wgMs < 2000, `workerGrants with 2000 retired pins took ${wgMs.toFixed(1)}ms`);
 
   // Live grants and implicit grants are preserved; retired worktrees are not included.
@@ -850,7 +850,104 @@ test('MONO-1127: workerGrants and recordProductCatalog skip 2000 retired pins.js
     /product catalogs must be outside/,
   );
 
-  // Clean again once poisons are restored, still zero retired reads.
+  // Clean again once poisons are restored.
   assert.equal(workerGrants(products[0], { home, env, platform: 'darwin' }).length, grants.length);
-  assert.equal(retiredReads, 0);
+});
+
+test('MONO-1127: retired attempt after retire --mode retry still protects existing evidenceRoot across products', t => {
+  const dir = makeScratch(t, 'mono-retire-ev-');
+  const home = path.join(dir, 'home');
+  const catalogA = path.join(dir, 'catalog-a');
+  const catalogB = path.join(dir, 'catalog-b');
+  const prodA = path.join(catalogA, 'prod-a');
+  const prodB = path.join(catalogB, 'prod-b');
+  const evParent = path.join(dir, 'evidence-parent');
+  const evA = path.join(evParent, 'prod-a');
+  const wtA = path.join(dir, 'wt-a');
+  for (const d of [home, prodA, prodB, path.join(prodA, 'reports'), path.join(evA, 'history'), wtA]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.writeFileSync(path.join(evA, 'history', 'receipt.json'), '{"ok":true}\n');
+  recordProductCatalog(catalogA, { home, env: {} });
+  recordProductCatalog(catalogB, { home, env: {} });
+
+  const pinsFile = path.join(prodA, 'dispatch', 'A-1-a1', 'pins.json');
+  atomicJson(pinsFile, {
+    worktree: wtA,
+    evidenceRoot: evA,
+    workerWritableRoots: [path.join(prodA, 'reports'), wtA],
+    modelRoutes: { workerTransport: 'codex-cli' },
+  });
+  atomicJson(path.join(prodA, 'workers.json'), {
+    'A-1': {
+      issue: 'A-1',
+      attempt: 1,
+      stage: 'mono-deliver',
+      transport: 'codex-cli',
+      worktree: wtA,
+      evidenceRoot: evA,
+      workerWritableRoots: [path.join(prodA, 'reports'), wtA],
+      pins: { file: pinsFile, digest: 'fixture' },
+    },
+  });
+
+  const retired = spawnSync(
+    process.execPath,
+    [path.resolve('scripts/orchestrator/retire.mjs'), '--root', prodA, '--issue', 'A-1', '--attempt', '1', '--mode', 'retry'],
+    { encoding: 'utf8', env: { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '0' }, timeout: 15000 },
+  );
+  assert.equal(retired.status, 0, retired.stdout + retired.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(prodA, 'workers.json'), 'utf8'))['A-1'], undefined);
+  assert.equal(fs.existsSync(pinsFile), true);
+
+  // Even after removing the retired worktree, another product cannot get write access to evA's parent.
+  fs.rmSync(wtA, { recursive: true, force: true });
+  assert.throws(
+    () => workerGrants(prodB, { home, env: {}, proposed: [evParent], transport: 'codex-cli', platform: 'darwin' }),
+    /evidenceRoot must be outside/,
+  );
+  // Retired attempt's grants stay excluded from active grants.
+  assert.equal(workerGrants(prodB, { home, env: {}, platform: 'darwin' }).includes(wtA), false);
+
+  // Once evidenceRoot itself is removed from disk, nothing remains to protect.
+  fs.rmSync(evA, { recursive: true, force: true });
+  assert.doesNotThrow(
+    () => workerGrants(prodB, { home, env: {}, proposed: [evParent], transport: 'codex-cli', platform: 'darwin' }),
+  );
+});
+
+test('MONO-1127: unregistered pins.json before workers.json registration still protects existing evidenceRoot', t => {
+  const dir = makeScratch(t, 'mono-prereg-ev-');
+  const home = path.join(dir, 'home');
+  const catalogA = path.join(dir, 'catalog-a');
+  const catalogB = path.join(dir, 'catalog-b');
+  const prodA = path.join(catalogA, 'prod-a');
+  const prodB = path.join(catalogB, 'prod-b');
+  const evParent = path.join(dir, 'evidence-parent');
+  const evPre = path.join(evParent, 'prod-a-pre');
+  const wtPre = path.join(dir, 'wt-pre');
+  for (const d of [home, prodA, prodB, path.join(prodA, 'dispatch'), evPre, wtPre]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  recordProductCatalog(catalogA, { home, env: {} });
+  recordProductCatalog(catalogB, { home, env: {} });
+
+  const stampBefore = localGrantStamp(prodA, { home });
+  // Simulate the dispatch -> register window: pins.json and evidenceRoot exist, workers.json does not.
+  atomicJson(path.join(prodA, 'dispatch', 'PRE-1-a1', 'pins.json'), {
+    worktree: wtPre,
+    evidenceRoot: evPre,
+    workerWritableRoots: [path.join(prodA, 'reports'), wtPre],
+    modelRoutes: { workerTransport: 'codex-cli' },
+  });
+  assert.equal(fs.existsSync(path.join(prodA, 'workers.json')), false);
+
+  assert.throws(
+    () => workerGrants(prodB, { home, env: {}, proposed: [evParent], transport: 'codex-cli', platform: 'darwin' }),
+    /evidenceRoot must be outside/,
+  );
+  // Creating a pre-registration attempt dir under dispatch/ also invalidates localGrantStamp.
+  assert.notEqual(localGrantStamp(prodA, { home }), stampBefore);
+  // Unregistered pins still do not leak their worktree into active grants.
+  assert.equal(workerGrants(prodB, { home, env: {}, platform: 'darwin' }).includes(wtPre), false);
 });
