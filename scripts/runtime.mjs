@@ -399,38 +399,42 @@ function processCommandEnvironment() {
   delete env.LC_ALL;
   return env;
 }
-let cachedSelfProcessGroup = null;
-let cachedSelfProcStart = null; // { tz, value }
-let cachedSelfProcStartEpoch = null;
+let cachedSelfProcessGroup = null; // { path, value }
+let cachedSelfProcStart = null; // { path, tz, value }
+let cachedSelfProcStartEpoch = null; // { path, value }
 let cachedBootUuid = null;
 let cachedBootEpochMs = null;
 
 export function processGroupOf(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  if (pid === process.pid && cachedSelfProcessGroup !== null) return cachedSelfProcessGroup;
+  const pathEnv = process.env.PATH ?? "";
+  if (pid === process.pid && cachedSelfProcessGroup !== null && cachedSelfProcessGroup.path === pathEnv) {
+    return cachedSelfProcessGroup.value;
+  }
   try {
     const out = execFileSync("ps", ["-p", String(pid), "-o", "pgid="], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     if (/^\d+$/.test(out)) {
       const group = Number(out);
-      if (pid === process.pid) cachedSelfProcessGroup = group;
+      if (pid === process.pid) cachedSelfProcessGroup = { path: pathEnv, value: group };
       return group;
     }
   } catch {}
   try {
     const group = processTable({ commands: false, epochs: false }).find(row => row.pid === pid)?.group ?? null;
-    if (pid === process.pid && group !== null) cachedSelfProcessGroup = group;
+    if (pid === process.pid && group !== null) cachedSelfProcessGroup = { path: pathEnv, value: group };
     return group;
   } catch { return null; }
 }
 export function processStart(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  const pathEnv = process.env.PATH ?? "";
   const tz = process.env.TZ ?? "";
-  if (pid === process.pid && cachedSelfProcStart !== null && cachedSelfProcStart.tz === tz) {
+  if (pid === process.pid && cachedSelfProcStart !== null && cachedSelfProcStart.path === pathEnv && cachedSelfProcStart.tz === tz) {
     return cachedSelfProcStart.value;
   }
   try {
     const value = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim() || null;
-    if (pid === process.pid && value !== null) cachedSelfProcStart = { tz, value };
+    if (pid === process.pid && value !== null) cachedSelfProcStart = { path: pathEnv, tz, value };
     return value;
   } catch { return null; }
 }
@@ -450,18 +454,27 @@ export function readStartEpoch(pid, run) {
   }));
 }
 export function processStartEpoch(pid) {
-  if (pid === process.pid && cachedSelfProcStartEpoch !== null) return cachedSelfProcStartEpoch;
+  const pathEnv = process.env.PATH ?? "";
+  if (pid === process.pid && cachedSelfProcStartEpoch !== null && cachedSelfProcStartEpoch.path === pathEnv) {
+    return cachedSelfProcStartEpoch.value;
+  }
   try {
     const epoch = readStartEpoch(pid, execFileSync);
-    if (pid === process.pid && Number.isFinite(epoch)) cachedSelfProcStartEpoch = epoch;
+    if (pid === process.pid && Number.isFinite(epoch)) cachedSelfProcStartEpoch = { path: pathEnv, value: epoch };
     return epoch;
   } catch { return null; }
 }
 // Lightweight single-PID probe (`ps -p <pid>`) avoiding full processTable() and python3 sysctl scans.
-// Returns null when the PID does not exist; throws when ps itself is unavailable or returns an unexpected format.
+// Returns null when the PID does not exist; falls back to command-less processTable() if ps returns
+// a non-6-column test-stub format; throws when ps itself is unavailable.
 export function processInfo(pid, { epoch = false } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-  const result = spawnSync("ps", ["-p", String(pid), "-o", "pid=,ppid=,pgid=,stat=,uid=,lstart="], {
+  // Pass separate -o flags so both macOS BSD ps and Linux procps-ng suppress headers and emit all
+  // six columns cleanly (procps-ng treats commas after `=` inside a single -o as custom header text).
+  const result = spawnSync("ps", [
+    "-p", String(pid),
+    "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "uid=", "-o", "lstart=",
+  ], {
     encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   });
   if (result.error) throw result.error;
@@ -474,9 +487,7 @@ export function processInfo(pid, { epoch = false } = {}) {
   }
   const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
   if (!match) {
-    const err = new Error("process tree unavailable");
-    err.code = "EFORMAT";
-    throw err;
+    return processTable({ commands: false, epochs: epoch }).find(row => row.pid === pid) ?? null;
   }
   const rowPid = Number(match[1]);
   return {
