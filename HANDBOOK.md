@@ -1088,7 +1088,7 @@ scope/behavior or non-goals, mismatched Acceptance IDs and forbidden route-recor
 fields; `stale marker` covers a stale body; `invalid config` a malformed lane (a
 non-object lane or an empty `ownerPrincipal`; `enabled` is ignored). Installation: [install](references/install.md).
 
-Use `mono:handoff` for [Project-first repair](references/repair-machine.md#classification-table): classify the exact proposed change, obtain report-only review, apply the class-specific worker, snapshot, approval and lifecycle effects, then check readiness. Risk growth or ambiguity raises the class. `mono:review` never repairs or mutates. Accepted pre-ship drift belongs to `mono:ship`.
+Use `mono:handoff` for [Project-first repair](references/repair-machine.md#таблица-классификации): classify the exact proposed change, obtain report-only review, apply the class-specific worker, snapshot, approval and lifecycle effects, then check readiness. Risk growth or ambiguity raises the class. `mono:review` never repairs or mutates. Accepted pre-ship drift belongs to `mono:ship`.
 
 ## Gates
 
