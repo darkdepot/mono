@@ -111,7 +111,7 @@ function fixture(t, commandScript = script) {
   registerFixtureCatalog(scratch, { t });
   const root = path.join(scratch, "root"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin");
   for (const dir of [root, repo, bin]) fs.mkdirSync(dir);
-  const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, DRAIN_MOCK: path.join(scratch, "github.json"),
+  const env = { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "0", PATH: bin + path.delimiter + process.env.PATH, DRAIN_MOCK: path.join(scratch, "github.json"),
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   // macOS worker sandbox denies ps. Substitute that OS boundary while real
   // process.kill, file locks, Git repositories and report confirmation run.

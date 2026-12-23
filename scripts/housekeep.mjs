@@ -2261,7 +2261,11 @@ export function spawnHousekeepBackground({
   reason = "auto",
   scriptPath = SELF_PATH,
   spawnFn = spawn,
+  env = process.env,
 } = {}) {
+  if (env?.MONO_HOUSEKEEP_BACKGROUND === "0") {
+    return { spawned: false, reason: "disabled" };
+  }
   let logFile = null;
   try {
     let resolvedState = stateRoot ? path.resolve(stateRoot) : null;
@@ -2294,7 +2298,7 @@ export function spawnHousekeepBackground({
       const child = spawnFn(process.execPath, cliArgs, {
         detached: true,
         stdio: ["ignore", logFd, logFd],
-        env: { ...process.env, MONO_HOUSEKEEP_REASON: reason },
+        env: { ...env, MONO_HOUSEKEEP_REASON: reason },
       });
       // Always attach an error listener so async spawn failures (EAGAIN/EMFILE/ENOENT) only log and never crash caller.
       if (child && typeof child.on === "function") {
