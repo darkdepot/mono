@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { agentRoute, prepareAgentLaunch, prepareCodexQa, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import { helperTiming } from './timing.mjs';
-import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
+import { atomicJson, digest, ensureNoIndexMarker, findMonoStateRoot, mkdtempNoIndex, processTable, readJson } from './runtime.mjs';
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { qaEarlyStart, validateQaConfig } from './qa-recipe.mjs';
 import { QA_HEAD, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission, withGptQaPublication } from './qa-publication.mjs';
@@ -291,7 +291,7 @@ export async function publishGptQa(identity) {
   try {
     assertDirectLaunchAllowed({ packRoot });
     return await withGptQaPublication(identity, async (turn, lockFd) => {
-      const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-publish-'));
+      const temp = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-publish-');
       try {
         let executionError;
         try { await runCodexQaPublication(turn, temp, lockFd); }
@@ -310,7 +310,9 @@ export async function launchGptQa(identity, options, budget) {
   const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex' };
   const route = await prepareAgentLaunch(launchOptions, {}, budget);
   const repo = fs.realpathSync(options.repo);
-  const workspace = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-'));
+  const workspace = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-');
+  const stateRoot = findMonoStateRoot(identity?.root);
+  if (stateRoot) ensureNoIndexMarker(stateRoot);
   const started = Date.now();
   let deadline = started + 120 * 60 * 1000;
   const timeLeft = (now = Date.now()) => {

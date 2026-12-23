@@ -432,12 +432,56 @@ export function processStartEpoch(pid) {
   try { return readStartEpoch(pid, execFileSync); }
   catch { return null; }
 }
+export const NOINDEX_MARKER = ".metadata_never_index";
+export function findMonoStateRoot(targetPath) {
+  if (typeof targetPath !== "string" || !targetPath) return null;
+  let current = path.resolve(targetPath);
+  while (true) {
+    if (path.basename(current) === ".mono-agent-workflow") return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+// Non-blocking: drops an empty .metadata_never_index file in Mono's own state folder so
+// macOS Spotlight skips it without running mdutil or changing any macOS setting.
+export function ensureNoIndexMarker(dir) {
+  if (typeof dir !== "string" || !dir) return false;
+  try {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) return false;
+    const marker = path.join(dir, NOINDEX_MARKER);
+    const existing = fs.lstatSync(marker, { throwIfNoEntry: false });
+    if (existing) return existing.isFile();
+    const fd = fs.openSync(marker, "wx", 0o644);
+    fs.closeSync(fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+// Like #764 test fixtures: Spotlight skips any folder named *.noindex and everything inside it.
+export function mkdtempNoIndex(parent, prefix) {
+  const unique = fs.mkdtempSync(path.join(parent, prefix));
+  const noindex = `${unique}.noindex`;
+  try {
+    fs.renameSync(unique, noindex);
+    return noindex;
+  } catch {
+    return unique;
+  }
+}
 export function durableDirectory(dir) {
-  if (fs.existsSync(dir)) return;
+  if (fs.existsSync(dir)) {
+    const stateRoot = findMonoStateRoot(dir);
+    if (stateRoot) ensureNoIndexMarker(stateRoot);
+    return;
+  }
   const parent = path.dirname(dir);
   durableDirectory(parent);
   try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
   syncDir(parent);
+  if (path.basename(dir) === ".mono-agent-workflow") ensureNoIndexMarker(dir);
 }
 export function syncDir(dir) {
   const fd = fs.openSync(dir, "r");

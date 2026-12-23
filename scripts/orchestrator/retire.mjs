@@ -13,6 +13,7 @@ import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
+import { spawnHousekeepBackground } from "../housekeep.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
@@ -568,15 +569,21 @@ export async function retire(options, runtimeOptions = {}) {
     owner = checkWorkbenchState(options, 'retire', undefined, budget);
   }
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
-  return underLocks(root, async () => {
+  let didRetire = false;
+  const result = await underLocks(root, async () => {
     const entry = readRegistrySafe(root)[issue];
     const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
     if (owner) checkRetirement(owner, options, files, entry, plan);
     // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
-    if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt), runtimeOptions);
+    if (fs.existsSync(files.receipt)) {
+      const alreadyDone = entry?.attempt !== attempt && Boolean(plan?.completedAt);
+      didRetire = !alreadyDone;
+      return finalize(options, readJson(files.receipt), runtimeOptions);
+    }
     if (plan && !plan.completedAt) {
       if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
       if (!owner) checkStandaloneWorktree(plan.entry);
+      didRetire = true;
       return finish(options, plan, runtimeOptions); // The mode was checked before the plan; it is not checked again.
     }
     if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
@@ -601,8 +608,13 @@ export async function retire(options, runtimeOptions = {}) {
     const { moves, left } = composeMoves(root, issue, attempt, currentEntry);
     const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry: currentEntry, stopped, moves, left, createdAt: new Date().toISOString() };
     atomicJson(files.plan, next);
+    didRetire = true;
     return finish(options, next, runtimeOptions);
   });
+  if (didRetire && runtimeOptions.housekeep !== false) {
+    try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
+  }
+  return result;
 }
 
 const self = fileURLToPath(import.meta.url);

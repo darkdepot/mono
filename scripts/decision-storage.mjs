@@ -6,6 +6,9 @@ import {
   canonical,
   createGrantIndex,
   createPathCache,
+  ensureNoIndexMarker,
+  findMonoStateRoot,
+  mkdtempNoIndex,
   readJson,
   resolvedLocation,
   validateEvidenceGrants,
@@ -462,6 +465,12 @@ export function decisionScratch(prefix, grants = [], options = {}) {
   const parent = prefix === 'mono-review-tree-' ? trees : service;
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (fs.realpathSync(parent) !== parent) throw new Error(`Mono decision directory changed: ${parent}`);
+  const stateRoot = findMonoStateRoot(parent);
+  if (stateRoot) ensureNoIndexMarker(stateRoot);
+  if (prefix === 'mono-review-tree-') {
+    ensureNoIndexMarker(parent);
+    return mkdtempNoIndex(parent, prefix);
+  }
   return fs.mkdtempSync(path.join(parent, prefix));
 }
 

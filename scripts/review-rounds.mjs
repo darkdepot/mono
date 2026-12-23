@@ -6,7 +6,7 @@ import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { atomicJson, baseModelConfig, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, baseModelConfig, canonical, digest, ensureNoIndexMarker, findMonoStateRoot, readJson, lockTreeDead, syncDir, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
@@ -2059,8 +2059,10 @@ export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contra
     },
     codexHome(role) {
       ensureDir();
+      const stateRoot = findMonoStateRoot(evidenceRoot);
+      if (stateRoot) ensureNoIndexMarker(stateRoot);
       const safeRole = String(role || "reviewer").replace(/[^A-Za-z0-9_.-]/g, "_");
-      const home = path.join(directory, `codex-home-${safeRole}`);
+      const home = path.join(directory, `codex-home-${safeRole}.noindex`);
       const st = lstat(home);
       if (st && (!st.isDirectory() || st.isSymbolicLink())) fs.rmSync(home, { recursive: true, force: true });
       fs.mkdirSync(home, { recursive: true, mode: 0o700 });
