@@ -125,7 +125,7 @@ completion. Stop on verification error, preserve the assignment and follow recov
 For U12 local Handoff rights verification in test sessions (any Claude ID present
 in U27 sources, including `publication.testIds` and completion receipts), `before --role handoff`
 always returns the local `handoff-check` role guarded by a separate non-background `PreToolUse` delivery-ban hook on `^mcp__`
-(`onFailure: "block"`). All Workbench roles inherit the host's tools without Mono `tools`/`disallowedTools` lists. The parent, `handoff-check`, and `handoff-linear-scout` read only the
+(`onFailure: "block"`). All Workbench roles inherit the host's tools without Mono `tools`/`disallowedTools` lists. The parent, `handoff-check`, and `mono:linear-scout` read only the
 assigned project; `handoff-check` writes its proposed `mcp__linear__PostComment` JSON to a local
 file, and `after` evaluates that description through the real `inspect`/`replay` path using the
 checked bundle's work Handoff rights (`разрешило бы`, `отказ`, or `недоказательство` on early
@@ -151,9 +151,10 @@ write or handback. Do not combine parents.
 Use a checked team for labels. Stop on any unconfirmed parent.
 
 Before **each** stage delegation or continuation, run the role command
-above with the actual stage id (Design uses only the selected
-`design-paper`, `design-wonder` or `design-figma`). Use the returned
-`name`, `definition`, `started` and `helpers`. Also run the ordinary launch check.
+above with the actual stage id (`design` uses one role; pass the selected
+tool — Paper, Wonder or Figma — in the task prompt). Use the returned
+`name`, `definition`, `started` and `helpers` (stages use plugin scouts
+`mono:linear-scout`, `mono:code-scout`, `mono:web-scout`). Also run the ordinary launch check.
 
 ```sh
 node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "$stage_role" \
@@ -184,7 +185,7 @@ then runs the delegated check for its assigned scout, for example for code
 ```sh
 node "$pack/scripts/agent-launch.mjs" check --host claude-code --role scout --kind code \
   --delegated --session "$session" --caller "$stage_agent_id" --config "$config" \
-  --name "$scout_name" --definition "$scout_definition" --session-started "$started"
+  --name "$scout_name" --session-started "$started"
 ```
 
 Wait for the scout's final reply and check `after` before using it. Wait

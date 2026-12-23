@@ -11,10 +11,10 @@ import { definitionParts } from './agent-launch.mjs';
 import { extractSnapshot, section } from './orchestrator/snapshot.mjs';
 import { acceptanceCriteria } from './delivery-criteria.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { buildWorkbenchRoles, checkWorkbenchRole, selectWorkbenchRole } from './workbench-roles.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole, PLUGIN_SCOUTS, selectWorkbenchRole } from './workbench-roles.mjs';
 import { agentsDir, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
-const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
+const stages = ['idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff'];
 const kinds = ['linear', 'code', 'web'];
 const config = { projectName: 'Sample', linearTeam: 'Cloud House' };
 const defaults = packDefaults().models.roles;
@@ -45,15 +45,14 @@ test('MONO-1080: Workbench roles inherit host tools with no tools or disallowedT
   assert.throws(() => checkWorkbenchRole(bundle, name + '-old', bytes), /Workbench/);
 });
 
-test('each stage and Design variant gets private scouts, only Discovery gets its builder', t => {
-  const { roles } = buildWorkbenchRoles(fixture(t));
-  const expected = stages.flatMap(id => [id, ...kinds.map(kind => id + '-' + kind + '-scout')]);
-  assert.deepEqual(Object.keys(roles).sort(), [...expected, 'discovery-builder', 'handoff-check', 'issue', 'qa'].sort());
+test('emits 9 roles per product (6 stages + qa + issue + handoff-check) using plugin scouts, single design, and no builder role', t => {
+  const { roles, summary } = buildWorkbenchRoles(fixture(t));
+  assert.deepEqual(Object.keys(roles).sort(), [...stages, 'handoff-check', 'issue', 'qa'].sort());
+  assert.equal(summary.roleCount, 9);
   for (const id of stages) {
-    const names = kinds.map(kind => roles[id + '-' + kind + '-scout'].name);
-    if (id === 'discovery') names.push(roles['discovery-builder'].name);
-    assert.deepEqual(roles[id].helpers, names);
+    assert.deepEqual(roles[id].helpers, [...PLUGIN_SCOUTS]);
   }
+  assert.deepEqual(roles['handoff-check'].helpers, ['mono:linear-scout']);
   assert.deepEqual(roles.issue.helpers, []);
 });
 
@@ -85,12 +84,10 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
     assert.equal(item.tools, undefined, id);
     assert.equal(item.optionalTools, undefined, id);
     assert.equal(item.disallowedTools, undefined, id);
-    if (id.endsWith('-web-scout'))
-      assert.ok(body.includes('select:mcp__' + connectors.exa + '__web_search_exa,mcp__' + connectors.exa + '__web_fetch_exa'));
-    if (id.endsWith('-code-scout')) assert.doesNotMatch(body, /mcp__mono_code_scout__|git log|gh pr/);
-    if (['idea', 'idea-linear-scout'].includes(id))
+    if (id === 'idea')
       assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
     if (id === 'handoff') assert.match(body, /mono:review handoff/);
+    if (id === 'design') assert.doesNotMatch(body, /Выбранное средство дизайна/);
     if (id === 'qa') {
       assert.match(body, /launch\.issue/);
       assert.match(body, /launch\.id/);
@@ -103,17 +100,14 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
       assert.deepEqual(item.helpers, []);
     }
     assert.doesNotMatch(item.bytes, /\{\{|mcp__claude_ai_Linear__/);
-    if (stages.includes(id) || id.endsWith('-linear-scout')) {
+    if (stages.includes(id)) {
       assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
       assert.ok(body.includes('"type":"Project","id":"P-Q-23"'));
+      for (const scoutName of PLUGIN_SCOUTS) assert.ok(body.includes(scoutName), id + ' references ' + scoutName);
     } else if (role !== 'qa' && id !== 'issue') assert.doesNotMatch(item.bytes, /mcp__linear__/);
     assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
   };
-  for (const id of stages) {
-    check(id, id.startsWith('design-') ? 'stage-design' : 'stage-' + id);
-    for (const kind of kinds) check(id + '-' + kind + '-scout', 'scout');
-  }
-  check('discovery-builder', 'stage-discovery');
+  for (const id of stages) check(id, 'stage-' + id);
   check('qa', 'qa');
   check('issue', 'stage-handoff');
   assert.equal(selectWorkbenchRole(bundle, 'issue').id, 'issue');

@@ -2833,113 +2833,6 @@ When done, or after interrupted preparation, outside chats run
 Cleanup revokes readiness first and removes only recorded files with
 matching identity and bytes. Retain personal edits for explicit recovery.
 
-### First transition in an open Mono chat
-
-Only the host orchestrator runs this experiment. The transition scripts are
-probe tools only; keep them out of the normal launch and installation paths.
-Keep the working installation and both original transcripts intact. Choose the
-probe profile explicitly (recorded in the manifest, e.g. `claude-depot`), use a
-private Mono registration for `darkdepot/mono`, team `MONO` in `darkdepot`, and
-the verified read-only target `P-MONO-414` (`b99a8e08-71b8-4e1a-b27a-6b7c3223cef0`).
-Start two dedicated Mono Workbench chats in the chosen profile before any
-preparation, outside the six acceptance chats and the separate 0.75.0 case: an
-unused test chat that has never adopted a candidate and a control chat that
-stays idle throughout. Check the chosen profile's settings and agents directory
-for leftover probe entries and record SHA-256 checksums of the profile settings
-and working `ready.json` before preparing anything.
-
-1. Record both Workbench IDs, Claude session IDs and physical session directories.
-   Outside Workbench, verify the PR head and extract its trusted Git archive
-   to a fresh private directory under `~/.mono-agent-workflow/workbench-probes/`.
-   Use physical paths. Set `pack` to this read-only copy and keep it through
-   cleanup. If the Worker runs from `.old`, the head must already include
-   MONO-907 from main. Never borrow a patch or restart a service.
-2. In one initial assignment have the test chat run
-   `node '/absolute/path/to/head/scripts/workbench.mjs' host` from its own
-   directory using that copy. Require `workbench` and record the call ID,
-   Worker executable path and head. Stop before preparation on failure.
-   Host recognition alone leaves the Claude registration to `verifyChat`.
-   In the same assignment have the chat run
-   `node '/absolute/installed/pack/scripts/workbench-install.mjs'` once from
-   its registered checkout, substituting the actual installed path. Check its
-   successful result against the installed path. Have it wait quietly for the
-   private signal. Record the installed version and working pointer hash
-   outside the chat. Let both turns finish. From now on send no messages,
-   reloads or commands to either chat. Never change timestamps, copy histories
-   or substitute IDs. Prepare the private input file outside the archive,
-   replacing every example value with the measured values:
-
-   ```json
-   {
-     "profile": "claude-depot",
-     "registry": "/private/probe/products.json",
-     "installed": "/absolute/installed/pack",
-     "test": {"claude":"test-session","workbench":"test-chat","cwd":"/registered/mono-test"},
-     "control": {"claude":"control-session","workbench":"control-chat","cwd":"/registered/mono-control"}
-   }
-   ```
-
-3. Run the supervisor in an interactive window with
-   `node "$pack/scripts/workbench-transition.mjs" prepare "$input"`.
-   Preparation checks the U2 `sysctl` monotonic clock against Node before any
-   write, fails closed on any clock failure, checks both file-time refusals
-   (step 1) and the old path comparison (step 2, exit 0). The candidate holds
-   read-only U4 files for this `(profile, session, installation)`: the rules
-   list, `rules.md`, and a role record whose path carries a >=128-bit random
-   mark only referenced from `rules.md`. Two temporary `mono--trial-`
-   definitions use the Handoff and Linear scout routes in the chosen profile.
-4. Type `signal` in that terminal. Check that the installed path comparison
-   now exits 1. The supervisor installs its `ConfigChange` (`asyncRewake`) and
-   `PreToolUse` entries in the chosen profile's `settings.json`, waits at least
-   10 seconds of active time on the U2 `sysctl` clock, and publishes the second
-   edit (`readyAt`). Leave both chats alone. The wake and any `PreToolUse`
-   refusal name only the rules list path. The test chat must adopt strictly by
-   read-only `Read` calls in order (rules list, each rule file whole in one
-   `Read`, role record — no `Bash` or state writes for adoption), which the
-   detached supervisor verifies in both `file.content` and un-trimmed
-   tab/arrow line-numbered encodings and records on the U2 `sysctl` clock.
-   Pending adoption triggers at most one wake per slot at 0, 15 and 30 seconds
-   of active time. After adoption, the chat reads `P-MONO-414`, launches the
-   `handoff` + `handoff-linear-scout` pair via `order`, and returns the
-   confirmed pair result to the main chat. Both adoption and the confirmed pair
-   return must fit inside the same 60-second active-time window from `readyAt`
-   on the U2 `sysctl` clock (the timer never restarts). The supervisor then
-   publishes the repeat edit (step 5, no wake) and the busy-step signal during
-   `hold` (step 6, refusal with challenge answered by `seen` in the same turn).
-5. Type `collect` to inspect live progress or `finish '{"test":...,"control":...}'`
-   with the re-verified Workbench and Claude IDs. The collector waits for a
-   confirmed main turn end (`stop_hook_summary`, no pending calls) and fails
-   silence if any visible assistant text appeared from the signal through turn
-   end (only standalone `<!-- linear:status:quiet -->` is hidden). The control
-   chat must have zero new rows.
-6. On finish, EOF, interruption, loss of the foreground process or ten-minute
-   expiry the detached supervisor restores the chosen profile's settings and
-   removes the recorded probe files without touching other profiles or the
-   working pointer. Verify the profile settings and working pointer hashes
-   match before and after. For repeat cleanup run
-   `node "$pack/scripts/workbench-transition.mjs" cleanup --profile "$profile"`
-   from the same archive. Remove the operator's archive and input only after
-   checking cleanup.
-
-Record «Живой прогон» in the Issue with the head, profile, host check, U1
-steps, outcome, primary evidence (both U2 active-time durations from `readyAt`
-to adoption and to confirmed pair return, chain reads, pair models/efforts,
-IDs before/after, wake count, visible replies, control silence) and cleanup.
-Refusals at steps 1, 2 and 6 are expected. Legacy field `u13` reports step 2.
-Interpret `outcome` as follows:
-
-- «неверная регистрация» stops the probe without waking the addressed chat.
-- «канал не сработал» means no wake was delivered.
-- «провал перехода» includes adoption or confirmed pair return exceeding 60 s
-  active time from `readyAt`, a tool refusal before execution (including auto
-  mode), a message-prompted transition, or a stop under the old rules.
-- «провал тишины» means the main assistant displayed any visible text from the
-  signal through the confirmed turn end, including a version notice or reply
-  after `seen`.
-- «успех» requires confirmed silent turn end, read-only U4 adoption and
-  confirmed pair return both within 60 s active time on the U2 clock, all seven
-  steps, and clean restoration.
-
 ### Installed role checks
 
 Repeat after installation without `--probe` with the verified installed pack in fresh
@@ -2954,11 +2847,11 @@ Never issue live writes during either pass.
 Only native Claude subscription routes are supported. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
-The default `work` build describes all roles. Use `design-paper`, `design-wonder`
-or `design-figma` according to the selected tool. Only the built-in
-`mcp__linear__` connection is eligible. Each role lists its exact tools, optional
-subset, model, effort and permitted helpers. Only Discovery can call the
-builder. The Agent and Task hook blocks calls even when Node or the hook file
+The default `work` build describes all roles (6 stages including single `design`,
+plus `qa`, `issue`, and `handoff-check`; stages use plugin scouts
+`mono:linear-scout`, `mono:code-scout`, `mono:web-scout`, and Design receives
+its selected tool in the task prompt; Discovery builder is a prompt task, not a
+separate role). Only the built-in `mcp__linear__` connection is eligible. The Agent and Task hook blocks calls even when Node or the hook file
 is missing. Pass scout tasks as text since Linear and web scouts cannot read files.
 Stages check Git history and PR discussions themselves using paths from the
 code scout. For Handoff the parent runs the independent draft reviewer.
@@ -3096,9 +2989,8 @@ Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
 `ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, terminal/Desktop variables,
 registered checkouts and profile session files) without walking process
 ancestry (`ps`/`lsof`/`codesign`) or refusing commands by launch location.
-`verify.mjs`, `skills-run.mjs`, `skills-suite.mjs`, `workbench-probe.mjs` and
-`workbench-transition-profile.mjs` run identically from Terminal and Workbench
-chats. Process-ownership checks before signaling foreign processes remain in
+`verify.mjs`, `skills-run.mjs`, `skills-suite.mjs` and `workbench-probe.mjs`
+run identically from Terminal and Workbench chats. Process-ownership checks before signaling foreign processes remain in
 `retire.mjs` and `runtime.mjs`. The parent session journal is optional and
 parsed incrementally when present via a checkpoint
 (`~/.mono-agent-workflow/workbench-cache/journal-*.json`) bound to file path,
@@ -3214,11 +3106,7 @@ The `workbench` step in `scripts/verify.mjs` discovers every
 step (and `scripts/verify.mjs` also auto-discovers any unassigned
 `scripts/*.test.mjs` outside `worktree-sandbox.test.mjs`). It fails if no
 unassigned Workbench files remain. `workbench-roles.test.mjs` runs once in
-`agent-launch`; `workbench-transition.test.mjs` (4 shards) and
-`workbench-agent-prune.test.mjs` (3 shards) run as sharded steps. Run
-`node --test scripts/workbench-transition.test.mjs` for the isolated
-[first transition probe](#first-transition-in-an-open-mono-chat) and its
-test discovery checks.
+`agent-launch`; `workbench-agent-prune.test.mjs` (3 shards) runs as a sharded step.
 
 `node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
 checks the Workbench definitions, host-inherited launch paths, and reproducibility.
