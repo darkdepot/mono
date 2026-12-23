@@ -56,7 +56,7 @@ import {
   sanitizeHolder,
   verifyBeforeDecision,
 } from './workbench-holders.mjs';
-import { hasShipEvidence, normalizeShipBinding, shipCertificateCore } from './ship-certificate.mjs';
+import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -336,7 +336,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
       const source = hasShipEvidence(admission)
         ? admission
         : options.shipCertificate
-          ? { certificate: shipCertificateCore(fs.readFileSync(options.shipCertificate, 'utf8')) }
+          ? { certificate: fs.readFileSync(options.shipCertificate, 'utf8') }
           : null;
       if (!source) throw new Error(`${record.issue}: нужен сертификат Ship или PR-отчёт Ship`);
       const ship = normalizeShipBinding(source, {

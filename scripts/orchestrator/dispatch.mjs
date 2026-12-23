@@ -359,7 +359,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const waitCommand = location => `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-ack --root ${q(args.root)} --issue ${q(issue)} --attempt ${q(attempt)} --ack ${q(location)} --moves ${q(movesFile)} --config ${q(args.config)}`;
       const collectionRequest = { product, root: pins.root, worktree, head: "HEAD", collectionId: "preflight-collect:HEAD:1", packRoot, skillsRoot,
         baseRef: pins.baseRef, evidenceRoot, modelRoutes: pins.modelRoutes, verification: pins.verification, risk: pins.risk, critical: pins.critical,
-        workerWritableRoots: pins.workerWritableRoots, idea: pins.idea, pins: { file: pinsFile, digest: pinsDigest }, collect: false };
+        workerWritableRoots: pins.workerWritableRoots, idea: pins.idea, pins: { file: pinsFile, digest: pinsDigest },
+        ...(!pins.hostVerification && !pins.ciVerification ? { workerVerification: { head: "HEAD", exitCode: 0 } } : {}), collect: false };
       section(body, "Что сделать", true);
       section(body, "Как проверить", true);
       if (!section(body, "Ключевые контракты")) section(body, "Что не входит", true);

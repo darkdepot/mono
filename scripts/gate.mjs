@@ -3118,7 +3118,7 @@ export function shipPolicyAtBase(worktree, head, baseRef, base = null) {
 }
 // Single-pass Ship gate: preflight and judgment are optional; respects host branch protection
 // and latest check events for HEAD; no Greptile wait, quiet pause, or second checks polling loop.
-export async function shipGate(request, { readSnapshot = readShipSnapshot } = {}) {
+export async function shipGateResult(request, { readSnapshot = readShipSnapshot, snapshot: providedSnapshot = null, proof: providedProof = null } = {}) {
   const preflight = request.preflight ?? null;
   if (preflight !== null) requireThat(preflight.collect === false, "ship requires preflight collect:false request");
   const head = preflight?.head ?? request.head;
@@ -3135,9 +3135,9 @@ export async function shipGate(request, { readSnapshot = readShipSnapshot } = {}
   const policy = { ...trusted, ...(request.policy ?? {}) };
   if (trusted.effectiveGreptileMode) policy.shipBotMode = trusted.effectiveGreptileMode;
   const scope = { repo: request.repo, number: request.number, attempt: request.attempt ?? 1 };
-  const snapshot = readSnapshot(request.repo, request.number, Date.now() + 120_000, null, { botChecks: policy.botChecks });
+  const snapshot = providedSnapshot ?? readSnapshot(request.repo, request.number, Date.now() + 120_000, null, { botChecks: policy.botChecks });
   requireThat(snapshot.head === head, `PR head moved: expected ${head}, found ${snapshot.head}`);
-  const proof = preflight ? await verifyPreflight(preflight, snapshot) : null;
+  const proof = providedProof ?? (preflight ? await verifyPreflight(preflight, snapshot) : null);
   const launch = preflight?.pins?.file ?? null;
   const shipGrants = preflight ? [...(preflight.workerWritableRoots ?? []), ...workerGrants(preflight.root)] : [];
   let judgment = null;
@@ -3156,20 +3156,25 @@ export async function shipGate(request, { readSnapshot = readShipSnapshot } = {}
   const shipSnapshot = shipPublications.length ? lateShipSnapshot(snapshot, readPrPublications(request.repo, request.number, { includeReviews: true }), {
     publications: shipPublications, receipt: checked, hasWrite: writeAccess(request.repo)
   }) : snapshot;
-  const report = shipReportFromPr({
+  const prReport = shipReportFromPr({
     repo: request.repo, number: request.number, issue: request.issue ?? preflight?.issue ?? null,
     head: snapshot.head, snapshot: shipSnapshot, targetVerification: target, preflight: proof?.receipt ?? null,
   });
   if (typeof request.stateFile === 'string' && request.stateFile.trim()) {
     requireThat(path.isAbsolute(request.stateFile), "absolute evidence state file required");
     atomicJson(request.stateFile, {
-      scope, head: snapshot.head, preflightReceipt: proof?.receipt ?? null, rules: snapshot.rules, report,
+      scope, head: snapshot.head, preflightReceipt: proof?.receipt ?? null, rules: snapshot.rules, report: prReport,
     });
   }
-  evaluateShip(shipSnapshot, judgment, policy);
-  return `PR ${request.repo}#${request.number} ready on ${snapshot.head}; ${report.checks.passed}/${report.checks.total} checks passed; merge=${report.mergeState}` +
+  try { evaluateShip(shipSnapshot, judgment, policy); }
+  catch (error) { error.prReport = prReport; throw error; }
+  const line = `PR ${request.repo}#${request.number} ready on ${snapshot.head}; ${prReport.checks.passed}/${prReport.checks.total} checks passed; merge=${prReport.mergeState}` +
     (proof ? `; preflight receipt: ${proof.receipt.path}` : '') +
     (target ? '; target verification: passed' : '');
+  return { line, prReport };
+}
+export async function shipGate(request, io = {}) {
+  return (await shipGateResult(request, io)).line;
 }
 async function main() {
   const [name, ...rest] = process.argv.slice(2);
@@ -3207,10 +3212,14 @@ ship request: {repo:"owner/repo", number:123, head:"<sha>", preflight?:<prefligh
     else {
       requireThat(["start", "preflight", "ship"].includes(name), "unknown gate");
       const request = readJson(args.request);
-      const reason = name === "start" ? startGate(request, { beforeSpawn: args['before-spawn'] === 'true' }) : name === "preflight" ? await preflightGate(request) : await shipGate(request);
+      const reason = name === "start" ? startGate(request, { beforeSpawn: args['before-spawn'] === 'true' })
+        : name === "preflight" ? await preflightGate(request) : await shipGateResult(request);
       if (name === "preflight" && reason.publishRequest) {
         console.log(`gate preflight: pending: ${reason.publishRequest.collectionId}`);
         console.log(JSON.stringify(reason)); process.exitCode = 2;
+      } else if (name === "ship") {
+        console.log(`gate ship: pass: ${reason.line}`);
+        console.log(JSON.stringify({ prReport: reason.prReport }));
       } else console.log(`gate ${name}: pass: ${reason}`);
     }
   } catch (error) {
