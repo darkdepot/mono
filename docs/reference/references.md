@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежат <!-- count:references -->43<!-- /count --> файла с правилами для скиллов, требованиями к документам и пояснениями к решениям.
+summary: В папке references/ лежат <!-- count:references -->39<!-- /count --> файла с правилами для скиллов, требованиями к документам и пояснениями к решениям.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -52,12 +52,10 @@ sources:
 
 ## Оркестрация
 
+Собственные справки оркестратора перенесены внутрь `skills/orchestrate/references/`; в общей папке остались общие правила доставки и посадки.
+
 | Файл | Назначение |
 | --- | --- |
-| [`orchestration.md`](../../references/orchestration.md) | Задачи управляющей сессии |
-| [`orchestration-stages.md`](../../references/orchestration-stages.md) | Запуск этапов и решения по поручению |
-| [`orchestration-dispatch.md`](../../references/orchestration-dispatch.md) | Как передать задачу исполнителю |
-| [`orchestration-delivery.md`](../../references/orchestration-delivery.md) | Как следить за работой и вести выпуск |
 | [`worker-contract.md`](../../references/worker-contract.md) | Обязанности и отчёт исполнителя |
 | [`landing.md`](../../references/landing.md) | Порядок слияния и сборка списка изменений |
 

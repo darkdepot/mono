@@ -16,7 +16,7 @@
 `head`, `base`, `scope`, `kind`, `mode`, `recipeSource: config`, пункты и
 критерии задачи. Для проекта передай `--scope project`, состав сборки и id
 проекта в ожиданиях. Сохрани новые факты для допуска штатным
-[шагом оркестратора](orchestration-delivery.md#current-host-inputs).
+[шагом оркестратора](../skills/orchestrate/references/delivery.md#хостовые-входы-qa).
 
 Укажи checkout продукта, в котором доступны проверяемый коммит и подтверждённый
 `origin/main`. Для `ship` укажи текущий `origin/main` как `base` в ожиданиях
@@ -96,4 +96,4 @@ node <pack>/scripts/orchestrator/qa.mjs publish-gpt \
 Код причины из `publication.json` возвращается оркестратору как объяснение.
 Если Codex завершился раньше, хост сообщает распознанную причину запуска
 из фиксированного списка. Для допуска оркестратор независимо читает Linear и вызывает
-[подтверждение](orchestration-delivery.md#qa-publication).
+[подтверждение](../skills/orchestrate/references/delivery.md#публикация-qa).

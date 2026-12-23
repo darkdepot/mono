@@ -91,7 +91,7 @@ test("MONO-851: no three-round cross-check or package-review rules remain in pac
     "references/readiness-gates.md",
     "references/review-rubric.md",
     "references/second-voice.md",
-    "references/orchestration-stages.md",
+    "skills/orchestrate/references/stages.md",
     "HANDBOOK.md",
   ];
   for (const rel of files) {

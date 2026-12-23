@@ -341,7 +341,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'No approved mockup for this task; apply textual taste rules from Issue context.' };
       if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
         landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
-      const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
+      const template = fs.readFileSync(layout.file("skills/orchestrate/templates/orchestrator-dispatch.md"), "utf8");
       // Publish the retry request last. A prior spawn.json must never authorize
       // a partially rendered prompt, even when an attempt number is reused.
       let prompt = renderDispatch(template, values);

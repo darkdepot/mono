@@ -9,6 +9,8 @@ export function resolveSkillPath(root, file, named) {
   const skill = /^skills\/[^/]+\//.exec(file)?.[0];
   if (skill && named.startsWith('references/') && (isRussianStage(file) || fs.existsSync(path.join(root, skill, 'references'))))
     return path.resolve(root, skill, named);
+  if (skill && named.startsWith('templates/') && fs.existsSync(path.join(root, skill, 'templates')))
+    return path.resolve(root, skill, named);
   return path.resolve(root, named);
 }
 

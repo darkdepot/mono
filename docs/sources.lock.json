@@ -19,12 +19,12 @@
       }
     },
     "docs/internals/roles.md": {
-      "version": "0.72.0",
+      "version": "0.79.1",
       "sources": {
-        "HANDBOOK.md#roles-and-decisions": "5ba0d5296ceb0be211735392d1c4a26937363cd499bda54ee0ee67dd687735b1",
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/orchestration.md": "f2fb41938e2ac93e2f82aca073be6617ae5c81ed65c1cfa3a956d0eda4a75f45",
-        "references/worker-contract.md": "37bbb2401d96756d5f6ee83d2f12435ea9f2a1548904067f23612d165678e1f0"
+        "HANDBOOK.md#roles-and-decisions": "c9d15d748da3e60cecc0684d5eae03675c98ac567a43d71b42d3f0140c3ddda3",
+        "README.md": "e546a77a8805878f435aa1512a4da034606d98841a906121e5ca9616e80150db",
+        "references/worker-contract.md": "b7de1dbee19b46897d8939751a4c8dc96be829ab13ec5dcc308d21fce2c09957",
+        "skills/orchestrate/references/orchestration.md": "299eeaf500cd416d61daec59d7357d478653e8df0f042c0a7a0e7bdc023d1725"
       }
     },
     "docs/internals/storage.md": {
@@ -49,9 +49,9 @@
       }
     },
     "docs/reference/references.md": {
-      "version": "0.72.0",
+      "version": "0.79.1",
       "sources": {
-        "HANDBOOK.md#documentation-map": "0954ea7e927dd9c63f18edfeeec349f5e9b2f5af5025067a5a5fb725de6c42f0"
+        "HANDBOOK.md#documentation-map": "472b6cc74bddbabee8f97c5bbc72b7b7299e7e302e609792f2ea2e5dc05c6507"
       }
     },
     "docs/reference/skills.md": {
@@ -61,9 +61,9 @@
       }
     },
     "docs/reference/templates.md": {
-      "version": "0.72.0",
+      "version": "0.79.1",
       "sources": {
-        "HANDBOOK.md#documentation-map": "0954ea7e927dd9c63f18edfeeec349f5e9b2f5af5025067a5a5fb725de6c42f0"
+        "HANDBOOK.md#documentation-map": "472b6cc74bddbabee8f97c5bbc72b7b7299e7e302e609792f2ea2e5dc05c6507"
       }
     },
     "docs/stages/deploy.md": {

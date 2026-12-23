@@ -80,7 +80,7 @@ export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeCondi
     if (/^mono-[^/]+\/SKILL\.md$/.test(reference)) reference = `skills/${reference}`;
     if (reference.startsWith('<корень>/') && !isRussianStage(from))
       throw new Error(`${from}: Russian pack-root paths require a listed Russian stage`);
-    if (/^<(?:корень|pack-root)>\//.test(reference) || (/^skills\/[^/]+\//.test(from) && reference.startsWith('references/')))
+    if (/^<(?:корень|pack-root)>\//.test(reference) || (/^skills\/[^/]+\//.test(from) && /^(?:references|templates)\//.test(reference)))
       reference = path.relative(root, resolveSkillPath(root, from, reference)).split(path.sep).join('/');
     if (/^(?:https?:|\/)/.test(reference) || /[<>*]/.test(reference)) return null;
     const names = /^(?:AGENTS\.md|skills\/|references\/|templates\/|docs\/|plans\/|examples\/|evals\/)/.test(reference)
