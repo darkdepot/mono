@@ -99,8 +99,10 @@ export function copyChainSnapshot(source, target, issue, approval, worktree, bas
         if (isPlainObject(parsed) && REPORT_MARKER_KEYS.some(field => Object.hasOwn(parsed, field))) report = parsed;
       } catch { /* corrupt JSON falls back to raw text */ }
     }
-    if (report && (report.issue !== key || (report.phase !== undefined && report.phase !== 'code') ||
-        (Array.isArray(report.criteria) && (report.phase !== 'code' || report.phase_result !== 'implemented-needs-preflight')))) throw new Error(`invalid final code report ${key}`);
+    const okPhase = report?.phase === undefined ? !Array.isArray(report?.criteria)
+      : (report.phase === 'code' && (!Array.isArray(report.criteria) || report.phase_result === 'implemented-needs-preflight')) ||
+        (report.phase === 'ship' && (report.status === 'green' || report.phase_result === 'green'));
+    if (report && (report.issue !== key || !okPhase)) throw new Error(`invalid final code report ${key}`);
     const meta = { issue: key, mergeCommit: merge.mergeCommit, legacy: !Array.isArray(report?.criteria),
       report: `predecessors/${key}/${path.basename(reportFile)}`, reportDigest: digest(rawBody) };
     return { meta, rawBody, parsed: report, directory, reportFile, mergeFile };

@@ -256,7 +256,8 @@ function loadJsonReports(root, issue) {
 
 function latestStageReport(reports, stage, issue) {
   return reports
-    .filter((report) => report.value?.issue === issue && report.value?.stage === stage && !report.value.retired_at && !report.name.endsWith("-registry-retired.json") && !["phase", "confirmation-request"].includes(report.value.kind))
+    .filter((report) => report.value?.issue === issue && report.value?.stage === stage && !report.value.retired_at && !report.name.endsWith("-registry-retired.json") &&
+      report.value.kind !== "confirmation-request" && (report.value.kind !== "phase" || (report.value.phase === "ship" && report.name === `${issue}-${stage}.json`)))
     .sort((left, right) => right.mtimeMs - left.mtimeMs)[0] ?? null;
 }
 
@@ -490,7 +491,8 @@ function collectIntervals(ledger, reports, issue) {
     "dispatched_at",
     "started_at",
   ]);
-  const deliverGreenAt = explicitReportTimestamp(deliverReport, ["green_at"], { nested: false });
+  const deliverGreenAt = explicitReportTimestamp(deliverReport, ["green_at"], { nested: false })
+    ?? (deliverReport?.value?.status === "green" && deliverReport.value.phase === "ship" ? explicitReportTimestamp(deliverReport, ["publishedAt"], { nested: false }) : null);
   const shipGreenAt = explicitReportTimestamp(shipReport, ["green_at", "completed_at", "reported_at"]);
   const deliverMergeAt = explicitReportTimestamp(deliverReport, ["merged_at", "merge_at"], { nested: false });
   const shipMergeAt = explicitReportTimestamp(shipReport, ["merged_at", "merge_at"]);

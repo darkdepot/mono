@@ -976,3 +976,149 @@ test('MONO-1119: waitForGateAck avoids post-sleep journal storms; atomicJson dur
     fs.fsyncSync = origFsync;
   }
 });
+
+test('MONO-1125: single mono-deliver.json report evolves code -> ship, carries fields, works across readers, and keeps legacy phase-* fallback', async () => {
+  const { captureCriteria, findShipReportFile, requirePredecessors } = await import('./delivery-state.mjs');
+  const { confirmedShip, attemptDeployContext, landedShip, retiredShip, retireFiles } = await import('./orchestrator/command-state.mjs');
+  const { shipReportFromPr } = await import('./ship-certificate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1125-single-'));
+  const reports = path.join(root, 'reports'), worktree = path.join(root, 'worktree');
+  const issue = 'MONO-1125', head1 = 'a'.repeat(40), head2 = 'b'.repeat(40), fp = 'f'.repeat(64);
+  const reportFile = path.join(reports, `${issue}-mono-deliver.json`);
+  const id = { packVersion: 'test', sourceCommit: 'c'.repeat(40), surfaceRevision: 6 };
+  try {
+    fs.mkdirSync(worktree, { recursive: true });
+    const issueFile = path.join(root, 'issue.md');
+    fs.writeFileSync(issueFile, '# Критерии приемки\nГотово, когда:\n* Работает один отчёт\n');
+    captureCriteria({ root, issue, attempt: 1, issueFile });
+
+    // Ship before code is refused.
+    assert.throws(() => publishPhase({
+      ...id, issue, stage: 'mono-deliver', attempt: 1, phase: 'ship', sequence: 1, kind: 'phase', head: head1,
+      status: 'green', phase_result: 'green', pr: 99, repo: 'o/r',
+      capsule: { phase: 'ship', head: head1, decisions: [], writable_roots: [reports, worktree] },
+    }, reportFile, root), /phase code report is missing/);
+
+    // 1. Code exit writes the single attempt report.
+    const codeReport = publishPhase({
+      ...id, issue, stage: 'mono-deliver', attempt: 1, phase: 'code', sequence: 1, kind: 'phase', head: head1,
+      phase_result: 'implemented-needs-preflight', branch: 'sasha/mono-1125',
+      summary: 'Один отчёт на попытку.',
+      criteria: [{ criterion: 'Работает один отчёт', done: true, outcome: 'confirmed', proof: 'test', result: 'pass', head: head1, worktree_fingerprint: fp }],
+      not_built: [], not_verified: [], changed_files: ['scripts/delivery-state.mjs'],
+      tests: { run: 'node --test', result: 'pass' },
+      verification_items: [{ item: 'Работает один отчёт', status: 'pass', evidence: 'ok' }],
+      capsule: { phase: 'code', head: head1, decisions: ['keep fallback'], writable_roots: [reports, worktree] },
+    }, reportFile, root);
+    assert.equal(codeReport.phase, 'code');
+    const entry = { issue, stage: 'mono-deliver', attempt: 1, ...id, worktree, spawned_at: new Date(Date.now() - 5000).toISOString() };
+    assert.equal(findShipReportFile(root, entry), null, 'code phase must not look like a ship report');
+    assert.doesNotThrow(() => requirePredecessors({ ...id, issue, attempt: 1, phase: 'preflight', capsule: { writable_roots: [reports, worktree] } }, root, reports, 'admitting'));
+
+    // 2. Preflight without head inherits previous head; Ship without head reads prReport.head (never stale code head).
+    const preflightReport = publishPhase({ phase: 'preflight', sequence: 2, phase_result: 'ready' }, reportFile, root);
+    assert.equal(preflightReport.head, head1);
+    assert.equal(preflightReport.capsule.head, head1);
+    assert.throws(() => publishPhase({ phase: 'ship', sequence: 3, status: 'green', phase_result: 'green' }, reportFile, root), /invalid phase identity/);
+
+    const prReport = shipReportFromPr({ repo: 'o/r', number: 99, issue, head: head2, snapshot: { head: head2, checks: [], threads: [], botComments: [], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' } });
+    const shipDelta = { phase: 'ship', sequence: 3, status: 'green', phase_result: 'green', prReport, text: 'PR #99 зелёный', next: 'mono:deploy' };
+    const shipReport = publishPhase(shipDelta, reportFile, root);
+    assert.deepEqual(publishPhase(shipDelta, reportFile, root), shipReport, 're-publishing the same ship delta is idempotent');
+    assert.equal(shipReport.phase, 'ship');
+    assert.equal(shipReport.head, head2);
+    assert.equal(shipReport.summary, 'Один отчёт на попытку.');
+    assert.equal(shipReport.criteria.length, 1);
+    assert.deepEqual(shipReport.changed_files, ['scripts/delivery-state.mjs']);
+    assert.deepEqual(shipReport.capsule, { phase: 'ship', head: head2, decisions: ['keep fallback'], writable_roots: [reports, worktree] });
+
+    // 3. Readers (findShipReportFile, confirmedShip, attemptDeployContext, landedShip, retiredShip) consume the single file.
+    const pinsFile = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
+    fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+    fs.writeFileSync(pinsFile, JSON.stringify({ baseRef: 'origin/main' }));
+    entry.pins = { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') };
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ [issue]: entry }));
+    assert.equal(findShipReportFile(root, entry), reportFile);
+    assert.equal(confirmedShip(root, entry).report.head, head2);
+    assert.equal(attemptDeployContext(root, entry, shipReport).pr, 99);
+    assert.deepEqual(landedShip(root, entry, undefined, {}), { repo: 'o/r', pr: 99, head: head2, branch: 'main' });
+
+    const rf = retireFiles(root, issue, 1);
+    fs.mkdirSync(path.join(rf.archive, 'reports'), { recursive: true });
+    fs.copyFileSync(reportFile, path.join(rf.archive, 'reports', `${issue}-mono-deliver.json`));
+    fs.writeFileSync(path.join(rf.archive, 'entry.json'), JSON.stringify(entry));
+    fs.writeFileSync(rf.receipt, JSON.stringify({ issue, attempt: 1, deployHead: head2 }));
+    assert.deepEqual(retiredShip(root, issue, 1), { repo: 'o/r', pr: 99, head: head2, branch: 'main' });
+
+    // 4. Bypassing code with a raw sequence=1 ship file is still refused by confirmedShip.
+    fs.writeFileSync(reportFile, JSON.stringify({ ...shipReport, sequence: 1 }));
+    assert.throws(() => confirmedShip(root, entry), /phase code report is foreign/);
+
+    // 5. Legacy in-flight attempt with split phase-*.json + non-phase mono-deliver.json still passes via fallback.
+    fs.writeFileSync(reportFile, JSON.stringify({ ...id, issue, stage: 'mono-deliver', attempt: 1, status: 'green', head: head2 }));
+    fs.writeFileSync(path.join(reports, `${issue}-phase-code.json`), JSON.stringify(codeReport));
+    fs.writeFileSync(path.join(reports, `${issue}-phase-ship.json`), JSON.stringify({ ...shipReport, sequence: 1 }));
+    assert.equal(findShipReportFile(root, entry), path.join(reports, `${issue}-phase-ship.json`));
+    assert.equal(confirmedShip(root, entry).report.head, head2);
+
+    // 6. Stale legacy phase-ship.json from attempt 1 does not shadow current attempt 2 unified mono-deliver.json.
+    const entry2 = { ...entry, attempt: 2 };
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ [issue]: entry2 }));
+    fs.writeFileSync(reportFile, JSON.stringify({ ...codeReport, attempt: 2, sequence: 1 }));
+    assert.equal(findShipReportFile(root, entry2), null, 'attempt 2 still in code must not pick stale attempt 1 phase-ship.json');
+    fs.writeFileSync(reportFile, JSON.stringify({ ...shipReport, attempt: 2, sequence: 2 }));
+    assert.equal(findShipReportFile(root, entry2), reportFile);
+    assert.equal(confirmedShip(root, entry2).report.attempt, 2);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MONO-1125: stale phase-preflight.json from attempt 1 does not block publishing Ship for attempt 2, while same-attempt mailbox conflict still refuses', async () => {
+  const { captureCriteria } = await import('./delivery-state.mjs');
+  const { confirmedShip } = await import('./orchestrator/command-state.mjs');
+  const { shipReportFromPr } = await import('./ship-certificate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1125-stale-preflight-'));
+  const reports = path.join(root, 'reports'), worktree = path.join(root, 'worktree');
+  const issue = 'MONO-1125', head1 = 'a'.repeat(40), head2 = 'b'.repeat(40), fp = 'f'.repeat(64);
+  const reportFile = path.join(reports, `${issue}-mono-deliver.json`);
+  const id = { packVersion: 'test', sourceCommit: 'c'.repeat(40), surfaceRevision: 6 };
+  try {
+    fs.mkdirSync(reports, { recursive: true });
+    fs.mkdirSync(worktree, { recursive: true });
+    const issueFile = path.join(root, 'issue.md');
+    fs.writeFileSync(issueFile, '# Критерии приемки\nГотово, когда:\n* Работает один отчёт\n');
+    captureCriteria({ root, issue, attempt: 2, issueFile });
+
+    // Stale legacy phase-preflight.json left behind by aborted attempt 1 (0.83.0).
+    fs.writeFileSync(path.join(reports, `${issue}-phase-preflight.json`), JSON.stringify({
+      ...id, issue, stage: 'mono-deliver', attempt: 1, phase: 'preflight', sequence: 1, kind: 'phase',
+      head: head1, phase_result: 'ready', publishedAt: new Date(Date.now() - 10_000).toISOString(),
+      capsule: { phase: 'preflight', head: head1, decisions: [], writable_roots: [reports, worktree] },
+    }));
+
+    // Attempt 2 publishes code and then Ship into the unified mono-deliver.json.
+    publishPhase({
+      ...id, issue, stage: 'mono-deliver', attempt: 2, phase: 'code', sequence: 1, kind: 'phase', head: head2,
+      phase_result: 'implemented-needs-preflight', summary: 'Попытка 2.',
+      criteria: [{ criterion: 'Работает один отчёт', done: true, outcome: 'confirmed', proof: 'test', result: 'pass', head: head2, worktree_fingerprint: fp }],
+      not_built: [], not_verified: [],
+      capsule: { phase: 'code', head: head2, decisions: [], writable_roots: [reports, worktree] },
+    }, reportFile, root);
+
+    const prReport = shipReportFromPr({ repo: 'o/r', number: 99, issue, head: head2, snapshot: { head: head2, checks: [], threads: [], botComments: [], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' } });
+    const ship = publishPhase({ phase: 'ship', sequence: 2, status: 'green', phase_result: 'green', prReport, text: 'ok', next: 'mono:deploy' }, reportFile, root);
+    assert.equal(ship.attempt, 2);
+    assert.equal(ship.phase, 'ship');
+
+    const entry2 = { issue, stage: 'mono-deliver', attempt: 2, ...id, worktree, spawned_at: new Date(Date.now() - 5000).toISOString() };
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ [issue]: entry2 }));
+    assert.equal(confirmedShip(root, entry2).report.attempt, 2);
+
+    // Same-attempt conflicting phase-preflight.json across mailboxes still refuses.
+    const pf2 = { ...id, issue, stage: 'mono-deliver', attempt: 2, phase: 'preflight', sequence: 1, kind: 'phase', head: head2, phase_result: 'ready', capsule: { phase: 'preflight', head: head2, decisions: [], writable_roots: [reports, worktree] } };
+    fs.writeFileSync(path.join(reports, `${issue}-phase-preflight.json`), JSON.stringify(pf2));
+    const fallbackPf = path.join(worktree, '.orchestrator', `${issue}-phase-preflight.json`);
+    fs.mkdirSync(path.dirname(fallbackPf), { recursive: true });
+    fs.writeFileSync(fallbackPf, JSON.stringify({ ...pf2, sequence: 2 }));
+    assert.throws(() => confirmedShip(root, entry2), /phase preflight report is foreign or conflicts between mailboxes/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

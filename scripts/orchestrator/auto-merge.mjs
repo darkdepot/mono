@@ -27,6 +27,7 @@ import { recordGreenShip } from '../late-pr-remarks.mjs';
 import { gh, ghJson } from '../pr-publications.mjs';
 import { requestFromAttempt, runDeploy } from '../deploy.mjs';
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from '../ship-certificate.mjs';
+import { findShipReportFile } from '../delivery-state.mjs';
 import { inFlight, readLedger } from '../review-rounds.mjs';
 import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
 import { enqueueIssueMerged, resolveOutboxRoot } from '../linear-sync.mjs';
@@ -476,13 +477,6 @@ function hasPendingChecksWithoutFailure(snapshot, head, policy = {}) {
   return pendingFound || snapshot.mergeStateStatus === 'BLOCKED';
 }
 
-function shipReportFile(root, entry) {
-  return [
-    path.join(root, 'reports', `${entry.issue}-phase-ship.json`),
-    path.join(entry.worktree, '.orchestrator', `${entry.issue}-phase-ship.json`),
-  ].find(file => fs.existsSync(file)) ?? null;
-}
-
 function attemptEvidenceContext(entry, config, options = {}) {
   const pins = entry?.pins ? effectivePins(entry) : null;
   const evidenceRoot =
@@ -625,7 +619,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   } catch {
     return { action: 'skip', reason: 'not-registered' };
   }
-  const shipFile = shipReportFile(root, entry);
+  const shipFile = findShipReportFile(root, entry);
   if (!shipFile) return { action: 'skip', reason: 'no-ship-report' };
   const shipSnap = readJsonWithStamp(shipFile);
 

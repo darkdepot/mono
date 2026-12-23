@@ -163,3 +163,33 @@ test('receipts without usage are unavailable, and an Issue without receipts keep
   assert.match(legacy.result.autoreview.usage, /^unavailable: autoreview helper output does not report token usage/);
   assert.match(legacy.line, /авто-ревью н\/д \(помощник не сообщает учёт\).*проходов авто-ревью н\/д \(вывод помощника не найден\)/);
 });
+
+test('MONO-1125: wave-cost reads unified mono-deliver.json (kind=phase, phase=ship) for green_pr time and review_rounds', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1125-cost-'));
+  try {
+    fs.mkdirSync(path.join(root, 'logs'));
+    fs.mkdirSync(path.join(root, 'reports'));
+    fs.writeFileSync(path.join(root, 'logs/MONO-999-mono-deliver-a1.jsonl'),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } }) + '\n');
+    fs.writeFileSync(path.join(root, 'ledger.md'), '## 2026-12-23\n- 2026-12-23T10:00:00Z MONO-999 DISPATCHED\n');
+    // Intermediate code phase report must not be counted.
+    fs.writeFileSync(path.join(root, 'reports/MONO-999-mono-deliver.json'), JSON.stringify({
+      issue: 'MONO-999', stage: 'mono-deliver', attempt: 1, kind: 'phase', phase: 'code', sequence: 1,
+      status: 'in-progress', publishedAt: '2026-12-23T10:05:00Z', review_rounds: 9,
+    }));
+    const midOut = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const mid = JSON.parse(midOut.slice(0, midOut.lastIndexOf('\nЦена волны')));
+    assert.match(mid.review_rounds_source, /^unavailable:/);
+    assert.match(mid.intervals.sources.green_pr, /^unavailable:/);
+
+    // Unified ship report with kind=phase, phase=ship provides both green_pr timestamp and review_rounds.
+    fs.writeFileSync(path.join(root, 'reports/MONO-999-mono-deliver.json'), JSON.stringify({
+      issue: 'MONO-999', stage: 'mono-deliver', attempt: 1, kind: 'phase', phase: 'ship', sequence: 2,
+      status: 'green', phase_result: 'green', publishedAt: '2026-12-23T10:12:00Z', review_rounds: 2,
+    }));
+    const shipOut = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const ship = JSON.parse(shipOut.slice(0, shipOut.lastIndexOf('\nЦена волны')));
+    assert.equal(ship.review_rounds, 2);
+    assert.equal(ship.intervals.dispatch_to_green_pr.seconds, 720);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
+import { findShipReportFile } from "../delivery-state.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, dispatchEvidenceRoots, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 
@@ -456,17 +457,6 @@ function hasGreptileRequests(root) {
 // collection, missing evidence or restart bypasses this hint immediately.
 const decided = new WeakMap();
 
-function hasShipReport(root, entry) {
-  try {
-    return [
-      path.join(root, "reports", `${entry.issue}-phase-ship.json`),
-      path.join(entry.worktree, ".orchestrator", `${entry.issue}-phase-ship.json`),
-    ].some(file => fs.existsSync(file));
-  } catch {
-    return false;
-  }
-}
-
 export async function collectOnce(options, io = {}) {
   lastCollectOutcome.delete(options);
   const roundState = await collectRound(options, io);
@@ -476,7 +466,7 @@ export async function collectOnce(options, io = {}) {
   // only after a passing Mono review receipt exists for the exact head (triggering the review round immediately
   // when missing instead of stalling). Honors control.halt and autoMerge: false.
   const entryForShip = cachedEntry ?? (() => { try { return registryEntry(root, issue, attempt); } catch { return null; } })();
-  if (io.tryAutoMergeAttempt || (entryForShip && hasShipReport(root, entryForShip))) {
+  if (io.tryAutoMergeAttempt || (entryForShip && findShipReportFile(root, entryForShip))) {
     try {
       const runAutoMerge = io.tryAutoMergeAttempt ?? (await import("./auto-merge.mjs")).tryAutoMergeAttempt;
       let merged = await runAutoMerge(options, io.autoMergeIo);

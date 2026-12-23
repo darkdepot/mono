@@ -29,7 +29,7 @@ description: >-
 
 ## Порядок работы
 
-1. **Реализация (`mono:implementation`)**: напиши код, прогони целевые проверки и отметь непроверенные места, опубликуй отчёт через `delivery-state.mjs publish` и оставь комментарий в Linear. Сломанную работу дальше не передавай.
+1. **Реализация (`mono:implementation`)**: напиши код, прогони целевые проверки и отметь непроверенные места, опубликуй отчёт в `reports/<ISSUE-KEY>-mono-deliver.json` через `delivery-state.mjs publish` (`phase: "code"`, `sequence: 1`) и оставь комментарий в Linear. Сломанную работу дальше не передавай.
 
 **Круг ревью** (обязателен перед `mono:ship` и автослиянием):
 
@@ -41,7 +41,7 @@ description: >-
 
 **Доведение PR (`mono:ship`)**:
 
-7. **Выход PR**: получив чистую квитанцию ревью на `HEAD`, одним вызовом `ship-pr.mjs ready --preflight <file>` выведи PR из черновика, проверь защиту ветки и свежие проверки `HEAD` и возьми готовый `prReport` из ответа (при `ship: "pending"` дождись зелёного CI и повтори).
+7. **Выход PR**: получив чистую квитанцию ревью на `HEAD`, одним вызовом `ship-pr.mjs ready --preflight <file>` выведи PR из черновика, проверь защиту ветки и свежие проверки `HEAD` и обнови тот же `reports/<ISSUE-KEY>-mono-deliver.json` через `delivery-state.mjs publish` (`phase: "ship"`, `status: "green"`, `prReport` из ответа; при `ship: "pending"` дождись зелёного CI и повтори).
 
 ## Результат
 

@@ -455,3 +455,102 @@ await import(${JSON.stringify(pathToFileURL(watchScript).href)});
   assert.equal((res.stdout.match(new RegExp(`EVENT:long-command ${issue}`, "g")) ?? []).length, 1, res.stdout);
   assert.equal(alive(child.pid), true, "long-command must never kill the running worker");
 });
+
+test("MONO-1125: watcher tracks unified mono-deliver.json across code, parked, and green ship without suppressing EVENT:report", t => {
+  const root = makeRoot(t, "mono-1125-watch-");
+  const id = { packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 6 };
+  const worktree = path.join(root, "repo"), reports = path.join(root, "reports");
+  fs.mkdirSync(worktree, { recursive: true });
+  const head = "d".repeat(40);
+  const spawnedAt = new Date(Date.now() - 300_000).toISOString();
+  const publishedAt = new Date(Date.now() - 20_000).toISOString();
+  const makeLog = (issue, lines) => {
+    const file = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+    writeJsonl(file, lines, 200);
+    return file;
+  };
+  const touchFresh = (file, log) => {
+    const ts = new Date(Math.ceil(fs.statSync(log).birthtimeMs) + 10);
+    fs.utimesSync(file, ts, ts);
+  };
+
+  // 1. Intermediate code phase in unified mono-deliver.json -> EVENT:phase only (no report/green/parked).
+  const codeLog = makeLog("MONO-851", [{ type: "thread.started", thread_id: "t-1" }, { type: "turn.started" }]);
+  const codeFile = path.join(reports, "MONO-851-mono-deliver.json");
+  atomicJson(codeFile, {
+    ...id, issue: "MONO-851", stage: "mono-deliver", attempt: 1, phase: "code", sequence: 1, kind: "phase",
+    head, phase_result: "implemented-needs-preflight", summary: "ok", not_built: [], not_verified: [],
+    criteria: [{ criterion: "C1", done: true, outcome: "confirmed", proof: "p", result: "r", head, worktree_fingerprint: "e".repeat(64) }],
+    publishedAt, capsule: { phase: "code", head, decisions: [], writable_roots: [reports, worktree] },
+  });
+  touchFresh(codeFile, codeLog);
+
+  // 2. Parked unified mono-deliver.json -> EVENT:phase + EVENT:parked, never EVENT:dead.
+  const parkedLog = makeLog("MONO-852", [{ type: "thread.started", thread_id: "t-2" }, { type: "turn.started" }]);
+  const parkedFile = path.join(reports, "MONO-852-mono-deliver.json");
+  atomicJson(parkedFile, {
+    ...id, issue: "MONO-852", stage: "mono-deliver", attempt: 1, phase: "code", sequence: 1, kind: "phase",
+    head, status: "parked", reason: "needs-decision", text: "owner choice", next: "orchestrator",
+    publishedAt, capsule: { phase: "code", head, decisions: [], writable_roots: [reports, worktree] },
+  });
+  touchFresh(parkedFile, parkedLog);
+
+  // 3. Green ship in unified mono-deliver.json (sequence=2) -> EVENT:phase + EVENT:report + EVENT:green, never EVENT:dead.
+  const shipLog = makeLog("MONO-853", [{ type: "thread.started", thread_id: "t-3" }, { type: "turn.completed" }]);
+  const shipFile = path.join(reports, "MONO-853-mono-deliver.json");
+  atomicJson(shipFile, {
+    ...id, issue: "MONO-853", stage: "mono-deliver", attempt: 1, phase: "ship", sequence: 2, kind: "phase",
+    head, status: "green", phase_result: "green", prReport: { repo: "o/r", pr: 11, head }, text: "ok", next: "mono:deploy",
+    publishedAt, capsule: { phase: "ship", head, decisions: [], writable_roots: [reports, worktree] },
+  });
+  touchFresh(shipFile, shipLog);
+
+  atomicJson(path.join(root, "workers.json"), {
+    "MONO-851": { issue: "MONO-851", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...id, pid: 999_999_851, procStart: "old", thread_id: "t-1", worktree, log: codeLog, spawned_at: spawnedAt },
+    "MONO-852": { issue: "MONO-852", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...id, pid: 999_999_852, procStart: "old", thread_id: "t-2", worktree, log: parkedLog, spawned_at: spawnedAt },
+    "MONO-853": { issue: "MONO-853", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...id, pid: 999_999_853, procStart: "old", thread_id: "t-3", worktree, log: shipLog, spawned_at: spawnedAt },
+  });
+
+  const out = watchOnce(root);
+  assert.match(out, /EVENT:phase MONO-851 phase code sequence 1:/, out);
+  assert.doesNotMatch(out, /EVENT:(report|green|parked) MONO-851\b/, out);
+  assert.match(out, /EVENT:phase MONO-852 phase code sequence 1:/, out);
+  assert.match(out, /EVENT:parked MONO-852\b/, out);
+  assert.doesNotMatch(out, /EVENT:dead MONO-852\b/, out);
+  assert.match(out, /EVENT:phase MONO-853 phase ship sequence 2:/, out);
+  assert.match(out, /EVENT:report MONO-853\b/, out);
+  assert.match(out, /EVENT:green MONO-853\b/, out);
+  assert.doesNotMatch(out, /EVENT:dead MONO-853\b/, out);
+});
+
+test("MONO-1125 blocker 1: intermediate code/preflight unified report with status=green does not mask worker death", t => {
+  const root = makeRoot(t, "mono-1125-death-");
+  const id = { packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 6 };
+  const worktree = path.join(root, "repo"), reports = path.join(root, "reports");
+  fs.mkdirSync(worktree, { recursive: true });
+  const head = "d".repeat(40);
+  const spawnedAt = new Date(Date.now() - 300_000).toISOString();
+  const publishedAt = new Date(Date.now() - 20_000).toISOString();
+  const workers = {};
+  for (const [issue, phase, pid] of [["MONO-854", "code", 999_999_854], ["MONO-855", "preflight", 999_999_855]]) {
+    const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+    writeJsonl(log, [{ type: "thread.started", thread_id: `t-${issue}` }, { type: "turn.started" }], 200);
+    const file = path.join(reports, `${issue}-mono-deliver.json`);
+    atomicJson(file, {
+      ...id, issue, stage: "mono-deliver", attempt: 1, phase, sequence: 1, kind: "phase",
+      head, status: "green", phase_result: phase === "code" ? "in-progress" : "ready",
+      publishedAt, capsule: { phase, head, decisions: [], writable_roots: [reports, worktree] },
+    });
+    const ts = new Date(Math.ceil(fs.statSync(log).birthtimeMs) + 10);
+    fs.utimesSync(file, ts, ts);
+    workers[issue] = { issue, stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...id, pid, procStart: "old", thread_id: `t-${issue}`, worktree, log, spawned_at: spawnedAt };
+  }
+  atomicJson(path.join(root, "workers.json"), workers);
+
+  const out = watchOnce(root);
+  for (const issue of ["MONO-854", "MONO-855"]) {
+    assert.match(out, new RegExp(`EVENT:phase ${issue}\\b`), out);
+    assert.match(out, new RegExp(`EVENT:dead ${issue}\\b`), `crashed worker after intermediate green phase must emit EVENT:dead:\n${out}`);
+    assert.doesNotMatch(out, new RegExp(`EVENT:(report|green) ${issue}\\b`), out);
+  }
+});
