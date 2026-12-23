@@ -1428,7 +1428,7 @@ export function housekeep(options = {}) {
       reason,
       issueKeys,
       rawName,
-      checkDirtyGit = true,
+      checkDirtyGit = category !== "codex-home-copies" && category !== "build-caches",
     }) => {
       const rootStat = safeLstat(targetPath);
       if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
@@ -2006,7 +2006,7 @@ export function housekeep(options = {}) {
             }
             removed.push({ ...item, path: verified.safePath });
             continue;
-          } else if (item.kind === "dir") {
+          } else if (item.kind === "dir" && item.category !== "codex-home-copies" && item.category !== "build-caches") {
             if (hasUncommittedGitChanges(verified.safePath, gitExec)) {
               skippedActive.push({ path: verified.safePath, reason: "git repo became dirty on recheck" });
               continue;

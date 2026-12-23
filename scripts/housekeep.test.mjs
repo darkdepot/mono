@@ -560,6 +560,10 @@ test("B2: codex-home copies are deleted only when older than 7 days by mtime of 
 
   const staleQaHome = path.join(monoRoot, "qa", "MONO-50", "a".repeat(40), "run-old", "codex-home");
   writeFile(path.join(staleQaHome, "models_cache.json"), "stale-qa", tenDaysAgo);
+  // Codex plugin cache inside codex-home often holds a partial/dirty .git checkout; it is still ephemeral cache, not a user repo.
+  const pluginCacheRepo = path.join(staleQaHome, ".tmp", "plugins");
+  makeCleanGitRepo(pluginCacheRepo);
+  writeFile(path.join(pluginCacheRepo, "partial-plugin.json"), "cache\n");
   setMtimeRecursive(staleQaHome, tenDaysAgo);
 
   const staleEvStructural = path.join(stateRoot, "evidence", "mono-agent-workflow", "qa", "MONO-50", "deadbeef", "live", "codex", "home");
