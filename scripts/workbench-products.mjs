@@ -3,7 +3,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, productId } from './settings.mjs';
 import { isMain, readJson } from './runtime.mjs';
 import { checkLinear } from './workbench-linear.mjs';
@@ -14,10 +13,13 @@ function requireProduct(ok, reason) {
 
 function physical(dir) {
   requireProduct(path.isAbsolute(dir) && fs.realpathSync(dir) === dir && !/[\r\n]/.test(dir), 'нужен физический путь ' + dir);
-  const stat = fs.lstatSync(dir, { bigint: true });
+  const stat = fs.lstatSync(dir);
   requireProduct(stat.isDirectory(), 'нет каталога ' + dir);
-  return { dir, dev: String(stat.dev), ino: String(stat.ino) };
+  return { dir };
 }
+
+const sameDir = (a, b) => Boolean(a?.dir && b?.dir && a.dir === b.dir);
+const sameCheckout = (a, b) => sameDir(a, b) && sameDir(a.git, b.git) && sameDir(a.common, b.common);
 
 function regular(file, optional = false) {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -90,10 +92,8 @@ export function checkSettings(binding, raw, mode) {
     binding.teamName.trim() && binding.teamName === raw.linearTeam, 'изменён продукт или команда ' + binding.product);
 }
 
-// Restores keep the path, moves keep the physical identity. Either is enough
-// to forbid fallback on a partial process read. selectProduct requires both.
 function knownLocation(saved, current) {
-  return saved.dir === current.dir || (saved.dev === current.dev && saved.ino === current.ino);
+  return sameDir(saved, current);
 }
 
 function knownCommon(copies, owner) {
@@ -155,12 +155,12 @@ function checkProductConfig(binding, mode) {
 export function checkProduct(binding, cwd, mode, common) {
   const { productRoot, checkouts } = binding;
   const pinned = checkouts.find(item => item.dir === cwd);
-  const owner = pinned ?? checkouts.find(item => isDeepStrictEqual(item.common, common));
+  const owner = pinned ?? checkouts.find(item => sameDir(item.common, common));
   requireProduct(owner, 'чужое рабочее дерево ' + cwd);
   for (const dir of new Set([productRoot, owner.dir])) {
-    requireProduct(isDeepStrictEqual(checkout(dir, binding), checkouts.find(item => item.dir === dir)), 'заменена копия ' + dir);
+    requireProduct(sameCheckout(checkout(dir, binding), checkouts.find(item => item.dir === dir)), 'заменена копия ' + dir);
   }
-  if (!pinned) requireProduct(isDeepStrictEqual(checkout(cwd, binding).common, owner.common), 'изменён источник Git');
+  if (!pinned) requireProduct(sameDir(checkout(cwd, binding).common, owner.common), 'изменён источник Git');
   checkProductConfig(binding, mode);
 }
 
@@ -222,7 +222,7 @@ function linkedCheckout(copies, locations) {
   for (const copy of copies) {
     const gitDir = copy.common?.dir ?? path.join(copy.dir, '.git');
     const current = copy.common || !fs.lstatSync(gitDir).isFile() ? physical(gitDir) : worktreeOwner(copy.dir, true);
-    if (copy.common && !isDeepStrictEqual(current, copy.common)) return true;
+    if (copy.common && !sameDir(current, copy.common)) return true;
     if (seen.has(current.dir)) continue;
     seen.add(current.dir);
     const trees = path.join(current.dir, 'worktrees');
@@ -272,7 +272,7 @@ export function selectProduct(ready, cwd) {
   if (!matches.length) {
     try { common = worktreeOwner(cwd); }
     catch { throw new Error('Workbench: нет регистрации или обратной ссылки Git для ' + cwd); }
-    matches = ready.products.filter(row => row.binding.checkouts.some(copy => isDeepStrictEqual(copy.common, common)));
+    matches = ready.products.filter(row => row.binding.checkouts.some(copy => sameDir(copy.common, common)));
   }
   requireProduct(matches.length === 1, 'нет единственной регистрации рабочей папки ' + cwd);
   const selected = matches[0];

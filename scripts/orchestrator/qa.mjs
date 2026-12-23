@@ -18,7 +18,6 @@ import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
 import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
-import { assertDirectLaunchAllowed } from '../workbench-holders.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 // MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
@@ -118,7 +117,6 @@ function progress(action, args, resumeLaunch) {
 }
 
 async function launchClaudeQa(identity, args, checkExpected, budget) {
-  assertDirectLaunchAllowed();
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
     definition: args.definition, name: args.name, 'session-started': args['session-started'] }, {}, budget);
@@ -152,9 +150,6 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
 export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
     const [command, ...argv] = argvInput;
-    if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'publish-gpt'].includes(command)) {
-      assertDirectLaunchAllowed();
-    }
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
     const budget = processBudget();
     const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench';
