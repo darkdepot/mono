@@ -21,7 +21,7 @@ import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
-import { claudeReadyDigest, readRegularFile, setPublicationCodexDeferred } from './workbench-publication.mjs';
+import { claudeReadyDigest, neutralizeLegacyCompactionHook, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, isOperationProcessDead, nextRollbackPublicationNumber, preserveRollbackOrigin, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, stageAdapterCopy, updateOperation } from './workbench-operation.mjs';
 import {
   agentLogPath,
@@ -3781,8 +3781,144 @@ export async function installAntigravity(input, overrides = {}) {
   }
 }
 
+// Canonicalize parent directory aliases (e.g. /var -> /private/var) without resolving a final symlink
+// on the profile entry itself, so an excluded symlink pointing to an active profile never excludes it.
+const profileEntryLocation = dir => {
+  const resolved = path.resolve(dir);
+  return path.join(resolvedLocation(path.dirname(resolved)), path.basename(resolved));
+};
+
+const isRegularFile = file => {
+  try { return Boolean(fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()); }
+  catch { return false; }
+};
+
+const isRealDirectory = dir => {
+  try { return Boolean(fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()); }
+  catch { return false; }
+};
+
+// Removes legacy Mono-generated `# mono-workbench-u3:` PreToolUse and `PreCompact` entries
+// ONLY from direct home Claude profiles (`~/.claude` and `~/.claude-*`, with byte-exact backup
+// and concurrent-write retry), and neutralizes exact released copies of `defer-auto-compaction.sh`
+// under orchestrator roots (`~/.mono-agent-workflow/orchestrator/*/hooks/`) without modifying
+// product repositories or custom profiles outside `~/.claude*`.
+export function cleanupLegacyClaudeU3Hooks({
+  home = os.homedir(),
+  profileDirs = [],
+  orchestratorRoots = [],
+  productsRoot = null,
+  excludePlaces = [],
+  exclude = null,
+} = {}) {
+  const canonicalHome = home ? resolvedLocation(path.resolve(home)) : null;
+  const excludedSet = new Set(excludePlaces.filter(Boolean).map(profileEntryLocation));
+  const isExcluded = dir => excludedSet.has(profileEntryLocation(dir)) || Boolean(exclude?.(dir));
+  const isDirectHomeClaudeProfile = dir => {
+    if (!canonicalHome || !dir || typeof dir !== 'string') return false;
+    const resolved = path.resolve(dir);
+    const parent = resolvedLocation(path.dirname(resolved));
+    const name = path.basename(resolved);
+    if (parent !== canonicalHome) return false;
+    if (name !== '.claude' && !name.startsWith('.claude-')) return false;
+    return isRealDirectory(resolved);
+  };
+  const settingsTargets = [];
+  const seenSettings = new Set();
+  const addSettingsFile = file => {
+    if (!file || typeof file !== 'string') return;
+    const resolved = path.resolve(file);
+    // Only regular files enter deduplication so a symlink never shadows its regular target
+    // and symlinks themselves are never modified.
+    if (!isRegularFile(resolved)) return;
+    const key = resolvedLocation(resolved);
+    if (seenSettings.has(key)) return;
+    seenSettings.add(key);
+    settingsTargets.push(resolved);
+  };
+  const addProfileDir = dir => {
+    if (!isDirectHomeClaudeProfile(dir)) return;
+    const resolved = path.resolve(dir);
+    if (isExcluded(resolved)) return;
+    addSettingsFile(path.join(resolved, 'settings.json'));
+  };
+  for (const dir of profileDirs) addProfileDir(dir);
+  if (home && fs.existsSync(home)) {
+    try {
+      for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+        if (entry.name !== '.claude' && !entry.name.startsWith('.claude-')) continue;
+        if (!entry.isDirectory()) continue;
+        addProfileDir(path.join(home, entry.name));
+      }
+    } catch { /* missing or unreadable home is never fatal */ }
+  }
+
+  const cleaned = [];
+  const warnings = [];
+  const errors = [];
+  for (const settingsFile of settingsTargets) {
+    try {
+      const res = removeLegacyU3Hooks(settingsFile, { tag: null, includePreCompact: true, backup: true });
+      if (res.error) errors.push({ file: settingsFile, error: res.error });
+      else if (res.warning) warnings.push({ file: settingsFile, warning: res.warning });
+      else if (res.changed) cleaned.push(res);
+    } catch (error) {
+      errors.push({ file: settingsFile, error: error.message });
+    }
+  }
+
+  const hookFiles = [];
+  const seenHooks = new Set();
+  const addOrchRoot = dir => {
+    if (!dir || typeof dir !== 'string') return;
+    const hookFile = path.join(path.resolve(dir), 'hooks/defer-auto-compaction.sh');
+    if (!isRegularFile(hookFile)) return;
+    const key = resolvedLocation(hookFile);
+    if (seenHooks.has(key)) return;
+    seenHooks.add(key);
+    hookFiles.push(hookFile);
+  };
+  for (const dir of orchestratorRoots) addOrchRoot(dir);
+  const orchBase = productsRoot
+    ? path.resolve(productsRoot)
+    : (home ? path.join(path.resolve(home), '.mono-agent-workflow/orchestrator') : null);
+  if (orchBase && fs.existsSync(orchBase)) {
+    try {
+      for (const entry of fs.readdirSync(orchBase, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        addOrchRoot(path.join(orchBase, entry.name));
+      }
+    } catch { /* missing or unreadable orchestrator base is never fatal */ }
+  }
+
+  const neutralizedCompactionHooks = [];
+  for (const hookFile of hookFiles) {
+    try {
+      const res = neutralizeLegacyCompactionHook(hookFile);
+      if (res.warning) warnings.push({ file: hookFile, warning: res.warning });
+      else if (res.changed) neutralizedCompactionHooks.push(res);
+    } catch (error) {
+      errors.push({ file: hookFile, error: error.message });
+    }
+  }
+  return { cleaned, neutralizedCompactionHooks, warnings, errors };
+}
+
 export async function installPack(input, overrides = {}) {
   const outcomeResult = await installMultiPlace(input, overrides);
+  if (!input?.checkAdmission && outcomeResult.outcome === 'installed') {
+    const home = input?.home ?? input?.env?.HOME ?? os.homedir();
+    const u3Cleanup = cleanupLegacyClaudeU3Hooks({
+      home,
+      orchestratorRoots: input?.root ? [input.root] : [],
+      productsRoot: input?.productsRoot ?? null,
+      excludePlaces: [...(outcomeResult.removedPlaces ?? []), ...(input?.removePlaces ?? [])],
+    });
+    if (u3Cleanup.cleaned.length) outcomeResult.removedLegacyU3Hooks = u3Cleanup.cleaned;
+    if (u3Cleanup.neutralizedCompactionHooks.length) outcomeResult.neutralizedCompactionHooks = u3Cleanup.neutralizedCompactionHooks;
+    if (u3Cleanup.warnings.length) outcomeResult.legacyHookCleanupWarnings = u3Cleanup.warnings;
+    if (u3Cleanup.errors.length) outcomeResult.removedLegacyU3HookErrors = u3Cleanup.errors;
+  }
   if (input?.antigravity && !input?.checkAdmission) {
     if (outcomeResult.outcome === 'installed') {
       let agy;

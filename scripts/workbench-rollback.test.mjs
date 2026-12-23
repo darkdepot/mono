@@ -16,7 +16,6 @@ import {
   JQ_DEFAULT_BIN,
   U3_REFUSAL_GUIDANCE,
   atomicJson,
-  buildU3HookEntry,
   classifySession,
   hasValidAdoption,
   installBoundaryScript,
@@ -35,7 +34,6 @@ import {
   resolveSessionPublication,
   retireTestSession,
   testRegistryPath,
-  upsertSettingsHook,
 } from './workbench-publication.mjs';
 import {
   ADAPTER_RELATIVE_FILES,
@@ -990,12 +988,9 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   });
   assert.equal(candRes.publication.number, 2);
 
-  // Record controlled U9 fault BEFORE fault damages probe settings entry!
+  // Record controlled U9 fault; MONO-1122: probe setup and rollback never inject mono-workbench-u3 hooks.
   recordControlledFault(pRoot, { type: 'pack-corrupt', note: 'simulated second-profile fault' });
-  // Simulate fault deleting the temporary `probe:u9fault` entry from claude settings.json.
-  const damaged = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8'));
-  damaged.hooks.PreToolUse = damaged.hooks.PreToolUse.filter(e => !isTaggedU3Entry(e, 'probe:u9fault'));
-  atomicJson(claudeSettingsFile, damaged);
+  assert.equal(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks?.PreToolUse?.some(e => isTaggedU3Entry(e)) ?? false, false);
 
   // Roll back ONLY probe root to baseline under NEW publication #3!
   const rb = rollbackProbeToBaseline({
@@ -1008,14 +1003,14 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   assert.equal(rb.publication.version, '1.1.0');
   assert.equal(rb.publication.packRoots.claude, baseRes.baseline.baselinePackRoot);
   assert.equal(rb.workTouched, false);
-  // Temporary U3 entry MUST be restored before switching back, and addressed sessions MUST NOT be isolated!
-  const restoredHooks = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse;
-  assert.ok(restoredHooks.some(e => isTaggedU3Entry(e, 'probe:u9fault')), 'controlled fault must restore probe U3 entry');
+  // MONO-1122: rollback injects no mono-workbench-u3 hook, and addressed sessions MUST NOT be isolated!
+  const restoredHooks = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks?.PreToolUse ?? [];
+  assert.equal(restoredHooks.some(e => isTaggedU3Entry(e)), false, 'probe rollback must not inject mono-workbench-u3 entry');
   const regAfterFault = readTestRegistry(f.root);
   assert.equal(regAfterFault.entries.find(e => e.claudeId === 'cl-p1').isolated ?? false, false);
   assert.equal(regAfterFault.entries.find(e => e.claudeId === 'cl-p2').isolated ?? false, false);
 
-  // Cleanup MUST keep temporary U3 entry until proven reading of both sessions!
+  // Cleanup still defers until proven reading of both sessions!
   const earlyClean = cleanupLabeledProbe({ home: f.home, workRoot: f.root, label: 'u9fault', extraProfiles: [f.depot], env: f.env });
   assert.equal(earlyClean.keptForControlledFault, true);
   assert.deepEqual(earlyClean.pendingProvenReads, ['cl-p1', 'cl-p2']);
@@ -1024,7 +1019,7 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   recordControlledFaultProvenRead(pRoot, 'cl-p2');
   const finalClean = cleanupLabeledProbe({ home: f.home, workRoot: f.root, label: 'u9fault', extraProfiles: [f.depot], env: f.env });
   assert.equal(finalClean.keptForControlledFault, false);
-  assert.equal(finalClean.removedFrom.length, 2);
+  assert.equal(finalClean.removedFrom.length, 0);
 
   // Work installation artifacts MUST be byte-for-byte identical throughout!
   assert.equal(shaFile(workReadyFile), workReadyShaBefore);

@@ -13,10 +13,8 @@ import { defaultTransitionRules, finalizeWorkbenchPublication, pinAgents, publis
 import { configuredProfiles, detectConnectors, discoverProfiles, profileName, PROFILES_FILE } from './workbench-profiles.mjs';
 import {
   JQ_DEFAULT_BIN,
-  buildU3HookEntry,
   canCleanupCandidateRoot,
   handoverTestSession,
-  installBoundaryScript,
   monoStateRoot,
   probeRootFor,
   readProbeManifest,
@@ -27,7 +25,6 @@ import {
   reserveTestSession,
   retargetTestSession,
   retireTestSession,
-  upsertSettingsHook,
   upsertU12DeliveryBanHook,
   validProbeLabel,
   verifyJq,
@@ -36,7 +33,6 @@ import {
 import {
   canRemoveControlledFaultEntry,
   createReadOnlyBaselineCopy,
-  ensureProbeBoundaryEntryRestored,
   isolateProbeSessionsInRegistry,
   probeBaselinePath,
   publishRollbackPublication,
@@ -117,34 +113,13 @@ export function prepareLabeledProbe({
       throw new Error('В профилях машины отсутствуют профили из манифеста корня проб');
     }
     const allowedOwners = profiles.map(p => p.dir);
-    // Isolate candidate boundary script inside the probe root so working hooks stay untouched.
-    // Older baseline packs (e.g. pre-T4 releases) lack workbench-operation.mjs; fall back to this installer's scripts.
-    const packScriptsDir = path.join(packRoot, 'scripts');
-    const boundarySourceDir = fs.existsSync(path.join(packScriptsDir, 'workbench-operation.mjs'))
-      ? packScriptsDir
-      : import.meta.dirname;
-    const { script: boundaryScript } = installBoundaryScript(root, boundarySourceDir);
-    const tag = 'probe:' + label;
-
-    // Order per U27 + U12: registry & manifest -> temporary U3 entry + U12 delivery ban -> publication -> readiness.
+    // Order per U27 + U12: registry & manifest -> U12 delivery ban -> publication -> readiness.
+    // MONO-1122: global mono-workbench-u3 PreToolUse hook is no longer generated.
     for (const prof of profiles) {
       const addressed = savedManifest.manifest.sessions
         .filter(s => s.profile === prof.name)
         .map(s => s.claudeId);
-      const entry = buildU3HookEntry({
-        tag,
-        sessionIds: addressed,
-        root,
-        monoRoot: workRoot,
-        profile: prof.name,
-        configDir: prof.dir,
-        mode: 'probe',
-        boundaryScript,
-        nodeBin,
-        jqBin,
-      });
       const sf = path.join(prof.dir, 'settings.json');
-      upsertSettingsHook(sf, tag, entry);
       if (addressed.length) {
         upsertU12DeliveryBanHook(sf, addressed, { jqBin });
       }
@@ -331,9 +306,8 @@ export function prepareProbeBaseline({
 
 // U6 probe-root rollback: rolls back ONLY this probe root to its read-only baseline
 // under a NEW publication number N+1 (preserving testIds and invalidating prior adoptions).
-// Never touches work ready.json, work publication, work U3 entry, foreign settings, or test registry.
-// Under a recorded U9 controlled fault, restores the probe's temporary U3 entry before switching
-// back and keeps addressed sessions un-isolated so they adopt N+1 or continue via adapter.
+// Never touches work ready.json, work publication, foreign settings, or test registry.
+// Under a recorded U9 controlled fault, keeps addressed sessions un-isolated so they adopt N+1 or continue via adapter.
 export function rollbackProbeToBaseline({
   home = defaultHome,
   workRoot = monoStateRoot(home),
@@ -360,18 +334,6 @@ export function rollbackProbeToBaseline({
   const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
   const discovered = discoverProfiles(realHome, [...listed, ...extraProfiles, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])]);
   const profiles = discovered.filter(p => savedManifest.manifest.profiles.includes(p.name));
-
-  // If a controlled U9 fault removed or damaged the probe's temporary U3 entry, restore it BEFORE switching back.
-  ensureProbeBoundaryEntryRestored({
-    probeRoot: root,
-    workRoot,
-    label,
-    profiles,
-    manifest: savedManifest.manifest,
-    sourceScriptsDir,
-    nodeBin,
-    jqBin,
-  });
 
   const priorPub = readPublication(root, { home: realHome, mode: 'probe', allowLegacyPub0: false });
   const baselinePackRoot = baseline.baselinePackRoot;

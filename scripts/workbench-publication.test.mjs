@@ -8,13 +8,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  BOUNDARY_HOOK_TIMEOUT_SEC,
   JQ_DEFAULT_BIN,
   MAX_U4_RULE_BYTES,
   MIN_CLAUDE_VERSION,
   U3_REFUSAL_GUIDANCE,
   atomicJson,
-  buildU3HookEntry,
   checkLiveClaudeVersions,
   checkRegistryBeforeSelection,
   classifyFreshness,
@@ -25,11 +23,13 @@ import {
   hasValidAdoption,
   installBoundaryScript,
   inspectJournalIdentity,
+  isLegacyMonoPreCompactEntry,
   isTaggedU3Entry,
   isU12DeliveryBanEntry,
   listRetiredReceipts,
   markPublicationReady,
   monoStateRoot,
+  neutralizeLegacyCompactionHook,
   preparePublication,
   prepareU4Bundle,
   probeRootFor,
@@ -40,13 +40,14 @@ import {
   readU4Bundle,
   receiptFile,
   recordAdoption,
+  RELEASED_COMPACTION_HOOK_SHA256,
+  removeLegacyU3Hooks,
   removeSettingsHook,
   removeU12DeliveryBanHook,
   reserveTestSession,
   resolveSessionPublication,
   retargetTestSession,
   retireTestSession,
-  upsertSettingsHook,
   verifyJq,
   verifyU4Chain,
   writeProbeManifest,
@@ -58,6 +59,7 @@ import { checkWorkbenchRole } from './workbench-roles.mjs';
 import { NOT_INSTALLED, antigravityPackDir } from './workbench-profiles.mjs';
 import { timeline } from './workbench-log.mjs';
 import { pathToFileURL } from 'node:url';
+import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
 import { installPack } from './pack-install.mjs';
 import { registerAntigravityPackRoot } from './workbench-install.mjs';
 import { AGY_INSTALL_METADATA } from './pack-catalog.mjs';
@@ -218,30 +220,253 @@ test('Publication 0 recognition over 0.75.1, unified publication across profiles
   assert.equal(readyPub.ready, true);
   assert.ok(Number.isFinite(Date.parse(readyPub.readyAt)));
 
-  // Foreign settings.json entries are preserved byte-for-byte after U3 upsert + removal.
+  // Legacy U3 hook removal preserves foreign settings/hooks, writes backup first, and is repeat-safe.
   const sf = path.join(claude, 'settings.json');
   const origSettings = JSON.parse(fs.readFileSync(sf, 'utf8'));
-  const entry = buildU3HookEntry({
-    tag: 'work', sessionIds: ['cl-work-1'], root: monoRoot, monoRoot, profile: 'claude', configDir: claude,
-    boundaryScript: path.join(monoRoot, 'hooks/workbench-boundary.mjs'),
-  });
-  // U3 entry must NEVER be background (no async, no asyncRewake) and must have onFailure: "block".
-  assert.equal(entry.hooks[0].onFailure, 'block');
-  assert.equal(entry.hooks[0].timeout, BOUNDARY_HOOK_TIMEOUT_SEC);
-  assert.equal(Object.hasOwn(entry.hooks[0], 'async'), false);
-  assert.equal(Object.hasOwn(entry.hooks[0], 'asyncRewake'), false);
+  const makeMonoU3Cmd = ({ tag, ids = [], mode = 'work' }) => {
+    const q = v => `'${String(v).replaceAll("'", "'\\''")}'`;
+    const lines = [
+      `# mono-workbench-u3:${tag}`,
+      'input=$(cat) || exit 2',
+      '[ -n "$input" ] || exit 2',
+      `sid=$(printf '%s' "$input" | ${q('/usr/bin/jq')} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 2`,
+      ...(ids.length ? ['case "$sid" in', `  ${ids.map(q).join('|')}) ;;`, '  *) exit 0 ;;', 'esac'] : ['exit 0']),
+      `printf '%s' "$input" | ${q(process.execPath)} ${q(path.join(monoRoot, 'hooks/workbench-boundary.mjs'))} --root ${q(monoRoot)} --mono-root ${q(monoRoot)} --profile ${q('claude')} --config-dir ${q(claude)} --mode ${q(mode)} --expected-sid "$sid" || exit 2`,
+    ];
+    return `/bin/sh -c ${q(lines.join('\n'))}`;
+  };
+  const workU3Cmd = makeMonoU3Cmd({ tag: 'work', ids: ['cl-work-1', 'cl-work-2'], mode: 'work' });
+  const probeU3Cmd = makeMonoU3Cmd({ tag: 'probe:old', ids: [], mode: 'probe' });
+  const seeded = {
+    ...origSettings,
+    hooks: {
+      ...origSettings.hooks,
+      Stop: [{ hooks: [{ type: 'command', command: 'echo foreign-stop' }] }],
+      PreToolUse: [
+        ...origSettings.hooks.PreToolUse,
+        {
+          matcher: '.*',
+          hooks: [
+            { type: 'command', command: workU3Cmd, timeout: 15, onFailure: 'block' },
+          ],
+        },
+        {
+          matcher: '.*',
+          hooks: [
+            { type: 'command', command: 'echo foreign-wildcard' },
+            { type: 'command', command: probeU3Cmd, timeout: 15, onFailure: 'block' },
+          ],
+        },
+      ],
+    },
+  };
+  atomicJson(sf, seeded);
+  const seededRaw = fs.readFileSync(sf, 'utf8');
+  assert.equal(isTaggedU3Entry(seeded.hooks.PreToolUse[1], 'work'), true);
+  assert.equal(isTaggedU3Entry(seeded.hooks.PreToolUse[2], 'probe:old'), true);
 
-  upsertSettingsHook(sf, 'work', entry);
-  const afterUpsert = JSON.parse(fs.readFileSync(sf, 'utf8'));
-  assert.equal(afterUpsert.custom, 'preserve-me');
-  assert.deepEqual(afterUpsert.hooks.PreToolUse[0], origSettings.hooks.PreToolUse[0]);
-  assert.equal(isTaggedU3Entry(afterUpsert.hooks.PreToolUse[1], 'work'), true);
+  const removed = removeLegacyU3Hooks(sf, { backup: true });
+  assert.equal(removed.changed, true);
+  assert.equal(removed.removed, 2);
+  assert.ok(removed.backup && fs.existsSync(removed.backup));
+  assert.equal(fs.readFileSync(removed.backup, 'utf8'), seededRaw);
+  const afterCleanup = JSON.parse(fs.readFileSync(sf, 'utf8'));
+  assert.equal(afterCleanup.custom, 'preserve-me');
+  assert.deepEqual(afterCleanup.hooks.Stop, seeded.hooks.Stop);
+  assert.deepEqual(afterCleanup.hooks.PreToolUse, [
+    origSettings.hooks.PreToolUse[0],
+    { matcher: '.*', hooks: [{ type: 'command', command: 'echo foreign-wildcard' }] },
+  ]);
 
-  removeSettingsHook(sf, 'work');
-  assert.deepEqual(JSON.parse(fs.readFileSync(sf, 'utf8')), origSettings);
+  // Repeat run changes nothing and creates no second backup; missing file is not an error.
+  const repeat = removeLegacyU3Hooks(sf, { backup: true });
+  assert.equal(repeat.changed, false);
+  assert.equal(repeat.removed, 0);
+  assert.equal(repeat.backup, null);
+  const missing = removeLegacyU3Hooks(path.join(home, 'nonexistent-profile/settings.json'), { backup: true });
+  assert.equal(missing.changed, false);
+  assert.equal(missing.error, undefined);
+  assert.equal(removeSettingsHook(sf, 'work'), false);
 });
 
-test('U3 shell entry: /usr/bin/jq self-test, failure isolation for unrelated chats & CLI, nested tool_input.session_id, and Claude version >= 2.1.295', t => {
+test('MONO-1122 Astra #1/#2/#3/#5: concurrent write retry/defer, exact U3/PreCompact matching, fchmod mode under strict umask, and compaction hook neutralization', t => {
+  const { home, monoRoot, claude } = makeTempHome(t);
+  const q = v => `'${String(v).replaceAll("'", "'\\''")}'`;
+  const makeMonoU3Cmd = ({ tag, ids = [], mode = 'work' }) => {
+    const lines = [
+      `# mono-workbench-u3:${tag}`,
+      'input=$(cat) || exit 2',
+      '[ -n "$input" ] || exit 2',
+      `sid=$(printf '%s' "$input" | ${q('/usr/bin/jq')} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 2`,
+      ...(ids.length ? ['case "$sid" in', `  ${ids.map(q).join('|')}) ;;`, '  *) exit 0 ;;', 'esac'] : ['exit 0']),
+      `printf '%s' "$input" | ${q(process.execPath)} ${q(path.join(monoRoot, 'hooks/workbench-boundary.mjs'))} --root ${q(monoRoot)} --mono-root ${q(monoRoot)} --profile ${q('claude')} --config-dir ${q(claude)} --mode ${q(mode)} --expected-sid "$sid" || exit 2`,
+    ];
+    return `/bin/sh -c ${q(lines.join('\n'))}`;
+  };
+
+  // --- #2: Strict matching removes ONLY genuine Mono U3 commands; foreign hooks with the marker substring stay untouched ---
+  const strictSf = path.join(claude, 'settings.json');
+  const realWorkCmd = makeMonoU3Cmd({ tag: 'work', ids: ['01b7f6d3-91f7-4445-a269-0e95cb52a46c'], mode: 'work' });
+  const realEmptyCmd = makeMonoU3Cmd({ tag: 'probe:empty', ids: [], mode: 'probe' });
+  const foreignMarkerEcho = { matcher: '.*', hooks: [{ type: 'command', command: "echo '# mono-workbench-u3:work'" }] };
+  const foreignShortShell = { matcher: '.*', hooks: [{ type: 'command', command: "/bin/sh -c '# mono-workbench-u3:work\nexit 0'" }] };
+  const foreignChained = { matcher: '.*', hooks: [{ type: 'command', command: `${realWorkCmd} && echo foreign` }] };
+  const foreignWrongMatcher = { matcher: 'Bash', hooks: [{ type: 'command', command: realWorkCmd }] };
+  const foreignOtherScript = {
+    matcher: '.*',
+    hooks: [{ type: 'command', command: realWorkCmd.replace('workbench-boundary.mjs', 'custom-guard.mjs') }],
+  };
+  assert.equal(isTaggedU3Entry({ matcher: '.*', hooks: [{ type: 'command', command: realWorkCmd }] }, 'work'), true);
+  assert.equal(isTaggedU3Entry({ matcher: '.*', hooks: [{ type: 'command', command: realEmptyCmd }] }, 'probe:empty'), true);
+  for (const foreign of [foreignMarkerEcho, foreignShortShell, foreignChained, foreignWrongMatcher, foreignOtherScript]) {
+    assert.equal(isTaggedU3Entry(foreign), false, 'foreign entry must never match Mono U3: ' + JSON.stringify(foreign));
+  }
+  atomicJson(strictSf, {
+    custom: 'keep',
+    hooks: {
+      PreToolUse: [
+        foreignMarkerEcho,
+        { matcher: '.*', hooks: [{ type: 'command', command: realWorkCmd, timeout: 15, onFailure: 'block' }] },
+        foreignShortShell,
+        foreignChained,
+        foreignWrongMatcher,
+        foreignOtherScript,
+        { matcher: '.*', hooks: [{ type: 'command', command: realEmptyCmd, timeout: 15, onFailure: 'block' }] },
+      ],
+    },
+  });
+  const strictRes = removeLegacyU3Hooks(strictSf, { backup: false });
+  assert.equal(strictRes.changed, true);
+  assert.equal(strictRes.removed, 2);
+  assert.deepEqual(JSON.parse(fs.readFileSync(strictSf, 'utf8')).hooks.PreToolUse, [
+    foreignMarkerEcho,
+    foreignShortShell,
+    foreignChained,
+    foreignWrongMatcher,
+    foreignOtherScript,
+  ]);
+
+  // --- #1: Compare-and-swap retry preserves concurrent Claude write, and defers with warning after 5 racing attempts ---
+  const raceSf = path.join(home, 'race-settings.json');
+  const initialRaceDoc = {
+    theme: 'dark',
+    hooks: { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: realWorkCmd, timeout: 15, onFailure: 'block' }] }] },
+  };
+  atomicJson(raceSf, initialRaceDoc);
+  const raceRes = removeLegacyU3Hooks(raceSf, {
+    backup: true,
+    beforeRename: ({ attempt }) => {
+      if (attempt === 1) {
+        // Simulate Claude adding a new setting between our read and rename.
+        atomicJson(raceSf, { ...initialRaceDoc, concurrentClaudeKey: 'preserved-on-retry' });
+      }
+    },
+  });
+  assert.equal(raceRes.changed, true);
+  assert.equal(raceRes.removed, 1);
+  const afterRace = JSON.parse(fs.readFileSync(raceSf, 'utf8'));
+  assert.equal(afterRace.concurrentClaudeKey, 'preserved-on-retry', 'concurrent Claude write must survive retry');
+  assert.equal(afterRace.hooks, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(raceRes.backup, 'utf8')).concurrentClaudeKey, 'preserved-on-retry');
+
+  // Exhaust all 5 attempts -> file untouched with latest write, zero orphan tmp/bak files, warning returned.
+  const busyDir = path.join(home, 'busy-profile');
+  fs.mkdirSync(busyDir, { recursive: true });
+  const busySf = path.join(busyDir, 'settings.json');
+  atomicJson(busySf, initialRaceDoc);
+  let seenAttempts = 0;
+  const busyRes = removeLegacyU3Hooks(busySf, {
+    backup: true,
+    beforeRename: ({ attempt }) => {
+      seenAttempts = attempt;
+      atomicJson(busySf, { ...initialRaceDoc, claudeSeq: attempt });
+    },
+  });
+  assert.equal(seenAttempts, 5);
+  assert.equal(busyRes.changed, false);
+  assert.equal(busyRes.deferred, true);
+  assert.match(busyRes.warning ?? '', /параллельно.*5/u);
+  assert.equal(JSON.parse(fs.readFileSync(busySf, 'utf8')).claudeSeq, 5, 'latest concurrent write must stay intact');
+  assert.deepEqual(fs.readdirSync(busyDir), ['settings.json'], 'no orphan tmp or bak files after deferred retries');
+
+  // --- #3: Exact permission bits preserved via fchmod regardless of strict umask (0o077) ---
+  const modeDir = path.join(home, 'mode-profile');
+  fs.mkdirSync(modeDir, { recursive: true });
+  const modeSf = path.join(modeDir, 'settings.json');
+  const atomicModeFile = path.join(modeDir, 'atomic-644.json');
+  const prevUmask = process.umask(0o077);
+  try {
+    fs.writeFileSync(modeSf, JSON.stringify(initialRaceDoc, null, 2) + '\n');
+    fs.chmodSync(modeSf, 0o644);
+    assert.equal(fs.statSync(modeSf).mode & 0o777, 0o644);
+
+    const modeRes = removeLegacyU3Hooks(modeSf, { backup: true });
+    assert.equal(modeRes.changed, true);
+    assert.equal(fs.statSync(modeSf).mode & 0o777, 0o644, 'settings.json must keep 0o644 under umask 0o077');
+    assert.equal(fs.statSync(modeRes.backup).mode & 0o777, 0o644, 'backup file must keep 0o644 under umask 0o077');
+
+    atomicJson(atomicModeFile, { ok: true }, 0o644);
+    assert.equal(fs.statSync(atomicModeFile).mode & 0o777, 0o644, 'atomicJson must preserve explicit mode via fchmod');
+
+    // --- #5: Exact PreCompact removal + neutralization of exact released defer-auto-compaction.sh ---
+    const prodRoot = path.join(home, '.mono-agent-workflow/orchestrator/demo-prod');
+    const monoPreCompactCmd = `bash ${prodRoot}/hooks/defer-auto-compaction.sh ${prodRoot}`;
+    const foreignManualCompact = { matcher: 'manual', hooks: [{ type: 'command', command: monoPreCompactCmd }] };
+    const foreignCustomCompact = { matcher: 'auto', hooks: [{ type: 'command', command: 'bash /usr/local/bin/my-compact.sh' }] };
+    const foreignChainedCompact = { matcher: 'auto', hooks: [{ type: 'command', command: `${monoPreCompactCmd} && echo keep` }] };
+    const monoCompactEntry = {
+      matcher: 'auto',
+      hooks: [{ type: 'command', command: monoPreCompactCmd, timeout: 10, statusMessage: 'Проверяю безопасную границу для компакшна' }],
+    };
+    assert.equal(isLegacyMonoPreCompactEntry(monoCompactEntry), true);
+    assert.equal(isLegacyMonoPreCompactEntry(foreignManualCompact), false);
+    assert.equal(isLegacyMonoPreCompactEntry(foreignCustomCompact), false);
+    assert.equal(isLegacyMonoPreCompactEntry(foreignChainedCompact), false);
+
+    const compactSf = path.join(modeDir, 'project-settings.json');
+    fs.writeFileSync(compactSf, JSON.stringify({
+      env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '75' },
+      hooks: { PreCompact: [monoCompactEntry, foreignManualCompact, foreignCustomCompact, foreignChainedCompact] },
+    }, null, 2) + '\n');
+    fs.chmodSync(compactSf, 0o644);
+    const compactRes = removeLegacyU3Hooks(compactSf, { includePreCompact: true, backup: true });
+    assert.equal(compactRes.changed, true);
+    assert.equal(compactRes.removed, 1);
+    const compactAfter = JSON.parse(fs.readFileSync(compactSf, 'utf8'));
+    assert.deepEqual(compactAfter.env, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '75' });
+    assert.deepEqual(compactAfter.hooks.PreCompact, [foreignManualCompact, foreignCustomCompact, foreignChainedCompact]);
+    assert.equal(fs.statSync(compactSf).mode & 0o777, 0o644);
+
+    // Exact released defer-auto-compaction.sh (SHA-256 61f04aad...) becomes a harmless allow-all no-op keeping 0o755;
+    // user-modified copy stays untouched.
+    const hooksDir = path.join(prodRoot, 'hooks');
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const hookFile = path.join(hooksDir, 'defer-auto-compaction.sh');
+    const releasedScript = RELEASED_COMPACTION_HOOK_SOURCE;
+    assert.equal(RELEASED_COMPACTION_HOOK_SHA256.has(crypto.createHash('sha256').update(releasedScript).digest('hex')), true);
+    fs.writeFileSync(hookFile, releasedScript);
+    fs.chmodSync(hookFile, 0o755);
+
+    const neut1 = neutralizeLegacyCompactionHook(hookFile);
+    assert.equal(neut1.changed, true);
+    assert.equal(fs.statSync(hookFile).mode & 0o777, 0o755, 'neutralized hook must preserve 0o755 under umask 0o077');
+    const hookRun = spawnSync('bash', [hookFile, prodRoot], { input: '{"trigger":"auto"}\n', encoding: 'utf8', timeout: 5000 });
+    assert.equal(hookRun.status, 0, hookRun.stderr);
+    assert.deepEqual(JSON.parse(hookRun.stdout.trim()), {}, 'neutralized hook must allow auto-compaction immediately');
+    assert.equal(neutralizeLegacyCompactionHook(hookFile).changed, false, 'repeat neutralization must be a no-op');
+
+    const customHookFile = path.join(hooksDir, 'custom-defer.sh');
+    const customBody = releasedScript + '\n# user customization\n';
+    fs.writeFileSync(customHookFile, customBody);
+    fs.chmodSync(customHookFile, 0o755);
+    assert.equal(neutralizeLegacyCompactionHook(customHookFile).changed, false, 'modified hook must never be replaced');
+    assert.equal(fs.readFileSync(customHookFile, 'utf8'), customBody);
+  } finally {
+    process.umask(prevUmask);
+  }
+});
+
+test('jq self-test and Claude process version >= 2.1.295', t => {
   const { home, monoRoot, claude } = makeTempHome(t);
   installBoundaryScript(monoRoot, import.meta.dirname);
 
@@ -253,59 +478,7 @@ test('U3 shell entry: /usr/bin/jq self-test, failure isolation for unrelated cha
   fs.chmodSync(badJq, 0o755);
   assert.throws(() => verifyJq(badJq), /не прошёл пробу/);
 
-  // 2. Broken / crashing / missing Node blocks listed session (exit 2) while BOTH unrelated chat AND terminal CLI exit 0,
-  // even when tool_input carries a listed Claude ID as string or nested session_id.
-  const brokenNode = path.join(home, 'crash-node.sh');
-  fs.writeFileSync(brokenNode, '#!/bin/sh\nexit 99\n');
-  fs.chmodSync(brokenNode, 0o755);
-
-  const entry = buildU3HookEntry({
-    tag: 'work',
-    sessionIds: ['orch-listed-1'],
-    root: monoRoot,
-    monoRoot,
-    profile: 'claude',
-    configDir: claude,
-    boundaryScript: path.join(monoRoot, 'hooks/workbench-boundary.mjs'),
-    nodeBin: brokenNode,
-  });
-  const cmd = entry.hooks[0].command;
-  const runHook = payload => spawnSync('/bin/sh', ['-c', cmd], { input: payload, encoding: 'utf8', timeout: 5000 });
-
-  // Listed session fails closed (exit 2) when Node crashes.
-  assert.equal(runHook(JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'orch-listed-1', tool_name: 'Bash', tool_input: { command: 'ls' } })).status, 2);
-  // Missing session_id fails closed (exit 2).
-  assert.equal(runHook(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' } })).status, 2);
-  // Unrelated Workbench chat AND terminal Claude Code exit 0 even with listed ID in tool_input (string & nested session_id).
-  for (const outsider of ['other-workbench-chat', 'terminal-cli-session']) {
-    const withString = runHook(JSON.stringify({
-      hook_event_name: 'PreToolUse', session_id: outsider, tool_name: 'Bash',
-      tool_input: { command: 'echo orch-listed-1' },
-    }));
-    assert.equal(withString.status, 0, outsider + ' string arg');
-    const withNested = runHook(JSON.stringify({
-      hook_event_name: 'PreToolUse', session_id: outsider, tool_name: 'Agent',
-      tool_input: { session_id: 'orch-listed-1', prompt: 'hi' },
-    }));
-    assert.equal(withNested.status, 0, outsider + ' nested session_id');
-  }
-
-  // 3. Missing/broken jq in hook entry blocks BOTH unrelated chat AND terminal CLI (exit 2); removing entry restores both.
-  const brokenJqEntry = buildU3HookEntry({
-    tag: 'work',
-    sessionIds: ['orch-listed-1'],
-    root: monoRoot,
-    monoRoot,
-    profile: 'claude',
-    configDir: claude,
-    boundaryScript: path.join(monoRoot, 'hooks/workbench-boundary.mjs'),
-    jqBin: '/nonexistent/jq',
-  });
-  const runBrokenJq = payload => spawnSync('/bin/sh', ['-c', brokenJqEntry.hooks[0].command], { input: payload, encoding: 'utf8', timeout: 5000 });
-  assert.equal(runBrokenJq(JSON.stringify({ session_id: 'other-workbench-chat', tool_name: 'Read' })).status, 2);
-  assert.equal(runBrokenJq(JSON.stringify({ session_id: 'terminal-cli-session', tool_name: 'Read' })).status, 2);
-
-  // 4. Claude process version check (< 2.1.295 or unreadable fails before pause; absent process does not block; re-checked on return).
+  // 2. Claude process version check (< 2.1.295 or unreadable fails before pause; absent process does not block; re-checked on return).
   const cwd = path.join(home, 'Mono');
   fs.mkdirSync(cwd, { recursive: true });
   writeSessionFile(claude, 99991, { sessionId: 'orch-old-ver', cwd, procStart: Date.now() - 5000, version: '2.1.294' });
@@ -390,23 +563,14 @@ test('U27 three-axis classification, probe root isolation, crash-safe retargetin
     packRoot: REPO_ROOT,
   });
 
-  // Independent numbering per probe root; working ready.json untouched; foreign settings untouched.
+  // Independent numbering per probe root; working ready.json untouched; foreign settings untouched;
+  // MONO-1122: no global mono-workbench-u3 PreToolUse hook is injected.
   assert.equal(probe1.publication.number, 1);
   assert.equal(probe2.publication.number, 1);
   assert.equal(fs.readFileSync(readyFile, 'utf8'), workReadyBefore);
   const settingsNow = JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8'));
   assert.equal(settingsNow.custom, 'preserve-me');
-  assert.equal(settingsNow.hooks.PreToolUse.filter(e => isTaggedU3Entry(e, 'probe:cand1')).length, 1);
-  assert.equal(settingsNow.hooks.PreToolUse.filter(e => isTaggedU3Entry(e, 'probe:cand2')).length, 1);
-
-  // Temporary probe entry passes non-addressed session silently (exit 0 before any file reads).
-  const cand1Entry = settingsNow.hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'probe:cand1'));
-  const nonAddressed = spawnSync('/bin/sh', ['-c', cand1Entry.hooks[0].command], {
-    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'cl-work-real', tool_name: 'Bash' }),
-    encoding: 'utf8',
-  });
-  assert.equal(nonAddressed.status, 0);
-  assert.equal(nonAddressed.stderr, '');
+  assert.equal(settingsNow.hooks.PreToolUse.some(e => isTaggedU3Entry(e)), false);
 
   // Crash-safe retargeting: move cl-acc-1 from cand1 -> cand2, verify repeat-safety.
   retargetTestSession(monoRoot, { claudeId: 'cl-acc-1', fromRoot: root1, toRoot: root2 });

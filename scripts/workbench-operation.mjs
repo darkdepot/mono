@@ -20,7 +20,6 @@ import {
 import { evaluateClock, LIMIT_SECONDS, parseClock, sha } from './workbench-transition-proof.mjs';
 import {
   atomicJson,
-  buildU3HookEntry,
   canonical,
   checkRegistryBeforeSelection,
   classifyFreshness,
@@ -31,7 +30,6 @@ import {
   durableDir,
   hasValidAdoption,
   inspectJournalIdentity,
-  installBoundaryScript,
   isSupportedClaudeVersion,
   JQ_DEFAULT_BIN,
   listRetiredReceipts,
@@ -50,7 +48,6 @@ import {
   readSessionProcessRecord,
   syncDir,
   testRegistryPath,
-  upsertSettingsHook,
   validId,
   validProbeLabel,
 } from './workbench-publication.mjs';
@@ -2374,46 +2371,10 @@ export function canRemoveControlledFaultEntry(probeRoot, expectedSessionIds = []
   return expectedSessionIds.length > 0 && expectedSessionIds.every(id => proven.has(id));
 }
 
-// Restore temporary U3 hook entry for a probe root if a controlled fault damaged or removed it,
-// WITHOUT touching foreign settings or work root entries.
-export function ensureProbeBoundaryEntryRestored({
-  probeRoot,
-  workRoot,
-  label,
-  profiles,
-  manifest,
-  sourceScriptsDir = import.meta.dirname,
-  nodeBin = process.execPath,
-  jqBin = JQ_DEFAULT_BIN,
-}) {
+// MONO-1122: global mono-workbench-u3 PreToolUse hook is removed from the pack.
+export function ensureProbeBoundaryEntryRestored({ label }) {
   if (!validProbeLabel(label)) throw new Error('неверная метка корня проб: ' + label);
-  const effectiveScriptsDir = fs.existsSync(path.join(sourceScriptsDir, 'workbench-operation.mjs'))
-    ? sourceScriptsDir
-    : import.meta.dirname;
-  const { script: boundaryScript } = installBoundaryScript(probeRoot, effectiveScriptsDir);
-  const tag = 'probe:' + label;
-  const restored = [];
-  for (const prof of profiles) {
-    const addressed = (manifest.sessions ?? [])
-      .filter(s => s.profile === prof.name)
-      .map(s => s.claudeId);
-    const entry = buildU3HookEntry({
-      tag,
-      sessionIds: addressed,
-      root: probeRoot,
-      monoRoot: workRoot,
-      profile: prof.name,
-      configDir: prof.dir,
-      mode: 'probe',
-      boundaryScript,
-      nodeBin,
-      jqBin,
-    });
-    const sf = path.join(prof.dir, 'settings.json');
-    upsertSettingsHook(sf, tag, entry);
-    restored.push(sf);
-  }
-  return { boundaryScript, restored };
+  return { boundaryScript: null, restored: [] };
 }
 
 // Terminate a probe (orchestrator stop, observer death, unrecorded failure, or unproven reading):

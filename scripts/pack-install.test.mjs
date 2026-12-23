@@ -16,11 +16,12 @@ import {
 } from './test-fixtures/ready-barrier.mjs';
 import { startPackCli } from './test-fixtures/cli-worker.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
+import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
 import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
-import { buildGitFetchEnv, installPack, installAntigravity } from './pack-install.mjs';
+import { buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity } from './pack-install.mjs';
 import { agentLogPath, INSTALLER_STEP_LIMITS_S } from './workbench-agent.mjs';
 import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
@@ -5706,4 +5707,398 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
   assert.equal(ghFetchEnv.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${rtToken}`).toString('base64')}`);
   assert.equal(buildGitFetchEnv('https://github.com/darkdepot/mono.git', {}).GIT_CONFIG_COUNT, undefined);
   assert.equal(buildGitFetchEnv('file:///tmp/local-repo', { GH_TOKEN: rtToken }).GIT_CONFIG_COUNT, undefined);
+});
+
+test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks from Claude profiles with backup, neutralizes released compaction scripts without touching product settings.json, preserves foreign hooks/settings, handles excluded symlinks and missing files, and is idempotent on repeat', async t => {
+  const f = workbenchFixture(t);
+  addRelease(f, '1.3.0');
+  const [claudeProfile, depotProfile] = f.profiles;
+  const foreignOnlyProfile = path.join(f.home, '.claude-foreign');
+  const emptyProfile = path.join(f.home, '.claude-no-settings');
+  const retiredRealProfile = path.join(f.home, '.claude-retired');
+  const excludedSymlinkToActive = path.join(f.home, '.claude-old-alias');
+  fs.mkdirSync(foreignOnlyProfile, { recursive: true });
+  fs.mkdirSync(emptyProfile, { recursive: true });
+  fs.mkdirSync(retiredRealProfile, { recursive: true });
+  fs.symlinkSync(claudeProfile, excludedSymlinkToActive);
+
+  const q = v => `'${String(v).replaceAll("'", "'\\''")}'`;
+  const makeMonoU3Cmd = ({ tag, profile, configDir, ids = [], mode = 'work' }) => {
+    const lines = [
+      `# mono-workbench-u3:${tag}`,
+      'input=$(cat) || exit 2',
+      '[ -n "$input" ] || exit 2',
+      `sid=$(printf '%s' "$input" | ${q('/usr/bin/jq')} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 2`,
+      ...(ids.length ? ['case "$sid" in', `  ${ids.map(q).join('|')}) ;;`, '  *) exit 0 ;;', 'esac'] : ['exit 0']),
+      `printf '%s' "$input" | ${q(process.execPath)} ${q(path.join(f.root, 'hooks/workbench-boundary.mjs'))} --root ${q(f.root)} --mono-root ${q(f.root)} --profile ${q(profile)} --config-dir ${q(configDir)} --mode ${q(mode)} --expected-sid "$sid" || exit 2`,
+    ];
+    return `/bin/sh -c ${q(lines.join('\n'))}`;
+  };
+
+  const claudeU3Command = makeMonoU3Cmd({ tag: 'work', profile: 'claude', configDir: claudeProfile, ids: ['01b7f6d3-91f7-4445-a269-0e95cb52a46c'] });
+  const depotU3Command = makeMonoU3Cmd({ tag: 'work', profile: 'claude-depot', configDir: depotProfile, ids: ['01b7f6d3-91f7-4445-a269-0e95cb52a46c'] });
+  const depotProbeCommand = makeMonoU3Cmd({ tag: 'probe:old', profile: 'claude-depot', configDir: depotProfile, ids: [], mode: 'probe' });
+  const retiredU3Command = makeMonoU3Cmd({ tag: 'work', profile: 'claude-retired', configDir: retiredRealProfile, ids: [] });
+  const foreignPreHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo keep-foreign-pre', timeout: 5 }] };
+  const foreignLookalikeHook = { matcher: '.*', hooks: [{ type: 'command', command: "echo '# mono-workbench-u3:work'" }] };
+  const foreignStopHook = { hooks: [{ type: 'command', command: 'echo keep-foreign-stop', timeout: 5 }] };
+  const foreignPreCompact = { matcher: 'auto', hooks: [{ type: 'command', command: 'bash /usr/local/bin/custom-compact.sh' }] };
+  const monoPreCompact = {
+    matcher: 'auto',
+    hooks: [{ type: 'command', command: `bash ${f.root}/hooks/defer-auto-compaction.sh ${f.root}`, timeout: 10 }],
+  };
+
+  // Seed ~/.claude/settings.json with foreign Stop + foreign PreToolUse + lookalike + genuine Mono U3 + Mono/foreign PreCompact.
+  const claudeSettingsFile = path.join(claudeProfile, 'settings.json');
+  atomicJson(claudeSettingsFile, {
+    ...read(claudeSettingsFile),
+    language: 'russian',
+    hooks: {
+      Stop: [foreignStopHook],
+      PreToolUse: [
+        foreignPreHook,
+        foreignLookalikeHook,
+        { matcher: '.*', hooks: [{ type: 'command', command: claudeU3Command, timeout: 15, onFailure: 'block' }] },
+      ],
+      PreCompact: [monoPreCompact, foreignPreCompact],
+    },
+  });
+
+  // Seed ~/.claude-depot/settings.json with foreign Stop + Mono U3 + mixed wildcard matcher.
+  const depotSettingsFile = path.join(depotProfile, 'settings.json');
+  atomicJson(depotSettingsFile, {
+    ...read(depotSettingsFile),
+    theme: 'auto',
+    hooks: {
+      Stop: [foreignStopHook],
+      PreToolUse: [
+        { matcher: '.*', hooks: [{ type: 'command', command: depotU3Command, timeout: 15, onFailure: 'block' }] },
+        { matcher: '.*', hooks: [{ type: 'command', command: 'echo keep-mixed-wildcard' }, { type: 'command', command: depotProbeCommand, timeout: 15, onFailure: 'block' }] },
+      ],
+    },
+  });
+
+  // Seed retired real profile (must stay excluded when listed in removePlaces).
+  const retiredSettingsFile = path.join(retiredRealProfile, 'settings.json');
+  atomicJson(retiredSettingsFile, {
+    hooks: { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: retiredU3Command, timeout: 15, onFailure: 'block' }] }] },
+  });
+  const retiredRawBefore = fs.readFileSync(retiredSettingsFile, 'utf8');
+
+  // Seed a sibling ~/.claude-foreign/settings.json with ONLY foreign hooks (no Mono hook).
+  const foreignSettingsFile = path.join(foreignOnlyProfile, 'settings.json');
+  atomicJson(foreignSettingsFile, { customFlag: true, hooks: { PreToolUse: [foreignPreHook, foreignLookalikeHook] } });
+  const foreignRawBefore = fs.readFileSync(foreignSettingsFile, 'utf8');
+
+  // Seed product-local .claude/settings.json with exact Mono PreCompact + foreign PreCompact.
+  // Installer MUST NOT modify files inside product repositories; neutralization happens in orchestrator hooks/.
+  const productSettingsFile = path.join(f.product, '.claude/settings.json');
+  atomicJson(productSettingsFile, {
+    env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '75' },
+    hooks: {
+      PreCompact: [monoPreCompact, foreignPreCompact],
+    },
+  });
+  const productRawBefore = fs.readFileSync(productSettingsFile);
+
+  // Seed released defer-auto-compaction.sh (exact SHA-256) in both active and unregistered orchestrator roots,
+  // plus a customized copy in another orchestrator root that must never be overwritten.
+  const releasedCompactionScript = RELEASED_COMPACTION_HOOK_SOURCE;
+  const rootHookFile = path.join(f.root, 'hooks/defer-auto-compaction.sh');
+  fs.mkdirSync(path.dirname(rootHookFile), { recursive: true });
+  fs.writeFileSync(rootHookFile, releasedCompactionScript);
+  fs.chmodSync(rootHookFile, 0o755);
+
+  const unregRoot = path.join(f.home, '.mono-agent-workflow/orchestrator/unregistered-prod');
+  const unregHookFile = path.join(unregRoot, 'hooks/defer-auto-compaction.sh');
+  fs.mkdirSync(path.dirname(unregHookFile), { recursive: true });
+  fs.writeFileSync(unregHookFile, releasedCompactionScript);
+  fs.chmodSync(unregHookFile, 0o755);
+
+  const customOrchRoot = path.join(f.home, '.mono-agent-workflow/orchestrator/custom-prod');
+  const customHookFile = path.join(customOrchRoot, 'hooks/defer-auto-compaction.sh');
+  const customHookBody = releasedCompactionScript + '\n# custom edit\n';
+  fs.mkdirSync(path.dirname(customHookFile), { recursive: true });
+  fs.writeFileSync(customHookFile, customHookBody);
+  fs.chmodSync(customHookFile, 0o755);
+
+  // Test #4 via production excludePlaces: an excluded symlink pointing to active claudeProfile
+  // must NOT exclude claudeProfile, while genuine retiredRealProfile IS excluded.
+  const drySymlinkCheck = cleanupLegacyClaudeU3Hooks({
+    home: f.home,
+    profileDirs: [claudeProfile],
+    excludePlaces: [retiredRealProfile, excludedSymlinkToActive],
+  });
+  assert.equal(drySymlinkCheck.cleaned.some(r => fs.realpathSync(r.file) === fs.realpathSync(claudeSettingsFile)), true,
+    'excluded symlink pointing to active profile must NOT exclude active profile');
+  assert.equal(fs.readFileSync(retiredSettingsFile, 'utf8'), retiredRawBefore, 'excluded retired real profile stays untouched');
+  assert.equal(fs.readFileSync(productSettingsFile).equals(productRawBefore), true, 'product settings.json stays untouched');
+  fs.unlinkSync(excludedSymlinkToActive);
+
+  // Re-seed claudeSettingsFile, depotSettingsFile, and orchestrator hooks for end-to-end installPack verification.
+  fs.rmSync(path.join(claudeProfile, 'settings.json.pre-u3-cleanup.bak'), { force: true });
+  atomicJson(claudeSettingsFile, {
+    ...read(claudeSettingsFile),
+    hooks: {
+      Stop: [foreignStopHook],
+      PreToolUse: [
+        foreignPreHook,
+        foreignLookalikeHook,
+        { matcher: '.*', hooks: [{ type: 'command', command: claudeU3Command, timeout: 15, onFailure: 'block' }] },
+      ],
+      PreCompact: [monoPreCompact, foreignPreCompact],
+    },
+  });
+  fs.rmSync(path.join(depotProfile, 'settings.json.pre-u3-cleanup.bak'), { force: true });
+  atomicJson(depotSettingsFile, {
+    ...read(depotSettingsFile),
+    hooks: {
+      Stop: [foreignStopHook],
+      PreToolUse: [
+        { matcher: '.*', hooks: [{ type: 'command', command: depotU3Command, timeout: 15, onFailure: 'block' }] },
+        { matcher: '.*', hooks: [{ type: 'command', command: 'echo keep-mixed-wildcard' }, { type: 'command', command: depotProbeCommand, timeout: 15, onFailure: 'block' }] },
+      ],
+    },
+  });
+  fs.writeFileSync(rootHookFile, releasedCompactionScript);
+  fs.chmodSync(rootHookFile, 0o755);
+  fs.writeFileSync(unregHookFile, releasedCompactionScript);
+  fs.chmodSync(unregHookFile, 0o755);
+
+  // First install: cleans active Claude profiles and neutralizes exact released scripts, without touching product repo settings.json.
+  const first = await f.run({
+    tag: 'v1.2.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+    removePlaces: [retiredRealProfile],
+  });
+  assert.equal(first.code, 0, JSON.stringify(first));
+  assert.equal(first.outcome, 'installed');
+  assert.equal(first.removedLegacyU3Hooks?.length, 2, JSON.stringify(first.removedLegacyU3Hooks));
+  assert.equal(first.neutralizedCompactionHooks?.length, 2, JSON.stringify(first.neutralizedCompactionHooks));
+
+  const claudeAfter = read(claudeSettingsFile);
+  assert.equal(claudeAfter.language, 'russian');
+  assert.deepEqual(claudeAfter.hooks.Stop, [foreignStopHook]);
+  assert.deepEqual(claudeAfter.hooks.PreToolUse, [foreignPreHook, foreignLookalikeHook]);
+  assert.deepEqual(claudeAfter.hooks.PreCompact, [foreignPreCompact]);
+  assert.equal(fs.existsSync(path.join(claudeProfile, 'settings.json.pre-u3-cleanup.bak')), true);
+
+  const depotAfter = read(depotSettingsFile);
+  assert.equal(depotAfter.theme, 'auto');
+  assert.deepEqual(depotAfter.hooks.Stop, [foreignStopHook]);
+  assert.deepEqual(depotAfter.hooks.PreToolUse, [{ matcher: '.*', hooks: [{ type: 'command', command: 'echo keep-mixed-wildcard' }] }]);
+  assert.equal(fs.existsSync(path.join(depotProfile, 'settings.json.pre-u3-cleanup.bak')), true);
+
+  // Product-local .claude/settings.json is byte-for-byte unchanged and gets no backup file.
+  assert.equal(fs.readFileSync(productSettingsFile).equals(productRawBefore), true,
+    'installer must not modify product repo .claude/settings.json');
+  assert.equal(fs.existsSync(path.join(f.product, '.claude/settings.json.pre-u3-cleanup.bak')), false);
+
+  // Neutralized compaction hooks exit 0 and output nothing that defers compaction; custom script untouched.
+  for (const [hookFile, orchRoot] of [[rootHookFile, f.root], [unregHookFile, unregRoot]]) {
+    const run = spawnSync('bash', [hookFile, orchRoot], { input: '{"trigger":"auto"}\n', encoding: 'utf8', timeout: 5000 });
+    assert.equal(run.status, 0, run.stderr);
+    const parsed = JSON.parse(run.stdout.trim());
+    assert.deepEqual(parsed, {});
+    assert.equal(parsed.decision, undefined);
+    assert.equal(run.stdout.includes('block'), false);
+  }
+  assert.equal(fs.readFileSync(customHookFile, 'utf8'), customHookBody);
+
+  // Retired profile, foreign-only profile, and missing settings.json stayed untouched with no errors.
+  assert.equal(fs.readFileSync(retiredSettingsFile, 'utf8'), retiredRawBefore);
+  assert.equal(fs.readFileSync(foreignSettingsFile, 'utf8'), foreignRawBefore);
+  assert.equal(fs.existsSync(path.join(foreignOnlyProfile, 'settings.json.pre-u3-cleanup.bak')), false);
+  assert.equal(fs.existsSync(path.join(emptyProfile, 'settings.json')), false);
+
+  // Second install (repeat run): nothing changes and no new backups are created.
+  const claudeBackupsBefore = fs.readdirSync(claudeProfile).filter(n => n.includes('pre-u3-cleanup')).sort();
+  const depotBackupsBefore = fs.readdirSync(depotProfile).filter(n => n.includes('pre-u3-cleanup')).sort();
+  const rootMtimeBefore = fs.statSync(rootHookFile).mtimeMs;
+  const unregMtimeBefore = fs.statSync(unregHookFile).mtimeMs;
+  const second = await f.run({
+    tag: 'v1.3.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+    removePlaces: [retiredRealProfile],
+  });
+  assert.equal(second.code, 0, JSON.stringify(second));
+  assert.equal(second.outcome, 'installed');
+  assert.equal(second.removedLegacyU3Hooks, undefined);
+  assert.equal(second.neutralizedCompactionHooks, undefined);
+  assert.deepEqual(fs.readdirSync(claudeProfile).filter(n => n.includes('pre-u3-cleanup')).sort(), claudeBackupsBefore);
+  assert.deepEqual(fs.readdirSync(depotProfile).filter(n => n.includes('pre-u3-cleanup')).sort(), depotBackupsBefore);
+  assert.equal(fs.readFileSync(productSettingsFile).equals(productRawBefore), true);
+  assert.equal(fs.statSync(rootHookFile).mtimeMs, rootMtimeBefore);
+  assert.equal(fs.statSync(unregHookFile).mtimeMs, unregMtimeBefore);
+});
+
+test('MONO-1122: product .claude registered in workbench/profiles.json is never modified by legacy hook cleanup', async t => {
+  const f = workbenchFixture(t);
+  const [claudeProfile] = f.profiles;
+  const productClaudeDir = path.join(f.product, '.claude');
+  addClaudeProfile(f, productClaudeDir, 'v1.2.0');
+
+  const q = v => `'${String(v).replaceAll("'", "'\\''")}'`;
+  const makeMonoU3Cmd = ({ profile, configDir }) => {
+    const lines = [
+      '# mono-workbench-u3:work',
+      'input=$(cat) || exit 2',
+      '[ -n "$input" ] || exit 2',
+      `sid=$(printf '%s' "$input" | ${q('/usr/bin/jq')} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 2`,
+      'exit 0',
+      `printf '%s' "$input" | ${q(process.execPath)} ${q(path.join(f.root, 'hooks/workbench-boundary.mjs'))} --root ${q(f.root)} --mono-root ${q(f.root)} --profile ${q(profile)} --config-dir ${q(configDir)} --mode 'work' --expected-sid "$sid" || exit 2`,
+    ];
+    return `/bin/sh -c ${q(lines.join('\n'))}`;
+  };
+  const monoPreCompact = {
+    matcher: 'auto',
+    hooks: [{ type: 'command', command: `bash ${f.root}/hooks/defer-auto-compaction.sh ${f.root}`, timeout: 10 }],
+  };
+  const foreignPreCompact = {
+    matcher: 'auto',
+    hooks: [{ type: 'command', command: 'bash /usr/local/bin/custom-compact.sh' }],
+  };
+
+  // Seed direct home ~/.claude/settings.json with Mono U3 + Mono PreCompact (must be cleaned).
+  const homeSettingsFile = path.join(claudeProfile, 'settings.json');
+  atomicJson(homeSettingsFile, {
+    ...read(homeSettingsFile),
+    hooks: {
+      PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: makeMonoU3Cmd({ profile: 'claude', configDir: claudeProfile }), timeout: 15, onFailure: 'block' }] }],
+      PreCompact: [monoPreCompact, foreignPreCompact],
+    },
+  });
+
+  // Seed product-local <product>/.claude/settings.json with exact Mono U3 + Mono PreCompact,
+  // and register <product>/.claude as a Workbench profile in workbench/profiles.json.
+  const productSettingsFile = path.join(productClaudeDir, 'settings.json');
+  atomicJson(productSettingsFile, {
+    ...read(productSettingsFile),
+    env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '75' },
+    hooks: {
+      PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: makeMonoU3Cmd({ profile: 'product', configDir: productClaudeDir }), timeout: 15, onFailure: 'block' }] }],
+      PreCompact: [monoPreCompact, foreignPreCompact],
+    },
+  });
+  const productRawBefore = fs.readFileSync(productSettingsFile);
+  atomicJson(path.join(f.root, 'workbench/profiles.json'), [productClaudeDir]);
+
+  const installed = await f.run({
+    tag: 'v1.2.0',
+    codexOutsideWorkbench: true,
+    skipFresh: true,
+  });
+  assert.equal(installed.code, 0, JSON.stringify(installed));
+  assert.equal(installed.outcome, 'installed');
+  assert.equal(
+    (installed.places ?? []).some(p => p.kind === 'claude' && fs.realpathSync(p.place) === fs.realpathSync(productClaudeDir)),
+    true,
+    'product .claude must actually be registered as a Claude profile via workbench/profiles.json',
+  );
+  assert.equal(
+    Object.values(read(f.ready).profileDirs ?? {}).some(p => fs.realpathSync(p) === fs.realpathSync(productClaudeDir)),
+    true,
+    'ready.json must record the registered product .claude profile',
+  );
+
+  // Only direct home ~/.claude/settings.json was cleaned.
+  assert.equal(installed.removedLegacyU3Hooks?.length, 1, JSON.stringify(installed.removedLegacyU3Hooks));
+  assert.equal(fs.realpathSync(installed.removedLegacyU3Hooks[0].file), fs.realpathSync(homeSettingsFile));
+  assert.deepEqual(read(homeSettingsFile).hooks.PreCompact, [foreignPreCompact]);
+  assert.equal(read(homeSettingsFile).hooks.PreToolUse, undefined);
+
+  // Product <product>/.claude/settings.json is byte-for-byte unchanged and has no backup file beside it.
+  assert.equal(fs.readFileSync(productSettingsFile).equals(productRawBefore), true,
+    'registered product .claude/settings.json must remain byte-for-byte unchanged');
+  assert.deepEqual(
+    fs.readdirSync(productClaudeDir).filter(name => name.includes('pre-u3-cleanup')),
+    [],
+    'no backup file may be created inside product .claude directory',
+  );
+
+  // Even a direct cleanupLegacyClaudeU3Hooks call passing product .claude in profileDirs must ignore it.
+  const customFormatted = JSON.stringify(read(productSettingsFile), null, 4) + '\n';
+  fs.writeFileSync(productSettingsFile, customFormatted);
+  const customBytesBefore = fs.readFileSync(productSettingsFile);
+  const direct = cleanupLegacyClaudeU3Hooks({ home: f.home, profileDirs: [productClaudeDir] });
+  assert.equal(direct.cleaned.length, 0, JSON.stringify(direct));
+  assert.equal(fs.readFileSync(productSettingsFile).equals(customBytesBefore), true);
+  assert.deepEqual(fs.readdirSync(productClaudeDir).filter(name => name.includes('pre-u3-cleanup')), []);
+});
+
+test('MONO-1122: symlinked settings.json never shadows regular target file in either name order', t => {
+  const q = v => `'${String(v).replaceAll("'", "'\\''")}'`;
+  const makeMonoU3Cmd = (root, profile, configDir) => {
+    const lines = [
+      '# mono-workbench-u3:work',
+      'input=$(cat) || exit 2',
+      '[ -n "$input" ] || exit 2',
+      `sid=$(printf '%s' "$input" | ${q('/usr/bin/jq')} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 2`,
+      'exit 0',
+      `printf '%s' "$input" | ${q(process.execPath)} ${q(path.join(root, 'hooks/workbench-boundary.mjs'))} --root ${q(root)} --mono-root ${q(root)} --profile ${q(profile)} --config-dir ${q(configDir)} --mode 'work' --expected-sid "$sid" || exit 2`,
+    ];
+    return `/bin/sh -c ${q(lines.join('\n'))}`;
+  };
+
+  const cases = [
+    { label: 'home scan: symlink .claude-aaa -> regular .claude-zzz (relative link)', linkName: '.claude-aaa', targetName: '.claude-zzz', relative: true, passProfileDirs: false },
+    { label: 'home scan: regular .claude-aaa <- symlink .claude-zzz (absolute link)', linkName: '.claude-zzz', targetName: '.claude-aaa', relative: false, passProfileDirs: false },
+    { label: 'explicit link-first order: symlink .claude-aaa -> regular .claude-zzz', linkName: '.claude-aaa', targetName: '.claude-zzz', relative: true, passProfileDirs: true },
+  ];
+
+  for (const scenario of cases) {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono1122-symlink-settings-')));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const orchRoot = path.join(home, '.mono-agent-workflow/orchestrator/sample');
+    const linkDir = path.join(home, scenario.linkName);
+    const targetDir = path.join(home, scenario.targetName);
+    fs.mkdirSync(linkDir, { recursive: true });
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const targetFile = path.join(targetDir, 'settings.json');
+    const linkFile = path.join(linkDir, 'settings.json');
+    const foreignPreHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo keep-foreign' }] };
+    const foreignPreCompact = { matcher: 'auto', hooks: [{ type: 'command', command: 'bash /usr/local/bin/custom-compact.sh' }] };
+    const monoPreCompact = {
+      matcher: 'auto',
+      hooks: [{ type: 'command', command: `bash ${orchRoot}/hooks/defer-auto-compaction.sh ${orchRoot}`, timeout: 10 }],
+    };
+
+    atomicJson(targetFile, {
+      theme: 'auto',
+      hooks: {
+        PreToolUse: [
+          foreignPreHook,
+          { matcher: '.*', hooks: [{ type: 'command', command: makeMonoU3Cmd(orchRoot, scenario.targetName.slice(1), targetDir), timeout: 15, onFailure: 'block' }] },
+        ],
+        PreCompact: [monoPreCompact, foreignPreCompact],
+      },
+    });
+    const linkTargetSpec = scenario.relative ? path.join('..', scenario.targetName, 'settings.json') : targetFile;
+    fs.symlinkSync(linkTargetSpec, linkFile);
+
+    const first = cleanupLegacyClaudeU3Hooks(scenario.passProfileDirs ? { home, profileDirs: [linkDir, targetDir] } : { home });
+    assert.equal(first.errors.length, 0, `${scenario.label}: ${JSON.stringify(first.errors)}`);
+    assert.equal(first.cleaned.length, 1, `${scenario.label}: ${JSON.stringify(first)}`);
+    assert.equal(fs.realpathSync(first.cleaned[0].file), fs.realpathSync(targetFile), scenario.label);
+
+    // Real target file was cleaned and backed up in its own directory.
+    const after = read(targetFile);
+    assert.equal(after.theme, 'auto', scenario.label);
+    assert.deepEqual(after.hooks.PreToolUse, [foreignPreHook], scenario.label);
+    assert.deepEqual(after.hooks.PreCompact, [foreignPreCompact], scenario.label);
+    assert.equal(fs.existsSync(path.join(targetDir, 'settings.json.pre-u3-cleanup.bak')), true, scenario.label);
+
+    // Symlink itself was never replaced or backed up.
+    assert.equal(fs.lstatSync(linkFile).isSymbolicLink(), true, `${scenario.label}: symlink must remain a symlink`);
+    assert.equal(fs.readlinkSync(linkFile), linkTargetSpec, `${scenario.label}: symlink target must stay unchanged`);
+    assert.deepEqual(fs.readdirSync(linkDir).filter(name => name.includes('pre-u3-cleanup')), [], scenario.label);
+
+    // Repeat run (via pure home scan, no profileDirs) is a no-op.
+    const repeat = cleanupLegacyClaudeU3Hooks({ home });
+    assert.equal(repeat.cleaned.length, 0, `${scenario.label}: repeat must be a no-op`);
+    assert.equal(fs.lstatSync(linkFile).isSymbolicLink(), true, scenario.label);
+  }
 });
