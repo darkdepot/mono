@@ -20,7 +20,7 @@ import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
-import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication, stripTestE2eProducts, countWorkbenchAgentFiles } from './workbench-install.mjs';
 import { claudeReadyDigest, neutralizeLegacyCompactionHook, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, isOperationProcessDead, nextRollbackPublicationNumber, preserveRollbackOrigin, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, stageAdapterCopy, updateOperation } from './workbench-operation.mjs';
 import {
@@ -2061,6 +2061,11 @@ async function installMultiPlace(input, overrides = {}) {
         return nothingRes;
       }
       const resumingRollback = hasFactualRollback;
+      let removedTestProducts = [];
+      if (wb && !resumingRollback && !options.checkAdmission && expected.tree.has('scripts/workbench-products.mjs')) {
+        removedTestProducts = stripTestE2eProducts(wb.root);
+        if (removedTestProducts.length) result.removedTestProducts = removedTestProducts;
+      }
       // Reject an incomplete operator registry before any plugin replacement.
       // Recovery uses the saved set even if the new input is unavailable.
       const bindings = wb ? installBindings(wb, !resumingRollback && expected.tree.has('scripts/workbench-products.mjs'),
@@ -2729,8 +2734,8 @@ async function installMultiPlace(input, overrides = {}) {
                   selectedAt,
                   codexIncompatibleWithPrior,
                   codexDeferred: codexOutsideWorkbench,
+                  retiredProducts: removedTestProducts,
                   ...(options.now !== undefined ? { now: options.now } : {}),
-                  ...(options.supersededGraceMs !== undefined ? { supersededGraceMs: options.supersededGraceMs } : {}),
                   ...(options.archiveRetentionMs !== undefined ? { archiveRetentionMs: options.archiveRetentionMs } : {}),
                   onPrune: pruned => {
                     if (pruned && (pruned.archivedCount > 0 || pruned.skippedUnknownProducts?.length > 0 ||
@@ -2739,7 +2744,6 @@ async function installMultiPlace(input, overrides = {}) {
                       agentPruneSummary = {
                         archiveDir: pruned.archiveDir,
                         archivedCount: pruned.archivedCount,
-                        ...(pruned.deferredGraceCount > 0 ? { deferredGraceCount: pruned.deferredGraceCount } : {}),
                         ...(pruned.skippedUnknownProducts?.length ? { skippedUnknownProducts: pruned.skippedUnknownProducts } : {}),
                         ...(pruned.skippedExdev?.length ? { skippedExdevCount: pruned.skippedExdev.length } : {}),
                         ...(pruned.skippedBusyProbe ? { skippedBusyProbe: true } : {}),
@@ -2803,6 +2807,7 @@ async function installMultiPlace(input, overrides = {}) {
               setOpStepDeadline('profile-verify', INSTALLER_STEP_LIMITS_S.profileVerify);
               result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
               if (agentPruneSummary) result.agentFilesPruned = agentPruneSummary;
+              if (result.workbench) result.agentRoles = countWorkbenchAgentFiles(wb, result.workbench);
             }
           }
           catch (error) {

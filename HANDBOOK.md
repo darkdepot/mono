@@ -3074,14 +3074,13 @@ refreshes durable per-file SHA-256 records and `supersededAt` timestamps in
 reinstalls that reset `progress.workbench.created` and keeping them after sets
 are archived). Under a non-blocking shared probe lock (skipping pruning if a
 probe update holds its lock, and re-reading probe hashes inside the lock right
-before moving), it moves superseded Mono-owned `mono-<product>-wb-<hash>-*.md`
-role sets (both older hashes of active products and leftover sets of products
-retired from `workbench/products.json`) into
-`~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/` once they have
-been superseded for at least 3 days (legacy sets with no `supersededAt` record
-start a 1-day clock on the first prune run rather than trusting file `mtime`),
-always keeping the active `ready.json`, rollback (`previous`), and probe hashes,
-and expires archive date folders older than 30 days. Going forward, files with a recorded hash move only on exact SHA-256 match so user
+before moving), it keeps the 3 most recent Mono-owned `mono-<product>-wb-<hash>-*.md`
+role sets per active product in each profile (current + 2 previous) plus active
+probe hashes, and immediately moves older sets as well as retired or `mono-e2e-*`
+test products into `~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/`.
+Normal installs strip `mono-e2e-*` entries from `workbench/products.json` and
+report Mono role file counts per profile in `agentRoles`. Archive date folders
+older than 30 days expire. Going forward, files with a recorded hash move only on exact SHA-256 match so user
 edits stay untouched; legacy files without any recorded hash fall back to Mono
 frontmatter matching because archiving is reversible within the 30-day retention
 window. Cross-volume `EXDEV` moves are skipped in place (never copy+unlink),
