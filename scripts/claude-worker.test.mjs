@@ -10,7 +10,6 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
-import { reapScratch } from "./test-fixtures/fixture-processes.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 import { requiredPairings, resolvedLocation, workerDeathCause } from "./runtime.mjs";
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -226,6 +225,7 @@ async function fixture(run, { config, missingTool = false, shortWindow = false, 
   const realNow = Date.now;
   let clockShift = 0;
   let runtime;
+  const startedProcesses = [];
   try {
     for (const dir of [repo, root, skills, bin, temp]) fs.mkdirSync(dir);
     copyPluginFixture(pack);
@@ -254,11 +254,14 @@ async function fixture(run, { config, missingTool = false, shortWindow = false, 
     // Process metadata is also a stub: worker sandboxes may deny the real ps.
     // A distinct PID still gives a distinct incarnation in launch/resume tests,
     // and table queries (-axo ...) answer synthetically in processTable()'s exact format (MONO-713).
+    const realPsPath = savedEnv.PATH ?? "/usr/bin:/bin";
     write(path.join(bin, "ps"), `#!${process.execPath}
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const stateFile = path.join(__dirname, "ps-pids.json");
+const realPsPath = ${JSON.stringify(realPsPath)};
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const pad2 = n => String(n).padStart(2, "0");
@@ -267,17 +270,39 @@ const lstartFor = pid => {
   const d = new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + (n % (365 * 86400)) * 1000);
   return \`\${DAYS[d.getUTCDay()]} \${MONTHS[d.getUTCMonth()]} \${String(d.getUTCDate()).padStart(2, " ")} \${pad2(d.getUTCHours())}:\${pad2(d.getUTCMinutes())}:\${pad2(d.getUTCSeconds())} \${d.getUTCFullYear()}\`;
 };
+const realLstart = pid => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      env: { PATH: realPsPath, LC_TIME: "C", TZ: "UTC" },
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+};
 const loadPids = () => {
-  try { return new Set(JSON.parse(fs.readFileSync(stateFile, "utf8")).filter(n => Number.isSafeInteger(n) && n > 0)); }
-  catch { return new Set(); }
+  try {
+    const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
 };
 const recordPid = pid => {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return lstartFor(pid);
   const pids = loadPids();
-  if (pids.has(pid)) return;
-  pids.add(pid);
+  const key = String(pid);
+  const real = realLstart(pid);
+  const existing = pids[key];
+  if (existing && (!real || existing.procStart === real)) return existing.procStart;
+  const start = real ?? existing?.procStart ?? lstartFor(pid);
+  pids[key] = { pid, procStart: start, verified: Boolean(real) };
   const tmp = \`\${stateFile}.\${process.pid}.tmp\`;
-  try { fs.writeFileSync(tmp, JSON.stringify([...pids])); fs.renameSync(tmp, stateFile); } catch {}
+  try { fs.writeFileSync(tmp, JSON.stringify(pids)); fs.renameSync(tmp, stateFile); } catch {}
+  return start;
 };
 const alive = pid => {
   try { process.kill(pid, 0); return true; }
@@ -289,21 +314,22 @@ const axoIndex = args.indexOf("-axo");
 const format = oIndex >= 0 ? (args[oIndex + 1] ?? "") : (axoIndex >= 0 ? (args[axoIndex + 1] ?? "") : "");
 if (pIndex >= 0) {
   const pid = Number(args[pIndex + 1]);
-  recordPid(pid);
+  const start = recordPid(pid);
   if (format === "pgid=") { console.log(String(Number.isSafeInteger(pid) && pid > 0 ? pid : 1)); process.exit(0); }
   if (format.includes("ruid=")) { console.log(\`\${process.getuid?.() ?? 0} node\`); process.exit(0); }
-  console.log(lstartFor(pid));
+  console.log(start);
   process.exit(0);
 }
 if (axoIndex >= 0) {
   const uid = process.getuid?.() ?? 0;
-  const pids = [...new Set([...loadPids(), process.ppid])].filter(pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && alive(pid));
+  const stored = loadPids();
+  const pids = [...new Set([...Object.keys(stored).map(Number), process.ppid])].filter(pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && alive(pid));
   if (format === "pid=,ppid=,pgid=,stat=,uid=,lstart=") {
-    for (const pid of pids) console.log(\`\${pid} 1 \${pid} S \${uid} \${lstartFor(pid)}\`);
+    for (const pid of pids) console.log(\`\${pid} 1 \${pid} S \${uid} \${stored[String(pid)]?.procStart ?? realLstart(pid) ?? lstartFor(pid)}\`);
     process.exit(0);
   }
   if (format === "pid=,lstart=") {
-    for (const pid of pids) console.log(\`\${pid} \${lstartFor(pid)}\`);
+    for (const pid of pids) console.log(\`\${pid} \${stored[String(pid)]?.procStart ?? realLstart(pid) ?? lstartFor(pid)}\`);
     process.exit(0);
   }
   if (format === "pid=,command=") {
@@ -311,7 +337,7 @@ if (axoIndex >= 0) {
     process.exit(0);
   }
 }
-console.log(lstartFor(process.ppid));
+console.log(realLstart(process.ppid) ?? lstartFor(process.ppid));
 `);
     fs.chmodSync(path.join(bin, "ps"), 0o700);
     const home = path.join(scratch, "home");
@@ -327,74 +353,164 @@ console.log(lstartFor(process.ppid));
       gates: [], lifecycle_moves: [], config: path.join(repo, ".agents/mono-workflow.config.json"),
       product_name: "fixture", handshake: "resume", profile: "full" };
     writeWatcherFixture(root);
-    const start = mode => { write(request.dispatchFile, JSON.stringify({ mode })); return runtime.spawnWorker(request); };
+    const rememberEntry = entry => {
+      if (entry && Number.isInteger(entry.pid) && entry.pid > 1 && entry.procStart) {
+        startedProcesses.push({ pid: entry.pid, pgid: entry.processGroup ?? entry.pid, procStart: entry.procStart });
+      }
+    };
+    const trackedRuntime = {
+      ...runtime,
+      spawnWorker: async (...args) => {
+        try { return await runtime.spawnWorker(...args); }
+        finally {
+          if (fs.existsSync(path.join(root, "workers.json"))) {
+            for (const entry of Object.values(JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8")))) rememberEntry(entry);
+          }
+        }
+      },
+      resumeWorker: async (...args) => {
+        try { return await runtime.resumeWorker(...args); }
+        finally {
+          if (fs.existsSync(path.join(root, "workers.json"))) {
+            for (const entry of Object.values(JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8")))) rememberEntry(entry);
+          }
+        }
+      },
+    };
+    const start = mode => { write(request.dispatchFile, JSON.stringify({ mode })); return trackedRuntime.spawnWorker(request); };
     const registry = () => JSON.parse(fs.readFileSync(path.join(root, "workers.json")));
-    await run({ scratch, repo, root, bin, pack, request, start, registry, runtime, secret, git });
+    await run({ scratch, repo, root, bin, pack, request, start, registry, runtime: trackedRuntime, secret, git });
   } finally {
     delete globalThis.__monoTestAdvanceStartupClock;
     Date.now = realNow;
-    // Collect every detached worker and collector process group spawned under
-    // this fixture (workers.json, consumed/*/collector.json, reports/*-collector-*.lock).
-    // Collectors write heartbeats and logs into control/ on background timers, so
-    // every group must be terminated and reaped before removing scratch.
-    const targets = new Map();
-    const addTarget = (pid, pgid = pid) => {
-      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
-        const group = Number.isInteger(pgid) && pgid > 1 && pgid !== process.pid ? pgid : pid;
-        targets.set(pid, group);
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    // Terminate ONLY processes started by this fixture, verified by PID + real OS procStart
+    // (no command-line substring scan), wait for exit, and fail loudly if any survive.
+    const normalizeStart = value => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
+    const readRealProcInfo = pid => {
+      try {
+        const out = execFileSync("ps", ["-p", String(pid), "-o", "stat=,pgid=,lstart="], {
+          encoding: "utf8",
+          env: { PATH: savedEnv.PATH ?? "/usr/bin:/bin", LC_TIME: "C", TZ: "UTC" },
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        const match = /^(\S+)\s+(\d+)\s+(.+)$/.exec(out);
+        if (!match || match[1].startsWith("Z")) return null;
+        return { state: match[1], pgid: Number(match[2]), procStart: normalizeStart(match[3]) };
+      } catch {
+        return null;
       }
     };
-    const readJsonSafe = target => { try { return JSON.parse(fs.readFileSync(target, "utf8")); } catch { return null; } };
-    const workersFile = path.join(root, "workers.json");
-    const workers = readJsonSafe(workersFile);
+    const targets = new Map();
+    const addTarget = (pid, procStart, pgid = pid) => {
+      const start = normalizeStart(procStart);
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid || !start) return;
+      const group = Number.isInteger(pgid) && pgid > 1 && pgid !== process.pid && pgid !== process.ppid ? pgid : null;
+      if (!targets.has(pid)) targets.set(pid, { pid, pgid: group, procStart: start, verifiedGroup: false });
+    };
+    for (const entry of startedProcesses) addTarget(entry.pid, entry.procStart, entry.pgid);
+    const readJsonIfPresent = target => (fs.existsSync(target) ? JSON.parse(fs.readFileSync(target, "utf8")) : null);
+    const workers = readJsonIfPresent(path.join(root, "workers.json"));
     if (workers && typeof workers === "object") {
-      for (const entry of Object.values(workers)) addTarget(entry?.pid, entry?.processGroup ?? entry?.pid);
+      for (const entry of Object.values(workers)) addTarget(entry?.pid, entry?.procStart, entry?.processGroup ?? entry?.pid);
     }
     const consumedDir = path.join(root, "consumed");
     if (fs.existsSync(consumedDir)) {
       for (const name of fs.readdirSync(consumedDir)) {
-        const rec = readJsonSafe(path.join(consumedDir, name, "collector.json"));
-        if (rec) addTarget(rec.pid, rec.processGroup ?? rec.pid);
+        const attemptDir = path.join(consumedDir, name);
+        const rec = readJsonIfPresent(path.join(attemptDir, "collector.json"));
+        if (rec) addTarget(rec.pid, rec.procStart, rec.processGroup ?? rec.pid);
+        const collectionsDir = path.join(attemptDir, "collections");
+        if (fs.existsSync(collectionsDir)) {
+          for (const file of fs.readdirSync(collectionsDir)) {
+            if (!file.endsWith(".json")) continue;
+            const started = readJsonIfPresent(path.join(collectionsDir, file));
+            if (started?.gate) addTarget(started.gate.pid, started.gate.procStart, started.gate.processGroup ?? started.gate.pid);
+            for (const rev of started?.reviewers ?? []) addTarget(rev?.pid, rev?.procStart, rev?.group ?? rev?.pid);
+          }
+        }
       }
     }
     const reportsDir = path.join(root, "reports");
     if (fs.existsSync(reportsDir)) {
       for (const name of fs.readdirSync(reportsDir)) {
         if (!/-collector-a\d+\.lock$/.test(name)) continue;
-        const rec = readJsonSafe(path.join(reportsDir, name));
-        if (rec) addTarget(rec.pid, rec.processGroup ?? rec.pid);
+        const rec = readJsonIfPresent(path.join(reportsDir, name));
+        if (rec) addTarget(rec.pid, rec.procStart, rec.processGroup ?? rec.pid);
       }
     }
-    const signalAll = sig => {
-      for (const [pid, pgid] of targets) {
-        try { process.kill(-pgid, sig); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) throw error; }
-        try { process.kill(pid, sig); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) throw error; }
+    const verifyIncarnation = target => {
+      const info = readRealProcInfo(target.pid);
+      return info && info.procStart === target.procStart ? info : null;
+    };
+    const isGroupAlive = pgid => {
+      try { process.kill(-pgid, 0); return true; }
+      catch (error) {
+        if (error.code === "ESRCH") return false;
+        // macOS XNU returns EPERM for a zombie-only process group; check whether any non-zombie member remains.
+        if (error.code === "EPERM") {
+          try {
+            const out = execFileSync("ps", ["-axo", "pgid=,stat="], {
+              encoding: "utf8",
+              env: { PATH: savedEnv.PATH ?? "/usr/bin:/bin", LC_TIME: "C", TZ: "UTC" },
+              stdio: ["ignore", "pipe", "ignore"],
+            }).trim();
+            return out.split(/\r?\n/).some(line => {
+              const m = /^\s*(\d+)\s+(\S+)/.exec(line);
+              return Boolean(m && Number(m[1]) === pgid && !m[2].startsWith("Z"));
+            });
+          } catch {
+            return false;
+          }
+        }
+        throw error;
       }
     };
-    const anyAlive = () => {
-      for (const [pid, pgid] of targets) {
-        for (const id of [-pgid, pid]) {
-          try { process.kill(id, 0); return true; }
-          catch (error) { if (error.code === "EPERM") return true; }
+    const killGroup = (pgid, sig) => {
+      try { process.kill(-pgid, sig); }
+      catch (error) {
+        if (error.code === "ESRCH") return;
+        if (error.code === "EPERM" && !isGroupAlive(pgid)) return;
+        throw error;
+      }
+    };
+    const killPid = (pid, sig) => {
+      try { process.kill(pid, sig); }
+      catch (error) { if (error.code !== "ESRCH") throw error; }
+    };
+    const signalVerified = sig => {
+      for (const target of targets.values()) {
+        const info = verifyIncarnation(target);
+        if (info) {
+          if (target.pgid === target.pid && info.pgid === target.pid) {
+            target.verifiedGroup = true;
+            killGroup(target.pgid, sig);
+          }
+          killPid(target.pid, sig);
+        } else if (target.verifiedGroup && isGroupAlive(target.pgid)) {
+          killGroup(target.pgid, sig);
         }
       }
-      return false;
     };
+    const livingTargets = () => [...targets.values()].filter(target =>
+      Boolean(verifyIncarnation(target)) || (target.verifiedGroup && isGroupAlive(target.pgid)));
     if (targets.size) {
-      signalAll("SIGTERM");
-      for (const until = Date.now() + 2_000; anyAlive() && Date.now() < until;) {
+      signalVerified("SIGTERM");
+      for (const until = Date.now() + 2_000; livingTargets().length && Date.now() < until;) {
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      if (anyAlive()) {
-        signalAll("SIGKILL");
-        for (const until = Date.now() + 3_000; anyAlive() && Date.now() < until;) {
+      if (livingTargets().length) {
+        signalVerified("SIGKILL");
+        for (const until = Date.now() + 5_000; livingTargets().length && Date.now() < until;) {
           await new Promise(resolve => setTimeout(resolve, 25));
         }
       }
+      const survivors = livingTargets();
+      if (survivors.length) {
+        throw new Error(`fixture teardown: started process(es) survived SIGKILL: ${survivors.map(t => `${t.pid}(pgid=${t.pgid})`).join(", ")}`);
+      }
     }
-    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
-    Object.assign(process.env, savedEnv);
-    try { await reapScratch(scratch, { graceMs: 0 }); } catch {}
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 }

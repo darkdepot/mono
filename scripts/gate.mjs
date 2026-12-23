@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, redactSecrets, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, redactSecrets, DOCS_ONLY_PATH, isDocsOnlyDiff, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
@@ -789,10 +789,95 @@ async function isCommitOnBaseBranchAsync({ repoSlug, repo, baseParent, baseRef, 
   }
 }
 
-// Verify that a completed green check-run actually verified `head`:
-// - `push`: exact Git tree match against `head^{tree}`.
+async function verifyDocsOnlyDiffAsync({
+  repoSlug,
+  repo,
+  head,
+  baseParent = null,
+  baseRef = null,
+  prBaseRef = null,
+  pinsBase = null,
+  readDiffFiles,
+  signal,
+}) {
+  const checkFiles = (files) => {
+    if (!Array.isArray(files)) return { ok: false, transient: false, reason: "PR diff files unavailable for docs-only scope" };
+    if (!isDocsOnlyDiff(files)) {
+      const nonDocs = files.filter((file) => typeof file !== "string" || !DOCS_ONLY_PATH.test(file)).slice(0, 5);
+      return {
+        ok: false,
+        transient: false,
+        reason: nonDocs.length
+          ? `diff touches non-docs files (${nonDocs.join(", ")})`
+          : "empty diff cannot justify docs-only scope",
+      };
+    }
+    return { ok: true, transient: false, files };
+  };
+  if (readDiffFiles) {
+    try {
+      return checkFiles(await readDiffFiles({ repoSlug, repo, head, baseParent, baseRef, prBaseRef, pinsBase }));
+    } catch (error) {
+      return { ok: false, transient: true, reason: error.message };
+    }
+  }
+  const baseCandidates = [...new Set([
+    SHA40.test(baseParent ?? "") ? baseParent : null,
+    SHA40.test(pinsBase ?? "") ? pinsBase : null,
+    baseRef || null,
+    prBaseRef ? `origin/${stripBaseBranchPrefix(prBaseRef)}` : null,
+    prBaseRef ? stripBaseBranchPrefix(prBaseRef) : null,
+  ].filter(Boolean))];
+  if (repo) {
+    for (const candidate of baseCandidates) {
+      if (gitQuiet(repo, "rev-parse", "--verify", "--quiet", `${candidate}^{commit}`) === null) continue;
+      const env = safeGitEnv();
+      const res = spawnSync("git", [...safeGitArgs, "diff", "--name-only", "--no-renames", "-z", `${candidate}...${head}`], {
+        cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (res.status !== 0) continue;
+      return checkFiles(String(res.stdout ?? "").split("\0").filter(Boolean));
+    }
+  }
+  const apiBase = SHA40.test(baseParent ?? "") ? baseParent
+    : SHA40.test(pinsBase ?? "") ? pinsBase
+    : stripBaseBranchPrefix(baseRef) || stripBaseBranchPrefix(prBaseRef);
+  if (!apiBase) {
+    return { ok: false, transient: false, reason: "cannot determine PR base to verify docs-only scope" };
+  }
+  const encodedBase = apiBase.split("/").map(encodeURIComponent).join("/");
+  try {
+    const cmp = await ghJsonAsync(signal, "api", `repos/${repoSlug}/compare/${encodedBase}...${head}`);
+    const files = Array.isArray(cmp?.files) ? cmp.files : null;
+    if (!files || files.length >= 300) {
+      return { ok: false, transient: false, reason: "GitHub compare file list unavailable or truncated for docs-only scope" };
+    }
+    const paths = [];
+    for (const file of files) {
+      if (typeof file?.filename !== "string" || !file.filename) {
+        return { ok: false, transient: false, reason: "invalid file entry in GitHub compare response" };
+      }
+      paths.push(file.filename);
+      if (typeof file?.previous_filename === "string" && file.previous_filename) {
+        paths.push(file.previous_filename);
+      }
+    }
+    return checkFiles(paths);
+  } catch (error) {
+    const detail = `${error?.message ?? ""}\n${error?.stderr ?? ""}`;
+    if (/\bHTTP (404|422)\b/.test(detail)) {
+      return { ok: false, transient: false, reason: error.message };
+    }
+    return { ok: false, transient: true, reason: error.message };
+  }
+}
+
+// Verify that a completed green check-run actually verified `head` with an acceptable scope:
+// - `push`: exact Git tree match against `head^{tree}` (always full scope).
 // - `pull_request`: either exact `head` commit+tree, or a 2-parent merge commit whose parents
 //   are `head` and a commit on the base branch (matching GitHub's `refs/pull/N/merge`).
+// - `scope docs-only`: accepted ONLY for pull_request runs whose full diff stays strictly
+//   inside DOCS_ONLY_PATH; any other diff or event requires a full run.
 async function verifyCheckRunTree({
   pins = null,
   repoSlug,
@@ -808,6 +893,7 @@ async function verifyCheckRunTree({
   readCommit,
   readCommitTree,
   isBaseAncestor,
+  readDiffFiles,
 }) {
   const isMonoVerifyScript = pins?.verification?.command === "node" &&
     canonical(pins?.verification?.args) === canonical(["scripts/verify.mjs"]);
@@ -862,7 +948,7 @@ async function verifyCheckRunTree({
     if (pushTree !== expectedTree) {
       return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified tree ${String(pushTree).slice(0, 12)}, expected ${expectedTree.slice(0, 12)} for ${head.slice(0, 8)}` };
     }
-    return { ok: true, verifiedCommit: head, verifiedTree: pushTree, event: "push" };
+    return { ok: true, verifiedCommit: head, verifiedTree: pushTree, scope: "full", event: "push" };
   }
 
   const expectsVerifyLog = Boolean(readJobLogs) || (requireMonoWorkflow && (!wfRun.path || wfRun.path === VALIDATION_FILES[0]));
@@ -871,7 +957,7 @@ async function verifyCheckRunTree({
         !wfRun.pull_requests.some(pr => pr?.head?.sha === head)) {
       return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} pull_request metadata does not match head ${head.slice(0, 8)}` };
     }
-    return { ok: true, verifiedCommit: head, verifiedTree: expectedTree, event: wfRun.event ?? null };
+    return { ok: true, verifiedCommit: head, verifiedTree: expectedTree, scope: "full", event: wfRun.event ?? null };
   }
 
   let logs;
@@ -886,6 +972,7 @@ async function verifyCheckRunTree({
   if (!match) {
     return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} did not report a verified commit SHA for ${head.slice(0, 8)}` };
   }
+  const verifiedScope = match[1] ? "docs-only" : "full";
   const verifiedCommit = match[2];
   let verifiedInfo;
   try {
@@ -902,6 +989,11 @@ async function verifyCheckRunTree({
   }
 
   if (wfRun.event === "pull_request") {
+    const matchingPr = Array.isArray(wfRun.pull_requests)
+      ? (wfRun.pull_requests.find(pr => pr?.head?.sha === head) ?? (wfRun.pull_requests.length === 1 ? wfRun.pull_requests[0] : null))
+      : null;
+    const prBaseRef = typeof matchingPr?.base?.ref === "string" ? matchingPr.base.ref : null;
+    let baseParent = null;
     if (verifiedCommit === head) {
       if (verifiedInfo.tree !== expectedTree) {
         return {
@@ -910,58 +1002,93 @@ async function verifyCheckRunTree({
           reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedInfo.tree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), expected ${expectedTree.slice(0, 12)}`,
         };
       }
-      return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, event: "pull_request" };
+    } else {
+      const parents = verifiedInfo.parents;
+      if (!Array.isArray(parents) || parents.length !== 2) {
+        return {
+          ok: false,
+          mismatch: true,
+          reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)}, not head ${head.slice(0, 8)} or a 2-parent PR merge commit`,
+        };
+      }
+      const headIdx = parents.indexOf(head);
+      if (headIdx === -1) {
+        return {
+          ok: false,
+          mismatch: true,
+          reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} (parents ${parents.map(p => p.slice(0, 8)).join(", ")}), which does not include ${head.slice(0, 8)}`,
+        };
+      }
+      baseParent = parents[headIdx === 0 ? 1 : 0];
+      if (baseParent === head) {
+        return {
+          ok: false,
+          mismatch: true,
+          reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} has no distinct base-branch parent`,
+        };
+      }
+      const baseCheck = await isCommitOnBaseBranchAsync({
+        repoSlug,
+        repo,
+        baseParent,
+        baseRef,
+        prBaseRef,
+        isBaseAncestor,
+        signal,
+      });
+      if (baseCheck.transient) {
+        return { ok: false, transient: true, reason: baseCheck.reason };
+      }
+      if (!baseCheck.ok) {
+        return {
+          ok: false,
+          mismatch: true,
+          reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} whose base parent ${baseParent.slice(0, 8)} is not on base branch ${baseCheck.baseBranch ?? "unknown"}`,
+        };
+      }
     }
-    const parents = verifiedInfo.parents;
-    if (!Array.isArray(parents) || parents.length !== 2) {
-      return {
-        ok: false,
-        mismatch: true,
-        reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)}, not head ${head.slice(0, 8)} or a 2-parent PR merge commit`,
-      };
+    if (verifiedScope === "docs-only") {
+      const scopeCheck = await verifyDocsOnlyDiffAsync({
+        repoSlug,
+        repo,
+        head,
+        baseParent,
+        baseRef,
+        prBaseRef,
+        pinsBase: pins?.base ?? null,
+        readDiffFiles,
+        signal,
+      });
+      if (scopeCheck.transient) {
+        return { ok: false, transient: true, reason: scopeCheck.reason };
+      }
+      if (!scopeCheck.ok) {
+        return {
+          ok: false,
+          mismatch: true,
+          scope: "docs-only",
+          reason: `CI check ${checkName} #${selected.id} on ${head} ran docs-only scope, which is invalid because ${scopeCheck.reason}; full CI run required`,
+        };
+      }
     }
-    const headIdx = parents.indexOf(head);
-    if (headIdx === -1) {
-      return {
-        ok: false,
-        mismatch: true,
-        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} (parents ${parents.map(p => p.slice(0, 8)).join(", ")}), which does not include ${head.slice(0, 8)}`,
-      };
-    }
-    const baseParent = parents[headIdx === 0 ? 1 : 0];
-    if (baseParent === head) {
-      return {
-        ok: false,
-        mismatch: true,
-        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} has no distinct base-branch parent`,
-      };
-    }
-    const matchingPr = Array.isArray(wfRun.pull_requests)
-      ? (wfRun.pull_requests.find(pr => pr?.head?.sha === head) ?? (wfRun.pull_requests.length === 1 ? wfRun.pull_requests[0] : null))
-      : null;
-    const prBaseRef = typeof matchingPr?.base?.ref === "string" ? matchingPr.base.ref : null;
-    const baseCheck = await isCommitOnBaseBranchAsync({
-      repoSlug,
-      repo,
-      baseParent,
-      baseRef,
-      prBaseRef,
-      isBaseAncestor,
-      signal,
-    });
-    if (baseCheck.transient) {
-      return { ok: false, transient: true, reason: baseCheck.reason };
-    }
-    if (!baseCheck.ok) {
-      return {
-        ok: false,
-        mismatch: true,
-        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} whose base parent ${baseParent.slice(0, 8)} is not on base branch ${baseCheck.baseBranch ?? "unknown"}`,
-      };
-    }
-    return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, baseParent, event: "pull_request" };
+    return {
+      ok: true,
+      verifiedCommit,
+      verifiedTree: verifiedInfo.tree,
+      ...(baseParent ? { baseParent } : {}),
+      scope: verifiedScope,
+      event: "pull_request",
+    };
   }
 
+  if (verifiedScope === "docs-only") {
+    return {
+      ok: false,
+      mismatch: true,
+      scope: "docs-only",
+      reason: `CI check ${checkName} #${selected.id} on ${head} ran docs-only scope outside pull_request (event=${wfRun.event ?? "unknown"}); full CI run required`,
+    };
+  }
   if (verifiedInfo.tree !== expectedTree) {
     return {
       ok: false,
@@ -969,7 +1096,7 @@ async function verifyCheckRunTree({
       reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedInfo.tree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), not ${head.slice(0, 8)} (tree ${expectedTree.slice(0, 12)})`,
     };
   }
-  return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, event: wfRun.event ?? null };
+  return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, scope: "full", event: wfRun.event ?? null };
 }
 
 // MONO-1078: polls the pinned GitHub CI check on the exact requested commit and verifies what CI tested.
@@ -988,6 +1115,7 @@ export async function watchPinnedCiCheck({
   readCommit,
   readCommitTree,
   isBaseAncestor,
+  readDiffFiles,
   verifyCheckTree,
   onEvent,
   pollMs = undefined,
@@ -1084,15 +1212,17 @@ export async function watchPinnedCiCheck({
             ? await verifyCheckTree({ repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected, signal })
             : await verifyCheckRunTree({
               pins, repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected,
-              signal, readWorkflowRun, readJobLogs, readCommit, readCommitTree, isBaseAncestor,
+              signal, readWorkflowRun, readJobLogs, readCommit, readCommitTree, isBaseAncestor, readDiffFiles,
             });
           if (treeCheck?.ok) {
-            if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id }, binding);
+            const scope = treeCheck.scope ?? "full";
+            if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id, scope }, binding);
             const verifiedPayload = {
               runId: evaluated.selected.id,
               tree: expectedTree,
               verifiedCommit: treeCheck.verifiedCommit,
               verifiedTree: treeCheck.verifiedTree,
+              scope,
               ...(treeCheck.baseParent ? { baseParent: treeCheck.baseParent } : {}),
               event: treeCheck.event ?? null,
             };
@@ -1847,7 +1977,7 @@ async function recheckLatestCiAfterReview({ pins, repo, head, baseRef, verificat
               : await verifyCheckRunTree({
                 pins, repoSlug: slug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected,
                 readWorkflowRun: io.readWorkflowRun, readJobLogs: io.readJobLogs, readCommit: io.readCommit,
-                readCommitTree: io.readCommitTree, isBaseAncestor: io.isBaseAncestor,
+                readCommitTree: io.readCommitTree, isBaseAncestor: io.isBaseAncestor, readDiffFiles: io.readDiffFiles,
               });
             if (!treeCheck?.ok && !treeCheck?.transient) {
               if (binding) clearCiVerified(head, binding);
@@ -1858,6 +1988,8 @@ async function recheckLatestCiAfterReview({ pins, repo, head, baseRef, verificat
                 reason: treeCheck?.reason ?? `CI check ${checkName} #${evaluated.selected.id} on ${head} does not match tree ${expectedTree.slice(0, 12)}`,
               };
             }
+            if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id, scope: treeCheck?.scope ?? "full" }, binding);
+            return { refuse: false, updatedRunId: evaluated.selected.id };
           }
           if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id }, binding);
           return { refuse: false, updatedRunId: evaluated.selected.id };
@@ -2285,6 +2417,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         readCommit: io.readCommit,
         readCommitTree: io.readCommitTree,
         isBaseAncestor: io.isBaseAncestor,
+        readDiffFiles: io.readDiffFiles,
         verifyCheckTree: io.verifyCheckTree,
         onEvent: io.onCiEvent,
         pollMs: io.ciPollMs,

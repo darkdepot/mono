@@ -5,7 +5,7 @@
 // `validate` check visible on the commit for the whole run, so no reader sees
 // green parts before the final check exists. A red, cancelled or skipped part
 // fails at once; a part that never appears fails once nothing else is running.
-// Usage: node scripts/ci-wait-parts.mjs --machines <n> [--timeout-sec <s>]
+// Usage: node scripts/ci-wait-parts.mjs --machines <n> [--timeout-sec <s>] [--require-scope]
 // Reads GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_TOKEN.
 
 import process from "node:process";
@@ -13,18 +13,34 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isMain } from "./runtime.mjs";
 
 const FINAL = "validate";
+const SCOPE = "scope";
 
 export function partNames(machines) {
   return Array.from({ length: machines }, (_, index) => `verify ${index + 1}/${machines}`);
 }
 
 // Pure decision over the run's latest jobs: done, failed (with reasons) or pending.
-export function decide(jobs, machines) {
+export function decide(jobs, machines, { requireScope = false } = {}) {
   const expected = partNames(machines);
   const failed = [];
   let pending = false;
   for (const job of jobs) {
     if (job.name !== FINAL && job.name.startsWith("verify ") && !expected.includes(job.name)) failed.push(`${job.name}: not in the plan of ${machines} machines`);
+  }
+  const scopeMatches = jobs.filter((job) => job.name === SCOPE);
+  if (scopeMatches.length > 1) {
+    failed.push(`${SCOPE}: ${scopeMatches.length} jobs with this name`);
+  } else if (scopeMatches.length === 1) {
+    const scopeJob = scopeMatches[0];
+    if (scopeJob.status !== "completed") {
+      pending = true;
+    } else if (requireScope) {
+      if (scopeJob.conclusion !== "success") failed.push(`${SCOPE}: ${scopeJob.conclusion ?? "no conclusion"}`);
+    } else if (scopeJob.conclusion !== "success" && scopeJob.conclusion !== "skipped") {
+      failed.push(`${SCOPE}: ${scopeJob.conclusion ?? "no conclusion"}`);
+    }
+  } else if (requireScope) {
+    pending = true;
   }
   for (const name of expected) {
     const matches = jobs.filter((job) => job.name === name);
@@ -38,6 +54,9 @@ export function decide(jobs, machines) {
   if (!pending) return { state: "done", reasons: [] };
   const others = jobs.filter((job) => job.name !== FINAL && job.name.startsWith("verify "));
   const missing = expected.filter((name) => !jobs.some((job) => job.name === name));
+  if (requireScope && scopeMatches.length === 0 && others.length && others.every((job) => job.status === "completed")) {
+    return { state: "failed", reasons: [`${SCOPE}: missing from the run`] };
+  }
   if (missing.length && others.length && others.every((job) => job.status === "completed")) {
     return { state: "failed", reasons: missing.map((name) => `${name}: missing from the run`) };
   }
@@ -71,11 +90,12 @@ async function latestJobs({ api, repo, run, token }) {
 }
 
 async function main(argv) {
-  let machines = null, timeoutSec = 2400;
+  let machines = null, timeoutSec = 2400, requireScope = false;
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--machines" && /^[1-9][0-9]*$/.test(argv[index + 1] ?? "")) machines = Number(argv[++index]);
     else if (argv[index] === "--timeout-sec" && /^[1-9][0-9]*$/.test(argv[index + 1] ?? "")) timeoutSec = Number(argv[++index]);
-    else { console.error("Usage: node scripts/ci-wait-parts.mjs --machines <n> [--timeout-sec <s>]"); return 2; }
+    else if (argv[index] === "--require-scope") requireScope = true;
+    else { console.error("Usage: node scripts/ci-wait-parts.mjs --machines <n> [--timeout-sec <s>] [--require-scope]"); return 2; }
   }
   if (!machines) { console.error("--machines is required"); return 2; }
   const context = {
@@ -93,7 +113,7 @@ async function main(argv) {
     polls++;
     try {
       const jobs = await latestJobs(context);
-      const verdict = decide(jobs, machines);
+      const verdict = decide(jobs, machines, { requireScope });
       completed = jobs.filter(job => job.name.startsWith("verify ") && job.status === "completed").length;
       lastError = null;
       if (verdict.state === "done") {

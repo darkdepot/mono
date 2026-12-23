@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { isMain, verificationEnvironment } from "./runtime.mjs";
+import { DOCS_ONLY_PATH, isDocsOnlyDiff, isMain, verificationEnvironment } from "./runtime.mjs";
+export { DOCS_ONLY_PATH, isDocsOnlyDiff };
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_LOCAL_JOBS = 12;
@@ -103,9 +104,9 @@ export function stepCommandArgs(step, { machine, timings, cores, jobs, fileConcu
 }
 
 function usage(exitCode = 2) {
-  console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>] [--pr-scope]");
-  console.error("       node scripts/verify.mjs --list [--machines <n>] [--pr-scope]");
-  console.error("       node scripts/verify.mjs --collect <dir> --machines <n> [--pr-scope]");
+  console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>] [--pr-scope | --scope <full|docs-only>]");
+  console.error("       node scripts/verify.mjs --list [--machines <n>] [--pr-scope | --scope <full|docs-only>]");
+  console.error("       node scripts/verify.mjs --collect <dir> --machines <n> [--pr-scope | --scope <full|docs-only>]");
   console.error("");
   console.error("Without options every check runs on this machine.");
   console.error("Options:");
@@ -113,7 +114,8 @@ function usage(exitCode = 2) {
   console.error("  --report <file>    Write local or machine results as JSON");
   console.error("  --rerun-failed <file>  Retry failed units from a local report on this clean HEAD");
   console.error("  --timings <dir>    Write per-test JUnit timings of node --test checks");
-  console.error("  --pr-scope         On a PR touching only docs/skills/references/templates/changelog markdown, plan doc + validator checks");
+  console.error("  --pr-scope         Infer docs-only vs full scope from PR diff against origin/$GITHUB_BASE_REF");
+  console.error("  --scope <name>     Use an explicit scope (full or docs-only) without re-inspecting git diff");
   console.error("  --list             Print the plan as JSON (with --machines: the machine split)");
   console.error("  --collect <dir>    Check that the part reports in <dir> cover the whole plan");
   console.error("                     for this commit, once each, all green");
@@ -151,6 +153,10 @@ function parseArgs(argv) {
       options.timings = path.resolve(value());
     } else if (arg === "--pr-scope") {
       options.prScope = true;
+    } else if (arg === "--scope") {
+      const scope = value();
+      if (scope !== "full" && scope !== "docs-only") { console.error("--scope must be full or docs-only"); usage(); }
+      options.scope = scope;
     } else if (arg === "--list") {
       options.list = true;
     } else if (arg === "--collect") {
@@ -166,6 +172,7 @@ function parseArgs(argv) {
     options.machines = options.machinesFlag;
   }
   if (options.collect && !options.machines) { console.error("--collect needs --machines"); usage(); }
+  if (options.scope && options.prScope) { console.error("--scope conflicts with --pr-scope"); usage(); }
   if (options.report && (options.list || options.collect)) usage();
   if (options.retry && (options.report || options.machine || options.list || options.collect)) usage();
   if ([options.list, options.collect, options.machine !== undefined].filter(Boolean).length > 1) {
@@ -194,13 +201,10 @@ function whitespaceCheckArgs() {
 
 const whitespaceArgs = whitespaceCheckArgs();
 
-// Fail-closed PR scope: a PR whose diff against origin/$GITHUB_BASE_REF stays
-// strictly inside markdown docs, skills/, references/, templates/, agents/,
-// examples/, changelog.d/, plans/ or docs/sources.lock.json uses the docs-only
-// plan (which runs validate-workflow --fast for skills/references/templates
-// plus doc/changelog checks). Any code, schema, hook script, rename from
-// outside, missing ref or git error fails closed to the full suite.
-const DOCS_ONLY_PATH = /^(?:AGENTS\.md|HANDBOOK\.md|README\.md|UPGRADING\.md|CHANGELOG\.md|SECURITY\.md|docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|skills\/.+\.md|references\/.+\.md|templates\/.+\.md|examples\/.+\.md|agents\/.+\.md)$/;
+// Fail-closed PR scope: only a PR whose diff against origin/$GITHUB_BASE_REF
+// stays strictly inside docs/, plans/ or changelog.d/ files that no other test
+// suite reads uses the docs-only plan (DOCS_ONLY_PATH / isDocsOnlyDiff live in
+// scripts/runtime.mjs so scripts/gate.mjs enforces the exact same allowlist).
 const DOCS_ONLY_STEPS = new Set([
   "whitespace", "lint-artifacts", "docs-check", "docs-check-test",
   "prose-check", "wiki-sync", "read-budget", "release-notes",
@@ -208,8 +212,9 @@ const DOCS_ONLY_STEPS = new Set([
 const docsOnlyExtraUnits = [
   { id: "validate-workflow-fast", step: "validate-workflow-fast", weight: 2, label: "node scripts/validate-workflow.mjs --fast", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--fast"] },
 ];
-function resolveScope(prScope) {
-  if (!prScope) return "full";
+function resolveScope(options) {
+  if (options.scope) return options.scope;
+  if (!options.prScope) return "full";
   const baseRef = process.env.GITHUB_BASE_REF;
   if (!baseRef) return "full";
   try {
@@ -218,7 +223,7 @@ function resolveScope(prScope) {
       cwd: root, env: verificationEnv, encoding: "utf8",
     });
     const files = raw.split("\0").filter(Boolean);
-    if (files.length > 0 && files.every((file) => DOCS_ONLY_PATH.test(file))) return "docs-only";
+    if (isDocsOnlyDiff(files)) return "docs-only";
   } catch {
     // Missing base ref or unreadable diff fails closed to the full suite.
   }
@@ -324,7 +329,7 @@ const steps = [
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
   { id: "workbench-transition", weight: [21, 20, 16, 21], shards: 4, label: "node --test Workbench transition", cmd: "node", cmdArgs: ["--test", "scripts/workbench-transition.test.mjs"] },
   { id: "workbench-agent-prune", weight: [11, 12, 16], shards: 3, label: "node --test Workbench agent prune", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent-prune.test.mjs"] },
-  { id: "validate-workflow", weight: [17, 22, 16], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "validate-workflow", weight: [24, 24, 24], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   ...sessionAuditTestSteps(),
 ];
 
@@ -489,7 +494,7 @@ function headSha() {
 
 async function main() {
 const options = parseArgs(process.argv.slice(2));
-const runScope = resolveScope(options.prScope);
+const runScope = resolveScope(options);
 
 if (options.list) {
   console.log(JSON.stringify(plan(options.machines ?? 1, runScope), null, 2));

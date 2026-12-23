@@ -1623,3 +1623,143 @@ test("MONO-1119 Astra #7: CI polling uses 3s for first 2 minutes after push and 
     assert.deepEqual(pendingSleeps.slice(40), [30_000], "reviewCI after 2 minutes must step down to 30s");
   }
 });
+
+test("MONO-1120: watchPinnedCiCheck accepts docs-only CI scope only for strictly docs-only PR diffs and rejects it otherwise", async t => {
+  const treeOf = (repo, sha) => execFileSync("git", ["rev-parse", `${sha}^{tree}`], { cwd: repo, encoding: "utf8" }).trim();
+  const makeActionsRun = ({ id, head, status = "completed", conclusion = "success", wfRunId = id + 50000, completed_at = "2026-12-22T08:00:00Z" }) => ({
+    ...makeRun({ id, name: "validate", head, status, conclusion, completed_at }),
+    app: { slug: "github-actions" },
+    details_url: `https://github.com/darkdepot/mono/actions/runs/${wfRunId}/job/${id}`,
+  });
+  const nonDocsEnv = makeMonoParallelEnv(t, { issue: "MONO-1120" });
+  const hSkill = nonDocsEnv.commit("skills/deliver/SKILL.md", "# edited skill\n");
+  const tSkill = treeOf(nonDocsEnv.repo, hSkill);
+  const mergeSkill = "a".repeat(40);
+  const mergeTreeSkill = "b".repeat(40);
+  const makeWfRun = (id, head, event = "pull_request") => ({
+    id,
+    event,
+    path: ".github/workflows/validate.yml",
+    head_sha: head,
+    head_repository: { full_name: "darkdepot/mono" },
+    pull_requests: event === "pull_request" ? [{ number: 789, head: { sha: head }, base: { ref: "review-base", sha: nonDocsEnv.base } }] : [],
+    status: "completed",
+    conclusion: "success",
+  });
+
+  // 1. Non-docs PR diff (skills/deliver/SKILL.md) with docs-only CI log must be REJECTED.
+  const rejected = await watchPinnedCiCheck({
+    pins: nonDocsEnv.pins,
+    repo: nonDocsEnv.repo,
+    head: hSkill,
+    binding: nonDocsEnv.binding,
+    readPrHead: () => hSkill,
+    readChecks: () => [makeActionsRun({ id: 11201, head: hSkill, conclusion: "success", wfRunId: 51326000001 })],
+    readWorkflowRun: () => makeWfRun(51326000001, hSkill, "pull_request"),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeSkill}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeSkill
+      ? { sha: mergeSkill, tree: { sha: mergeTreeSkill }, parents: [{ sha: nonDocsEnv.base }, { sha: hSkill }] }
+      : sha === hSkill ? { sha: hSkill, tree: { sha: tSkill }, parents: [{ sha: nonDocsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+  });
+  assert.equal(rejected.status, "red");
+  assert.equal(rejected.conclusion, "tree-mismatch");
+  assert.match(rejected.reason, /ran docs-only scope.*skills\/deliver\/SKILL\.md.*full CI run required/);
+  assert.equal(readCiVerified(hSkill, "validate", nonDocsEnv.binding), null);
+
+  // 2. Same non-docs PR diff with a FULL CI log is ACCEPTED and records scope="full".
+  const acceptedFull = await watchPinnedCiCheck({
+    pins: nonDocsEnv.pins,
+    repo: nonDocsEnv.repo,
+    head: hSkill,
+    binding: nonDocsEnv.binding,
+    readPrHead: () => hSkill,
+    readChecks: () => [makeActionsRun({ id: 11202, head: hSkill, conclusion: "success", wfRunId: 51326000002 })],
+    readWorkflowRun: () => makeWfRun(51326000002, hSkill, "pull_request"),
+    readJobLogs: () => `Verification passed (158 checks on 24 machines, commit ${mergeSkill}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeSkill
+      ? { sha: mergeSkill, tree: { sha: mergeTreeSkill }, parents: [{ sha: nonDocsEnv.base }, { sha: hSkill }] }
+      : sha === hSkill ? { sha: hSkill, tree: { sha: tSkill }, parents: [{ sha: nonDocsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+  });
+  assert.equal(acceptedFull.status, "green");
+  assert.equal(acceptedFull.scope, "full");
+  assert.equal(readCiVerified(hSkill, "validate", nonDocsEnv.binding)?.scope, "full");
+
+  // 3. Strictly docs-only PR diff (docs/** + changelog.d/**) with docs-only CI log is ACCEPTED.
+  const docsEnv = makeMonoParallelEnv(t, { issue: "MONO-1121" });
+  docsEnv.commit("docs/guide.md", "# guide\n");
+  const hDocs = docsEnv.commit("changelog.d/MONO-1121.md", "- Doc tweak (MONO-1121)\n");
+  const tDocs = treeOf(docsEnv.repo, hDocs);
+  const mergeDocs = "c".repeat(40);
+  const mergeTreeDocs = "d".repeat(40);
+  const acceptedDocs = await watchPinnedCiCheck({
+    pins: docsEnv.pins,
+    repo: docsEnv.repo,
+    head: hDocs,
+    binding: docsEnv.binding,
+    readPrHead: () => hDocs,
+    readChecks: () => [makeActionsRun({ id: 11203, head: hDocs, conclusion: "success", wfRunId: 51326000003 })],
+    readWorkflowRun: () => ({
+      id: 51326000003,
+      event: "pull_request",
+      path: ".github/workflows/validate.yml",
+      head_sha: hDocs,
+      head_repository: { full_name: "darkdepot/mono" },
+      pull_requests: [{ number: 790, head: { sha: hDocs }, base: { ref: "review-base", sha: docsEnv.base } }],
+      status: "completed",
+      conclusion: "success",
+    }),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeDocs}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeDocs
+      ? { sha: mergeDocs, tree: { sha: mergeTreeDocs }, parents: [{ sha: docsEnv.base }, { sha: hDocs }] }
+      : sha === hDocs ? { sha: hDocs, tree: { sha: tDocs }, parents: [{ sha: docsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+  });
+  assert.equal(acceptedDocs.status, "green");
+  assert.equal(acceptedDocs.scope, "docs-only");
+  assert.equal(readCiVerified(hDocs, "validate", docsEnv.binding)?.scope, "docs-only");
+
+  // 4. docs-only CI log outside pull_request (workflow_dispatch) must be REJECTED even for a docs-only diff.
+  const rejectedEvent = await watchPinnedCiCheck({
+    pins: docsEnv.pins,
+    repo: docsEnv.repo,
+    head: hDocs,
+    readPrHead: () => hDocs,
+    readChecks: () => [makeActionsRun({ id: 11204, head: hDocs, conclusion: "success", wfRunId: 51326000004 })],
+    readWorkflowRun: () => makeWfRun(51326000004, hDocs, "workflow_dispatch"),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${hDocs}).\n`,
+    readCommit: (_slug, sha) => (sha === hDocs ? { sha: hDocs, tree: { sha: tDocs }, parents: [{ sha: docsEnv.base }] } : null),
+  });
+  assert.equal(rejectedEvent.status, "red");
+  assert.equal(rejectedEvent.conclusion, "tree-mismatch");
+  assert.match(rejectedEvent.reason, /docs-only scope outside pull_request/);
+
+  // 5. Unverifiable / empty diff with docs-only CI log fails closed.
+  const rejectedEmpty = await watchPinnedCiCheck({
+    pins: docsEnv.pins,
+    repo: docsEnv.repo,
+    head: hDocs,
+    readPrHead: () => hDocs,
+    readChecks: () => [makeActionsRun({ id: 11205, head: hDocs, conclusion: "success", wfRunId: 51326000005 })],
+    readWorkflowRun: () => ({
+      id: 51326000005,
+      event: "pull_request",
+      path: ".github/workflows/validate.yml",
+      head_sha: hDocs,
+      head_repository: { full_name: "darkdepot/mono" },
+      pull_requests: [{ number: 790, head: { sha: hDocs }, base: { ref: "review-base", sha: docsEnv.base } }],
+      status: "completed",
+      conclusion: "success",
+    }),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeDocs}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeDocs
+      ? { sha: mergeDocs, tree: { sha: mergeTreeDocs }, parents: [{ sha: docsEnv.base }, { sha: hDocs }] }
+      : sha === hDocs ? { sha: hDocs, tree: { sha: tDocs }, parents: [{ sha: docsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+    readDiffFiles: () => [],
+  });
+  assert.equal(rejectedEmpty.status, "red");
+  assert.equal(rejectedEmpty.conclusion, "tree-mismatch");
+  assert.match(rejectedEmpty.reason, /empty diff/);
+});

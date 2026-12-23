@@ -20,8 +20,8 @@ env:
 
 jobs:
   # On pull requests, decide once whether the diff stays strictly inside
-  # docs/skills/references/templates markdown (docs-only) before starting the
-  # 24-machine matrix. Skipped immediately on push to main.
+  # docs/, plans/ or changelog.d/ files that no other test reads (docs-only)
+  # before starting the 24-machine matrix. Skipped immediately on push to main.
   scope:
     name: scope
     if: github.event_name == 'pull_request'
@@ -82,7 +82,7 @@ jobs:
   part:
     name: verify ${{ matrix.machine }}/24
     needs: [scope]
-    if: ${{ (always() && !cancelled()) && (github.event_name != 'pull_request' || needs.scope.outputs.scope != 'docs-only') }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs-only') }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     strategy:
@@ -130,17 +130,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MATRIX_MACHINE: ${{ matrix.machine }}
-          PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
+          IS_PR: ${{ github.event_name == 'pull_request' && '1' || '' }}
         shell: bash
         run: |
-          if [[ "$PR_SCOPE" == "1" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+          if [[ "$IS_PR" == "1" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
           fi
           if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]] && node -e '
             const { execFileSync } = require("node:child_process");
-            const args = ["scripts/verify.mjs", "--list", "--machines", process.env.MACHINES];
-            if (process.env.PR_SCOPE === "1") args.push("--pr-scope");
-            const plan = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }));
+            const plan = JSON.parse(execFileSync(process.execPath, ["scripts/verify.mjs", "--list", "--machines", process.env.MACHINES, "--scope", "full"], { encoding: "utf8" }));
             const machine = Number(process.env.MATRIX_MACHINE);
             process.exit(plan.units.some((u) => u.machine === machine && u.id === "code-review-real") ? 0 : 1);
           '; then
@@ -150,12 +148,9 @@ jobs:
       - env:
           MONO_REQUIRE_HOST_SANDBOX: "1"
           MATRIX_MACHINE: ${{ matrix.machine }}
-          PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
         shell: bash
         run: |
-          args=(scripts/verify.mjs --machine "$MATRIX_MACHINE/$MACHINES" --report "$RUNNER_TEMP/verify/part-$MATRIX_MACHINE.json" --timings "$RUNNER_TEMP/verify/timings-$MATRIX_MACHINE")
-          if [[ "$PR_SCOPE" == "1" ]]; then args+=(--pr-scope); fi
-          node "${args[@]}"
+          node scripts/verify.mjs --machine "$MATRIX_MACHINE/$MACHINES" --report "$RUNNER_TEMP/verify/part-$MATRIX_MACHINE.json" --timings "$RUNNER_TEMP/verify/timings-$MATRIX_MACHINE" --scope full
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -172,13 +167,37 @@ jobs:
   validate:
     name: validate
     needs: [scope]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     permissions:
       contents: read
       actions: read
     steps:
+      - name: Fail when workflow run is cancelled
+        if: ${{ cancelled() }}
+        shell: bash
+        run: |
+          echo "Workflow run was cancelled; cannot pass validate." >&2
+          exit 1
+      - name: Require PR scope decision
+        if: ${{ always() && !cancelled() }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SCOPE_VALUE: ${{ needs.scope.outputs.scope }}
+        shell: bash
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$SCOPE_RESULT" != "success" ]]; then
+              echo "scope job did not succeed (result=$SCOPE_RESULT); cannot pass validate." >&2
+              exit 1
+            fi
+            if [[ "$SCOPE_VALUE" != "full" && "$SCOPE_VALUE" != "docs-only" ]]; then
+              echo "scope job returned invalid output (scope=$SCOPE_VALUE); cannot pass validate." >&2
+              exit 1
+            fi
+          fi
       - name: Start checking the runner's Node cache
         id: probe
         shell: bash
@@ -214,7 +233,7 @@ jobs:
         with:
           node-version: 22
       - name: Run docs-only checks and require green plan on this commit
-        if: github.event_name == 'pull_request' && needs.scope.outputs.scope == 'docs-only'
+        if: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.scope == 'docs-only' }}
         env:
           MONO_REQUIRE_HOST_SANDBOX: "1"
         shell: bash
@@ -222,28 +241,25 @@ jobs:
           if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
           fi
-          node scripts/verify.mjs --machine 1/1 --report "$RUNNER_TEMP/parts/part-1.json" --timings "$RUNNER_TEMP/parts/timings-1" --pr-scope
-          node scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines 1 --pr-scope
+          node scripts/verify.mjs --machine 1/1 --report "$RUNNER_TEMP/parts/part-1.json" --timings "$RUNNER_TEMP/parts/timings-1" --scope docs-only
+          node scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines 1 --scope docs-only
       - name: Wait for every part
-        if: github.event_name != 'pull_request' || needs.scope.outputs.scope != 'docs-only'
+        if: ${{ github.event_name != 'pull_request' || (needs.scope.result == 'success' && needs.scope.outputs.scope == 'full') }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/ci-wait-parts.mjs --machines "$MACHINES"
+          REQUIRE_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
+        shell: bash
+        run: |
+          args=(scripts/ci-wait-parts.mjs --machines "$MACHINES")
+          if [[ "$REQUIRE_SCOPE" == "1" ]]; then args+=(--require-scope); fi
+          node "${args[@]}"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: github.event_name != 'pull_request' || needs.scope.outputs.scope != 'docs-only'
+        if: ${{ github.event_name != 'pull_request' || (needs.scope.result == 'success' && needs.scope.outputs.scope == 'full') }}
         with:
           pattern: verify-part-*
           path: ${{ runner.temp }}/parts
           merge-multiple: true
       - name: Require every planned check, once, green, on this commit
-        if: github.event_name != 'pull_request' || needs.scope.outputs.scope != 'docs-only'
-        env:
-          PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
+        if: ${{ github.event_name != 'pull_request' || (needs.scope.result == 'success' && needs.scope.outputs.scope == 'full') }}
         shell: bash
-        run: |
-          if [[ "$PR_SCOPE" == "1" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
-            git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
-          fi
-          args=(scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines "$MACHINES")
-          if [[ "$PR_SCOPE" == "1" ]]; then args+=(--pr-scope); fi
-          node "${args[@]}"
+        run: node scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines "$MACHINES" --scope full

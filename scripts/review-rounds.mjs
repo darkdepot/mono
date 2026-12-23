@@ -1723,7 +1723,7 @@ function ciVerifiedFile(binding, head, create = false) {
 
 // MONO-885 (U7/U8): host-owned record carrying the collector's confirmed green CI proof for one head
 // into gate.mjs without altering the admitted round request digest.
-export function writeCiVerified(head, { check, runId }, binding) {
+export function writeCiVerified(head, { check, runId, scope }, binding) {
   if (!nonEmpty(check)) throw new Error("ci-verified: non-empty check name required");
   if (!Number.isSafeInteger(runId) || runId <= 0) throw new Error("ci-verified: positive integer runId required");
   const file = ciVerifiedFile(binding, head, true);
@@ -1732,6 +1732,7 @@ export function writeCiVerified(head, { check, runId }, binding) {
     head,
     check: check.trim(),
     runId,
+    ...(scope ? { scope } : {}),
     pins: { file: binding.file, digest: binding.digest },
     recordedAt: new Date().toISOString(),
   });

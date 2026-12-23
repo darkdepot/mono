@@ -206,6 +206,20 @@ test("the final job waits for every part and stops on the first red, cancelled, 
   assert.equal(decide([job("scope", "completed", "success"), job("validate", "in_progress")], 2).state, "pending");
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "in_progress")], 2).state, "pending");
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "done");
+  assert.equal(decide([job("scope", "completed", "skipped"), job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "done");
+  assert.equal(decide([job("scope", "completed", "success"), job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2, { requireScope: true }).state, "done");
+  for (const conclusion of ["failure", "cancelled", "timed_out", null]) {
+    const verdict = decide([job("scope", "completed", conclusion), job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2);
+    assert.equal(verdict.state, "failed", `scope ${String(conclusion)} must fail validate even when all verify parts succeeded`);
+    assert.match(verdict.reasons.join("\n"), /^scope:/);
+    const prVerdict = decide([job("scope", "completed", conclusion), job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2, { requireScope: true });
+    assert.equal(prVerdict.state, "failed", `PR scope ${String(conclusion)} must fail validate`);
+  }
+  assert.equal(decide([job("scope", "completed", "skipped"), job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2, { requireScope: true }).state, "failed", "skipped scope fails on PR");
+  assert.deepEqual(
+    decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2, { requireScope: true }),
+    { state: "failed", reasons: ["scope: missing from the run"] },
+  );
   for (const conclusion of ["failure", "cancelled", "skipped", "timed_out", null]) {
     const verdict = decide([job("validate", "in_progress"), job("verify 1/2", "in_progress"), job("verify 2/2", "completed", conclusion)], 2);
     assert.equal(verdict.state, "failed", String(conclusion));
@@ -214,6 +228,25 @@ test("the final job waits for every part and stops on the first red, cancelled, 
   assert.deepEqual(missing, { state: "failed", reasons: ["verify 2/2: missing from the run"] });
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success"), job("verify 3/3", "completed", "success")], 2).state, "failed");
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "failed");
+});
+
+test("validate.yml keeps scope fail-closed: failed/cancelled scope never yields green or skipped validate, and parts use explicit --scope", () => {
+  const workflow = fs.readFileSync(fileURLToPath(new URL("../.github/workflows/validate.yml", import.meta.url)), "utf8");
+  const partSection = workflow.slice(workflow.indexOf("\n  part:\n"), workflow.indexOf("\n  validate:\n"));
+  const validateSection = workflow.slice(workflow.indexOf("\n  validate:\n"));
+  assert.match(partSection, /needs:\s*\[scope\]/);
+  assert.match(partSection, /needs\.scope\.result != 'success' \|\| needs\.scope\.outputs\.scope != 'docs-only'/);
+  assert.match(partSection, /--scope full/);
+  assert.doesNotMatch(partSection, /--pr-scope/, "part runners must not re-decide PR scope");
+  assert.match(validateSection, /if:\s*\$\{\{\s*always\(\)\s*\}\}/, "validate must use always() without !cancelled() so cancellation fails instead of skipping");
+  assert.match(validateSection, /if:\s*\$\{\{\s*cancelled\(\)\s*\}\}/, "validate must fail explicitly when the run is cancelled");
+  assert.doesNotMatch(workflow, /^(?!\s*if:).*\$\{\{[^}]*\b(?:cancelled|always|success|failure)\(\)/m, "GitHub status functions are only valid inside if: expressions");
+  assert.match(validateSection, /SCOPE_RESULT:\s*\$\{\{\s*needs\.scope\.result\s*\}\}/);
+  assert.match(validateSection, /SCOPE_VALUE:\s*\$\{\{\s*needs\.scope\.outputs\.scope\s*\}\}/);
+  assert.match(validateSection, /--require-scope/);
+  assert.match(validateSection, /--scope docs-only/);
+  assert.match(validateSection, /--scope full/);
+  assert.doesNotMatch(validateSection, /--pr-scope/, "validate must consume the single scope decision via --scope");
 });
 
 test("the final job polls faster near completion within the original request budget", () => {
@@ -232,7 +265,7 @@ test("the final job polls faster near completion within the original request bud
   }
 });
 
-test("--pr-scope narrows only PR diffs strictly inside doc/skill/reference/template markdown and fails closed otherwise", (t) => {
+test("--pr-scope narrows only PR diffs strictly inside docs/, plans/ or changelog.d/ and fails closed otherwise", (t) => {
   const { scratch, env } = fixture(t);
   const runWithDiff = (diffFiles, { baseRef = "main", failDiff = false } = {}) => {
     const gitBin = path.join(scratch, "bin/git");
@@ -251,9 +284,7 @@ exit 0
   };
 
   const docsRun = runWithDiff([
-    "docs/index.md", "docs/sources.lock.json", "changelog.d/MONO-1.md", "plans/note.md", "SECURITY.md",
-    "HANDBOOK.md", "README.md", "UPGRADING.md", "AGENTS.md", "CHANGELOG.md",
-    "skills/idea/SKILL.md", "references/lifecycle.md", "templates/issue.md", "agents/code-scout.md", "examples/consumer-dogfood.md",
+    "docs/index.md", "docs/sources.lock.json", "changelog.d/MONO-1.md", "plans/note.md",
   ]);
   const docsPlan = JSON.parse(docsRun("--list", "--machines", "1", "--pr-scope").stdout);
   assert.equal(docsPlan.scope, "docs-only");
@@ -261,6 +292,12 @@ exit 0
     "docs-check", "docs-check-test", "lint-artifacts", "prose-check",
     "read-budget", "release-notes", "validate-workflow-fast", "whitespace", "wiki-sync",
   ]);
+  // Explicit --scope overrides without re-inspecting git diff and conflicts with --pr-scope.
+  assert.equal(JSON.parse(runWithDiff(["scripts/verify.mjs"])("--list", "--machines", "1", "--scope", "docs-only").stdout).scope, "docs-only");
+  assert.equal(JSON.parse(docsRun("--list", "--machines", "20", "--scope", "full").stdout).scope, "full");
+  assert.equal(docsRun("--list", "--scope", "full", "--pr-scope").status, 2);
+  assert.equal(docsRun("--list", "--scope", "bogus").status, 2);
+
   // Without --pr-scope, even a docs-only diff plans the full suite.
   const forcedFull = JSON.parse(docsRun("--list", "--machines", "20").stdout);
   assert.equal(forcedFull.scope, "full");
@@ -268,15 +305,28 @@ exit 0
 
   // Single-machine docs-only run produces a report and --collect passes only under matching scope.
   const reports = path.join(scratch, "docs-reports");
-  const r = docsRun("--machine", "1/1", "--report", path.join(reports, "part-1.json"), "--pr-scope");
+  const r = docsRun("--machine", "1/1", "--report", path.join(reports, "part-1.json"), "--scope", "docs-only");
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  const okCollect = docsRun("--collect", reports, "--machines", "1", "--pr-scope");
+  const okCollect = docsRun("--collect", reports, "--machines", "1", "--scope", "docs-only");
   assert.equal(okCollect.status, 0, okCollect.stdout + okCollect.stderr);
   assert.match(okCollect.stdout, /scope docs-only/);
-  assert.equal(docsRun("--collect", reports, "--machines", "1").status, 1, "docs-only reports cannot satisfy a full collection");
+  assert.equal(docsRun("--collect", reports, "--machines", "1", "--scope", "full").status, 1, "docs-only reports cannot satisfy a full collection");
 
-  // Any code, schema, hook script, empty diff, missing GITHUB_BASE_REF, or git failure falls back to full.
+  // Any skill, reference, template, agent, example, test-read root markdown, code, schema, empty diff, missing ref, or git failure runs full.
   for (const [label, files, opts] of [
+    ["review example 1: deliver skill", ["skills/deliver/SKILL.md"], {}],
+    ["review example 2: worker-contract reference", ["references/worker-contract.md"], {}],
+    ["review example 3: orchestrate delivery reference", ["skills/orchestrate/references/delivery.md"], {}],
+    ["review example 4: settings-check reference", ["references/settings-check.md"], {}],
+    ["AGENTS.md", ["AGENTS.md"], {}],
+    ["HANDBOOK.md", ["HANDBOOK.md"], {}],
+    ["README.md (read by validate-workflow/plugin-fixture)", ["README.md"], {}],
+    ["UPGRADING.md (read by wait-round-quiet/validate-workflow)", ["UPGRADING.md"], {}],
+    ["CHANGELOG.md (read by validate-workflow/release-notes)", ["CHANGELOG.md"], {}],
+    ["SECURITY.md", ["SECURITY.md"], {}],
+    ["template markdown", ["templates/issue.md"], {}],
+    ["agent markdown", ["agents/code-scout.md"], {}],
+    ["example markdown", ["examples/consumer-dogfood.md"], {}],
     ["code file", ["docs/a.md", "scripts/verify.mjs"], {}],
     ["non-doc file inside docs", ["docs/helper.mjs"], {}],
     ["template hook script", ["templates/stage-helper-hook.mjs"], {}],
