@@ -1656,7 +1656,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.equal(ready.productRoot, f.product);
   assert.notEqual(ready.products[0].profiles.claude, ready.products[0].profiles['claude-depot']);
   const files = f.profiles.flatMap(dir => fs.readdirSync(path.join(dir, 'agents')).map(name => path.join(dir, 'agents', name)));
-  assert.equal(files.length, 72);
+  assert.equal(files.length, 18);
   const journal = read(f.progress('1.2.0')).workbench;
   const outside = path.join(f.home, 'unrelated.md');
   fs.linkSync(journal.created[0].file, outside);
@@ -1703,11 +1703,11 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   for (const { name, own } of extra) {
     assert.deepEqual(ready.connectors[name], Object.fromEntries(kinds.map(kind => [kind, own.includes(kind) ? kind : fallback[kind]])));
     // Each profile has its own role set under its own fingerprint.
-    assert.equal(fs.readdirSync(path.join(f.home, '.' + name, 'agents')).length, 36);
+    assert.equal(fs.readdirSync(path.join(f.home, '.' + name, 'agents')).length, 9);
   }
   assert.equal(new Set(Object.values(ready.products[0].profiles)).size, 10);
   // Both linked profiles write into the one physical folder under their own names.
-  assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 72);
+  assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 18);
   const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim();
   assert.equal(selected, ready.packRoots['claude-work']);
@@ -1936,7 +1936,7 @@ function checkInstalled(f, version) {
       assert.equal(fs.readFileSync(file, 'utf8'), role.bytes);
     }
     const defaults = read(path.join(folder, 'scripts/settings-defaults.json')).models.roles;
-    for (const id of ['handoff', 'handoff-linear-scout']) {
+    for (const id of ['handoff', 'design']) {
       const role = bundle.roles[id];
       assert.equal(role.model, defaults[role.role].claude.model);
       assert.equal(role.effort, defaults[role.role].claude.effort);
@@ -2310,7 +2310,7 @@ test('Workbench repeat with a late personal edit fails the final read-back and n
   const initial = await f.run();
   assert.equal(initial.outcome, 'installed', initial.reason ?? JSON.stringify(initial));
   const prior = fs.readFileSync(f.ready);
-  const role = releaseBundle(f, 'claude-depot', '1.2.0').roles['design-paper'];
+  const role = releaseBundle(f, 'claude-depot', '1.2.0').roles.design;
   const changed = path.join(f.profiles[1], 'agents', role.name + '.md');
   const failed = await f.run({
     onAfterSwitch: () => {
@@ -2346,7 +2346,7 @@ test('Workbench settings changed during publication cannot close a stale install
 
 test('Workbench does not overwrite a personal file created during publication or follow a linked profile', async t => {
   const f = workbenchFixture(t);
-  const role = releaseBundle(f, 'claude', '1.2.0').roles['idea-linear-scout'];
+  const role = releaseBundle(f, 'claude', '1.2.0').roles.idea;
   const target = path.join(f.profiles[0], 'agents', role.name + '.md');
   const rename = fs.renameSync;
   let injected = false;
@@ -3081,9 +3081,9 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
   for (const dir of f.profiles) {
     const names = fs.readdirSync(path.join(dir, 'agents'));
-    assert.equal(names.length, 144);
+    assert.equal(names.length, 36);
     for (const { product } of products)
-      assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 36);
+      assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 9);
   }
   const select = cwd => spawnSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench-install.mjs')],
     { cwd, env: { ...f.env, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });
@@ -4660,13 +4660,13 @@ test('MONO-905: probe cleanup removes files from original physical agents dir af
   fs.rmSync(path.join(workDir, 'agents'), { recursive: true });
   fs.symlinkSync(otherAgents, path.join(workDir, 'agents'));
   prepareProbe();
-  assert.ok(fs.readdirSync(otherAgents).length >= 34);
+  assert.ok(fs.readdirSync(otherAgents).length >= 9);
   fs.unlinkSync(path.join(workDir, 'agents'));
   fs.renameSync(otherAgents, path.join(workDir, 'agents'));
   assert.throws(() => publishProbe(location), /неизвестный файл/, 'missing moved physical agents dir must fail cleanup');
   assert.ok(fs.existsSync(journalFile), 'probe.json must stay preserved for recovery');
   assert.ok(fs.existsSync(location.file), 'ready.json must stay preserved on refusal');
-  assert.ok(fs.readdirSync(path.join(workDir, 'agents')).length >= 34);
+  assert.ok(fs.readdirSync(path.join(workDir, 'agents')).length >= 9);
 
   // Even recreating a new empty dir at the old path must fail because [dev, ino] identity changed.
   fs.mkdirSync(otherAgents);

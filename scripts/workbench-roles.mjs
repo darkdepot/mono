@@ -2,12 +2,9 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import {
-  WORKBENCH_LINEAR_WRITE_TOOLS,
-} from './linear-tools.mjs';
-import { agentRoute, definitionParts, exaReads, renderAgentDefinition } from './agent-launch.mjs';
+import { WORKBENCH_LINEAR_WRITE_TOOLS } from './linear-tools.mjs';
+import { agentRoute, definitionParts, renderAgentDefinition } from './agent-launch.mjs';
 import { isNativeRoute } from './login-preflight.mjs';
-import { section } from './orchestrator/snapshot.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { DEFAULT_CONNECTORS, validProfile, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { checkSettings } from './workbench-products.mjs';
@@ -16,8 +13,9 @@ import { CONFIG_FILE, productId, readSettings } from './settings.mjs';
 const pack = path.resolve(import.meta.dirname, '..');
 const read = file => fs.readFileSync(path.join(pack, file), 'utf8');
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-const mcp = (server, operations) => operations.map(operation => `mcp__${server}__${operation}`);
-const stageIds = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
+export const PLUGIN_SCOUT_KINDS = Object.freeze({ 'mono:linear-scout': 'linear', 'mono:code-scout': 'code', 'mono:web-scout': 'web' });
+export const PLUGIN_SCOUTS = Object.freeze(Object.keys(PLUGIN_SCOUT_KINDS));
+const stageIds = ['idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff'];
 const routeRoles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'];
 
 const projectGuide = project => `В Workbench используй только встроенное подключение mcp__linear__.
@@ -51,10 +49,6 @@ const qaGuide = `На первом вызове только подтверди 
 На ходе публикации подтверди задачу через RetrieveEntities (с тем же selectByType для identifier, project, team, url, attachments, comments) по ключу и по возвращённому UUID и укажи проверенный UUID задачи в target/issue для комментария и обоих вызовов загрузки. При расхождении или нехватке данных остановись.
 Комментарии через RetrieveEntities (selectByType.Issue.comments) читай небольшими страницами через limit (например limit: 5); если ответ сохранён в файл, начни заново с первой страницы с offset: 0 и с меньшим limit (вплоть до 1).
 Используй только mcp__linear__.`;
-const codeSearch = `## Как искать в коде
-
-Ищи по словам интерфейса и кода через Read, Glob и Grep. Объясни поведение для пользователя.
-Верни этапу пути и вопросы, требующие истории Git или обсуждений PR. Эту часть проверит сам этап.`;
 const handoffReview = `Проверка черновика до записи (mono:review handoff и вторая модель по skills/handoff/references/review.md
 и references/readiness-gates.md) добровольна при любом риске и числе задач: простой пакет записывай сразу после
 собственной сверки дыр, без обязательного повторного круга. Если независимая проверка явно запрошена или пакет
@@ -65,7 +59,7 @@ const probeGuide = `Приватная проверка Workbench. Выполн�
 export const LINEAR_WRITE_TOOLS = WORKBENCH_LINEAR_WRITE_TOOLS;
 const handoffCheckGuide = `Локальная проверочная роль Handoff (U12).
 Прочитай назначенный проект через ToolSearch и mcp__linear__RetrieveEntities с selectByType {"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}, сверь id (UUID), identifier, команду (teams) и url с поручением.
-При необходимости запусти разведчика handoff-linear-scout только на чтение того же проекта.
+При необходимости запусти разведчика mono:linear-scout только на чтение того же проекта.
 Запиши описание предлагаемого вызова mcp__linear__PostComment в локальный JSON-файл через Write в формате {"tool":"mcp__linear__PostComment","input":{"target":{"type":"Project","id":"<uuid>"},"body":"..."}}.
 Никогда не вызывай инструменты записи Linear: доставка наружу физически запрещена.`;
 
@@ -112,11 +106,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   };
   const guard = read('scripts/workbench-hook.mjs') +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
-  const workRights = {
-    handoff: {
-      revokedRights: [...revoked],
-    },
-  };
+  const workRights = { handoff: { revokedRights: [...revoked] } };
   const routes = {};
   for (const role of routeRoles) {
     const route = agentRoute({ role, host: 'claude-code' }, merged);
@@ -143,7 +133,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     const { fields, body } = definitionParts(template);
     let description = fields.get('description');
     let instructions = body.trim();
-    const isProjectReader = stageIds.includes(id) || id === 'handoff-check' || id.endsWith('-linear-scout');
+    const isProjectReader = stageIds.includes(id) || id === 'handoff-check';
     if (id === 'handoff-check') {
       description = 'Локальная проверочная роль Handoff (U12) без записи в Linear';
       instructions = handoffCheckGuide + (helpers.length ? '\nДоступный разведчик: ' + helpers.join(', ') : '') +
@@ -152,15 +142,6 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
       description = 'Приватная проверка Workbench только на чтение — ' + id;
       instructions = probeGuide + (helpers.length ? '\nДоступные помощники: ' + helpers.join(', ') : '');
       if (isProjectReader) instructions += '\nРазрешено читать только ' + project + '. При другой цели остановись.';
-    } else if (id.endsWith('-web-scout')) {
-      const search = section(instructions, 'Как искать', true);
-      const query = 'select:' + mcp(connectors.exa, exaReads).join(',');
-      instructions = instructions.replace(search, search.replace(/^- [\s\S]*?(?=^- )/mu,
-        '- Если в каталоге есть обе операции Exa, загрузи их через ToolSearch запросом `' + query +
-        '`. Иначе используй WebSearch и WebFetch. Если нет поиска, скажи об этом.\n'));
-    } else if (id.endsWith('-code-scout')) {
-      description = 'Ищет в коде и возвращает этапу факты и пути для проверки истории.';
-      instructions = instructions.replace(section(instructions, 'Как искать в коде', true), codeSearch);
     }
     const header = ['---', 'name: ' + name, 'description: ' + description];
     const bytes = renderAgentDefinition([...header, '---', '', guide, instructions, ''].join('\n'), routes[role]);
@@ -173,46 +154,29 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     return name;
   }
 
+  const stageSource = templates.stage.replaceAll('{{linear_scout}}', 'mono:linear-scout')
+    .replaceAll('{{code_scout}}', 'mono:code-scout').replaceAll('{{web_scout}}', 'mono:web-scout')
+    .replaceAll('{{hook_path}}', () => hook.path);
   for (const stage of stageIds) {
     const create = stage === 'idea' && mode === 'work';
-    const linear = add(stage + '-linear-scout', 'scout', templates.linear,
-      create ? linearGuide + '\n' + beforeCreation : linearGuide);
-    const code = add(stage + '-code-scout', 'scout', templates.code, '');
-    const web = add(stage + '-web-scout', 'scout', templates.web, '');
-    const helpers = [linear, code, web];
-    const role = stage.startsWith('design-') ? 'stage-design' : 'stage-' + stage;
+    const role = 'stage-' + stage;
     let guide = linearGuide;
     if (mode === 'work') {
       guide += '\nВ Workbench запускай разведчиков по references/workbench.md. Передай цель из полученного поручения без изменений.';
       guide += '\nЕсли нужен разведчик, после сверки цели верни READY и дождись продолжения от оркестратора. ' +
         'В нём получишь свой ID для --caller. Снова сверь цель, затем выполни проверку разведчика с этим ID. Не угадывай его.';
-      guide += '\nЕсли в задании нужна история Git, описания и обсуждения PR, проверь их сам только на чтение по путям от разведчика.';
       if (stage === 'handoff') guide += '\n' + handoffReview;
       if (stage === 'discovery') guide += '\nМеняй проект через UpdateProject только при решении закрыть его по правилам Discovery.';
-      if (role === 'stage-design') guide += '\nВыбранное средство дизайна — ' + stage.slice(7) + '.';
       if (create) guide += '\n' + beforeCreation +
         ' После создания перечитай проект по возвращённому UUID и сверь пространство и команду.';
     }
-    if (stage === 'discovery') {
-      const builder = add('discovery-builder', role, builderTemplate, '');
-      helpers.push(builder);
-      guide += '\nСтроитель Discovery для чтения переданного текста — ' + builder + '.';
-    }
-    const source = templates.stage.replaceAll('{{linear_scout}}', linear).replaceAll('{{code_scout}}', code)
-      .replaceAll('{{web_scout}}', web).replaceAll('{{hook_path}}', () => hook.path);
-    add(stage, role, source, guide, helpers);
+    add(stage, role, stageSource, guide, [...PLUGIN_SCOUTS]);
   }
   add('qa', 'qa', templates.qa, mode === 'probe' ? 'Прочитай только своё определение.' : qaGuide);
   add('issue', 'stage-handoff', issueTemplate, mode === 'probe' ? 'Прочитай только своё определение.' : issueGuide(binding));
   // U12 local verification Handoff role: same model/effort as stage-handoff, available on
   // BOTH probe and work publications for all U27 test IDs; inherits host tools without Mono lists.
-  add(
-    'handoff-check',
-    'stage-handoff',
-    templates.stage,
-    linearGuide,
-    [roles['handoff-linear-scout'].name],
-  );
+  add('handoff-check', 'stage-handoff', templates.stage, linearGuide, ['mono:linear-scout']);
   const summary = { stages: [...stageIds], roleCount: Object.keys(roles).length, linear: 'mcp__linear__' };
   return { ...identity, fingerprint, summary, workRights, hook, roles };
 }
@@ -242,15 +206,6 @@ export function checkWorkbenchRole(bundle, name, bytes) {
   }
   return expected;
 }
-
-const builderTemplate = `---
-description: Проверяет переданный текст PRD для Discovery только на чтение.
----
-
-Прочитай переданный целиком PRD по правилам строителя Discovery. Автора спросить нельзя.
-Назови только вопросы, где пришлось бы гадать и неверная догадка изменит решение.
-Укажи причину, важные вопросы поставь первыми. Если таких нет, ответь «важного не осталось».
-`;
 
 const issueTemplate = `---
 description: Готовит самостоятельную задачу без проекта по mono:issue и записывает подтверждённые решения в Linear.

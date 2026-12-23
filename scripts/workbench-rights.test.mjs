@@ -442,13 +442,12 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
     parentStartIso: startIso,
   });
 
-  // Blocker #4 regression: handoff-check spawning its own handoff-linear-scout succeeds under real guard()
-  // (resolving handoff-check as parent stage instead of failing with 'не совпал родитель помощника')!
-  const scout1 = b1.roles['handoff-linear-scout'];
+  // Blocker #4 regression: handoff-check spawning mono:linear-scout succeeds under real guard()
+  const scout1 = { name: 'mono:linear-scout', model: hc1.model, effort: hc1.effort };
   const subDir1 = path.join(path.dirname(j1), 'cl-c1', 'subagents');
   const hc1Log = path.join(subDir1, 'agent-hc1.jsonl');
   const hc1Lines = fs.readFileSync(hc1Log, 'utf8').trim().split('\n').map(JSON.parse);
-  // Insert agent_listing_delta + Agent(handoff-linear-scout) call into hc1 before its Write.
+  // Insert agent_listing_delta + Agent(mono:linear-scout) call into hc1 before its Write.
   const spawnScoutRow = {
     type: 'assistant', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'hc1', effort: hc1.effort,
     timestamp: '2026-12-13T10:00:00.870Z',
