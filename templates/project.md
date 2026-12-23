@@ -1,18 +1,10 @@
-# Project Template
+# Шаблон проекта
 
-Use the project config language for Linear Project body. Use Russian when no
-project config is present.
+Язык из конфига Linear (по умолчанию русский).
 
-Before its own Idea stage, a map Project created by `mono:initiative` is the
-PC-005/PC-013 exception: Idea status, no Brief, one line with the initiative link,
-`К<n>` and value, plus «Зависит от: P-<TEAM>-N, …» when dependencies exist.
-Its own Idea stage preserves this whole body in the Brief’s «Отброшено» before
-writing the ordinary description and Brief; Initiative approval does not start it.
+Проект карты из `mono:initiative` до своего этапа Idea следует PC-005/PC-013: статус `Idea`, без брифа, одна строка со ссылкой на инициативу, `К<n>` и ценностью (+ «Зависит от: P-<TEAM>-N, …» при зависимостях). Его этап Idea сохранит текст в «Отброшено» брифа до записи обычного описания; утверждение инициативы проект не стартует.
 
-Otherwise in Idea, use exactly three second-level sections. Legacy Handoff packages added In scope and
-Out of scope; the current Handoff leaves the approved body unchanged. Unknowns live in the approval comment snapshot, outside the body.
-
-Default Russian Idea body:
+В остальных случаях в Idea ровно три раздела `##` (старый Handoff добавлял «Что входит» и «Что не входит», текущий тело не меняет; «Неизвестные» хранятся в снимке комментария):
 
 ```markdown
 ## Что
@@ -22,7 +14,7 @@ Default Russian Idea body:
 ## Образ результата
 ```
 
-Legacy packages may carry:
+Старые пакеты могут содержать:
 
 ```markdown
 ## Что входит
@@ -30,12 +22,7 @@ Legacy packages may carry:
 ## Что не входит
 ```
 
-Rules:
-
-- Keep Project body as a concise project description, not a workflow dashboard.
-- Do not inline full PRD or Tech Spec.
-- Do not include active docs, active issues, status bookkeeping, lifecycle notes, or workflow mechanics in the Project body.
-- Keep document and issue relationships in Linear metadata, resources, comments, or the handoff package.
-- Record review-gate state in Linear comments, metadata, or the handoff package, not as visible Project-body sections.
-- Do not include PR chips before a real PR exists.
-- Do not include visible sections such as `Принципы workflow`, `Lifecycle`, `Документы`, `План задач`, `Ревью-гейт`, or `Текущий статус`.
+Правила:
+- Краткое описание продукта, не панель процесса; не вставляй PRD, Tech Spec, списки документов/задач, статусы и механику процесса.
+- Связи документов, задач и ревью-гейт храни в метаданных, ресурсах, комментариях Linear или записи пакета.
+- Не ставь чипы PR до реального PR и не добавляй разделы вида `Принципы workflow`, `Lifecycle`, `Документы`, `План задач`, `Ревью-гейт`, `Текущий статус`.

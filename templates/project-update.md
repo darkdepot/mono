@@ -1,170 +1,70 @@
-# Project Update Template
+# Шаблон апдейта проекта
 
-The single home of the project-update form and its text rules, for EVERY
-writer: `mono:deploy` at closeout, and the orchestrator when it publishes a
-project sweep, a hand completion, or a retro note. An update written from any
-other form — a status register, a ledger, a wave digest — is a defect, whoever
-wrote it.
+Единственный источник формы и текстовых правил апдейта проекта для `mono:deploy` и оркестратора (сводки, дайджесты и другие форматы считаются дефектом). Язык из конфига проекта (по умолчанию русский). Механика публикации и завершения проекта описана в `skills/deploy/references/project-update.md`.
 
-Use the project config language for the update itself. Use Russian when no
-project config is present. The shape blocks, the stop-dictionary lists, and the
-worked examples below are shown in Russian because this pack's accepted
-reference set is Russian; they are quoted as evidence of the FORM, never as a
-language requirement. The rules around them stay English like the rest of the
-repo: the file is mixed by design.
+Перед публикацией прогони черновик через `scripts/prose-check.mjs --kind update`, поправь один раз без смены фактов и публикуй; оставшуюся подсказку вынеси в отчёт сессии, не в апдейт.
 
-Publication mechanics — when the update is posted, how project completion is
-decided, what the closeout records — live in `skills/deploy/references/project-update.md`. This
-file governs the text only.
+Две допустимые формы: **«Выкладка»** (поставленный результат, единственная для `mono:deploy`) и **«Состояние»** (положение проекта без выкладки, только для оркестратора).
 
-Before publishing, every writer runs `scripts/prose-check.mjs --kind update` on
-the draft, fixes once with the facts unchanged and publishes; nothing waits on
-it. A hint that remains goes to the session report, never into the update: the
-form above is strict.
+## Форма
 
-Two forms, and only two. «Выкладка» reports a result that shipped, and it is the
-form of every `mono:deploy` closeout. «Состояние» reports where a project stands
-when nothing shipped in this pass; it belongs to the orchestrator and has its
-own section below.
-
-## Shape
-
-«Выкладка» — the form of a shipped result. One update per merged and deployed
-Issue, health `On track`, nothing in the body beyond the three parts below:
+«Выкладка»: один апдейт на выложенную задачу, здоровье `On track` (`onTrack`), строго три части:
 
 ```text
 **<Заголовок: одна фраза о том, что теперь верно про продукт>**
 
-<Одно-два предложения: что изменилось и, если это неочевидно, зачем.>
+<Одно-два предложения: что изменилось и, если неочевидно, зачем.>
 
 [<ISSUE-KEY>](<issue url>)
 ```
 
-The final update of a project keeps the same shape with two differences: its
-title opens with the project completion prefix — `Проект завершён: ` in Russian,
-and its equivalent in the configured Linear language otherwise — and its body
-may take the third sentence that invariant 2 allows only there.
+Финальный апдейт проекта открывает заголовок префиксом завершения (`Проект завершён: ` по-русски или эквивалент на языке Linear) и допускает третье предложение (пункт 2).
 
-«Состояние» is the second permitted form, defined in the State update section
-below: the same three parts, but health by fact and a chip that may be absent.
+## Инварианты
 
-## Invariants
+Нумерация фиксирована; правила действуют для обеих форм, кроме отмеченных исключений.
 
-Numbered so a review can name the one that failed. They bind both forms; an
-invariant that binds one of them says so, and the State update section names
-the two that form does not carry.
+1. **Структура**: жирный заголовок, пустая строка, текст, пустая строка, в «Выкладке» чип задачи последней строкой без хвоста (в «Состоянии» чип необязателен).
+2. **Длина**: заголовок <= 10 слов; текст 1–2 предложения и <= 35 слов (третье предложение только в финальном апдейте).
+3. **Здоровье**: в «Выкладке» всегда `On track` (`onTrack`); в «Состоянии» по факту.
+4. **Подлежащее**: заголовок называет новое состояние продукта, а не сделанную работу (годится в список возможностей без правок). Подлежащее заголовка и первого предложения это пользователь или продукт (не «агент», «скилл», «сервер», «пак», «MCP», «валидатор», «воркер»; заголовок не начинается с имени скилла). Исключение: после заголовка о возможности первое предложение может одной оговоркой контрастировать с прошлым («Раньше … мешала»).
+5. **Содержание**: что изменилось и, если неочевидно из заголовка, зачем.
+6. **Без добавок**: никаких «дальше», прогнозов, оценок прогресса, времени слияния и подписей.
+7. **Без процесса**: не упоминай этапы, ревью, автопроверки, воркеров, сертификаты, ветки, слияние/выкладку как процесс и PR.
+8. **Без идентификаторов доставки**: никаких номеров PR, SHA, UUID, run id, путей к файлам и имён веток.
+9. **Одна ссылка**: только чип задачи.
+10. **Словарь продукта**: названия скиллов, экранов, интеграций и инженерных результатов продукта разрешены. Пункты 7, 8 и 15 запрещают рассказ о том, КАК доставляли, а не ЧТО поставили.
+11. **Источники**: живой QA -> «Цель PR» / «Желаемое поведение» -> требование PRD -> принятый дрейф в Linear. Тело PR не источник.
+12. **Согласованность**: апдейт и строка закрытия «Выкатили: …» пишутся за один проход про один результат.
+13. **Финальный апдейт**: префикс завершения в заголовке (`Проект завершён: ` по-русски), текст называет итог всего проекта.
+14. **Один результат, один апдейт**: без подзаголовков, списков и вторых чипов; несколько результатов идут отдельными апдейтами.
+15. **Стоп-словарь**: запрещены SHA, номер сборки, `verify:prod`, срез, раунд, ревью, Second Voice, PR, worktree, сессия, стадия, идемпотентность, kill-switch, tombstone, кэш-метки, stale-while-revalidate, CI, байты, квитанции, коды требований/приёмки (R14, AC4, AE13), даты, время, проценты. Названия сущностей продукта допустимы не как подлежащее; полный список в продуктовом решении в Linear.
 
-1. Form. Bold one-phrase title, blank line, body, blank line, and in «Выкладка»
-   the Issue chip as the last line — with nothing after it. In «Состояние» the
-   chip is optional on the terms that section states.
-2. Length. Body: one to two sentences and at most 35 words. A third sentence is
-   allowed only in a project's final update. Title: at most 10 words.
-3. Health. In «Выкладка» always `On track` (`onTrack`). In «Состояние» health is
-   by fact.
-4. The title names a state of the product that is now true, not the work that
-   was done. Test: the phrase can go into a list of the product's capabilities
-   without a single edit. The subject of the title, and of the body's first
-   sentence, is what the user can now do or what is now true about the product;
-   «агент», «скилл», «сервер», «пак», «MCP», «валидатор», «воркер» are never
-   that subject, and the title never opens with the name of a skill. One
-   exception: when the title already states the present capability, the first
-   sentence may be a single clause of contrast with the previous state
-   («Раньше … мешала»), because that contrast is the why.
-5. The body says what changed, and why when the why is not obvious from the
-   title.
-6. Nothing else: no «дальше» line, no forecasts, no progress estimates, no merge
-   time, no signature.
-7. No mechanics of our workflow — stages, review, automated checks, workers,
-   certificates, branches, merge and deploy as words about process, the PR as an
-   entity.
-8. No service identifiers of the delivery itself: PR numbers, SHAs, UUIDs, run
-   ids, file paths, branch names.
-9. No links except the Issue chip.
-10. The product's own vocabulary is allowed — the names of its skills, tools,
-    integrations, environments, and surfaces — even when the delivered thing is
-    itself engineering, such as a test suite, checks in CI, or a developer tool.
-    Rules 7, 8, and 15 are about HOW we shipped it, never about WHAT was
-    shipped: every banned word is banned as a fact about the delivery, so the
-    stop dictionary never forbids naming the delivered result itself.
-11. Source precedence: live-QA evidence (which criteria passed and what was
-    observed) → the Issue's «Цель PR» / «Желаемое поведение» → the PRD
-    requirement the Issue closes (the why) → the accepted-drift record in
-    Linear. The PR body is not a source.
-12. The update and the closeout lead «Выкатили: …» are written in one pass and
-    name the same result.
-13. Final update: the title opens with the completion prefix in the configured
-    Linear language (`Проект завершён: ` in Russian, the default), and the body names
-    the result of the whole project — either as its own closing sentence or
-    because the whole body is that result.
-14. Один результат — один апдейт. No subheadings («Что выехало», «Что это
-    значит», «Дальше»), no bulleted lists, at most one chip. Several results are
-    several updates, never one digest.
-15. Стоп-словарь. Запрещены: SHA, номер сборки, `verify:prod`, срез, раунд,
-    ревью, Second Voice, PR, worktree, сессия, стадия, идемпотентность,
-    kill-switch, tombstone, кэш-метки, stale-while-revalidate, CI, байты,
-    квитанции, коды требований и приёмки (R14, AC4, AE13), даты и время,
-    проценты готовности. Названия экранов, интеграций, помощников и сущностей
-    продукта допустимы как названия, а не как подлежащее; полный список хранится
-    в продуктовом решении в Linear.
+## Живой режим
 
-## Live mode
+В живом режиме последняя строка «Выкладки» это только чип задачи. Хвост `· влито <дата>, <время>` относится лишь к ретроспективному приёмочному набору и в живых апдейтах запрещён.
 
-In live mode the last line of a «Выкладка» update is the Issue chip and nothing
-else. The `· влито <дата>, <время>` tail belongs only to the retrospective
-acceptance set below; never add it to a live update in either form.
+## Тематический проект
 
-## Theme project
+Апдейт задачи `issue-only` публикуется в проекте из строки `Тематический проект:` раздела «Связи» задачи: обычная «Выкладка» (пункты 1–12, 14, 15) с чипом этой задачи. Пункт 13 не применяется: `issue-only` не завершает проект и не ставит префикс завершения. Завершённый проект (`Completed`) получает такой апдейт без смены статуса.
 
-An issue-only Issue has no project of its own, so its update is published on
-the theme project named by the `Тематический проект:` line in the Issue's
-`Связи` section — the project whose theme the delivered work continues. The
-form does not change with the lane: the same shape above, the same invariants
-1-12, 14, 15, and the chip of that issue-only Issue as the last line.
+## Апдейт состояния
 
-Only the ordinary «Выкладка» form exists here. Invariant 13 does not apply,
-because an issue-only shipment never completes a project: the completion prefix
-is never written on this path. A project already in `Completed` receives its
-update on the same terms as an active one — the update records what shipped,
-and it changes no project status.
-
-## State update
-
-«Состояние» — the form of an update with no shipment behind it: a sweep over a
-project in flight, a completion by hand with no last delivery, a «до завершения
-осталось …» note. The orchestrator writes it; the `project-update` step of
-`mono:deploy` never does.
+«Состояние» пишет только оркестратор, когда выкладки не было (обход проекта, ручное закрытие хвоста). Шаг апдейта `mono:deploy` его не использует.
 
 ```text
 **<Заголовок: одна фраза о том, что сейчас верно про продукт>**
 
-<Одно-два предложения: что уже работает, что осталось и — последней мыслью —
-что нужно от владельца, когда это нужно.>
+<Одно-два предложения: что работает, что осталось и в конце «нужно от тебя …», если нужно.>
 
-[<ISSUE-KEY задачи-блокера или следующего шага>](<issue url>)
+[<ISSUE-KEY блокера или следующего шага>](<issue url>)
 ```
 
-The same three parts as «Выкладка», with three differences:
+Отличия от «Выкладки»: здоровье по факту (`onTrack`, `atRisk`, `offTrack`); чип задачи-блокера или следующего шага необязателен (нет задачи, нет строки); в конце текста «нужно от тебя …», только если нужно действие владельца. Запрещены даты, проценты, срезы и «до Completed остаётся <ключ>». Не ставит префикс завершения и не переводит проект в `Completed` (завершение идёт через выкладку последней задачи по `skills/deploy/SKILL.md` или руками владельца). Пункты 12 и 13 не применяются; остальные (включая 14 и 15) обязательны.
 
-- Health is by fact — `onTrack`, `atRisk`, or `offTrack` — never `On track` by
-  default.
-- The last line is the chip of the Issue that blocks the project or carries its
-  next step. When no such Issue exists, the update ends with its body and
-  carries no chip at all.
-- The last thought of the body is «нужно от тебя …» whenever something is needed
-  from the owner; when nothing is, the body simply ends.
+## Примеры
 
-Запрещены в этой форме: даты, проценты, перечисление срезов и «до Completed
-остаётся <ключ>». «Состояние» never opens with the completion prefix and never
-moves a project to `Completed`: a project is completed by a shipment, and that
-path lives in `skills/deploy/SKILL.md`, while a project left without open
-Issues by cancellation or by a hand-closed tail stays the owner's to complete.
-The update about such a project is written in this form, never with the
-completion prefix. Invariants 12 and 13 are the two this form does not carry;
-every other invariant binds it, 14 and 15 included.
-
-## Examples
-
-Synthetic example. «Выкладка», ordinary update:
+«Выкладка», обычный:
 
 ```text
 **Общие доски теперь можно закреплять для всей команды**
@@ -174,7 +74,7 @@ Synthetic example. «Выкладка», ordinary update:
 [<KEY-1>](<url>)
 ```
 
-Synthetic «Выкладка», final update:
+«Выкладка», финальный:
 
 ```text
 **Проект завершён: заметки сохраняют историю изменений**
@@ -184,7 +84,7 @@ Synthetic «Выкладка», final update:
 [<KEY-2>](<url>)
 ```
 
-Synthetic «Состояние» with a blocking Issue:
+«Состояние» с блокером:
 
 ```text
 **Импорт заметок работает, кроме вложенных списков**
@@ -194,23 +94,10 @@ Synthetic «Состояние» with a blocking Issue:
 [<KEY-3>](<url>)
 ```
 
-## Acceptance set
+## Приёмочный набор
 
-The acceptance set is stored in the owner's Linear workspace and named in the
-product decision that adopts this template.
+Эталонный набор хранится в Linear владельца и проверяет форму (без хвоста `· влито …` и без процессных пунктов 11–12). Если эталон не проходит инвариант, чинится инвариант.
 
-It is the acceptance set for the invariants above — for the FORM of an
-update, not for its language, since this pack's Linear language is Russian.
-Every update in it must pass every text invariant, with the retrospective `· влито …` tail excluded
-because it never belongs to a live update. Invariants 11 and 12 are process
-rules about how an update is produced, which a published body cannot
-demonstrate on its own. When an update fails an invariant, the
-invariant is wrong and gets fixed — not the example.
-
-Two drafts that must fail. «Прошли preflight и ревью, PR #812 смержен в
-main» breaks invariant 7 (workflow mechanics), invariant 8 (`#812` and a branch
-name), invariant 4 (it names the work, not a product state), and invariant 1 (no
-title, body, or chip). «06.09, вечер. Доставлено: I0, I9, I2… ревью r2 ready,
-раунд a3» breaks invariant 14 — several results listed inside one update — and
-invariant 15 by the whole of its vocabulary: даты, коды срезов, ревью и раунды.
-Nothing in it is a state of the product, so it fails invariant 4 too.
+Обязаны не проходить:
+- «Прошли preflight и ревью, PR #812 смержен в main» (пункты 1, 4, 7, 8).
+- «06.09, вечер. Доставлено: I0, I9, I2… ревью r2 ready, раунд a3» (пункты 4, 14, 15).

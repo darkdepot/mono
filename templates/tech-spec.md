@@ -1,10 +1,6 @@
-# Tech Spec Template
+# Шаблон Tech Spec
 
-Use Russian for Linear Tech Spec content and headings; code names, paths,
-commands, labels, UI copy stay native, in backticks only where needed.
-
-Only sections carrying a decision; no empty headings or PRD retelling;
-up to 15 KB. Failures, release and rollback only when relevant.
+Язык: русский (или из конфига Linear); имена кода, пути, команды, метки и тексты UI оставляй нативно. Только разделы с решением (без пустых и пересказа PRD), до 15 КБ.
 
 ```markdown
 ## Кратко
@@ -20,18 +16,11 @@ up to 15 KB. Failures, release and rollback only when relevant.
 <PRD и источники решения>
 ```
 
-When relevant, add populated sections: «Исходные требования», «Архитектура»,
-«Контракты и границы», «Реальные ответы бэкенда», «Единицы реализации»,
-«Влияние на остальную систему», «Что может сломаться и как защищаемся»,
-«Валидация», «Релиз и откат». For a backend, include real deployed enum domains,
-object shapes and edge records with sampling date/version, or the first probe.
+По нужде добавляй заполненные разделы: «Исходные требования», «Архитектура», «Контракты и границы», «Реальные ответы бэкенда», «Единицы реализации», «Влияние на остальную систему», «Что может сломаться и как защищаемся», «Валидация», «Релиз и откат». Для бэкенда укажи реальные значения перечислений, формы объектов и краевые записи с датой/версией или первую задачу-пробу.
 
-Apply `references/contracts/tech-spec.md`: stable U IDs open lines, R/AE or
-cross-cutting trace, deferred unknowns. Directional pseudocode only; no copy-paste code.
+По `references/contracts/tech-spec.md`: стабильные `U`, привязка к `R`/`AE`, перенесённые неизвестные, только ориентирующий псевдокод.
 
-Optional nested manifest: indented path/hash items and blank lines are allowed;
-column-zero fences contain raw UTF-8 with final LF;
-dispatch changes only its wrapper to `# Предприменение`.
+Необязательный вложенный манифест (допустимы отступы и пустые строки; забор `text` в нулевой колонке хранит сырые байты UTF-8 с завершающим LF; диспатч меняет обёртку на `# Предприменение`):
 
 ````markdown
 - U1. <единица; покрытие>
