@@ -1633,6 +1633,8 @@ export async function runDeploy(command, request, clock = {}) {
           repo: request.repo,
           pr: request.pr ?? null,
           mergeSha: state.merge ?? null,
+          deployState: state.state,
+          projectUpdateAllowed: false,
           nowMs: now(),
         });
       }
@@ -1641,6 +1643,7 @@ export async function runDeploy(command, request, clock = {}) {
     }
   } else if (command === 'outcome' && state?.state === 'closed') {
     const failedOrRolledBack = ['откатили', 'выкатка упала, прод на старой версии'].includes(state.outcome);
+    const updateAllowed = state.projectUpdateAllowed === true;
     if (!failedOrRolledBack) {
       try {
         let releaseVersion = null;
@@ -1654,7 +1657,7 @@ export async function runDeploy(command, request, clock = {}) {
             releaseProofSha = packTarget.proof.id ?? null;
           }
         }
-        if (releaseVersion) {
+        if (releaseVersion && updateAllowed) {
           const issues = collectReleaseIssues(request.worktree, releaseProofSha || 'HEAD', `v${releaseVersion}`);
           if (clock.releaseUpdate) {
             await clock.releaseUpdate({
@@ -1683,6 +1686,7 @@ export async function runDeploy(command, request, clock = {}) {
             config,
             configPath: request.config,
             repo: request.repo,
+            projectUpdateAllowed: updateAllowed,
             nowMs: now(),
           });
         } else {
@@ -1691,6 +1695,9 @@ export async function runDeploy(command, request, clock = {}) {
             root: request.root,
             repo: request.repo,
             pr: request.pr ?? null,
+            deployState: state.outcome ?? null,
+            projectUpdateAllowed: updateAllowed,
+            replaceIfPending: updateAllowed,
             summary: state.outcome ?? null,
             nowMs: now(),
           });

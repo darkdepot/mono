@@ -661,11 +661,14 @@ async function main(argv) {
         pr: context.pr,
         snapshot: context.snapshot,
       });
+      const readyRoot = request.root ?? attemptPins?.root ?? (args.root ? path.resolve(args.root) : null);
       if (attemptIssue) {
         try {
           enqueueIssueInReview({
             issueKey: attemptIssue,
-            root: request.root ?? null,
+            root: readyRoot,
+            preflight: request,
+            pins: attemptPins,
             repo: args.repo,
             pr: Number(args.pr),
             prUrl: context.pr?.url ?? context.pr?.html_url ?? null,
@@ -678,7 +681,7 @@ async function main(argv) {
       const autoMerge = await runAutoMergeIfRequested({
         worktree: request.worktree,
         baseRef: request.baseRef,
-        root: request.root,
+        root: readyRoot,
         issue: attemptIssue,
         preflight: request,
         receiptFile: context.proof?.receipt?.path ?? null,

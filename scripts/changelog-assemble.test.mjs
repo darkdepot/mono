@@ -201,3 +201,42 @@ test("landing U4: reopened issue key already present in a prior release assemble
   assert.match(out, /## \[0\.80\.0\] - 2026-12-23\n\n<!-- fragment: MONO-1118 sha256:a{64} -->/);
   assert.deepEqual(fs.readdirSync(path.join(f.root, "changelog.d")), []);
 });
+
+test("landing U4: non-release heading inside an Unreleased fragment never ends the Unreleased section", t => {
+  const f = fixture(t);
+  for (const name of fs.readdirSync(path.join(f.root, "changelog.d"))) fs.unlinkSync(path.join(f.root, "changelog.d", name));
+  fs.writeFileSync(
+    f.target,
+    [
+      "# Changelog",
+      "",
+      "## [Unreleased]",
+      "",
+      `<!-- fragment: MONO-10 sha256:${"b".repeat(64)} -->`,
+      "- Fragment containing fake version heading.",
+      "",
+      "## [1.2.3]",
+      "",
+      `<!-- fragment: MONO-11 sha256:${"c".repeat(64)} -->`,
+      "- Still inside Unreleased after non-dated heading.",
+      "",
+      "## [0.80.0] - 2026-12-23",
+      "",
+      `<!-- fragment: MONO-1118 sha256:${"a".repeat(64)} -->`,
+      "- Released entry.",
+      "",
+    ].join("\n"),
+  );
+  // MONO-11 sits after "## [1.2.3]" (not a dated release boundary), so a changed fragment MUST still fail mismatch!
+  fs.writeFileSync(path.join(f.root, "changelog.d/MONO-11.md"), "- Changed MONO-11.\n");
+  const mismatch = f.run();
+  assert.equal(mismatch.status, 1);
+  assert.ok(mismatch.stderr.includes("fragment digest mismatch: MONO-11"), mismatch.stderr);
+
+  // Removing MONO-11 and adding MONO-1118 (which sits after exact "## [0.80.0] - 2026-12-23") succeeds!
+  fs.unlinkSync(path.join(f.root, "changelog.d/MONO-11.md"));
+  fs.writeFileSync(path.join(f.root, "changelog.d/MONO-1118.md"), "- Reopened MONO-1118.\n");
+  const ok = f.run();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(fs.readFileSync(f.target, "utf8"), /## \[Unreleased\]\n\n<!-- fragment: MONO-1118 sha256:[a-f0-9]{64} -->\n- Reopened MONO-1118\./);
+});

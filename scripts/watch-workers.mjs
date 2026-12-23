@@ -84,11 +84,13 @@ import { workerTransport } from "./worker-transport.mjs";
 import {
   DEFAULT_NOTIFY_INTERVAL_SEC,
   DEFAULT_RECONCILE_INTERVAL_SEC,
+  DEFAULT_REMIND_INTERVAL_SEC,
   enqueueReconcile,
   isNotifyDue,
   isReconcileDue,
+  isRemindDue,
   readLinearSyncState,
-  readPendingOutbox,
+  readOutbox,
   writeLinearSyncState,
 } from "./linear-sync.mjs";
 
@@ -142,6 +144,7 @@ function usage(exitCode = 2) {
   console.error("  --repo <owner/repo> GitHub repo to monitor for late merged-PR bot remarks (repeatable)");
   console.error(`  --late-remark-interval-sec <n> Awake interval for late merged-PR bot remark checks (default ${DEFAULT_LATE_REMARK_INTERVAL_SEC})`);
   console.error(`  --linear-sync-interval-sec <n> Awake interval for batched EVENT:linear-sync notifications (default ${DEFAULT_NOTIFY_INTERVAL_SEC})`);
+  console.error(`  --linear-sync-remind-sec <n> Awake reminder interval while outbox is non-empty (default ${DEFAULT_REMIND_INTERVAL_SEC})`);
   console.error(`  --reconcile-interval-sec <n> Awake interval to enqueue daily Linear reconcile (default ${DEFAULT_RECONCILE_INTERVAL_SEC})`);
   console.error(`  --repeat-sec <n>    Do not repeat the same event more often than this (default ${DEFAULT_REPEAT_SEC})`);
   console.error(`  --interval-sec <n>  Scan interval in seconds (default ${DEFAULT_INTERVAL_SEC})`);
@@ -179,6 +182,7 @@ function parseArgs(argv) {
     repos: [],
     lateRemarkIntervalSec: DEFAULT_LATE_REMARK_INTERVAL_SEC,
     linearSyncIntervalSec: DEFAULT_NOTIFY_INTERVAL_SEC,
+    linearSyncRemindSec: DEFAULT_REMIND_INTERVAL_SEC,
     reconcileIntervalSec: DEFAULT_RECONCILE_INTERVAL_SEC,
     repeatSec: DEFAULT_REPEAT_SEC,
     repeatExplicit: false,
@@ -208,6 +212,8 @@ function parseArgs(argv) {
       args.lateRemarkIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--linear-sync-interval-sec") {
       args.linearSyncIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
+    } else if (arg === "--linear-sync-remind-sec") {
+      args.linearSyncRemindSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--reconcile-interval-sec") {
       args.reconcileIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--repeat-sec") {
@@ -1685,7 +1691,7 @@ function checkLateRemarks(nowMs, getPower) {
 }
 
 // MONO-1118: Daily Linear reconcile enqueue (24 awake hours) + batched EVENT:linear-sync
-// (at most once per 10 awake minutes when new unshown pending outbox records exist).
+// (immediate / max once per 10 awake minutes for new records, then hourly awake reminder while non-empty).
 function checkLinearSync(nowMs, getPower) {
   if (args.once) return;
   let state = readLinearSyncState(args.root);
@@ -1702,16 +1708,22 @@ function checkLinearSync(nowMs, getPower) {
   }
   if (stateDirty) writeLinearSyncState(args.root, state);
 
-  const pending = readPendingOutbox(args.root);
-  if (pending.length === 0) return;
+  const { pending } = readOutbox(args.root, { strict: false, warn: (msg) => warnOnce(`linear-sync: ${msg}`) });
+  if (pending.length === 0) {
+    emittedLinearSyncIds.clear();
+    if (state.emittedIds.length > 0) writeLinearSyncState(args.root, { ...state, emittedIds: [] });
+    return;
+  }
   const shown = new Set([...emittedLinearSyncIds, ...(state.emittedIds ?? [])]);
-  const unshown = pending.filter(rec => !shown.has(rec.id));
-  if (unshown.length === 0) return;
+  const hasNew = pending.some(rec => !shown.has(rec.id));
 
   const effectiveState = lastLinearSyncEmitMs > (Date.parse(state.lastEmittedAt ?? "") || 0)
     ? { ...state, lastEmittedAt: new Date(lastLinearSyncEmitMs).toISOString() }
     : state;
-  if (!isNotifyDue(effectiveState, nowMs, args.linearSyncIntervalSec, getPower)) return;
+  const due = hasNew
+    ? isNotifyDue(effectiveState, nowMs, args.linearSyncIntervalSec, getPower)
+    : isRemindDue(effectiveState, nowMs, args.linearSyncRemindSec, getPower);
+  if (!due) return;
 
   const entry = { event: "linear-sync", target: String(pending.length), detail: "pending", nowMs };
   let records;

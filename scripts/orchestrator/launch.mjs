@@ -555,7 +555,7 @@ export async function spawnWorker(request, preparation = {}) {
       }
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
-      fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
+      fs.mkdirSync(path.join(request.root, "reports", "linear-outbox"), { recursive: true });
       const roots = precheckedGrants &&
         resolvedLocation(request.root) === precheckedGrants.resolvedRoot &&
         localGrantStamp(request.root, { extraFiles: stampFiles }) === precheckedGrants.stamp &&
@@ -675,6 +675,7 @@ export async function finishSpawn(request, launched, sameFamily = null) {
   try {
     enqueueIssueStarted({
       issueKey: request.issue,
+      attempt: launched.entry.attempt,
       root: request.root,
       sizeForecast: pins?.sizeForecast ?? null,
       projectId: pins?.idea?.projectId ?? null,

@@ -697,6 +697,7 @@ export async function retire(options, runtimeOptions = {}) {
       } else {
         enqueueIssueCanceled({
           issueKey: issue,
+          attempt,
           reason: retiredReason || "Попытка снята, задача отменена",
           root,
         });

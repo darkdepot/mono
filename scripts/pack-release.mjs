@@ -891,7 +891,7 @@ export function collectReleaseIssues(repo, commit, tag, env = process.env) {
   return found;
 }
 
-export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, pushed = true, env = process.env, releaseUpdateFn = null } = {}) {
+export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, projectId = null, projects = [], pushed = true, env = process.env, releaseUpdateFn = null } = {}) {
   if (pushed === false) return { ok: true, skipped: true, reason: "not-pushed" };
   const version = String(tag ?? "").trim().replace(/^v/i, "");
   if (!version) return { ok: true, skipped: true, reason: "no-version" };
@@ -902,6 +902,8 @@ export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD"
   return (releaseUpdateFn ?? enqueueReleaseUpdate)({
     version,
     issues,
+    projectId,
+    projects,
     root,
     repo: resolvedRepo,
     env,

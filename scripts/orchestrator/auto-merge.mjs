@@ -29,7 +29,7 @@ import { requestFromAttempt, runDeploy } from '../deploy.mjs';
 import { shipBinding } from '../ship-certificate.mjs';
 import { inFlight, readLedger } from '../review-rounds.mjs';
 import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
-import { enqueueIssueMerged } from '../linear-sync.mjs';
+import { enqueueIssueMerged, resolveOutboxRoot } from '../linear-sync.mjs';
 import { extractIssueKey } from '../speed-report.mjs';
 
 const SHA40 = /^[a-f0-9]{40}$/;
@@ -803,6 +803,8 @@ export async function tryAutoMergeAttempt(options, io = {}) {
             repo: request.repo,
             pr: binding.pr,
             mergeSha: merged.merge,
+            deployState: merged.state,
+            projectUpdateAllowed: false,
             nowMs,
           });
         }
@@ -1018,11 +1020,12 @@ export async function autoMergePr(
         ?? extractIssueKey(prData?.head?.ref)
         ?? extractIssueKey(prData?.title);
       if (mergedIssueKey) {
+        const outboxRoot = resolveOutboxRoot({ root, preflight, preflightFile });
         try {
           if (io.issueMerged) {
             await io.issueMerged({
               issueKey: mergedIssueKey,
-              root,
+              root: outboxRoot,
               config,
               configPath,
               repo,
@@ -1033,7 +1036,9 @@ export async function autoMergePr(
           } else {
             enqueueIssueMerged({
               issueKey: mergedIssueKey,
-              root,
+              root: outboxRoot,
+              preflight,
+              preflightFile,
               repo,
               pr,
               prUrl: prData?.html_url ?? null,

@@ -79,7 +79,7 @@ function assemble(args) {
   if (!heading) throw new Error(`missing heading: ${policy.heading}`);
   const offset = heading.index + heading[0].length;
   const rest = text.slice(offset);
-  const nextRelease = /^## \[\d[^\]\r\n]*\]/m.exec(rest);
+  const nextRelease = /^## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}(?:\r?$)/m.exec(rest);
   const targetSection = nextRelease ? rest.slice(0, nextRelease.index) : rest;
   const markers = new Map();
   for (const match of targetSection.matchAll(fragmentMarker)) {
