@@ -4743,3 +4743,92 @@ test('MONO-1150: single red domain check never triggers rollback without browser
   assert.equal(r.read().domain.id, 'old');
   assert.equal(r.read().calls.filter(c => c[1] === 'promote').length, 0);
 });
+
+test('MONO-1150 review 1: non-consecutive domain reds separated by another deployment green never trigger rollback', async t => {
+  const f = fixture(t);
+  f.mutate(s => {
+    s.health = 1;
+    s.deployments.other = { ...s.deployments.new, id: 'other', url: 'other.vercel.app', meta: { githubCommitSha: F }, gitSource: { sha: F } };
+    s.comparisons[`${M}...${F}`] = { status: 'ahead', files: [] };
+  });
+  await f.prove(); // new: red
+  f.mutate(s => { s.health = 0; s.domain = s.deployments.other; });
+  await f.call('prove'); // other: green
+  f.mutate(s => { s.health = 1; s.domain = s.deployments.new; });
+  await f.call('prove'); // new: red (not consecutive with first new red!)
+  await assert.rejects(f.call('rollback'), /red twice/);
+  assert.equal(f.read().calls.some(c => c[1] === 'rollback'), false);
+});
+
+test('MONO-1150 review 2: available browser (browserAvailable or blockedBy auth) never uses no-browser domain rollback', async t => {
+  for (const [label, extra] of [
+    ['browserAvailable: true', { reason: 'real data requires owner', who: 'owner', browserAvailable: true }],
+    ['blockedBy: auth', { reason: 'Cloudflare Access login wall', who: 'owner', blockedBy: 'auth' }],
+  ]) {
+    await t.test(label, async t => {
+      const f = fixture(t);
+      f.mutate(s => { s.health = 1; });
+      await f.prove();
+      await f.call('prove');
+      await f.check('quick', 'unavailable', 'new', 'browser', 1, extra);
+      await assert.rejects(f.call('rollback'), /red twice/);
+      assert.equal(f.read().calls.some(c => c[1] === 'rollback'), false);
+    });
+  }
+});
+
+test('MONO-1150 review 3: repeating original rollback after repair merge+prove preserves bound fix, deployment and phase', async t => {
+  const f = fixture(t);
+  f.mutate(s => { s.health = 1; });
+  await f.prove();
+  await f.call('prove');
+  const firstRb = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(firstRb.state, 'stopped');
+  assert.equal(firstRb.rollbackHelped, false);
+
+  // Bind and prove repair MONO-424 on the recorded rollback.
+  const repairReq = { issue: 'MONO-424', head: F, certificate: cert(F, 'MONO-424') };
+  f.mutate(s => {
+    s.head = F;
+    s.merge = FM;
+    s.main = FM;
+    s.merged = false;
+    s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+    s.deployments.fix = { ...s.deployments.new, id: 'fix', url: 'fix.vercel.app', meta: { githubCommitSha: FM }, gitSource: { sha: FM }, readySubstate: 'STAGED' };
+    s.project.latestDeployments = [s.deployments.fix];
+  });
+  await f.call('merge', { ...repairReq, fix: 'MONO-424' });
+  await f.call('prove', repairReq);
+  const beforeRepeat = JSON.parse(fs.readFileSync(f.rbFile()));
+  assert.equal(beforeRepeat.fix.head, F);
+  assert.equal(beforeRepeat.deployment.id, 'fix');
+
+  // Repeat original rollback on MONO-423 (without repairIssue): must keep fix, deployment, issue, and phase.
+  await f.call('rollback');
+  const afterRepeat = JSON.parse(fs.readFileSync(f.rbFile()));
+  assert.deepEqual(afterRepeat.fix, beforeRepeat.fix);
+  assert.deepEqual(afterRepeat.deployment, beforeRepeat.deployment);
+  assert.equal(afterRepeat.issue, 'MONO-424');
+  assert.equal(afterRepeat.phase, beforeRepeat.phase);
+
+  // Repair return proceeds normally because fix and deployment were preserved.
+  f.mutate(s => { s.health = 0; });
+  await f.check('quick', 'green', 'fix', 'browser', 1, repairReq);
+  await f.check('scenario', 'green', 'fix', 'browser', 1, repairReq);
+  const ret = await f.call('return', repairReq);
+  assert.equal(ret.state, 'awaiting-prod-check');
+});
+
+test('MONO-1150 review 4: scenario-only browser rollback reports scenario failure instead of domain quick check', async t => {
+  const f = fixture(t);
+  await f.prove(); // domain quick check is green
+  await f.check('quick', 'green', 'new', 'browser', 1);
+  await f.check('scenario', 'red', 'new', 'browser', 1);
+  await f.check('scenario', 'red', 'new', 'browser', 2);
+  await f.check('scenario', 'green', 'old', 'browser', 1);
+  const rb = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rb.state, 'rolled-back');
+  assert.match(rb.lines[0], /сценарий задачи в браузере/i);
+  assert.doesNotMatch(rb.lines[0], /быстрая проверка домена/i);
+});

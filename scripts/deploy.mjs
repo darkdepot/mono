@@ -1107,26 +1107,41 @@ export async function runDeploy(command, request, clock = {}) {
     if (command === 'rollback') {
       need(target.recipe.kind === 'vercel' && target.proof && target.baseline, 'proven vercel deployment required');
       const id = (target.rollbackFrom ?? target.proof).id;
+      const rollbackStarted = Boolean(run.intents[`${target.key}:rollback`]);
       const browserFailing = ['quick', 'scenario'].filter(kind => (kind === 'scenario' || latest(target, id, 'domain', kind)?.result === 'red') && [1, 2].every(attempt => target.checks.some(check => check.id === id && check.surface === 'browser' && check.kind === kind && check.attempt === attempt && check.result === 'red')) && latest(target, target.baseline.id, 'browser', kind)?.result === 'green');
-      const domainQuicks = target.checks.filter(check => check.id === id && check.surface === 'domain' && check.kind === 'quick');
-      const domainRedTwice = domainQuicks.length >= 2 && domainQuicks.slice(-2).every(check => check.result === 'red');
-      const hasBrowserResult = target.checks.some(check => check.surface === 'browser' && check.result !== 'unavailable' && [id, target.baseline.id].includes(check.id));
-      const domainFallback = !hasBrowserResult && domainRedTwice;
-      need(browserFailing.length || domainFallback, 'rollback requires domain quick check red twice without browser, or browser red twice on new and green on recorded rollback target');
+      const domainQuicks = target.checks.filter(check => check.surface === 'domain' && check.kind === 'quick');
+      const domainRedTwice = domainQuicks.length >= 2 && domainQuicks.slice(-2).every(check => check.id === id && check.result === 'red');
+      const hasBrowser = target.checks.some(check =>
+        check.surface === 'browser' &&
+        (check.result !== 'unavailable' || check.browserAvailable === true || Boolean(check.blockedBy))
+      );
+      const domainFallback = !hasBrowser && domainRedTwice;
+      need(rollbackStarted || browserFailing.length || domainFallback, 'rollback requires domain quick check red twice without browser, or browser red twice on new and green on recorded rollback target');
       const existingRb = rollback(target);
       need(!existingRb || existingRb.head === run.head, 'product on rollback; rollback record belongs to another run');
       try {
         const before = target.rollbackFrom ?? target.proof;
-        if (!run.intents[`${target.key}:rollback`]) {
+        if (!rollbackStarted) {
           const current = domain(target);
           need(ready(current) && current.id === before.id && commit(current) === deploySha, 'production version changed; refuse rollback');
         }
         target.rollbackFrom = before; persist(); await webAction('rollback', target.baseline);
-        const restored = quick(target, url(target.recipe.domain));
-        await flagMatches(target, false);
         const currentRb = rollback(target);
         need(!currentRb || currentRb.head === run.head, 'product on rollback; rollback record belongs to another run');
-        save(rollbackFile(target), { head: run.head, issue: request.repairIssue ?? null, rollback: target.baseline, before, phase: 'rolled-back', fix: null });
+        if (request.repairIssue) {
+          need(/^[A-Z][A-Z0-9]*-\d+$/.test(request.repairIssue) && (!currentRb?.issue || currentRb.issue === request.repairIssue), 'repair Issue binding conflicts');
+        }
+        const restored = quick(target, url(target.recipe.domain));
+        if (currentRb?.phase !== 'awaiting-prod') await flagMatches(target, false);
+        save(rollbackFile(target), {
+          ...currentRb,
+          head: run.head,
+          issue: currentRb?.issue ?? request.repairIssue ?? null,
+          rollback: currentRb?.rollback ?? target.baseline,
+          before: currentRb?.before ?? before,
+          phase: currentRb?.phase ?? 'rolled-back',
+          fix: currentRb?.fix ?? null,
+        });
         if (restored.result !== 'green') {
           const reason = 'откат на прошлую версию не помог: быстрая проверка домена всё ещё красная; между сборками не прыгаем, ищем причину';
           const lines = [
@@ -1135,6 +1150,11 @@ export async function runDeploy(command, request, clock = {}) {
           ];
           return { ...stopped(reason, target, false, lines), rollbackHelped: false };
         }
+        const rollbackCause = browserFailing.includes('scenario') && !browserFailing.includes('quick')
+          ? 'упал сценарий задачи в браузере'
+          : browserFailing.includes('scenario') && browserFailing.includes('quick')
+            ? 'упали быстрая проверка и сценарий задачи'
+            : 'быстрая проверка домена прода упала';
         followup(target, 'production rolled back; create repair Issue with Прод на откате label');
         target.rolledBack = true; delete run.stop; persist();
         return {
@@ -1142,7 +1162,7 @@ export async function runDeploy(command, request, clock = {}) {
           outcome: 'откатили',
           rollbackHelped: true,
           lines: [
-            `Откатил ${config.projectName}: после выкатки быстрая проверка домена прода упала.`,
+            `Откатил ${config.projectName}: после выкатки ${rollbackCause}.`,
             'Прод на прошлой версии, проверил быстрой проверкой домена без ошибок.',
             `Новое в ${config.projectName} не вливаю до починки, она идёт отдельной задачей.`,
           ],
