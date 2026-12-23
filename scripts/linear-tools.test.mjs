@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { QA_LINEAR_TOOLS } from './qa-publication.mjs';

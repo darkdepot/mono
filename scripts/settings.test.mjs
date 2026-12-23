@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 // MONO-545: the settings reader over the pack's defaults file. Product-shaped configs here are synthetic: the same
 // fields as the four products' files, with fixture names and ids, and model names taken from the defaults file.
 import assert from 'node:assert/strict';

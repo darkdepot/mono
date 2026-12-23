@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 // MONO-546: the settings show command over the reader. The Mono-shaped config here is synthetic: the same fields as
 // the product file, fixture names, and model names taken from the defaults file.
 import assert from 'node:assert/strict';

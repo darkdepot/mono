@@ -3,6 +3,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { cloneTree } from './clone-tree.mjs';
 
 export function packReply(meta, args) {
   const { tmp, cwd, tool, ppid, claudeConfigDir, home, codexHome, listFault } = meta;
@@ -98,7 +99,7 @@ export function packReply(meta, args) {
     }
     fs.rmSync(dest, { recursive: true, force: true });
     fs.mkdirSync(path.dirname(dest), { recursive: true, verbatimSymlinks: true });
-    fs.cpSync(r.folder, dest, { recursive: true, verbatimSymlinks: true });
+    cloneTree(r.folder, dest);
     if (fault.tree && a === 'v1.1.0' && profile.endsWith('.claude-second')) fs.writeFileSync(path.join(dest, 'VERSION'), 'broken');
     const old = fs.existsSync(path.join(profile, 'plugins/installed_plugins.json'))
       ? read(path.join(profile, 'plugins/installed_plugins.json')).plugins : {};
@@ -167,7 +168,7 @@ export function packReply(meta, args) {
   const r = releases['v' + v];
   fs.rmSync(path.join(profile, 'plugins/cache/mono-marketplace/mono'), { recursive: true, force: true });
   fs.mkdirSync(path.dirname(folder), { recursive: true, verbatimSymlinks: true });
-  fs.cpSync(r.folder, folder, { recursive: true, verbatimSymlinks: true });
+  cloneTree(r.folder, folder);
   write(path.join(folder, '.codex-marketplace-install.json'), { revision: fault.codexRevision && v === '1.1.0' ? '0'.repeat(40) : r.sha, ref_name: 'v' + v });
   if (fault.editDuringCodex) fs.appendFileSync(fault.editDuringCodex, 'changed');
   out.push(JSON.stringify({ plugin: { installPath: folder } }) + '\n');

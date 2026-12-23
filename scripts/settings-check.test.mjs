@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 // MONO-549: the old settings file check, «было / станет», the rewrite after «да» and the older-model offers. Configs
 // are synthetic (fixture names and ids, the same fields as product files); installs, sessions and attempts are
 // injected, so no real profile, process or state root is read or written.

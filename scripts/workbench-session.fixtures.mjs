@@ -27,6 +27,7 @@ import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
+import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { diagnostic, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, ProcessTimeout } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
@@ -46,7 +47,7 @@ for (const name of ['scripts', 'agents', 'templates', 'VERSION', 'references/qa-
   fs.cpSync(path.resolve(import.meta.dirname, '..', name), path.join(pack, name), { recursive: true,
     filter: file => !['fixtures', 'test-fixtures'].includes(path.basename(file)) && !file.endsWith('.test.mjs') });
 }
-fs.cpSync(pack, depot, { recursive: true });
+cloneTree(pack, depot);
 const tree = fs.readdirSync(pack, { recursive: true }).map(file => {
   const full = path.join(pack, file);
   const stat = fs.statSync(full);
@@ -331,10 +332,10 @@ test('any profile name: claude-work with agents linked to ~/.claude launches, a 
   refused(f.launch(), /на этой машине не установлен/, 1);
   const g = fixture(t, 'claude-work');
   g.env.CLAUDE_CONFIG_DIR = path.join(g.env.HOME, '.claude-other');
-  fs.cpSync(path.join(g.env.HOME, '.claude-work'), g.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  cloneTree(path.join(g.env.HOME, '.claude-work'), g.env.CLAUDE_CONFIG_DIR);
   ok(g.launch());
   const extra = path.join(g.env.HOME, 'extra-cache');
-  fs.cpSync(pack, extra, { recursive: true });
+  cloneTree(pack, extra);
   refused(g.run([path.join(extra, 'scripts/workbench-install.mjs')]), /не подготовлен для Workbench/, 1);
 });
 
@@ -1294,7 +1295,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   const { version } = bundle;
   const sha = '1'.repeat(40);
   const agyPack = path.join(home, '.gemini/config/plugins/mono');
-  fs.cpSync(pack, agyPack, { recursive: true });
+  cloneTree(pack, agyPack);
   write(path.join(agyPack, 'plugin.json'), { name: 'mono', version, description: 'Mono', skills: ['./skills'] });
   const packDigest = agyTreeDigest(agyPack);
   const metaFile = write(path.join(agyPack, '.mono-agy-install.json'), {
@@ -1770,7 +1771,7 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
 test('MONO-1082 regression 1: switching CLAUDE_CONFIG_DIR to a profile copy with fresh mtime returns its definition and passes agent-launch check by content sha256', t => {
   const g = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo');
   const copyDir = path.join(g.env.HOME, '.claude-other');
-  fs.cpSync(path.join(g.env.HOME, '.claude-work'), copyDir, { recursive: true });
+  cloneTree(path.join(g.env.HOME, '.claude-work'), copyDir);
   const copiedDef = path.join(copyDir, 'agents', g.role.name + '.md');
   const freshMtime = new Date(Date.now() + 60_000);
   fs.utimesSync(copiedDef, freshMtime, freshMtime);
