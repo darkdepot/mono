@@ -1573,10 +1573,10 @@ export async function runDeploy(command, request, clock = {}) {
       return { state: 'closed', ...result };
     }
   });
-  // Merge waits ≤4 min for the main check outside deploy.lock; a pause plus a bounded guard read (≤40 s) must fit.
+  // Merge waits ≤4 min for the main check outside deploy.lock unless waitLanding: false (e.g. non-blocking auto-merge).
   // The main check finishes in about a minute, so poll every 3 s for the first 90 s and 5 s after that.
   let landing = command === 'merge' && !result.correctedBy ? result.landing : null, waited = false, closedMeta = null;
-  while (landing?.code === 2 && now() + 45_000 <= started + 240_000) {
+  while (request.waitLanding !== false && landing?.code === 2 && now() + 45_000 <= started + 240_000) {
     const pause = now() - started < 90_000 ? 3_000 : 5_000;
     await sleep(pause); waited = true; landing = await landingCheck({ root: request.root, repo: request.repo, sha: result.merge, config: request.config });
   }
@@ -1653,18 +1653,27 @@ export function parseDeployCli(argv) {
   need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
   let args;
   try {
-    args = commandFlags(rest, ['already-merged']);
-    allowedFlags(args, ['request', 'root', 'issue', 'attempt', 'config', 'repo', 'already-merged']);
+    args = commandFlags(rest, ['already-merged', 'no-wait-landing']);
+    allowedFlags(args, ['request', 'root', 'issue', 'attempt', 'config', 'repo', 'already-merged', 'no-wait-landing']);
   } catch (error) {
     need(false, error.message);
   }
   const attemptFlags = ['root', 'issue', 'attempt', 'config', 'repo'].filter(key => args[key] !== undefined);
   if (args['already-merged'] && command !== 'merge') need(false, '--already-merged is valid only with merge');
+  if (args['no-wait-landing'] && command !== 'merge') need(false, '--no-wait-landing is valid only with merge');
   if (args.request !== undefined) {
     need(attemptFlags.length === 0, 'use either --request FILE or --root/--issue/--attempt, not both');
     const request = readJson(args.request);
     need(request && typeof request === 'object' && !Array.isArray(request), 'request JSON must be an object');
-    return { help: false, command, request: args['already-merged'] ? { ...request, alreadyMerged: true } : request };
+    return {
+      help: false,
+      command,
+      request: {
+        ...request,
+        ...(args['already-merged'] ? { alreadyMerged: true } : {}),
+        ...(args['no-wait-landing'] ? { waitLanding: false } : {}),
+      },
+    };
   }
   need(attemptFlags.length > 0, '--request FILE (or --root --issue --attempt for merge --already-merged / outcome) required');
   need(['merge', 'outcome'].includes(command), '--root/--issue/--attempt is supported only for merge --already-merged and outcome; use --request FILE');

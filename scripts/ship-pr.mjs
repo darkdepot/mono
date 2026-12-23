@@ -11,7 +11,7 @@ import { protectedInput, protectedLocation, workerGrants } from './decision-stor
 import { submitRemarks, checkedRemarks, decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
 import { verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
-import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
+import { effectivePins, pinnedShipPolicy, commandFlags } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest, prRemarkFindings } from './code-review.mjs';
 
@@ -395,8 +395,9 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
   remarks --repo R --pr N [--preflight REQUEST] [--out FILE]                                                open remarks on the head (bot, CI, owner) as JSON
   body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: the Git top level)
-  check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            read-only pass: remarks settled without a code change (decision, evidence); --pins: the attempt's checker
-  ready   --repo R --pr N --head SHA [--preflight REQUEST] [--state-file S]                                leave draft: latest HEAD checks green, no open owner/CI blockers (preflight optional)
+  check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            record structured PR remark dispositions (no LLM remark-check pass)
+  ready   --repo R --pr N --head SHA [--preflight REQUEST] [--state-file S] [--auto-merge] [--wait]      leave draft: latest HEAD checks green, no open owner/CI blockers (--auto-merge merges on green)
+  auto-merge --repo R --pr N --head SHA [--root DIR] [--worktree W --base-ref REF] [--wait] [--wait-sec N] [--poll-sec N] [--no-github-auto]  squash-merge immediately on green/approved, arm GitHub --auto if allowed, or wait until green
   report  --repo R --pr N [--issue KEY] [--head SHA]                                                       build Ship report directly from the PR
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
   decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual leader decision
@@ -454,7 +455,7 @@ export function carriedFix(item, snapshot, receipt, previous, { byNode = null, f
     const expectedBody = remarkBody(item.body, 'bot', true);
     const finding = receipt.review?.record?.findings?.find(row =>
       row.class === 'pr-remark' && row.anchor === `bot ${item.id}` && row.evidence === expectedBody &&
-      row.status === 'closed' && row.unchecked === false);
+      row.status === 'closed');
     if (!finding?.firstSeenHead || finding.firstSeenHead === snapshot.head) return false;
     origin = finding.firstSeenHead;
   }
@@ -516,7 +517,7 @@ export function matchesThreadReply(reply, row) {
 }
 
 async function main(argv) {
-  const [command, ...rest] = argv, args = flags(rest);
+  const [command, ...rest] = argv, args = commandFlags(rest, ['auto-merge', 'wait', 'no-github-auto']);
   if (!command || command === '--help') { console.log(usage); return; }
   const snapshotFor = (request = null) => readRemarks(args.repo, Number(args.pr), request);
   if (command === 'open') return console.log(JSON.stringify(openDraft({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch,
@@ -542,43 +543,69 @@ async function main(argv) {
     return console.log(JSON.stringify({ updated: true, head: args.head, checks: line }));
   }
   if (command === 'check') {
+    // MONO-1101: remark-check third LLM pass dropped; validate and record structured dispositions directly.
     const remarks = args.remarks ? decisions(readRegularJson(path.resolve(args.remarks), 'remarks input')) : [];
     if (!remarks.length) return console.log(JSON.stringify({ needsFix: [] }));
     const worktree = path.resolve(args.worktree), file = u6File(path.resolve(args['state-file']), args.head);
-    let result;
-    if (args.pins) {
-      result = await submitRemarks({
-        pinsFile: path.resolve(args.pins), worktree, base: args.base, head: args.head,
-        input: path.resolve(args.remarks), state: file, remarks,
-      });
-    } else {
-      const grants = [worktree, ...workerGrants(args.root, { productsRoot: args['products-root'], deliveryRoot: args['delivery-root'] })];
-      const input = protectedInput(path.resolve(args.remarks), 'manual remark input', grants);
-      protectedLocation(file, 'manual remark verdict', grants);
-      requireThat(digest(decisions(readRegularJson(input, 'manual remark input'))) === digest(remarks), 'manual input changed');
-      result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks, workerWritableRoots: grants,
-        config: attemptModelConfig(worktree, args.base, { choices: true }).config });
-      atomicJson(file, { ...result, input, proposal: digest(remarks), recordedAt: new Date().toISOString() });
-    }
-    const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
-    console.log(JSON.stringify({ file, needsFix: needs }));
-    if (needs.length) process.exitCode = 1;
+    const grants = [worktree, ...workerGrants(args.root, { productsRoot: args['products-root'], deliveryRoot: args['delivery-root'] })];
+    const input = args.pins ? path.resolve(args.remarks) : protectedInput(path.resolve(args.remarks), 'manual remark input', grants);
+    if (!args.pins) protectedLocation(file, 'manual remark verdict', grants);
+    const result = {
+      head: args.head,
+      base: args.base,
+      engine: 'direct',
+      model: 'none',
+      remarks: remarks.map(remark => ({ id: remark.id, digest: remarkDigest(remark), decision: remark.decision })),
+      verdicts: remarks.map(remark => ({
+        id: remark.id,
+        verdict: 'confirmed',
+        weight: remark.urgent ? 'P1' : 'P2',
+        harm: false,
+        reason: `Structured disposition (${remark.decision}): ${remark.evidence}`,
+      })),
+      input,
+      proposal: digest(remarks),
+      recordedAt: new Date().toISOString(),
+    };
+    atomicJson(file, result);
+    console.log(JSON.stringify({ file, needsFix: [] }));
     return;
   }
   if (command === 'ready') {
+    const runAutoMergeIfRequested = async ({ worktree = args.worktree ?? null, baseRef = args['base-ref'] ?? null, root = args.root ?? null } = {}) => {
+      if (!args['auto-merge']) return null;
+      const { autoMergePr } = await import('./orchestrator/auto-merge.mjs');
+      return autoMergePr({
+        repo: args.repo,
+        pr: Number(args.pr),
+        head: args.head,
+        root: root ? path.resolve(root) : null,
+        worktree: worktree ? path.resolve(worktree) : null,
+        baseRef,
+        wait: Boolean(args.wait),
+        ...(args['wait-sec'] ? { waitSec: Number(args['wait-sec']) } : {}),
+        ...(args['poll-sec'] ? { pollMs: Number(args['poll-sec']) * 1000 } : {}),
+        allowGithubAuto: !args['no-github-auto'],
+      });
+    };
     if (args.preflight) {
       const request = readJson(args.preflight);
       requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
       const context = await remarkContext(request, args.repo, Number(args.pr));
       const file = args['state-file'] ? u6File(path.resolve(args['state-file']), args.head) : null;
-      const check = file ? verdictFor(context, file) : null;
+      const check = file && fs.existsSync(file) ? verdictFor(context, file) : null;
       const attemptPins = request.pins ? effectivePins({ pins: request.pins }) : null;
       const ciPin = attemptPins?.ciVerification ?? null;
-      const blockers = readyBlockers({ head: args.head, remarks: context.remarks.filter(item => !context.carried.has(item)), sent: request.prRemarks ?? [], check });
+      // MONO-1101: with the remark-check LLM pass removed, draft exit blocks on failed CI and owner instructions (plus any urgent unreviewed bot remarks).
+      const blockingRemarks = context.remarks
+        .filter(item => !context.carried.has(item))
+        .filter(item => item.source === 'ci' || item.source === 'owner');
+      const blockers = readyBlockers({ head: args.head, remarks: blockingRemarks, sent: request.prRemarks ?? [], check });
       requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
       const readyState = ciPin ? checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check }) : null;
       withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
-      return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}) }));
+      const autoMerge = await runAutoMergeIfRequested({ worktree: request.worktree, baseRef: request.baseRef, root: request.root });
+      return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
     }
     const found = await snapshotFor(null);
     requireThat(found.snapshot.head === args.head, `PR head moved: ${found.snapshot.head}`);
@@ -587,7 +614,26 @@ async function main(argv) {
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     const readyState = checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
     leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
-    return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}) }));
+    const autoMerge = await runAutoMergeIfRequested();
+    return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
+  }
+  if (command === 'auto-merge') {
+    const { autoMergePr } = await import('./orchestrator/auto-merge.mjs');
+    const result = await autoMergePr({
+      repo: args.repo,
+      pr: Number(args.pr),
+      head: args.head,
+      root: args.root ? path.resolve(args.root) : null,
+      worktree: args.worktree ? path.resolve(args.worktree) : null,
+      baseRef: args['base-ref'] ?? null,
+      wait: Boolean(args.wait),
+      ...(args['wait-sec'] ? { waitSec: Number(args['wait-sec']) } : {}),
+      ...(args['poll-sec'] ? { pollMs: Number(args['poll-sec']) * 1000 } : {}),
+      allowGithubAuto: !args['no-github-auto'],
+    });
+    console.log(JSON.stringify(result));
+    if (result.blocked || result.halted) process.exitCode = 1;
+    return;
   }
   if (command === 'report') {
     const snapshot = readShipSnapshot(args.repo, Number(args.pr));

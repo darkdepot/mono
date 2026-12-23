@@ -550,14 +550,24 @@ fast path accepts a fixed head on this run. No orchestrator step: the worker req
 covers ordinary rounds when the pinned verification files are unchanged.
 Missing evidence or changes to those files require the full command. A release
 requires a full host pass once per head and base in the attempt. For every
-repository with `ciVerification` (`orchestration.delivery.ciVerification`),
-`collector.mjs` and `gate.mjs` start the selected review immediately in parallel
-with `watchPinnedCiCheck` (3s poll, logging `ci wait start <sha>` / `ci wait end <sha> <outcome>`)
-on the latest GitHub run for the requested head without a serial pre-collection
-wait or host-run reservation: green CI records `source: "ci"` after re-reading
-the latest check runs for the exact head SHA once review completes, any
-red/mismatched/stale/superseded check aborts review and refuses without spending
-a round, and absent/missing CI responses keep waiting.
+repository with `ciVerification` (`orchestration.delivery.ciVerification`,
+including CI-fix pushes), `collector.mjs` and `gate.mjs` start single-pass
+`code-review` immediately in parallel with `watchPinnedCiCheck` (3 s poll,
+logging `ci wait start <sha>` / `ci wait end <sha> <outcome>`) on the latest
+GitHub run for the requested head without a serial pre-collection wait or
+host-run reservation: green CI records `source: "ci"` after re-reading the
+latest check runs for the exact head SHA once review completes, stale/moved PR
+head aborts review without spending a round, absent/missing CI responses keep
+waiting, and red CI keeps the running/finished review and `reviewGroupStore`
+(`spent: false`) so the worker fixes CI and findings in one turn. Round 2+
+reuses the reviewer session (`codex exec resume` / `claude --resume`) with a
+delta-only prompt and fallback to fresh; `code-review.mjs` uses
+`GROUP_DIFF_BYTES = 700_000` and `GROUP_CONCURRENCY = 8` without serial
+`code-review-checker` or `remark-check` LLM passes. When
+`orchestration.delivery.autoMerge` is on (default `true`, opt-out `false`),
+`collector.mjs` runs `scripts/orchestrator/auto-merge.mjs` on confirmed green
+Ship + green CI (non-blocking `deploy.mjs merge --no-wait-landing`, honoring
+`control.halt`, QA gate, and hard lines).
 At draft exit under a `ciVerification` pin, `ship-pr.mjs ready` waits up to 60
 minutes while required checks (pinned check plus Ship required checks) are
 queued or running, stops after 10 minutes with a distinct `never appeared`

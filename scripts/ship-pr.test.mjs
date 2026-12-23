@@ -487,17 +487,15 @@ test('pinned check and ready bind the protected collector verdict to the current
   assert.equal(fs.existsSync(box.signal), false);
   atomicJson(hostFile, { ...holder, remarkProtocol: 1, packRoot: pins.packRoot });
   atomicJson(aliveFile(root, 'TEST-1', 2), { pid: process.pid, procStart: 'fixture', lockId, issue: 'TEST-1', attempt: 2, packRoot: pins.packRoot, requestId: null, counter: 1 });
-  const command = promisify(execFile)(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
+  // MONO-1101: ship-pr.mjs check records dispositions directly without launching a collector/LLM remark-check pass,
+  // while submitRemarks/collectRemarksOnce/checkedRemarks retain their protocol invariants directly.
+  const cliCheck = spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
     'check', '--pins', pinsFile, '--worktree', worktree, '--head', head, '--base', older,
-    '--state-file', path.join(worktree, 'state'), '--remarks', input],
-    { cwd: worktree, env: { ...process.env, PATH: worktree + ':/usr/bin:/bin' }, timeout: 15000 });
-  const poll = setInterval(() => {
-    if (!fs.existsSync(box.signal)) return;
-    clearInterval(poll);
-    collect('confirmed').catch(error => assert.fail(error.message));
-  }, 20);
-  try { assert.deepEqual(JSON.parse((await command).stdout), { file: state, needsFix: [] }); }
-  finally { clearInterval(poll); }
+    '--state-file', path.join(worktree, 'state-direct'), '--remarks', input],
+    { cwd: worktree, env: { ...process.env, PATH: worktree + ':/usr/bin:/bin' }, encoding: 'utf8', timeout: 15000 });
+  assert.equal(cliCheck.status, 0, cliCheck.stderr + cliCheck.stdout);
+  assert.deepEqual(JSON.parse(cliCheck.stdout).needsFix, []);
+  await run('confirmed');
   withRemarkLock(binding, () => assert.throws(() => withRemarkLock(binding, () => {}), /in progress/));
   const good = ready();
   assert.deepEqual(ready({ repo: 'O/R' }), good);
@@ -588,9 +586,13 @@ test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non
   assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous), true, 'reviewed Devin SHA-less P1 fix must be accepted');
   const nonBotSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'random[bot]', type: 'Bot' }, reviewBot: false, body, createdAt: commentAt, updatedAt: commentAt }] };
   assert.equal(carriedFix(item, nonBotSnap, makeReceipt(), previous), false, 'non-review bot must be rejected');
+  // MONO-1101: single-pass review closes fixed remarks without a separate checker pass; open (unclosed) findings still reject.
   const uncheckedReceipt = makeReceipt();
   uncheckedReceipt.review.record.findings[0].unchecked = true;
-  assert.equal(carriedFix(item, devinSnap, uncheckedReceipt, previous), false, 'unchecked fix must be rejected');
+  assert.equal(carriedFix(item, devinSnap, uncheckedReceipt, previous), true, 'single-pass closed fix must be accepted');
+  const openReceipt = makeReceipt();
+  openReceipt.review.record.findings[0].status = 'confirmed';
+  assert.equal(carriedFix(item, devinSnap, openReceipt, previous), false, 'unclosed finding must be rejected');
   // After rebase: follows(origin, fixedHead) is true while ancestor(origin, fixedHead) is false.
   const follows = (from, to) => from === origin && to === fixedHead;
   assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows }), true, 'rebased Devin SHA-less P1 fix must be accepted');

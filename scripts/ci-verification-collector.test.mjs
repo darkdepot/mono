@@ -958,8 +958,9 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest verifie
   assert.equal(askedCiAfterCache, 1, "gate must query latest CI run despite cached green #101");
   assert.equal(readCiVerified(hRerun, "validate", rerunEnv.binding), null, "stale green cache must be cleared on red rerun");
 
-  // 4. Red CI (failure, cancelled, skipped) is NEVER counted green and FAILS FAST by aborting
-  // the parallel review without waiting for review to finish.
+  // 4. Red CI (failure, cancelled, skipped) is NEVER counted green and spends no round;
+  // per MONO-1101 it lets the running review finish and returns its result alongside the CI failure
+  // so the worker fixes CI and review in one turn. A stale/moved PR head still aborts immediately.
   for (const [idx, conclusion] of ["failure", "cancelled", "skipped"].entries()) {
     const redEnv = makeMonoParallelEnv(t, { issue: `MONO-${1080 + idx}` });
     const hRed = redEnv.commit(`red-${idx}.txt`, `${conclusion}\n`);
@@ -967,30 +968,52 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest verifie
     const admRed = admitRound(redEnv.root, `MONO-${1080 + idx}`, 1, reqRed);
     let reviewAborted = false;
     let reviewFinishedNormally = false;
-    const tStart = Date.now();
     await assert.rejects(
       () => verifyPreflight({ ...reqRed, collect: true }, null, false, {
         runHostVerification: forbidHost,
         readPrHead: () => hRed,
         readCiChecks: () => [makeActionsRun({ id: 2000 + idx, head: hRed, conclusion })],
-        runReviewRound: async (_input, { signal }) => new Promise(resolve => {
+        runReviewRound: async (_input, { signal }) => {
           signal?.addEventListener("abort", () => { reviewAborted = true; }, { once: true });
-          const timer = setTimeout(() => { reviewFinishedNormally = true; resolve(cleanReviewRecord); }, 30_000);
-          timer.unref?.();
-        }),
+          reviewFinishedNormally = true;
+          return cleanReviewRecord;
+        },
       }),
       new RegExp(`CI check validate on ${hRed} concluded ${conclusion}`),
     );
-    const elapsedMs = Date.now() - tStart;
     recordResult(redEnv.root, `MONO-${1080 + idx}`, 1, admRed, { status: "done" });
-    assert.equal(reviewAborted, true, `${conclusion} must abort parallel review immediately`);
-    assert.equal(reviewFinishedNormally, false, `${conclusion} must fail fast without waiting for review`);
-    assert.ok(elapsedMs < 5_000, `expected fail-fast refusal, took ${elapsedMs}ms`);
+    assert.equal(reviewAborted, false, `${conclusion} must preserve running review for one-turn fix`);
+    assert.equal(reviewFinishedNormally, true, `${conclusion} must let running review settle`);
     const redReceipt = JSON.parse(fs.readFileSync(path.join(redEnv.evidenceRoot, `${hRed}.json`), "utf8")).receipt;
     assert.equal(redReceipt.review.outcome, "refused", `${conclusion} must refuse`);
     assert.equal(redReceipt.review.spent, false, `${conclusion} must spend no round`);
     assert.equal(redReceipt.verification.host, undefined);
     assert.equal(readCiVerified(hRed, "validate", redEnv.binding), null);
+  }
+  // Moved PR head (stale) still aborts the obsolete parallel review immediately.
+  {
+    const staleEnv = makeMonoParallelEnv(t, { issue: "MONO-1088" });
+    const hOld = staleEnv.commit("stale-old.txt", "old\n");
+    const hNew = staleEnv.commit("stale-new.txt", "new\n");
+    execFileSync("git", ["checkout", "-q", hOld], { cwd: staleEnv.repo });
+    const reqStale = staleEnv.makeRequest(hOld, { n: 1 });
+    const admStale = admitRound(staleEnv.root, "MONO-1088", 1, reqStale);
+    let staleAborted = false;
+    await assert.rejects(
+      () => verifyPreflight({ ...reqStale, collect: true }, null, false, {
+        runHostVerification: forbidHost,
+        readPrHead: () => hNew,
+        readCiChecks: () => [],
+        runReviewRound: async (_input, { signal }) => new Promise(resolve => {
+          signal?.addEventListener("abort", () => { staleAborted = true; }, { once: true });
+          const timer = setTimeout(() => resolve(cleanReviewRecord), 30_000);
+          timer.unref?.();
+        }),
+      }),
+      new RegExp(`PR head moved to ${hNew}`),
+    );
+    recordResult(staleEnv.root, "MONO-1088", 1, admStale, { status: "done" });
+    assert.equal(staleAborted, true, "stale PR head must abort obsolete review immediately");
   }
   assert.equal(hostCalls, 0);
 

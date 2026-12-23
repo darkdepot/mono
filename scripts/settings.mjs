@@ -92,12 +92,15 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     releaseVerification: config.releaseVerification ?? pack.releaseVerification ?? false,
     // Review round takes full verification from CI on the exact head when releaseVerification and release-step targets allow it.
     ciVerification,
+    // MONO-1101: auto-merge confirmed green Ship + green CI PRs directly from the host collector (default true; opt-out false).
+    autoMerge: config.autoMerge ?? pack.autoMerge ?? true,
   };
   if (!Number.isSafeInteger(result.collectionRetries) || result.collectionRetries < 0)
     throw new Error('invalid collectionRetries');
   if (typeof result.hostVerification !== 'boolean') throw new Error('orchestration.delivery.hostVerification must be true or false');
   if (typeof result.hostVerificationDarwinUserTemp !== 'boolean') throw new Error('orchestration.delivery.hostVerificationDarwinUserTemp must be true or false');
   if (typeof result.releaseVerification !== 'boolean') throw new Error('orchestration.delivery.releaseVerification must be true or false');
+  if (typeof result.autoMerge !== 'boolean') throw new Error('orchestration.delivery.autoMerge must be true or false');
   if (result.releaseVerification && !dispatchVerification(root)) {
     throw new Error('orchestration.delivery.releaseVerification requires orchestration.dispatch.verification ({command, args})');
   }

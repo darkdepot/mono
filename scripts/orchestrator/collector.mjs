@@ -7,7 +7,8 @@ import { Worker } from "node:worker_threads";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
-import { aliveFile, collectRemarksOnce, proposalFile } from "../remark-check.mjs";
+import { aliveFile } from "../remark-check.mjs";
+import { tryAutoMergeAttempt } from "./auto-merge.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { GREPTILE_CHECK, observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
@@ -555,46 +556,20 @@ export function startCollectorAlive({
 export async function collectOnce(options, io = {}) {
   await collectRound(options, io);
   const { root, issue, attempt } = options;
-  const clean = cleanRounds(readLedger(root, issue, attempt));
-  // Independent of bot mode and the Greptile polling cache; only defer if this attempt itself has an open host run.
-  if (fs.existsSync(proposalFile(root, issue, attempt))) {
-    const entry = registryEntry(root, issue, attempt);
-    const pins = effectivePins(entry);
-    const ownHostOpen = Boolean(entry.pins?.file) && hostRunsInProgress(root).some(marker => {
-      try { return readJson(marker)?.pinsFile === entry.pins.file; } catch { return true; }
-    });
-    if (!ownHostOpen) {
-    try {
-      const file = path.join(root, "consumed", `${issue}-a${attempt}`, "collections", "remarks.json");
-      if (!fs.existsSync(file)) atomicJson(file, { reviewers: [] });
-      const previous = process.env.MONO_REVIEW_PROCESSES_FILE;
-      process.env.MONO_REVIEW_PROCESSES_FILE = file;
-      try {
-        await collectRemarksOnce(entry.pins, async () => {
-          if (!clean.length) throw new Error("PR remark check needs a clean round");
-          const repo = pins.shipRepo;
-          if (!repo || !pushesTo(originUrl(entry.worktree), repo)) throw new Error("PR origin differs from dispatch");
-          const prs = (io.json ?? ghJson)("pr", "list", "--repo", repo, "--head", pins.branch, "--state", "open",
-            "--json", "number,headRefOid,isCrossRepository").filter(pr => !pr.isCrossRepository);
-          const { request } = clean.at(-1).admission;
-          if (prs.length !== 1 || prs[0].headRefOid !== request.head) throw new Error("no unique open PR for the reviewed head");
-          if (needsGreptileDecision(pins)) {
-            validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
-            await observeGreptileComments(pins, entry.pins, prs[0].number, request.head, io.json ?? ghJson);
-          }
-          const { remarkContext } = await import("../ship-pr.mjs");
-          return remarkContext({ ...request, collect: false }, repo, prs[0].number);
-        }, io.runRemarkCheck, {
-          onStart: id => io.alive?.setRequest(id),
-          onFinish: () => io.alive?.setRequest(null),
-        });
-      } finally {
-        if (previous === undefined) delete process.env.MONO_REVIEW_PROCESSES_FILE;
-        else process.env.MONO_REVIEW_PROCESSES_FILE = previous;
-      }
-    } catch (error) { attention(options, "remark-check", error.message); }
+  // MONO-1101: auto-merge confirmed green Ship + green CI PRs directly from the host collector
+  // (no idle wait for orchestrator wakeup or watch-workers.mjs). Honors control.halt and autoMerge: false.
+  try {
+    const merged = await (io.tryAutoMergeAttempt ?? tryAutoMergeAttempt)(options, io.autoMergeIo);
+    if (merged?.action === "merged") {
+      log(options, `auto-merged PR on ${merged.merge?.slice(0, 8) ?? "head"}${merged.closed ? " (closed)" : merged.awaitingValidation ? " (awaiting main validation)" : ""}`);
+    } else if (merged?.action === "stopped") {
+      attention(options, "auto-merge", merged.reason);
     }
+  } catch (error) {
+    attention(options, "auto-merge", error.message);
   }
+  const clean = cleanRounds(readLedger(root, issue, attempt));
+  // MONO-1101: remark-check third model pass dropped (single-pass code review handles findings; structured dispositions need no extra LLM).
   const observe = observationRequest(root, `${issue}-a${attempt}`);
   const requested = fs.lstatSync(observe, { throwIfNoEntry: false })?.isFile();
   if (!clean.length && !requested) return;

@@ -1561,11 +1561,12 @@ collector fallback refusal records `consumed/<KEY>-a<N>/ci-fallback/<head>.json`
 for that exact head (via a new round request on the same head); without a
 `ciVerification` pin, receipts omit `source` and keep their prior verdicts.
 When `ciVerification` is pinned, `collector.mjs` and `gate.mjs` skip any
-sequential pre-collection CI wait or host-run reservation for every repository:
-`gate.mjs` starts the selected review immediately in parallel with
-`watchPinnedCiCheck` (3-second poll interval, `CI_EVENT_POLL_MS`) on the latest
-GitHub check-run for the requested head (`source: "ci"`), logging `ci wait start <sha>`
-and `ci wait end <sha> <outcome>` to the collector log for `measure.mjs`.
+sequential pre-collection CI wait or host-run reservation for every repository
+(including CI-fix pushes): `gate.mjs` starts single-pass `code-review`
+immediately in parallel with `watchPinnedCiCheck` (3-second poll interval,
+`CI_EVENT_POLL_MS`) on the latest GitHub check-run for the requested head
+(`source: "ci"`), logging `ci wait start <sha>` and `ci wait end <sha> <outcome>`
+to the collector log for `measure.mjs`.
 For Mono `scripts/verify.mjs` (`validate`), it verifies exact `head^{tree}` on
 `push` runs and accepts `pull_request` merge commits whose parents are `head` and
 a base-branch commit; for other repositories it verifies matching `head_sha` and
@@ -1573,9 +1574,17 @@ workflow run metadata without requiring Mono's `verify.mjs` log line. It never
 trusts a stale cached `ci-verified` over a newer red re-run, re-reads the latest
 check runs for the exact head SHA after review completes before accepting in every
 mode (using the latest conclusion per check name so a failing or pending rerun on
-the same SHA overrides an earlier green run), fails fast by aborting the reviewer
-on red, mismatched or stale-head CI without spending a round, and keeps waiting
-when CI responses are absent or temporarily unavailable.
+the same SHA overrides an earlier green run), aborts review immediately on a
+stale/moved PR head without spending a round, keeps waiting when CI responses are
+absent or temporarily unavailable, and preserves running/finished review findings
+and `reviewGroupStore` on red CI (`spent: false`) so the worker fixes CI and
+review findings in one turn. Between rounds of the same base and contract,
+`code-review.mjs` reuses the reviewer session (`codex exec resume` /
+`claude --resume`) with a delta-only prompt and transparent fallback to fresh on
+resume failure, raises `GROUP_DIFF_BYTES` to `700_000` and `GROUP_CONCURRENCY`
+to `8`, drops the serial `code-review-checker` pass, and batches diff/GraphQL
+reads. `ship-pr.mjs check` records structured remark dispositions directly
+without a third `remark-check` LLM pass.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
@@ -2200,7 +2209,7 @@ waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge (
 landing tip remain merge gates; when PR CI already verified the identical merge commit tree,
 Deploy marks `landing` green without waiting for a duplicate post-merge `main` push run (and subsequent merges reuse that verified tip). Ordinary `kind: "pack"` (non-release) and `kind: "none"` runs close immediately on merge (`closedAt` and `outcome` recorded; optional `check --surface none` can still upgrade a `none` run). When the merge tree differs, Deploy waits up to 4 minutes outside
 the lock for the main check on the merge commit (`waiting-validation` means repeat
-the same call); a red main tip yields to the corrective Issue authorized by `landing-guard.mjs corrective` for that red SHA and closes via `correctedBy`. The ledger gets a DEPLOY line only when run state changes. It never uses auto-merge. Manual pack PRs without
+the same call, or pass `--no-wait-landing` for non-blocking auto-merge); a red main tip yields to the corrective Issue authorized by `landing-guard.mjs corrective` for that red SHA and closes via `correctedBy`. The ledger gets a DEPLOY line only when run state changes. When `orchestration.delivery.autoMerge` is on (pack default `true`; opt-out `false`), `collector.mjs` calls `scripts/orchestrator/auto-merge.mjs` on confirmed green Ship + green CI (recording green Ship on host, running `deploy.mjs merge --no-wait-landing` with `afk: true`, logging `AUTO-MERGED`, and honoring `control.halt`, QA gate, branch protection, and destructive-migration holds); standalone PRs can also use `ship-pr.mjs ready --auto-merge` or `ship-pr.mjs auto-merge`. Manual pack PRs without
 registry attempts skip landing-drain record. CLI calls are bounded at 120 seconds.
 Before an issue-only merge, Deploy rereads the current body, marker, label and
 approved whole-body fingerprint; changed or revoked approval stops the merge (K-21).
