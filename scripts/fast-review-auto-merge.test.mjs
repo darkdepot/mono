@@ -34,7 +34,7 @@ import {
   verifyQaForAutoMerge,
 } from './orchestrator/auto-merge.mjs';
 import { collectOnce, collectorStart, collectorStop } from './orchestrator/collector.mjs';
-import { digest, redactSecrets, resolveModelRoutes } from './runtime.mjs';
+import { REVIEW_PRODUCER, digest, redactSecrets, resolveModelRoutes } from './runtime.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { deliveryConfig } from './settings.mjs';
 
@@ -898,7 +898,7 @@ test('Astra #768 blocker 1: autoMergePr refuses stale approval for SHA A after S
   const staleSnap = baseSnap(headB, [
     { id: 1, state: 'APPROVED', commit_id: headA, submitted_at: '2026-12-23T00:00:00Z', user: { login: 'reviewer' } },
   ]);
-  assert.equal(approvedReviewHead(staleSnap, headB).ok, false);
+  assert.equal((await approvedReviewHead(staleSnap, headB)).ok, false);
   const staleRes = await autoMergePr({ repo: 'acme/app', pr: 901, head: headB, wait: true }, {
     readShipSnapshot: () => staleSnap,
     gh: (...args) => { staleCalls.push(args); return ''; },
@@ -916,7 +916,7 @@ test('Astra #768 blocker 1: autoMergePr refuses stale approval for SHA A after S
   });
   assert.equal(noApprovalRes.merged, false);
   assert.equal(noApprovalRes.blocked, true);
-  assert.match(noApprovalRes.reason, /no approving review/);
+  assert.match(noApprovalRes.reason, /no approving/);
   assert.deepEqual(staleCalls, []);
 
   // Re-approved on exact SHA B -> merges with --match-head-commit <approvedHead>.
@@ -978,7 +978,7 @@ test('Astra #768 blocker 2: evaluateShip and autoMergePr pass real judgment and 
   });
   assert.equal(staleRes.merged, false);
   assert.equal(staleRes.blocked, true);
-  assert.match(staleRes.reason, /judgment missing or stale/);
+  assert.match(staleRes.reason, /judgment.*stale/);
   assert.deepEqual(calls, []);
 
   const unaddressedJudgmentFile = path.join(dir, 'bot-judgment.json');
@@ -1341,4 +1341,143 @@ setTimeout(() => {
   assert.match(collectorLog, /\[REDACTED\]/);
   assert.equal(collectorLog.includes(ghToken), false, 'split GitHub token must be redacted in collector log');
   assert.equal(collectorLog.includes(envSecret), false, 'env secret must be redacted in collector log');
+});
+
+test('MONO-1101 solo-owner flow: zero GitHub reviews + passing Mono receipt merges exact head, stale receipt for older head blocks, empty threads pass', async t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-solo-receipt-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const headA = '1'.repeat(40);
+  const headB = '2'.repeat(40);
+  const base = '0'.repeat(40);
+  const makeReceiptEnvelope = (head, outcome = 'clean') => {
+    const receipt = {
+      producer: REVIEW_PRODUCER,
+      head,
+      base,
+      review: { outcome, round: 1 },
+      consistency: { passed: true, error: null },
+      verification: { source: 'ci', exitCode: 0 },
+    };
+    return { receipt, checksum: digest(receipt) };
+  };
+  const makeSoloSnap = (head, extra = {}) => ({
+    head,
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+    viewer: 'sasha',
+    requiredChecks: ['validate'],
+    checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    reviews: [],
+    threads: [],
+    botComments: [],
+    ...extra,
+  });
+
+  // Confirm evaluateShip accepts empty threads: [] cleanly (both with real judgment and null).
+  assert.equal(evaluateShip(makeSoloSnap(headB), { head: headB }), 'all ship conditions satisfied');
+  assert.equal(evaluateShip(makeSoloSnap(headB), null), 'all ship conditions satisfied');
+
+  const receiptAFile = path.join(dir, `${headA}.json`);
+  const receiptBFile = path.join(dir, `${headB}.json`);
+  atomicJson(receiptAFile, makeReceiptEnvelope(headA, 'clean'));
+  atomicJson(receiptBFile, makeReceiptEnvelope(headB, 'clean'));
+
+  // 1. Zero GitHub reviews + passing Mono receipt for exact headB -> merges with --match-head-commit headB.
+  const okCalls = [];
+  const resReceipt = await autoMergePr({ repo: 'darkdepot/mono', pr: 767, head: headB, receiptFile: receiptBFile }, {
+    readShipSnapshot: () => makeSoloSnap(headB),
+    gh: (...args) => { okCalls.push(args); return ''; },
+    ghJson: () => ({ merge_commit_sha: '9'.repeat(40) }),
+  });
+  assert.equal(resReceipt.merged, true);
+  assert.equal(resReceipt.head, headB);
+  assert.equal(resReceipt.approvalSource, 'mono-receipt');
+  assert.deepEqual(okCalls, [['pr', 'merge', '767', '--repo', 'darkdepot/mono', '--squash', '--match-head-commit', headB]]);
+
+  // 2. Zero GitHub reviews + evidenceRoot containing <headB>.json -> merges.
+  const evCalls = [];
+  const resEv = await autoMergePr({ repo: 'darkdepot/mono', pr: 762, head: headB, evidenceRoot: dir }, {
+    readShipSnapshot: () => makeSoloSnap(headB),
+    gh: (...args) => { evCalls.push(args); return ''; },
+    ghJson: () => ({ merge_commit_sha: '8'.repeat(40) }),
+  });
+  assert.equal(resEv.merged, true);
+  assert.equal(resEv.approvalSource, 'mono-receipt');
+  assert.deepEqual(evCalls, [['pr', 'merge', '762', '--repo', 'darkdepot/mono', '--squash', '--match-head-commit', headB]]);
+
+  // 3. Zero GitHub reviews + explicit judgmentFile for exact headB -> merges.
+  const jFile = path.join(dir, 'judgment-b.json');
+  atomicJson(jFile, { head: headB, closures: [], botRemarks: [] });
+  const jCalls = [];
+  const resJudgment = await autoMergePr({ repo: 'darkdepot/mono', pr: 761, head: headB, judgmentFile: jFile }, {
+    readShipSnapshot: () => makeSoloSnap(headB),
+    gh: (...args) => { jCalls.push(args); return ''; },
+    ghJson: () => ({ merge_commit_sha: '7'.repeat(40) }),
+  });
+  assert.equal(resJudgment.merged, true);
+  assert.equal(resJudgment.approvalSource, 'mono-judgment');
+  assert.deepEqual(jCalls, [['pr', 'merge', '761', '--repo', 'darkdepot/mono', '--squash', '--match-head-commit', headB]]);
+
+  // 4. Zero GitHub reviews + preflight proof for exact headB -> merges.
+  const preflightCalls = [];
+  const resPreflight = await autoMergePr({
+    repo: 'darkdepot/mono', pr: 760, head: headB, preflight: { head: headB, collect: false },
+  }, {
+    readShipSnapshot: () => makeSoloSnap(headB),
+    verifyPreflight: async req => ({ receipt: { head: req.head } }),
+    gh: (...args) => { preflightCalls.push(args); return ''; },
+    ghJson: () => ({ merge_commit_sha: '6'.repeat(40) }),
+  });
+  assert.equal(resPreflight.merged, true);
+  assert.equal(resPreflight.approvalSource, 'mono-preflight');
+  assert.deepEqual(preflightCalls, [['pr', 'merge', '760', '--repo', 'darkdepot/mono', '--squash', '--match-head-commit', headB]]);
+
+  // 5. Passing Mono receipt for OLDER headA while current PR head is headB -> MUST NOT merge.
+  const blockedCalls = [];
+  const resStaleReceipt = await autoMergePr({ repo: 'darkdepot/mono', pr: 758, head: headB, receiptFile: receiptAFile }, {
+    readShipSnapshot: () => makeSoloSnap(headB),
+    gh: (...args) => { blockedCalls.push(args); return ''; },
+  });
+  assert.equal(resStaleReceipt.merged, false);
+  assert.equal(resStaleReceipt.blocked, true);
+  assert.match(resStaleReceipt.reason, /Mono review receipt is stale/);
+  assert.deepEqual(blockedCalls, [], 'receipt for older head A must never merge head B');
+
+  // 6. evidenceRoot only has older headA receipt (missing headB) -> MUST NOT merge.
+  const staleDir = path.join(dir, 'only-a');
+  atomicJson(path.join(staleDir, `${headA}.json`), makeReceiptEnvelope(headA, 'clean'));
+  const resMissingHead = await autoMergePr({ repo: 'darkdepot/mono', pr: 759, head: headB, evidenceRoot: staleDir }, {
+    readShipSnapshot: () => makeSoloSnap(headB),
+    gh: (...args) => { blockedCalls.push(args); return ''; },
+  });
+  assert.equal(resMissingHead.merged, false);
+  assert.equal(resMissingHead.blocked, true);
+  assert.match(resMissingHead.reason, /no Mono review receipt for head/);
+  assert.deepEqual(blockedCalls, []);
+
+  // 7. Non-passing Mono receipt (not-converged) for headB -> MUST NOT merge.
+  const failReceiptFile = path.join(dir, 'not-converged.json');
+  atomicJson(failReceiptFile, makeReceiptEnvelope(headB, 'not-converged'));
+  const resNotClean = await autoMergePr({ repo: 'darkdepot/mono', pr: 757, head: headB, receiptFile: failReceiptFile }, {
+    readShipSnapshot: () => makeSoloSnap(headB),
+    gh: (...args) => { blockedCalls.push(args); return ''; },
+  });
+  assert.equal(resNotClean.merged, false);
+  assert.equal(resNotClean.blocked, true);
+  assert.match(resNotClean.reason, /did not pass/);
+  assert.deepEqual(blockedCalls, []);
+
+  // 8. Passing Mono receipt for headB + GitHub CHANGES_REQUESTED -> still BLOCKS!
+  const resChangesRequested = await autoMergePr({ repo: 'darkdepot/mono', pr: 756, head: headB, receiptFile: receiptBFile }, {
+    readShipSnapshot: () => makeSoloSnap(headB, {
+      reviews: [{ id: 1, state: 'CHANGES_REQUESTED', commit_id: headB, submitted_at: '2026-12-23T00:00:00Z', user: { login: 'reviewer' } }],
+    }),
+    gh: (...args) => { blockedCalls.push(args); return ''; },
+  });
+  assert.equal(resChangesRequested.merged, false);
+  assert.equal(resChangesRequested.blocked, true);
+  assert.match(resChangesRequested.reason, /outstanding changes requested/);
+  assert.deepEqual(blockedCalls, []);
 });

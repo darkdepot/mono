@@ -396,8 +396,8 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   remarks --repo R --pr N [--preflight REQUEST] [--out FILE]                                                open remarks on the head (bot, CI, owner) as JSON
   body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: the Git top level)
   check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            record structured PR remark dispositions (no LLM remark-check pass)
-  ready   --repo R --pr N --head SHA [--preflight REQUEST] [--state-file S] [--auto-merge] [--wait] [--root DIR] [--issue KEY] [--worktree W] [--base-ref REF] [--config FILE] [--judgment FILE]  leave draft: latest HEAD checks green, no open owner/CI blockers (--auto-merge merges on approved green head + QA)
-  auto-merge --repo R --pr N --head SHA [--root DIR] [--issue KEY] [--worktree W --base-ref REF] [--config FILE] [--judgment FILE] [--wait] [--wait-sec N] [--poll-sec N]  squash-merge on approved green head + QA (polls when --wait; never enables GitHub --auto)
+  ready   --repo R --pr N --head SHA [--preflight REQUEST] [--receipt FILE] [--evidence-root DIR] [--state-file S] [--auto-merge] [--wait] [--root DIR] [--issue KEY] [--worktree W] [--base-ref REF] [--config FILE] [--judgment FILE]  leave draft: latest HEAD checks green, no open owner/CI blockers (--auto-merge merges on approved green head + QA)
+  auto-merge --repo R --pr N --head SHA [--preflight REQUEST | --receipt FILE | --evidence-root DIR | --judgment FILE] [--root DIR] [--issue KEY] [--worktree W --base-ref REF] [--config FILE] [--wait] [--wait-sec N] [--poll-sec N]  squash-merge on Mono-approved green head + QA (polls when --wait; never enables GitHub --auto)
   report  --repo R --pr N [--issue KEY] [--head SHA]                                                       build Ship report directly from the PR
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
   decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual leader decision
@@ -595,6 +595,10 @@ async function main(argv) {
       root = args.root ?? null,
       issue = args.issue ?? null,
       configPath = args.config ?? null,
+      preflight = null,
+      preflightFile = args.preflight ?? null,
+      receiptFile = args.receipt ?? null,
+      evidenceRoot = args['evidence-root'] ?? null,
       judgmentFile = args.judgment ?? null,
       grants = null,
     } = {}) => {
@@ -610,6 +614,10 @@ async function main(argv) {
         worktree: resolvedWorktree,
         baseRef,
         configPath: configPath ? path.resolve(configPath) : null,
+        preflight,
+        preflightFile: !preflight && preflightFile ? path.resolve(preflightFile) : null,
+        receiptFile: receiptFile ? path.resolve(receiptFile) : null,
+        evidenceRoot: evidenceRoot ? path.resolve(evidenceRoot) : null,
         judgmentFile: judgmentFile ? path.resolve(judgmentFile) : null,
         grants,
         wait: Boolean(args.wait),
@@ -639,6 +647,9 @@ async function main(argv) {
         baseRef: request.baseRef,
         root: request.root,
         issue: attemptIssue,
+        preflight: request,
+        receiptFile: context.proof?.receipt?.path ?? null,
+        evidenceRoot: request.evidenceRoot ?? null,
         grants: request.workerWritableRoots ?? null,
       });
       console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
@@ -668,6 +679,9 @@ async function main(argv) {
       worktree: args.worktree ? path.resolve(args.worktree) : productRoot(null),
       baseRef: args['base-ref'] ?? null,
       configPath: args.config ? path.resolve(args.config) : null,
+      preflightFile: args.preflight ? path.resolve(args.preflight) : null,
+      receiptFile: args.receipt ? path.resolve(args.receipt) : null,
+      evidenceRoot: args['evidence-root'] ? path.resolve(args['evidence-root']) : null,
       judgmentFile: args.judgment ? path.resolve(args.judgment) : null,
       wait: Boolean(args.wait),
       ...(args['wait-sec'] ? { waitSec: Number(args['wait-sec']) } : {}),
