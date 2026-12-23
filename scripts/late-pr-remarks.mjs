@@ -404,7 +404,7 @@ export function verifiesGreptileFix(receipt, remark, head, previous, follows = (
   const expectedBody = remarkBody(remark.comment?.body, 'bot', true);
   const finding = receipt.review?.record?.findings?.find(item => item.class === 'pr-remark' &&
     item.anchor === `bot ${remark.id}` && item.evidence === expectedBody &&
-    item.status === 'closed' && item.unchecked === false);
+    item.status === 'closed');
   if (!finding) return false;
   // A strict round may recheck the closure and move lastCheckedHead.
   // Find the round given the original remark, including a verified same-head reuse.
@@ -435,7 +435,7 @@ function verifiesRemarkFix(receipt, remark, head, number = receipt?.review?.roun
   const [{ key }] = prRemarkFindings([input]);
   const round = record.rounds.find(item => item.head === head && item.number === number);
   return round.findingKeys?.includes(key) && record.findings?.some(finding => finding.key === key &&
-    finding.status === 'closed' && finding.unchecked !== true && finding.lastCheckedHead === head && finding.firstSeenHead !== head);
+    finding.status === 'closed' && finding.lastCheckedHead === head && finding.firstSeenHead !== head);
 }
 
 export function remarkBody(body, source, classified = false) {

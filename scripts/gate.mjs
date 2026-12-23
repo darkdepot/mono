@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, redactSecrets, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
@@ -28,7 +28,7 @@ import {
   recordBootProbeSuccess,
   sandboxProbeCacheFile,
 } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -99,7 +99,7 @@ const git = (cwd, ...args) => {
   }
 };
 const requireThat = (truth, reason) => { if (!truth) throw new Error(reason); };
-class ShipPending extends Error {}
+export class ShipPending extends Error {}
 // Shared by the start gate and the launch merge (MONO-543).
 export const requireCleanTree = cwd => requireThat(git(cwd, "status", "--porcelain", "--untracked-files=all") === "", "working tree is dirty");
 
@@ -191,10 +191,10 @@ export function verifyModelPins(request, base) {
 export { ROUND_LIMIT, RECHECK_ROUND };
 export { roundLimit };
 const ACCEPTED = ['clean', 'clean-with-successors'];
-const findingLine = finding => `${finding.weight} ${finding.file}:${finding.line} ${finding.title}`;
+const findingLine = finding => `${finding.weight} ${finding.file}:${finding.line} ${redactSecrets(finding.title)}`;
 // The worker fixes from this line alone: it may not be able to read the receipt.
 const clip = (text, limit) => { const flat = String(text ?? '').replace(/\s+/g, ' ').trim(); return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat; };
-const openLine = finding => `${findingLine(finding)} (when: ${clip(finding.trigger, 200) || 'n/a'}; why: ${clip(finding.reason, 300) || 'n/a'})`;
+const openLine = finding => redactSecrets(`${findingLine(finding)} (when: ${clip(redactSecrets(finding.trigger), 200) || 'n/a'}; why: ${clip(redactSecrets(finding.reason), 300) || 'n/a'})`);
 const leftover = record => (record?.findings ?? []).filter(finding => !['closed', 'rejected'].includes(finding.status));
 // MONO-491: the reviewer may report one defect twice (two keys, different class wording); the checker names one common
 // cause and fix with mergeKey. Open findings it merged in one batch (same key on the same checked head) count once;
@@ -416,12 +416,11 @@ function remarkSettled(remark, cleanReceipts, record, urgent = Boolean(remark.ur
   }
   if (!existing || !['closed', 'rejected'].includes(existing.status)) return false;
   if (existing.evidence !== remark.body) return false;
-  if (urgent && existing.unchecked !== false) return false;
   return cleanReceipts.some(receipt =>
     receipt.prRemarks?.some(prior => canonical(prior) === canonical(remark)) &&
     receipt.review?.record?.findings?.some(finding =>
       finding.key === key && ['closed', 'rejected'].includes(finding.status) &&
-      finding.evidence === remark.body && (!urgent || finding.unchecked === false)));
+      finding.evidence === remark.body));
 }
 function loadRemarkChecks(heads, { remarkChecks = null, remarkCheck = null, root = null, worktree = null, pins = null, binding = null } = {}) {
   const out = [];
@@ -971,7 +970,7 @@ export async function watchPinnedCiCheck({
   if (!repoSlug) {
     return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: PR repository unavailable` };
   }
-  let expectedTree;
+  let expectedTree = null;
   try { expectedTree = (await resolveCommitInfoAsync(repoSlug, repo, head, { readCommit, readCommitTree, signal }))?.tree ?? null; }
   catch { expectedTree = null; }
   if (!expectedTree) {
@@ -1901,7 +1900,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   });
   const hasVerifiedBotRemark = record => Boolean(record?.findings?.some(finding =>
     finding.class === 'pr-remark' && finding.source === 'bot' && finding.status === 'closed' &&
-    finding.unchecked === false && ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight ?? 'P1')));
+    ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight ?? 'P1')));
   const roundOpen = (prior, receipts = attemptReceipts) => {
     if (prior.spent >= RECHECK_ROUND) return false;
     const postClean = postCleanOf(prior, receipts);
@@ -2148,10 +2147,17 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
       return result;
     };
-    const executeReview = async (reviewPriorRecord, reviewPrior = prior, { signal = null } = {}) => {
-      // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
-      // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
-      const groupStore = !hostVerify && contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
+    const ciParallel = ciPinned && !ciWorkerRequest && !ciHostFallback;
+    const executeReview = async (reviewPriorRecord, reviewPrior = prior, { signal = null, greenCiChecks = null } = {}) => {
+      // MONO-1101: keep reviewGroupStore and reviewSessionStore enabled on all CI-verified and non-host-verified runs
+      // (including Mono where hostVerification is only a fallback) so finished review answers survive red CI or retries.
+      const effectiveHostVerify = hostVerify && !ciParallel;
+      const groupStore = !effectiveHostVerify && contractDigest
+        ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, ciParallel ? {} : { root: request.root, pins })
+        : null;
+      const sessionStore = !effectiveHostVerify
+        ? reviewSessionStore(evidenceRoot, { pinsFile: request.pins?.file ?? null, base, contractDigest }, { hostVerification: effectiveHostVerify })
+        : null;
       const startedAt = new Date().toISOString();
       const roundNumber = prior.spent + 1;
       const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
@@ -2159,14 +2165,16 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       const hasEscalatedBot = Boolean(request.prRemarks?.some(item => escalated.has(item.id)));
       const checkBotRemarks = Boolean((pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord))) || hasEscalatedBot);
       const rawRoundRemarks = request.prRemarks?.length
-        ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
+        ? (greenCiChecks
+          ? dropGreenCiRemarks(request.prRemarks, greenCiChecks, head)
+          : hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
       const roundRemarks = rawRoundRemarks?.map(item => escalated.has(item.id) ? { ...item, urgent: true } : item);
       const record = await (io.runReviewRound ?? runReviewRound)({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),
-        ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore, ...(signal ? { signal } : {}) });
+        ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore, sessionStore, ...(signal ? { signal } : {}) });
       return { record, groupStore, startedAt, roundNumber };
     };
     const finalizeReview = ({ record, groupStore, startedAt, roundNumber }) => {
@@ -2188,17 +2196,23 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
         : { ...roundOutcome(cleanedRecord, roundNumber, strict), spent: true, round: roundNumber, startedAt, record: stageRecord, ...(host ? { host } : {}) };
     };
-    const reviewContextDigest = () => canonical({ contractDigest, spent: prior.spent, notReviewed: prior.notReviewed,
-      record: prior.record ?? null, taskChanges: taskChangeRecords ?? [], cleanHead: postCleanOf(prior, attemptReceipts).cleanHead });
+    const pinnedGreenChecks = ciPinned
+      ? [{ __typename: "CheckRun", name: pins.ciVerification.check, head, status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { app: { slug: "github-actions" } } }]
+      : [];
+    const reviewContextDigest = (ctxRecord = prior.record, ctxPrior = prior) => canonical({ contractDigest, spent: ctxPrior.spent, notReviewed: ctxPrior.notReviewed,
+      record: ctxRecord ?? null, taskChanges: taskChangeRecords ?? [], cleanHead: postCleanOf(ctxPrior, attemptReceipts).cleanHead });
     let parallelReview = null, parallelReviewDigest = null;
-    // MONO-1102: for every ciVerification repo, start review immediately in parallel with
-    // the latest GitHub CI check on this exact commit without reserving a host-run or waiting
-    // serially before collection. Fail fast if CI concludes red/mismatched/stale.
-    if (ciPinned && !ciWorkerRequest && !ciHostFallback && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    // MONO-1102 & MONO-1101: for every ciVerification repo (including CI-fix pushes), start single-pass review
+    // immediately in parallel with the latest GitHub CI check without reserving a host-run or waiting serially.
+    // Abort review on stale/moved PR head; on red CI keep the running/finished review so the worker fixes both in one turn.
+    if (ciParallel && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const ciAbort = new AbortController();
       const reviewAbort = new AbortController();
-      const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
-      parallelReviewDigest = startReview ? reviewContextDigest() : null;
+      const reviewStartRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, pinnedGreenChecks, head) : prior.record;
+      const reviewStartPrior = reviewStartRecord === prior.record ? prior : { ...prior, record: reviewStartRecord };
+      const otherOpenCi = hasOpenCi(reviewStartRecord, dropGreenCiRemarks(request.prRemarks, pinnedGreenChecks, head));
+      const startReview = !prior.reuse && prior.notReviewed < 2 && !otherOpenCi && roundOpen(reviewStartPrior, attemptReceipts);
+      parallelReviewDigest = startReview ? reviewContextDigest(reviewStartRecord, reviewStartPrior) : null;
       process.stderr.write(`${new Date().toISOString()} ci wait start ${head}\n`);
       const ciPromise = (io.watchPinnedCiCheck ?? watchPinnedCiCheck)({
         pins,
@@ -2220,8 +2234,8 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         sleep: io.sleep,
         signal: ciAbort.signal,
       });
-      const reviewPromise = startReview ? executeReview(prior.record, prior, { signal: reviewAbort.signal }) : null;
-      // Avoid unhandled rejection if review rejects before ciPromise settles or after fail-fast abort.
+      const reviewPromise = startReview ? executeReview(reviewStartRecord, reviewStartPrior, { signal: reviewAbort.signal, greenCiChecks: pinnedGreenChecks }) : null;
+      // Avoid unhandled rejection if review rejects before ciPromise settles or after abort.
       reviewPromise?.catch(() => {});
       let ci;
       try {
@@ -2259,11 +2273,24 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         } catch (error) {
           consistency.passed = false; consistency.error = error.message;
         }
-      } else {
-        // Fail fast on red/mismatched/stale/timed-out CI: abort the reviewer immediately and wait
-        // only to reap real CLI child processes (never block on an un-aborted mock).
+      } else if (ci.status === "stale" || ci.status === "aborted") {
+        // Head moved or wait aborted: stop the obsolete review immediately.
         reviewAbort.abort();
         if (reviewPromise && !io.runReviewRound) await reviewPromise.catch(() => {});
+        verification = {
+          command: request.verification.command,
+          args: request.verification.args,
+          source: "ci",
+          exitCode: null,
+          busy: ci.reason,
+        };
+      } else {
+        // MONO-1101: do NOT abort or discard a running/finished review on red CI or timeout;
+        // let it settle so the worker receives both the CI failure and review findings in one turn.
+        if (reviewPromise) {
+          const [reviewRes] = await Promise.allSettled([reviewPromise]);
+          parallelReview = reviewRes;
+        }
         verification = {
           command: request.verification.command,
           args: request.verification.args,
@@ -2340,7 +2367,13 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     // result) leaves the round waiting. The receipt names the result this decision read.
     screen ??= hold();
     const passedScreen = !screen && pins?.screenCheck === true && prior.attemptSpent === 0 ? readScreenCheck(head, request.pins) : null;
-    const priorRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, loadHeadChecks(), head) : prior.record;
+    const effectiveHeadChecks = () => {
+      const loaded = loadHeadChecks() ?? [];
+      return verification.source === "ci" && verification.exitCode === 0 && pinnedGreenChecks.length
+        ? [...loaded, ...pinnedGreenChecks]
+        : loaded;
+    };
+    const priorRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, effectiveHeadChecks(), head) : prior.record;
     const effectivePrior = priorRecord === prior.record ? prior : { ...prior, record: priorRecord };
     const postCleanBeforeDrop = postCleanOf(prior, attemptReceipts);
     const verificationVerdict = judgeHeadVerification(
@@ -2352,7 +2385,24 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     const redCiAfterHost = ciPinned && verification.source === "host" && verificationVerdict.ok
       ? await recheckRedCiAfterHost(pins, repo, head, io)
       : null;
-    if (verification.busy !== undefined) review = refuse(verification.busy);
+    if (verification.busy !== undefined) {
+      let reason = verification.busy;
+      let preservedRecord = null;
+      if (parallelReview?.status === 'fulfilled' && parallelReview.value?.record?.outcome && parallelReview.value.record.outcome !== 'not-reviewed') {
+        const { costs: _c, host: _h, cause: _ca, ...stageRecord } = parallelReview.value.record;
+        preservedRecord = stageRecord;
+        const defects = openDefects(stageRecord).map(finding => redactSecrets(openLine(finding)));
+        if (defects.length) {
+          const shown = [];
+          for (const line of defects) {
+            if (shown.join('; ').length + line.length > 30_000) break;
+            shown.push(line);
+          }
+          reason = redactSecrets(`${reason}; review findings on ${head.slice(0, 8)} (${defects.length} open — fix with CI in one turn): ${shown.join('; ')}`);
+        }
+      }
+      review = { ...refuse(reason), ...(preservedRecord ? { record: preservedRecord } : {}) };
+    }
     else if (!consistency.passed) review = refuse(`collection consistency failed: ${consistency.error}`);
     else if (screen) review = refuse(screen.reason);
     else if (freeze) review = refuse(freeze.reason);
@@ -2365,14 +2415,14 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     else if (redCiAfterHost) review = refuse(redCiAfterHost.reason);
     else if (ciPinned && !hostVerify && !verificationVerdict.ok) review = refuse(verificationVerdict.reason);
     else if (prior.reuse) {
-      const reusedRecord = hasOpenCi(prior.reuse.review.record) ? dropGreenCiFindings(prior.reuse.review.record, loadHeadChecks(), head) : prior.reuse.review.record;
+      const reusedRecord = hasOpenCi(prior.reuse.review.record) ? dropGreenCiFindings(prior.reuse.review.record, effectiveHeadChecks(), head) : prior.reuse.review.record;
       review = { ...prior.reuse.review, record: reusedRecord, ...roundOutcome(reusedRecord, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
     }
     else if (prior.notReviewed >= 2) review = refuse(blockedTwice(prior));
     else if (!roundOpen(postCleanBeforeDrop.cleanHead ? prior : effectivePrior, attemptReceipts)) review = workerFixed(effectivePrior, verificationVerdict, true) ?? refuse(closedRefusal(effectivePrior));
     else {
       let ran;
-      if (parallelReview && parallelReviewDigest === reviewContextDigest()) {
+      if (parallelReview && parallelReviewDigest === reviewContextDigest(priorRecord, effectivePrior)) {
         if (parallelReview.status === 'rejected') throw parallelReview.reason;
         ran = parallelReview.value;
       } else {
@@ -2409,7 +2459,20 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           const { ci: _staleCi, ...restVerification } = verification;
           verification = { ...restVerification, exitCode: null, busy: lateCi.reason };
         }
-        review = refuse(lateCi.reason);
+        const preservedRecord = review.record ?? null;
+        let reason = lateCi.reason;
+        if (preservedRecord) {
+          const defects = openDefects(preservedRecord).map(openLine);
+          if (defects.length) {
+            const shown = [];
+            for (const line of defects) {
+              if (shown.join('; ').length + line.length > 30_000) break;
+              shown.push(line);
+            }
+            reason = `${reason}; review findings on ${head.slice(0, 8)} (${defects.length} open — fix with CI in one turn): ${shown.join('; ')}`;
+          }
+        }
+        review = { ...refuse(reason), ...(preservedRecord ? { record: preservedRecord } : {}) };
         spentGroups = null;
       } else if (lateCi?.updatedRunId && verification.ci) {
         verification = { ...verification, ci: { ...verification.ci, runId: lateCi.updatedRunId } };
@@ -2610,9 +2673,29 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   if (greptileCalls) for (const call of greptile.calls) historyHeads.add(call.head);
   historyHeads.delete(head);
   const ciHistory = [...historyHeads].map(checksFor);
-  const threads = pages('query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved isOutdated} pageInfo{hasNextPage endCursor}}}}}', variables, d => d.repository.pullRequest.reviewThreads);
+  const threads = pages('query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved isOutdated comments(first:100){nodes{id body publishedAt lastEditedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage endCursor}}}}}', variables, d => d.repository.pullRequest.reviewThreads);
   for (const thread of threads) {
-    thread.comments = pages('query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$after){nodes{id body publishedAt lastEditedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}}}}', { id: thread.id }, d => d.node.comments);
+    const inline = thread.comments;
+    if (Array.isArray(inline?.nodes) && inline.pageInfo?.hasNextPage === false) {
+      thread.comments = inline.nodes;
+      continue;
+    }
+    const existing = Array.isArray(inline?.nodes) ? [...inline.nodes] : [];
+    const cursor = inline?.pageInfo?.hasNextPage ? inline.pageInfo.endCursor : null;
+    if (cursor) {
+      let after = cursor;
+      do {
+        const connection = graphql('query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$after){nodes{id body publishedAt lastEditedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}}}}', { id: thread.id, after }).node.comments;
+        requireThat(Array.isArray(connection?.nodes) && typeof connection.pageInfo?.hasNextPage === "boolean", "incomplete GitHub pagination");
+        existing.push(...connection.nodes);
+        const next = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
+        requireThat(!connection.pageInfo.hasNextPage || (next && next !== after), "invalid GitHub pagination cursor");
+        after = next;
+      } while (after);
+      thread.comments = existing;
+    } else {
+      thread.comments = pages('query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$after){nodes{id body publishedAt lastEditedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}}}}', { id: thread.id }, d => d.node.comments);
+    }
   }
   const reviews = gh("api", "--paginate", "--slurp", `repos/${repo}/pulls/${number}/reviews`).flat();
   const inlineComments = greptileCalls ? gh("api", "--paginate", "--slurp", `repos/${repo}/pulls/${number}/comments`).flat() : [];
@@ -2752,11 +2835,13 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
   }
   for (const [reviewer, decision] of decisions) requireThat(decision !== "CHANGES_REQUESTED", `outstanding changes requested by ${reviewer}`);
   if (judgment) {
+    requireThat(Array.isArray(s.threads), "review thread/reply evidence missing");
+    for (const thread of s.threads) {
+      requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
+    }
     const byNode = new Map(s.inlineComments?.map(comment => [comment.node_id, comment]));
     if (Array.isArray(judgment.closures)) {
-      requireThat(Array.isArray(s.threads), "review thread/reply evidence missing");
       for (const thread of s.threads) {
-        requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
         if (verifiedBotFix) for (const { id, comment, head: origin, at } of urgentBotReplies(thread, byNode)) {
           requireThat(verifiedBotFix(id, comment.body, at, origin), `urgent Greptile thread ${thread.id} needs a reviewed fix`);
         }

@@ -1984,3 +1984,87 @@ export function reviewGroupStore(evidenceRoot, { head, base, contractDigest, pin
     file,
   };
 }
+
+// MONO-1101: host-owned reviewer session store across rounds for the same attempt/base/contract.
+// Lets round 2+ resume the reviewer CLI session with a delta-only prompt instead of rebuilding full context.
+// Disabled whenever host verification runs untrusted worker code on the host; cleared on clean/recheck.
+export const reviewSessionsDirectory = evidenceRoot => path.join(evidenceRoot, "review-sessions");
+export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contractDigest }, { hostVerification = false } = {}) {
+  if (!/^[a-f0-9]{40}$/.test(base ?? "") || typeof contractDigest !== "string") {
+    throw new Error("review session store needs base and contract digest");
+  }
+  const disabled = {
+    enabled: false,
+    directory: null,
+    file: null,
+    get: () => null,
+    put: () => {},
+    delete: () => {},
+    clear: () => {},
+    codexHome: () => null,
+  };
+  if (hostVerification) return disabled;
+  const scopeKey = digest({ pinsFile: pinsFile ?? null, base, contractDigest });
+  const rootDir = reviewSessionsDirectory(evidenceRoot);
+  const directory = path.join(rootDir, scopeKey);
+  const file = path.join(directory, "sessions.json");
+  const binding = { pinsFile: pinsFile ?? null, base, contractDigest };
+  const ensureDir = () => {
+    const rootStat = lstat(rootDir);
+    if (rootStat && (!rootStat.isDirectory() || rootStat.isSymbolicLink())) fs.rmSync(rootDir, { recursive: true, force: true });
+    fs.mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    const dirStat = lstat(directory);
+    if (dirStat && (!dirStat.isDirectory() || dirStat.isSymbolicLink())) fs.rmSync(directory, { recursive: true, force: true });
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  };
+  const readState = () => {
+    try {
+      const st = lstat(file);
+      if (!st?.isFile()) return {};
+      const data = readJson(file);
+      if (data && canonical({ pinsFile: data.pinsFile ?? null, base: data.base, contractDigest: data.contractDigest }) === canonical(binding) &&
+          data.roles && typeof data.roles === "object" && !Array.isArray(data.roles)) {
+        return { ...data.roles };
+      }
+    } catch {}
+    return {};
+  };
+  const writeState = roles => {
+    ensureDir();
+    atomicJson(file, { ...binding, roles });
+  };
+  return {
+    enabled: true,
+    directory,
+    file,
+    get(role) {
+      const roles = readState();
+      const entry = roles[role];
+      return entry && typeof entry === "object" && typeof entry.sessionId === "string" && entry.sessionId.trim() ? entry : null;
+    },
+    put(role, entry) {
+      if (!role || !entry || typeof entry.sessionId !== "string" || !entry.sessionId.trim()) return;
+      const roles = readState();
+      roles[role] = { ...entry, updatedAt: new Date().toISOString() };
+      writeState(roles);
+    },
+    delete(role) {
+      const roles = readState();
+      if (!Object.hasOwn(roles, role)) return;
+      delete roles[role];
+      writeState(roles);
+    },
+    clear() {
+      fs.rmSync(directory, { recursive: true, force: true });
+    },
+    codexHome(role) {
+      ensureDir();
+      const safeRole = String(role || "reviewer").replace(/[^A-Za-z0-9_.-]/g, "_");
+      const home = path.join(directory, `codex-home-${safeRole}`);
+      const st = lstat(home);
+      if (st && (!st.isDirectory() || st.isSymbolicLink())) fs.rmSync(home, { recursive: true, force: true });
+      fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+      return home;
+    },
+  };
+}

@@ -4,10 +4,10 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
+import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
-import { aliveFile, collectRemarksOnce, proposalFile } from "../remark-check.mjs";
+import { aliveFile } from "../remark-check.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { GREPTILE_CHECK, observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
@@ -87,7 +87,7 @@ const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attemp
 const logPath = ({ root, issue, attempt }) => path.join(root, "reports", `${issue}-collector-a${attempt}.log`);
 const noted = new Map();
 const hostCheckpoints = new WeakMap();
-function log(options, text) { fs.appendFileSync(logPath(options), `${new Date().toISOString()} ${text}\n`); }
+function log(options, text) { fs.appendFileSync(logPath(options), `${new Date().toISOString()} ${redactSecrets(text)}\n`); }
 // Repeated attention for the same subject is logged once per collector process.
 function attention(options, subject, text) {
   if (noted.get(subject) === text) return;
@@ -230,7 +230,33 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
     throw new GateAlive(`gate registration unverified; retry refused: ${error.message}`);
   }
   let output = "";
-  for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { output = (output + data).slice(-64 * 1024); fs.appendFileSync(logPath(options), data); });
+  const streamPending = new Map();
+  const flushStream = (stream, final = false) => {
+    const buffered = streamPending.get(stream) ?? "";
+    if (!buffered) return;
+    if (final) {
+      streamPending.set(stream, "");
+      const safe = redactSecrets(buffered);
+      output = (output + safe).slice(-64 * 1024);
+      fs.appendFileSync(logPath(options), safe);
+      return;
+    }
+    const nl = buffered.lastIndexOf("\n");
+    if (nl < 0) return;
+    const ready = buffered.slice(0, nl + 1);
+    streamPending.set(stream, buffered.slice(nl + 1));
+    const safe = redactSecrets(ready);
+    output = (output + safe).slice(-64 * 1024);
+    fs.appendFileSync(logPath(options), safe);
+  };
+  for (const stream of [child.stdout, child.stderr]) {
+    streamPending.set(stream, "");
+    stream.on("data", data => {
+      streamPending.set(stream, (streamPending.get(stream) ?? "") + String(data));
+      flushStream(stream, false);
+    });
+    stream.on("end", () => flushStream(stream, true));
+  }
   // Wait for the leader to exit, not for its pipes to close: a descendant may hold them open.
   const closed = new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
   let stuck = false, ceiling;
@@ -248,6 +274,7 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   try { dead = lockTreeDead(gate); } catch {} // Force teardown if telemetry is unavailable.
   if (!dead) await stopGate(gate);
   if (!drained) await settle(2000);
+  for (const stream of [child.stdout, child.stderr]) flushStream(stream, true);
   child.stdout.destroy(); child.stderr.destroy();
   for (const lock of locks) if (fs.existsSync(lock)) {
     const holder = readJson(lock);
@@ -552,49 +579,38 @@ export function startCollectorAlive({
   return spawnThread().then(() => controller);
 }
 
+function hasShipReport(root, issue, attempt) {
+  try {
+    const entry = registryEntry(root, issue, attempt);
+    return [
+      path.join(root, "reports", `${entry.issue}-phase-ship.json`),
+      path.join(entry.worktree, ".orchestrator", `${entry.issue}-phase-ship.json`),
+    ].some(file => fs.existsSync(file));
+  } catch {
+    return false;
+  }
+}
+
 export async function collectOnce(options, io = {}) {
   await collectRound(options, io);
   const { root, issue, attempt } = options;
-  const clean = cleanRounds(readLedger(root, issue, attempt));
-  // Independent of bot mode and the Greptile polling cache; only defer if this attempt itself has an open host run.
-  if (fs.existsSync(proposalFile(root, issue, attempt))) {
-    const entry = registryEntry(root, issue, attempt);
-    const pins = effectivePins(entry);
-    const ownHostOpen = Boolean(entry.pins?.file) && hostRunsInProgress(root).some(marker => {
-      try { return readJson(marker)?.pinsFile === entry.pins.file; } catch { return true; }
-    });
-    if (!ownHostOpen) {
+  // MONO-1101: auto-merge confirmed green Ship + green CI PRs directly from the host collector
+  // (no idle wait for orchestrator wakeup or watch-workers.mjs). Honors control.halt and autoMerge: false.
+  if (io.tryAutoMergeAttempt || hasShipReport(root, issue, attempt)) {
     try {
-      const file = path.join(root, "consumed", `${issue}-a${attempt}`, "collections", "remarks.json");
-      if (!fs.existsSync(file)) atomicJson(file, { reviewers: [] });
-      const previous = process.env.MONO_REVIEW_PROCESSES_FILE;
-      process.env.MONO_REVIEW_PROCESSES_FILE = file;
-      try {
-        await collectRemarksOnce(entry.pins, async () => {
-          if (!clean.length) throw new Error("PR remark check needs a clean round");
-          const repo = pins.shipRepo;
-          if (!repo || !pushesTo(originUrl(entry.worktree), repo)) throw new Error("PR origin differs from dispatch");
-          const prs = (io.json ?? ghJson)("pr", "list", "--repo", repo, "--head", pins.branch, "--state", "open",
-            "--json", "number,headRefOid,isCrossRepository").filter(pr => !pr.isCrossRepository);
-          const { request } = clean.at(-1).admission;
-          if (prs.length !== 1 || prs[0].headRefOid !== request.head) throw new Error("no unique open PR for the reviewed head");
-          if (needsGreptileDecision(pins)) {
-            validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
-            await observeGreptileComments(pins, entry.pins, prs[0].number, request.head, io.json ?? ghJson);
-          }
-          const { remarkContext } = await import("../ship-pr.mjs");
-          return remarkContext({ ...request, collect: false }, repo, prs[0].number);
-        }, io.runRemarkCheck, {
-          onStart: id => io.alive?.setRequest(id),
-          onFinish: () => io.alive?.setRequest(null),
-        });
-      } finally {
-        if (previous === undefined) delete process.env.MONO_REVIEW_PROCESSES_FILE;
-        else process.env.MONO_REVIEW_PROCESSES_FILE = previous;
+      const runAutoMerge = io.tryAutoMergeAttempt ?? (await import("./auto-merge.mjs")).tryAutoMergeAttempt;
+      const merged = await runAutoMerge(options, io.autoMergeIo);
+      if (merged?.action === "merged") {
+        log(options, `auto-merged PR on ${merged.merge?.slice(0, 8) ?? "head"}${merged.closed ? " (closed)" : merged.awaitingValidation ? " (awaiting main validation)" : ""}`);
+      } else if (merged?.action === "stopped") {
+        attention(options, "auto-merge", merged.reason);
       }
-    } catch (error) { attention(options, "remark-check", error.message); }
+    } catch (error) {
+      attention(options, "auto-merge", error.message);
     }
   }
+  const clean = cleanRounds(readLedger(root, issue, attempt));
+  // MONO-1101: remark-check third model pass dropped (single-pass code review handles findings; structured dispositions need no extra LLM).
   const observe = observationRequest(root, `${issue}-a${attempt}`);
   const requested = fs.lstatSync(observe, { throwIfNoEntry: false })?.isFile();
   if (!clean.length && !requested) return;
@@ -773,85 +789,87 @@ export function collectorStop(options, signal = "SIGTERM", { reclaimStale = true
   return { status: "stopping", pid: status.pid };
 }
 if (isMain(import.meta.url)) {
-  try {
-    const [command, ...rest] = process.argv.slice(2), args = commandFlags(rest, ["foreground"]);
-    allowedFlags(args, ["root", "issue", "attempt", ...(command === "decide" ? ["repo", "pr", "head", "decision", "reason"] : ["foreground"])]);
-    if (command === "--help" || args.help) console.log("Usage: collector.mjs start|stop|status --root DIR --issue KEY --attempt N\n       collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO --pr N --head SHA --decision call|skip --reason TEXT\nOrchestrator side, outside worker sandboxes. Attempt launch and resume start it; start here only restarts a stopped collector. It waits for the worker's round request reports/KEY-round-aN.json, admits it into consumed/KEY-aN/rounds/ (a new collectionId only after every earlier round has a result; the same collectionId never with another request) and records one result per round: done, refused or failed. Recovery uses receipt history and dead isolated process trees; unknown/live locks refuse. It exits when the attempt leaves the registry.");
-    else {
-      const options = { root: args.root, issue: args.issue, attempt: Number(args.attempt) };
-      if (command === "start" && args.foreground) {
-        registryEntry(options.root, options.issue, options.attempt);
-        let stopping = false;
-        process.on("SIGTERM", () => { stopping = true; }); process.on("SIGINT", () => { stopping = true; });
-        await withLock(lockPath(options), async () => {
-          const holder = readJson(lockPath(options));
-          if (!holder.procStart || holder.processGroup !== process.pid || typeof holder.lockId !== "string" || !holder.lockId)
-            throw new Error("collector isolated process incarnation unavailable");
+  (async () => {
+    try {
+      const [command, ...rest] = process.argv.slice(2), args = commandFlags(rest, ["foreground"]);
+      allowedFlags(args, ["root", "issue", "attempt", ...(command === "decide" ? ["repo", "pr", "head", "decision", "reason"] : ["foreground"])]);
+      if (command === "--help" || args.help) console.log("Usage: collector.mjs start|stop|status --root DIR --issue KEY --attempt N\n       collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO --pr N --head SHA --decision call|skip --reason TEXT\nOrchestrator side, outside worker sandboxes. Attempt launch and resume start it; start here only restarts a stopped collector. It waits for the worker's round request reports/KEY-round-aN.json, admits it into consumed/KEY-aN/rounds/ (a new collectionId only after every earlier round has a result; the same collectionId never with another request) and records one result per round: done, refused or failed. Recovery uses receipt history and dead isolated process trees; unknown/live locks refuse. It exits when the attempt leaves the registry.");
+      else {
+        const options = { root: args.root, issue: args.issue, attempt: Number(args.attempt) };
+        if (command === "start" && args.foreground) {
           registryEntry(options.root, options.issue, options.attempt);
-          if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan))
-            throw new Error("request not registry-correlated: attempt is being retired");
-          const envInterval = Number(process.env.MONO_COLLECTOR_ALIVE_MS);
-          const aliveIntervalMs = Number.isSafeInteger(envInterval) && envInterval >= 10 && envInterval <= COLLECTOR_ALIVE_INTERVAL_MS
-            ? envInterval : COLLECTOR_ALIVE_INTERVAL_MS;
-          const alive = await startCollectorAlive({
-            root: options.root,
-            issue: options.issue,
-            attempt: options.attempt,
-            pid: holder.pid,
-            procStart: holder.procStart,
-            lockId: holder.lockId,
-            packRoot: runtimePackRoot(),
-            intervalMs: aliveIntervalMs,
-            onRespawn: () => log(options, "collector-alive worker respawned"),
-          });
-          let lastBeatMs = 0;
-          const beat = (force = false) => {
-            const nowMs = Date.now();
-            if (!force && nowMs - lastBeatMs < COLLECTOR_HEARTBEAT_MS) return;
+          let stopping = false;
+          process.on("SIGTERM", () => { stopping = true; }); process.on("SIGINT", () => { stopping = true; });
+          await withLock(lockPath(options), async () => {
+            const holder = readJson(lockPath(options));
+            if (!holder.procStart || holder.processGroup !== process.pid || typeof holder.lockId !== "string" || !holder.lockId)
+              throw new Error("collector isolated process incarnation unavailable");
+            registryEntry(options.root, options.issue, options.attempt);
+            if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan))
+              throw new Error("request not registry-correlated: attempt is being retired");
+            const envInterval = Number(process.env.MONO_COLLECTOR_ALIVE_MS);
+            const aliveIntervalMs = Number.isSafeInteger(envInterval) && envInterval >= 10 && envInterval <= COLLECTOR_ALIVE_INTERVAL_MS
+              ? envInterval : COLLECTOR_ALIVE_INTERVAL_MS;
+            const alive = await startCollectorAlive({
+              root: options.root,
+              issue: options.issue,
+              attempt: options.attempt,
+              pid: holder.pid,
+              procStart: holder.procStart,
+              lockId: holder.lockId,
+              packRoot: runtimePackRoot(),
+              intervalMs: aliveIntervalMs,
+              onRespawn: () => log(options, "collector-alive worker respawned"),
+            });
+            let lastBeatMs = 0;
+            const beat = (force = false) => {
+              const nowMs = Date.now();
+              if (!force && nowMs - lastBeatMs < COLLECTOR_HEARTBEAT_MS) return;
+              try {
+                writeCollectorHeartbeat(options.root, options.issue, options.attempt, { pid: holder.pid, procStart: holder.procStart });
+                lastBeatMs = nowMs;
+              } catch (error) { attention(options, "heartbeat", error.message); }
+            };
+            let beatTimer = null;
             try {
-              writeCollectorHeartbeat(options.root, options.issue, options.attempt, { pid: holder.pid, procStart: holder.procStart });
-              lastBeatMs = nowMs;
-            } catch (error) { attention(options, "heartbeat", error.message); }
-          };
-          let beatTimer = null;
-          try {
-            // MONO-542: readiness is published under launch.lock, which retire holds from its scan to the entry removal:
-            // a collector is either seen and stopped by retire, or starts after it and finds no entry or a retire plan.
-            withLockSync(path.join(options.root, "launch.lock"), () => {
-              registryEntry(options.root, options.issue, options.attempt);
-              if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan)) throw new Error("request not registry-correlated: attempt is being retired");
-              // The host-owned copy of this identity is what retire trusts; the lock in reports/ is the worker mailbox.
-              atomicJson(path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collector.json"),
-                { remarkProtocol: 1, packRoot: runtimePackRoot(), lockId: holder.lockId, pid: holder.pid, procStart: holder.procStart, procStartEpoch: holder.procStartEpoch ?? null, processGroup: holder.processGroup });
-              writeCollectorHeartbeat(options.root, options.issue, options.attempt, { pid: holder.pid, procStart: holder.procStart });
-              lastBeatMs = Date.now();
-              atomicJson(lockPath(options), { ...holder, ready: true });
-            }, { tries: 10, delayMs: 50 });
-            beatTimer = setInterval(() => beat(true), COLLECTOR_HEARTBEAT_MS);
-            beatTimer.unref?.();
-            log(options, "started");
-            while (!stopping) {
-              beat();
-              try { await collectOnce(options, { alive }); }
-              catch (error) {
-                // A retired or replaced attempt ends this collector.
-                if (/request not registry-correlated|no such file.*workers\.json/.test(error.message)) break;
-                attention(options, "loop", error.message);
+              // MONO-542: readiness is published under launch.lock, which retire holds from its scan to the entry removal:
+              // a collector is either seen and stopped by retire, or starts after it and finds no entry or a retire plan.
+              withLockSync(path.join(options.root, "launch.lock"), () => {
+                registryEntry(options.root, options.issue, options.attempt);
+                if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan)) throw new Error("request not registry-correlated: attempt is being retired");
+                // The host-owned copy of this identity is what retire trusts; the lock in reports/ is the worker mailbox.
+                atomicJson(path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collector.json"),
+                  { remarkProtocol: 1, packRoot: runtimePackRoot(), lockId: holder.lockId, pid: holder.pid, procStart: holder.procStart, procStartEpoch: holder.procStartEpoch ?? null, processGroup: holder.processGroup });
+                writeCollectorHeartbeat(options.root, options.issue, options.attempt, { pid: holder.pid, procStart: holder.procStart });
+                lastBeatMs = Date.now();
+                atomicJson(lockPath(options), { ...holder, ready: true });
+              }, { tries: 10, delayMs: 50 });
+              beatTimer = setInterval(() => beat(true), COLLECTOR_HEARTBEAT_MS);
+              beatTimer.unref?.();
+              log(options, "started");
+              while (!stopping) {
+                beat();
+                try { await collectOnce(options, { alive }); }
+                catch (error) {
+                  // A retired or replaced attempt ends this collector.
+                  if (/request not registry-correlated|no such file.*workers\.json/.test(error.message)) break;
+                  attention(options, "loop", error.message);
+                }
+                if (!stopping) await new Promise(resolve => setTimeout(resolve, 1000));
               }
-              if (!stopping) await new Promise(resolve => setTimeout(resolve, 1000));
+            } finally {
+              if (beatTimer) clearInterval(beatTimer);
+              await alive.stop();
             }
-          } finally {
-            if (beatTimer) clearInterval(beatTimer);
-            await alive.stop();
-          }
-          log(options, "stopped");
-        });
-      } else if (command === "start") console.log(JSON.stringify(await collectorStart(options)));
-      else if (command === "stop") console.log(JSON.stringify(collectorStop(options)));
-      else if (command === "status") console.log(JSON.stringify(collectorStatus(options)));
-      else if (command === "decide") console.log(JSON.stringify(await decideGreptile({ ...options, repo: args.repo, number: Number(args.pr),
-        head: args.head, decision: args.decision, reason: args.reason })));
-      else throw new Error(`unknown command ${command}`);
-    }
-  } catch (error) { console.error(`collector: ${error.message}`); process.exitCode = 1; }
+            log(options, "stopped");
+          });
+        } else if (command === "start") console.log(JSON.stringify(await collectorStart(options)));
+        else if (command === "stop") console.log(JSON.stringify(collectorStop(options)));
+        else if (command === "status") console.log(JSON.stringify(collectorStatus(options)));
+        else if (command === "decide") console.log(JSON.stringify(await decideGreptile({ ...options, repo: args.repo, number: Number(args.pr),
+          head: args.head, decision: args.decision, reason: args.reason })));
+        else throw new Error(`unknown command ${command}`);
+      }
+    } catch (error) { console.error(`collector: ${error.message}`); process.exitCode = 1; }
+  })();
 }

@@ -247,35 +247,15 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     ];
     atomicJson(proposal, proposed);
     const common = ['--head', fixed, '--state-file', stateFile];
-    const check = promisify(execFile)(command, argsFor(['check', '--pins', pinsFile, '--worktree', repo,
-      '--base', base, '--remarks', proposal, ...common]), { ...worker, timeout: 60000 }).catch(error => error);
-    const collect = spawnSync(process.execPath, ['--input-type=module', '-e',
-      "import { collectOnce } from './scripts/orchestrator/collector.mjs'; import fs from 'node:fs';" +
-      "while (!fs.existsSync(" + JSON.stringify(path.join(root, 'reports', issue + '-remarks-a1.json')) + ")) await new Promise(r=>setTimeout(r,20));" +
-      "await collectOnce(" + JSON.stringify({ root, issue, attempt: 1 }) + ");"], { env, cwd: fixturePack(), timeout: 55000, encoding: 'utf8' });
-    assert.equal(collect.status, 0, collect.stderr);
-    const answer = await check;
-    assert.ok(!(answer instanceof Error), answer.stdout || answer.stderr || answer.message);
+    const check = invoke(['check', '--pins', pinsFile, '--worktree', repo,
+      '--base', base, '--remarks', proposal, ...common]);
+    assert.equal(check.status, 0, check.stderr + check.stdout);
+    const checkOut = JSON.parse(check.stdout);
+    assert.deepEqual(checkOut.needsFix, []);
+    const recordedCheck = JSON.parse(fs.readFileSync(checkOut.file, 'utf8'));
+    assert.equal(recordedCheck.engine, 'direct');
     const readyArgs = ['ready', ...pr, '--preflight', requestFile, ...common];
     if (!host && risk === 'standard') {
-      const { channel } = await import('./remark-check.mjs');
-      const { file } = channel(binding);
-      assert.ok(fs.statSync(file).isFile());
-      if (live) denyProtected([file, path.join(path.dirname(file), 'denied')]);
-      const saved = fs.readFileSync(file);
-      fs.unlinkSync(file);
-      assert.match(invoke(readyArgs).stdout, /missing or stale receipt/);
-      const changedReceipt = JSON.parse(saved);
-      changedReceipt.receipt.checker = 'different';
-      atomicJson(file, changedReceipt);
-      assert.match(invoke(readyArgs).stdout, /damaged/);
-      fs.writeFileSync(file, saved);
-      const token = JSON.parse(answer.stdout).file, original = JSON.parse(fs.readFileSync(token));
-      atomicJson(token, { ...original, verdicts: [] });
-      assert.match(invoke(readyArgs).stdout, /worker verdict/);
-      atomicJson(token, { ...original, token: 'stale' });
-      assert.match(invoke(readyArgs).stdout, /missing or stale receipt/);
-      atomicJson(token, original);
       atomicJson(requestFile, { ...fixRequest, head: first });
       assert.match(invoke(readyArgs).stdout, /for this head/);
       atomicJson(requestFile, fixRequest);

@@ -1,0 +1,822 @@
+#!/usr/bin/env node
+// MONO-1101: automatic merge right after APPROVE / confirmed green Ship + green CI.
+// Runs on the host inside collector.mjs (eliminating idle waits for orchestrator pickup
+// and watch-workers.mjs) and as a direct CLI for any approved GitHub PR.
+// Zero new gates, generous timeouts, respects control.halt, exact approved head, QA,
+// unresolved review threads, and all hard lines. Never enables GitHub native --auto.
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import { execFileSync } from 'node:child_process';
+import { REVIEW_PRODUCER, atomicJson, digest, isMain, readJson, shipBotChecks, stateRoot } from '../runtime.mjs';
+import { CONFIG_FILE, deliveryConfig, readBaseConfig, readGateConfig } from '../settings.mjs';
+import {
+  ShipPending,
+  evaluateShip,
+  isBotCheck,
+  latestChecksForHead,
+  readShipSnapshot,
+  requiredShipChecks,
+  shipPolicyAtBase,
+  verifyPreflight,
+} from '../gate.mjs';
+import { protectedInput, workerGrants } from '../decision-storage.mjs';
+import { qaDeliveryState, testerMode } from '../qa-gate.mjs';
+import { recordGreenShip } from '../late-pr-remarks.mjs';
+import { gh, ghJson } from '../pr-publications.mjs';
+import { requestFromAttempt, runDeploy } from '../deploy.mjs';
+import { shipBinding } from '../ship-certificate.mjs';
+import { allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
+
+const SHA40 = /^[a-f0-9]{40}$/;
+export const AUTO_MERGE_POLL_CI_MS = 15_000;
+export const AUTO_MERGE_POLL_QUEUE_MS = 15_000;
+export const AUTO_MERGE_POLL_QA_MS = 30_000;
+export const AUTO_MERGE_DEFAULT_WAIT_SEC = 3600;
+
+function isControlHalted(root) {
+  if (!root) return false;
+  try {
+    return readJson(path.join(root, 'control.json'))?.halt === true;
+  } catch {
+    return false;
+  }
+}
+
+export function autoMergeStateFile(root, issue, attempt) {
+  return path.join(root, 'consumed', `${issue}-a${attempt}`, 'auto-merge.json');
+}
+
+function readAutoMergeState(file) {
+  try {
+    return readJson(file);
+  } catch {
+    return null;
+  }
+}
+
+function appendAutoMergeLedger(root, payload, nowMs) {
+  const ledgerFile = path.join(root, 'ledger.md');
+  fs.mkdirSync(root, { recursive: true });
+  const fd = fs.openSync(ledgerFile, 'a', 0o600);
+  try {
+    fs.writeSync(fd, `- ${new Date(nowMs).toISOString()} AUTO-MERGED ${JSON.stringify(payload)}\n`);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function canAutoCloseRun(root, head) {
+  try {
+    const run = readJson(path.join(root, 'landing/deploy', `${head}.json`));
+    return Boolean(
+      run &&
+      !run.closedAt &&
+      SHA40.test(run.merge ?? '') &&
+      !run.release &&
+      Array.isArray(run.targets) &&
+      run.targets.every(target => target?.recipe?.kind === 'pack' || target?.recipe?.kind === 'none'),
+    );
+  } catch {
+    return false;
+  }
+}
+
+const ACCEPTED_REVIEW_OUTCOMES = ['clean', 'clean-with-successors'];
+
+function readProtectedJson(file, label, { root = null, grants = null } = {}) {
+  const shipGrants = [
+    ...(Array.isArray(grants) ? grants : []),
+    ...(root ? workerGrants(root) : []),
+  ];
+  return readJson(shipGrants.length ? protectedInput(file, label, shipGrants) : file);
+}
+
+// Validate Mono's own gate-review-v3 passing receipt (either { receipt, checksum } envelope or bare receipt)
+// for the exact current head SHA. A passing receipt for an older head never approves a newer head.
+export function validateMonoReceipt(raw, head) {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, approvedHead: null, reason: 'Mono review receipt missing or invalid' };
+  }
+  const hasEnvelope = Object.hasOwn(raw, 'receipt');
+  const receipt = hasEnvelope ? raw.receipt : raw;
+  if (hasEnvelope && typeof raw.checksum === 'string') {
+    if (digest(receipt) !== raw.checksum) {
+      return { ok: false, approvedHead: null, reason: 'Mono review receipt checksum mismatch' };
+    }
+  }
+  if (receipt?.producer !== REVIEW_PRODUCER || !receipt.review) {
+    return { ok: false, approvedHead: null, reason: 'missing Mono review receipt or old receipt format' };
+  }
+  if (!SHA40.test(receipt.head ?? '') || receipt.head !== head) {
+    return {
+      ok: false,
+      approvedHead: null,
+      reason: `Mono review receipt is stale: approved head ${receipt.head ?? 'unknown'} does not match current head ${head}`,
+    };
+  }
+  if (!ACCEPTED_REVIEW_OUTCOMES.includes(receipt.review.outcome)) {
+    return {
+      ok: false,
+      approvedHead: null,
+      reason: `Mono review receipt did not pass on ${head}: outcome=${receipt.review.outcome ?? 'unknown'}`,
+    };
+  }
+  if (receipt.consistency?.passed !== true || (receipt.consistency.error ?? null) !== null) {
+    return {
+      ok: false,
+      approvedHead: null,
+      reason: `Mono review receipt consistency failed: ${receipt.consistency?.error ?? 'no record'}`,
+    };
+  }
+  if (
+    receipt.verification &&
+    receipt.verification.exitCode !== undefined &&
+    receipt.verification.exitCode !== null &&
+    receipt.verification.exitCode !== 0
+  ) {
+    return {
+      ok: false,
+      approvedHead: null,
+      reason: `Mono review receipt verification failed on ${head} (exitCode=${receipt.verification.exitCode})`,
+    };
+  }
+  return { ok: true, approvedHead: receipt.head, source: 'mono-receipt', reason: null };
+}
+
+// Resolve the approved head SHA for auto-merge:
+// - Any GitHub CHANGES_REQUESTED from anyone ALWAYS blocks.
+// - Primary Mono evidence: passing Mono review receipt (preflight proof, explicit receipt/receiptFile,
+//   or evidenceRoot/<head>.json) or explicit head-bound Mono judgment.
+// - Extra/standalone evidence: GitHub APPROVED review matching exact head (commit_id === head),
+//   not required when Mono's own review receipt or judgment passes for the exact head.
+// - Stale evidence (receipt, judgment, or GitHub APPROVED for older head A) never approves newer head B.
+export async function approvedReviewHead(snapshot, head, approval = {}, io = {}) {
+  if (!Array.isArray(snapshot?.reviews)) {
+    return { ok: false, approvedHead: null, source: null, reason: 'PR review evidence unavailable' };
+  }
+  const decisions = new Map();
+  for (const review of [...snapshot.reviews].sort((a, b) =>
+    (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
+    const login = review.user?.login;
+    if (!login) continue;
+    decisions.set(login, {
+      state: review.state,
+      commitId: review.commit_id ?? review.commit?.oid ?? null,
+    });
+  }
+  for (const [reviewer, decision] of decisions) {
+    if (decision.state === 'CHANGES_REQUESTED') {
+      return { ok: false, approvedHead: null, source: null, reason: `outstanding changes requested by ${reviewer}` };
+    }
+  }
+
+  const {
+    preflight = null,
+    preflightFile = null,
+    receipt = null,
+    receiptFile = null,
+    evidenceRoot = null,
+    judgment = null,
+    judgmentFile = null,
+    root = null,
+    grants = null,
+  } = approval;
+
+  // 1. Mono preflight request (same gate verification path used to accept a round).
+  let preflightReq = preflight;
+  if (!preflightReq && typeof preflightFile === 'string' && preflightFile.trim()) {
+    try {
+      preflightReq = readJson(preflightFile);
+    } catch (error) {
+      return { ok: false, approvedHead: null, source: null, reason: `Mono preflight request unreadable: ${error.message}` };
+    }
+  }
+  if (preflightReq && typeof preflightReq === 'object') {
+    if (preflightReq.head !== head) {
+      return {
+        ok: false,
+        approvedHead: null,
+        source: null,
+        reason: `Mono preflight request is stale: head ${preflightReq.head ?? 'unknown'} does not match current head ${head}`,
+      };
+    }
+    try {
+      const proof = await (io.verifyPreflight ?? verifyPreflight)({ ...preflightReq, collect: false }, snapshot);
+      const provedHead = proof?.receipt?.head ?? preflightReq.head;
+      if (!SHA40.test(provedHead ?? '') || provedHead !== head) {
+        return {
+          ok: false,
+          approvedHead: null,
+          source: null,
+          reason: `Mono review receipt is stale: approved head ${provedHead ?? 'unknown'} does not match current head ${head}`,
+        };
+      }
+      return { ok: true, approvedHead: provedHead, source: 'mono-preflight', reason: null };
+    } catch (error) {
+      return { ok: false, approvedHead: null, source: null, reason: `Mono review receipt not accepted: ${error.message}` };
+    }
+  }
+
+  // 2. Direct Mono review receipt (object, explicit receiptFile, or evidenceRoot/<head>.json).
+  if (receipt && typeof receipt === 'object') {
+    return validateMonoReceipt(receipt, head);
+  }
+  if (typeof receiptFile === 'string' && receiptFile.trim()) {
+    let loaded;
+    try {
+      loaded = readProtectedJson(receiptFile, 'Mono review receipt', { root, grants });
+    } catch (error) {
+      return { ok: false, approvedHead: null, source: null, reason: `Mono review receipt unreadable: ${error.message}` };
+    }
+    return validateMonoReceipt(loaded, head);
+  }
+  if (typeof evidenceRoot === 'string' && evidenceRoot.trim()) {
+    const candidate = path.join(evidenceRoot, `${head}.json`);
+    if (fs.existsSync(candidate)) {
+      let loaded;
+      try {
+        loaded = readProtectedJson(candidate, 'Mono review receipt', { root, grants });
+      } catch (error) {
+        return { ok: false, approvedHead: null, source: null, reason: `Mono review receipt unreadable: ${error.message}` };
+      }
+      return validateMonoReceipt(loaded, head);
+    }
+    return {
+      ok: false,
+      approvedHead: null,
+      source: null,
+      reason: `no Mono review receipt for head ${head} in ${evidenceRoot}`,
+    };
+  }
+
+  // 3. Explicit Mono judgment (object or judgmentFile) bound to the exact current head.
+  const hasExplicitJudgment = Boolean((judgment && typeof judgment === 'object') || (typeof judgmentFile === 'string' && judgmentFile.trim()));
+  if (hasExplicitJudgment) {
+    let loaded;
+    try {
+      loaded = judgment && typeof judgment === 'object'
+        ? judgment
+        : readProtectedJson(judgmentFile, 'judgmentFile', { root, grants });
+    } catch (error) {
+      return { ok: false, approvedHead: null, source: null, reason: `judgment unreadable: ${error.message}` };
+    }
+    if (!SHA40.test(loaded?.head ?? '') || loaded.head !== head) {
+      return {
+        ok: false,
+        approvedHead: null,
+        source: null,
+        reason: `Mono judgment is stale: approved head ${loaded?.head ?? 'unknown'} does not match current head ${head}`,
+      };
+    }
+    return { ok: true, approvedHead: loaded.head, source: 'mono-judgment', reason: null };
+  }
+
+  // 4. Optional fallback: GitHub APPROVED review matching exact head (extra evidence when present).
+  const approvals = [...decisions.values()].filter(decision => decision.state === 'APPROVED');
+  if (!approvals.length) {
+    return {
+      ok: false,
+      approvedHead: null,
+      source: null,
+      reason: `no approving Mono review receipt, judgment, or GitHub review for head ${head}`,
+    };
+  }
+  const matching = approvals.find(decision => SHA40.test(decision.commitId ?? '') && decision.commitId === head);
+  if (!matching) {
+    const seen = [...new Set(approvals.map(decision => decision.commitId || 'unknown'))].join(', ');
+    return {
+      ok: false,
+      approvedHead: null,
+      source: null,
+      reason: `approval is stale: approved commit ${seen} does not match current head ${head}`,
+    };
+  }
+  return { ok: true, approvedHead: matching.commitId, source: 'github-review', reason: null };
+}
+
+function unresolvedReviewThread(snapshot) {
+  if (!Array.isArray(snapshot?.threads)) {
+    return { ok: false, reason: 'review thread evidence unavailable' };
+  }
+  const open = snapshot.threads.find(thread => thread?.isResolved !== true);
+  if (open) {
+    return { ok: false, reason: `unresolved review thread ${open.id ?? 'unknown'}` };
+  }
+  return { ok: true, reason: null };
+}
+
+function loadProductConfig({ config = null, configPath = null, worktree = null, head = null, baseRef = null }) {
+  if (config && typeof config === 'object') return config;
+  if (configPath) return readGateConfig(configPath);
+  if (worktree) {
+    const worktreeConfig = path.join(worktree, CONFIG_FILE);
+    if (fs.existsSync(worktreeConfig)) return readGateConfig(worktreeConfig);
+    if (baseRef && SHA40.test(head ?? '')) {
+      try {
+        const base = execFileSync('git', ['merge-base', head, baseRef], { cwd: worktree, encoding: 'utf8' }).trim();
+        if (SHA40.test(base)) return readBaseConfig(worktree, base, CONFIG_FILE, null);
+      } catch {}
+    }
+  }
+  return null;
+}
+
+// When QA is configured for the product (qa.beforeMerge !== false with a recipe, or an
+// explicit failed gate record on this head), require a passed QA result for the exact head.
+export function verifyQaForAutoMerge(
+  { config = null, configPath = null, worktree = null, head, baseRef = null, root = null, issue = null, shipCertificate = null },
+  io = {},
+) {
+  let productConfig;
+  try {
+    productConfig = loadProductConfig({ config, configPath, worktree, head, baseRef });
+  } catch (error) {
+    return { ok: false, blocked: true, state: 'failed', reason: `QA: unreadable product config: ${error.message}` };
+  }
+  if (!productConfig) return { ok: true, state: 'not-configured', reason: null };
+
+  const effectiveRoot = root ?? (() => { try { return stateRoot(productConfig); } catch { return null; } })();
+  if (effectiveRoot && issue) {
+    const gatePath = path.join(effectiveRoot, 'qa', issue, head, 'gate.json');
+    if (fs.existsSync(gatePath)) {
+      try {
+        const gate = readJson(gatePath);
+        if (gate?.head === head && gate.state === 'failed') {
+          return { ok: false, blocked: true, state: 'failed', reason: gate.reason || `QA failed on head ${head}` };
+        }
+      } catch (error) {
+        return { ok: false, blocked: true, state: 'failed', reason: `QA: unreadable gate.json: ${error.message}` };
+      }
+    }
+  }
+
+  let mode;
+  try {
+    mode = testerMode(productConfig, { root: effectiveRoot, issue, head });
+  } catch (error) {
+    return { ok: false, blocked: true, state: 'failed', reason: `QA: invalid config: ${error.message}` };
+  }
+  if (mode !== 'gate') return { ok: true, state: 'not-connected', reason: null };
+
+  if (!effectiveRoot || !issue) {
+    return {
+      ok: false,
+      blocked: true,
+      state: 'missing',
+      reason: `QA is configured for this product; passed QA result for exact head ${head} requires --root and --issue`,
+    };
+  }
+  const qa = (io.qaDeliveryState ?? qaDeliveryState)({
+    root: effectiveRoot,
+    config: productConfig,
+    issue,
+    head,
+    ...(shipCertificate ? { shipCertificate } : {}),
+  });
+  if (qa.state === 'passed' || qa.state === 'not-connected') {
+    return { ok: true, state: qa.state, reason: null };
+  }
+  if (qa.state === 'waiting') {
+    return { ok: false, waiting: true, state: 'waiting', reason: qa.reason || `QA waiting on head ${head}` };
+  }
+  return { ok: false, blocked: true, state: 'failed', reason: qa.reason || `QA failed on head ${head}` };
+}
+
+function resolveJudgment({ judgment = null, judgmentFile = null, head, root = null, grants = null }) {
+  if (judgment && typeof judgment === 'object') return judgment;
+  if (typeof judgmentFile === 'string' && judgmentFile.trim()) {
+    const shipGrants = [
+      ...(Array.isArray(grants) ? grants : []),
+      ...(root ? workerGrants(root) : []),
+    ];
+    return readJson(shipGrants.length ? protectedInput(judgmentFile, 'judgmentFile', shipGrants) : judgmentFile);
+  }
+  return { head };
+}
+
+function hasPendingChecksWithoutFailure(snapshot, head, policy = {}) {
+  if (!snapshot || snapshot.head !== head || snapshot.state !== 'OPEN') return false;
+  if (snapshot.mergeable === 'CONFLICTING' || ['DIRTY', 'BEHIND', 'DRAFT', 'HAS_HOOKS'].includes(snapshot.mergeStateStatus)) {
+    return false;
+  }
+  if (!unresolvedReviewThread(snapshot).ok) return false;
+  const decisions = new Map();
+  for (const review of [...(snapshot.reviews ?? [])].sort((a, b) =>
+    (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
+    if (review.user?.login) decisions.set(review.user.login, review.state);
+  }
+  for (const decision of decisions.values()) {
+    if (decision === 'CHANGES_REQUESTED') return false;
+  }
+  const onHead = latestChecksForHead(snapshot.checks ?? [], head);
+  const required = requiredShipChecks(snapshot, policy);
+  const checkName = check => check.name ?? check.context;
+  const isPassing = check => check.__typename === 'StatusContext'
+    ? check.state === 'SUCCESS'
+    : check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion);
+  const isPending = check => check.__typename === 'StatusContext'
+    ? ['PENDING', 'EXPECTED'].includes(check.state)
+    : ['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED'].includes(check.status);
+  const isOptional = check => isBotCheck(check, snapshot, policy) || (required.length > 0 && !required.includes(checkName(check)));
+
+  let pendingFound = onHead.length === 0 || snapshot.mergeable === 'UNKNOWN' || snapshot.mergeStateStatus === 'UNKNOWN';
+  for (const check of onHead) {
+    if (isOptional(check)) continue;
+    if (isPending(check)) { pendingFound = true; continue; }
+    if (!isPassing(check)) return false;
+  }
+  for (const name of required) {
+    const matches = onHead.filter(check => checkName(check) === name && !isBotCheck(check, snapshot, policy));
+    if (!matches.length || matches.some(isPending)) { pendingFound = true; continue; }
+    if (!matches.some(isPassing)) return false;
+  }
+  return pendingFound || snapshot.mergeStateStatus === 'BLOCKED';
+}
+
+function shipReportExists(root, entry) {
+  return [
+    path.join(root, 'reports', `${entry.issue}-phase-ship.json`),
+    path.join(entry.worktree, '.orchestrator', `${entry.issue}-phase-ship.json`),
+  ].some(file => fs.existsSync(file));
+}
+
+// Host-side automatic merge for a managed attempt (called by collector.mjs on every loop tick).
+// Fast no-op when Ship is not green, control.halt is true, or delivery.autoMerge is false.
+// Never uses GitHub native --auto: collector polls and re-checks halt, head, QA and threads right before merging.
+export async function tryAutoMergeAttempt(options, io = {}) {
+  const { root, issue, attempt } = options;
+  const now = io.now ?? Date.now;
+  const nowMs = now();
+  const pollCiMs = io.pollCiMs ?? AUTO_MERGE_POLL_CI_MS;
+  const pollQueueMs = io.pollQueueMs ?? AUTO_MERGE_POLL_QUEUE_MS;
+  const pollQaMs = io.pollQaMs ?? AUTO_MERGE_POLL_QA_MS;
+
+  if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
+
+  let entry;
+  try {
+    entry = registryEntry(root, issue, attempt);
+  } catch {
+    return { action: 'skip', reason: 'not-registered' };
+  }
+  if (!shipReportExists(root, entry)) return { action: 'skip', reason: 'no-ship-report' };
+
+  let confirmed;
+  try {
+    ({ report: confirmed } = confirmedShip(root, entry));
+  } catch {
+    return { action: 'skip', reason: 'not-green' };
+  }
+
+  let request;
+  try {
+    request = requestFromAttempt({
+      root,
+      issue,
+      attempt,
+      config: options.config,
+      repo: options.repo,
+    });
+  } catch (error) {
+    return { action: 'skip', reason: `deploy-context-unavailable: ${error.message}` };
+  }
+
+  let config;
+  try {
+    config = readGateConfig(request.config);
+  } catch (error) {
+    return { action: 'skip', reason: `config-unreadable: ${error.message}` };
+  }
+  if (deliveryConfig(config).autoMerge === false) {
+    return { action: 'skip', reason: 'disabled' };
+  }
+
+  const stateFile = autoMergeStateFile(root, issue, attempt);
+  const previous = readAutoMergeState(stateFile);
+  if (previous?.head === request.head) {
+    if (['closed', 'merged-awaiting-deploy', 'stopped'].includes(previous.status)) {
+      return { action: 'skip', reason: previous.status, state: previous };
+    }
+    if (
+      ['waiting-ci', 'waiting-qa', 'waiting-queue', 'awaiting-validation'].includes(previous.status) &&
+      Number.isFinite(previous.nextAt) &&
+      nowMs < previous.nextAt
+    ) {
+      return { action: 'wait', reason: previous.status, nextAt: previous.nextAt };
+    }
+  }
+
+  // Record green Ship publication directly on the host so merge never waits for watch-workers.mjs.
+  const grants = entry.pins ? effectivePins(entry).workerWritableRoots : undefined;
+  try {
+    (io.recordGreenShip ?? recordGreenShip)({ root, worktree: entry.worktree, grants }, confirmed);
+  } catch (error) {
+    return { action: 'skip', reason: `green-ship-record-failed: ${error.message}` };
+  }
+
+  // Re-check control.halt right before invoking deploy merge.
+  if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
+
+  const binding = shipBinding(
+    { issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo },
+    request.repo,
+  );
+  const deployFn = io.runDeploy ?? runDeploy;
+  const saveState = next => {
+    atomicJson(stateFile, {
+      issue,
+      attempt,
+      repo: request.repo,
+      pr: binding.pr,
+      head: request.head,
+      updatedAt: new Date(nowMs).toISOString(),
+      ...next,
+    });
+  };
+
+  try {
+    const mergeRequest = { ...request, waitLanding: false, afk: true };
+    const merged = await deployFn('merge', mergeRequest, io.clock);
+    if (merged?.state === 'merged' || merged?.state === 'waiting-validation') {
+      const alreadyLogged = previous?.head === request.head && SHA40.test(previous?.merge ?? '');
+      if (!alreadyLogged) {
+        appendAutoMergeLedger(root, {
+          repo: request.repo,
+          issue,
+          attempt,
+          pr: binding.pr,
+          head: request.head,
+          mergeSha: merged.merge,
+        }, nowMs);
+      }
+      if (merged.closed === true) {
+        saveState({ status: 'closed', merge: merged.merge, outcome: merged.outcome ?? null });
+        return { action: 'merged', closed: true, merge: merged.merge, outcome: merged.outcome ?? null };
+      }
+      const autoCloseable = io.canAutoCloseRun ? io.canAutoCloseRun(root, request.head, merged) : canAutoCloseRun(root, request.head);
+      if (merged.state === 'merged' && autoCloseable) {
+        const closed = await deployFn('outcome', request, io.clock);
+        saveState({ status: 'closed', merge: merged.merge, outcome: closed?.outcome ?? null });
+        return { action: 'merged', closed: true, merge: merged.merge, outcome: closed?.outcome ?? null };
+      }
+      if (merged.state === 'waiting-validation' && autoCloseable) {
+        saveState({ status: 'awaiting-validation', merge: merged.merge, nextAt: nowMs + pollCiMs });
+        return { action: 'merged', closed: false, awaitingValidation: true, merge: merged.merge };
+      }
+      saveState({ status: 'merged-awaiting-deploy', merge: merged.merge, targets: merged.targets ?? [] });
+      return { action: 'merged', closed: false, merge: merged.merge, targets: merged.targets ?? [] };
+    }
+    if (merged?.state === 'blocked' && merged.qa === 'waiting') {
+      saveState({ status: 'waiting-qa', reason: merged.reason ?? 'waiting QA', nextAt: nowMs + pollQaMs });
+      return { action: 'wait', reason: 'waiting-qa', detail: merged.reason };
+    }
+    if (merged?.state === 'waiting-remarks') {
+      saveState({ status: 'waiting-queue', reason: merged.reason ?? 'waiting remarks read', nextAt: nowMs + pollQueueMs });
+      return { action: 'wait', reason: 'waiting-remarks', detail: merged.reason };
+    }
+    const reason = merged?.reason ?? `merge returned ${merged?.state ?? 'unknown'}`;
+    saveState({ status: 'stopped', reason });
+    return { action: 'stopped', reason };
+  } catch (error) {
+    const message = String(error?.message ?? error);
+    if (/control\.halt is true/i.test(message)) {
+      return { action: 'skip', reason: 'halted' };
+    }
+    if (/another deploy run is open|operation locked|waiting-remarks|final PR remarks read failed/i.test(message)) {
+      saveState({ status: 'waiting-queue', reason: message, nextAt: nowMs + pollQueueMs });
+      return { action: 'wait', reason: 'waiting-queue', detail: message };
+    }
+    if (/checks unfinished or red|merge state is not clean/i.test(message)) {
+      const botChecks = shipBotChecks(config);
+      try {
+        const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
+        if (hasPendingChecksWithoutFailure(snapshot, request.head, { botChecks })) {
+          saveState({ status: 'waiting-ci', reason: message, nextAt: nowMs + pollCiMs });
+          return { action: 'wait', reason: 'waiting-ci', detail: message };
+        }
+      } catch {
+        // Transient GitHub API error while classifying pending vs red: retry on the CI poll cadence.
+        saveState({ status: 'waiting-ci', reason: message, nextAt: nowMs + pollCiMs });
+        return { action: 'wait', reason: 'waiting-ci', detail: message };
+      }
+    }
+    saveState({ status: 'stopped', reason: message });
+    return { action: 'stopped', reason: message };
+  }
+}
+
+// Direct auto-merge for an approved + green GitHub PR (standalone, Workbench, or `ship-pr.mjs ready --auto-merge`).
+// Never uses GitHub native --auto; always requires:
+//  - control.halt !== true (re-checked right before merge)
+//  - passing Mono review receipt or explicit judgment for the exact head (or optional GitHub APPROVED for exact head),
+//    with zero GitHub CHANGES_REQUESTED; that approved SHA is passed as --match-head-commit
+//  - zero unresolved review threads + real non-null judgment passed to evaluateShip
+//  - passed QA result for the exact head when QA is configured for the product
+export async function autoMergePr(
+  {
+    repo,
+    pr,
+    head,
+    root = null,
+    issue = null,
+    worktree = null,
+    baseRef = null,
+    config = null,
+    configPath = null,
+    preflight = null,
+    preflightFile = null,
+    receipt = null,
+    receiptFile = null,
+    evidenceRoot = null,
+    judgment = null,
+    judgmentFile = null,
+    grants = null,
+    shipCertificate = null,
+    policy = {},
+    wait = false,
+    waitSec = AUTO_MERGE_DEFAULT_WAIT_SEC,
+    pollMs = AUTO_MERGE_POLL_CI_MS,
+  },
+  io = {},
+) {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '') || !Number.isInteger(pr) || pr <= 0 || !SHA40.test(head ?? '')) {
+    throw new Error('auto-merge pr requires valid --repo OWNER/REPO, --pr N and 40-char --head SHA');
+  }
+  const now = io.now ?? Date.now;
+  const sleep = io.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const trusted = worktree && baseRef ? shipPolicyAtBase(worktree, head, baseRef) : {};
+  const effectivePolicy = { ...trusted, ...policy };
+  if (trusted.effectiveGreptileMode) effectivePolicy.shipBotMode = trusted.effectiveGreptileMode;
+  const readSnapshot = io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks: effectivePolicy.botChecks }));
+  const execGh = io.gh ?? gh;
+  const execGhJson = io.ghJson ?? ghJson;
+  const approvalContext = { preflight, preflightFile, receipt, receiptFile, evidenceRoot, judgment, judgmentFile, root, grants };
+
+  const startedMs = now();
+  const deadlineMs = startedMs + Math.max(1, Number(waitSec) || AUTO_MERGE_DEFAULT_WAIT_SEC) * 1000;
+
+  while (true) {
+    if (isControlHalted(root)) {
+      return { merged: false, halted: true, head, reason: 'control.halt is true; auto-merge skipped' };
+    }
+    let snapshot;
+    try {
+      snapshot = await readSnapshot(repo, pr);
+    } catch (error) {
+      if (wait && now() < deadlineMs) {
+        await sleep(Math.min(pollMs, Math.max(0, deadlineMs - now())));
+        continue;
+      }
+      throw error;
+    }
+    if (snapshot.state === 'MERGED') {
+      return { merged: true, alreadyMerged: true, head: snapshot.head };
+    }
+    if (snapshot.state !== 'OPEN') {
+      return { merged: false, blocked: true, head: snapshot.head, reason: `PR #${pr} is ${snapshot.state}` };
+    }
+    if (snapshot.head !== head) {
+      return { merged: false, blocked: true, head: snapshot.head, reason: `PR head moved: expected ${head}, found ${snapshot.head}` };
+    }
+
+    // 1. Require Mono passing review receipt or judgment for exact head (optional GitHub APPROVED counts too; CHANGES_REQUESTED always blocks).
+    const approval = await approvedReviewHead(snapshot, head, approvalContext, io);
+    if (!approval.ok) {
+      return { merged: false, blocked: true, head, reason: approval.reason };
+    }
+
+    // 2. Require zero unresolved review threads on the head (empty array is OK).
+    const threadsCheck = unresolvedReviewThread(snapshot);
+    if (!threadsCheck.ok) {
+      return { merged: false, blocked: true, head, reason: threadsCheck.reason };
+    }
+
+    // 3. Always read and pass a real judgment (never null) into evaluateShip.
+    let resolvedJudgment;
+    try {
+      resolvedJudgment = resolveJudgment({ judgment, judgmentFile, head: approval.approvedHead, root, grants });
+    } catch (error) {
+      return { merged: false, blocked: true, head, reason: `judgment unreadable: ${error.message}` };
+    }
+
+    let pendingReason = null;
+    try {
+      evaluateShip(snapshot, resolvedJudgment, effectivePolicy);
+    } catch (error) {
+      if (error instanceof ShipPending) {
+        pendingReason = error.message;
+      } else if (hasPendingChecksWithoutFailure(snapshot, head, effectivePolicy)) {
+        pendingReason = error.message;
+      } else {
+        return { merged: false, blocked: true, head, reason: error.message };
+      }
+    }
+
+    // 4. Require passed QA for the exact head whenever QA is configured for the product.
+    const qaCheck = verifyQaForAutoMerge(
+      { config, configPath, worktree, head: approval.approvedHead, baseRef, root, issue, shipCertificate },
+      io,
+    );
+    if (!qaCheck.ok) {
+      if (qaCheck.waiting) {
+        pendingReason ??= qaCheck.reason;
+      } else {
+        return { merged: false, blocked: true, qa: qaCheck.state, head, reason: qaCheck.reason };
+      }
+    }
+
+    if (!pendingReason) {
+      // Re-check control.halt, approved head, threads, and QA right before calling gh pr merge.
+      if (isControlHalted(root)) {
+        return { merged: false, halted: true, head, reason: 'control.halt is true; auto-merge skipped' };
+      }
+      const finalApproval = await approvedReviewHead(snapshot, head, approvalContext, io);
+      if (!finalApproval.ok || snapshot.head !== finalApproval.approvedHead) {
+        return { merged: false, blocked: true, head, reason: finalApproval.reason ?? `approved head ${finalApproval.approvedHead} !== ${snapshot.head}` };
+      }
+      const finalQa = verifyQaForAutoMerge(
+        { config, configPath, worktree, head: finalApproval.approvedHead, baseRef, root, issue, shipCertificate },
+        io,
+      );
+      if (!finalQa.ok) {
+        return { merged: false, blocked: !finalQa.waiting, pending: Boolean(finalQa.waiting), qa: finalQa.state, head, reason: finalQa.reason };
+      }
+      const finalThreads = unresolvedReviewThread(snapshot);
+      if (!finalThreads.ok) {
+        return { merged: false, blocked: true, head, reason: finalThreads.reason };
+      }
+      execGh('pr', 'merge', String(pr), '--repo', repo, '--squash', '--match-head-commit', finalApproval.approvedHead);
+      let mergeCommitSha = null;
+      try {
+        mergeCommitSha = execGhJson('api', `repos/${repo}/pulls/${pr}`)?.merge_commit_sha ?? null;
+      } catch {}
+      return { merged: true, head: finalApproval.approvedHead, approvalSource: finalApproval.source, ...(mergeCommitSha ? { mergeCommitSha } : {}) };
+    }
+
+    // Never enable GitHub native --auto: caller/collector polls and re-checks control.halt, head, QA, and threads.
+    if (!wait || now() >= deadlineMs) {
+      return { merged: false, pending: true, head, reason: pendingReason };
+    }
+    await sleep(Math.min(pollMs, Math.max(0, deadlineMs - now())));
+  }
+}
+
+const USAGE = `Usage:
+  auto-merge.mjs attempt --root DIR --issue KEY --attempt N [--config FILE] [--repo OWNER/REPO]
+  auto-merge.mjs pr --repo OWNER/REPO --pr N --head SHA [--preflight FILE | --receipt FILE | --evidence-root DIR | --judgment FILE] [--root DIR] [--issue KEY] [--worktree DIR --base-ref REF] [--config FILE] [--wait] [--wait-sec N] [--poll-sec N]
+Automatically merges a PR approved by a passing Mono review receipt/judgment (or GitHub APPROVED) as soon as required checks, QA, and hard lines pass (never uses GitHub --auto).`;
+
+if (isMain(import.meta.url)) {
+  const [command, ...rest] = process.argv.slice(2);
+  (async () => {
+    if (!command || command === '--help' || rest.includes('--help')) {
+      console.log(USAGE);
+      return;
+    }
+    if (command === 'attempt') {
+      const args = commandFlags(rest, []);
+      allowedFlags(args, ['root', 'issue', 'attempt', 'config', 'repo']);
+      const result = await tryAutoMergeAttempt({
+        root: path.resolve(args.root),
+        issue: args.issue,
+        attempt: Number(args.attempt),
+        config: args.config ? path.resolve(args.config) : undefined,
+        repo: args.repo,
+      });
+      console.log(JSON.stringify(result));
+      return;
+    }
+    if (command === 'pr') {
+      const args = commandFlags(rest, ['wait']);
+      allowedFlags(args, ['repo', 'pr', 'head', 'root', 'issue', 'worktree', 'base-ref', 'config', 'preflight', 'receipt', 'evidence-root', 'judgment', 'wait', 'wait-sec', 'poll-sec']);
+      const result = await autoMergePr({
+        repo: args.repo,
+        pr: Number(args.pr),
+        head: args.head,
+        root: args.root ? path.resolve(args.root) : null,
+        issue: args.issue ?? null,
+        worktree: args.worktree ? path.resolve(args.worktree) : null,
+        baseRef: args['base-ref'] ?? null,
+        configPath: args.config ? path.resolve(args.config) : null,
+        preflightFile: args.preflight ? path.resolve(args.preflight) : null,
+        receiptFile: args.receipt ? path.resolve(args.receipt) : null,
+        evidenceRoot: args['evidence-root'] ? path.resolve(args['evidence-root']) : null,
+        judgmentFile: args.judgment ? path.resolve(args.judgment) : null,
+        wait: Boolean(args.wait),
+        waitSec: args['wait-sec'] ? Number(args['wait-sec']) : AUTO_MERGE_DEFAULT_WAIT_SEC,
+        pollMs: args['poll-sec'] ? Number(args['poll-sec']) * 1000 : AUTO_MERGE_POLL_CI_MS,
+      });
+      console.log(JSON.stringify(result));
+      if (result.blocked || result.halted) process.exitCode = 1;
+      return;
+    }
+    throw new Error(`unknown command: ${command}\n${USAGE}`);
+  })().catch(error => {
+    console.error(`auto-merge: ${error.message}`);
+    process.exitCode = 1;
+  });
+}

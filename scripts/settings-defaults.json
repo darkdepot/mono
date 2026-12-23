@@ -137,7 +137,8 @@
     "hostVerification": false,
     "hostVerificationDarwinUserTemp": false,
     "releaseVerification": false,
-    "ciVerification": null
+    "ciVerification": null,
+    "autoMerge": true
   },
   "waits": {
     "helperSec": 2100,

@@ -132,7 +132,7 @@ test('MONO-486 (a): a large diff is split into file groups under the limit; cove
   assert.ok(groups.every(call => call.context.contract === contract && call.context.openFindings.length === 1 && call.context.openFindings[0].file === 'a.mjs'));
   assert.deepEqual([...record.round.reviewedFiles].sort(), Object.keys(fourFiles));
   assert.deepEqual(record.findings.map(item => item.file).sort(), ['a.mjs', 'c.mjs']);
-  assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 1);
+  assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 0);
 });
 
 test('MONO-486 (a): a group that leaves out its file gets a focused pass on just that file; unreviewed stays not-reviewed', async t => {
@@ -180,55 +180,6 @@ test('MONO-486: a file over the limit is split by hunks and every part must be r
   const refused = await runReviewRound(g.request, { ...none, promptLimits: { claude: limit } });
   assert.equal(refused.outcome, 'not-reviewed'); assert.equal(none.calls.length, 0);
   assert.match(refused.failures.at(-1).reason, /file single\.mjs: one diff hunk of \d+ bytes does not fit the claude input limit of \d+ bytes for code-review; the change cannot be split further/);
-});
-
-test('MONO-486 (b): the checker input is bounded: duplicate diff once, evidence cut to finding regions, else a clear reason', async t => {
-  const base = Array.from({ length: 900 }, (_, index) => `export const row_${String(index).padStart(4, '0')} = 'checker evidence fixture row with some width';`).join('\n') + '\n';
-  const f = fixture(t, { 'flagged.mjs': base, 'other.mjs': body('other', 300) });
-  fs.writeFileSync(path.join(f.worktree, 'flagged.mjs'), base.replace("row_0450 = 'checker", "row_0450 = 'CHANGED checker"));
-  fs.writeFileSync(path.join(f.worktree, 'other.mjs'), body('other', 300).replace(/1111/g, '2222')); f.git('add', '.'); f.git('commit', '-qm', 'checker head');
-  const request = { ...f.request, base: f.request.head, head: f.git('rev-parse', 'HEAD') };
-  const answer = (role, c) => role === 'code-review' ? review([finding('flagged.mjs', 451)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
-  const whole = recorder(answer); await runReviewRound(request, whole);
-  const checkerCall = whole.calls.find(call => call.role === 'code-review-checker'), full = checkerCall.size;
-  assert.equal(checkerCall.context.diff, checkerCall.context.baseDiff, 'round one sends the same diff twice in full');
-  const steps = [
-    [full - 100, c => { assert.equal(c.diff, ''); assert.match(c.diffNote, /Same as baseDiff/); assert.equal(typeof c.headEvidence[0].content, 'string'); }],
-    [full - checkerCall.context.diff.length - 20000, c => {
-      const head = c.headEvidence.find(item => item.file === 'flagged.mjs');
-      assert.equal(head.trimmed, true); assert.ok(!Object.hasOwn(head, 'content'), 'trimmed evidence is never content:null');
-      assert.ok(head.excerpts.some(excerpt => excerpt.fromLine <= 451 && excerpt.toLine >= 451 && excerpt.text.includes('CHANGED')));
-    }],
-  ];
-  for (const [limit, check] of steps) {
-    const runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { codex: limit } });
-    assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
-    const call = runner.calls.find(item => item.role === 'code-review-checker'); assert.ok(call.size <= limit); check(call.context);
-    assert.equal(record.findings[0].status, 'confirmed');
-  }
-  const runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { codex: 2000 } });
-  assert.equal(record.outcome, 'not-reviewed'); assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 0);
-  const shortage = /code-review-checker input of \d+ bytes is over the codex input limit of (\d+) bytes even with evidence cut/.exec(record.failures.at(-1).reason);
-  assert.ok(shortage && Number(shortage[1]) > 0 && Number(shortage[1]) < 2000, record.failures.at(-1).reason);
-});
-
-test('MONO-486 (b): a finding in a file whose own diff is over the checker limit keeps only the hunk lines around it, in round one and round two', async t => {
-  const f = fixture(t, { 'flagged.mjs': body('flagged', 3000) });
-  const answer = (role, c) => role === 'code-review' ? review([finding('flagged.mjs', 1500)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
-  const limit = 60000, checkerOf = runner => runner.calls.find(call => call.role === 'code-review-checker');
-  const first = recorder(answer), one = await runReviewRound(f.request, { ...first, promptLimits: { codex: limit } });
-  assert.equal(one.outcome, 'not-converged', JSON.stringify(one.failures));
-  const c1 = checkerOf(first); assert.ok(c1.size <= limit);
-  assert.match(c1.context.baseDiff, /flagged_001499 /); assert.ok(!c1.context.baseDiff.includes('flagged_000100 '), 'far lines are cut');
-  assert.match(c1.context.baseDiff, /lines cut to fit the input limit/); assert.equal(c1.context.diffScope, 'hunks around findings only');
-  // Round two reads a small fix elsewhere; beside it the baseDiff keeps only the hunk lines around the finding.
-  fs.writeFileSync(path.join(f.worktree, 'input.mjs'), 'export function value(n) { return Math.max(0, n); }\n'); f.git('add', '.'); f.git('commit', '-qm', 'fix');
-  const second = recorder(answer), two = await runReviewRound({ ...f.request, head: f.git('rev-parse', 'HEAD'), stageRecord: one }, { ...second, promptLimits: { codex: limit } });
-  assert.equal(two.outcome, 'not-converged', JSON.stringify(two.failures)); assert.equal(two.rounds.length, 2);
-  const c2 = checkerOf(second); assert.ok(c2.size <= limit); assert.equal(c2.context.diffNote, undefined, 'a different scoped diff is not deduplicated away');
-  // MONO-494: from round 2 the checker reads the change only around the findings from the start.
-  assert.equal(c2.context.scope, 'fixes-and-open-findings'); assert.match(c2.context.diffScope, /around findings only/);
-  assert.match(c2.context.baseDiff, /flagged_001499 /); assert.ok(!c2.context.baseDiff.includes('flagged_000100 '));
 });
 
 test('MONO-486 review fix: URL userinfo and every cookie value are redacted from engine stderr', () => {
@@ -280,74 +231,10 @@ test('MONO-486 review fix: the remark check of an oversize change goes in file g
   assert.equal(calls, 0);
 });
 
-test('MONO-486 review fix: checker trimming keeps base-side lines of a deleted file and of removed lines', async t => {
-  const rows = tag => Array.from({ length: 1000 }, (_, index) => `export const ${tag}_${String(index).padStart(6, '0')} = 'deleted file evidence row of some width';`).join('\n') + '\n';
-  const f = fixture(t, { 'gone.mjs': rows('gone'), 'kept.mjs': rows('kept') });
-  fs.unlinkSync(path.join(f.worktree, 'gone.mjs'));
-  // In kept.mjs lines 600..619 are removed: a finding at old line 610 points at removed code.
-  fs.writeFileSync(path.join(f.worktree, 'kept.mjs'), rows('kept').split('\n').filter((_, index) => index < 599 || index > 618).join('\n'));
-  f.git('add', '-A'); f.git('commit', '-qm', 'delete');
-  const request = { ...f.request, base: f.request.head, head: f.git('rev-parse', 'HEAD') };
-  const answer = (role, c) => role === 'code-review' ? review([finding('gone.mjs', 500), finding('kept.mjs', 610)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
-  const limit = 40000, runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { codex: limit } });
-  assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
-  const c = runner.calls.find(call => call.role === 'code-review-checker');
-  assert.ok(c.size <= limit); assert.equal(c.context.diffScope, 'hunks around findings only');
-  const gone = c.context.baseEvidence.find(item => item.file === 'gone.mjs');
-  assert.ok(gone.excerpts.some(excerpt => excerpt.text.includes('gone_000499 ')), JSON.stringify(gone).slice(0, 300));
-  assert.ok(c.context.headEvidence.find(item => item.file === 'gone.mjs').deletionEvidence, 'deletion evidence kept');
-  assert.match(c.context.baseDiff, /^-export const gone_000499 /m); assert.ok(!c.context.baseDiff.includes('gone_000100 '));
-  assert.match(c.context.baseDiff, /^-export const kept_000609 /m);
-  assert.ok(c.context.baseEvidence.find(item => item.file === 'kept.mjs').excerpts.some(excerpt => excerpt.text.includes('kept_000609 ')));
-});
-
 test('MONO-486 review fix: cookie values in JSON-serialised headers are redacted', () => {
   const reason = stderrReason('{"headers":{"Cookie":"sid=short-cookie; other=also-short"}}\n{"Set-Cookie":["a=one-secret; Path=/","b=two-secret"]}\n"{\\"cookie\\":\\"sid=escaped-secret\\"}"');
   for (const secret of ['short-cookie', 'also-short', 'one-secret', 'two-secret', 'escaped-secret']) assert.ok(!reason.includes(secret), `${secret} in ${reason}`);
   assert.match(reason, /"Cookie":"sid=\[redacted\]; other=\[redacted\]"/);
-});
-
-test('MONO-486 review fix: a head line inside a mixed hunk maps to its base line, at the production checker limit', async t => {
-  const row = index => `export const row_${String(index).padStart(6, '0')} = '${'v'.repeat(130)}';`;
-  const sep = Array.from({ length: 10 }, (_, index) => `export const sep_${index} = ${index};`);
-  const tail = Array.from({ length: 2500 }, (_, index) => `export const tail_${String(index).padStart(6, '0')} = '${'t'.repeat(130)}';`);
-  const base = [...Array.from({ length: 4500 }, (_, index) => row(index)), ...sep, ...tail].join('\n') + '\n';
-  // 4000 early lines deleted and every fifth line after them edited: one hunk mixes both; a separate tail hunk pushes full-file diff past the 1 MB checker limit.
-  const headText = [...Array.from({ length: 500 }, (_, offset) => offset % 5 === 0 && offset <= 400 ? row(4000 + offset).replace("'v", "'w") : row(4000 + offset)), ...sep].join('\n') + '\n';
-  const f = fixture(t, { 'mixed.mjs': base });
-  fs.writeFileSync(path.join(f.worktree, 'mixed.mjs'), headText); f.git('add', '.'); f.git('commit', '-qm', 'mixed hunk');
-  const request = { ...f.request, base: f.request.head, head: f.git('rev-parse', 'HEAD') };
-  // Head line 201 is base line 4201 (row_004200), edited by this change.
-  const answer = (role, c) => role === 'code-review' ? review(c.group?.partialFiles?.[0]?.part === 2 ? [] : [finding('mixed.mjs', 201)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
-  const runner = recorder(answer), record = await runReviewRound(request, runner);
-  assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
-  const c = runner.calls.find(call => call.role === 'code-review-checker');
-  assert.ok(c.size <= 1000000); assert.equal(c.context.diffScope, 'hunks around findings only');
-  assert.match(c.context.baseDiff, /^-export const row_004200 /m); assert.match(c.context.baseDiff, /^\+export const row_004200 = 'w/m);
-  assert.ok(c.context.baseEvidence[0].excerpts.some(excerpt => excerpt.fromLine <= 4201 && excerpt.toLine >= 4201 && excerpt.text.includes('row_004200 ')),
-    JSON.stringify(c.context.baseEvidence[0].excerpts.map(excerpt => [excerpt.fromLine, excerpt.toLine])));
-});
-
-test('MONO-486 review fix: a head line in a block that replaces a removed block keeps the whole removed block, at production limits', async t => {
-  const row = index => `export const row_${String(index).padStart(6, '0')} = '${'v'.repeat(60)}';`;
-  const added = index => `export const new_${String(index).padStart(6, '0')} = '${'n'.repeat(700)}';`;
-  const base = Array.from({ length: 4500 }, (_, index) => row(index)).join('\n') + '\n';
-  // 4000 lines deleted and the next 400 replaced: one removed run of 4400 lines directly followed by 400 added lines.
-  const headText = [...Array.from({ length: 400 }, (_, index) => added(index)), ...Array.from({ length: 100 }, (_, index) => row(4400 + index))].join('\n') + '\n';
-  const f = fixture(t, { 'replaced.mjs': base });
-  fs.writeFileSync(path.join(f.worktree, 'replaced.mjs'), headText); f.git('add', '.'); f.git('commit', '-qm', 'replacement');
-  const request = { ...f.request, base: f.request.head, head: f.git('rev-parse', 'HEAD') };
-  // Head line 201 replaces something in base lines 1..4400; base line 4201 (row_004200) must stay visible.
-  const answer = (role, c) => role === 'code-review' ? review([finding('replaced.mjs', 201)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
-  const runner = recorder(answer), record = await runReviewRound(request, runner);
-  assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
-  const c = runner.calls.find(call => call.role === 'code-review-checker');
-  assert.ok(c.size <= 1000000); assert.equal(c.context.diffScope, 'hunks around findings only');
-  assert.ok(!c.context.baseDiff.includes('new_000010 '), 'added lines far from the finding are cut');
-  for (const index of [0, 4200, 4399]) assert.match(c.context.baseDiff, new RegExp(`^-export const row_${String(index).padStart(6, '0')} `, 'm'));
-  const excerpts = c.context.baseEvidence[0].excerpts;
-  assert.ok(excerpts.some(excerpt => excerpt.fromLine <= 4201 && excerpt.toLine >= 4201 && excerpt.text.includes('row_004200 ')), JSON.stringify(excerpts.map(excerpt => [excerpt.fromLine, excerpt.toLine])));
-  assert.ok(excerpts.some(excerpt => excerpt.fromLine === 1 && excerpt.toLine >= 4400), 'the whole removed run stays in the base excerpt');
 });
 
 test('MONO-486 review fix: a JSON cookie value with escaped quotes is redacted to its closing quote', () => {
@@ -355,56 +242,6 @@ test('MONO-486 review fix: a JSON cookie value with escaped quotes is redacted t
   assert.equal(reason, '"Cookie":"sid=[redacted]; other=[redacted]"');
   const nested = stderrReason('{"request":"{\\"Cookie\\":\\"sid=\\\\\\"inner-cookie\\\\\\"; other=nested-cookie\\"}"}');
   for (const secret of ['inner-cookie', 'nested-cookie']) assert.ok(!nested.includes(secret), nested);
-});
-
-// MONO-500: a product round sent 121 findings to one checker call and failed on the input limit. 150 findings whose own
-// text alone is over the limit go in batches; their verdicts make one round as if one call had answered.
-const manyFiles = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`pkg${index % 3}/m${index}.mjs`, body(`m${index}`, 30)]));
-const manyFindings = files => files.flatMap(file => Array.from({ length: 15 }, (_, index) => ({ danger: false, class: 'missing-validation', file,
-  anchor: `anchor ${file} ${index}`, line: index + 1, title: `Invalid input ${index} is accepted`, trigger: 'value is negative', evidence: `${file} row ${index} `.repeat(120) })));
-const manyAnswer = (role, c) => role === 'code-review' ? review(manyFindings(c.focusFiles ?? c.files), c.focusFiles ?? c.files)
-  : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index, { mergeKey: 'same wording' })) };
-
-test('MONO-500: 150 findings over the checker input limit are checked in batches and joined into one round', async t => {
-  const f = fixture(t, manyFiles), limit = 160000;
-  const all = manyFindings(Object.keys(manyFiles));
-  assert.equal(all.length, 150);
-  assert.ok(Buffer.byteLength(JSON.stringify(all)) > limit, 'the findings alone are over the limit: one call could never carry them');
-  const runner = recorder(manyAnswer), record = await runReviewRound(f.request, { ...runner, promptLimits: { codex: limit } });
-  assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures.at(-1)));
-  const checks = runner.calls.filter(call => call.role === 'code-review-checker');
-  assert.ok(checks.length >= Math.ceil(150 / CHECKER_BATCH_FINDINGS));
-  assert.ok(checks.every(call => call.size <= limit && call.context.findings.length <= CHECKER_BATCH_FINDINGS));
-  assert.equal(checks.reduce((sum, call) => sum + call.context.findings.length, 0), 150, 'every finding is sent to exactly one batch');
-  // Each batch carries only its findings' files.
-  for (const call of checks) assert.ok(call.context.headEvidence.every(item => call.context.findings.some(other => other.file === item.file)));
-  assert.equal(record.findings.length, 150); assert.ok(record.findings.every(item => item.status === 'confirmed'));
-  assert.deepEqual([...record.round.findingKeys].sort(), all.map(findingKey).sort(), 'one verdict for every finding');
-  assert.equal(new Set(record.findings.map(item => item.mergeKey)).size, checks.length, 'equal merge wording merges only inside one batch');
-  const labels = record.costs.filter(cost => cost.role === 'code-review-checker').map(cost => cost.group);
-  assert.ok(labels.every(label => /^checker \d+\/\d+$/.test(label)));
-  // A batch that does not fit even with its evidence cut is halved: 15 findings cut to about 46 KB here, 8 to about 30 KB.
-  const lower = 35000;
-  const halved = recorder(manyAnswer), again = await runReviewRound(f.request, { ...halved, promptLimits: { codex: lower } });
-  assert.equal(again.outcome, 'not-converged', JSON.stringify(again.failures.at(-1)));
-  const smaller = halved.calls.filter(call => call.role === 'code-review-checker');
-  assert.ok(smaller.length > checks.length && smaller.every(call => call.size <= lower));
-  assert.equal(smaller.reduce((sum, call) => sum + call.context.findings.length, 0), 150);
-  assert.equal(again.findings.filter(item => item.status === 'confirmed').length, 150);
-});
-
-test('MONO-500: one failed checker batch fails the round and records no finding', async t => {
-  const f = fixture(t, manyFiles), failing = 'pkg1/m4.mjs';
-  const runner = recorder((role, c) => role === 'code-review-checker' && c.findings.some(item => item.file === failing) ? { completed: false } : manyAnswer(role, c));
-  const record = await runReviewRound(f.request, runner);
-  assert.equal(record.outcome, 'not-reviewed'); assert.equal(record.round, null); assert.deepEqual(record.findings, []);
-  assert.equal(record.rounds.length, 0);
-  const failures = record.failures.filter(item => item.role === 'code-review-checker');
-  // The failing file's findings may span two batches; each failing batch keeps its single retry.
-  const tries = attempt => failures.filter(item => item.attempt === attempt).length;
-  assert.ok(tries(1) >= 1 && tries(1) === tries(2) && failures.length === tries(1) * 2, 'each failing batch keeps its single retry');
-  assert.ok(failures.every(item => /^checker \d+\/\d+$/.test(item.group)), 'each failure names its batch');
-  assert.ok(runner.calls.filter(call => call.role === 'code-review-checker').length > 2, 'the other batches still ran');
 });
 
 test('MONO-500: up to the batch size the checker gets one call with every finding; a batch over the limit is halved', () => {

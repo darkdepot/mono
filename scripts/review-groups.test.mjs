@@ -55,8 +55,9 @@ function reviewer({ delayMs = 20, onCall = () => null } = {}) {
 }
 const labelOf = context => `${context.pass} ${context.group?.number}/${context.group?.of}`;
 
-test('MONO-494: a 1 MB change goes in groups of at most 200 KB, two at a time, each with the whole change map', async t => {
-  const files = largeChange(), f = fixture(t, files);
+test('MONO-494 / MONO-1101: a multi-MB change goes in groups of at most 700 KB, up to 8 at a time, each with the whole change map', async t => {
+  // ~1.8 MB change across 6 directories -> 3 coherent groups under 700 KB, running concurrently up to GROUP_CONCURRENCY (8).
+  const files = largeChange(216, 105), f = fixture(t, files);
   const r = reviewer();
   const record = await runReviewRound(f.request, { runRole: r.runRole });
   assert.equal(record.outcome, 'clean', JSON.stringify(record.failures));
@@ -71,9 +72,10 @@ test('MONO-494: a 1 MB change goes in groups of at most 200 KB, two at a time, e
     if (!passes.has(call.context.pass)) passes.set(call.context.pass, []);
     passes.get(call.context.pass).push(call.context);
   }
-  assert.ok(passes.get('all-defects').length >= 5, `about 1 MB in groups of 200 KB: got ${passes.get('all-defects').length}`);
-  assert.equal(r.max(), GROUP_CONCURRENCY, 'groups of one pass run two at a time, never more');
-  assert.equal(GROUP_CONCURRENCY, 2);
+  assert.equal(GROUP_DIFF_BYTES, 700_000);
+  assert.equal(GROUP_CONCURRENCY, 8);
+  assert.ok(passes.get('all-defects').length >= 3, `about 1.8 MB in groups of 700 KB: got ${passes.get('all-defects').length}`);
+  assert.ok(r.max() >= Math.min(passes.get('all-defects').length, GROUP_CONCURRENCY) && r.max() <= GROUP_CONCURRENCY, `groups run concurrently up to GROUP_CONCURRENCY (got ${r.max()})`);
   // Files of one directory stay together: each directory spans consecutive groups.
   for (const contexts of passes.values()) {
     const ordered = [...contexts].sort((a, b) => a.group.number - b.group.number);
@@ -93,7 +95,8 @@ test('MONO-494: a 1 MB change goes in groups of at most 200 KB, two at a time, e
 });
 
 test('MONO-494: a group that fails twice leaves the round not-reviewed and unspent; the next collection runs only it', async t => {
-  const files = largeChange(30), f = fixture(t, files);
+  // ~1.0 MB change -> 2 groups under GROUP_DIFF_BYTES = 700_000.
+  const files = largeChange(120), f = fixture(t, files);
   const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-groups-evidence-')); t.after(() => fs.rmSync(evidenceRoot, { recursive: true, force: true }));
   const open = (head = f.request.head) => reviewGroupStore(evidenceRoot, { head, base: f.base, contractDigest: digest(contract), pinsFile: null });
   const slow = 'all-defects 2/2';
@@ -126,7 +129,7 @@ test('MONO-494: a group that fails twice leaves the round not-reviewed and unspe
 });
 
 test('MONO-494: a head change discards the saved groups', async t => {
-  const files = largeChange(30), f = fixture(t, files);
+  const files = largeChange(120), f = fixture(t, files);
   const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-groups-evidence-')); t.after(() => fs.rmSync(evidenceRoot, { recursive: true, force: true }));
   const open = head => reviewGroupStore(evidenceRoot, { head, base: f.base, contractDigest: digest(contract), pinsFile: null });
   const failing = reviewer({ onCall: async call => { if (labelOf(call.context) === 'all-defects 2/2') throw Object.assign(new Error('role failed (1); no response admitted'), { processFailure: true }); return null; } });
@@ -145,29 +148,29 @@ test('MONO-494: a head change discards the saved groups', async t => {
   assert.ok(r.calls.some(call => labelOf(call.context) === 'all-defects 1/2'), 'nothing of the old head is reused');
 });
 
-test('MONO-494: from round 2 the checker reads the fixes since the last round and the change only around open findings', async t => {
+test('MONO-494 / MONO-1101: from round 2 the reviewer reads only the delta fixes since the last round (single-pass, no checker)', async t => {
   const original = body('keep', 600);
   const changed = original.split('\n').map((line, index) => index === 2 ? 'export const FIRST_CHANGE = -1;' : index === 499 ? 'export const FAR_AWAY_CHANGE = 2;' : line).join('\n');
   const f = fixture(t, { 'lib/value.mjs': changed }, { 'lib/value.mjs': original, 'lib/other.mjs': 'export const other = 1;\n' });
-  const item = finding('lib/value.mjs', 3), checkerInputs = [];
+  const item = finding('lib/value.mjs', 3), reviewInputs = [], rolesSeen = [];
   const runRole = async request => {
     const context = contextOf(request.prompt);
-    if (request.role === 'code-review') return { response: { completed: true, reviewedFiles: context.focusFiles ?? context.files, findings: [item] } };
-    checkerInputs.push(context);
-    return { response: { completed: true, verdicts: context.findings.map((value, index) => verdictFor(item, index)) } };
+    rolesSeen.push(request.role);
+    reviewInputs.push(context);
+    return { response: { completed: true, reviewedFiles: context.focusFiles ?? context.files, findings: reviewInputs.length === 1 ? [item] : [] } };
   };
   const one = await runReviewRound(f.request, { runRole });
   assert.equal(one.rounds.length, 1, JSON.stringify(one.failures));
-  assert.match(checkerInputs[0].baseDiff, /FAR_AWAY_CHANGE/, 'round 1 stays as before: the whole change');
+  assert.match(reviewInputs[0].diff, /FAR_AWAY_CHANGE/, 'round 1 reads the full diff');
   const head = f.commit({ 'lib/other.mjs': 'export const other = 2; // FIX_SINCE_LAST_ROUND\n' });
   const { costs, host, cause, ...stageRecord } = one;
   const two = await runReviewRound({ ...f.request, head, stageRecord }, { runRole });
   assert.equal(two.rounds.length, 2, JSON.stringify(two.failures));
-  const second = checkerInputs[1];
-  assert.match(second.diff, /FIX_SINCE_LAST_ROUND/, 'the fixes since the last round');
-  assert.match(second.baseDiff, /FIRST_CHANGE/, 'the region around the open finding');
-  assert.doesNotMatch(second.baseDiff, /FAR_AWAY_CHANGE/, 'unchanged regions far from any finding are left out');
-  assert.doesNotMatch(JSON.stringify(second), /FAR_AWAY_CHANGE/);
+  assert.deepEqual(rolesSeen, ['code-review', 'code-review'], 'no serial code-review-checker pass runs');
+  const second = reviewInputs[1];
+  assert.equal(second.scope, 'fixes-and-open-findings');
+  assert.match(second.diff, /FIX_SINCE_LAST_ROUND/, 'round 2 carries the fixes since the last round');
+  assert.doesNotMatch(second.diff, /FAR_AWAY_CHANGE/, 'round 2 omits untouched diffs from round 1');
 });
 
 test('MONO-494: the change map is bounded: hunk headers go first, then files past the bound', () => {
@@ -834,7 +837,7 @@ test('MONO-489: a directory shared by a head and another attempt’s history is 
 });
 
 test('MONO-494: an answer that leaves out a file it was sent is never saved, so the next collection asks again', async t => {
-  const files = largeChange(30), f = fixture(t, files);
+  const files = largeChange(120), f = fixture(t, files);
   const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-groups-evidence-')); t.after(() => fs.rmSync(evidenceRoot, { recursive: true, force: true }));
   const open = () => reviewGroupStore(evidenceRoot, { head: f.request.head, base: f.base, contractDigest: digest(contract), pinsFile: null });
   const left = 'app/card/file002.mjs';
@@ -853,32 +856,32 @@ test('MONO-494: an answer that leaves out a file it was sent is never saved, so 
   assert.ok(record.round.reusedGroups.length >= 1, 'complete answers are still reused');
 });
 
-test('MONO-494: when every group finished and the checker failed twice, the next collection runs only the checker', async t => {
-  const files = largeChange(30), f = fixture(t, files);
+test('MONO-494 / MONO-1101: saved groups keep their findings and complete in one single-pass retry without a serial checker', async t => {
+  const files = largeChange(120), f = fixture(t, files);
   const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-groups-evidence-')); t.after(() => fs.rmSync(evidenceRoot, { recursive: true, force: true }));
   const open = () => reviewGroupStore(evidenceRoot, { head: f.request.head, base: f.base, contractDigest: digest(contract), pinsFile: null });
   const item = finding('app/feed/file000.mjs', 3);
-  let checkerDown = true;
+  let group2Down = true;
   const r = reviewer({ onCall: async call => {
-    if (call.role === 'code-review-checker') {
-      if (checkerDown) throw Object.assign(new Error('role failed (timeout after 600 s); no response admitted'), { processFailure: true, timedOut: true, exceeded: true });
-      return { response: { completed: true, verdicts: call.context.findings.map((value, index) => verdictFor(item, index)) } };
+    assert.notEqual(call.role, 'code-review-checker', 'serial checker must not run');
+    if (group2Down && call.context.group?.number === 2) {
+      throw Object.assign(new Error('role failed (timeout after 600 s); no response admitted'), { processFailure: true, timedOut: true, exceeded: true });
     }
     const sent = call.context.focusFiles ?? call.context.files;
     return { response: { completed: true, reviewedFiles: sent, findings: sent.includes(item.file) ? [item] : [] } };
   } });
   const failed = await runReviewRound(f.request, { runRole: r.runRole, groupStore: open() });
   assert.equal(failed.outcome, 'not-reviewed'); assert.equal(failed.rounds.length, 0); assert.equal(failed.cause, 'environment');
-  const before = r.calls.length; checkerDown = false;
+  const before = r.calls.length; group2Down = false;
   const record = await runReviewRound(f.request, { runRole: r.runRole, groupStore: open() });
   assert.equal(record.rounds.length, 1, JSON.stringify(record.failures.slice(-1)));
-  assert.deepEqual(r.calls.slice(before).map(call => call.role), ['code-review-checker'], 'every reviewer group is reused');
-  assert.ok(record.round.reusedGroups.length >= 2);
+  assert.equal(r.calls.slice(before).length, 1, 'only the failed group runs on retry; finished group is reused');
+  assert.ok(record.round.reusedGroups.length >= 1);
   assert.ok(record.findings.some(value => value.file === item.file), 'reused answers still carry their findings');
 });
 
 test('MONO-494 review: a group answer that leaves out its files never counts for its pass, even after another group listed them', async t => {
-  const files = largeChange(30), f = fixture(t, files);
+  const files = largeChange(120), f = fixture(t, files);
   // Group 1 covers its own files; group 2 claims completion with nothing reviewed, and its coverage pass does too.
   const r = reviewer({ onCall: async call => call.context.group?.number === 2 || call.context.pass === 'coverage'
     ? { response: { completed: true, reviewedFiles: [], findings: [] } } : null });
@@ -987,7 +990,7 @@ test('MONO-494 review: saved groups are neither written nor read when this attem
 });
 
 test('MONO-494 review: a round under host verification reviews every group every time', async t => {
-  const files = largeChange(30), f = fixture(t, files);
+  const files = largeChange(120), f = fixture(t, files);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-groups-hostv-round-')); t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const root = path.join(scratch, 'root'), evidenceRoot = path.join(scratch, 'evidence');
   fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(path.join(root, 'workers.json'), '{}');

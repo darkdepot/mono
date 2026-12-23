@@ -771,13 +771,13 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // MONO-494: saved group answers of this head (here a stale file) are cleared once the round is spent.
         const savedGroups = path.join(evidence, 'review-groups', `${first}.json`);
         write(savedGroups, JSON.stringify({ head: first, base, contractDigest: 'stale', pinsFile, entries: {} }));
-        let receipt = await round(at(first), 1, /fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 input\.mjs:1 First leftover/);
+        let receipt = await round(at(first), 1, /fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P1 input\.mjs:1 First leftover/);
         assert.equal(fs.existsSync(savedGroups), false, 'a spent round clears its saved groups after its receipt');
         assert.deepEqual([receipt.producer, receipt.review.spent, receipt.verification.exitCode, receipt.base], [REVIEW_PRODUCER, true, null, base]);
         const verifySaw = path.join(repo, '.orchestrator/verify-saw');
-        assert.deepEqual([reviewCalls(bin), fs.existsSync(verifySaw)], [['reviewer', 'checker'], false], 'the collection never runs the verification');
+        assert.deepEqual([reviewCalls(bin), fs.existsSync(verifySaw)], [['reviewer'], false], 'the collection never runs the verification and runs single-pass code review');
         receipt = await round(at(first, 2), 1, /review not-converged \(round 1 of 2\)/);
-        assert.equal(receipt.review.spent, false); assert.ok(receipt.review.reusedFrom); assert.equal(reviewCalls(bin).length, 2, 'the same head reuses its round');
+        assert.equal(receipt.review.spent, false); assert.ok(receipt.review.reusedFrom); assert.equal(reviewCalls(bin).length, 1, 'the same head reuses its round');
         // A role that cannot run spends no round.
         setReview(bin, { loggedOut: 'claude' });
         const offline = commit('export const offline = 0;\n');
@@ -2169,23 +2169,24 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
     return { collected, checked, receipt: JSON.parse(fs.readFileSync(receiptPath, 'utf8')).receipt };
   };
 
-  // Attempt 1, Round 1: open P2 (downgraded from P1 so checked) + stale CI failure on head1.
+  // Attempt 1, Round 1: open P1 + stale CI failure on head1.
   const a1 = setupAttempt(1);
   const head1 = commit('export const one = 1;\n', 'first edit');
   const ciRemark = { id: 'ci:verify-2/12', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: verify 2/12', body: 'verify 2/12: FAILURE', urgent: false, head: head1 };
-  const p2Finding = reviewFinding('input.mjs', { anchor: 'one', title: 'P2 edge case on one', weight: 'P1', danger: false });
-  setReview(bin, { findings: [p2Finding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P2', danger: false, dangerCase: null, closed: false }) });
+  const p1Finding = reviewFinding('input.mjs', { anchor: 'one', title: 'P1 edge case on one', weight: 'P1', danger: false });
+  const p2Finding = reviewFinding('input.mjs', { anchor: 'two', title: 'P2 edge case on one', weight: 'P2', danger: false });
+  setReview(bin, { findings: [p1Finding] });
   const r1 = runPreflight(1, a1, head1, 1, { prRemarks: [ciRemark] });
   assert.equal(r1.collected.status, 1, r1.collected.stdout + r1.collected.stderr);
   assert.match(r1.collected.stdout, /gate preflight: fail: review not-converged \(round 1 of 2\)/);
   assert.equal(r1.receipt.review.round, 1);
 
-  // Attempt 2, Round 2 (counts across attempts!): CI check verify 2/12 is now GREEN on head2, P2 stays open -> passes with must-file successor!
+  // Attempt 2, Round 2 (counts across attempts!): CI check verify 2/12 is now GREEN on head2, P1 fixed and P2 stays open -> passes with must-file successor!
   const a2 = setupAttempt(2);
   const head2 = commit('export const two = 2;\n', 'second edit');
   atomicJson(ghState, { [head2]: [{ __typename: 'CheckRun', name: 'verify 2/12', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: head2 }, app: { slug: 'github-actions' } } }] });
   const ciEcho = reviewFinding('(pr)', { class: 'pr-remark', anchor: 'ci ci:verify-2/12', title: 'CI check failed: verify 2/12', weight: 'P2', danger: false });
-  setReview(bin, { findings: [p2Finding, ciEcho], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P2', danger: false, dangerCase: null, closed: false }) });
+  setReview(bin, { findings: [p2Finding, ciEcho] });
   const r2 = runPreflight(2, a2, head2, 1);
   assert.equal(r2.collected.status, 0, r2.collected.stdout + r2.collected.stderr);
   assert.equal(r2.checked.status, 0, r2.checked.stdout + r2.checked.stderr);
@@ -2197,7 +2198,7 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   // where a new security finding CANNOT open a new blocker and moves into Triage instead of opening round 4.
   const head3 = commit('export const three = 3;\n', 'third edit');
   const secFinding = reviewFinding('input.mjs', { anchor: 'three', title: 'Missing auth check', weight: 'P1', danger: true });
-  setReview(bin, { findings: [secFinding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'allows bypass', closed: false }) });
+  setReview(bin, { findings: [secFinding] });
   const r3Frozen = runPreflight(2, a2, head3, 1);
   assert.equal(r3Frozen.collected.status, 1, r3Frozen.collected.stdout + r3Frozen.collected.stderr);
   assert.match(r3Frozen.collected.stdout, /clean head .* is final on this contract/);
@@ -2211,13 +2212,13 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   git('reset', '-q', '--hard', base);
   const rewrittenHead = commit('export const fresh = 4;\n', 'rewritten approach');
   const freshFinding = reviewFinding('input.mjs', { anchor: 'fresh', title: 'P1 bug in new approach', weight: 'P1', danger: false });
-  setReview(bin, { findings: [freshFinding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: false, dangerCase: null, closed: false }) });
+  setReview(bin, { findings: [freshFinding] });
   const callsBefore = reviewCalls(bin).length;
   const rFresh = runPreflight(3, a3, rewrittenHead, 1);
   assert.equal(rFresh.collected.status, 1, rFresh.collected.stdout + rFresh.collected.stderr);
   assert.match(rFresh.collected.stdout, /gate preflight: fail: review not-converged \(round 1 of 2\)/);
   assert.equal(rFresh.receipt.review.round, 1, 'rewritten branch starts at round 1');
-  assert.deepEqual(reviewCalls(bin).slice(callsBefore), ['reviewer', 'checker'], 'first full read of rewritten branch runs a single all-defects pass and the checker');
+  assert.deepEqual(reviewCalls(bin).slice(callsBefore), ['reviewer'], 'first full read of rewritten branch runs a single all-defects reviewer pass (no serial checker)');
 });
 
 test('MONO-931 replay: clean is final for its head; only dangerous findings, red CI, or owner remarks open another round', async t => {
@@ -2600,9 +2601,9 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
       { shipBotMode: 'on-demand', botOutcome: 'ответил' }, verified));
   };
 
-  // 1. Initial head + urgent Greptile P1 verified fixed on h2 (round 1, status: closed, unchecked: false).
+  // 1. Initial head + urgent Greptile P1 verified fixed on h2 (round 1, single-pass closed).
   const h1 = commit('export const init = 1;\n');
-  setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
+  setReview(bin, { findings: [] });
   const remarkAt = new Date(Date.now() - 5_000).toISOString();
   const greptileComment = { user: { login: 'greptile-apps[bot]' }, id: 'PRRT_p1_confirm', body: 'P1: null deref on empty payload', head: h1, updatedAt: remarkAt };
   const urgentBot = { id: greptileComment.id, source: 'bot', file: 'input.mjs', line: 1, title: 'P1: null deref', body: greptileComment.body, urgent: true, head: h1 };
@@ -2610,27 +2611,27 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
   const r1 = collect(at(h2, 1, [urgentBot]), 0);
   assert.equal(r1.review.outcome, 'clean');
   const f1 = r1.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f1?.status, f1?.unchecked], ['closed', false]);
+  assert.equal(f1?.status, 'closed');
   checkShipPasses(r1, h2, greptileComment);
 
-  // 2. Subsequent CI commit (round 2) repeating [urgentBot, ciRemark] keeps unchecked: false and passes Ship (including repeat on same SHA).
+  // 2. Subsequent CI commit (round 2) repeating [urgentBot, ciRemark] keeps closed status and passes Ship (including repeat on same SHA).
   const ciRemark1 = { id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate', body: 'validate: FAILURE', urgent: false, head: h2 };
   const h3 = commit('export const fixCi1 = true;\n');
   const r2 = collect(at(h3, 1, [urgentBot, ciRemark1]), 0);
   const f2 = r2.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f2?.status, f2?.unchecked], ['closed', false], 'P1 must remain checked (unchecked: false) after CI commit');
+  assert.equal(f2?.status, 'closed', 'P1 must remain closed after CI commit');
   checkShipPasses(r2, h3, greptileComment);
   const r2Repeat = collect(at(h3, 2, [urgentBot, ciRemark1]), 0);
   const f2Repeat = r2Repeat.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f2Repeat?.status, f2Repeat?.unchecked], ['closed', false]);
+  assert.equal(f2Repeat?.status, 'closed');
   checkShipPasses(r2Repeat, h3, greptileComment);
 
-  // 3. Subsequent CI commit (round 3) WITHOUT repeating urgentBot in prRemarks ALSO preserves unchecked: false and passes Ship.
+  // 3. Subsequent CI commit (round 3) WITHOUT repeating urgentBot in prRemarks ALSO preserves closed status and passes Ship.
   const ciRemark2 = { id: 'ci:lint', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: lint', body: 'lint: FAILURE', urgent: false, head: h3 };
   const h4 = commit('export const fixCi2 = true;\n');
   const r3 = collect(at(h4, 1, [ciRemark2]), 0);
   const f3 = r3.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f3?.status, f3?.unchecked], ['closed', false], 'P1 verified status carries across CI heads');
+  assert.equal(f3?.status, 'closed', 'P1 verified status carries across CI heads');
   checkShipPasses(r3, h4, greptileComment);
 });
 
@@ -2818,13 +2819,13 @@ test('MONO-889 round 1 regression: P2 bot remark escalated to P1/harm=true by re
   assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], root }).reason, 'dangerous-finding');
   assert.equal(postCleanFreeze({ receipts: [r1], head: h2, base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], root }), null);
 
-  // 5. Fix head h2 passes preflight, runs a FULL checker-verified round (status=closed, unchecked=false), and clears readyBlockers.
-  setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
+  // 5. Fix head h2 passes preflight, runs a single-pass review round (status=closed), and clears readyBlockers.
+  setReview(bin, { findings: [] });
   const r2 = runRound(at(h2, 1, [p2DoubleDebit]), 0);
   assert.equal(r2.review.outcome, 'clean');
   assert.equal(r2.review.spent, true);
   const f2 = r2.review.record.findings.find(item => item.anchor === `bot ${p2DoubleDebit.id}`);
-  assert.deepEqual([f2?.status, f2?.unchecked], ['closed', false], 'escalated P2 must be verified by checker on fix head');
+  assert.equal(f2?.status, 'closed', 'escalated P2 must be closed by reviewer on fix head');
   assert.deepEqual(readyBlockers({ head: h2, remarks: [{ ...p2DoubleDebit, digest: remarkDigest(p2DoubleDebit) }], sent: [requestRemark(p2DoubleDebit)] }), []);
 
   // 6. Once fixed on clean head h2, freeze re-engages on h3 (even if prRemarks still carries the settled remark).

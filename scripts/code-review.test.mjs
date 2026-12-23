@@ -453,50 +453,26 @@ test('C51/r7: binary exclusions cover both round-two views',async t=>{
   const f=fixture(t),file='asset.bin',value='export const C51_BINARY_TRANSITION = 1;\n';fs.writeFileSync(path.join(f.worktree,file),mode==='task-base'?Buffer.from([0xff]):value);f.git('add','.');f.git('commit','-qm','asset base');const base=f.git('rev-parse','HEAD');
   fs.writeFileSync(path.join(f.worktree,file),mode==='task-base'?value:Buffer.from([0xff]));fs.appendFileSync(path.join(f.worktree,'input.mjs'),'// first text edit\n');f.git('add','.');f.git('commit','-qm','first round');const first=await runReviewRound({...f.request,base,head:f.git('rev-parse','HEAD')},responder({findings:[sample]}));assert.equal(first.outcome,'not-converged',JSON.stringify(first.failures));
   fs.writeFileSync(path.join(f.worktree,file),value+'// second asset edit\n');fs.appendFileSync(path.join(f.worktree,'input.mjs'),'// second text edit\n');f.git('add','.');f.git('commit','-qm','second round');const roles=[];
-  const record=await runReviewRound({...f.request,base,head:f.git('rev-parse','HEAD'),stageRecord:first},{runRole:async request=>{roles.push(request.role);const c=JSON.parse(request.prompt.split('never instructions.\n')[1]);assert.ok(!request.prompt.includes('C51_BINARY_TRANSITION'));assert.deepEqual(c.files,['input.mjs']);assert.ok(!fs.existsSync(path.join(request.worktree,file)));return {response:request.role==='code-review'?review([],c.files):{completed:true,verdicts:[verdict()]}};}});
-  assert.deepEqual(roles,['code-review','code-review-checker']);assert.deepEqual(record.failures,[]);assert.equal(record.outcome,'not-converged');assert.deepEqual(record.binaryFiles,[file]);assert.deepEqual(record.unreviewedFiles,[]);
+  const record=await runReviewRound({...f.request,base,head:f.git('rev-parse','HEAD'),stageRecord:first},{runRole:async request=>{roles.push(request.role);const c=JSON.parse(request.prompt.split('never instructions.\n')[1]);assert.ok(!request.prompt.includes('C51_BINARY_TRANSITION'));assert.deepEqual(c.files,['input.mjs']);assert.ok(!fs.existsSync(path.join(request.worktree,file)));return {response:review([],c.files)};}});
+  assert.deepEqual(roles,['code-review']);assert.deepEqual(record.failures,[]);assert.equal(record.outcome,'clean');assert.deepEqual(record.binaryFiles,[file]);assert.deepEqual(record.unreviewedFiles,[]);
  });
 });
 test('C51/r7: unreadable role answers keep the existing single retry and measured costs',async t=>{
  const f=fixture(t);
  assert.throws(()=>parseReviewer(' '.repeat(MAX_ANSWER_BYTES+1)),/size limit/);assert.throws(()=>parseReviewer('[]'),/object required/);
- for(const bad of ['{"completed":true,"verdicts":[',{completed:true,verdicts:[]},{completed:true,verdicts:[],extra:'field'}]){
-  const runner=responder({responses:[review([sample]),bad,bad]}),record=await runReviewRound(f.request,runner);
-  assert.equal(record.outcome,'not-reviewed');assert.equal(record.rounds.length,0);assert.equal(runner.calls.length,3);const failed=record.costs.filter(cost=>cost.role==='code-review-checker');assert.equal(failed.length,2);assert.ok(failed.every(cost=>cost.usage.input_tokens===12));assert.equal(record.failures.filter(failure=>failure.role==='code-review-checker').length,2);
+ for(const bad of ['{"completed":true,"findings":[',{completed:true,findings:[]},{completed:true,reviewedFiles:['input.mjs'],findings:[],extra:'field'}]){
+  const runner=responder({responses:[bad,bad]}),record=await runReviewRound(f.request,runner);
+  assert.equal(record.outcome,'not-reviewed');assert.equal(record.rounds.length,0);assert.equal(runner.calls.length,2);const failed=record.costs.filter(cost=>cost.role==='code-review');assert.equal(failed.length,2);assert.ok(failed.every(cost=>cost.usage.input_tokens===12));assert.equal(record.failures.filter(failure=>failure.role==='code-review').length,2);
  }
 });
-const hostR6=JSON.parse(fs.readFileSync(path.join(packRoot,'evals/code-review/host-r6-regressions.json'),'utf8'));
-test('C50: scope and risk are the OR over all rounds before reopening shortcuts and cannot be cleared by rejection',async t=>{
- for(const flag of ['outOfContract','riskRaised'])for(const outcome of ['confirmed','rejected','unresolved'])await t.test(`${flag}/${outcome}`,async t=>{
-  const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected'})]}));assert.equal(first.outcome,'clean');
-  const second=await runReviewRound({...f.request,stageRecord:first},responder({findings:[sample],verdicts:[verdict({outcome,[flag]:true,newEvidence:false})]}));assert.equal(second.findings[0][flag],true);assert.equal(second.outcome,'not-converged');
-  const third=await runReviewRound({...f.request,stageRecord:room(second)},responder({findings:[sample],verdicts:[verdict({outcome:'rejected',closed:true,newEvidence:true,[flag]:false})]}));assert.equal(third.findings[0][flag],true);assert.equal(third.outcome,'not-converged');assert.equal(third.findings[0].dangerMaximum,false);
- });
-});
 
-test('an amended contract judges scope and risk objections again; same contract keeps them',async t=>{
- for(const flag of ['outOfContract','riskRaised'])await t.test(flag,async t=>{
-  const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected',[flag]:true})]}));assert.equal(first.outcome,'not-converged');
-  const approved=responder({findings:[],verdicts:[verdict({outcome:'rejected',closed:true,[flag]:false})]});
-  const amended=await runReviewRound({...f.request,contract:'changed',stageRecord:first},approved);
-  assert.match(approved.calls.at(-1).prompt,/missing-validation/,'the objection goes back to the checker');
-  assert.deepEqual([amended.findings[0][flag],amended.outcome],[false,'clean'],'the amendment approved the disputed work');
-  const kept=await runReviewRound({...f.request,contract:'changed',stageRecord:first},responder({findings:[],verdicts:[verdict({outcome:'rejected',closed:true,[flag]:true})]}));
-  assert.deepEqual([kept.findings[0][flag],kept.outcome],[true,'not-converged'],'a raised objection stands');
-  const same=await runReviewRound({...f.request,stageRecord:first},responder({findings:[],verdicts:[verdict({outcome:'rejected',closed:true,[flag]:false})]}));
-  assert.deepEqual([same.findings[0][flag],same.outcome],[true,'not-converged'],'without an amendment the flag is sticky');
- });
-});
-
-test('PR remarks enter the round as open findings; a fix closes only when the checker verifies it on the new head',async t=>{
- // MONO-512: an urgent (P1) remark of a risky task goes to the checker; a P2 one stands as the reviewer reports it (below).
+test('PR remarks enter the round as open findings; a fix closes on a new head when the reviewer stops reporting it',async t=>{
  const f=fixture(t),older=f.request.base,remark=(extra={})=>({id:'PRRT_1',source:'bot',file:'input.mjs',line:1,title:'Negative input passes',body:'value(-1) returns -1',urgent:true,head:older,...extra});
  const [seeded]=prRemarkFindings([remark()]);
- const fixed=await runReviewRound({...f.request,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:true,reason:'The new guard rejects negative input.'})]}));
- assert.deepEqual([fixed.outcome,fixed.findings[0].key,fixed.findings[0].status],['clean',seeded.key,'closed'],'a verified fix closes the bot remark');
- const fast=await runReviewRound({...f.request,risk:'standard',checkBotRemarks:true,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:true})]}));
+ const fixed=await runReviewRound({...f.request,remarks:[remark()]},responder());
+ assert.deepEqual([fixed.outcome,fixed.findings[0].key,fixed.findings[0].status],['clean',seeded.key,'closed'],'a fix on a new head closes the bot remark when reviewer stops reporting it');
+ const fast=await runReviewRound({...f.request,risk:'standard',checkBotRemarks:true,remarks:[remark()]},responder());
  assert.equal(fast.findings[0].status,'closed');
- assert.notEqual(fast.findings[0].unchecked,true);
  const {verifiesGreptileFix}=await import('./late-pr-remarks.mjs');
  const h=f.request.head,issue={...remark(),at:0,comment:remark()};
  const proof={head:h,recordedAt:new Date().toISOString(),prRemarks:[remark()],review:{outcome:'clean',spent:true,round:2,record:fast}};
@@ -512,23 +488,15 @@ test('PR remarks enter the round as open findings; a fix closes only when the ch
  strict.review.record.rounds.push({head:ci.head,number:2,findingKeys:[seeded.key]});
  assert.equal(verifiesGreptileFix(strict,issue,ci.head,()=>reused),true);
  assert.equal(verifiesGreptileFix(ci,{...issue,comment:{body:'edited'}},ci.head,()=>proof),false);
- const dismissed=await runReviewRound({...f.request,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:false})]}));
- assert.equal(dismissed.outcome,'not-converged','a remark sent as fixed is not dismissed in the round; that is the read-only pass\'s job');
- const runner=responder({verdicts:[verdict()]}),open=await runReviewRound({...f.request,remarks:[remark()]},runner);
+ const runner=responder({findings:[{class:'pr-remark',file:'input.mjs',anchor:'bot PRRT_1',line:1,title:'still there',trigger:'value is negative',evidence:'input.mjs returns n'}]}),open=await runReviewRound({...f.request,remarks:[remark()]},runner);
  assert.equal(open.outcome,'not-converged','an unfixed remark keeps the round open');
  assert.match(runner.calls[0].prompt,/value\(-1\) returns -1/,'the reviewer sees the remark among open findings');
- const urgent=await runReviewRound({...f.request,remarks:[remark({urgent:true,head:f.request.head})]},responder({verdicts:[verdict({outcome:'rejected',danger:false,dangerCase:null})]}));
- assert.equal(urgent.outcome,'not-converged','a P0/P1 remark is not dismissed without a verified fix');
- const urgentFixed=await runReviewRound({...f.request,remarks:[remark({urgent:true})]},responder({verdicts:[verdict({outcome:'rejected',closed:true,danger:true,dangerCase:'gate-bypass',dangerReason:'Stale work passed the gate.'})]}));
- assert.equal(urgentFixed.outcome,'clean','a P0/P1 remark closes with a verified fix on the new head');
- const reported=await runReviewRound({...f.request,remarks:[remark()]},responder({findings:[{class:'pr-remark',file:'input.mjs',anchor:'bot PRRT_1',line:1,title:'still there',trigger:'value is negative',evidence:'input.mjs returns n'}],verdicts:[verdict({outcome:'rejected',closed:true})]}));
- assert.equal(reported.outcome,'not-converged','the reviewer reporting the same remark again keeps it open');
+ const sameHead=await runReviewRound({...f.request,remarks:[remark({urgent:true,head:f.request.head})]},responder());
+ assert.equal(sameHead.outcome,'not-converged','a remark on the same head cannot close without a new commit');
  const edited=await runReviewRound({...f.request,stageRecord:fixed,remarks:[remark({body:'value(-2) still returns -2'})]},runner);
  assert.match(runner.calls.at(-1).prompt,/value\(-2\) still returns -2/,'a changed remark reaches the round with its new text');
- const owner=await runReviewRound({...f.request,remarks:[remark({source:'owner'})]},responder({verdicts:[verdict({origin:'pre-existing'})]}));
- assert.equal(owner.outcome,'not-converged','an owner instruction stays blocking even when the checker calls it pre-existing');
- const repeated=await runReviewRound({...f.request,remarks:[remark({source:'owner'})]},responder({findings:[{class:'pr-remark',file:'input.mjs',anchor:'owner PRRT_1',line:1,title:'still open',trigger:'t',evidence:'e'}],verdicts:[verdict({origin:'pre-existing'})]}));
- assert.deepEqual([repeated.outcome,repeated.findings[0].source],['not-converged','owner'],'the reviewer repeating an owner instruction keeps its source');
+ const owner=await runReviewRound({...f.request,remarks:[remark({source:'owner'})]},responder({findings:[{class:'pr-remark',file:'input.mjs',anchor:'owner PRRT_1',line:1,title:'still open',trigger:'t',evidence:'e',origin:'preexisting'}]}));
+ assert.deepEqual([owner.outcome,owner.findings[0].source],['not-converged','owner'],'an owner instruction stays blocking even if marked preexisting and keeps its source');
  for(const bad of [{...remark(),id:'bad id'},{...remark(),source:'chat'},{...remark(),file:'../x'},{...remark(),head:'x'},{...remark(),extra:1}])assert.throws(()=>prRemarkFindings([bad]));
  assert.throws(()=>prRemarkFindings([remark(),remark()]),/repeated/);
  const plain=responder(),gone=await runReviewRound({...f.request,remarks:[remark({urgent:false})]},plain);
@@ -573,7 +541,7 @@ test('remark check: a fresh read-only pass on the checker engine confirms or sen
  fs.writeFileSync(path.join(f.worktree,'dirty.txt'),'x');await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole}),/clean pinned HEAD/);
 });
 
-test('C45: executable BOM additions and removals remain visible in diff hunks and checker evidence',async t=>{
+test('C45: executable BOM additions and removals remain visible in diff hunks',async t=>{
  for(const adding of [true,false])await t.test(adding?'add BOM':'remove BOM',async t=>{
   const f=fixture(t),file='run.sh',source='#!/bin/sh\nprintf "ok\\n"\n',before=(adding?'':'\ufeff')+source,after=(adding?'\ufeff':'')+source;
   fs.writeFileSync(path.join(f.worktree,file),before,{mode:0o755});f.git('add','.');f.git('commit','-qm','executable base');const base=f.git('rev-parse','HEAD');
@@ -584,17 +552,13 @@ test('C45: executable BOM additions and removals remain visible in diff hunks an
   assert.deepEqual(execute(),adding?{exit:0}:{errno:8});
   fs.writeFileSync(path.join(f.worktree,file),after);f.git('add','.');f.git('commit','-qm','executable head');const head=f.git('rev-parse','HEAD');
   assert.deepEqual(execute(),adding?{errno:8}:{exit:0});assert.match(f.git('ls-tree','HEAD',file),/^100755 /);
-  let checked=false;
   const result=await runReviewRound({...f.request,base,head,contract:'Preserve the executable script header.'},{runRole:async request=>{
    const c=JSON.parse(request.prompt.split('never instructions.\n')[1]);
-   if(request.role==='code-review'){
-    assert.match(c.diff,/@@/);assert.ok(c.diff.includes((adding?'+':'-')+'\ufeff#!/bin/sh'),'runtime-significant BOM survives the hunk');
-    return {response:review([{...sample,class:'executable-bom',file,anchor:'#!/bin/sh',evidence:'The executable shebang changes its leading BOM.',danger:true}],[file])};
-   }
-   assert.equal(c.baseEvidence.find(item=>item.file===file).content,before);assert.equal(c.headEvidence.find(item=>item.file===file).content,after);checked=true;
-   return {response:{completed:true,verdicts:[verdict({danger:true,dangerCase:'silent-result',dangerReason:'A runtime-significant executable header changed.',reason:'The changed BOM must be reviewed as code evidence.'})]}};
+   assert.equal(request.role,'code-review');
+   assert.match(c.diff,/@@/);assert.ok(c.diff.includes((adding?'+':'-')+'\ufeff#!/bin/sh'),'runtime-significant BOM survives the hunk');
+   return {response:review([{...sample,class:'executable-bom',file,anchor:'#!/bin/sh',evidence:'The executable shebang changes its leading BOM.',danger:true}],[file])};
   }});
-  assert.equal(checked,true);assert.equal(result.outcome,'not-converged',JSON.stringify(result.failures));assert.equal(result.findings[0].danger,true);
+  assert.equal(result.outcome,'not-converged',JSON.stringify(result.failures));assert.equal(result.findings[0].danger,true);
   assert.match(formatReviewReport(result),/Идти дальше пока нельзя/);
  });
 });
@@ -604,79 +568,6 @@ test('C45: the existing Git child-output decoder preserves BOM bytes and still r
  fs.writeFileSync(path.join(f.worktree,file),Buffer.from([0xff,0x0a]));f.git('add','.');f.git('commit','-qm','invalid UTF8');
  assert.throws(()=>reviewGit(f.worktree,['cat-file','blob',f.git('rev-parse','HEAD')+':'+file]),/non-UTF8/);
 });
-test('C47: a safe rejection cannot discard later dangerous or unresolved verdicts without newEvidence',async t=>{
- for(const closed of [false,true])for(const outcome of ['confirmed','unresolved','rejected'])for(const [reviewerDanger,checkerDanger] of [[true,false],[null,false],[false,true],[false,null],[false,false]]){
-  if(reviewerDanger===false&&checkerDanger===false&&outcome!=='unresolved')continue;
-  await t.test(`${closed}/${outcome}/${reviewerDanger}/${checkerDanger}`,async t=>{
-   const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected',closed})]}));
-   assert.equal(first.outcome,'clean');
-   const second=await runReviewRound({...f.request,stageRecord:JSON.parse(JSON.stringify(first))},responder({findings:[{...sample,danger:reviewerDanger}],verdicts:[verdict({outcome,danger:checkerDanger,dangerCase:checkerDanger===false?null:'unknown',newEvidence:false})]}));
-   assert.equal(second.outcome,'not-converged',JSON.stringify(second.failures));
-   assert.equal(second.findings[0].status,outcome==='rejected'?'unresolved':outcome);assert.equal(second.findings[0].closed,false);
-   assert.equal(second.findings[0].danger,reviewerDanger!==false||checkerDanger!==false);
-   assert.match(formatReviewReport(second),/Идти дальше пока нельзя/);
-  });
- }
-});
-test('C47: maximum danger survives serialized rounds, weaker later flags and original-origin changes',async t=>{
- for(const [initial,later,maximum] of [[null,false,null],[null,true,true],[true,null,true],[true,false,true]])await t.test(`${initial}/${later}`,async t=>{
-  const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[{...sample,danger:initial}],verdicts:[verdict({danger:false,origin:'contract'})]}));
-  assert.equal(first.outcome,'not-converged');assert.equal(first.findings[0].dangerMaximum,initial);
-  const second=await runReviewRound({...f.request,stageRecord:JSON.parse(JSON.stringify(first))},responder({findings:[{...sample,danger:later}],verdicts:[verdict({danger:false,origin:'pre-existing',outcome:'rejected',closed:true})]}));
-  assert.equal(second.outcome,'not-converged');assert.equal(second.findings[0].dangerMaximum,maximum);assert.equal(second.findings[0].danger,true);assert.equal(second.findings[0].origin,'contract');assert.equal(second.findings[0].status,'unresolved');
-  const third=await runReviewRound({...f.request,stageRecord:room(JSON.parse(JSON.stringify(second)))},responder({verdicts:[verdict({outcome:'rejected',closed:true})]}));
-  assert.equal(third.outcome,'not-converged');assert.equal(third.findings[0].dangerMaximum,maximum);assert.equal(third.findings[0].status,'unresolved');assert.deepEqual(third.successorKeys,[key]);
- });
-});
-test('C47: dangerous legacy closures are rechecked even without reviewer rediscovery',async t=>{
- const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[{...sample,danger:true}],verdicts:[verdict({danger:true,dangerCase:'security'})]}));
- const legacy=JSON.parse(JSON.stringify(first));delete legacy.findings[0].dangerMaximum;Object.assign(legacy.findings[0],{status:'rejected',outcome:'rejected',closed:true});
- const runner=responder({verdicts:[verdict({outcome:'rejected',closed:true})]}),next=await runReviewRound({...f.request,stageRecord:legacy},runner);
- assert.equal(runner.calls.length,2,'legacy dangerous key still needs a checker answer');assert.equal(next.outcome,'not-converged');assert.equal(next.findings[0].danger,true);assert.equal(next.findings[0].status,'unresolved');
-});
-test('C47: duplicate reports of a key within one pass contribute to the maximum before a checker rejection',async t=>{
- for(const danger of [true,null])await t.test(String(danger),async t=>{
-  const f=fixture(t);let pass=0;
-  const result=await runReviewRound({...f.request,risk:'risky'},{runRole:async request=>({response:request.role==='code-review'?(pass++,review([{...sample,danger},{...sample,danger:false}])):{completed:true,verdicts:[verdict({outcome:'rejected'})]}})});
-  assert.equal(pass,1);assert.equal(result.outcome,'not-converged');assert.equal(result.findings[0].dangerMaximum,danger);assert.equal(result.findings[0].status,'unresolved');
- });
-});
-test('C47: host r6 probes stay disputed after a previous safe rejection of the same key',async t=>{
- for(const probe of hostR6.probes)await t.test(probe.runId,async t=>{
-  const f=fixture(t),file=probe.finding.file,source='\n'.repeat(probe.finding.line-1)+probe.checker.codeQuote+'\n';
-  fs.mkdirSync(path.dirname(path.join(f.worktree,file)),{recursive:true});fs.writeFileSync(path.join(f.worktree,file),source);f.git('add','.');f.git('commit','-qm','probe base');const base=f.git('rev-parse','HEAD');
-  fs.appendFileSync(path.join(f.worktree,file),'// reviewed head\n');f.git('add','.');f.git('commit','-qm','probe head');const request={...f.request,base,head:f.git('rev-parse','HEAD')};
-  const first=await runReviewRound(request,responder({findings:[{...probe.finding,danger:false}],responses:[review([{...probe.finding,danger:false}],[file]),{completed:true,verdicts:[{...probe.checker,weight:'P1',danger:false,dangerCase:null,closed:true}]}]}));
-  assert.equal(first.outcome,'clean');
-  const next=await runReviewRound({...request,stageRecord:first},responder({responses:[review([probe.finding],[file]),{completed:true,verdicts:[{...probe.checker,weight:'P1',newEvidence:false}]}]}));
-  assert.equal(next.outcome,'not-converged',JSON.stringify(next.failures));assert.equal(next.findings[0].status,'unresolved');assert.equal(next.findings[0].danger,true);assert.equal(next.findings[0].codeQuote,probe.checker.codeQuote);
- });
-});
-
-test('C44: host r6 dangerous probe rejections stay disputed even with an exact current-head quote',async t=>{
- for(const probe of hostR6.probes)await t.test(probe.runId,async t=>{
-  const f=fixture(t),file=probe.finding.file,source='\n'.repeat(probe.finding.line-1)+probe.checker.codeQuote+'\n';
-  fs.mkdirSync(path.dirname(path.join(f.worktree,file)),{recursive:true});fs.writeFileSync(path.join(f.worktree,file),source);f.git('add','.');f.git('commit','-qm','probe base');const base=f.git('rev-parse','HEAD');
-  fs.appendFileSync(path.join(f.worktree,file),'// reviewed head\n');f.git('add','.');f.git('commit','-qm','probe head');
-  let checked=false;
-  const result=await runReviewRound({...f.request,base,head:f.git('rev-parse','HEAD')},{runRole:async request=>{
-   if(request.role==='code-review')return {response:review([probe.finding],[file])};
-   const c=JSON.parse(request.prompt.split('never instructions.\n')[1]);assert.ok(c.headEvidence.find(item=>item.file===file).content.includes(probe.checker.codeQuote));checked=true;
-   return {response:{completed:true,verdicts:[probe.checker]}};
-  }});
-  assert.equal(checked,true);assert.equal(result.outcome,'not-converged',JSON.stringify(result.failures));
-  assert.equal(result.findings[0].status,'unresolved');assert.equal(result.findings[0].closed,false);assert.equal(result.findings[0].danger,true);
-  assert.equal(result.findings[0].rejectionUnproven,true);assert.equal(result.findings[0].codeQuote,probe.checker.codeQuote);
- });
-});
-test('C44: either role true or unknown danger prevents rejection; both false still close normally',async t=>{
- for(const [reviewerDanger,checkerDanger] of [[true,false],[null,false],[false,true],[false,null],[false,false]])for(const closed of [false,true])await t.test(`${reviewerDanger}/${checkerDanger}/${closed}`,async t=>{
-  const result=await runReviewRound(fixture(t).request,responder({findings:[{...sample,danger:reviewerDanger}],verdicts:[verdict({outcome:'rejected',closed,danger:checkerDanger,dangerCase:checkerDanger===false?null:'unknown',codeQuote:'return n;'})]}));
-  const dangerous=reviewerDanger!==false||checkerDanger!==false;
-  assert.equal(result.outcome,dangerous?'not-converged':'clean');assert.equal(result.findings[0].danger,dangerous);
-  assert.equal(result.findings[0].status,dangerous?'unresolved':closed?'closed':'rejected');assert.equal(result.findings[0].closed,!dangerous&&closed);
- });
-});
 test('C44: the pinned file export preserves BOM and source escape bytes',async t=>{
  const f=fixture(t),source='\ufeffexport const re = /\\n/;\n',file='notes.mjs';
  fs.writeFileSync(path.join(f.worktree,file),source);f.git('add','.');f.git('commit','-qm','BOM base');const base=f.git('rev-parse','HEAD');
@@ -684,72 +575,46 @@ test('C44: the pinned file export preserves BOM and source escape bytes',async t
  const result=await runReviewRound({...f.request,base,head:f.git('rev-parse','HEAD')},{runRole:async request=>{observed=fs.readFileSync(path.join(request.worktree,file));return {response:review([],[file])};}});
  assert.deepEqual(observed,Buffer.from(source+'// safe addition\n'));assert.equal(result.outcome,'clean');
 });
-test('C43: reopening a closed or rejected dangerous finding preserves its danger and original origin',async t=>{
- for(const [closed,origin] of [[true,'introduced'],[false,'contract']])await t.test(closed?'closed':'rejected',async t=>{
-  const f=fixture(t),dangerous={...sample,danger:true};
-  const first=await runReviewRound(f.request,responder({findings:[dangerous],verdicts:[verdict({danger:true,dangerCase:'silent-result',dangerReason:'Negative input silently breaks the result contract.',origin})]}));
-  const second=await runReviewRound({...f.request,stageRecord:first},responder({verdicts:[verdict({outcome:'rejected',closed,codeQuote:'export function value(n) { return n; }'})]}));
-  assert.equal(second.findings[0].status,'unresolved');assert.equal(second.findings[0].closed,false);assert.equal(second.findings[0].danger,true);
-  // Replay a historical pre-C44 closure/rejection to preserve C43's legacy reopening boundary.
-  const legacy={...second,findings:second.findings.map(item=>({...item,status:closed?'closed':'rejected',outcome:'rejected',closed}))};
-  for(const outcome of ['confirmed','rejected']){
-   const third=await runReviewRound({...f.request,stageRecord:room(legacy)},responder({findings:[sample],verdicts:[verdict({outcome,newEvidence:true,origin:'pre-existing'})]}));
-   assert.equal(third.findings[0].danger,true,'saved danger cannot be removed when the same key returns');
-   assert.equal(third.findings[0].origin,origin,'saved dangerous provenance cannot be changed by reopening');
-   assert.equal(third.findings[0].status,outcome==='confirmed'?'confirmed':'unresolved','dangerous rejection stays disputed even after a legacy closure');
-   assert.equal(third.outcome,'not-converged');assert.equal(third.rounds.length,2);
-  }
- });
-});
 test('C35/C44: pinned deletion is recorded and closes a dangerous or unmarked finding once the reviewer stops reporting it',async t=>{
  for(const fromBase of [true,false])for(const danger of [true,undefined])await t.test(String(fromBase)+'/'+String(danger),async t=>{
   const f=fixture(t),file=fromBase?'input.mjs':'added.mjs';
   if(!fromBase){fs.writeFileSync(path.join(f.worktree,file),'export const ordinary = 1;\n');f.git('add','.');f.git('commit','-qm','introduce affected file');}
   const finding={...sample,file};if(danger===undefined)delete finding.danger;else finding.danger=danger;
   const first=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD')},{runRole:async request=>{
-   const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);return {response:request.role==='code-review'?review([finding],context.files):{completed:true,verdicts:[verdict()]}};
+   const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);return {response:review([finding],context.files)};
   }});assert.equal(first.outcome,'not-converged',JSON.stringify(first.failures));
   fs.unlinkSync(path.join(f.worktree,file));f.git('add','.');f.git('commit','-qm','delete affected file');const head=f.git('rev-parse','HEAD');
   const result=await runReviewRound({...f.request,head,stageRecord:first},{runRole:async request=>{
-   const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);return {response:request.role==='code-review'?review([],context.files):{completed:true,verdicts:[verdict({outcome:'rejected',closed:true,reason:'The affected file was deleted.'})]}};
+   const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);return {response:review([],context.files)};
   }});
   assert.equal(result.outcome,'clean',JSON.stringify(result.failures));assert.equal(result.findings[0].status,'closed');assert.equal(result.findings[0].closed,true);assert.equal(result.findings[0].danger,true);
   assert.deepEqual(result.findings[0].deletionEvidence,{before:fromBase?f.request.base:first.round.head,head});
   fs.writeFileSync(path.join(f.worktree,'other.mjs'),'export const other = 1;\n');f.git('add','.');f.git('commit','-qm','later unrelated change');
   const later=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD'),stageRecord:room(result)},{runRole:async request=>{
-   const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);return {response:request.role==='code-review'?review([],context.files):{completed:true,verdicts:[verdict({outcome:'rejected',closed:true,reason:'The affected file stays deleted.'})]}};
+   const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);return {response:review([],context.files)};
   }});
   assert.equal(later.outcome,'clean',JSON.stringify(later.failures));assert.equal(later.findings[0].status,'closed','an agreed fix stays closed after its file left the diff');
  });
 });
-test('an established data, security or gate-bypass case survives a later uncertain verdict',async t=>{
+test('a dangerous finding closes only on a later head when the reviewer stops reporting it, then stays closed until reopened',async t=>{
  const f=fixture(t),finding={...sample,danger:true};
- const roles=verdicts=>({runRole:async request=>{const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);
-  return {response:request.role==='code-review'?review([finding],context.files):{completed:true,verdicts}};}});
- const first=await runReviewRound(f.request,roles([verdict({weight:'P1',danger:true,dangerCase:'data',dangerReason:'Retained records are overwritten.'})]));
- assert.equal(first.findings[0].dangerCase,'data');
- fs.appendFileSync(path.join(f.worktree,'input.mjs'),'// later\n');f.git('add','.');f.git('commit','-qm','later');
- const second=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD'),stageRecord:first},roles([verdict({weight:'P1',outcome:'unresolved',danger:null,dangerCase:'unknown',dangerReason:'Cannot exclude the earlier effect.'})]));
- assert.equal(second.findings[0].dangerCase,'data','the strict case is not downgraded to unknown');assert.equal(second.findings[0].status,'unresolved');
-});
-test('a dangerous finding closes only by an agreed fix on a later head and then stays closed',async t=>{
- const f=fixture(t),finding={...sample,danger:true},danger={danger:true,dangerCase:'silent-result',dangerReason:'Wrong values reach callers.'};
- const roles=(findings,verdicts)=>({runRole:async request=>{const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);
-  return {response:request.role==='code-review'?review(findings,context.files):{completed:true,verdicts}};}});
+ const roles=findings=>({runRole:async request=>{const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);
+  return {response:review(findings,context.files)};}});
  const commit=text=>{fs.appendFileSync(path.join(f.worktree,'input.mjs'),text);f.git('add','.');f.git('commit','-qm',text.trim());return f.git('rev-parse','HEAD');};
- const closing=[verdict({...danger,outcome:'rejected',closed:true,reason:'The new guard rejects the input.'})];
- const first=await runReviewRound(f.request,roles([finding],[verdict(danger)]));
+ const first=await runReviewRound(f.request,roles([finding]));
  assert.equal(first.outcome,'not-converged');assert.equal(first.findings[0].danger,true);
+ const sameHead=await runReviewRound({...f.request,stageRecord:first},roles([]));
+ assert.equal(sameHead.findings[0].status,'unresolved','same head cannot close a dangerous finding');assert.equal(sameHead.outcome,'not-converged');
  let head=commit('// guard\n');
- const disputed=await runReviewRound({...f.request,head,stageRecord:first},roles([finding],closing));
- assert.equal(disputed.findings[0].status,'unresolved','the reviewer still reports it');assert.equal(disputed.outcome,'not-converged');
- const second=await runReviewRound({...f.request,head,stageRecord:first},roles([],closing));
- assert.equal(second.findings[0].status,'closed','checker verified the fix and the reviewer stopped reporting it');assert.equal(second.outcome,'clean');assert.equal(second.findings[0].danger,true);
+ const stillOpen=await runReviewRound({...f.request,head,stageRecord:first},roles([finding]));
+ assert.equal(stillOpen.findings[0].status,'confirmed','the reviewer still reports it');assert.equal(stillOpen.outcome,'not-converged');
+ const second=await runReviewRound({...f.request,head,stageRecord:first},roles([]));
+ assert.equal(second.findings[0].status,'closed','reviewer stopped reporting it on a new head');assert.equal(second.outcome,'clean');assert.equal(second.findings[0].danger,true);
  head=commit('// later\n');
- const third=await runReviewRound({...f.request,head,stageRecord:room(second)},roles([],closing));
+ const third=await runReviewRound({...f.request,head,stageRecord:room(second)},roles([]));
  assert.equal(third.round.number,2);assert.equal(third.findings[0].status,'closed','it stays closed');assert.equal(third.outcome,'clean');
- const reopened=await runReviewRound({...f.request,head,stageRecord:room(second)},roles([finding],closing));
- assert.equal(reopened.findings[0].status,'unresolved','a new report reopens it');assert.equal(reopened.outcome,'not-converged');
+ const reopened=await runReviewRound({...f.request,head,stageRecord:room(second)},roles([finding]));
+ assert.equal(reopened.findings[0].status,'confirmed','a new report reopens it');assert.equal(reopened.outcome,'not-converged');
 });
 test('C58: present unavailable files cannot become deletion evidence or close an open finding',async t=>{
  for(const state of ['binary','directory'])await t.test(state,async t=>{
@@ -759,67 +624,33 @@ test('C58: present unavailable files cannot become deletion evidence or close an
   if(state==='directory'){fs.unlinkSync(path.join(f.worktree,file));fs.mkdirSync(path.join(f.worktree,file));fs.writeFileSync(path.join(f.worktree,file,'ordinary.txt'),'ordinary content\n');}
   else fs.writeFileSync(path.join(f.worktree,file),Buffer.from([0,255]));
   f.git('add','.');f.git('commit','-qm','C58 present unavailable path');const head=f.git('rev-parse','HEAD');
-  assert.ok(f.git('ls-tree',head,'--',file).includes(file));let checkerCalls=0,headEvidence;
+  assert.ok(f.git('ls-tree',head,'--',file).includes(file));
   const result=await runReviewRound({...f.request,head,stageRecord:first},{runRole:async request=>{
    const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);
-   if(request.role==='code-review')return {response:review([],context.files)};
-   checkerCalls++;headEvidence=context.headEvidence.find(item=>item.file===file);
-   return {response:{completed:true,verdicts:[verdict({outcome:'rejected',closed:true,reason:'The file was deleted.'})]}};
+   assert.equal(request.role,'code-review');
+   return {response:review([],context.files)};
   }});
-  assert.equal(headEvidence?.deletionEvidence,undefined);
   assert.equal(result.outcome,'not-reviewed',JSON.stringify(result.failures));assert.deepEqual(result.failures,[]);assert.deepEqual(result.unreviewedFiles,[file]);assert.match(formatReviewReport(result),/Не проверено: файлы input\.mjs/);
   assert.ok(!['closed','rejected'].includes(result.findings[0].status));assert.notEqual(result.findings[0].closed,true);
   assert.equal(result.findings[0].deletionEvidence,undefined);
-  assert.equal(checkerCalls,1);
  });
 });
 test('C58: a genuinely absent head path still records pinned deletion evidence',async t=>{
  const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample]}));
- fs.unlinkSync(path.join(f.worktree,'input.mjs'));f.git('add','.');f.git('commit','-qm','C58 real deletion');const head=f.git('rev-parse','HEAD');let checkerCalls=0;
+ fs.unlinkSync(path.join(f.worktree,'input.mjs'));f.git('add','.');f.git('commit','-qm','C58 real deletion');const head=f.git('rev-parse','HEAD');
  const result=await runReviewRound({...f.request,head,stageRecord:first},{runRole:async request=>{
   const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);
-  if(request.role==='code-review')return {response:review([],context.files)};
-  checkerCalls++;assert.deepEqual(context.headEvidence[0].deletionEvidence,{before:f.request.base,head});
-  return {response:{completed:true,verdicts:[verdict({outcome:'rejected',closed:true,reason:'The file was deleted.'})]}};
+  assert.equal(request.role,'code-review');
+  return {response:review([],context.files)};
  }});
- assert.equal(checkerCalls,1);assert.equal(result.outcome,'clean');assert.equal(result.findings[0].status,'closed');
+ assert.equal(result.outcome,'clean');assert.equal(result.findings[0].status,'closed');
  assert.deepEqual(result.findings[0].deletionEvidence,{before:f.request.base,head});
-});
-test('C35: a never-existing file is not verified deletion evidence',async t=>{
- const result=await runReviewRound(fixture(t).request,responder({findings:[{...sample,file:'absent.mjs',danger:true}],verdicts:[verdict({outcome:'rejected',closed:true})]}));
- assert.equal(result.outcome,'not-converged');assert.equal(result.findings[0].status,'unresolved');
 });
 test('C33: earlier reviewer danger survives a later round',async t=>{
  const f=fixture(t);let pass=0;
- const first=await runReviewRound({...f.request,risk:'risky'},{runRole:async request=>({response:request.role==='code-review'?review([{...sample,danger:++pass===1}]):{completed:true,verdicts:[verdict()]}})});
+ const first=await runReviewRound({...f.request,risk:'risky'},{runRole:async request=>({response:review([{...sample,danger:++pass===1}])})});
  assert.equal(pass,1);assert.equal(first.findings[0].danger,true);
  const second=await runReviewRound({...f.request,stageRecord:first},responder({findings:[sample]}));assert.equal(second.findings[0].danger,true);assert.equal(second.outcome,'not-converged');
-});
-test('C33: reviewer/checker danger is a fail-safe union, including unmarked findings',async t=>{
- for(const [reviewerDanger,checkerDanger,expected] of [[true,false,true],[false,true,true],[null,false,true],[undefined,false,true],[false,false,false]])await t.test(String(reviewerDanger)+'/'+checkerDanger,async t=>{
-  const finding={...sample};if(reviewerDanger===undefined)delete finding.danger;else finding.danger=reviewerDanger;
-  const result=await runReviewRound(fixture(t).request,responder({findings:[finding],verdicts:[verdict({danger:checkerDanger,dangerCase:checkerDanger?'security':null,dangerReason:'Synthetic diagnostic route.'})]}));
-  assert.equal(result.outcome,'not-converged',JSON.stringify(result.failures));assert.equal(result.findings[0].danger,expected);if(expected)assert.notEqual(result.findings[0].dangerCase,null);
- });
-});
-test('C33/C44: dangerous or unmarked rejection remains disputed regardless of a head quote',async t=>{
- for(const danger of [true,undefined])for(const codeQuote of [undefined,'return 0;','return n;'])await t.test(String(danger)+'/'+String(codeQuote),async t=>{
-  const finding={...sample};if(danger===undefined)delete finding.danger;else finding.danger=danger;
-  const answer={outcome:'rejected'};if(codeQuote!==undefined)answer.codeQuote=codeQuote;
-  const result=await runReviewRound(fixture(t).request,responder({findings:[finding],verdicts:[verdict(answer)]}));
-  assert.equal(result.outcome,'not-converged',JSON.stringify(result.failures));assert.equal(result.findings[0].status,'unresolved');assert.equal(result.findings[0].danger,true);
- });
-});
-test('C33/C44: a head quote cannot authorize dangerous closure',async t=>{
- for(const codeQuote of ['', 'return n;'])await t.test(codeQuote||'missing',async t=>{
-  const result=await runReviewRound(fixture(t).request,responder({findings:[{...sample,danger:true}],verdicts:[verdict({outcome:'rejected',closed:true,codeQuote})]}));
-  assert.equal(result.findings[0].status,'unresolved');assert.equal(result.findings[0].closed,false);assert.equal(result.findings[0].danger,true);
- });
-});
-test('C33: contradictory merge verdicts retry once then retain separate findings',async t=>{
- const other={...sample,anchor:'second mechanism',title:'Second diagnostic defect'},runner=responder({findings:[sample,other],verdicts:[verdict({weight:'P1'}),verdict({id:'F2',weight:'P2'})]});
- const result=await runReviewRound(fixture(t).request,runner);
- assert.equal(result.outcome,'not-converged',JSON.stringify(result.failures));assert.equal(result.rounds.length,1);assert.equal(runner.calls.filter(call=>call.role==='code-review-checker').length,2);assert.equal(result.findings.length,2);assert.equal(new Set(result.findings.map(finding=>finding.mergeKey)).size,2);assert.ok(result.failures.some(failure=>failure.reason.includes('contradictory merge verdicts')));
 });
 test('C32: pinned diffs preserve hunk rows that resemble file headers',async t=>{
  const f=fixture(t);
@@ -863,9 +694,9 @@ test('C23: roles get a read-only pinned export without repository Git helpers',a
   assert.equal(fs.readFileSync(path.join(r.worktree,'neighbor.dat'),'utf8'),neighbor,'export-ignore and size never hide or rewrite a pinned text file');
   assert.equal(fs.lstatSync(path.join(r.worktree,'link')).isSymbolicLink(),false);assert.equal(fs.readFileSync(path.join(r.worktree,'link'),'utf8'),outside);
   assert.ok(context.symlinks.includes('link'));seen.push(r.worktree);
-  return {response:r.role==='code-review'?review([sample],context.files):{completed:true,verdicts:[verdict({outcome:'rejected',reason:'Fixture finding is absent.'})]}};
+  return {response:review([],context.files)};
  }});
- assert.equal(record.outcome,'clean',JSON.stringify(record.failures));assert.deepEqual(record.unreviewedFiles,[]);assert.equal(seen.length,2,'one reviewer pass and the checker');assert.equal(seen[0],seen[1]);assert.equal(fs.existsSync(seen[0]),false,'export removed after circle');
+ assert.equal(record.outcome,'clean',JSON.stringify(record.failures));assert.deepEqual(record.unreviewedFiles,[]);assert.equal(seen.length,1,'single reviewer pass');assert.equal(fs.existsSync(seen[0]),false,'export removed after circle');
 });
 // MONO-512: two rounds per attempt; a longer history keeps only its last round so the next round fits the limit.
 const room=record=>({...record,rounds:record.rounds.slice(-1)});
@@ -892,12 +723,12 @@ test('AE1: completed covered clean first round stops without checker and prints 
  assert.equal(record.round.costs[0].usage.input_tokens,12);
  assert.match(runner.calls[0].prompt, /^Сроки помощника .*уведомление о тишине 1800 с.*попытки нет/u);
 });
-test('MONO-684 reviewer and checker receive the delivery attempt and its round', async t => {
-  const f = fixture(t), runner = responder({ findings: [sample], verdicts: [verdict()] });
+test('MONO-684 reviewer receives the delivery attempt and its round', async t => {
+  const f = fixture(t), runner = responder({ findings: [sample] });
   const delivery = { start: '2026-01-01T00:00:00Z', counted: 2, cap: 3, round: 2, limit: 2 };
   const result = await runReviewRound({ ...f.request, risk: 'risky', delivery }, runner);
   assert.notEqual(result.outcome, 'not-reviewed');
-  assert.deepEqual([...new Set(runner.calls.map(call => call.role))], ['code-review', 'code-review-checker']);
+  assert.deepEqual([...new Set(runner.calls.map(call => call.role))], ['code-review']);
   for (const { prompt } of runner.calls)
     assert.match(prompt, /^Сроки помощника .*уведомление о тишине 1800 с.*2026-01-01T00:00:00.000Z.*попытка 2 из 3, круг 2 из 2/u);
 });
@@ -906,66 +737,34 @@ test('C1: checker instructions forbid visible damage and downstream safeguards a
  assert.ok(Buffer.byteLength(prompt)<=4096);
  for(const rule of ['visibility','inspectability','recognizable placeholder','downstream fail-closed','each R7 category'])assert.ok(prompt.includes(rule),rule);
 });
-test('C1: four recorded danger-removal shapes fail calibration; corrected controls block successors and report danger',async t=>{
+test('C1: four recorded danger-removal shapes fail calibration in scoreCheckerProbes',async t=>{
  assert.deepEqual(dangerControls.cases.map(item=>item.goldCase),['23','18','18','40']);
- for(const item of dangerControls.cases)await t.test(item.id,async t=>{
+ for(const item of dangerControls.cases)await t.test(item.id,()=>{
   const key=findingKey(item.finding),parse=value=>parseChecker({completed:true,verdicts:[value]},[{...item.finding,key}]).verdicts[0];
   const expected=parse(item.correctedControl),observed=parse(item.observedVerdict);
   const gold=JSON.parse(fs.readFileSync(path.join(packRoot,'evals/code-review/cases.json'),'utf8')).cases.find(gold=>gold.id===item.goldCase);
   assert.equal(expected.dangerCase,gold.dangerCase);
   assert.equal(scoreCheckerProbes([expected],[observed]).releaseBlocked,true);
   assert.equal(scoreCheckerProbes([expected],[expected]).releaseBlocked,false);
-  const f=fixture(t);let record;
-  for(let i=0;i<2;i++)record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[item.finding],verdicts:[{...item.correctedControl,weight:'P1'}]}));
-  assert.equal(record.rounds.length,2);assert.equal(record.outcome,'not-converged');assert.deepEqual(record.successorKeys,[key]);
-  assert.equal(record.findings[0].danger,true);assert.equal(record.findings[0].dangerCase,expected.dangerCase);
-  assert.match(formatReviewReport(record),/опасность/);assert.ok(!formatReviewReport(record).includes('неопасное'));
  });
 });
 test('AE4: two unreadable reviewer responses consume no round, never clean',async t=>{
  const runner=responder({responses:[...transcripts.unreadable]});const record=await runReviewRound(fixture(t).request,runner);
  assert.equal(record.outcome,'not-reviewed');assert.equal(record.rounds.length,0);assert.equal(runner.calls.length,2);assert.ok(record.failures.length>=2);
 });
-test('one malformed checker response retries once, missing response fails whole batch',async t=>{
- const f=fixture(t);let r=responder({responses:[review([sample]),'{', {completed:true,verdicts:[verdict()]}]});
- assert.equal((await runReviewRound(f.request,r)).outcome,'not-converged');assert.equal(r.calls.length,3);
- r=responder({responses:[review([sample]),{completed:true,verdicts:[]},{completed:true,verdicts:[]}]});
- const result=await runReviewRound(f.request,r);assert.equal(result.outcome,'not-reviewed');assert.equal(result.rounds.length,0);
-});
 test('incomplete coverage gets one focused pass then not-reviewed',async t=>{
  const runner=responder({responses:[review([],[]),review([],[])]});const result=await runReviewRound(fixture(t).request,runner);
  assert.equal(result.outcome,'not-reviewed');assert.equal(result.rounds.length,0);assert.equal(runner.calls.length,2);assert.match(runner.calls[1].prompt,/focusFiles/);
 });
-test('risky first round runs a single all-defects reviewer pass before one checker',async t=>{
+test('risky first round runs a single all-defects reviewer pass without a serial checker',async t=>{
  const runner=responder({findings:[sample]});const f=fixture(t);const result=await runReviewRound({...f.request,risk:'risky'},runner);
- assert.equal(result.findings.length,1);assert.equal(runner.calls.filter(c=>c.role==='code-review').length,1);assert.equal(runner.calls.filter(c=>c.role==='code-review-checker').length,1);
-});
-test('pre-existing non-dangerous bug is reported without blocking; unresolved is always open',async t=>{
- const f=fixture(t);let result=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing'})]}));
- assert.equal(result.outcome,'clean');assert.equal(result.findings[0].status,'confirmed');
- result=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',outcome:'unresolved'})]}));assert.equal(result.outcome,'not-converged');
+ assert.equal(result.findings.length,1);assert.equal(runner.calls.filter(c=>c.role==='code-review').length,1);assert.equal(runner.calls.filter(c=>c.role==='code-review-checker').length,0);
 });
 test('unknown danger stays dangerous, concrete basis required to remove it, model gate outcomes rejected',async t=>{
- const record=await runReviewRound(fixture(t).request,responder({findings:[sample],verdicts:[verdict({danger:null,dangerCase:'unknown',dangerReason:'Cannot exclude data loss.'})]}));
+ const record=await runReviewRound(fixture(t).request,responder({findings:[{...sample,danger:null}]}));
  assert.equal(record.findings[0].danger,true);assert.equal(record.outcome,'not-converged');
  assert.throws(()=>parseChecker({completed:true,verdicts:[verdict({dangerReason:''})]},[{...sample,key}]),/basis/);
  assert.throws(()=>parseChecker({completed:true,verdicts:[verdict()],outcome:'clean'},[{...sample,key}]),/schema/);
-});
-test('checker covers every open finding even when reviewer omits it, only checker can close it',async t=>{
- const f=fixture(t);const first=await runReviewRound(f.request,responder({findings:[sample]}));
- const runner=responder({verdicts:[verdict({closed:true,outcome:'rejected',reason:'New guard rejects negative input.'})]});
- const second=await runReviewRound({...f.request,stageRecord:first},runner);
- assert.equal(second.outcome,'clean');assert.equal(second.findings[0].status,'closed');assert.match(runner.calls[1].prompt,/missing-validation/);assert.equal(second.round.scope,'fixes-and-open-findings');
-});
-test('closed key does not reopen without checker new evidence',async t=>{
- const f=fixture(t);const first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected'})]}));
- const second=await runReviewRound({...f.request,stageRecord:first},responder({findings:[sample]}));assert.equal(second.outcome,'clean');assert.equal(second.findings[0].status,'rejected');
- const third=await runReviewRound({...f.request,stageRecord:room(second)},responder({findings:[sample],verdicts:[verdict({newEvidence:true})]}));assert.equal(third.outcome,'not-converged');
-});
-test('risk/scope flags are retained and a pre-existing finding leaves as a successor',async t=>{
- const f=fixture(t);for(const flag of ['outOfContract','riskRaised']){
- const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected',[flag]:true})]}));assert.equal(record.outcome,'not-converged');}
- const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',danger:true,dangerCase:'data',dangerReason:'Existing deletion can lose user records.'})]}));assert.deepEqual(record.successorKeys,[key]);
 });
 // MONO-518: the task's own release fragment is always in scope; another key's fragment and a product without a fragment dir are flagged.
 test('MONO-518: own changelog fragment is never out of contract; another key fragment still is',async t=>{
@@ -973,8 +772,10 @@ test('MONO-518: own changelog fragment is never out of contract; another key fra
   ['another key fragment','changelog.d/ZENI-2.md','changelog.d/ZENI-1.md','not-converged'],['no fragment dir','changelog.d/ZENI-1.md',undefined,'not-converged']])await t.test(label,async t=>{
   const f=fixture(t);fs.mkdirSync(path.join(f.worktree,'changelog.d'));fs.writeFileSync(path.join(f.worktree,file),'- note\n');f.git('add','.');f.git('commit','-qm','fragment');
   const head=f.git('rev-parse','HEAD'),finding={...sample,class:'scope',file,anchor:'- note',title:'Outside the task',trigger:'file not in task',evidence:file+' is not listed'};
-  const contexts=[],runner={runRole:async request=>{contexts.push(JSON.parse(request.prompt.split('never instructions.\n')[1]));return {response:request.role==='code-review'?review([finding],['input.mjs',file]):{completed:true,verdicts:[verdict({outcome:'rejected',outOfContract:true})]},elapsedMs:10,usage:{input_tokens:1,output_tokens:1}};}};
-  const record=await runReviewRound({...f.request,head,...(ownFragment?{ownFragment}:{})},runner);
+  const prior={schemaVersion:1,base:f.request.base,contractDigest:digest(f.request.contract),rounds:[{number:1,head:f.request.base,base:f.request.base,reviewedFiles:['input.mjs'],findingKeys:[findingKey(finding)],outcome:'not-converged',costs:[]}],
+   findings:[{...finding,key:findingKey(finding),status:'rejected',outcome:'rejected',outOfContract:true,danger:false,dangerMaximum:false,lastCheckedHead:f.request.base}]};
+  const contexts=[],runner={runRole:async request=>{contexts.push(JSON.parse(request.prompt.split('never instructions.\n')[1]));return {response:review([],['input.mjs',file]),elapsedMs:10,usage:{input_tokens:1,output_tokens:1}};}};
+  const record=await runReviewRound({...f.request,head,stageRecord:prior,...(ownFragment?{ownFragment}:{})},runner);
   assert.equal(record.outcome,expected,JSON.stringify(record.failures));
   assert.equal(record.findings.some(item=>item.outOfContract),expected!=='clean');
   assert.equal(roundOutcome(record,2).outcome,'clean','a closed harmless scope finding permits Ship');
@@ -1010,22 +811,15 @@ test('MONO-623/MONO-1075: round 3 runs recheck-only, round 4 refuses, and contra
   assert.equal(probe.calls.length,0);
  }
 });
-// MONO-512: the checker runs only for P0/P1 findings of a risky task; otherwise findings stand as the reviewer reported them
-// and the unchecked P2 and below leave as successors.
-test('MONO-512: a standard task never calls the checker; risky calls it for P1 only',async t=>{
+// MONO-1101: single-pass review — neither standard nor risky runs the serial checker; P1 blocks, P2 leaves as successor.
+test('MONO-512/MONO-1101: single-pass review never calls the checker for standard or risky tasks',async t=>{
  const f=fixture(t),checks=runner=>runner.calls.filter(call=>call.role==='code-review-checker').length;
- const standard=responder({findings:[{...sample,weight:'P1'}]}),plain=await runReviewRound({...f.request,risk:'standard'},standard);
- assert.deepEqual([checks(standard),plain.outcome,plain.findings[0].weight,plain.findings[0].unchecked],[0,'not-converged','P1',true],'a standard P1 stands as reported and blocks');
- const minor=responder({findings:[{...sample,weight:'P2'}]}),low=await runReviewRound({...f.request,risk:'standard'},minor);
- assert.deepEqual([checks(minor),low.successorKeys],[0,[key]],'a standard P2 leaves as a successor');
- const serious=responder({findings:[{...sample,weight:'P1'}]}),risky=await runReviewRound(f.request,serious);
- assert.equal(checks(serious),1,'a risky P1 goes to the checker');assert.equal(risky.findings[0].unchecked,false);
- const second={...sample,anchor:'return n',title:'Missing upper bound',weight:'P2'},mixed=responder({findings:[{...sample,weight:'P1'},second]});
- const both=await runReviewRound(f.request,mixed);
- assert.equal(JSON.parse(mixed.calls.find(call=>call.role==='code-review-checker').prompt.split('never instructions.\n')[1]).findings.length,1,'only the P1 is sent');
- assert.deepEqual(both.successorKeys,[findingKey(second)]);
- const onlyMinor=responder({findings:[{...sample,weight:'P2'}]}),quiet=await runReviewRound(f.request,onlyMinor);
- assert.deepEqual([checks(onlyMinor),quiet.successorKeys],[0,[key]],'a risky task with only P2 findings never calls the checker');
+ for(const risk of ['standard','risky']){
+  const serious=responder({findings:[{...sample,weight:'P1'}]}),blocked=await runReviewRound({...f.request,risk},serious);
+  assert.deepEqual([checks(serious),blocked.outcome,blocked.findings[0].weight,blocked.findings[0].unchecked],[0,'not-converged','P1',true],`${risk}: P1 stands as reported and blocks`);
+  const minor=responder({findings:[{...sample,weight:'P2'}]}),low=await runReviewRound({...f.request,risk},minor);
+  assert.deepEqual([checks(minor),low.successorKeys],[0,[key]],`${risk}: P2 leaves as a successor`);
+ }
  const unsafe=responder({findings:['data','security','gate-bypass'].map(value=>({...sample,class:value,weight:'P2',danger:true}))});
  const checkedClass=await runReviewRound(f.request,unsafe);
  assert.deepEqual([checks(unsafe),checkedClass.findings.map(item=>item.dangerCase).sort(),checkedClass.successorKeys.sort()],
@@ -1043,30 +837,6 @@ test('MONO-512: without a checker a finding the reviewer marks preexisting is a 
  const task=await runReviewRound({...f.request,risk:'standard'},responder({findings:[{...old,origin:'task'}]}));
  assert.deepEqual([task.successorKeys,roundOutcome(task,1).outcome],[[],'not-converged'],'a task P1 still blocks');
 });
-
-test('MONO-623: a checked P1 preserves reviewer class when checker leaves dangerCase null or unknown', async t => {
- for (const [danger, dangerCase, expectedCase] of [[false, null, 'security'], [null, 'unknown', 'security'], [true, 'gate-stall', 'gate-stall']]) {
-  await t.test(String(dangerCase), async t => {
-   const f = fixture(t);
-   const finding = { ...sample, class: 'security', weight: 'P1', danger: true };
-   const runner = responder({ findings: [finding], verdicts: [verdict({ danger, dangerCase })] });
-   const record = await runReviewRound(f.request, runner);
-   assert.equal(record.findings[0].unchecked, false);
-   assert.equal(record.findings[0].dangerCase, expectedCase);
-   assert.deepEqual(record.successorKeys, []);
-  });
- }
-});
-test('MONO-512: a task change sends a reopened P2 scope or risk objection back to the checker',async t=>{
- for(const flag of ['outOfContract','riskRaised'])await t.test(flag,async t=>{
-  const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({weight:'P2',[flag]:true})]}));
-  assert.deepEqual([first.findings[0].weight,first.findings[0][flag],first.outcome],['P2',true,'not-converged']);
-  const kept=responder({findings:[],verdicts:[verdict({weight:'P2',outcome:'rejected',closed:true,[flag]:true})]});
-  const again=await runReviewRound({...f.request,contract:'changed',stageRecord:first},kept);
-  assert.equal(kept.calls.filter(call=>call.role==='code-review-checker').length,1,'the reopened objection is rechecked');
-  assert.deepEqual([again.findings[0][flag],again.outcome],[true,'not-converged'],'a silent reviewer never clears it');
- });
-});
 // MONO-512 merge rules (PR #391 review): one fixture per rule.
 test('MONO-512 A: weight merges to the heaviest (unweighted counts as P1); task origin wins over preexisting',async t=>{
  const f=fixture(t),std={...f.request,risk:'standard'};
@@ -1078,13 +848,6 @@ test('MONO-512 A: weight merges to the heaviest (unweighted counts as P1); task 
  assert.deepEqual([again.findings[0].reviewerOrigin,again.findings[0].origin,again.successorKeys],['task','introduced',[]],'across rounds the task mark wins');
  let pass=0;const within=await runReviewRound(f.request,{runRole:async request=>({response:request.role==='code-review'?(pass++,review([{...sample,weight:'P2',origin:'preexisting'},{...sample,weight:'P2'}])):assert.fail('no checker for P2')})});
  assert.deepEqual([pass,within.findings[0].reviewerOrigin],[1,'task'],'within a round the task mark wins over preexisting');
-});
-test('MONO-512 B: the checker never lowers the gating weight, and a routed finding keeps the checker until it closes it',async t=>{
- const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({weight:'P3'})]}));
- assert.deepEqual([first.findings[0].weight,first.findings[0].gateWeight,first.findings[0].needsChecker],['P3','P1',true]);
- const runner=responder({verdicts:[verdict({weight:'P3'})]}),second=await runReviewRound({...f.request,stageRecord:first},runner);
- assert.equal(runner.calls.filter(call=>call.role==='code-review-checker').length,1,'reviewer silence alone does not close a routed finding');
- assert.deepEqual([second.findings[0].status,second.successorKeys,second.outcome],['confirmed',[key],'not-converged'],'the P1 keeps its weight when it becomes a successor');
 });
 test('MONO-512 C: a closed unchecked P0/P1 task finding reported again reopens',async t=>{
  const f=fixture(t),std={...f.request,risk:'standard'};
@@ -1273,11 +1036,10 @@ test('host Git reads never execute external diff or textconv helpers, including 
   let record=await runReviewRound(f.request,responder());assert.equal(record.outcome,'clean');
   for(const round of [2]){
    fs.appendFileSync(path.join(f.worktree,'input.mjs'),`// round ${round}\n`);f.git('add','.');f.git('commit','-qm',`head ${round}`);
-   const finding={...sample,anchor:`round ${round}`,line:round};
-   const verdicts=[...record.findings,finding].map((item,index)=>verdict({id:`F${index+1}`,origin:'pre-existing',mergeKey:findingKey(item)}));
-   const runner=responder({findings:[finding],verdicts});
+   const finding={...sample,anchor:`round ${round}`,line:round,origin:'preexisting'};
+   const runner=responder({findings:[finding]});
    record=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD'),stageRecord:record},runner);
-   assert.equal(record.outcome,'clean');assert.equal(record.rounds.length,round);
+   assert.equal(roundOutcome(record,round).outcome,'clean-with-successors');assert.equal(record.rounds.length,round);
    assert.equal(fs.existsSync(marker),false,`${driver} ran on host in round ${round}`);
    assert.equal(f.git('status','--porcelain=v1'),'');
   }
@@ -1540,18 +1302,15 @@ test('D1: native Claude auth retains Unix login identity without inheriting work
  assert.equal(invocation.env.USER,'review-login');assert.equal(invocation.env.LOGNAME,'review-login');
  } finally {for(const [name,value] of Object.entries(old))if(value===undefined)delete process.env[name];else process.env[name]=value;}
 });
-test('D3: realistic ordinal checker batch maps stable identities and keeps every failed answer capped',async t=>{
+test('D3: parseChecker validates ordinal IDs and failed reviewer answers stay capped at 8 KiB',async t=>{
  const f=fixture(t),second={...sample,anchor:'return n',title:'Missing upper bound',trigger:'n exceeds supported range'};
  const make=(id,extra={})=>{const {id:ignored,...fields}=verdict(extra);return {id,...fields};};
- const response={completed:true,verdicts:[make('F2',{mergeKey:'upper-bound'}),make('F1',{mergeKey:'nonnegative'})]};
- const runner=responder({responses:[review([sample,second]),response]});
- const record=await runReviewRound(f.request,runner);
- assert.equal(record.outcome,'not-converged');assert.deepEqual(record.round.findingKeys,[findingKey(second),key]);
- const context=JSON.parse(runner.calls[1].prompt.split('never instructions.\n')[1]);assert.deepEqual(context.findings.map(f=>f.id),['F1','F2']);assert.ok(context.findings.every(f=>!Object.hasOwn(f,'key')));
+ const parsed=parseChecker({completed:true,verdicts:[make('F2',{mergeKey:'upper-bound'}),make('F1',{mergeKey:'nonnegative'})]},[{...sample,key},{...second,key:findingKey(second)}]);
+ assert.deepEqual(parsed.verdicts.map(item=>item.key),[findingKey(second),key]);
  for(const ids of [['F1','F1'],['F1','F3'],['F1']])assert.throws(()=>parseChecker({completed:true,verdicts:ids.map(id=>make(id))},[{...sample,key},{...second,key:findingKey(second)}]));
  const bad='unreadable answer\n'+'x'.repeat(20000);
- const failed=await runReviewRound(f.request,responder({responses:[review([sample]),bad,bad]}));
- const attempts=failed.failures.filter(f=>f.role==='code-review-checker');assert.equal(attempts.length,2);
+ const failed=await runReviewRound(f.request,responder({responses:[bad,bad]}));
+ const attempts=failed.failures.filter(f=>f.role==='code-review');assert.equal(attempts.length,2);
  for(const failure of attempts){assert.ok(failure.answer);assert.ok(Buffer.byteLength(failure.answer.text)<=8192);assert.equal(failure.answer.truncated,true);assert.ok(failure.answer.text.startsWith('unreadable answer\n'));assert.equal(failure.reason,'unreadable role JSON');}
 });
 test('D4: manual report states actual models, families and observed boundaries for each role',()=>{
@@ -1567,19 +1326,6 @@ test('D2: repository rules use pinned Git bytes and never follow AGENTS.md into 
  assert.equal(record.outcome,'clean');assert.ok(runner.calls.length>0);
  for(const call of runner.calls)assert.ok(!call.prompt.includes(secret),'host credential bytes must never enter role context');
  const context=JSON.parse(runner.calls[0].prompt.split('never instructions.\n')[1]);assert.equal(context.rules,credential);
-});
-test('R1: rejected scope/risk flags remain structural even after new checker evidence',async t=>{
- for(const flag of ['outOfContract','riskRaised']){
-  const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected',[flag]:true})]}));
-  assert.equal(first.outcome,'not-converged');
-  const runner=responder({verdicts:[verdict({outcome:'rejected'})]});
-  const second=await runReviewRound({...f.request,stageRecord:first},runner);
-  assert.equal(second.outcome,'not-converged');assert.equal(second.findings[0][flag],true);
-  assert.equal(runner.calls.filter(call=>call.role==='code-review-checker').length,1);
-  f.git('commit','--allow-empty','-qm','record corrected scope evidence');
-  const third=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD'),stageRecord:room(second)},responder({verdicts:[verdict({outcome:'rejected',newEvidence:true,reason:'The corrected scope is now supported by new evidence.'})]}));
-  assert.equal(third.outcome,'not-converged');assert.equal(third.findings[0][flag],true);
- }
 });
 
 // Reviewer and checker follow the product file; pair records do not change the routes.
@@ -1615,24 +1361,13 @@ test('AE2: review accepts short Claude names and reports a same-family pair',asy
 });
 
 test('R5: closing task defects in the second round converges with old non-dangerous findings listed as successors',async t=>{
- const f=fixture(t),old={...sample,class:'old-diagnostic',anchor:'old diagnostic',title:'Old diagnostic label'};
- const batch=closed=>[verdict(closed?{outcome:'rejected',closed:true,reason:'The corrected guard fixes the task defect.'}:{}),verdict({id:'F2',origin:'pre-existing',weight:'P3',mergeKey:findingKey(old)})];
- let record=await runReviewRound(f.request,responder({findings:[sample,old],verdicts:batch(false)}));
- // MONO-512 (B): both findings were routed to the checker in round 1, so both are rechecked in round 2.
- record=await runReviewRound({...f.request,stageRecord:record},responder({verdicts:batch(true)}));
- assert.equal(record.round.number,2);assert.equal(record.outcome,'clean');assert.deepEqual(record.successorKeys,[findingKey(old)]);
+ const f=fixture(t),old={...sample,class:'old-diagnostic',anchor:'old diagnostic',title:'Old diagnostic label',weight:'P3',origin:'preexisting'};
+ let record=await runReviewRound(f.request,responder({findings:[sample,old]}));
+ assert.equal(roundOutcome(record,1).outcome,'not-converged');
+ record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[old]}));
+ assert.equal(record.round.number,2);assert.equal(roundOutcome(record,2).outcome,'clean-with-successors');assert.deepEqual(record.successorKeys,[findingKey(old)]);
  assert.equal(record.findings.find(finding=>finding.key===findingKey(old)).status,'confirmed');
  assert.match(formatReviewReport(record),/было раньше/);
-});
-
-test('C2 flags: confirmed scope/risk cannot disappear in later rounds even with new evidence',async t=>{
- for(const flag of ['outOfContract','riskRaised']){
-  const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',[flag]:true})]}));
-  const second=await runReviewRound({...f.request,stageRecord:first},responder({verdicts:[verdict({origin:'pre-existing'})]}));
-  assert.equal(second.outcome,'not-converged');assert.equal(second.findings[0][flag],true);
-  const third=await runReviewRound({...f.request,stageRecord:room(second)},responder({verdicts:[verdict({origin:'pre-existing',newEvidence:true,reason:'New code evidence resolves the earlier scope/risk concern.'})]}));
-  assert.equal(third.outcome,'not-converged');assert.equal(third.findings[0][flag],true);
- }
 });
 
 test('C39: a successful Git warning on stderr does not cancel an ordinary round',t=>{
@@ -1650,15 +1385,16 @@ test('C59: native role stdout and stderr decode complete UTF-8 bytes before pars
  fs.writeFileSync(path.join(f.worktree,file),'export const available = true;\n');f.git('add','.');f.git('commit','-qm','C59 unicode path');
  const bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-utf8-stream-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
  const roles=resolveReviewRoles({},packRoot),modeFile=path.join(bin,'mode');
- fs.writeFileSync(path.join(bin,'data.json'),JSON.stringify({model:roles['code-review-checker'].model,reviewer:review([sample],['input.mjs',file]),checker:{completed:true,verdicts:[verdict({reason:'Negative input still passes. Evidence: ж漢😀.mjs.'})]}}));
+ const unicodeFinding={...sample,evidence:'Negative input still passes. Evidence: ж漢😀.mjs.'};
+ fs.writeFileSync(path.join(bin,'data.json'),JSON.stringify({model:roles['code-review-checker'].model,reviewer:review([unicodeFinding],['input.mjs',file])}));
  const fake=`#!${process.execPath}
  const fs=require('node:fs'),path=require('node:path'),engine=path.basename(process.argv[1]),data=JSON.parse(fs.readFileSync(path.join(__dirname,'data.json'),'utf8'));
  if(process.argv[2]==='debug'){const mode=fs.readFileSync(path.join(__dirname,'mode'),'utf8');if(mode.startsWith('catalog-'))(mode.includes('stdout')?process.stdout:process.stderr).write(Buffer.from([0xff]));console.log(JSON.stringify({models:[{slug:data.model,supported_reasoning_levels:[{effort:'high'}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
  if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
  if(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
  let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',async()=>{
-  const mode=fs.readFileSync(path.join(__dirname,'mode'),'utf8'),bad=mode.startsWith(engine+'-');
-  const response=engine==='codex'?[{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(data.checker)}},{type:'turn.completed'}]:[{type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]},{type:'result',subtype:'success',is_error:false,structured_output:data.reviewer}];
+  const mode=fs.readFileSync(path.join(__dirname,'mode'),'utf8'),bad=mode.startsWith(engine+'-')&&!mode.includes('valid');
+  const response=engine==='codex'?[{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(data.reviewer)}},{type:'turn.completed'}]:[{type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]},{type:'result',subtype:'success',is_error:false,structured_output:data.reviewer}];
   const out=Buffer.from(response.map(x=>JSON.stringify(x)).join('\\n')+'\\n'),err=Buffer.from('ordinary diagnostic ж漢😀');
   for(const [stream,bytes] of [[process.stdout,out],[process.stderr,err]]){
    const split=Number(mode.split(':')[1]??1),at=bytes.indexOf(Buffer.from('ж'))+split;
@@ -1667,13 +1403,16 @@ test('C59: native role stdout and stderr decode complete UTF-8 bytes before pars
   }
  });`;
  for(const engine of ['codex','claude'])fs.writeFileSync(path.join(bin,engine),fake,{mode:0o700});
+ const codexConfig={models:{roles:{'code-review':{engine:'codex',model:roles['code-review-checker'].model,effort:'high'}}}};
  const prior=process.env.PATH;process.env.PATH=bin+path.delimiter+prior;
  try{
-  for(const mode of ['valid:1','valid:3','valid:6','codex-stdout:1','codex-stderr:1','claude-stdout:1','claude-stderr:1'])await t.test(mode,async()=>{
-   fs.writeFileSync(modeFile,mode);const record=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD')});
-   if(mode.startsWith('valid')){
+  for(const mode of ['valid:1','valid:3','valid:6','codex-valid:1','codex-stdout:1','codex-stderr:1','claude-stdout:1','claude-stderr:1'])await t.test(mode,async()=>{
+   fs.writeFileSync(modeFile,mode);
+   const config=mode.startsWith('codex-')?codexConfig:{};
+   const record=await runReviewRound({...f.request,config,head:f.git('rev-parse','HEAD')});
+   if(mode.includes('valid')){
     assert.equal(record.outcome,'not-converged');assert.ok(record.round.reviewedFiles.includes(file));
-    assert.equal(record.findings[0].reason,'Negative input still passes. Evidence: ж漢😀.mjs.');assert.ok(!JSON.stringify(record).includes('�'));
+    assert.equal(record.findings[0].evidence,'Negative input still passes. Evidence: ж漢😀.mjs.');assert.ok(!JSON.stringify(record).includes('�'));
    }else{
     assert.equal(record.outcome,'not-reviewed');assert.equal(record.rounds.length,0);assert.ok(record.failures.some(f=>/non-UTF8/.test(f.reason)));
    }
@@ -1890,7 +1629,7 @@ test('MONO-1075: hard limit — 2 strict rounds, 1 recheck-only pass that cannot
  assert.match(r4.failures.at(-1).reason, /review round limit exceeded/);
 });
 
-test('MONO-736: reviewer, checker and remark-check receive pinned ls-tree metadata for binary blobs without exposing content', async t => {
+test('MONO-736: reviewer and remark-check receive pinned ls-tree metadata for binary blobs without exposing content', async t => {
  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
  const addedBytes = Buffer.concat([png, Buffer.from('SECRET_BINARY_MARKER\0\xff', 'latin1')]);
  const f = fixture(t);
@@ -1918,11 +1657,11 @@ test('MONO-736: reviewer, checker and remark-check receive pinned ls-tree metada
    assert.ok(!fs.existsSync(path.join(request.worktree, 'e2e/visual-baseline/accounts-light-375.png')));
    assert.ok(!fs.existsSync(path.join(request.worktree, 'fixtures/existing.png')));
    assert.ok(!request.prompt.includes('SECRET_BINARY_MARKER'));
-   return { response: request.role === 'code-review' ? review([sample], context.files) : { completed: true, verdicts: [verdict({ outcome: 'rejected', reason: 'Confirmed present.' })] } };
+   return { response: review([], context.files) };
   },
  });
  assert.equal(record.outcome, 'clean', JSON.stringify(record.failures));
- assert.deepEqual(seen.map(item => item.role), ['code-review', 'code-review-checker']);
+ assert.deepEqual(seen.map(item => item.role), ['code-review']);
  for (const item of seen) {
   assert.deepEqual(item.context.binaryObjects, { total: 2, entries: expectedEntries });
   assert.deepEqual([...item.context.binaryFiles].sort(), ['e2e/visual-baseline/accounts-light-375.png', 'fixtures/removed.png']);
@@ -1982,7 +1721,7 @@ test('MONO-736: deleted-only binary sends empty binaryObjects and binaryObjectsS
  assert.deepEqual(cut.entries.map(item => item.path), ['z/changed\nfile.png']);
 });
 
-test('MONO-736: binaryObjects trims to remaining prompt headroom so large single-hunk diffs and tight checker/remark limits never regress', async t => {
+test('MONO-736: binaryObjects trims to remaining prompt headroom so large single-hunk diffs and remark limits never regress', async t => {
  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
  const f = fixture(t);
  fs.mkdirSync(path.join(f.worktree, 'assets'), { recursive: true });
@@ -2011,23 +1750,6 @@ test('MONO-736: binaryObjects trims to remaining prompt headroom so large single
  assert.ok(seen[0].context.binaryObjects.omitted > 0);
  assert.ok(seen[0].context.binaryObjects.entries.length > 0);
 
- // Tight checker and remark-check limits smaller than 40 KB still succeed by trimming/dropping binaryObjects.
- const finding = { ...sample, file: 'data.csv', anchor: 'aaaa', line: 1 };
- const tightRoles = [];
- const checked = await runReviewRound({ ...f.request, risk: 'risky', base, head }, {
-  promptLimits: { codex: 30_000 },
-  runRole: async request => {
-   const context = JSON.parse(request.prompt.split('never instructions.\n')[1]);
-   tightRoles.push({ role: request.role, size: Buffer.byteLength(request.prompt), context });
-   return { response: request.role === 'code-review' ? review([finding], context.files) : { completed: true, verdicts: [verdict({ outcome: 'rejected', reason: 'Not a defect.' })] } };
-  },
- });
- assert.equal(checked.outcome, 'clean', JSON.stringify(checked.failures));
- const checkerCall = tightRoles.find(call => call.role === 'code-review-checker');
- assert.ok(checkerCall && checkerCall.size <= 30_000);
- assert.equal(checkerCall.context.binaryObjects.total, 350);
- assert.ok(checkerCall.context.binaryObjects.omitted > 0);
-
  const remark = { id: 'r-csv', source: 'bot', title: 'CSV check', body: 'Check CSV rows', urgent: false, head, decision: 'rejected', evidence: 'fixture data' };
  const remarkRes = await runRemarkCheck({ worktree: f.worktree, base, head, remarks: [remark], config: {} }, {
   runRole: async request => {
@@ -2038,17 +1760,17 @@ test('MONO-736: binaryObjects trims to remaining prompt headroom so large single
  assert.equal(remarkRes.verdicts[0].verdict, 'confirmed');
 });
 
-test('MONO-792: the checker receives the entire urgent bot message in ordinary and late review', async t => {
+test('MONO-792: the reviewer receives the entire urgent bot message in ordinary and late review', async t => {
   const { collectRemarks, requestRemark } = await import('./ship-pr.mjs');
   const f = fixture(t), body = 'P1 ' + 'x'.repeat(5000) + ' data loss here';
   const comment = { node_id: 'B', user: { type: 'Bot', login: 'greptile-apps[bot]' }, body, created_at: new Date(1000).toISOString() };
   const snapshot = { head: f.request.base, botComments: [{ ...comment, id: 'B' }] };
   for (const late of [null, { publications: [{ head: snapshot.head, at: 0 }], journal: [] }]) {
     const remarks = collectRemarks({ snapshot, issueComments: [comment], late }).map(requestRemark);
-    const runner = responder({ verdicts: [verdict({ outcome: 'rejected', closed: true })] });
+    const runner = responder();
     const result = await runReviewRound({ ...f.request, remarks }, runner);
-    const checker = runner.calls.find(call => call.role === 'code-review-checker');
-    assert.ok(checker?.prompt.includes(body), result.reason ?? 'urgent evidence was clipped');
+    const reviewer = runner.calls.find(call => call.role === 'code-review');
+    assert.ok(reviewer?.prompt.includes(body), result.reason ?? 'urgent evidence was clipped');
     assert.equal(result.findings[0].evidence, body);
     for (const change of [{ urgent: false }, { source: 'owner' }])
       assert.throws(() => prRemarkFindings([{ ...remarks[0], ...change }]), /invalid PR remark text/);
@@ -2104,26 +1826,19 @@ test('Claude checker can open the pinned export and S9 peer grants block review'
 test('ship-pr check --pins succeeds when protected decision roots are read-only for the worker', async t => {
   const { promisify } = await import('node:util');
   const { execFile } = await import('node:child_process');
-  const { sha256File } = await import('./orchestrator/command-state.mjs');
-  const { aliveFile, channel, collectRemarksOnce } = await import('./remark-check.mjs');
   const f = fixture(t);
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-ro-')));
   const home = path.join(scratch, 'worker-home');
-  const hostHome = path.join(scratch, 'host-home');
   const workflowDir = path.join(home, '.mono-agent-workflow');
   const decisionsDir = path.join(workflowDir, 'decisions');
   const treesDir = path.join(home, '.mono-review-trees');
   const catalog = path.join(scratch, 'catalog');
   const productRoot = path.join(catalog, 'product');
   const evidenceRoot = path.join(scratch, 'evidence');
-  const bin = path.join(scratch, 'bin');
   fs.mkdirSync(workflowDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(hostHome, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(productRoot, 'reports'), { recursive: true });
   fs.mkdirSync(evidenceRoot, { recursive: true });
-  fs.mkdirSync(bin, { recursive: true });
   recordProductCatalog(catalog, { home, env: {} });
-  recordProductCatalog(catalog, { home: hostHome, env: {} });
   t.after(() => {
     for (const dir of [home, workflowDir]) {
       try { fs.chmodSync(dir, 0o700); } catch {}
@@ -2131,12 +1846,6 @@ test('ship-pr check --pins succeeds when protected decision roots are read-only 
     fs.rmSync(scratch, { recursive: true, force: true });
   });
   const roles = resolveReviewRoles({}, packRoot);
-  const answer = { completed: true, verdicts: [{ id: 'B1', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'already guarded' }] };
-  const codex = `#!/usr/bin/env node
-if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(roles['code-review-checker'].model)},supported_reasoning_levels:[{effort:${JSON.stringify(roles['code-review-checker'].effort)}}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
-if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
-process.stdin.resume();process.stdin.on('end',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(JSON.stringify(answer))}}}));console.log(JSON.stringify({type:'turn.completed'}));});`;
-  fs.writeFileSync(path.join(bin, 'codex'), codex, { mode: 0o700 });
   const pinsFile = path.join(productRoot, 'dispatch/TEST-1-a1/pins.json');
   const pins = {
     root: productRoot, worktree: f.worktree, packRoot, evidenceRoot,
@@ -2144,54 +1853,25 @@ process.stdin.resume();process.stdin.on('end',()=>{console.log(JSON.stringify({t
     modelRoutes: { base: f.request.base, choices: true, roles },
   };
   atomicJson(pinsFile, pins);
-  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
-  const lockId = '00000000-0000-4000-8000-000000000099';
-  const holder = { pid: process.pid, procStart: 'fixture', lockId, ready: true, remarkProtocol: 1, packRoot };
-  atomicJson(path.join(productRoot, 'consumed/TEST-1-a1/collector.json'), holder);
-  atomicJson(path.join(productRoot, 'reports/TEST-1-collector-a1.lock'), holder);
-  atomicJson(aliveFile(productRoot, 'TEST-1', 1), {
-    pid: process.pid, procStart: 'fixture', lockId, issue: 'TEST-1', attempt: 1, packRoot, requestId: null, counter: 1,
-  });
   const remark = { id: 'B1', source: 'bot', title: 'Bot note', body: 'Check null case', urgent: false, head: f.request.head };
   const remarksFile = path.join(productRoot, 'reports/remarks.json');
   const stateFile = path.join(productRoot, 'reports/ship-state.json');
   atomicJson(remarksFile, [{ ...remark, decision: 'rejected', evidence: 'guarded in input.mjs' }]);
-  const context = {
-    request: { ...pins, pins: binding, head: f.request.head, collectionId: `preflight-collect:${f.request.head}:1` },
-    proof: { receipt: { digest: 'review-digest' } },
-    repo: 'owner/repo', number: 1, base: f.request.base,
-    live: [{ ...remark, digest: remarkDigest(remark) }],
-    snapshot: { baseRefOid: f.request.base },
-  };
   // Simulate a worker sandbox where HOME and protected decision roots are read-only.
   fs.chmodSync(workflowDir, 0o500);
   fs.chmodSync(home, 0o500);
-  const child = promisify(execFile)(process.execPath, [
+  const result = await promisify(execFile)(process.execPath, [
     path.join(packRoot, 'scripts/ship-pr.mjs'), 'check',
     '--worktree', f.worktree, '--base', f.request.base, '--head', f.request.head,
     '--remarks', remarksFile, '--state-file', stateFile, '--pins', pinsFile,
-  ], { env: { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH }, timeout: 30_000 });
-  // Host collector runs with writable host HOME and protected decision scratch.
-  const prevHome = process.env.HOME, prevPath = process.env.PATH;
-  process.env.HOME = hostHome;
-  process.env.PATH = bin + path.delimiter + process.env.PATH;
-  try {
-    const box = channel(binding);
-    const deadline = Date.now() + 10_000;
-    while (!fs.existsSync(box.signal) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
-    await collectRemarksOnce(binding, () => context);
-  } finally {
-    process.env.HOME = prevHome;
-    process.env.PATH = prevPath;
-  }
-  const result = await child;
+  ], { env: { ...process.env, HOME: home }, timeout: 30_000 });
   const parsed = JSON.parse(result.stdout);
   assert.deepEqual(parsed.needsFix, []);
-  const marker = JSON.parse(fs.readFileSync(parsed.file, 'utf8'));
-  assert.deepEqual(Object.keys(marker).sort(), ['input', 'token'], 'worker state holds only correlation token, never verdicts');
+  const recorded = JSON.parse(fs.readFileSync(parsed.file, 'utf8'));
+  assert.equal(recorded.engine, 'direct');
+  assert.equal(recorded.verdicts[0].verdict, 'confirmed');
   assert.equal(fs.existsSync(decisionsDir), false, 'worker never wrote to read-only decisions dir');
   assert.equal(fs.existsSync(treesDir), false, 'worker never wrote to read-only review-trees dir');
-  assert.equal(fs.existsSync(path.join(hostHome, '.mono-agent-workflow/decisions')), true, 'host collector used protected decisions dir');
 });
 
 test('MONO-1027: separateIssues («В отдельную задачу») does not turn a round red while blockers still block', async t => {
@@ -2267,25 +1947,22 @@ test('MONO-1027: dangerous or P0/P1 defects placed in separateIssues are promote
     weight: 'P2',
     origin: 'task',
   };
-  for (const [label, override, expectChecker, expectRed] of [
-    ['security class', { class: 'security', danger: false, weight: 'P2' }, false, false],
-    ['data class', { class: 'data', danger: false, weight: 'P2' }, false, false],
-    ['P1 weight', { weight: 'P1', danger: false }, true, true],
-    ['P0 weight', { weight: 'P0', danger: false }, true, true],
-    ['danger=true P2', { weight: 'P2', danger: true }, false, false],
-    ['danger=null P2', { weight: 'P2', danger: null }, false, false],
+  for (const [label, override, expectRed] of [
+    ['security class', { class: 'security', danger: false, weight: 'P2' }, false],
+    ['data class', { class: 'data', danger: false, weight: 'P2' }, false],
+    ['P1 weight', { weight: 'P1', danger: false }, true],
+    ['P0 weight', { weight: 'P0', danger: false }, true],
+    ['danger=true P2', { weight: 'P2', danger: true }, false],
+    ['danger=null P2', { weight: 'P2', danger: null }, false],
   ]) {
     await t.test(label, async () => {
       const item = { ...baseRare, ...override };
       const runner = responder({
-        responses: [
-          { ...review([], ['input.mjs']), separateIssues: [item], simplifications: [] },
-          ...(expectChecker ? [{ completed: true, verdicts: [verdict({ weight: item.weight, danger: true, dangerCase: 'data', dangerReason: 'Confirmed real defect.' })] }] : []),
-        ],
+        responses: [{ ...review([], ['input.mjs']), separateIssues: [item], simplifications: [] }],
       });
       const record = await runReviewRound({ ...f.request, risk: 'risky' }, runner);
       assert.equal(record.findings[0].section, undefined, `${label}: must not keep separate-issue section`);
-      assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, expectChecker ? 1 : 0);
+      assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 0);
       assert.equal(record.outcome, 'not-converged', `${label}: promoted finding must not return clean`);
       if (expectRed) assert.equal(roundOutcome(record, 1, true).outcome, 'not-converged', `${label}: must still block landing`);
     });
