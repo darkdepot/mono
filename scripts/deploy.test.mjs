@@ -497,11 +497,9 @@ for (const outcome of ['ответил', 'молчал', 'нет']) test(`Ship c
   f.mutate(s => { s.comments.pop(); });
   await f.call('merge'); assert.equal(f.read().merged, true);
 });
-for (const scenario of ['pending bot', 'late bot', 'red CI', 'pending CI', 'owner', 'CI remark']) test(`Ship bot policy keeps ${scenario} blocked where required`, async t => {
+for (const scenario of ['late bot', 'red CI', 'pending CI', 'owner', 'CI remark']) test(`Ship bot policy keeps ${scenario} blocked where required`, async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
-  if (!['pending bot', 'late bot'].includes(scenario)) f.request.certificate += '\nБот: молчал';
   f.mutate(s => {
-    if (scenario === 'pending bot') s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: H } } });
     if (scenario === 'red CI') s.checks[0].conclusion = 'FAILURE';
     if (scenario === 'pending CI') s.checks[0].status = 'IN_PROGRESS';
     if (['late bot', 'owner', 'CI remark'].includes(scenario)) s.comments.push({ user: { login: scenario === 'late bot' ? 'greptile-apps[bot]' : scenario === 'owner' ? 'owner' : 'github-actions[bot]', type: scenario === 'owner' ? 'User' : 'Bot' }, body: 'fix the broken path', created_at: new Date(T + 1).toISOString() });
@@ -528,10 +526,6 @@ for (const ownerReply of [false, true]) test(`late bot thread holds manual Deplo
   });
   await assert.rejects(f.call('merge'), /new remarks/);
   assert.equal(f.read().merged, false);
-});
-for (const line of ['Бот: unknown', 'Бот: молчал\nБот: ответил', 'Бот:нет']) test(`invalid bot certificate cannot waive checks: ${line}`, async t => {
-  const f = fixture(t); f.request.certificate += `\n${line}`;
-  await assert.rejects(f.call('merge'), /certificate/); assert.equal(f.read().merged, false);
 });
 
 test('GitHub snapshot retains CI automation for disposition while distinguishing review bots', async t => {
@@ -1347,28 +1341,22 @@ test('AE3 managed Issue: no workerAttempt, a retired attempt and a foreign certi
   await assert.rejects(f.call('merge', { workerAttempt: 2 }), /no confirmed green Ship of attempt 2/);
   assert.equal(merges(f), 0); assert.equal(f.read().merged, false);
   assert.equal(readJson(path.join(f.root, 'workers.json'))['MONO-423'].attempt, 2, 'a2 keeps working');
-  // a2 passes Ship on the same PR and commit: a1's late request and a2 with a1's certificate refuse, a2 merges.
+  // a2 passes Ship on the same PR and commit: a1's retired request and foreign PR refuse, a2 merges.
   manage(f, 2);
   await assert.rejects(f.call('merge', { workerAttempt: 1, certificate: botCert }), /attempt 1 is retired/);
-  await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: botCert }), /certificate differs from the confirmed Ship of attempt 2/);
+  await assert.rejects(f.call('merge', { workerAttempt: 2, pr: 999, certificate: undefined }), /PR differs from the confirmed Ship of attempt 2/);
   await assert.rejects(f.call('merge', { workerAttempt: 3 }), /not the registered attempt 2/);
-  await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: `${cert(H)}\n` }), /certificate differs/);
-  // MONO-559: a copy from the folded Linear comment is compared by its core: a1's still refuses, a2's merges.
   const fold = core => `PR готов к вливанию. От владельца ничего не нужно.\n\n>>> **Для агента**\n\`\`\`text\n${core}\n\`\`\`\n>>>`;
-  await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: fold(botCert) }), /certificate differs/);
-  assert.equal(merges(f), 0); assert.equal(f.read().merged, false);
   assert.equal((await f.call('merge', { workerAttempt: 2, certificate: fold(cert(H)) })).state, 'merged');
   assert.equal(merges(f), 1);
   // A repeat after the merge (waiting-validation, backfill) is not gated.
   assert.equal((await f.call('merge')).state, 'merged');
 });
 
-test('MONO-559 a Ship report stored folded merges by its core; a folded record with a second certificate never does', async t => {
+test('MONO-559 legacy folded Ship record still resolves PR: #N and merges', async t => {
   const f = fixture(t), lead = 'PR готов к вливанию. От владельца ничего не нужно.\n\n>>> **Для агента**\n```text\n';
-  const folded = `${lead}${cert(H)}\n\`\`\`\n>>>`, other = cert(H).replace('/pull/1', '/pull/2');
+  const folded = `${lead}${cert(H)}\n\`\`\`\n>>>`;
   manage(f, 1, { certificate: folded });
-  await assert.rejects(f.call('merge', { workerAttempt: 1, certificate: `${folded}\n${other}` }), /one green ship certificate required/);
-  assert.equal(merges(f), 0); assert.equal(f.read().merged, false);
   assert.equal((await f.call('merge', { workerAttempt: 1, certificate: cert(H) })).state, 'merged');
   assert.equal(merges(f), 1);
 });
@@ -1676,13 +1664,13 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
     f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
 
     const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
-    assert.throws(() => checkMode(closeoutOpts, updatedEntry), /ship certificate repository mismatch/u);
+    assert.throws(() => checkMode(closeoutOpts, updatedEntry), /ship report repository mismatch/u);
     const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--already-merged'], {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${f.root}${path.delimiter}${process.env.PATH}` },
     });
     assert.equal(res.status, 1);
-    assert.match(res.stderr, /ship certificate repository mismatch/u);
+    assert.match(res.stderr, /ship report repository mismatch/u);
     assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${H}.json`)), false);
   }
 
@@ -1711,7 +1699,7 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
       env: { ...process.env, PATH: `${f.root}${path.delimiter}${process.env.PATH}` },
     });
     assert.equal(res.status, 1);
-    assert.match(res.stderr, /run belongs to another PR \(#2, Ship certificate is PR #1\)/u);
+    assert.match(res.stderr, /run belongs to another PR \(#2, Ship (?:report|certificate) is PR #1\)/u);
     assert.equal(readJson(runPath).closedAt, undefined, 'PR #2 run must remain unclosed');
   }
 
@@ -3983,19 +3971,9 @@ test('MONO-634: Deploy waives red Greptile app check per check even when another
     assert.equal(f.read().merged, false);
   }
 
-  // 5. Legacy certificate without Бот: line still refuses red Greptile check, and green Greptile never excuses an unrelated UNSTABLE.
+  // 5. Green Greptile never excuses an unrelated UNSTABLE.
   {
     const f = fixture(t, [{ kind: 'pack' }]);
-    f.mutate(s => {
-      s.mergeState = 'UNSTABLE';
-      s.checks.push(greptileRed, actionsGreen);
-    });
-    await assert.rejects(f.call('merge'), /merge state is not clean/);
-    assert.equal(f.read().merged, false);
-  }
-  {
-    const f = fixture(t, [{ kind: 'pack' }]);
-    f.request.certificate += '\nБот: нет';
     f.mutate(s => {
       s.mergeState = 'UNSTABLE';
       s.checks.push({ ...greptileRed, conclusion: 'SUCCESS' }, actionsGreen);

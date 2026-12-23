@@ -10,7 +10,7 @@ import process from 'node:process';
 import { promisify } from 'node:util';
 import { atomicJson, canonical, digest, identity, IDENTITY_FIELDS, isMain, readJson, resolvedLocation, validateEvidenceGrants, withLockSync } from './runtime.mjs';
 import { urgentRemark, SHIP_MARKER, ghJson, githubRepo, namesRemark } from './pr-publications.mjs';
-import { shipBinding, shipCertificateCore } from './ship-certificate.mjs';
+import { shipBinding } from './ship-certificate.mjs';
 import { prRemarkFindings } from './code-review.mjs';
 import { dispatchEvidenceRoots, hostRunsInProgress } from './review-rounds.mjs';
 import { awakeWindow, powerEvents } from './qa-sleep.mjs';
@@ -47,8 +47,7 @@ function greenShipPublication(report) {
   const { head, sequence } = report;
   const at = Date.parse(report.publishedAt);
   need(Number.isFinite(at) && SHA.test(head), 'invalid green Ship publication');
-  const normalized = report.certificate !== undefined ? { ...report, certificate: shipCertificateCore(report.certificate) } : report;
-  const { repo, pr } = shipBinding(normalized);
+  const { repo, pr } = shipBinding(report);
   return { head, at, repo, pr, sequence };
 }
 

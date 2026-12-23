@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
 import { protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
 import { submitRemarks, checkedRemarks, decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
-import { verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
+import { ShipPending, verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipGateResult, shipPolicyAtBase } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { effectivePins, pinnedShipPolicy, commandFlags } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -392,6 +392,33 @@ export function leaveDraft({ repo, pr, head }, beforeReady = () => {}) {
   gh('pr', 'ready', String(pr), '--repo', repo);
 }
 
+export async function evaluateReadyShip(
+  { repo, number, head, issue = null, snapshot, wasDraft = false, deferred = [], preflight = null, proof = null, policy = {} },
+  io = {},
+) {
+  const fallbackReport = snap => shipReportFromPr({ repo, number, issue, head: snap.head, snapshot: snap, preflight: proof?.receipt ?? null });
+  let shipSnapshot;
+  try { shipSnapshot = (io.readSnapshot ?? readShipSnapshot)(repo, number, Date.now() + 120_000, null, { botChecks: policy.botChecks ?? [] }); }
+  catch (error) { return { ship: error instanceof ShipPending ? 'pending' : 'fail', shipReason: error.message, prReport: fallbackReport(snapshot) }; }
+  if (wasDraft && shipSnapshot.head === head) {
+    if (deferred.length) return { ship: 'pending', shipReason: `checks awaiting ready_for_review: ${deferred.join(', ')}`, prReport: fallbackReport(shipSnapshot) };
+    if (shipSnapshot.isDraft === true || shipSnapshot.mergeStateStatus === 'DRAFT')
+      return { ship: 'pending', shipReason: 'PR merge state still reflecting draft exit', prReport: fallbackReport(shipSnapshot) };
+  }
+  const samePreflight = shipSnapshot.head === snapshot.head &&
+    shipSnapshot.baseRefName === snapshot.baseRefName &&
+    shipSnapshot.baseRefOid === snapshot.baseRefOid;
+  try {
+    const { line, prReport } = await (io.shipGateResult ?? shipGateResult)(
+      { repo, number, head, issue, ...(preflight ? { preflight } : {}) },
+      { snapshot: shipSnapshot, proof: samePreflight ? proof : null },
+    );
+    return { ship: 'green', shipReason: line, prReport };
+  } catch (error) {
+    return { ship: error instanceof ShipPending ? 'pending' : 'fail', shipReason: error.message, prReport: error.prReport ?? fallbackReport(shipSnapshot) };
+  }
+}
+
 const usage = `Usage: ship-pr.mjs <command> [flags]
   open    --worktree W --repo R --remote origin --branch B --base main --title T --issue KEY --issue-url URL   push and open the draft (once)
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
@@ -645,89 +672,66 @@ async function main(argv) {
         ...(args['poll-sec'] ? { pollMs: Number(args['poll-sec']) * 1000 } : {}),
       });
     };
+    let request = null, attemptPins = null, snapshot, pr = null, policy = {}, proof = null, deferred = [];
     if (args.preflight) {
-      const request = readJson(args.preflight);
+      request = readJson(args.preflight);
       requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
       const context = await remarkContext(request, args.repo, Number(args.pr));
+      ({ snapshot, pr, policy, proof } = context);
       const file = args['state-file'] ? u6File(path.resolve(args['state-file']), args.head) : null;
       const check = file && fs.existsSync(file) ? verdictFor(context, file) : null;
-      const attemptPins = request.pins ? effectivePins({ pins: request.pins }) : null;
+      attemptPins = request.pins ? effectivePins({ pins: request.pins }) : null;
       const ciPin = attemptPins?.ciVerification ?? null;
-      // MONO-1101: with the remark-check LLM pass removed, draft exit blocks on failed CI and owner instructions (plus any urgent unreviewed bot remarks).
       const blockingRemarks = context.remarks
         .filter(item => !context.carried.has(item))
         .filter(item => item.source === 'ci' || item.source === 'owner');
       const blockers = readyBlockers({ head: args.head, remarks: blockingRemarks, sent: request.prRemarks ?? [], check });
       requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-      const readyState = ciPin ? checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check }) : null;
+      deferred = (ciPin ? checkReadyChecks({ snapshot, head: args.head, policy, ciCheck: ciPin.check })
+        : requiredReadyState({ snapshot, head: args.head, policy })).deferred;
       withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
-      const attemptIssue = resolveReadyIssueKey({
-        issue: args.issue,
-        request,
-        pr: context.pr,
-        snapshot: context.snapshot,
-      });
-      const readyRoot = request.root ?? attemptPins?.root ?? (args.root ? path.resolve(args.root) : null);
-      if (attemptIssue) {
-        try {
-          enqueueIssueInReview({
-            issueKey: attemptIssue,
-            attempt: resolveReadyAttempt({ attempt: args.attempt, request, pins: attemptPins }),
-            root: readyRoot,
-            preflight: request,
-            pins: attemptPins,
-            repo: args.repo,
-            pr: Number(args.pr),
-            prUrl: context.pr?.url ?? context.pr?.html_url ?? null,
-            summary: context.snapshot?.title ?? context.pr?.title ?? null,
-          });
-        } catch (error) {
-          console.error(`linear-sync: warning: issueInReview(${attemptIssue}) failed: ${error?.message ?? error}`);
-        }
-      }
-      const autoMerge = await runAutoMergeIfRequested({
-        worktree: request.worktree,
-        baseRef: request.baseRef,
-        root: readyRoot,
-        issue: attemptIssue,
-        preflight: request,
-        receiptFile: context.proof?.receipt?.path ?? null,
-        evidenceRoot: request.evidenceRoot ?? null,
-        grants: request.workerWritableRoots ?? null,
-      });
-      console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
-      if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
-      return;
+    } else {
+      const found = await snapshotFor(null);
+      ({ snapshot, pr } = found);
+      requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
+      const remarks = collectRemarks({ ...found, policy }).filter(item => item.source === 'ci' || item.source === 'owner');
+      const blockers = readyBlockers({ head: args.head, remarks });
+      requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
+      deferred = checkReadyChecks({ snapshot, head: args.head, policy }).deferred;
+      leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
     }
-    const found = await snapshotFor(null);
-    requireThat(found.snapshot.head === args.head, `PR head moved: ${found.snapshot.head}`);
-    const remarks = collectRemarks({ ...found, policy: {} }).filter(item => item.source === 'ci' || item.source === 'owner');
-    const blockers = readyBlockers({ head: args.head, remarks });
-    requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-    const readyState = checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
-    leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
-    const readyIssue = resolveReadyIssueKey({
-      issue: args.issue,
-      pr: found.pr,
-      snapshot: found.snapshot,
-    });
+    const readyIssue = resolveReadyIssueKey({ issue: args.issue, request, pr, snapshot });
+    const readyRoot = request?.root ?? attemptPins?.root ?? (args.root ? path.resolve(args.root) : null);
     if (readyIssue) {
       try {
         enqueueIssueInReview({
           issueKey: readyIssue,
-          attempt: resolveReadyAttempt({ attempt: args.attempt }),
-          root: args.root ? path.resolve(args.root) : null,
+          attempt: resolveReadyAttempt({ attempt: args.attempt, request, pins: attemptPins }),
+          root: readyRoot,
+          ...(request ? { preflight: request, pins: attemptPins } : {}),
           repo: args.repo,
           pr: Number(args.pr),
-          prUrl: found.pr?.url ?? found.pr?.html_url ?? null,
-          summary: found.snapshot?.title ?? found.pr?.title ?? null,
+          prUrl: pr?.url ?? pr?.html_url ?? null,
+          summary: snapshot?.title ?? pr?.title ?? null,
         });
       } catch (error) {
         console.error(`linear-sync: warning: issueInReview(${readyIssue}) failed: ${error?.message ?? error}`);
       }
     }
-    const autoMerge = await runAutoMergeIfRequested({ issue: readyIssue });
-    console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}), ...(autoMerge ? { autoMerge } : {}) }));
+    const shipOutcome = await evaluateReadyShip({
+      repo: args.repo, number: Number(args.pr), head: args.head, issue: readyIssue,
+      snapshot, wasDraft: snapshot.isDraft === true, deferred, preflight: request, proof, policy,
+    });
+    const autoMerge = await runAutoMergeIfRequested(request ? {
+      worktree: request.worktree, baseRef: request.baseRef, root: readyRoot, issue: readyIssue,
+      preflight: request, receiptFile: proof?.receipt?.path ?? null,
+      evidenceRoot: request.evidenceRoot ?? null, grants: request.workerWritableRoots ?? null,
+    } : { issue: readyIssue });
+    console.log(JSON.stringify({
+      ready: true, head: args.head, ...shipOutcome,
+      ...(deferred.length ? { awaitingAfterReady: deferred } : {}),
+      ...(autoMerge ? { autoMerge } : {}),
+    }));
     if (autoMerge && (autoMerge.blocked || autoMerge.halted)) process.exitCode = 1;
     return;
   }

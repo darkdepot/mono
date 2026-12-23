@@ -293,9 +293,8 @@ test('ship-green-certificate: publication and landing share issue/head/PR valida
   const certificate = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/owner/repo/pull/162\n`;
   try {
     for (const phase of ['code', 'preflight']) publishPhase(candidate(phase), file(phase));
-    for (const invalid of [null, ' ', 'arbitrary text', certificate.replace(head, 'b'.repeat(40)),
-      certificate.replace(issue, 'MONO-999'), certificate.replace('/pull/162', '/pull/162 #163')]) {
-      assert.throws(() => publishPhase({ ...candidate('ship'), status: 'green', certificate: invalid }, file('ship')), /certificate/);
+    for (const invalid of [null, ' ', 'arbitrary text', certificate.replace(head, 'b'.repeat(40))]) {
+      assert.throws(() => publishPhase({ ...candidate('ship'), status: 'green', certificate: invalid }, file('ship')), /green ship report/);
       assert.equal(fs.existsSync(file('ship')), false);
     }
     const report = publishPhase({ ...candidate('ship'), status: 'green', certificate }, file('ship'));
@@ -345,19 +344,26 @@ test('MONO-1085 regression: certificate-less green Ship report (prReport) passes
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('ship certificate reads the same fields in the folded two-zone record and the older bare block (MONO-559)', async () => {
-  const { validateShipCertificate } = await import('./ship-certificate.mjs');
-  const head = 'a'.repeat(40), block = `mono-ship green certificate\nShip: green\nIssue(s): MONO-559\nHead SHA: ${head}\nPR: https://github.com/owner/repo/pull/7\nБот: молчал\nNext: mono:deploy`;
-  const folded = `PR готов к вливанию: ревью и проверки зелёные. От владельца ничего не нужно.\n\n>>> **Для агента**\n\`\`\`text\n${block}\n\`\`\`\n>>>`;
-  const expected = { repo: 'owner/repo', pr: 7, head, bot: 'молчал' };
-  for (const certificate of [block, folded]) assert.deepEqual(validateShipCertificate({ issue: 'MONO-559', head, certificate }), expected);
-  assert.throws(() => validateShipCertificate({ issue: 'MONO-559', head, certificate: `${folded}\n${block}` }), /one green ship certificate/);
-  assert.throws(() => validateShipCertificate({ issue: 'MONO-559', head, certificate: folded.replace('Ship: green', 'Ship: red') }), /mismatch/);
-  const { shipCertificateCore } = await import('./ship-certificate.mjs');
-  assert.equal(shipCertificateCore(folded), block, 'deploy compares the folded Linear copy by its core');
-  assert.equal(shipCertificateCore(block), block);
-  assert.equal(shipCertificateCore(`${folded}\n${block}`), `${folded}\n${block}`, 'two markers stay whole for the ambiguity refusal');
-  assert.equal(shipCertificateCore(`${block}\n`), `${block}\n`, 'an unfolded certificate stays byte for byte');
+test('MONO-1125: shipBinding uses pr/prReport without certificate format validation and reads PR: #N from old records', async () => {
+  const { shipBinding } = await import('./ship-certificate.mjs');
+  const head = 'a'.repeat(40);
+  // Stray or empty certificate never fails when pr/prReport is present.
+  assert.deepEqual(
+    shipBinding({ issue: 'MONO-1125', head, pr: 42, repo: 'owner/repo', certificate: 'arbitrary text without marker' }),
+    { repo: 'owner/repo', pr: 42, head },
+  );
+  assert.deepEqual(
+    shipBinding({ issue: 'MONO-1125', head, pr: 42, repo: 'owner/repo', certificate: null }),
+    { repo: 'owner/repo', pr: 42, head },
+  );
+  // Old records without pr/prReport still resolve PR: #N, URL, and combined #N/URL, checking mismatches.
+  assert.deepEqual(shipBinding({ issue: 'MONO-559', head, certificate: `PR: https://github.com/owner/repo/pull/7\n` }), { repo: 'owner/repo', pr: 7, head });
+  assert.deepEqual(shipBinding({ issue: 'MONO-559', head, certificate: `PR: #7` }, 'owner/repo'), { repo: 'owner/repo', pr: 7, head });
+  assert.deepEqual(shipBinding({ issue: 'MONO-559', head, certificate: `PR: #10/https://github.com/test/repo/pull/10\n` }), { repo: 'test/repo', pr: 10, head });
+  assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: `PR: #10/https://github.com/test/repo/pull/11\n` }), /PR number mismatch/);
+  assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: `PR: #10/https://github.com/test/repo/pull/10\n` }, 'other/repo'), /repository mismatch/);
+  assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: `Head SHA: ${'b'.repeat(40)}\nPR: #7` }), /head mismatch/);
+  assert.throws(() => shipBinding({ issue: 'MONO-559', head, certificate: 'no pr here' }), /requires a valid PR number/);
 });
 
 test('MONO-725: repeat Ship publication via fallback .orchestrator without --root reads host green Ship history', async () => {

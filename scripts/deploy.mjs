@@ -8,7 +8,7 @@ import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
-import { hasShipEvidence, normalizeShipBinding, shipBinding, shipCertificateCore } from './ship-certificate.mjs';
+import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, requiredShipChecks, lateFixReceipt } from './gate.mjs';
 import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
@@ -41,11 +41,7 @@ function requireCurrentAttempt(request) {
   try { ({ report } = confirmedShip(request.root, entry)); }
   catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}; PR stays open`); }
   need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not this head; PR stays open`);
-  if (report.certificate !== undefined) {
-    need(shipCertificateCore(report.certificate) === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
-  } else {
-    need(shipBinding(report, request.repo).pr === shipBinding(request, request.repo).pr, `PR differs from the confirmed Ship of attempt ${number}; PR stays open`);
-  }
+  need(shipBinding(report, request.repo).pr === shipBinding(request, request.repo).pr, `PR differs from the confirmed Ship of attempt ${number}; PR stays open`);
   return entry;
 }
 
@@ -187,7 +183,7 @@ export function afterShip(...args) {
 
 function mergeRemarkRefusal(prData, request, binding, entry, bots) {
   if (!entry) {
-    const { unresolved, open } = manualShipRemarks(prData, request.head, request.certificate === undefined || !!binding.bot, bots);
+    const { unresolved, open } = manualShipRemarks(prData, request.head, true, bots);
     if (unresolved) return 'unresolved review thread';
     if (!open.length) return null;
     const ids = open.map(commentId).filter(Boolean);
@@ -290,8 +286,6 @@ export async function runDeploy(command, request, clock = {}) {
   const sleep = clock.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   const verifyRelease = clock.verifyRelease ?? verifyPackRelease;
   need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
-  // MONO-559: a certificate copied from the folded Linear comment is compared and stored as its core.
-  if (typeof request.certificate === 'string') request = { ...request, certificate: shipCertificateCore(request.certificate) };
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
   need(request.alreadyMerged === undefined || typeof request.alreadyMerged === 'boolean', 'alreadyMerged must be boolean');
@@ -786,15 +780,14 @@ export async function runDeploy(command, request, clock = {}) {
             else delete run.correctiveFor;
           }
         }
-        const legacyNoBot = request.certificate !== undefined && !binding.bot;
-        const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, legacyNoBot ? null : 0);
+        const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, 0);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
-        const bots = legacyNoBot ? [] : shipBotChecks(config);
+        const bots = shipBotChecks(config);
         const required = requiredShipChecks(snapshot, { botChecks: bots });
         const checkName = check => check.name ?? check.context;
         const isGreen = check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion));
         const isOptional = check =>
-          (!legacyNoBot && isBotCheck(check, snapshot, { botChecks: bots })) ||
+          isBotCheck(check, snapshot, { botChecks: bots }) ||
           (required.length > 0 && !required.includes(checkName(check)));
         const blockingChecks = snapshot.checks.filter(check => !isOptional(check));
         const optionalNotGreen = snapshot.checks.some(check => isOptional(check) && !isGreen(check));
@@ -1784,7 +1777,8 @@ export function requestFromAttempt({ root, issue, attempt, config, repo, already
     repo: resolved.repo,
     issue,
     head: report.head,
-    ...(report.certificate !== undefined ? { certificate: report.certificate } : { pr: resolved.pr, ...(report.prReport ? { prReport: report.prReport } : {}) }),
+    pr: resolved.pr,
+    ...(report.prReport ? { prReport: report.prReport } : {}),
     workerAttempt: attempt,
     ...(resolved.release ? { packRelease: true } : {}),
     ...(alreadyMerged ? { alreadyMerged: true } : {}),
