@@ -680,9 +680,9 @@ const LEGACY_MONO_DESCRIPTIONS = [
   /^Ищет в Linear по заданию этапа Mono и возвращает короткий итог со ссылками\. Только чтение\.$/u,
   /^Ищет в интернете по заданию этапа Mono и возвращает короткий итог со ссылками, датами и цитатами\. Только чтение\.$/u,
   /^(?:Строитель Discovery Mono: читает PRD целиком и называет вопросы, где пришлось бы гадать\. Только чтение|Проверяет переданный текст PRD для Discovery только на чтение)\.$/u,
-  /^Проверяет готовую задачу или проект по mono:qa и публикует сохранённый итог в Linear\.$/u,
   /^Готовит самостоятельную задачу без проекта по mono:issue и записывает подтверждённые решения в Linear\.$/u,
 ];
+const LEGACY_ROLE_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const ARCHIVE_DATE_DIR_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
 const TEST_E2E_PRODUCT_RE = /^mono-e2e-\d+$/u;
 const AGENT_FILES_LEDGER_SCHEMA = 1;
@@ -1232,7 +1232,7 @@ export function pruneWorkbenchAgentFiles({
           if (!entry.name.includes('-wb-') && LEGACY_MONO_ROLE_RE.test(entry.name)) {
             const file = path.join(agents, entry.name);
             const info = stat(file);
-            if (info?.isFile() && !info.isSymbolicLink() && info.nlink === 1) {
+            if (info?.isFile() && !info.isSymbolicLink() && info.nlink === 1 && nowMs - info.mtimeMs >= LEGACY_ROLE_MIN_AGE_MS) {
               legacyCandidates.push({ file, name: entry.name, legacy: true, baseName: entry.name.slice(0, -3) });
             }
           }

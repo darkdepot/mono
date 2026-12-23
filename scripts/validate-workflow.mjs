@@ -448,6 +448,7 @@ function issueOnlyLaneActivationError(config) {
 }
 
 const PLUGIN_SCOUTS = ["linear-scout", "code-scout", "web-scout"];
+const SCOUT_CLAUDE_DEFAULT = packDefaults(root).models.roles.scout.claude;
 function pluginAgentFaults(text, name, stageTemplate = false) {
   const allowed = ["name", "description", "model", "effort", ...(stageTemplate ? ["hooks"] : [])];
   const header = /^---\n([\s\S]*?)\n---\n/.exec(text);
@@ -457,7 +458,7 @@ function pluginAgentFaults(text, name, stageTemplate = false) {
   const fields = parseFrontmatter(text), errors = [];
   if (fields.name !== name || !fields.description || fields.description.length < 20) errors.push("agent name/description invalid");
   if (stageTemplate ? fields.model !== "{{model}}" || fields.effort !== "{{effort}}" :
-    fields.model !== undefined || fields.effort !== undefined) errors.push("agent model/effort must come from settings");
+    fields.model !== SCOUT_CLAUDE_DEFAULT.model || fields.effort !== SCOUT_CLAUDE_DEFAULT.effort) errors.push("agent model/effort must match scout default");
   if (!text.slice(header[0].length).trim()) errors.push("agent body missing");
   return errors;
 }
@@ -604,7 +605,7 @@ function validatePluginAgents() {
       if (!pluginAgentFaults(altered, name).length) fail(`${file}: forbidden-field fixture ${field} passed`);
     }
     for (const field of ["model", "effort"]) {
-      if (!pluginAgentFaults(text.replace("---\n", `---\n${field}: inherit\n`), name).length) fail(`${file}: fixed route fixture passed`);
+      if (!pluginAgentFaults(text.replace(new RegExp(`^${field}: .*$`, "m"), `${field}: inherit`), name).length) fail(`${file}: fixed route fixture passed`);
     }
   }
 }

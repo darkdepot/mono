@@ -320,7 +320,7 @@ test('three scout definitions get the scout model and effort without tool lists 
     const source = fs.readFileSync(path.join(root, 'agents', kind + '-scout.md'), 'utf8');
     const route = agentRoute({ role: 'scout', host: claudeHost, file });
     const compiled = renderAgentDefinition(source, route);
-    assert.equal(compiled.replace(/^model: .*\neffort: .*\n/mu, ''), source);
+    assert.equal(compiled.replace(/^model: .*\neffort: .*\n/mu, ''), source.replace(/^model: .*\neffort: .*\n/mu, ''));
     assert.doesNotMatch(compiled, /^(tools|disallowedTools):/m);
     assert.match(compiled, new RegExp('^model: ' + other + '$', 'm'));
     assert.match(compiled, /^effort: low$/m);

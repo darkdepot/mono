@@ -509,12 +509,13 @@ test('mono-e2e test products are not published by normal install and their lefto
   assert.equal(r.agentFilesPruned?.archivedCount, 2);
 });
 
-test('archives legacy unhashed mono-*.md files with matching name and Mono template description, leaving custom or mismatched files untouched', async t => {
+test('archives legacy unhashed mono-*.md files older than 7 days with matching name and Mono template description, leaving QA, recent, custom or mismatched files untouched', async t => {
   const f = makeEnv(t, 'mono-prune-legacy-unhashed-');
-  const legacyWrite = (dir, stem, name, desc) => {
+  const legacyWrite = (dir, stem, name, desc, mtimeMs = BASE_NOW_MS - 8 * DAY_MS) => {
     const file = path.join(dir, 'agents', `${stem}.md`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${desc}\n---\n\nbody\n`);
+    setMtime(file, mtimeMs);
     return file;
   };
   const archivedTargets = [
@@ -530,16 +531,19 @@ test('archives legacy unhashed mono-*.md files with matching name and Mono templ
       'Ищет в интернете по заданию этапа Mono и возвращает короткий итог со ссылками, датами и цитатами. Только чтение.'),
     legacyWrite(f.claude, 'mono-mono-builder', 'mono-mono-builder',
       'Строитель Discovery Mono: читает PRD целиком и называет вопросы, где пришлось бы гадать. Только чтение.'),
-    legacyWrite(f.depot, 'mono-zeni-qa', 'mono-zeni-qa',
-      'Проверяет готовую задачу или проект по mono:qa и публикует сохранённый итог в Linear.'),
   ];
   const keptForeign = [
+    legacyWrite(f.depot, 'mono-zeni-qa', 'mono-zeni-qa',
+      'Проверяет готовую задачу или проект по mono:qa и публикует сохранённый итог в Linear.'),
+    legacyWrite(f.claude, 'mono-fresh-handoff', 'mono-fresh-handoff',
+      'Ведёт один этап Mono по заданию оркестратора и возвращает подтверждённую запись и выбранный переход.', BASE_NOW_MS - 2 * DAY_MS),
     legacyWrite(f.claude, 'mono-custom-helper', 'mono-custom-helper', 'Мой личный помощник вне Mono.'),
     legacyWrite(f.claude, 'mono-mismatched-name', 'mono-other-name',
-      'Проверяет готовую задачу или проект по mono:qa и публикует сохранённый итог в Linear.'),
+      'Ищет в Linear по заданию этапа Mono и возвращает короткий итог со ссылками. Только чтение.'),
     (() => {
       const file = path.join(f.depot, 'agents', 'mono-plain-note.md');
       fs.writeFileSync(file, '# personal note without frontmatter\n');
+      setMtime(file, BASE_NOW_MS - 10 * DAY_MS);
       return file;
     })(),
   ];
@@ -551,10 +555,9 @@ test('archives legacy unhashed mono-*.md files with matching name and Mono templ
     assert.equal(fs.existsSync(file), false, `legacy Mono role must be archived: ${path.basename(file)}`);
   }
   for (const file of keptForeign) {
-    assert.equal(fs.existsSync(file), true, `non-Mono or mismatched file must stay untouched: ${path.basename(file)}`);
+    assert.equal(fs.existsSync(file), true, `QA, recent, non-Mono or mismatched file must stay untouched: ${path.basename(file)}`);
   }
   assert.ok(fs.existsSync(path.join(r.agentFilesPruned.archiveDir, 'claude', 'mono-callcatch-handoff.md')));
-  assert.ok(fs.existsSync(path.join(r.agentFilesPruned.archiveDir, 'claude-depot', 'mono-zeni-qa.md')));
 });
 
 test('safety boundaries, shared agents dir, archive collisions, 30-day archive expiry, and .tmp cleanup on write error', t => {
