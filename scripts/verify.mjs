@@ -20,7 +20,7 @@ const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["pack-install", 14], ["delivery-runtime", 14], ["code-review", 14],
   ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
   ["claude-worker", 14], ["skills", 14], ["fast-review-auto-merge", 14],
-  ["workbench-deploy-readiness", 14], ["workbench-holders", 14],
+  ["workbench-deploy-readiness", 14],
   ["workbench-agent", 14], ["workbench-rollback", 14],
 ]);
 
@@ -326,7 +326,6 @@ const steps = [
   { id: "agy-worker", weight: 23, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
   { id: "linear-tools", weight: 1, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
   { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
-  { id: "workbench-holders", weight: 12, label: "node --test Workbench holders", cmd: "node", cmdArgs: ["--test", "scripts/workbench-holders.test.mjs"] },
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
   { id: "validate-workflow", weight: [24, 24, 24], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },

@@ -85,10 +85,8 @@ import {
   writeAgentPulse,
   writeInstallerHeartbeat,
 } from './workbench-agent.mjs';
-import { evaluateBoundary } from './workbench-boundary.mjs';
 import {
   hasValidAdoption,
-  installBoundaryScript,
   markPublicationReady,
   operationPath,
   preparePublication,
@@ -871,18 +869,11 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
   assert.throws(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }), /halt:/u, 'owner halt without operationId must always remain enforced');
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: deadOp.id });
 
-  // 3. Mismatched place SHA-256 is reported by evaluateProcessReturn, while MONO-1090 U3 hook stays allow-all.
+  // 3. Mismatched place SHA-256 is reported by evaluateProcessReturn.
   const tamperedOpts = { ...prOpts, verifyPlace: () => ({ ok: false, reason: 'sha mismatch' }) };
   const prBad = evaluateProcessReturn(f.root, tamperedOpts);
   assert.equal(prBad.allowAction, false);
   assert.equal(prBad.reason, 'место не сверено, нужен Deploy');
-  assert.equal(evaluateBoundary({
-    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
-    expectedSid: sid, home: f.home, checkAlive: false, ...tamperedOpts,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: sid, cwd: f.product,
-    transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-pr-bad', tool_input: { command: 'ls' },
-  })).allow, true);
 
   // 4. Next Deploy after reboot (bootUuid changed) closes prior collecting op and installs new tag cleanly!
   updateOperation(f.root, deadOp.id, d => {
@@ -1477,7 +1468,6 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
   const readyFile = path.join(root, 'workbench/ready.json');
   atomicJson(readyFile, ready);
   const readyBytes = fs.readFileSync(readyFile, 'utf8');
-  installBoundaryScript(root, path.join(REPO_ROOT, 'scripts'));
 
   const readyAt = '2026-12-21T10:00:00.000Z';
   const beforeReadyIso = '2026-12-21T09:58:00.000Z';
@@ -1529,12 +1519,6 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
       },
     ]);
   };
-  const callBoundary = (profile, configDir, sid, jf, toolName = 'Bash', toolInput = { command: 'ls' }, id = 'tu-chk') => evaluateBoundary({
-    root, monoRoot: root, profile, configDir, mode: 'work', expectedSid: sid, home, checkAlive: false,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: sid, cwd, transcript_path: jf,
-    tool_name: toolName, tool_use_id: id, tool_input: toolInput,
-  }));
 
   const op = createOperation(root, {
     id: 'op-auto-adopt-1', tag: 'v0.75.9', version: '0.75.9', sha: 'a'.repeat(40),
@@ -1582,12 +1566,11 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
     launchctl: args => { bootouts.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
   });
 
-  // 1. Before reads: stays in collect, no adoptions written; MONO-1090 U3 hook allows.
+  // 1. Before reads: stays in collect, no adoptions written.
   const t0 = await tick(100, true);
   assert.equal(t0.mode, 'collect');
   assert.equal(t0.collected, false);
   assert.equal(readAdoption(root, pub.number, 'orch-a'), null);
-  assert.equal(callBoundary('claude-depot', depot, 'orch-a', jA).allow, true);
 
   // 2. Broken U4 chains (parallel call, wrong order, error) MUST stay refused.
   appendRead(jBroken, 'orch-broken', 'tu-br-1', u4Broken.list.file, {
@@ -1613,7 +1596,6 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
   assert.equal(t1.collected, false, 'operation must stay open while orch-b still has only 2/3 reads');
   assert.equal(hasValidAdoption({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-a', journalFile: jA }), true);
   assert.equal(readAdoption(root, pub.number, 'orch-a')?.reads?.length, 3);
-  assert.equal(callBoundary('claude-depot', depot, 'orch-a', jA).allow, true, 'auto-adopted orch-a must unlock U3');
   assert.equal(hasValidAdoption({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-sleep', journalFile: jSleep }), true, 'unloaded known orchestrator with clean reads also auto-adopts');
   assert.equal(readAdoption(root, pub.number, 'orch-b'), null, 'incomplete 2/3 chain must NOT adopt');
   for (const [sid] of [['orch-broken', jBroken], ['orch-wrong-order', jWrongOrder], ['orch-err', jErr]]) {
@@ -1629,7 +1611,6 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
   assert.equal(t2.cleaned, true);
   assert.equal(t2.exitCode, 0);
   assert.equal(hasValidAdoption({ root, publication: pub, profile: 'claude', claudeId: 'orch-b', journalFile: jB }), true);
-  assert.equal(callBoundary('claude', claude, 'orch-b', jB).allow, true);
   assert.equal(readOperation(root), null, 'active operation.json must be closed and removed once all selected sessions adopt');
   const archived = readOperationById(root, op.id);
   assert.equal(archived?.open, false);

@@ -18,7 +18,6 @@ import {
   atomicJson,
   classifySession,
   hasValidAdoption,
-  installBoundaryScript,
   isTaggedU3Entry,
   isU12DeliveryBanEntry,
   manifestPath,
@@ -63,16 +62,6 @@ import {
   verifyPostSwitchSelection,
   waitForOperationBoundary,
 } from './workbench-operation.mjs';
-import { evaluateBoundary } from './workbench-boundary.mjs';
-import {
-  cleanupLabeledProbe,
-  prepareLabeledProbe,
-  prepareProbeBaseline,
-  recordControlledFault,
-  recordControlledFaultProvenRead,
-  rollbackProbeToBaseline,
-  terminateLabeledProbe,
-} from './workbench-probe.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOOT_A = '11111111-2222-3333-4444-555555555555';
@@ -545,30 +534,6 @@ test('T4.2: U5 operation boundary (live busy chat, growing subagent, dead non-ho
   const dupEffect = verifyHelperReceiptOnce({ journalFile: unclearJournal, claudeId: 'unclear-orch', orderId: 'order-2' });
   assert.equal(dupEffect.ok, false);
   assert.equal(dupEffect.secondEffect, true);
-
-  // 5. MONO-1090: U3 hold hook always allows (no blocking live chats).
-  const packDir = path.join(tmp, 'pack');
-  fs.mkdirSync(packDir, { recursive: true });
-  const readyObj = { mode: 'work', version: '1.2.0', packRoot: packDir, packRoots: { claude: packDir } };
-  const readyBytes = JSON.stringify(readyObj, null, 2) + '\n';
-  atomicJson(path.join(root, 'workbench/ready.json'), readyObj);
-  installBoundaryScript(root, path.join(REPO_ROOT, 'scripts'));
-  atomicJson(publicationPath(root), {
-    schema: 1, root, mode: 'work', number: 1, previousNumber: 0, version: '1.2.0',
-    readySha256: crypto.createHash('sha256').update(readyBytes).digest('hex'),
-    packRoots: { claude: packDir }, profiles: ['claude'],
-    readyAt: '2026-12-20T09:00:00.000Z', ready: true, testIds: [], testPairs: {}, conflictingTestIds: [],
-    profilePermissionsVerified: { claude: true },
-  });
-  updateOperation(root, op.id, draft => { draft.holdU3 = true; draft.locksTaken = true; });
-  const holdVerdict = evaluateBoundary({
-    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work',
-    expectedSid: 'busy-orch', home, checkAlive: false,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: 'busy-orch', cwd: product,
-    transcript_path: busyJournal, tool_name: 'Bash', tool_use_id: 'tu-hold', tool_input: { command: 'ls' },
-  }));
-  assert.equal(holdVerdict.allow, true);
   assert.match(U3_REFUSAL_GUIDANCE, /Закончи ход, переход продолжится сам, владельцу ничего не пересказывай/u);
 });
 
@@ -932,154 +897,15 @@ test('T4.5: U6 in-chat adapter recovery (60s active time with sleep/unload rules
   assert.equal(retryOk.ok, true);
   assert.deepEqual(retryOk.value, { id: 'P-MONO-421' });
 
-  // 8. Adapter integrity verification detects tampered adapter files; MONO-1090 U3 hook stays allow-all.
+  // 8. Adapter integrity verification detects tampered adapter files.
   const incOp = { ...baseOp, outcome: 'rollback-incomplete', holdU3: true };
   atomicJson(operationPath(root), incOp);
-  installBoundaryScript(root, path.join(REPO_ROOT, 'scripts'));
   assert.equal(verifyAdapterIntegrity(packCopy, adapterHashes).ok, true);
   fs.appendFileSync(path.join(packCopy, ADAPTER_RELATIVE_FILES[0]), '\n// tampered\n');
   assert.equal(verifyAdapterIntegrity(packCopy, adapterHashes).ok, false);
-  const incHook = evaluateBoundary({
-    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work',
-    expectedSid: 'work-chat-1', home, checkAlive: false, packRoot: packCopy,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: 'work-chat-1', cwd: product,
-    transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-inc-2', tool_input: { command: 'ls' },
-  }));
-  assert.equal(incHook.allow, true);
 });
 
-test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe termination, and U25 handover failure without work rollback', async t => {
-  const f = makeFakeEnv(t, 'mono-t4-probe-');
-  const r1 = await f.runInstall('v1.1.0');
-  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
-  const workReadyFile = path.join(f.root, 'workbench/ready.json');
-  const workPubFile = publicationPath(f.root);
-  const claudeSettingsFile = path.join(f.claude, 'settings.json');
-  const depotSettingsFile = path.join(f.depot, 'settings.json');
-
-  const workReadyShaBefore = shaFile(workReadyFile);
-  const workPubShaBefore = shaFile(workPubFile);
-  // MONO-1090: work install injects no U3 PreToolUse hook into settings.json.
-  assert.equal(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks?.PreToolUse?.some(e => isTaggedU3Entry(e, 'work')) ?? false, false);
-
-  // Reserve two probe chats (one per profile) and prepare a read-only baseline copy inside probe root `u9fault`.
-  const pRoot = probeRootFor(f.home, 'u9fault');
-  reserveTestSession(f.root, { workbenchId: 'wb-p1', claudeId: 'cl-p1', profile: 'claude', purpose: 'probe', root: pRoot });
-  reserveTestSession(f.root, { workbenchId: 'wb-p2', claudeId: 'cl-p2', profile: 'claude-depot', purpose: 'probe', root: pRoot });
-  const manifest = {
-    schema: 1,
-    label: 'u9fault',
-    product: 'mono-agent-workflow',
-    profiles: ['claude', 'claude-depot'],
-    target: { project: 'P-MONO-414', projectId: 'proj-414' },
-    sessions: [
-      { workbenchId: 'wb-p1', claudeId: 'cl-p1', profile: 'claude', purpose: 'probe' },
-      { workbenchId: 'wb-p2', claudeId: 'cl-p2', profile: 'claude-depot', purpose: 'probe' },
-    ],
-  };
-
-  const baseRes = prepareProbeBaseline({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'u9fault', manifest, baselinePackRoot: f.releases['v1.1.0'].folder,
-    extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(baseRes.publication.number, 1);
-  // Deploy candidate v1.2.0 as publication #2 inside the SAME probe root.
-  const candRes = prepareLabeledProbe({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'u9fault', manifest, packRoot: f.releases['v1.2.0'].folder,
-    extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(candRes.publication.number, 2);
-
-  // Record controlled U9 fault; MONO-1122: probe setup and rollback never inject mono-workbench-u3 hooks.
-  recordControlledFault(pRoot, { type: 'pack-corrupt', note: 'simulated second-profile fault' });
-  assert.equal(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks?.PreToolUse?.some(e => isTaggedU3Entry(e)) ?? false, false);
-
-  // Roll back ONLY probe root to baseline under NEW publication #3!
-  const rb = rollbackProbeToBaseline({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'u9fault', reason: 'controlled U9 fault',
-    extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(rb.publication.number, 3);
-  assert.equal(rb.publication.isRollback, true);
-  assert.equal(rb.publication.version, '1.1.0');
-  assert.equal(rb.publication.packRoots.claude, baseRes.baseline.baselinePackRoot);
-  assert.equal(rb.workTouched, false);
-  // MONO-1122: rollback injects no mono-workbench-u3 hook, and addressed sessions MUST NOT be isolated!
-  const restoredHooks = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks?.PreToolUse ?? [];
-  assert.equal(restoredHooks.some(e => isTaggedU3Entry(e)), false, 'probe rollback must not inject mono-workbench-u3 entry');
-  const regAfterFault = readTestRegistry(f.root);
-  assert.equal(regAfterFault.entries.find(e => e.claudeId === 'cl-p1').isolated ?? false, false);
-  assert.equal(regAfterFault.entries.find(e => e.claudeId === 'cl-p2').isolated ?? false, false);
-
-  // Cleanup still defers until proven reading of both sessions!
-  const earlyClean = cleanupLabeledProbe({ home: f.home, workRoot: f.root, label: 'u9fault', extraProfiles: [f.depot], env: f.env });
-  assert.equal(earlyClean.keptForControlledFault, true);
-  assert.deepEqual(earlyClean.pendingProvenReads, ['cl-p1', 'cl-p2']);
-
-  recordControlledFaultProvenRead(pRoot, 'cl-p1');
-  recordControlledFaultProvenRead(pRoot, 'cl-p2');
-  const finalClean = cleanupLabeledProbe({ home: f.home, workRoot: f.root, label: 'u9fault', extraProfiles: [f.depot], env: f.env });
-  assert.equal(finalClean.keptForControlledFault, false);
-  assert.equal(finalClean.removedFrom.length, 0);
-
-  // Work installation artifacts MUST be byte-for-byte identical throughout!
-  assert.equal(shaFile(workReadyFile), workReadyShaBefore);
-  assert.equal(shaFile(workPubFile), workPubShaBefore);
-  assert.equal(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).customForeignKey, 'keep-me');
-  assert.equal(JSON.parse(fs.readFileSync(depotSettingsFile, 'utf8')).customForeignKey, 'keep-me');
-
-  // --- Probe termination (unrecorded fault / stop) isolates sessions & cleans ONLY its own entry ---
-  const termRoot = probeRootFor(f.home, 'termtest');
-  reserveTestSession(f.root, { workbenchId: 'wb-t1', claudeId: 'cl-t1', profile: 'claude', purpose: 'acceptance', root: termRoot });
-  prepareLabeledProbe({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'termtest',
-    manifest: {
-      schema: 1, label: 'termtest', product: 'mono-agent-workflow', profiles: ['claude'],
-      target: { project: 'P-MONO-414', projectId: 'proj-414' },
-      sessions: [{ workbenchId: 'wb-t1', claudeId: 'cl-t1', profile: 'claude', purpose: 'acceptance' }],
-    },
-    packRoot: f.releases['v1.2.0'].folder, extraProfiles: [f.depot], env: f.env,
-  });
-  const term = terminateLabeledProbe({ home: f.home, workRoot: f.root, label: 'termtest', reason: 'незаписанный сбой', extraProfiles: [f.depot], env: f.env });
-  assert.equal(term.terminated, true);
-  assert.deepEqual(term.isolated, ['cl-t1']);
-  assert.equal(readTestRegistry(f.root).entries.find(e => e.claudeId === 'cl-t1').isolated, true);
-  // U12 delivery ban MUST stay because cl-t1 has no completion receipt yet, while probe:termtest entry is gone!
-  const hooksAfterTerm = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse;
-  assert.ok(!hooksAfterTerm.some(e => isTaggedU3Entry(e, 'probe:termtest')));
-  assert.ok(hooksAfterTerm.some(e => isU12DeliveryBanEntry(e)));
-
-  // --- U25 handover error: broken manifest gives closed refusal without work rollback ---
-  const u25Root = probeRootFor(f.home, 'u25bad');
-  reserveTestSession(f.root, { workbenchId: 'wb-u25', claudeId: 'cl-u25', profile: 'claude', purpose: 'acceptance', root: u25Root });
-  prepareLabeledProbe({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'u25bad',
-    manifest: {
-      schema: 1, label: 'u25bad', product: 'mono-agent-workflow', profiles: ['claude'],
-      target: { project: 'P-MONO-414', projectId: 'proj-414' },
-      sessions: [{ workbenchId: 'wb-u25', claudeId: 'cl-u25', profile: 'claude', purpose: 'acceptance' }],
-    },
-    packRoot: f.releases['v1.2.0'].folder, extraProfiles: [f.depot], env: f.env,
-  });
-  // Break candidate manifest -> session gets closed refusal (isolated), NO work rollback!
-  fs.writeFileSync(manifestPath(u25Root), '{corrupt');
-  const workPubNow = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
-  const clsBroken = classifySession({ home: f.home, claudeId: 'cl-u25', profile: 'claude', workPublication: workPubNow });
-  assert.equal(clsBroken.membership, 'isolated');
-  const resBroken = resolveSessionPublication({ home: f.home, classification: clsBroken, workPublication: workPubNow, requestedMode: 'work' });
-  assert.equal(resBroken.ok, false);
-  assert.equal(resBroken.isolated, true);
-  assert.equal(shaFile(workReadyFile), workReadyShaBefore, 'U25 failure must never trigger work rollback');
-  assert.equal(shaFile(workPubFile), workPubShaBefore);
-});
-
-test('T4.7: Astra round-1 regressions (#1, #5-#7, r2 #2): pidOverride liveness, pre-T4 probe baseline, target pack roles version, and detached missing-tag error', async t => {
+test('T4.7: Astra round-1 regressions (#1, #7): pidOverride liveness and detached missing-tag error', async t => {
   const f = makeFakeEnv(t, 'mono-t4-r1-');
 
   // Install v1.1.0 first so we have a working base.
@@ -1105,130 +931,6 @@ test('T4.7: Astra round-1 regressions (#1, #5-#7, r2 #2): pidOverride liveness, 
   });
   assert.equal(chkWithPid.alive, true, '#1: pidOverride must not mark live process as dead');
   assert.equal(chkWithPid.holding, true, '#1: live chat running Agent must hold');
-
-  // #5 & #6: prepareProbeBaseline on an older pre-T4 release (WITHOUT workbench-operation.mjs AND with version 1.1.0)
-  // succeeds cleanly AND builds roles/version 1.1.0 from the target baseline pack (NOT running installer's version)!
-  const preT4Pack = path.join(f.tmp, 'pre-t4-1.1.0');
-  cloneTree(f.releases['v1.1.0'].folder, preT4Pack);
-  fs.rmSync(path.join(preT4Pack, 'scripts/workbench-operation.mjs'), { force: true });
-  fs.rmSync(path.join(preT4Pack, 'scripts/workbench-holders.mjs'), { force: true });
-  // Match real pre-T4 origin/main where workbench.mjs / workbench-install.mjs / agent-launch.mjs do not import T4/T6 modules.
-  const preWb = path.join(preT4Pack, 'scripts/workbench.mjs');
-  fs.writeFileSync(preWb, fs.readFileSync(preWb, 'utf8')
-    .replace(/import \{ checkOperationEntryBan \} from '\.\/workbench-operation\.mjs';\n/u, '')
-    .replace(/const opBan = checkOperationEntryBan\(root\);\n\s*need\(!opBan\.blocked[^\n]+\n/u, ''));
-  const preWbi = path.join(preT4Pack, 'scripts/workbench-install.mjs');
-  fs.writeFileSync(preWbi, fs.readFileSync(preWbi, 'utf8')
-    .replace(/import \{[^\n]+workbench-operation\.mjs';\n/u, ''));
-  const preAl = path.join(preT4Pack, 'scripts/agent-launch.mjs');
-  fs.writeFileSync(preAl, fs.readFileSync(preAl, 'utf8')
-    .replace(/import \{ assertDirectLaunchAllowed \} from '\.\/workbench-holders\.mjs';\n/u, '')
-    .replace(/\s*assertDirectLaunchAllowed\(\{ packRoot \}\);\n/gu, '\n'));
-  const preCr = path.join(preT4Pack, 'scripts/code-review.mjs');
-  fs.writeFileSync(preCr, fs.readFileSync(preCr, 'utf8')
-    .replace(/import \{ assertDirectLaunchAllowed \} from '\.\/workbench-holders\.mjs';\n/u, '')
-    .replace(/\s*assertDirectLaunchAllowed\(\{ packRoot \}\);\n/gu, '\n'));
-  const p5Root = probeRootFor(f.home, 'pret4base');
-  reserveTestSession(f.root, { workbenchId: 'wb-pret4', claudeId: 'cl-pret4', profile: 'claude', purpose: 'probe', root: p5Root });
-  const p5Base = prepareProbeBaseline({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'pret4base',
-    manifest: {
-      schema: 1, label: 'pret4base', product: 'mono-agent-workflow', profiles: ['claude'],
-      target: { project: 'P-MONO-414', projectId: 'proj-414' },
-      sessions: [{ workbenchId: 'wb-pret4', claudeId: 'cl-pret4', profile: 'claude', purpose: 'probe' }],
-    },
-    baselinePackRoot: preT4Pack, extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(p5Base.publication.version, '1.1.0', '#5/#6: baseline publication must use target pack version 1.1.0 even without workbench-operation.mjs');
-  const p5Rb = rollbackProbeToBaseline({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'pret4base', reason: 'test version', extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(p5Rb.publication.version, '1.1.0', '#6: probe rollback must build roles & version from baseline pack 1.1.0');
-
-  // r2 #2: After probe rollback from candidate 1.2.0 to baseline 1.1.0 and adoption of pub #N+1 (1.1.0),
-  // invoking candidate 1.2.0's workbench-install.mjs (U10 version selection) MUST succeed and return
-  // baselinePackRoot (1.1.0) instead of failing with «устаревшая сборка».
-  const r2ProbeRoot = probeRootFor(f.home, 'r2probe');
-  reserveTestSession(f.root, { workbenchId: 'wb-r2p', claudeId: 'cl-r2p', profile: 'claude', purpose: 'probe', root: r2ProbeRoot });
-  const r2Manifest = {
-    schema: 1, label: 'r2probe', product: 'mono-agent-workflow', profiles: ['claude'],
-    target: { project: 'P-MONO-414', projectId: 'proj-414' },
-    sessions: [{ workbenchId: 'wb-r2p', claudeId: 'cl-r2p', profile: 'claude', purpose: 'probe' }],
-  };
-  const r2Base = prepareProbeBaseline({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'r2probe', manifest: r2Manifest, baselinePackRoot: f.releases['v1.1.0'].folder,
-    extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(r2Base.publication.version, '1.1.0');
-  const r2Cand = prepareLabeledProbe({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'r2probe', manifest: r2Manifest, packRoot: f.releases['v1.2.0'].folder,
-    extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(r2Cand.publication.version, '1.2.0');
-  const r2Rb = rollbackProbeToBaseline({
-    home: f.home, workRoot: f.root, registry: registryPath(f.root),
-    label: 'r2probe', reason: 'r2 rollback verify', extraProfiles: [f.depot], env: f.env,
-  });
-  assert.equal(r2Rb.publication.version, '1.1.0');
-  // Create transitioning probe chat journal & adopt rollback publication N+1 (1.1.0).
-  const r2ProbeJournal = writeJournal(f.claude, f.product, 'cl-r2p', [
-    { type: 'user', sessionId: 'cl-r2p', cwd: f.product, timestamp: '2026-12-20T09:00:00.000Z', message: { content: 'веди проекты Mono' } },
-  ]);
-  writeSessionFile(f.claude, 61099, { sessionId: 'cl-r2p', cwd: f.product, procStart: Date.parse('2026-12-20T09:00:00.000Z'), version: '2.1.300' });
-  const r2U4 = readU4Bundle(r2ProbeRoot, r2Rb.publication.number, 'claude', 'cl-r2p');
-  assert.ok(r2U4, 'U4 bundle must exist for rollback publication');
-  const r2Files = [r2U4.list.file, ...r2U4.rules.map(r => r.file), r2U4.role.file];
-  for (let i = 0; i < r2Files.length; i++) {
-    const tid = `tu-r2p-${i}`;
-    appendJournal(r2ProbeJournal, [
-      { type: 'assistant', sessionId: 'cl-r2p', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: tid, name: 'Read', input: { file_path: r2Files[i] } }] } },
-      { type: 'user', sessionId: 'cl-r2p', cwd: f.product, timestamp: new Date().toISOString(), toolUseResult: { file: { filePath: r2Files[i], content: fs.readFileSync(r2Files[i], 'utf8') } }, message: { content: [{ type: 'tool_result', tool_use_id: tid, content: 'ok' }] } },
-    ]);
-  }
-  recordAdoption({ root: r2ProbeRoot, publication: r2Rb.publication, profile: 'claude', claudeId: 'cl-r2p', journalFile: r2ProbeJournal });
-  // Isolate T4.7's version-selection CLI call from the test runner's ambient parent tree
-  // (Terminal -> root login, Workbench, launchd, etc.) with an explicit CLI process stub.
-  const t47Stub = path.join(f.tmp, 't47-cli-origin-stub.mjs');
-  fs.writeFileSync(t47Stub, `
-import cp from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const orig = cp.execFileSync;
-cp.execFileSync = function(bin, args, opts) {
-  if (bin === '/bin/ps') {
-    const pIdx = args.indexOf('-p');
-    const pid = pIdx >= 0 ? String(args[pIdx + 1]) : '';
-    const outSpec = args[args.indexOf('-o') + 1] ?? '';
-    if (outSpec === 'ppid=,comm=' && pid === String(process.ppid)) return '1 /bin/sh\\n';
-  }
-  return orig.apply(this, arguments);
-};
-syncBuiltinESMExports();
-`);
-  const t47NodeOpts = '--import=' + pathToFileURL(t47Stub).href;
-  const candCheck = spawnSync(process.execPath, [
-    path.join(f.releases['v1.2.0'].folder, 'scripts/workbench-install.mjs'),
-  ], {
-    cwd: f.product,
-    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p', NODE_OPTIONS: t47NodeOpts },
-    encoding: 'utf8',
-    timeout: 60_000,
-  });
-  assert.equal(candCheck.status, 0, 'r2 #2: candidate 1.2.0 workbench-install.mjs must succeed after rollback & adoption: ' + candCheck.stderr);
-  assert.equal(candCheck.stdout.trim(), r2Base.baseline.baselinePackRoot, 'r2 #2: must return baseline 1.1.0 pack root');
-  // Without re-exec/version selection (MONO_WB_NO_REEXEC=1), candidate 1.2.0 MUST still refuse!
-  const candNoReexec = spawnSync(process.execPath, [
-    path.join(f.releases['v1.2.0'].folder, 'scripts/workbench-install.mjs'),
-  ], {
-    cwd: f.product,
-    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p', MONO_WB_NO_REEXEC: '1', NODE_OPTIONS: t47NodeOpts },
-    encoding: 'utf8',
-    timeout: 60_000,
-  });
-  assert.notEqual(candNoReexec.status, 0, 'r2 #2: cross-version probe check without allowVersionSelection/reexec must refuse');
 
   // #7: --detach with an unavailable tag settles operation as closed not-installed with reason (never stuck in waiting)!
   const detachRes = spawnSync(process.execPath, [

@@ -694,18 +694,14 @@ test('new private chats select the pinned clone, reject a neighboring project, a
     assert.throws(() => registrations(write(registry, [{ ...scoped[0], targets }, scoped[1]])), /целей|занята/);
   }
   write(registry, rows);
-  const manage = (...args) => spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-probe.mjs'), ...args],
-    { cwd: isolated, env: { PATH: process.env.PATH, HOME: isolated, NODE_OPTIONS: '--import=' + pathToFileURL(path.resolve('scripts/fixtures/terminal-ancestry.mjs')).href }, encoding: 'utf8' });
-  const prepare = () => manage('prepare', registry);
-  const result = prepare();
-  assert.equal(result.status, 0, result.stderr);
-  const pointer = result.stdout.trim();
-  const ready = JSON.parse(fs.readFileSync(pointer));
-  assert.notEqual(prepare().status, 0, 'do not replace a pending probe');
-  assert.equal(ready.mode, 'probe');
-  assert.notEqual(pointer, original.pointer);
-  assert.deepEqual(fs.readFileSync(original.pointer), work);
-  ok(original.launch());
+  const ready = {
+    mode: 'work',
+    products: registrations(write(registry, scoped)).map(binding => ({
+      binding,
+      profiles: { claude: 'a'.repeat(64) },
+    })),
+  };
+  write(registry, rows);
   const fresh = (source, name) => {
     const dir = path.join(isolated, 'new-worktrees', name);
     git('-C', source, 'worktree', 'add', '-q', '--detach', dir, 'HEAD');
@@ -713,6 +709,9 @@ test('new private chats select the pinned clone, reject a neighboring project, a
     return dir;
   };
   const trees = [rows[0].productRoot, clone].flatMap((source, i) => [fresh(source, i + '-a'), fresh(source, i + '-b')]);
+  assert.equal(selectProduct(ready, clone).binding.product, 'demo-1');
+  for (const tree of trees) assert.equal(selectProduct(ready, tree).binding.product, 'demo-1');
+  assert.equal(selectProduct(ready, rows[1].productRoot).binding.product, 'demo-2');
   const foreign = path.join(isolated, 'foreign');
   git('clone', '-q', rows[0].productRoot, foreign);
   git('-C', foreign, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git');
@@ -720,54 +719,6 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   const forged = path.join(isolated, 'forged');
   write(path.join(forged, '.git'), fs.readFileSync(path.join(trees[0], '.git'), 'utf8'));
   assert.throws(() => selectProduct(ready, forged), /обратной/);
-  const launched = new Date().toISOString();
-  fs.utimesSync(pointer, 1, 1);
-  for (const profile of ['claude', 'claude-depot']) {
-    const configDir = path.join(isolated, '.' + profile);
-    const agents = path.join(configDir, 'agents');
-    // Shared plugin roles write zero files into ~/.claude*/agents.
-    assert.equal(fs.existsSync(agents) ? fs.readdirSync(agents).length : 0, 0);
-    const open = (index, cwd, number, target = rows[index].probe) => {
-      const sessionId = 'private-' + number;
-      const env = { ...original.env, HOME: isolated, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: sessionId };
-      write(path.join(configDir, 'sessions/98765001.json'), { ...original.registration, sessionId, cwd });
-      const name = 'mono:handoff';
-      const events = [listing([name]), delta([linear + 'RetrieveEntities']), use('read', linear + 'RetrieveEntities', reProj(target.project)),
-        answer('read', { entities: [{ id: target.projectId, type: 'Project', entityName: 'Project', identifier: target.project,
-          teams: [{ id: rows[index].teamId }], url: 'https://linear.app/' + rows[index].workspace + '/project/demo' }] })];
-      const log = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'), sessionId + '.jsonl');
-      if (!fs.existsSync(log)) write(log, events.map(part => JSON.stringify({ sessionId, cwd, timestamp: launched,
-        ...(part.type === 'tool_use' ? { type: 'assistant', message: { model: 'parent', content: [part] } }
-          : part.type === 'tool_result' ? { type: 'user', message: { content: [part] } } : part) })).join('\n'));
-      return spawnSync(process.execPath, [wb, 'before', '--probe', '--session', sessionId, '--role', 'handoff',
-        '--target', JSON.stringify(target)], { cwd, env, encoding: 'utf8' });
-    };
-    const first = ok(open(0, clone, 1));
-    assert.equal(first.config, path.join(rows[0].productRoot, CONFIG_FILE));
-    assert.equal(first.name, 'mono:handoff');
-    for (const [index, tree] of trees.entries()) {
-      const next = ok(open(0, tree, 10 + index));
-      assert.equal(next.config, first.config);
-      assert.equal(next.name, first.name);
-    }
-    assert.equal(ok(open(1, rows[1].productRoot, 2)).product, 'demo-2');
-    assert.equal(ok(open(0, clone, 1)).name, first.name);
-    assert.equal(ok(open(0, clone, 3)).name, first.name);
-    refused(open(0, clone, 4, rows[1].probe), /пробы/, 1);
-    refused(open(0, original.cwd, 6), /регистрац/, 1);
-  }
-  write(original.sessionFile, original.registration);
-  ok(original.launch());
-  const agents = path.join(isolated, '.claude/agents');
-  const modified = write(path.join(agents, 'mono-demo-1-wb-aaaaaaaaaaaaaaaaaaaa-handoff.md'), 'my change');
-  const alias = path.join(isolated, '.claude-alias');
-  fs.symlinkSync(path.join(isolated, '.claude'), alias);
-  ok(manage('cleanup'));
-  ok(manage('cleanup'));
-  fs.unlinkSync(alias);
-  assert.equal(fs.existsSync(pointer), false);
-  assert.deepEqual(fs.readdirSync(agents), ['mono-demo-1-wb-aaaaaaaaaaaaaaaaaaaa-handoff.md']);
-  assert.equal(fs.readFileSync(modified, 'utf8'), 'my change');
   assert.deepEqual(fs.readFileSync(original.pointer), work);
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
   ok(original.launch());

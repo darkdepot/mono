@@ -2792,27 +2792,6 @@ installed on this machine. The fingerprint covers the binding,
 physical copies, profile, connector names, roots, pack version, templates, policy, guard,
 settings, choices and routes. A missing binding blocks publication.
 
-For the orchestrator's pre-release check, use a fixed, isolated copy of
-the candidate pack and a private registry with a verified `probe` for
-every product. Outside chats, in the normal operator account, run
-
-```sh
-node "$pack/scripts/workbench-products.mjs" "$registry"
-node "$pack/scripts/workbench-probe.mjs" prepare "$registry"
-```
-
-Keep the real HOME, profile, process and session logs. The command adds
-uniquely named read-only definitions to each profile's agents directory. It prints
-the separate pointer under `~/.mono-agent-workflow/workbench-probes/`
-keyed by the physical candidate path. No account, permission, plugin or
-working pointer changes. In new private chats run the
-[session commands](references/workbench.md) from this candidate, adding
-`--probe` to `product`, `before`, `check` and `after`. Never use a fallback.
-When done, or after interrupted preparation, outside chats run
-`node "$pack/scripts/workbench-probe.mjs" cleanup` from that same copy.
-Cleanup revokes readiness first and removes only recorded files with
-matching identity and bytes. Retain personal edits for explicit recovery.
-
 ### Installed role checks
 
 Repeat after installation without `--probe` with the verified installed pack in fresh
@@ -2858,16 +2837,14 @@ Handoff and its scout read the same project and foreign helpers are refused.
 
 ### Operation boundary, rollback publication N+1, and adapter recovery (U5, U6, U11)
 
-`scripts/workbench-operation.mjs` (installed alongside `workbench-boundary.mjs`
-under `<root>/hooks/`) manages the single machine operation record
+`scripts/workbench-operation.mjs` manages the single machine operation record
 (`<root>/workbench/operation.json`, created via `linkSync`, single-writer checked),
 U5 operation-boundary waiting before locks/pause (30-minute active-time holder
 report on the U2 clock, single helper receipt acceptance by order ID, dead sessions
 never hold), U11 pre/post-switch selection (Probe 25 strict `>` boundary and entry
 ban from first lock until `readyAt`), U6 rollback as a new publication `N+1` with
 `ready.json` switched last (pub-0 atomic `RENAME_SWAP` with verified byte-copy
-fallback, Probe 41), probe-root read-only baseline rollback with U9 controlled-fault
-restoration vs probe termination, and U6 in-chat adapter recovery verifying adapter
+fallback, Probe 41), and U6 in-chat adapter recovery verifying adapter
 SHA-256 hashes and rejecting revoked rights before writes. `pack-install.mjs --detach`
 starts the isolated installer process and returns the operation ID immediately;
 `--operation-status <id>` reads recorded outcome after adoption. Verified by
@@ -2906,7 +2883,7 @@ and leftover cleanup on next run). `scripts/runtime.mjs` creates lock files atom
 `lsof` for empty locks/settings locks without `packInstall`/empty `.reclaim` markers, `lockTreeDead`
 for full holders and `packInstall` settings locks, prior boot for group-less `launch.lock`), and
 adds gapless `transferLock` + adopted-lock handoff in `withLock`. `scripts/workbench-operation.mjs`,
-`scripts/workbench-boundary.mjs`, `scripts/workbench.mjs`, `scripts/workbench-install.mjs`,
+`scripts/workbench.mjs`, `scripts/workbench-install.mjs`,
 `scripts/orchestrator/launch.mjs` and `scripts/orchestrator/task-change.mjs` implement read-only
 process return («Возврат процесса») for dead operations (matching SHA-256 places bypass installer
 `halt`/U3 hold/entry ban without touching owner `halt`; dead operations with `readyAt` allow the
@@ -2958,7 +2935,7 @@ Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
 `ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, terminal/Desktop variables,
 registered checkouts and profile session files) without walking process
 ancestry (`ps`/`lsof`/`codesign`) or refusing commands by launch location.
-`verify.mjs`, `skills-run.mjs`, `skills-suite.mjs` and `workbench-probe.mjs`
+`verify.mjs`, `skills-run.mjs` and `skills-suite.mjs`
 run identically from Terminal and Workbench chats. Process-ownership checks before signaling foreign processes remain in
 `retire.mjs` and `runtime.mjs`. The parent session journal is optional and
 parsed incrementally when present via a checkpoint
