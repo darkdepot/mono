@@ -2382,7 +2382,7 @@ async function installMultiPlace(input, overrides = {}) {
           if ((await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         }
         if (progress.phase !== 'rollback') {
-          let admitted = false, admittedState, verifyWorkbench;
+          let admitted = false, admittedState, verifyWorkbench, agentPruneSummary = null;
           try {
             const current = places.map(place => ({ ...place, entries: readPlaceEntries(place) }));
             const inspections = places.map(place => inspectPlace(place, expected));
@@ -2417,6 +2417,25 @@ async function installMultiPlace(input, overrides = {}) {
                   selectedAt,
                   codexIncompatibleWithPrior,
                   codexDeferred: codexOutsideWorkbench,
+                  ...(options.now !== undefined ? { now: options.now } : {}),
+                  ...(options.supersededGraceMs !== undefined ? { supersededGraceMs: options.supersededGraceMs } : {}),
+                  ...(options.archiveRetentionMs !== undefined ? { archiveRetentionMs: options.archiveRetentionMs } : {}),
+                  onPrune: pruned => {
+                    if (pruned && (pruned.archivedCount > 0 || pruned.skippedUnknownProducts?.length > 0 ||
+                        pruned.skippedExdev?.length > 0 || pruned.skippedBusyProbe ||
+                        pruned.expiredArchiveDirs?.length > 0 || pruned.errors?.length > 0)) {
+                      agentPruneSummary = {
+                        archiveDir: pruned.archiveDir,
+                        archivedCount: pruned.archivedCount,
+                        ...(pruned.deferredGraceCount > 0 ? { deferredGraceCount: pruned.deferredGraceCount } : {}),
+                        ...(pruned.skippedUnknownProducts?.length ? { skippedUnknownProducts: pruned.skippedUnknownProducts } : {}),
+                        ...(pruned.skippedExdev?.length ? { skippedExdevCount: pruned.skippedExdev.length } : {}),
+                        ...(pruned.skippedBusyProbe ? { skippedBusyProbe: true } : {}),
+                        ...(pruned.expiredArchiveDirs?.length ? { expiredArchiveDirs: pruned.expiredArchiveDirs } : {}),
+                        ...(pruned.errors?.length ? { errors: pruned.errors } : {}),
+                      };
+                    }
+                  },
                 });
               }
               if (activeOp) {
@@ -2465,6 +2484,7 @@ async function installMultiPlace(input, overrides = {}) {
             if (wb) {
               setOpStepDeadline('profile-verify', 60);
               result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
+              if (agentPruneSummary) result.agentFilesPruned = agentPruneSummary;
             }
           }
           catch (error) {
