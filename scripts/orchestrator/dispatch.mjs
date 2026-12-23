@@ -10,7 +10,7 @@ import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, veri
 import { extractSnapshot, section, extractSizeForecast, countOpenPrdQuestions } from "./snapshot.mjs";
 import { TSHIRT_SIZES } from "../change-size.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
-import { copyChainSnapshot } from './chain-snapshot.mjs';
+import { copyChainSnapshot, formatChainContext } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDelivery } from "./preapply.mjs";
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
@@ -389,7 +389,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
           : extracts.note === "Short package snapshot: Issue, short decision and approval." ? "Снимок короткого пакета: задача, короткое решение и утверждение."
           : extracts.note === "Full snapshot requested." ? "Запрошен полный снимок."
           : (extracts.note ?? "Упомянутые определения с транзитивным покрытием и общие разделы"), spawn_request: spawnFile, base,
-        chain_context: chainSnapshot ? JSON.stringify(chainSnapshot, null, 2) : 'В этом пакете нет предшественников из Blocked by.',
+        chain_context: chainSnapshot ? JSON.stringify(formatChainContext(chainSnapshot, snapshot), null, 2) : 'В этом пакете нет предшественников из Blocked by.',
         design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'Утверждённого макета для этой задачи нет; опирайся на текстовые правила вкуса из контекста задачи.' };
       if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
         landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
