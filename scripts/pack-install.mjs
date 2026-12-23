@@ -20,7 +20,7 @@ import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
-import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication, stripTestE2eProducts, countWorkbenchAgentFiles } from './workbench-install.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication, stripTestE2eProducts, countWorkbenchAgentFiles, archiveLegacyAgentFiles } from './workbench-install.mjs';
 import { claudeReadyDigest, neutralizeLegacyCompactionHook, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, isOperationProcessDead, nextRollbackPublicationNumber, preserveRollbackOrigin, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, stageAdapterCopy, updateOperation } from './workbench-operation.mjs';
 import {
@@ -2715,6 +2715,7 @@ async function installMultiPlace(input, overrides = {}) {
           setOpStepDeadline('verify-drain', INSTALLER_STEP_LIMITS_S.verifyDrain);
           if ((await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         }
+        let wbHasFileRoles = false;
         if (progress.phase !== 'rollback') {
           let admitted = false, admittedState, verifyWorkbench;
           try {
@@ -2752,6 +2753,7 @@ async function installMultiPlace(input, overrides = {}) {
                   codexIncompatibleWithPrior,
                   codexDeferred: codexOutsideWorkbench,
                 });
+                wbHasFileRoles = Boolean(verifyWorkbench.hasFileRoles);
               }
               if (activeOp) {
                 activeOp = updateOperation(wb.root, activeOp.id, op => {
@@ -3049,6 +3051,18 @@ async function installMultiPlace(input, overrides = {}) {
         }
         Object.assign(progress, { outcome: result.outcome, places: result.places, wave: Boolean(options.wave) });
         persist();
+        if (result.outcome === 'installed' && wb && result.workbench && !wbHasFileRoles) {
+          try {
+            const archived = archiveLegacyAgentFiles({
+              location: wb, ready: result.workbench, productRoots: roots,
+              ...(options.now !== undefined ? { now: options.now } : {}),
+            });
+            if (archived.archivedCount > 0 || archived.keptCount > 0 || archived.errors?.length) result.agentFilesArchived = archived;
+            result.agentRoles = countWorkbenchAgentFiles(wb, result.workbench);
+          } catch (error) {
+            result.agentFilesArchived = { archiveDir: null, archivedCount: 0, keptCount: 0, errors: [error?.message ?? String(error)] };
+          }
+        }
         if (activeOp && typeof options.onAfterBanStep === 'function') {
           await options.onAfterBanStep({ step: 'write-progress-outcome' });
         }

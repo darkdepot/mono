@@ -685,7 +685,75 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 
 const WB_ROLE_FILE_RE = /^mono-([a-z0-9][a-z0-9-]*)-wb-([a-f0-9]{20})-([a-z-]+)\.md$/u;
 const TEST_E2E_PRODUCT_RE = /^mono-e2e-\d+$/u;
+export const agentFilesLedgerPath = root => path.join(root, 'workbench/agent-files.json');
 export const isTestE2eProduct = name => typeof name === 'string' && TEST_E2E_PRODUCT_RE.test(name);
+
+function workbenchProfileAgents(location, ready) {
+  const realHome = fs.realpathSync(location.home);
+  const profiles = Array.isArray(location.profiles) && location.profiles.length
+    ? location.profiles
+    : (() => {
+      const resolved = readyProfiles(ready, realHome);
+      const owners = resolved.map(p => p.dir);
+      return resolved.map(p => ({ ...p, agents: agentsDir(p.dir, { home: realHome, allowedOwners: owners }) }));
+    })();
+  return { realHome, profiles, allowedOwners: profiles.map(p => p.dir) };
+}
+
+// Move unchanged mono-*-wb-*.md role files whose SHA-256 matches workbench/agent-files.json
+// into ~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/. Never deletes files,
+// skips anything modified, foreign, or referenced in any product's workers.json.
+export function archiveLegacyAgentFiles({ location, ready, productRoots = [], now = new Date() }) {
+  if (!location?.home || !location?.root || !ready) return { archiveDir: null, archivedCount: 0, keptCount: 0 };
+  const { realHome, profiles, allowedOwners } = workbenchProfileAgents(location, ready);
+  const parsedDate = now instanceof Date ? now : new Date(now);
+  const archiveRoot = path.join(realHome, '.mono-agent-workflow/archive/agent-files', (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate).toISOString().slice(0, 10));
+  let ledgerFiles = null;
+  try {
+    const parsed = JSON.parse(readRegularFile(agentFilesLedgerPath(location.root)) ?? 'null');
+    if (parsed?.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files)) ledgerFiles = parsed.files;
+  } catch { /* unreadable ledger -> keep all files */ }
+  const workersTexts = [...new Set([location.root, ...productRoots])]
+    .map(dir => { try { return readRegularFile(path.join(dir, 'workers.json')) ?? ''; } catch { return ''; } })
+    .filter(Boolean);
+  const seenDirs = new Set(), errors = [];
+  let archivedCount = 0, keptCount = 0;
+
+  for (const profile of profiles) {
+    let agents;
+    try {
+      agents = profile.agents ?? agentsDir(profile.dir, { home: realHome, allowedOwners });
+      if (!stat(agents)?.isDirectory()) continue;
+      directory(agents);
+    } catch (error) { errors.push(error?.message ?? String(error)); continue; }
+    if (seenDirs.has(agents)) continue;
+    seenDirs.add(agents);
+    const destDir = path.join(archiveRoot, profileName(realHome, path.dirname(agents)) ?? customProfileName(path.dirname(agents)));
+    let destReady = false, movedHere = 0;
+    for (const entry of fs.readdirSync(agents, { withFileTypes: true })) {
+      if (entry.isDirectory()) continue;
+      const file = path.join(agents, entry.name), info = stat(file), stem = entry.name.slice(0, -3);
+      const expectedSha = ledgerFiles && Object.hasOwn(ledgerFiles, file) ? ledgerFiles[file] : null;
+      if (!WB_ROLE_FILE_RE.test(entry.name) || !info?.isFile() || info.isSymbolicLink() || info.nlink !== 1 ||
+          typeof expectedSha !== 'string' || !/^[a-f\d]{64}$/.test(expectedSha) ||
+          workersTexts.some(raw => raw.includes(entry.name) || raw.includes(stem))) {
+        keptCount += 1;
+        continue;
+      }
+      try {
+        if (sha(fs.readFileSync(file)) !== expectedSha) { keptCount += 1; continue; }
+        if (!destReady) { durableDirectory(destDir); directory(destDir); destReady = true; }
+        let dest = path.join(destDir, entry.name);
+        while (stat(dest)) dest = path.join(destDir, `${stem}.${randomUUID().slice(0, 8)}.md`);
+        fs.renameSync(file, dest);
+        archivedCount += 1;
+        movedHere += 1;
+      } catch (error) { keptCount += 1; errors.push(`${file}: ${error?.message ?? String(error)}`); }
+    }
+    if (movedHere > 0) { try { syncDir(destDir); syncDir(agents); } catch {} }
+  }
+  return { archiveDir: archivedCount ? archiveRoot : null, archivedCount, keptCount, ...(errors.length ? { errors } : {}) };
+}
 
 export function stripTestE2eProducts(root) {
   const file = path.join(root, 'workbench/products.json');
@@ -703,15 +771,7 @@ export function stripTestE2eProducts(root) {
 
 export function countWorkbenchAgentFiles(location, ready) {
   if (!location?.home || !ready) return [];
-  const realHome = fs.realpathSync(location.home);
-  const profiles = Array.isArray(location.profiles) && location.profiles.length
-    ? location.profiles
-    : (() => {
-      const resolved = readyProfiles(ready, realHome);
-      const owners = resolved.map(p => p.dir);
-      return resolved.map(p => ({ ...p, agents: agentsDir(p.dir, { home: realHome, allowedOwners: owners }) }));
-    })();
-  const allowedOwners = profiles.map(p => p.dir);
+  const { realHome, profiles, allowedOwners } = workbenchProfileAgents(location, ready);
   const rows = [];
   for (const profile of profiles) {
     let agents;
@@ -850,13 +910,16 @@ export function publishWorkbench(location, journal, persist, places, expected, p
     journal.publicationNumber = pub.number;
     persist();
   }
-  return () => {
+  const hasFileRoles = bundles.some(ctx => Object.values(ctx.bundle.roles).some(role => typeof role.bytes === 'string'));
+  const verifyFinal = () => {
     verify(true);
     requireState(contents(location.file) === nextBytes, 'не совпадает указатель');
     journal.active = ready;
     persist();
     return ready;
   };
+  verifyFinal.hasFileRoles = hasFileRoles;
+  return verifyFinal;
 }
 
 export { defaultTransitionRules };
