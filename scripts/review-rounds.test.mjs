@@ -1891,3 +1891,103 @@ test("MONO-1119 Astra #6: repeated hostVerificationInRoot calls stay consistent 
   assert.equal(hostVerificationInRoot(root), false);
   assert.equal(hostVerificationInRoot(root), false);
 });
+
+test("MONO-1127: receipt lookup narrows history reads by pins date, keeps hard-link and duplicate checks, and skips sourceReceipts for a1", async t => {
+  const { collectionReceiptFiles, pinsHistoryFloorNs, receiptHistoryEntries } = await import("./review-rounds.mjs");
+  const { sourceReceipts } = await import("./gate.mjs");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-rr-1127-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ev = path.join(root, "evidence");
+  const history = path.join(ev, "history");
+  const pinsA1 = path.join(root, "dispatch", "MONO-1127-a1", "pins.json");
+  const pinsA2 = path.join(root, "dispatch", "MONO-1127-a2", "pins.json");
+  fs.mkdirSync(history, { recursive: true });
+  fs.mkdirSync(path.dirname(pinsA1), { recursive: true });
+  fs.mkdirSync(path.dirname(pinsA2), { recursive: true });
+  atomicJson(pinsA1, { worktree: "/wt/1", branch: "mono/mono-1127" });
+  atomicJson(pinsA2, { worktree: "/wt/1", branch: "mono/mono-1127" });
+
+  const oldFile = path.join(history, "old-unrelated.json");
+  const a1File = path.join(history, "a1-receipt.json");
+  const a2File = path.join(history, "a2-receipt.json");
+  const a2Dup = path.join(history, "a2-dup.json");
+  const head = "a".repeat(40);
+  const bindingA1 = { file: pinsA1, digest: "d1" };
+  const bindingA2 = { file: pinsA2, digest: "d2" };
+  const cidA2 = `preflight-collect:${head}:1`;
+
+  fs.writeFileSync(oldFile, JSON.stringify({ receipt: { producer: REVIEW_PRODUCER, pins: { file: "/other/dispatch/OLD-1-a1/pins.json", digest: "d0" }, collectionId: "preflight-collect:old:1", head } }));
+  fs.writeFileSync(a1File, JSON.stringify({ receipt: { producer: REVIEW_PRODUCER, pins: bindingA1, collectionId: `preflight-collect:${head}:1`, head, risk: "standard", critical: null, recordedAt: "2026-12-20T00:00:00Z", review: { spent: true, outcome: "not-converged" } } }));
+  fs.writeFileSync(a2File, JSON.stringify({ receipt: { producer: REVIEW_PRODUCER, pins: bindingA2, collectionId: cidA2, head, risk: "standard", critical: null, recordedAt: "2026-12-23T00:00:00Z", review: { spent: true, outcome: "clean" } } }));
+
+  // Simulate realistic timeline via lstatSync: oldFile is 2 days older than pinsA1, a1 is 1 day older than pinsA2.
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const dayNs = 86_400n * 1_000_000_000n;
+  const fakeTimes = new Map([
+    [oldFile, nowNs - 3n * dayNs],
+    [pinsA1, nowNs - 2n * dayNs],
+    [a1File, nowNs - 2n * dayNs + 5_000_000_000n],
+    [pinsA2, nowNs - 1n * dayNs],
+    [a2File, nowNs - 1n * dayNs + 5_000_000_000n],
+  ]);
+  const origLstat = fs.lstatSync;
+  const origRead = fs.readFileSync;
+  const readHistoryFiles = [];
+  t.mock.method(fs, "lstatSync", (file, opts) => {
+    const stat = origLstat.call(fs, file, opts);
+    if (!stat || typeof file !== "string") return stat;
+    const tNs = fakeTimes.get(file);
+    if (tNs === undefined) return stat;
+    const isBig = Boolean(opts?.bigint);
+    return new Proxy(stat, {
+      get(target, prop) {
+        if (prop === "mtimeNs" || prop === "ctimeNs" || prop === "birthtimeNs") return isBig ? tNs : Number(tNs);
+        if (prop === "mtimeMs" || prop === "ctimeMs" || prop === "birthtimeMs") return Number(tNs) / 1e6;
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+  });
+  t.mock.method(fs, "readFileSync", (file, ...rest) => {
+    if (typeof file === "string" && file.startsWith(history + path.sep)) readHistoryFiles.push(path.basename(file));
+    return origRead.call(fs, file, ...rest);
+  });
+
+  // 1. collectionReceiptFiles for a2 reads ONLY a2File (skips oldFile and a1File).
+  assert.deepEqual(collectionReceiptFiles(ev, cidA2, bindingA2), [a2File]);
+  assert.deepEqual(readHistoryFiles, ["a2-receipt.json"]);
+
+  // 2. spentRounds for a2 hits cache and still skips oldFile and a1File.
+  readHistoryFiles.length = 0;
+  assert.equal(spentRounds(ev, pinsA2), 1);
+  assert.deepEqual(readHistoryFiles, []);
+
+  // 3. sourceReceipts for a1 does ZERO history reads.
+  readHistoryFiles.length = 0;
+  assert.deepEqual(sourceReceipts(ev, pinsA1, { worktree: "/wt/1", branch: "mono/mono-1127", risk: "standard", critical: null }), []);
+  assert.deepEqual(readHistoryFiles, []);
+
+  // 4. sourceReceipts for a2 reads a1File (since pinsA1 floor covers it) and STILL skips oldFile.
+  readHistoryFiles.length = 0;
+  const sources = sourceReceipts(ev, pinsA2, { worktree: "/wt/1", branch: "mono/mono-1127", risk: "standard", critical: null });
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].pins.file, pinsA1);
+  assert.deepEqual(readHistoryFiles, ["a1-receipt.json"]);
+
+  // 5. Backdating a newly written duplicate receipt via utimesSync still gets caught because ctime is current.
+  fs.writeFileSync(a2Dup, fs.readFileSync(a2File));
+  const ancient = new Date("2020-01-01T00:00:00Z");
+  fs.utimesSync(a2Dup, ancient, ancient);
+  assert.deepEqual(collectionReceiptFiles(ev, cidA2, bindingA2).sort(), [a2Dup, a2File].sort());
+  fs.rmSync(a2Dup);
+
+  // 6. Hard-linked old history file is STILL rejected even when older than pinsA2.
+  const hardLink = path.join(root, "hard-link.json");
+  fs.linkSync(oldFile, hardLink);
+  assert.throws(() => collectionReceiptFiles(ev, cidA2, bindingA2), /linked review history receipt/);
+  fs.rmSync(hardLink);
+
+  // 7. Missing pins.json falls back cleanly to null (full scan).
+  assert.equal(pinsHistoryFloorNs(path.join(root, "dispatch", "MISSING-1-a1", "pins.json")), null);
+  assert.equal(receiptHistoryEntries(ev).length, 3);
+});
