@@ -15,7 +15,12 @@ function fixtureRoot() {
     return createHostVerificationTemp();
   const parent = path.resolve(import.meta.dirname, '../../.worktrees');
   fs.mkdirSync(parent, { recursive: true });
-  return fs.mkdtempSync(path.join(parent, 'v'));
+  // Spotlight never indexes a folder named *.noindex or anything inside it, so
+  // the HOME, TMPDIR and fixture churn of a test run cost it no indexing work.
+  const unique = fs.mkdtempSync(path.join(parent, 'v'));
+  const root = unique + '.noindex';
+  fs.renameSync(unique, root);
+  return root;
 }
 const root = fixtureRoot();
 // Keep the pack a sibling of test worktrees, including in a restricted shell
