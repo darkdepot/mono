@@ -89,7 +89,7 @@ test("MONO-851: no three-round cross-check or package-review rules remain in pac
     "skills/handoff/references/review.md",
     "skills/review/SKILL.md",
     "references/readiness-gates.md",
-    "references/review-rubric.md",
+    "skills/review/references/review-rubric.md",
     "references/second-voice.md",
     "skills/orchestrator/references/stages.md",
     "HANDBOOK.md",

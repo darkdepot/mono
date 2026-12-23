@@ -1871,7 +1871,7 @@ qa.mjs polish-remarks --root <root> --sources <file: [{issue, head}] merged sour
 Перед выходом из черновика Ship читает текущий SHA PR на GitHub. Если он
 отличается от `--head`, PR остаётся черновиком, а Ship сообщает оба SHA.
 Дополнительных действий при обновлении не требуется.
-[Правила Ship](references/ship-feedback-loop.md).
+[Правила Ship](skills/ship/references/ship-feedback-loop.md).
 
 Пробы каналов сообщений и платежей и пробы судьи в Claude Code и Codex
 одноразовые. Они предназначены для разработки пака, продукты их не запускают.

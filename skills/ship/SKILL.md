@@ -6,11 +6,11 @@ description: >-
 
 # mono:ship
 
-Доведение PR от черновика до зелёного на текущем `HEAD`. Не вливаешь, не выкладываешь и не закрываешь задачу. Пути: `<корень>` = `../..`. [Правила слияния и релиза](<корень>/references/landing.md).
+Доведение PR от черновика до зелёного на текущем `HEAD`. Не вливаешь, не выкладываешь и не закрываешь задачу. Пути: `references/...` и `templates/...` рядом, `<корень>` = `../..`. [Правила слияния и релиза](<корень>/references/landing.md).
 
 Прочитай сразу:
-- `<корень>/references/ship-feedback-loop.md`
-- `<корень>/templates/ship-output.md`
+- `references/ship-feedback-loop.md`
+- `templates/ship-output.md`
 
 Прочитай, когда:
 - `AGENTS.md`: на входе в репозиторий.
@@ -20,7 +20,7 @@ description: >-
 - `<корень>/templates/pr-body.md`: сборка тела PR.
 - `<корень>/references/issue-only-lane.md`: задача без проекта (`lifecycle_state_entity=issue`).
 - `<корень>/skills/delivery/SKILL.md`: обязательный круг ревью перед выходом PR.
-- `<корень>/templates/ship-status-ux.md`: статус человеку.
+- `templates/ship-status-ux.md`: статус человеку.
 
 ## Вход и границы
 
