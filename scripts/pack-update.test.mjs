@@ -67,6 +67,8 @@ function makeWorkspace(t, prefix = 'mono-pack-update-') {
   git('init', '-q', '-b', 'main'); git('config', 'user.email', 'test@example.com'); git('config', 'user.name', 'Test');
   git('remote', 'add', 'origin', 'https://github.com/darkdepot/mono.git');
   for (const d of ['templates', 'agents']) cloneTree(path.join(REPO_ROOT, d), path.join(repo, d));
+  fs.mkdirSync(path.join(repo, 'skills/qa'), { recursive: true });
+  cloneTree(path.join(REPO_ROOT, 'skills/qa/templates'), path.join(repo, 'skills/qa/templates'));
   fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
     recursive: true, verbatimSymlinks: true,
     filter: s => !s.split(path.sep).some(p => ['fixtures', 'test-fixtures'].includes(p)) && !s.endsWith('.test.mjs'),

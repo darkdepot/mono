@@ -5554,7 +5554,7 @@ function checkModelPolicy(base) {
     const agentTemplates = [
       ...PLUGIN_SCOUTS.map(name => [`agents/${name}.md`, "scout"]),
       ...Object.keys(defaults.models.roles).filter(role => role.startsWith("stage-")).map(role => ["templates/stage-agent.md", role]),
-      ["templates/qa-agent.md", "qa"],
+      ["skills/qa/templates/qa-agent.md", "qa"],
     ];
     for (const [file, role] of agentTemplates) {
       const route = resolveRole(role, {}, { packRoot: base, host: "claude-code" });
@@ -5885,9 +5885,9 @@ const STRING_PINS = [
   ["skills/qa/SKILL.md", "mono:qa"],
   ["skills/qa/SKILL.md", "mono-qa certificate"],
   ["skills/qa/SKILL.md", "given-version"],
-  ["templates/qa-output.md", "expectedItems"],
-  ["templates/qa-output.md", "taskCriteria"],
-  ["templates/qa-output.md", "Среда:"],
+  ["skills/qa/templates/qa-output.md", "expectedItems"],
+  ["skills/qa/templates/qa-output.md", "taskCriteria"],
+  ["skills/qa/templates/qa-output.md", "Среда:"],
   ["templates/stage-agent.md", "Среда:"],
   ["skills/orchestrator/templates/orchestrator-brief.md", "Среда за неделю:"],
   ["references/worker-contract.md", "environment_problems"],
@@ -6239,10 +6239,10 @@ const REQUIRED_HEADINGS = [
   ["skills/qa/SKILL.md", "Копия и данные"],
   ["skills/qa/SKILL.md", "Проход и исходы"],
   ["skills/qa/SKILL.md", "Отчёт и сертификат"],
-  ["templates/qa-output.md", "Ожидания и результаты"],
-  ["templates/qa-output.md", "Баги"],
-  ["templates/qa-output.md", "Итог владельцу"],
-  ["templates/qa-output.md", "Машинная форма"],
+  ["skills/qa/templates/qa-output.md", "Ожидания и результаты"],
+  ["skills/qa/templates/qa-output.md", "Баги"],
+  ["skills/qa/templates/qa-output.md", "Итог владельцу"],
+  ["skills/qa/templates/qa-output.md", "Машинная форма"],
   ["skills/implementation/SKILL.md", "mono:implementation"],
   ["skills/implementation/SKILL.md", "Вход и границы"],
   ["skills/implementation/SKILL.md", "Порядок работы"],

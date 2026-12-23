@@ -2,7 +2,7 @@
 title: Шаблоны
 section: Справка
 order: 19
-summary: В папке templates/ собраны <!-- count:templates -->11<!-- /count --> файлов, включая служебные скрипты и <!-- count:template-docs -->10<!-- /count --> текстовых шаблонов для документов, заданий и отчётов.
+summary: В папке templates/ собраны <!-- count:templates -->9<!-- /count --> файлов, включая служебные скрипты и <!-- count:template-docs -->8<!-- /count --> текстовых шаблонов для документов, заданий и отчётов.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -20,21 +20,19 @@ sources:
 
 ## Проверки и выпуск
 
-Шаблоны отчётов `review` и `ship` лежат внутри `skills/review/templates/` и `skills/ship/templates/`.
+Шаблоны отчётов `review`, `ship` и `qa` лежат внутри `skills/review/templates/`, `skills/ship/templates/` и `skills/qa/templates/`.
 
 | Файл | Назначение |
 | --- | --- |
-| [`qa-output.md`](../../templates/qa-output.md) | Ожидания, результаты и доказательства |
 | [`pr-body.md`](../../templates/pr-body.md) | Описание изменений в PR |
 
 ## Агенты и отчёты
 
-Шаблоны, которые относятся только к оркестратору, лежат внутри `skills/orchestrator/templates/`.
+Шаблоны оркестратора и QA лежат внутри `skills/orchestrator/templates/` и `skills/qa/templates/`.
 
 | Файл | Назначение |
 | --- | --- |
 | [`stage-agent.md`](../../templates/stage-agent.md) | Инструкции агенту одного этапа |
-| [`qa-agent.md`](../../templates/qa-agent.md) | Задание независимому тестировщику |
 
 ## Служебные скрипты
 

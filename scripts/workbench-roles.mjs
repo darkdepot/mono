@@ -107,7 +107,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     throw new Error('Unknown Workbench profile or mode');
   }
   const templates = {
-    stage: read('templates/stage-agent.md'), qa: read('templates/qa-agent.md'),
+    stage: read('templates/stage-agent.md'), qa: read('skills/qa/templates/qa-agent.md'),
     linear: read('agents/linear-scout.md'), code: read('agents/code-scout.md'), web: read('agents/web-scout.md'),
   };
   const guard = read('scripts/workbench-hook.mjs') +

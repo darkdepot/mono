@@ -120,7 +120,7 @@ const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pi
     }
     snapshot('1.1.0');
     if (workbench) {
-      for (const name of ['templates', 'agents']) {
+      for (const name of ['templates', 'agents', 'skills/qa/templates']) {
         fs.cpSync(new URL('../' + name, import.meta.url), path.join(repo, name), { recursive: true });
       }
       snapshot('1.2.0', '-extra');

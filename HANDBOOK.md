@@ -3260,7 +3260,7 @@ Linear, ограничения пробы, требования к хосту и
 берёт только проверка на симуляторе, веб-проверка его не ждёт. Это справочник;
 тестировщик [mono:qa](skills/qa/SKILL.md) использует его на хосте.
 Проверка сертификата: `node scripts/qa-certificate.mjs <report.json> <expected.json>`;
-[отдельный шаблон](templates/qa-output.md) описывает task/project, короткий и
+[отдельный шаблон](skills/qa/templates/qa-output.md) описывает task/project, короткий и
 given-version сертификаты. Ожидания связывают id, точный текст и источник; scenario нельзя исключить или заменить no-behavior.
 
 Text hints: `node --test scripts/prose-check.test.mjs` covers every hint on masked examples and the exit code 0.
