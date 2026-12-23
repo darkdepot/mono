@@ -44,7 +44,7 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Отчёты доставки и капсула
 
-Фазовые отчёты (`code|preflight|ship`) пиши через `delivery-state.mjs` в `reports/<ISSUE-KEY>-phase-<phase>.json` (или `.orchestrator/`, не оба) с растущим `sequence` (>= 1), `kind: "phase"`, `head` (40 hex), `phase_result` (`implemented-needs-preflight`|`blocked`|`scope-drift-needs-handoff`|`needs-human`|`in-progress`) и совпадающей `capsule` (`phase`, `head`, `decisions: []`, непустые абсолютные `writable_roots`). `linear_mutations_pending` и `capsule.open_queue` всегда пустые `[]` (очереди записей больше нет), старые поля `review_dispositions`, `behaviour_matrices`, `checkpoint`, `progress_claim` запрещены. При возобновлении сохраняй сделанное и чужие правки без `git reset` и повтора записей; по «Изменению задачи» поправь и запроси круг. Принятый дрейф синхронизируй до `ready`, задачу переводи в `In Review` после `ready`.
+Фазовые отчёты (`code|preflight|ship`) пиши через `delivery-state.mjs` в `reports/<ISSUE-KEY>-phase-<phase>.json` (или `.orchestrator/`, не оба) с растущим `sequence` (>= 1), `kind: "phase"`, `head` (40 hex), `phase_result` и совпадающей `capsule` (`phase`, `head`, `decisions: []`, непустые абсолютные `writable_roots`). Перечисленные значения `phase_result` (`implemented-needs-preflight`|`blocked`|`scope-drift-needs-handoff`|`needs-human`|`in-progress`) относятся к `code`. Для `preflight` используй `ready`, `drift-candidate`, `blocked` или `needs-human`. Для зелёного Ship ставь `status: "green"`, `phase_result: "green"`, передай `prReport` из `ship-pr.mjs report`. Поле `certificate` без старого сертификата полностью опусти. `linear_mutations_pending` и `capsule.open_queue` всегда пустые `[]` (очереди записей больше нет), старые поля `review_dispositions`, `behaviour_matrices`, `checkpoint`, `progress_claim` запрещены. При возобновлении сохраняй сделанное и чужие правки без `git reset` и повтора записей; по «Изменению задачи» поправь и запроси круг. Принятый дрейф синхронизируй до `ready`, задачу переводи в `In Review` после `ready`.
 
 `evidenceRoot` (`~/.mono-agent-workflow/evidence/<product>/`) вне прав записи исполнителя: коллектор запускает `collect:true`, исполнитель `collect:false`. При коде 2 запиши `{"issue","attempt","request":<publishRequest>}` в `reports/<ISSUE-KEY>-round-a<N>.json` (`preflight-collect:<head>:<n>`) и один раз запусти на переднем плане `delivery-state.mjs wait-round --request <файл>` (так же одиночно `ship-pr.mjs ready`: Codex с пустым stdin и 30m, Claude чистым Bash, agy ждёт уведомления; таймаут `evidenceLimitSec+waitSec` или смерть коллектора >60 с). Затем подтверди `collect:false`. Прогоняй проверку сам, если нет `hostVerification`/`ciVerification` (при одном `ciVerification` передавай `workerVerification` только после отказа по `fallback`). На Ship `gate.mjs ship` идёт одним проходом; до Ship и автослияния подтверди квитанцию ревью на точном `head`.
 
@@ -80,7 +80,8 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
   "verification_items": [{"item": "<item>", "status": "pass | deferred | not-run", "evidence": "<reason/owner>"}],
   "question": "<str|null>", "recommendation": "<str|null>", "linear_mutations_pending": [],
   "capsule": {"phase": "<code | preflight | ship>", "head": "<sha>", "open_queue": [], "decisions": [], "writable_roots": ["<grant>"]},
-  "certificate": "<str|null>", "notes": "<str|null>", "next": "<mono:deploy|owner>"
+  "prReport": {"repo": "<owner/repo>", "pr": 1, "url": "https://github.com/<owner>/<repo>/pull/1", "issue": "<ISSUE-KEY>", "head": "<sha>"},
+  "notes": "<str|null>", "next": "<mono:deploy|owner>"
 }
 ```
 

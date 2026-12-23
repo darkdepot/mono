@@ -6886,6 +6886,7 @@ const MACHINE_TOKENS = new Set([
   "blocked",
   "branch",
   "certificate",
+  "prReport",
   "changed_files",
   "claude-code-desktop",
   "codex exec resume",
@@ -7478,7 +7479,7 @@ function validateMachineShapes() {
     if (!record || required.some((field) => !Object.hasOwn(record, field))) fail(`${label}: missing mandatory machine field`);
   }
   const report = example("references/worker-contract.md", (value) => value.issue === "<ISSUE-KEY>" && Object.hasOwn(value, "stage"));
-  fields(report, ["issue", "stage", "head", "phase_result", "status", "packVersion", "sourceCommit", "surfaceRevision", "branch", "changed_files", "tests", "verification_items", "question", "recommendation", "linear_mutations_pending", "certificate", "notes", "next"], "worker report");
+  fields(report, ["issue", "stage", "head", "phase_result", "status", "packVersion", "sourceCommit", "surfaceRevision", "branch", "changed_files", "tests", "verification_items", "question", "recommendation", "linear_mutations_pending", "prReport", "notes", "next"], "worker report");
   if (report) {
     fields(report.tests, ["run", "result"], "report tests");
     fields(report.verification_items?.[0], ["item", "status", "evidence"], "verification item");

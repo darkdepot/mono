@@ -94,7 +94,7 @@ node '<корень>/scripts/resolve-issue-context.mjs' --verify-owner <approval
 становится. Выход 1 — старта нет.
 
 Маркер ровно из пяти полей: `Marker version: 1`, `Scope fingerprint`,
-`Acceptance IDs`, `Risk class`, `Approval`. Заголовок `mono-issue-only marker`;
+`Acceptance IDs`, `Risk class`, `Approval`. Заголовок `mono-issue-only marker` и пять полей пиши вне блоков кода;
 перед блоком короткая человеческая строка, внутри ни слова сверх пяти полей.
 Шестое поле (включая `route_revision`, `assurance_vector`, `required_artifacts`)
 ломает маркер. Обновляй его отдельным комментарием, тело этим не меняй.
