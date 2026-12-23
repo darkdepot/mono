@@ -52,31 +52,94 @@ export function shipCertificateCore(certificate) {
 }
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITHUB_REPO_URL_RE = /^(?:https?:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i;
 const SHA40_RE = /^[a-f0-9]{40}$/;
-const GITHUB_PR_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/;
+const GITHUB_PR_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/?$/i;
+const PR_NUM_RE = /^#?([1-9][0-9]*)$/;
 
-function parsePrNumber(raw, label = "green ship report requires a valid PR number") {
-  const value = typeof raw === "object" && raw !== null ? raw.number : raw;
-  const pr = Number(value);
-  if (!Number.isSafeInteger(pr) || pr < 1) throw new Error(label);
-  return pr;
+function parseRepoRef(raw, label = "invalid ship report repository") {
+  if (typeof raw !== "string") throw new Error(label);
+  const trimmed = raw.trim();
+  const urlMatch = GITHUB_REPO_URL_RE.exec(trimmed);
+  let slug = urlMatch ? urlMatch[1] : trimmed.replace(/\/+$/, "");
+  if (/\.git$/i.test(slug)) slug = slug.slice(0, -4);
+  if (!REPO_RE.test(slug)) throw new Error(label);
+  const [owner, name] = slug.split("/");
+  if (!owner || !name || owner === "." || owner === ".." || name === "." || name === "..") throw new Error(label);
+  return { raw: trimmed, slug, key: slug.toLowerCase() };
+}
+
+function parsePrRef(raw, label = "green ship report requires a valid PR number") {
+  const prNumbers = [];
+  const repos = [];
+  const addValue = val => {
+    if (typeof val === "number") {
+      if (!Number.isSafeInteger(val) || val < 1) throw new Error(label);
+      prNumbers.push(val);
+      return;
+    }
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      const numMatch = PR_NUM_RE.exec(trimmed);
+      if (numMatch) {
+        const pr = Number(numMatch[1]);
+        if (!Number.isSafeInteger(pr) || pr < 1) throw new Error(label);
+        prNumbers.push(pr);
+        return;
+      }
+      const urlMatch = GITHUB_PR_URL_RE.exec(trimmed);
+      if (urlMatch) {
+        const pr = Number(urlMatch[2]);
+        if (!Number.isSafeInteger(pr) || pr < 1) throw new Error(label);
+        prNumbers.push(pr);
+        repos.push(urlMatch[1]);
+        return;
+      }
+    }
+    throw new Error(label);
+  };
+  if (typeof raw === "object" && raw !== null) {
+    if (raw.repo !== undefined && raw.repo !== null) repos.push(raw.repo);
+    if (raw.pr !== undefined && raw.pr !== null) addValue(raw.pr);
+    if (raw.number !== undefined && raw.number !== null) addValue(raw.number);
+    if (raw.url !== undefined && raw.url !== null) addValue(raw.url);
+    if (!prNumbers.length) throw new Error(label);
+  } else {
+    addValue(raw);
+  }
+  const pr = prNumbers[0];
+  if (prNumbers.some(candidate => candidate !== pr)) throw new Error(label);
+  return { pr, repos };
 }
 
 // Accept either the legacy `mono-ship green certificate` string or the new PR-based green Ship report (`pr` / `prReport`).
 export function shipBinding(report, repo) {
-  if (repo !== undefined && repo !== null && !REPO_RE.test(repo)) throw new Error("invalid record repository");
-  const expectedRepo = repo ?? undefined;
+  const expectedRepo = repo !== undefined && repo !== null ? parseRepoRef(repo, "invalid record repository") : null;
   if (report?.certificate !== undefined) {
-    const bound = validateShipCertificate({ ...report, certificate: shipCertificateCore(report.certificate) }, expectedRepo);
-    if (report.pr !== undefined && report.pr !== null && parsePrNumber(report.pr, "ship certificate PR numbers mismatch") !== bound.pr)
-      throw new Error("ship certificate PR numbers mismatch");
-    if (report.prReport?.pr !== undefined && report.prReport.pr !== null && parsePrNumber(report.prReport.pr, "ship certificate PR numbers mismatch") !== bound.pr)
-      throw new Error("ship certificate PR numbers mismatch");
-    if (report.prReport?.repo !== undefined && report.prReport.repo !== null) {
-      if (typeof report.prReport.repo !== "string" || !REPO_RE.test(report.prReport.repo)) throw new Error("invalid ship report repository");
-      if (bound.repo !== undefined && report.prReport.repo !== bound.repo) throw new Error("ship certificate repository mismatch");
+    const bound = validateShipCertificate({ ...report, certificate: shipCertificateCore(report.certificate) }, expectedRepo?.slug);
+    const boundRepo = bound.repo !== undefined ? parseRepoRef(bound.repo, "invalid ship report repository") : null;
+    const explicitRepos = [];
+    const urlRepos = [];
+    if (report.repo !== undefined && report.repo !== null) explicitRepos.push(report.repo);
+    if (report.prReport?.repo !== undefined && report.prReport.repo !== null) explicitRepos.push(report.prReport.repo);
+    for (const field of [report.pr, report.prReport?.pr, report.prReport?.number]) {
+      if (field === undefined || field === null) continue;
+      const parsed = parsePrRef(field, "ship certificate PR numbers mismatch");
+      if (parsed.pr !== bound.pr) throw new Error("ship certificate PR numbers mismatch");
+      urlRepos.push(...parsed.repos);
     }
-    return bound;
+    if (typeof report.prReport?.url === "string" && report.prReport.url.trim()) {
+      const parsed = parsePrRef(report.prReport.url, "ship certificate PR numbers mismatch");
+      if (parsed.pr !== bound.pr) throw new Error("ship certificate PR numbers mismatch");
+      urlRepos.push(...parsed.repos);
+    }
+    let resolvedRepo = boundRepo;
+    for (const candidate of [...explicitRepos, ...urlRepos]) {
+      const parsed = parseRepoRef(candidate, "invalid ship report repository");
+      if (resolvedRepo && parsed.key !== resolvedRepo.key) throw new Error("ship certificate repository mismatch");
+      resolvedRepo ??= parsed;
+    }
+    return { ...bound, ...(resolvedRepo ? { repo: expectedRepo?.slug ?? boundRepo?.slug ?? resolvedRepo.slug } : {}) };
   }
   if (typeof report?.issue !== "string" || !report.issue.trim() || !SHA40_RE.test(report?.head ?? ""))
     throw new Error("green ship report issue/head missing");
@@ -85,30 +148,35 @@ export function shipBinding(report, repo) {
   if (report?.prReport?.issue !== undefined && report.prReport.issue !== null && report.prReport.issue !== report.issue)
     throw new Error("green ship report issue mismatch");
 
-  const urlMatch = typeof report?.prReport?.url === "string" ? GITHUB_PR_URL_RE.exec(report.prReport.url.trim()) : null;
   const prCandidates = [];
-  if (report?.pr !== undefined && report.pr !== null) prCandidates.push(parsePrNumber(report.pr));
-  if (report?.prReport?.pr !== undefined && report.prReport.pr !== null) prCandidates.push(parsePrNumber(report.prReport.pr));
-  if (urlMatch) prCandidates.push(parsePrNumber(urlMatch[2]));
+  const explicitRepos = [];
+  const urlRepos = [];
+  if (report?.repo !== undefined && report.repo !== null) explicitRepos.push(report.repo);
+  if (report?.prReport?.repo !== undefined && report.prReport.repo !== null) explicitRepos.push(report.prReport.repo);
+  for (const field of [report?.pr, report?.prReport?.pr, report?.prReport?.number]) {
+    if (field === undefined || field === null) continue;
+    const parsed = parsePrRef(field);
+    prCandidates.push(parsed.pr);
+    urlRepos.push(...parsed.repos);
+  }
+  if (typeof report?.prReport?.url === "string" && report.prReport.url.trim()) {
+    const parsed = parsePrRef(report.prReport.url);
+    prCandidates.push(parsed.pr);
+    urlRepos.push(...parsed.repos);
+  }
   if (!prCandidates.length) throw new Error("green ship report requires a valid PR number");
   const pr = prCandidates[0];
   if (prCandidates.some(candidate => candidate !== pr)) throw new Error("green ship report PR number mismatch");
 
-  const repoCandidates = [
-    report?.prReport?.repo,
-    report?.repo,
-    typeof report?.pr === "object" && report.pr !== null ? report.pr.repo : undefined,
-    urlMatch?.[1],
-  ].filter(value => value !== undefined && value !== null);
-  let reportRepo;
-  for (const candidate of repoCandidates) {
-    if (typeof candidate !== "string" || !REPO_RE.test(candidate)) throw new Error("invalid ship report repository");
-    if (reportRepo !== undefined && candidate !== reportRepo) throw new Error("ship report repository mismatch");
-    reportRepo = candidate;
+  let reportRepo = null;
+  for (const candidate of [...explicitRepos, ...urlRepos]) {
+    const parsed = parseRepoRef(candidate, "invalid ship report repository");
+    if (reportRepo && parsed.key !== reportRepo.key) throw new Error("ship report repository mismatch");
+    reportRepo ??= parsed;
   }
-  if (reportRepo !== undefined && expectedRepo !== undefined && reportRepo !== expectedRepo)
+  if (reportRepo && expectedRepo && reportRepo.key !== expectedRepo.key)
     throw new Error("ship report repository mismatch");
-  return { repo: expectedRepo ?? reportRepo, pr, head: report.head };
+  return { repo: expectedRepo?.slug ?? reportRepo?.slug, pr, head: report.head };
 }
 
 export function hasShipEvidence(source) {
@@ -165,12 +233,23 @@ export function normalizeShipBinding(source, expected = {}) {
     throw new Error("green ship report issue mismatch");
   if (expected.head !== undefined && raw.head !== expected.head)
     throw new Error("green ship report head mismatch");
-  const expectedRepo = expected.repo ?? undefined;
-  const bound = shipBinding(raw, expectedRepo);
-  if (expected.pr !== undefined && expected.pr !== null) {
-    const expectedPr = parsePrNumber(expected.pr, "invalid expected PR number");
-    if (bound.pr !== expectedPr) throw new Error(`ship PR number mismatch (expected #${expectedPr}, got #${bound.pr})`);
+  const expectedPr = expected.pr !== undefined && expected.pr !== null
+    ? parsePrRef(expected.pr, "invalid expected PR number")
+    : null;
+  let expectedRepo = expected.repo !== undefined && expected.repo !== null
+    ? parseRepoRef(expected.repo, "invalid record repository")
+    : null;
+  if (expectedPr) {
+    for (const candidate of expectedPr.repos) {
+      const parsed = parseRepoRef(candidate, "invalid record repository");
+      if (expectedRepo && parsed.key !== expectedRepo.key)
+        throw new Error("ship report repository mismatch");
+      expectedRepo ??= parsed;
+    }
   }
+  const bound = shipBinding(raw, expectedRepo?.slug);
+  if (expectedPr && bound.pr !== expectedPr.pr)
+    throw new Error(`ship PR number mismatch (expected #${expectedPr.pr}, got #${bound.pr})`);
   return {
     issue: raw.issue,
     head: bound.head,
@@ -218,9 +297,9 @@ export function validateShipCertificate(report, repo) {
   };
   if (field("Ship") !== "green" || field("Issue(s)") !== report.issue || field("Head SHA") !== report.head)
     throw new Error("ship certificate issue/head mismatch");
-  if (repo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error("invalid record repository");
+  const expectedRepo = repo !== undefined ? parseRepoRef(repo, "invalid record repository") : null;
   let remaining = field("PR"), pr, urlRepo;
-  const component = /^(?:https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)|#?([1-9][0-9]*))(?=$|[\s/,\[\]()])/;
+  const component = /^(?:https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)|#?([1-9][0-9]*))(?=$|[\s/,\[\]()])/i;
   while (remaining) {
     remaining = remaining.replace(/^[\s/,\[\]()]+/, "");
     if (!remaining) break;
@@ -229,14 +308,17 @@ export function validateShipCertificate(report, repo) {
     const number = Number(match[2] ?? match[3]);
     if (!Number.isSafeInteger(number)) throw new Error("invalid ship certificate PR number");
     if (pr !== undefined && number !== pr) throw new Error("ship certificate PR numbers mismatch");
-    if (match[1] && urlRepo !== undefined && match[1] !== urlRepo) throw new Error("ship certificate URL repositories mismatch");
+    if (match[1]) {
+      const parsed = parseRepoRef(match[1], "invalid ship report repository");
+      if (urlRepo && parsed.key !== urlRepo.key) throw new Error("ship certificate URL repositories mismatch");
+      urlRepo ??= parsed;
+    }
     pr = number;
-    urlRepo ??= match[1];
     remaining = remaining.slice(match[0].length);
   }
   if (pr === undefined) throw new Error("ship certificate PR requires a GitHub PR URL or number");
-  if (urlRepo && repo !== undefined && urlRepo !== repo) throw new Error("ship certificate repository mismatch");
-  repo ??= urlRepo;
+  if (urlRepo && expectedRepo && urlRepo.key !== expectedRepo.key) throw new Error("ship certificate repository mismatch");
+  const resolvedRepo = expectedRepo?.slug ?? urlRepo?.slug;
   if (certificate.split("\n").some(line => line.startsWith("Простой Greptile:")) &&
       !/^(?:не мерили|не звали|(?:0|[1-9]\d*) мин)$/.test(field("Простой Greptile")))
     throw new Error("invalid ship certificate Greptile idle time");
@@ -245,7 +327,7 @@ export function validateShipCertificate(report, repo) {
     if (botLines.length !== 1) throw new Error("ship certificate Бот ambiguous");
     const bot = field("Бот");
     if (!["ответил", "молчал", "нет"].includes(bot)) throw new Error("invalid ship certificate bot outcome");
-    return { repo, pr, head: report.head, bot };
+    return { repo: resolvedRepo, pr, head: report.head, bot };
   }
-  return { repo, pr, head: report.head };
+  return { repo: resolvedRepo, pr, head: report.head };
 }
