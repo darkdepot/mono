@@ -1,19 +1,10 @@
-# Second Voice launch
+# Запуск второго мнения
 
-Use [role:second-voice](model-policy.md#roles) on request or for a contested
-decision (an optional orchestrator countercheck, package review or stage check).
-Second Voice is opt-in, never mandatory before writing a package, approving a
-stage or starting work. Pass the actual host and the family of the content
-author (the Handoff author for a package, the version author for an approval,
-or the stage session family).
+Запускай [role:second-voice](model-policy.md#roles) только по явному запросу или для спорного решения (добровольная встречная проверка оркестратора, ревью пакета или проверка этапа; никогда не обязательные ворота перед записью, утверждением или стартом). Передавай фактический хост и семью автора проверяемого текста (автора Handoff, автора версии или сессии этапа).
 
-When invoked for an optional [approval countercheck](../skills/orchestrator/references/stages.md#встречная-проверка-и-второе-мнение) or pre-write package review, you may optionally track rounds with `node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<orchestrator-root>" --subject "<project-uuid>:<stage|package>"` (the counter caps at 2 rounds when used, and is not a write gate). One pass is usually enough; use round 2 only to check first-round objections. After round 2 with `block`, the stage lead decides and records the reason and reviewer disagreement (owner-list disputes go to the owner).
+При необходимости считай круги через `node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<abs-orchestrator-root>" --subject "<project-uuid>:<stage|package>" [--version "<ver>"]` (`show` для чтения). `--root` должен быть абсолютным, `--subject` непустой однострочный; лимит 2 круга на предмет (новая версия текста счётчик не сбрасывает, 3-й круг даёт отказ). Счётчик не ворота записи: обычно хватает 1 прохода, 2-й только на проверку возражений; после `block` во 2-м круге ведущий этапа принимает решение сам и записывает причину и разногласия (споры из списка владельца уходят владельцу).
 
-Write the task and exact draft to a prompt file. Include needed source text or
-absolute paths into the product repo. Pass Linear material as text because the
-review process has no connectors. Save the prompt, a new log and the result of each call directly in
-`~/.mono-agent-workflow/decisions` (create the directory with mode 0700).
-Codex requires this location for the stream and the matching rollout.
+Подготовь файл задания с точным черновиком, нужными текстами из Linear (у процесса нет коннекторов) и абсолютными путями в репозиторий. Сохрани задание, новый файл журнала и файл результата напрямую в `~/.mono-agent-workflow/decisions` (каталог с правами `0700`, реальные пути без симлинков, новый файл для `--log`; иначе скрипт откажет на `--prompt` или `--log`):
 
 ```bash
 node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>" \
@@ -22,39 +13,14 @@ node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>"
   --prompt "<prompt-file>" --log "<new-log.jsonl>" > "<new-result.json>"
 ```
 
-The launcher resolves the current product choice and starts a fresh process
-on that family using normal host session settings (no Mono sandbox, tool list,
-empty MCP config, forced approval mode, or private Codex home). Claude uses
-`claude -p` with `--model`, `--effort`, and `--json-schema`. GPT uses `codex exec`
-with `--model`, `model_reasoning_effort`, and `--output-schema`; when Codex writes
-a matching rollout it is copied next to the stream log. Keep the command on the
-foreground where required by the stage. Live review processes are not aborted by
-a 600-second total-time limit; the runner emits a warning after 1800 seconds
-without progress and stops on host interruption. If the host yields while the
-command is running, wait for that command to finish.
+Требования и поведение скрипта:
+- `--config` обязателен (`choices` рядом с конфигом также проверяется); `--author-family` строго `gpt` или `claude`; `--prompt` и `--log` обязательны.
+- Выбор модели идёт по текущему конфигу продукта в штатной среде хоста (без Mono-песочницы, списков инструментов и пустого MCP): Claude запускает `claude -p` (`--model`, `--effort`, `--json-schema`), GPT запускает `codex exec` (`--model`, `model_reasoning_effort`, `--output-schema`, копирует rollout рядом с журналом). Если выбранный маршрут сменился во время проверки, скрипт откажет.
+- Жёсткого лимита 600 с нет: при 1800 с без прогресса печатается предупреждение, остановка только по прерыванию хоста. Если хост вернул управление во время работы, дождись завершения.
+- Передавай исходный `--work-started` во всех кругах, `--round <N> --round-limit 2`, для доставки также `--delivery-root` и `--delivery-issue`, для нестандартного каталога абсолютный `--products-root DIR` или `--root PRODUCT` (из `~/.mono-agent-workflow/product-catalogs.json`).
 
-Pass the original stage start for package and page reviews, or the start of
-the approval for its countercheck. Keep it across rounds. Pass
-`--round <number> --round-limit 2` for both package review and counterchecks. The task shows the helper's UTC start and
-1800-second no-progress notice interval, time since the case started and «попытки нет». For a delivery
-helper pass its context using `--delivery-root` and `--delivery-issue` as well.
-For a custom catalog pass the installer's registered absolute `--products-root DIR` or
-`--root PRODUCT` even without a delivery. All catalogs in `~/.mono-agent-workflow/product-catalogs.json` apply.
-Without a case start the prompt reports elapsed time from helper launch.
-
-Keep the exit status and read the result file, including exit 1 with a blocker.
-The JSON carries the `verdict`, objections in `conclusion`, model and session
-evidence. Exit 0 accompanies `approve`. A `block` returns exit 1 and names the
-role, model and blocker on stderr. A launch refusal or incomplete answer
-returns nonzero with a reason on stderr and empty stdout.
-
-Keep `recordNote`, when present, for either verdict. Add it verbatim as the
-visible line «противовес той же семьи» in the stage document, approval
-comment or package record, as directed by the stage. Confirm the line during
-read-back.
-
-Second Voice is opt-in and advisory: an unavailable route, missing conclusion or
-`block` does not force repeat rounds or stop writing unless the owner explicitly
-asked to wait for it. After round 2 with `block`, the stage lead
-decides and records its reason and the reviewer's disagreement (owner-list
-disputes go to the owner). Keep the record owned by the stage or orchestrator.
+Чтение итога:
+- Всегда проверяй код выхода и читай файл результата, включая код 1.
+- Код 0 = `approve`; код 1 с JSON в stdout = `block` (в stderr печатаются роль, модель и блокер); ненулевой код с пустым stdout = отказ запуска или неполный ответ (причина в stderr).
+- Если в JSON есть `recordNote` (`противовес той же семьи`, когда семья автора совпала со вторым мнением), добавь её дословно видимой строкой вне заборов в документ этапа, комментарий утверждения или запись пакета и подтверди обратным чтением.
+- Проверка добровольная и рекомендательная: недоступный маршрут, пустой вывод или `block` не вынуждают лишние круги и не останавливают запись, если владелец не просил ждать. Запись остаётся за этапом или оркестратором.

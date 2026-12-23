@@ -343,7 +343,7 @@ Discovery.
 смена маршрута снимает нижние записи. Прежний путь определяется отсутствием
 `design=`, без даты: до следующего утверждения PRD он остаётся прежним.
 Только повторная `not-needed` после записи без `next=` сохраняет его отсутствие;
-первая запись обязана иметь маршрут. [Цепь записей](references/lifecycle.md#record-chain)
+первая запись обязана иметь маршрут. [Цепь записей](references/lifecycle.md#цепь-записей)
 проверяется командой `route` до любых послаблений, затем каждую нужную запись
 проверяет `design`/`tech`. Неверные поля и сочетания — `bad-record`, не отсутствие.
 
@@ -2582,7 +2582,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-12.** Name the theme Project in an issue-only Issue and send its shipment update there, so a projectless result still has a visible home — [Тематический проект](references/issue-only-lane.md#тематический-проект).
 - **K-13.** Assign new agent-created Project leads and Issue assignees to the acting owner while preserving existing assignments, so created work reaches the owner's lists — [Правила артефактов Linear](references/artifact-rules.md#правила-артефактов-linear).
 - **K-14.** Treat project updates as informational closeout results whose absence or failure cannot block delivery or change its verdict, so reporting cannot stop shipment — [Правила артефактов Linear](references/artifact-rules.md#правила-артефактов-linear).
-- **K-15.** Clarify unclear ideas with the owner before delivery; for a clear idea, one orchestrator session may write a short decision and execution Issues directly without separate stage agents, opening extra skills only on a gap — [Order And Statuses](references/lifecycle.md#order-and-statuses).
+- **K-15.** Clarify unclear ideas with the owner before delivery; for a clear idea, one orchestrator session may write a short decision and execution Issues directly without separate stage agents, opening extra skills only on a gap — [Порядок и статусы](references/lifecycle.md#порядок-и-статусы).
 - **K-16.** Keep package slicing goal-based with clear dependencies, expected outcome and criteria; pre-write package review (`mono:review handoff`) is opt-in at every risk and task count with no mandatory repeat round to write — [Ревью пакета до записи](skills/orchestrator/references/stages.md#ревью-пакета-до-записи).
 - **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Встречная проверка и второе мнение](skills/orchestrator/references/stages.md#встречная-проверка-и-второе-мнение).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Полномочия и решения](skills/orchestrator/references/orchestration.md#полномочия-и-решения).

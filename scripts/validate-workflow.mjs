@@ -5380,7 +5380,7 @@ const REVIEW_ROUND_ROLES = ["code-review", "code-review-checker"];
 // The legacy autoreview role keeps its routes in its policy effort cell (old pins must re-resolve byte for byte).
 const LEGACY_REVIEW_EFFORT = [...REVIEW_ROUTES].map(([key, effort]) => `${key === "risky with critical escalation" ? "riskyCritical" : key}: ${effort}`).join("; ");
 const NORMATIVE_MODEL_SECTIONS = [
-  ["references/lifecycle.md", "Preflight", REVIEW_ROUND_ROLES],
+  ["references/lifecycle.md", "Доставка", REVIEW_ROUND_ROLES],
   ["references/install.md", "Project Policy", REVIEW_ROUND_ROLES],
 ];
 
@@ -6335,7 +6335,7 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/templates/orchestrator-dispatch.md","Права и восстановление"],
   ["skills/orchestrator/templates/orchestrator-report.md","Запись журнала (ledger.md)"],
   ["skills/orchestrator/templates/orchestrator-report.md","Реестр исполнителей (workers.json)"],
-  ["references/lifecycle.md","Artifact Repair"],
+  ["references/lifecycle.md","Ремонт артефактов"],
   ["references/issue-only-lane.md","Выход до кода"],
   ["references/issue-only-lane.md","Выход после `ready`"],
   ["references/contracts/issue.md","IS-005 — Issue-only branch"],
@@ -6365,7 +6365,7 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/references/delivery.md","Ожидания со сроком и события сторожа"],
   ["skills/orchestrator/references/orchestration.md","Брифы решений"],
   ["skills/orchestrator/references/orchestration.md","Возобновление сессии"],
-  ["references/lifecycle.md","Orchestration"],
+  ["references/lifecycle.md","Оркестрация"],
   ["skills/orchestrator/references/stages.md","Короткий пакет и отдельные этапы"],
   ["skills/orchestrator/references/stages.md","Встречная проверка и второе мнение"],
   ["skills/orchestrator/references/orchestration.md","Сверка записей Linear"],
@@ -6426,7 +6426,7 @@ const REQUIRED_HEADINGS = [
   ["HANDBOOK.md","Skills"],
 
   ["skills/orchestrator/references/dispatch.md","Прямой старт и старый handshake"],
-  ["references/lifecycle.md","Deploy"],
+  ["references/lifecycle.md","Выкладка"],
   ["references/install.md","Project Policy"],
   ["references/worker-contract.md","Отчёт исполнителя"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","Шаблон задания исполнителю"],
@@ -6435,7 +6435,7 @@ const REQUIRED_HEADINGS = [
   ["skills/ship/references/ship-feedback-loop.md","Зелёный выход"],
   ["references/install.md","Install-Source Verification (Deploy)"],
   ["skills/review/references/review-rubric.md","Рубрика ревью Mono"],
-  ["references/lifecycle.md","Linear Lifecycle"],
+  ["references/lifecycle.md","Жизненный цикл в Linear"],
   ["AGENTS.md","AGENTS.md"],
   ["references/issue-only-lane.md","Путь задачи без проекта (issue-only)"],
   ["skills/orchestrator/references/orchestration.md","Политика оркестрации"],
@@ -6448,13 +6448,12 @@ const REQUIRED_HEADINGS = [
   ["references/human-friendly-output.md","Человекопонятный вывод"],
   ["templates/project-update.md","Шаблон апдейта проекта"],
   ["skills/orchestrator/templates/orchestrator-report.md","Происхождение модели"],
-  ["references/lifecycle.md","Delivery"],
+  ["references/lifecycle.md","Доставка"],
   ["references/lifecycle.md","Ship"],
   ["HANDBOOK.md","Workflow"],
-  ["references/lifecycle.md","Preflight"],
   ["AGENTS.md","Fixture Coupling"],
   ["HANDBOOK.md","Documentation Map"],
-  ["references/second-voice.md","Second Voice launch"],
+  ["references/second-voice.md","Запуск второго мнения"],
   ["skills/ship/templates/ship-status-ux.md","Статус ревью при наличии PR"],
   ["skills/ship/templates/ship-status-ux.md","Хронология ревью"],
   ["skills/ship/templates/ship-status-ux.md","Формулировки вердиктов"],
