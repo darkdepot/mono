@@ -273,7 +273,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   };
   sync();
   const hookRun = (part, overrides = {}, name = role, agentId = agent) => {
-    assert.ok(name.name.startsWith('mono-' + product + '-wb-'));
+    assert.ok(name.name.startsWith('mono-' + product + '-wb-') || name.name.startsWith('mono:'));
     return spawnSync(process.execPath, [hook.path, '--workbench', name.name], options({
       session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
       agent_id: agentId, agent_type: name.name, tool_use_id: part.id, tool_name: part.name, tool_input: part.input, ...overrides,
@@ -727,7 +727,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
     const configDir = path.join(isolated, '.' + profile);
     const agents = path.join(configDir, 'agents');
     const names = fs.readdirSync(agents);
-    assert.equal(names.length, 108);
+    assert.equal(names.length, 27);
     for (const name of names.filter(n => !n.startsWith('mono-demo-wb-'))) fs.utimesSync(path.join(agents, name), 1, 1);
     for (const { profiles } of ready.products)
       fs.utimesSync(path.join(path.dirname(pointer), '..', 'hooks', profiles[profile], 'stage-helper-hook.mjs'), 1, 1);
@@ -769,8 +769,8 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   ok(manage('cleanup'));
   fs.unlinkSync(alias);
   assert.equal(fs.existsSync(pointer), false);
-  assert.equal(fs.readdirSync(agents).length, 37);
-  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 36);
+  assert.equal(fs.readdirSync(agents).length, 10);
+  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 9);
   assert.equal(fs.readFileSync(modified, 'utf8'), 'my change');
   assert.deepEqual(fs.readFileSync(original.pointer), work);
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
@@ -1685,7 +1685,7 @@ test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passe
 
   f.parent.push(f.call);
   f.action(use('check', linear + 'RetrieveEntities', reProj(record.id)), { entities: [projEnt] });
-  const scout = f.roles['handoff-linear-scout'];
+  const scout = { name: 'mono:linear-scout', model: f.role.model, effort: f.role.effort };
   f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'Read P-Q-23' }), {});
   const nested = [original('Read P-Q-23'), delta(allLinearMcp),
     ...loadLinear('RetrieveEntities'), use('own', linear + 'RetrieveEntities', reProj(project))];

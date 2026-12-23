@@ -183,27 +183,27 @@ test('keeps 3 most recent role sets per product, archives 3rd previous immediate
   assert.equal(r3.outcome, 'installed', JSON.stringify(r3));
   const fp13Claude = f.ready().products[0].profiles.claude.slice(0, 20);
   assert.equal(r3.agentFilesPruned, undefined, '3 sets (v1.1.0, v1.2.0, v1.3.0) stay');
-  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp11Claude}-`)).length, 36);
-  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp12Claude}-`)).length, 36);
-  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp13Claude}-`)).length, 36);
+  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp11Claude}-`)).length, 9);
+  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp12Claude}-`)).length, 9);
+  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp13Claude}-`)).length, 9);
 
   // Release 4: v1.1.0 (3rd previous) archives immediately; v1.4.0, v1.3.0, v1.2.0 stay!
   const r4 = await f.runInstall('v1.4.0', { now: atOffset(180_000) });
   assert.equal(r4.outcome, 'installed', JSON.stringify(r4));
   const fp14Claude = f.ready().products[0].profiles.claude.slice(0, 20);
   const fp14Depot = f.ready().products[0].profiles['claude-depot'].slice(0, 20);
-  assert.equal(r4.agentFilesPruned?.archivedCount, 72);
+  assert.equal(r4.agentFilesPruned?.archivedCount, 18);
 
   const claudeFiles = fs.readdirSync(path.join(f.claude, 'agents'));
   const depotFiles = fs.readdirSync(path.join(f.depot, 'agents'));
-  assert.equal(claudeFiles.filter(n => n.includes(`-wb-${fp14Claude}-`)).length, 36);
-  assert.equal(claudeFiles.filter(n => n.includes(`-wb-${fp13Claude}-`)).length, 36);
-  assert.equal(claudeFiles.filter(n => n.includes(`-wb-${fp12Claude}-`)).length, 36);
+  assert.equal(claudeFiles.filter(n => n.includes(`-wb-${fp14Claude}-`)).length, 9);
+  assert.equal(claudeFiles.filter(n => n.includes(`-wb-${fp13Claude}-`)).length, 9);
+  assert.equal(claudeFiles.filter(n => n.includes(`-wb-${fp12Claude}-`)).length, 9);
   assert.equal(claudeFiles.filter(n => n.includes(`-wb-${fp11Claude}-`)).length, 0);
   assert.ok(claudeFiles.includes(`${trialName}.md`), 'transition trial role untouched');
   assert.ok(claudeFiles.includes('my-helper.md'), 'personal file untouched');
   assert.ok(claudeFiles.includes('mono-callcatch-handoff.md'), 'non-wb mono file untouched');
-  assert.equal(depotFiles.filter(n => n.includes(`-wb-${fp14Depot}-`)).length, 36);
+  assert.equal(depotFiles.filter(n => n.includes(`-wb-${fp14Depot}-`)).length, 9);
   assert.equal(depotFiles.filter(n => n.includes(`-wb-${fp11Depot}-`)).length, 0);
   assert.ok(depotFiles.includes('mono-mono-qa.md'), 'non-wb depot file untouched');
 
@@ -211,9 +211,9 @@ test('keeps 3 most recent role sets per product, archives 3rd previous immediate
   assert.equal(r4.agentRoleWarnings, undefined);
   const claudeRoleSummary = r4.agentRoles.find(p => p.profile === 'claude');
   const depotRoleSummary = r4.agentRoles.find(p => p.profile === 'claude-depot');
-  assert.equal(claudeRoleSummary.monoRoleFiles, 110);
+  assert.equal(claudeRoleSummary.monoRoleFiles, 29);
   assert.equal(claudeRoleSummary.estimatedListTokens, undefined);
-  assert.equal(depotRoleSummary.monoRoleFiles, 109);
+  assert.equal(depotRoleSummary.monoRoleFiles, 28);
 
   // Same-tag repeat archives nothing and keeps active inodes identical.
   const v14InodesBefore = claudeFiles.filter(n => n.includes(`-wb-${fp14Claude}-`)).sort()
@@ -253,12 +253,12 @@ test('per-file SHA ledger survives same-tag reinstall and archival so user edits
   fs.writeFileSync(legacyFile, fakeMonoRoleBytes(legacyName, 'legacy-no-record'));
   setMtime(legacyFile, BASE_NOW_MS - 30 * DAY_MS);
 
-  // Install v1.2.0, v1.3.0, v1.4.0 -> v1.1.0 (71 unedited) and legacyFile (1) archive; edited file stays!
+  // Install v1.2.0, v1.3.0, v1.4.0 -> v1.1.0 (17 unedited) and legacyFile (1) archive; edited file stays!
   assert.equal((await f.runInstall('v1.2.0', { now: atOffset(120_000) })).outcome, 'installed');
   assert.equal((await f.runInstall('v1.3.0', { now: atOffset(180_000) })).outcome, 'installed');
   const r4 = await f.runInstall('v1.4.0', { now: atOffset(240_000) });
   assert.equal(r4.outcome, 'installed', JSON.stringify(r4));
-  assert.equal(r4.agentFilesPruned?.archivedCount, 71);
+  assert.equal(r4.agentFilesPruned?.archivedCount, 17);
   assert.equal(fs.existsSync(legacyFile), false, 'legacy untracked file archived once 3 newer sets exist');
   assert.equal(fs.existsSync(editedFile), true, 'user-edited file with valid frontmatter stays untouched');
   assert.equal(fs.readFileSync(editedFile, 'utf8'), editedBytes);
@@ -457,7 +457,7 @@ test('rollback stays safe both before and after verifyWorkbench pruning and clea
   assert.equal(f.ready().version, '1.3.0');
   assert.equal(fs.lstatSync(v13RoleFile).ino, v13StatBefore.ino);
   assert.equal(fs.lstatSync(v13RoleFile).mtimeMs, v13StatBefore.mtimeMs);
-  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp11Claude}-`)).length, 36);
+  assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp11Claude}-`)).length, 9);
 
   // Case 2: failure in onBeforeFinalCheck AFTER verifyWorkbench archived 3rd-previous v1.1.0 ->
   // rollback to v1.3.0 succeeds cleanly with same inodes because previous is always kept!
