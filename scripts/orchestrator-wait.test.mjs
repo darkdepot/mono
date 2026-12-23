@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
+import { currentBootUuid, processStart, processStartEpoch } from "./runtime.mjs";
 import {
   REPORT_END_MARKER,
   appendEvent,
@@ -515,4 +516,51 @@ test("MONO-848 regression (blocker 5 & until timeout): arbitrary wait kinds like
   assert.equal(result.reason, "deadline");
   assert.ok(polls >= 3, `until must not stop at 300s when timeoutSec=900 (stopped after ${polls} polls, elapsed=${result.elapsed})`);
   assert.match(result.elapsed, /15 мин/, `expected ~15m elapsed for 900s timeout, got: ${result.elapsed}`);
+});
+
+test("MONO-1119: untilEvent avoids post-sleep power() storms and reads appended events incrementally; scanWaits skips waits.lock when no open wait needs action", async t => {
+  const root = makeRoot(t, "mono-1119-wait-");
+  const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+  let fakeNow = t0;
+  let powerCalls = 0;
+  let polls = 0;
+  const sleepEvents = [
+    { at: t0 + 10_000, type: "Sleep", reason: "Clamshell Sleep" },
+    { at: t0 + 3_610_000, type: "Wake", reason: null },
+  ];
+  const res = await untilEvent({
+    root,
+    since: 0,
+    timeoutSec: 60,
+    pollMs: 1,
+    power: () => { powerCalls += 1; return sleepEvents; },
+    now: () => {
+      polls += 1;
+      if (polls === 1) return t0;
+      if (polls === 2) { fakeNow = t0 + 3_610_000; return fakeNow; }
+      fakeNow += 1_000;
+      if (polls === 22) appendEvent(root, { event: "wait-done", target: "inc-target", detail: "done" });
+      return fakeNow;
+    },
+  });
+  assert.equal(res.reason, "event");
+  assert.equal(res.events.length, 1);
+  assert.equal(res.events[0].target, "inc-target");
+  assert.equal(powerCalls, 1, `expected 1 power() call across 20 post-wake polls, got ${powerCalls}`);
+
+  // Closed waits (and open waits far from deadline with no report) must return [] without acquiring waits.lock.
+  openWait({ root, kind: "ci", id: "closed-one", timeoutSec: 600, nowMs: t0 });
+  closeWait({ root, id: "closed-one", nowMs: t0 + 1_000 });
+  // Hold a live waits.lock with our own PID: if scanWaits attempted to acquire it, withLockSync would block/fail.
+  atomicJson(waitsLockFile(root), {
+    pid: process.pid,
+    procStart: processStart(process.pid),
+    procStartEpoch: processStartEpoch(process.pid),
+    bootUuid: currentBootUuid(),
+    lockId: "live-test-holder",
+    createdAt: new Date().toISOString(),
+  });
+  const emitted = scanWaits(root, t0 + 5_000, { power: () => [] });
+  assert.deepEqual(emitted, []);
+  fs.rmSync(waitsLockFile(root), { force: true });
 });

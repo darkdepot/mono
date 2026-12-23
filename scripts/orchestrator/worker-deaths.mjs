@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { hostRunsInProgress } from '../review-rounds.mjs';
+import { dispatchEvidenceRoots, hostRunsInProgress } from '../review-rounds.mjs';
 import {
   entityTypeOf,
   extractCommentsPayload,
@@ -201,13 +201,16 @@ export function recordWorkerDeath(root, entry, now = Date.now()) {
   if (!fs.existsSync(path.join(path.dirname(file), 'pins.json'))) return null;
   const previous = workerDeaths(root, entry.issue, entry.attempt).find(row => row.instance === workerInstance(entry));
   if (previous) return previous;
+  // Compute git HEAD, log parsing and pin discovery outside launch.lock so the lock is held only for the quick write.
+  try { dispatchEvidenceRoots(root); } catch {}
+  const cause = workerDeathCause(entry.log, undefined, entry) ?? 'other';
+  const observed = progress(root, entry);
   return withLockSync(path.join(root, 'launch.lock'), () => {
     if (hostRunsInProgress(root).length) throw new Error('waiting for host verification to settle before recording the death');
     const journal = workerDeaths(root, entry.issue, entry.attempt);
     const instance = workerInstance(entry);
     const existing = journal.find(row => row.instance === instance);
     if (existing) return existing;
-    const cause = workerDeathCause(entry.log, undefined, entry) ?? 'other', observed = progress(root, entry);
     const last = journal.at(-1);
     const advanced = !last || (observed.head && observed.head !== last.progress.head) ||
       observed.reports.some(item => !last.progress.reports.includes(item)) ||

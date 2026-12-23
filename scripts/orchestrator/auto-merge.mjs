@@ -511,6 +511,16 @@ function buildAutoReviewRound(entry, pins, head, ledger = []) {
   };
 }
 
+function statMatch(file, mtimeMs, size) {
+  if (typeof file !== 'string' || !file || !Number.isFinite(mtimeMs) || !Number.isFinite(size)) return false;
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() && stat.mtimeMs === mtimeMs && stat.size === size;
+  } catch {
+    return false;
+  }
+}
+
 // Host-side automatic merge for a managed attempt (called by collector.mjs on every loop tick).
 // Fast no-op when Ship is not green, control.halt is true, or delivery.autoMerge is false.
 // MONO-1110: requires a passing Mono review receipt for the exact head via the shared approvedReviewHead
@@ -525,6 +535,24 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   const pollQaMs = io.pollQaMs ?? AUTO_MERGE_POLL_QA_MS;
 
   if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
+
+  // Fast path: check auto-merge.json closed/stopped/nextAt BEFORE reading workers.json, ledger,
+  // pins.json or phase reports when neither shipFile nor configFile changed.
+  const stateFile = autoMergeStateFile(root, issue, attempt);
+  const previous = readAutoMergeState(stateFile);
+  if (previous && SHA40.test(previous.head ?? '')) {
+    const isTerminal = ['closed', 'merged-awaiting-deploy'].includes(previous.status) ||
+      (previous.status === 'stopped' && previous.reviewBlocked !== true);
+    const isBackingOff = ['waiting-ci', 'waiting-qa', 'waiting-queue', 'awaiting-validation'].includes(previous.status) &&
+      Number.isFinite(previous.nextAt) && nowMs < previous.nextAt;
+    if ((isTerminal || isBackingOff) &&
+        statMatch(previous.shipFile, previous.shipMtimeMs, previous.shipSize) &&
+        (!previous.configFile || statMatch(previous.configFile, previous.configMtimeMs, previous.configSize))) {
+      return isTerminal
+        ? { action: 'skip', reason: previous.status, state: previous }
+        : { action: 'wait', reason: previous.status, nextAt: previous.nextAt };
+    }
+  }
 
   let entry;
   try {
@@ -568,8 +596,6 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     return { action: 'skip', reason: 'disabled' };
   }
 
-  const stateFile = autoMergeStateFile(root, issue, attempt);
-  const previous = readAutoMergeState(stateFile);
   if (previous?.head === request.head) {
     if (['closed', 'merged-awaiting-deploy'].includes(previous.status)) {
       return { action: 'skip', reason: previous.status, state: previous };
@@ -598,16 +624,32 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     { issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo },
     request.repo,
   );
+  const fileStamp = file => {
+    if (typeof file !== 'string' || !file) return {};
+    try {
+      const stat = fs.statSync(file);
+      return stat.isFile() ? { mtimeMs: stat.mtimeMs, size: stat.size } : {};
+    } catch { return {}; }
+  };
+  const shipStamp = fileStamp(shipFile);
+  const configFile = typeof request.config === 'string' ? request.config : null;
+  const configStamp = fileStamp(configFile);
+  const EPHEMERAL_STATUSES = new Set(['waiting-ci', 'waiting-qa', 'waiting-queue', 'waiting-review', 'awaiting-validation']);
   const saveState = next => {
+    const savedAtMs = now();
     atomicJson(stateFile, {
       issue,
       attempt,
       repo: request.repo,
       pr: binding.pr,
       head: request.head,
-      updatedAt: new Date(nowMs).toISOString(),
+      shipFile,
+      ...(shipStamp.mtimeMs !== undefined ? { shipMtimeMs: shipStamp.mtimeMs, shipSize: shipStamp.size } : {}),
+      ...(configFile ? { configFile } : {}),
+      ...(configStamp.mtimeMs !== undefined ? { configMtimeMs: configStamp.mtimeMs, configSize: configStamp.size } : {}),
+      updatedAt: new Date(savedAtMs).toISOString(),
       ...next,
-    });
+    }, { durable: !EPHEMERAL_STATUSES.has(next?.status) });
   };
 
   // MONO-1110: require the same passing Mono review receipt for the exact head as autoMergePr.
@@ -735,18 +777,18 @@ export async function tryAutoMergeAttempt(options, io = {}) {
         return { action: 'merged', closed: true, merge: merged.merge, outcome: closed?.outcome ?? null };
       }
       if (merged.state === 'waiting-validation' && autoCloseable) {
-        saveState({ status: 'awaiting-validation', merge: merged.merge, nextAt: nowMs + pollCiMs });
+        saveState({ status: 'awaiting-validation', merge: merged.merge, nextAt: now() + pollCiMs });
         return { action: 'merged', closed: false, awaitingValidation: true, merge: merged.merge };
       }
       saveState({ status: 'merged-awaiting-deploy', merge: merged.merge, targets: merged.targets ?? [] });
       return { action: 'merged', closed: false, merge: merged.merge, targets: merged.targets ?? [] };
     }
     if (merged?.state === 'blocked' && merged.qa === 'waiting') {
-      saveState({ status: 'waiting-qa', reason: merged.reason ?? 'waiting QA', nextAt: nowMs + pollQaMs });
+      saveState({ status: 'waiting-qa', reason: merged.reason ?? 'waiting QA', nextAt: now() + pollQaMs });
       return { action: 'wait', reason: 'waiting-qa', detail: merged.reason };
     }
     if (merged?.state === 'waiting-remarks') {
-      saveState({ status: 'waiting-queue', reason: merged.reason ?? 'waiting remarks read', nextAt: nowMs + pollQueueMs });
+      saveState({ status: 'waiting-queue', reason: merged.reason ?? 'waiting remarks read', nextAt: now() + pollQueueMs });
       return { action: 'wait', reason: 'waiting-remarks', detail: merged.reason };
     }
     const reason = merged?.reason ?? `merge returned ${merged?.state ?? 'unknown'}`;
@@ -758,7 +800,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       return { action: 'skip', reason: 'halted' };
     }
     if (/another deploy run is open|operation locked|waiting-remarks|final PR remarks read failed/i.test(message)) {
-      saveState({ status: 'waiting-queue', reason: message, nextAt: nowMs + pollQueueMs });
+      saveState({ status: 'waiting-queue', reason: message, nextAt: now() + pollQueueMs });
       return { action: 'wait', reason: 'waiting-queue', detail: message };
     }
     if (/checks unfinished or red|merge state is not clean/i.test(message)) {
@@ -766,12 +808,12 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       try {
         const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
         if (hasPendingChecksWithoutFailure(snapshot, request.head, { botChecks })) {
-          saveState({ status: 'waiting-ci', reason: message, nextAt: nowMs + pollCiMs });
+          saveState({ status: 'waiting-ci', reason: message, nextAt: now() + pollCiMs });
           return { action: 'wait', reason: 'waiting-ci', detail: message };
         }
       } catch {
         // Transient GitHub API error while classifying pending vs red: retry on the CI poll cadence.
-        saveState({ status: 'waiting-ci', reason: message, nextAt: nowMs + pollCiMs });
+        saveState({ status: 'waiting-ci', reason: message, nextAt: now() + pollCiMs });
         return { action: 'wait', reason: 'waiting-ci', detail: message };
       }
     }

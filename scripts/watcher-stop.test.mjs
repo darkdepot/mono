@@ -387,8 +387,11 @@ test("MONO-847 regression (blocker 1 & U5): 60m silent live worker (e.g. in-flig
     },
   });
 
+  const powerLog = path.join(root, "no-sleep-pmset.log");
+  fs.writeFileSync(powerLog, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
   const watcher = spawn(process.execPath, [watchScript, "--root", root, "--interval-sec", "1"], {
     cwd: checkout, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, MONO_POWER_LOG_FILE: powerLog },
   });
   let stdout = "";
   let stderr = "";

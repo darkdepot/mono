@@ -10,11 +10,16 @@ import { atomicJson, processStart } from "./runtime.mjs";
 import {
   parsePmsetLog,
   parsePmsetBatt,
+  parseKernelTimevalList,
   sleepDuration,
   awakeWindow,
   sleepEpisodes,
   detectSleep,
+  detectClockJump,
   powerEvents,
+  resetPowerEventsCache,
+  createAwakeDeadlineChecker,
+  KERNEL_SLEEP_MARGIN_MS,
   batteryStatus,
 } from "./qa-sleep.mjs";
 import { openWait, readEvents, readWaits } from "./orchestrator/wait.mjs";
@@ -281,4 +286,79 @@ test("MONO-849: live macOS pmset -g log and pmset -g batt smoke check", { skip: 
   }
   const batt = batteryStatus();
   assert.ok(batt !== null && typeof batt.text === "string" && batt.text.length > 0, "darwin batteryStatus() must parse pmset -g batt");
+});
+
+test("MONO-1119: parseKernelTimevalList, detectClockJump, powerEvents cache reuse, and createAwakeDeadlineChecker prevent pmset storms", t => {
+  t.after(() => resetPowerEventsCache());
+  resetPowerEventsCache();
+
+  // 1. parseKernelTimevalList parses macOS sysctl kern.sleeptime + kern.waketime output.
+  assert.deepEqual(
+    parseKernelTimevalList("{ sec = 1798008169, usec = 826448 } Wed Dec 23 14:42:49 2026\n{ sec = 1798008835, usec = 207031 } Wed Dec 23 14:53:55 2026\n"),
+    { sleepMs: 1798008169826, wakeMs: 1798008835207 },
+  );
+  assert.equal(parseKernelTimevalList("invalid"), null);
+
+  // 2. detectClockJump detects both wall-vs-mono skew and expected tick interval overrun.
+  assert.equal(detectClockJump({ prevWallMs: 100_000, prevMonoMs: 10_000, nowWallMs: 110_000, nowMonoMs: 20_000, maxExpectedWallDeltaMs: 15_000 }), false);
+  assert.equal(detectClockJump({ prevWallMs: 100_000, prevMonoMs: 10_000, nowWallMs: 170_000, nowMonoMs: 20_000 }), true);
+  assert.equal(detectClockJump({ prevWallMs: 100_000, prevMonoMs: 10_000, nowWallMs: 130_000, nowMonoMs: 40_000, maxExpectedWallDeltaMs: 15_000 }), true);
+
+  // 3. powerEvents skips readLog when kernel sleep/wake timestamps predate sinceMs - margin,
+  //    caches parsed events across calls with unchanged kernel timestamps, and refreshes when timestamps change.
+  const baseWall = Date.now();
+  const baseMono = Number(process.hrtime.bigint() / 1_000_000n);
+  let readLogCalls = 0;
+  let currentStamp = { sleepMs: baseWall - 3_600_000, wakeMs: baseWall - 3_500_000 };
+  const sampleJournal = [
+    `${pmsetTimestampUtc(baseWall - 3_600_000)} Sleep               \tEntering Sleep state due to 'Idle Sleep':TCPKeepAlive=active Using AC (Charge:100%)`,
+    `${pmsetTimestampUtc(baseWall - 3_500_000)} Wake                \tWake from Deep Idle [CDNVA] : due to UserActivity Using AC (Charge:100%)`,
+  ].join("\n");
+  const readLog = () => { readLogCalls += 1; return sampleJournal; };
+  const kernelStamp = () => currentStamp;
+
+  // Cold cache + sinceMs strictly after wakeMs + KERNEL_SLEEP_MARGIN_MS -> 0 pmset reads!
+  const empty = powerEvents({ sinceMs: baseWall - 10_000, nowMs: baseWall, monoMs: baseMono, kernelStamp, readLog });
+  assert.deepEqual(empty, []);
+  assert.equal(readLogCalls, 0);
+
+  // Sleep occurred after sinceMs - margin -> reads pmset once and caches.
+  const first = powerEvents({ sinceMs: baseWall - 3_500_000 - KERNEL_SLEEP_MARGIN_MS, nowMs: baseWall, monoMs: baseMono, kernelStamp, readLog });
+  assert.equal(first.length, 2);
+  assert.equal(readLogCalls, 1);
+
+  // Subsequent warm call 10s later with same kernelStamp -> 0 extra pmset reads.
+  const second = powerEvents({ nowMs: baseWall + 10_000, monoMs: baseMono + 10_000, kernelStamp, readLog });
+  assert.equal(second.length, 2);
+  assert.equal(readLogCalls, 1);
+
+  // New sleep/wake updates kernelStamp -> refreshes pmset once.
+  currentStamp = { sleepMs: baseWall + 15_000, wakeMs: baseWall + 25_000 };
+  const third = powerEvents({ nowMs: baseWall + 26_000, monoMs: baseMono + 26_000, kernelStamp, readLog });
+  assert.equal(third.length, 2);
+  assert.equal(readLogCalls, 2);
+
+  // 4. createAwakeDeadlineChecker calls power() 0 times before limitMs and 1 time across 20 post-wake polls.
+  let powerCalls = 0;
+  const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+  const sleepEvents = [
+    { at: t0 + 10_000, type: "Sleep", reason: "Clamshell Sleep" },
+    { at: t0 + 3_610_000, type: "Wake", reason: null },
+  ];
+  const checker = createAwakeDeadlineChecker({
+    limitMs: 60_000,
+    power: () => { powerCalls += 1; return sleepEvents; },
+  });
+  assert.equal(checker.check(t0, t0 + 5_000).reached, false);
+  assert.equal(powerCalls, 0, "must not call power() before wallElapsed >= limitMs");
+  // Wake after 1-hour sleep: 10s awake elapsed, 50s remaining -> 20 polls in [0..40s] call power() only ONCE.
+  for (let i = 0; i < 20; i += 1) {
+    const res = checker.check(t0, t0 + 3_610_000 + i * 2_000);
+    assert.equal(res.reached, false);
+  }
+  assert.equal(powerCalls, 1, "post-wake polls while awake < limit must reuse cached sleep events");
+  // Reaching the extended awake deadline (50s after wake) re-checks once and fires.
+  const hit = checker.check(t0, t0 + 3_660_000);
+  assert.equal(hit.reached, true);
+  assert.equal(powerCalls, 2);
 });

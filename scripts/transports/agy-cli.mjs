@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { packDefaults } from "../settings.mjs";
 import { readJsonLines } from "./journal.mjs";
@@ -90,66 +91,135 @@ function runStartOffset(entry) {
   return direct ?? resumed ?? 0;
 }
 
-function readLogFromOffset(logPath, startOffset) {
-  let fd;
-  try {
-    fd = fs.openSync(logPath, "r");
-    const { size } = fs.fstatSync(fd);
-    if (size < startOffset) return null;
-    if (size === startOffset) return "";
-    const length = size - startOffset;
-    const buffer = Buffer.alloc(length);
-    let received = 0;
-    while (received < length) {
-      const count = fs.readSync(fd, buffer, received, length - received, startOffset + received);
-      if (!count) break;
-      received += count;
-    }
-    return buffer.subarray(0, received).toString("utf8");
-  } catch { return null; }
-  finally { if (fd !== undefined) fs.closeSync(fd); }
+const currentLogs = new Map();
+const currentLogLimit = 64;
+const BOUNDARY_BYTES = 64;
+
+function reduceConversationEvent(state, event, threadId) {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return;
+  if (event.event === "init" && typeof event.conversation_id === "string" && event.conversation_id) {
+    state.currentConversation = event.conversation_id;
+    state.initCount += 1;
+    state.lastInit = startIdentity(event);
+    state.activeCommands.clear();
+    state.lastResult = null;
+    return;
+  }
+  if (state.currentConversation !== threadId) return;
+  if (event.event === "result" && event.result?.conversation_id === threadId) {
+    state.activeCommands.clear();
+    state.lastResult = event.result;
+    return;
+  }
+  if (event.event !== "step_update") return;
+  const update = event.step_update;
+  if (update?.conversation_id !== threadId || update?.step_type !== "tool") return;
+  const key = String(update.step_index ?? "");
+  if (!key) return;
+  if (update.state === "ACTIVE" && update.tool_name === "run_command") {
+    state.activeCommands.set(key, commandLineOf(update));
+  } else if (update.state !== "ACTIVE") {
+    state.activeCommands.delete(key);
+  }
+}
+
+function readExactSlice(fd, offset, length) {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.alloc(length);
+  const count = fs.readSync(fd, buf, 0, length, offset);
+  return count === length ? buf : null;
 }
 
 function scanConversationState(entry) {
   if (!entry?.log || typeof entry.thread_id !== "string" || !entry.thread_id) return null;
   const startOffset = runStartOffset(entry);
-  const text = readLogFromOffset(entry.log, startOffset);
-  if (text === null) return null;
-  let currentConversation = null;
-  let initCount = 0;
-  let lastInit = null;
-  const activeCommands = new Map();
-  let lastResult = null;
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let event; try { event = JSON.parse(line); } catch { continue; }
-    if (!event || typeof event !== "object" || Array.isArray(event)) continue;
-    if (event.event === "init" && typeof event.conversation_id === "string" && event.conversation_id) {
-      currentConversation = event.conversation_id;
-      initCount += 1;
-      lastInit = startIdentity(event);
-      activeCommands.clear();
-      lastResult = null;
-      continue;
+  let fd;
+  try {
+    fd = fs.openSync(entry.log, "r");
+    const stat = fs.fstatSync(fd);
+    if (stat.size < startOffset) return null;
+    let state = currentLogs.get(entry.log);
+    let intact = false;
+    if (state &&
+        state.dev === stat.dev &&
+        state.ino === stat.ino &&
+        state.startOffset === startOffset &&
+        state.threadId === entry.thread_id &&
+        stat.size >= state.offset) {
+      const tailOk = state.tailBoundary.length === 0 ||
+        readExactSlice(fd, state.offset - state.tailBoundary.length, state.tailBoundary.length)?.equals(state.tailBoundary) === true;
+      const headOk = state.headBoundary.length === 0 ||
+        readExactSlice(fd, startOffset, state.headBoundary.length)?.equals(state.headBoundary) === true;
+      intact = tailOk && headOk;
     }
-    if (currentConversation !== entry.thread_id) continue;
-    if (event.event === "result" && event.result?.conversation_id === entry.thread_id) {
-      activeCommands.clear();
-      lastResult = event.result;
-      continue;
+    if (!intact) {
+      state = {
+        dev: stat.dev,
+        ino: stat.ino,
+        startOffset,
+        threadId: entry.thread_id,
+        offset: startOffset,
+        headBoundary: Buffer.alloc(0),
+        tailBoundary: Buffer.alloc(0),
+        pending: "",
+        decoder: new StringDecoder("utf8"),
+        currentConversation: null,
+        initCount: 0,
+        lastInit: null,
+        activeCommands: new Map(),
+        lastResult: null,
+      };
     }
-    if (event.event !== "step_update") continue;
-    const update = event.step_update;
-    if (update?.conversation_id !== entry.thread_id || update?.step_type !== "tool") continue;
-    const key = String(update.step_index ?? "");
-    if (!key) continue;
-    if (update.state === "ACTIVE" && update.tool_name === "run_command") {
-      activeCommands.set(key, commandLineOf(update));
-    } else if (update.state !== "ACTIVE") {
-      activeCommands.delete(key);
+    currentLogs.delete(entry.log);
+    currentLogs.set(entry.log, state);
+    while (currentLogs.size > currentLogLimit) currentLogs.delete(currentLogs.keys().next().value);
+
+    if (state.offset < stat.size) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, stat.size - state.offset));
+      while (state.offset < stat.size) {
+        const toRead = Math.min(buffer.length, stat.size - state.offset);
+        const count = fs.readSync(fd, buffer, 0, toRead, state.offset);
+        if (!count) break;
+        const slice = buffer.subarray(0, count);
+        if (state.headBoundary.length < BOUNDARY_BYTES) {
+          const need = BOUNDARY_BYTES - state.headBoundary.length;
+          state.headBoundary = Buffer.concat([state.headBoundary, Buffer.from(slice.subarray(0, need))]);
+        }
+        state.offset += count;
+        state.tailBoundary = Buffer.from(Buffer.concat([state.tailBoundary, slice]).subarray(-BOUNDARY_BYTES));
+        state.pending += state.decoder.write(slice);
+        let newline;
+        while ((newline = state.pending.indexOf("\n")) >= 0) {
+          const line = state.pending.slice(0, newline);
+          state.pending = state.pending.slice(newline + 1);
+          if (!line.trim()) continue;
+          let event; try { event = JSON.parse(line); } catch { continue; }
+          reduceConversationEvent(state, event, entry.thread_id);
+        }
+      }
     }
-  }
-  return { currentConversation, initCount, lastInit, activeCommands, lastResult, startOffset };
+
+    // If the file ends with a complete JSON event not yet newline-terminated, apply it to a
+    // non-mutating snapshot so the committed cursor stays clean for future appends.
+    if (state.pending.trim()) {
+      let trailing = null;
+      try { trailing = JSON.parse(state.pending); } catch {}
+      if (trailing && typeof trailing === "object" && !Array.isArray(trailing)) {
+        const snapshot = {
+          currentConversation: state.currentConversation,
+          initCount: state.initCount,
+          lastInit: state.lastInit,
+          activeCommands: new Map(state.activeCommands),
+          lastResult: state.lastResult,
+          startOffset: state.startOffset,
+        };
+        reduceConversationEvent(snapshot, trailing, entry.thread_id);
+        return snapshot;
+      }
+    }
+    return state;
+  } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 function waitingCommand(entry, issue, attempt) {

@@ -3,11 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
-import { Worker } from "node:worker_threads";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
-import { aliveFile } from "../remark-check.mjs";
+import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, dispatchEvidenceRoots, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { GREPTILE_CHECK, observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
@@ -74,6 +72,7 @@ async function publishForCleanRound(options, { json = ghJson, verify } = {}, ope
   if (operation === 'publish-silence')
     return publishGreptileCall({ repo, number, head, reason: 'Greptile пока не начал ревью', oncePerPr: true, checkActivity: true, history: request }, io);
   const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
+  try { dispatchEvidenceRoots(root); } catch {}
   return publishGreptileDecision({ root, repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
     excluded: [pins.worktree, ...(pins.workerWritableRoots ?? [])],
     firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
@@ -139,6 +138,30 @@ function historyReceipt(request) {
   if (matches.length > 1) throw new Error("multiple history receipts for collectionId");
   return matches.length ? { file: matches[0], envelope: verifyReceipt(matches[0], request) } : null;
 }
+function ensureScreenCheckRequest(root, issue, attempt, payload) {
+  const noteFile = screenCheckRequestFile(root, issue, attempt);
+  try {
+    const existing = readJson(noteFile);
+    if (existing?.issue === issue && existing.attempt === attempt &&
+        existing.head === payload.head && existing.collectionId === payload.collectionId &&
+        existing.pins === payload.pins) {
+      return;
+    }
+  } catch {}
+  writeScreenCheckRequest(root, issue, attempt, payload);
+}
+
+function checkScreenCheckHold(options, entry, admission, pins, evidenceRoot, found) {
+  if (found || !entry.pins || pins.screenCheck !== true) return;
+  const request = admission.request;
+  const hold = screenCheckHold({ pins, binding: entry.pins, spent: spentRounds(evidenceRoot, entry.pins.file), head: request.head });
+  if (hold?.state === "waiting") {
+    ensureScreenCheckRequest(options.root, options.issue, options.attempt, { head: request.head, collectionId: request.collectionId, pins: entry.pins.file });
+    // MONO-521: a check by items with unfinished items waits for its continuation on the same head.
+    if (hold.continuation) throw new RoundWaiting(`screen check continuation waiting: ${request.head}: continue mono:qa given-version on the items without a result, then qa.mjs screen-check --findings`);
+    throw new RoundWaiting(`screen check waiting: ${request.head}: run mono:qa given-version on this head, then qa.mjs screen-check`);
+  }
+}
 // A live or unverified gate keeps its round in flight: it may still write a receipt.
 class GateAlive extends Error {}
 function collectionStart(file) {
@@ -181,7 +204,9 @@ async function runGate(options, request, running, heldLock = null, startedFile =
   // even when its collector died.
   // MONO-507: time the gate spends queued for a host slot extends the ceiling: inside the gate from its own count,
   // here from the wait file the gate keeps current while it waits.
-  const ceilingAt = Date.now() + (options.gateStuckMs ?? GATE_STUCK_MS);
+  const gateStuckMs = options.gateStuckMs ?? GATE_STUCK_MS;
+  const ceilingAt = Date.now() + gateStuckMs;
+  const ceilingPollMs = Math.min(5_000, Math.max(50, Math.floor(gateStuckMs / 4)));
   const waitFile = path.join(options.root, "reports", `${options.issue}-collector-a${options.attempt}-slot-wait.json`);
   fs.rmSync(waitFile, { force: true });
   const slotWait = () => { try { return Math.max(0, Number(readJson(waitFile).waitMs) || 0); } catch { return 0; } };
@@ -262,7 +287,10 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   let stuck = false, ceiling;
   await new Promise((resolve, reject) => {
     child.once("error", reject); child.once("exit", resolve);
-    ceiling = setInterval(() => { if (Date.now() >= ceilingAt + slotWait()) { stuck = true; resolve(); } }, 250);
+    ceiling = setInterval(() => {
+      const now = Date.now();
+      if (now >= ceilingAt && now >= ceilingAt + slotWait()) { stuck = true; resolve(); }
+    }, ceilingPollMs);
   });
   clearInterval(ceiling);
   if (stuck) await stopGate(gate);
@@ -313,15 +341,7 @@ async function collection(options, entry, admission, pins, running, { useHost = 
   // launch (the worker keeps waiting on wait-round); mismatches go to the gate, which refuses them with a receipt.
   // While it waits, a note in the host-owned ledger makes the watcher report EVENT:screen-check to the orchestrator.
   const note = screenCheckRequestFile(options.root, options.issue, options.attempt);
-  if (!found && entry.pins) {
-    const hold = screenCheckHold({ pins, binding: entry.pins, spent: spentRounds(evidenceRoot, entry.pins.file), head: request.head });
-    if (hold?.state === "waiting") {
-      writeScreenCheckRequest(options.root, options.issue, options.attempt, { head: request.head, collectionId: request.collectionId, pins: entry.pins.file });
-      // MONO-521: a check by items with unfinished items waits for its continuation on the same head.
-      if (hold.continuation) throw new RoundWaiting(`screen check continuation waiting: ${request.head}: continue mono:qa given-version on the items without a result, then qa.mjs screen-check --findings`);
-      throw new RoundWaiting(`screen check waiting: ${request.head}: run mono:qa given-version on this head, then qa.mjs screen-check`);
-    }
-  }
+  checkScreenCheckHold(options, entry, admission, pins, evidenceRoot, found);
   fs.rmSync(note, { force: true });
   const contractChanges = () => {
     if (!request.pins?.file) return null;
@@ -377,6 +397,8 @@ async function collection(options, entry, admission, pins, running, { useHost = 
   }
   return { receipt: found.file, receiptDigest: digest(found.envelope), gate, cleanReceipt };
 }
+const lastCollectOutcome = new WeakMap();
+
 async function runRound(options, entry, admission, io = {}) {
   if (admission.refusal !== null && admission.refusal !== undefined) {
     recordResult(options.root, options.issue, options.attempt, admission, { status: "refused", reason: admission.refusal });
@@ -387,6 +409,14 @@ async function runRound(options, entry, admission, io = {}) {
   try {
     const pins = effectivePins(entry);
     if (pins.liveRun === true) writeLiveRunRequest(admission.request.head, entry.pins, admission.collectionId);
+    // Check screen-check hold before acquiring launch.lock or writing collection-running.json,
+    // so waiting on screen-check never churns launch.lock or disk barriers every tick.
+    if (pins.screenCheck === true && entry.pins) {
+      const request = admission.request;
+      const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.root, request.worktree, ...request.workerWritableRoots, ...entry.workerWritableRoots]);
+      const found = historyReceipt(request);
+      checkScreenCheckHold(options, entry, admission, pins, evidenceRoot, found);
+    }
     const useHost = pins.hostVerification === true && !pins.ciVerification;
     running = beginCollection(admission.request.pins, admission.collectionId, useHost);
     let evidence, keepGate = false;
@@ -397,6 +427,7 @@ async function runRound(options, entry, admission, io = {}) {
     log(options, `round ${admission.ordinal} ${admission.collectionId}: done`);
   } catch (error) {
     if (error instanceof GateAlive || error instanceof RoundWaiting || (!running && error.code === "ELOCKED")) {
+      lastCollectOutcome.set(options, { waiting: true, reason: error.message });
       attention(options, admission.collectionId, error.message);
       return;
     }
@@ -404,184 +435,29 @@ async function runRound(options, entry, admission, io = {}) {
     log(options, `round ${admission.ordinal} ${admission.collectionId}: failed: ${error.message}`);
   }
 }
+const greptileDirCache = new Map();
+function reportsDirKey(root) {
+  const stat = fs.lstatSync(path.join(root, "reports"), { throwIfNoEntry: false, bigint: true });
+  return stat?.isDirectory() ? `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}` : null;
+}
 function hasGreptileRequests(root) {
-  try { return fs.readdirSync(path.join(root, 'reports')).some(name => /^greptile-request-[a-f0-9]{64}\.json$/.test(name)); }
-  catch { return false; }
+  const dirKey = reportsDirKey(root);
+  if (!dirKey) return false;
+  const cached = greptileDirCache.get(root);
+  if (cached && cached.dirKey === dirKey) return cached.has;
+  try {
+    const has = fs.readdirSync(path.join(root, 'reports')).some(name => /^greptile-request-[a-f0-9]{64}\.json$/.test(name));
+    greptileDirCache.set(root, { dirKey, has });
+    while (greptileDirCache.size > 32) greptileDirCache.delete(greptileDirCache.keys().next().value);
+    return has;
+  } catch { return false; }
 }
 // Avoid polling GitHub every second for an already decided round. A new clean
 // collection, missing evidence or restart bypasses this hint immediately.
 const decided = new WeakMap();
-export const COLLECTOR_ALIVE_INTERVAL_MS = 10_000;
 
-export function startCollectorAlive({
-  root,
-  issue,
-  attempt,
-  pid,
-  procStart,
-  lockId,
-  packRoot = runtimePackRoot(),
-  intervalMs = COLLECTOR_ALIVE_INTERVAL_MS,
-  onRespawn = null,
-  onTick = null,
-}) {
-  const file = aliveFile(root, issue, attempt);
-  const payload = { pid, procStart, lockId, issue, attempt, packRoot };
-  let stopped = false;
-  let currentRequestId = null;
-  let lastCounter = 0;
-  let consecutiveFailures = 0;
-  let worker = null;
-  let respawnTimer = null;
-  let seq = 0;
-  const pendingAcks = new Map();
-  const readyWaiters = new Set();
-
-  const notifyReadyWaiters = () => {
-    for (const wake of readyWaiters) wake();
-    readyWaiters.clear();
-  };
-
-  const rejectPending = reason => {
-    for (const [id, entry] of pendingAcks) {
-      pendingAcks.delete(id);
-      entry.reject(new Error(reason));
-    }
-  };
-
-  const spawnThread = () => new Promise((resolveReady, rejectReady) => {
-    if (stopped) return rejectReady(new Error("collector alive controller stopped"));
-    let floor = lastCounter;
-    try {
-      if (fs.existsSync(file)) {
-        const disk = readJson(file);
-        if (disk?.pid === pid && disk.procStart === procStart && disk.lockId === lockId &&
-            Number.isSafeInteger(disk.counter) && disk.counter > floor) {
-          floor = disk.counter;
-        }
-      }
-    } catch {}
-    lastCounter = floor;
-    let settled = false;
-    const child = new Worker(new URL("./collector-alive-worker.mjs", import.meta.url), {
-      workerData: { file, payload, intervalMs, initialCounter: lastCounter, initialRequestId: currentRequestId },
-    });
-    worker = child;
-
-    child.on("message", message => {
-      if (Number.isSafeInteger(message?.counter) && message.counter > lastCounter) {
-        lastCounter = message.counter;
-      }
-      if (message?.type === "ready" && !settled) {
-        settled = true;
-        consecutiveFailures = 0;
-        child.unref();
-        notifyReadyWaiters();
-        resolveReady();
-      } else if (message?.type === "tick") {
-        onTick?.({ counter: message.counter, requestId: message.requestId });
-      } else if (message?.type === "ack" && pendingAcks.has(message.seq)) {
-        const entry = pendingAcks.get(message.seq);
-        pendingAcks.delete(message.seq);
-        if (pendingAcks.size === 0 && settled && worker === child) child.unref();
-        if (message.error) entry.reject(new Error(message.error));
-        else entry.resolve(message.counter);
-      }
-    });
-
-    child.on("error", error => {
-      if (!settled) {
-        settled = true;
-        rejectReady(error);
-      }
-    });
-
-    child.on("exit", code => {
-      if (worker === child) worker = null;
-      if (!settled) {
-        settled = true;
-        rejectReady(new Error(`collector-alive worker exited before ready (code ${code})`));
-      }
-      if (stopped) {
-        rejectPending("collector alive stopped");
-        return;
-      }
-      const pending = [...pendingAcks.entries()];
-      pendingAcks.clear();
-      const delay = Math.min(50 * (2 ** consecutiveFailures), 1000);
-      consecutiveFailures += 1;
-      respawnTimer = setTimeout(() => {
-        respawnTimer = null;
-        if (stopped) {
-          for (const [, entry] of pending) entry.reject(new Error("collector alive stopped"));
-          return;
-        }
-        spawnThread().then(() => {
-          onRespawn?.();
-          for (const [, entry] of pending) entry.resolve(lastCounter);
-        }, error => {
-          for (const [, entry] of pending) entry.reject(error);
-        });
-      }, delay);
-      respawnTimer.unref?.();
-    });
-  });
-
-  const controller = {
-    file,
-    get worker() { return worker; },
-    get counter() { return lastCounter; },
-    get requestId() { return currentRequestId; },
-    async setRequest(requestId) {
-      currentRequestId = requestId ?? null;
-      if (stopped) return lastCounter;
-      const deadline = Date.now() + 30_000;
-      while (!worker && !stopped && Date.now() < deadline) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        await new Promise(resolve => {
-          let timer;
-          const wake = () => {
-            clearTimeout(timer);
-            readyWaiters.delete(wake);
-            resolve();
-          };
-          readyWaiters.add(wake);
-          timer = setTimeout(wake, Math.min(250, remaining));
-        });
-      }
-      if (stopped || !worker) {
-        lastCounter += 1;
-        atomicJson(file, { ...payload, requestId: currentRequestId, counter: lastCounter });
-        return lastCounter;
-      }
-      const id = ++seq;
-      const target = worker;
-      target.ref();
-      return new Promise((resolve, reject) => {
-        pendingAcks.set(id, { resolve, reject });
-        target.postMessage({ type: "set-request", seq: id, requestId: currentRequestId });
-      });
-    },
-    async stop() {
-      stopped = true;
-      if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
-      notifyReadyWaiters();
-      rejectPending("collector alive stopped");
-      const current = worker;
-      worker = null;
-      if (!current) return;
-      try { current.postMessage({ type: "stop" }); } catch {}
-      try { await current.terminate(); } catch {}
-    },
-  };
-
-  return spawnThread().then(() => controller);
-}
-
-function hasShipReport(root, issue, attempt) {
+function hasShipReport(root, entry) {
   try {
-    const entry = registryEntry(root, issue, attempt);
     return [
       path.join(root, "reports", `${entry.issue}-phase-ship.json`),
       path.join(entry.worktree, ".orchestrator", `${entry.issue}-phase-ship.json`),
@@ -592,12 +468,15 @@ function hasShipReport(root, issue, attempt) {
 }
 
 export async function collectOnce(options, io = {}) {
-  await collectRound(options, io);
+  lastCollectOutcome.delete(options);
+  const roundState = await collectRound(options, io);
   const { root, issue, attempt } = options;
+  const cachedEntry = roundState?.entry ?? null;
   // MONO-1101 / MONO-1110: auto-merge confirmed green Ship + green CI PRs directly from the host collector
   // only after a passing Mono review receipt exists for the exact head (triggering the review round immediately
   // when missing instead of stalling). Honors control.halt and autoMerge: false.
-  if (io.tryAutoMergeAttempt || hasShipReport(root, issue, attempt)) {
+  const entryForShip = cachedEntry ?? (() => { try { return registryEntry(root, issue, attempt); } catch { return null; } })();
+  if (io.tryAutoMergeAttempt || (entryForShip && hasShipReport(root, entryForShip))) {
     try {
       const runAutoMerge = io.tryAutoMergeAttempt ?? (await import("./auto-merge.mjs")).tryAutoMergeAttempt;
       let merged = await runAutoMerge(options, io.autoMergeIo);
@@ -622,13 +501,25 @@ export async function collectOnce(options, io = {}) {
   if (!clean.length && !requested) return;
   const latest = clean.at(-1)?.admission.collectionId;
   const known = decided.get(options);
-  if (!requested && known?.latest === latest && Date.now() < known.until &&
-      (!known.file || fs.existsSync(known.file)) && !(known.signal && fs.existsSync(known.signal))) return;
-  const entry = registryEntry(root, issue, attempt);
+  if (!requested && known?.latest === latest) {
+    if (known.noGreptile === true) return;
+    if (known.awaitingRequest === true && known.reportsKey === reportsDirKey(root)) return;
+    if (Date.now() < known.until && (!known.file || fs.existsSync(known.file)) && !(known.signal && fs.existsSync(known.signal))) return;
+  }
+  const entry = entryForShip ?? registryEntry(root, issue, attempt);
   if (!entry.pins) return;
   const pins = effectivePins(entry);
   const decisionMode = needsGreptileDecision(pins);
-  if (!decisionMode && (!needsGreptileCalls(pins) || !hasGreptileRequests(root))) return;
+  if (!decisionMode) {
+    if (!needsGreptileCalls(pins)) {
+      decided.set(options, { latest, noGreptile: true });
+      return;
+    }
+    if (!hasGreptileRequests(root)) {
+      decided.set(options, { latest, awaitingRequest: true, reportsKey: reportsDirKey(root) });
+      return;
+    }
+  }
   try {
     const repo = pins.shipRepo;
     if (!repo || !pushesTo(originUrl(entry.worktree), repo)) throw new Error('GitHub origin differs from dispatch');
@@ -689,30 +580,34 @@ async function collectRound(options, io = {}) {
   }
   const entry = registryEntry(options.root, options.issue, options.attempt);
   const open = inFlight(readLedger(options.root, options.issue, options.attempt));
-  if (open.length) return runRound(options, entry, open[0].admission, io);
+  if (open.length) {
+    await runRound(options, entry, open[0].admission, io);
+    return { entry };
+  }
   const name = roundRequestName(options.issue, options.attempt);
   const files = [path.join(options.root, "reports", name), path.join(entry.worktree, ".orchestrator", name)].filter(file => fs.existsSync(file));
-  if (!files.length) return;
+  if (!files.length) return { entry };
   let round;
   try {
     const rounds = files.map(file => readJson(file));
     if (rounds.some(other => canonical(other) !== canonical(rounds[0]))) throw new Error("round request differs between mailboxes; keep one");
     round = rounds[0];
     if (round?.issue !== options.issue || round.attempt !== options.attempt) throw new Error("round request names another issue or attempt");
-  } catch (error) { attention(options, "request", error.message); return; }
+  } catch (error) { attention(options, "request", error.message); return { entry }; }
   const known = admissionFor(readLedger(options.root, options.issue, options.attempt), round.request?.collectionId);
   if (known) {
     if (known.admission.requestDigest !== requestDigest(round.request)) attention(options, "request", `collectionId ${round.request.collectionId} already admitted for another request`);
-    return;
+    return { entry };
   }
   let admitted;
   try { admitted = await admitCollection(options.root, round, path.dirname(files[0])); }
   catch (error) {
     if (!(error instanceof CollectionAdmissionRefusal) && !/invalid round request/.test(error.message)) throw error;
-    attention(options, "request", error.message); return;
+    attention(options, "request", error.message); return { entry };
   }
   log(options, `admitted round ${admitted.admission.ordinal} ${admitted.admission.collectionId}`);
-  return runRound(options, entry, admitted.admission, io);
+  await runRound(options, entry, admitted.admission, io);
+  return { entry };
 }
 // Resume a stopped collector from the saved pack too. A running collector
 // keeps its process and protocol. Pre-pack attempts keep the original path.
@@ -805,7 +700,24 @@ if (isMain(import.meta.url)) {
         if (command === "start" && args.foreground) {
           registryEntry(options.root, options.issue, options.attempt);
           let stopping = false;
-          process.on("SIGTERM", () => { stopping = true; }); process.on("SIGINT", () => { stopping = true; });
+          let wakeSleep = null;
+          const requestStop = () => {
+            stopping = true;
+            const wake = wakeSleep;
+            wakeSleep = null;
+            wake?.();
+          };
+          process.on("SIGTERM", requestStop); process.on("SIGINT", requestStop);
+          const sleepLoop = ms => new Promise(resolve => {
+            if (stopping) return resolve();
+            const done = () => {
+              clearTimeout(timer);
+              if (wakeSleep === done) wakeSleep = null;
+              resolve();
+            };
+            wakeSleep = done;
+            const timer = setTimeout(done, ms);
+          });
           await withLock(lockPath(options), async () => {
             const holder = readJson(lockPath(options));
             if (!holder.procStart || holder.processGroup !== process.pid || typeof holder.lockId !== "string" || !holder.lockId)
@@ -813,20 +725,6 @@ if (isMain(import.meta.url)) {
             registryEntry(options.root, options.issue, options.attempt);
             if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan))
               throw new Error("request not registry-correlated: attempt is being retired");
-            const envInterval = Number(process.env.MONO_COLLECTOR_ALIVE_MS);
-            const aliveIntervalMs = Number.isSafeInteger(envInterval) && envInterval >= 10 && envInterval <= COLLECTOR_ALIVE_INTERVAL_MS
-              ? envInterval : COLLECTOR_ALIVE_INTERVAL_MS;
-            const alive = await startCollectorAlive({
-              root: options.root,
-              issue: options.issue,
-              attempt: options.attempt,
-              pid: holder.pid,
-              procStart: holder.procStart,
-              lockId: holder.lockId,
-              packRoot: runtimePackRoot(),
-              intervalMs: aliveIntervalMs,
-              onRespawn: () => log(options, "collector-alive worker respawned"),
-            });
             let lastBeatMs = 0;
             const beat = (force = false) => {
               const nowMs = Date.now();
@@ -853,19 +751,25 @@ if (isMain(import.meta.url)) {
               beatTimer = setInterval(() => beat(true), COLLECTOR_HEARTBEAT_MS);
               beatTimer.unref?.();
               log(options, "started");
+              let waitStreak = 0;
               while (!stopping) {
                 beat();
-                try { await collectOnce(options, { alive }); }
+                try { await collectOnce(options); }
                 catch (error) {
                   // A retired or replaced attempt ends this collector.
                   if (/request not registry-correlated|no such file.*workers\.json/.test(error.message)) break;
                   attention(options, "loop", error.message);
                 }
-                if (!stopping) await new Promise(resolve => setTimeout(resolve, 1000));
+                if (lastCollectOutcome.get(options)?.waiting) {
+                  waitStreak = Math.min(waitStreak + 1, 3);
+                } else {
+                  waitStreak = 0;
+                }
+                const pauseMs = waitStreak > 0 ? Math.min(10_000, 3_000 * waitStreak) : 2_000;
+                if (!stopping) await sleepLoop(pauseMs);
               }
             } finally {
               if (beatTimer) clearInterval(beatTimer);
-              await alive.stop();
             }
             log(options, "stopped");
           });

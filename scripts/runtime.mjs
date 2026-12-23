@@ -399,19 +399,40 @@ function processCommandEnvironment() {
   delete env.LC_ALL;
   return env;
 }
+let cachedSelfProcessGroup = null;
+let cachedSelfProcStart = null; // { tz, value }
+let cachedSelfProcStartEpoch = null;
+let cachedBootUuid = null;
+let cachedBootEpochMs = null;
+
 export function processGroupOf(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (pid === process.pid && cachedSelfProcessGroup !== null) return cachedSelfProcessGroup;
   try {
     const out = execFileSync("ps", ["-p", String(pid), "-o", "pgid="], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    if (/^\d+$/.test(out)) return Number(out);
+    if (/^\d+$/.test(out)) {
+      const group = Number(out);
+      if (pid === process.pid) cachedSelfProcessGroup = group;
+      return group;
+    }
   } catch {}
-  try { return processTable({ commands: false, epochs: false }).find(row => row.pid === pid)?.group ?? null; }
-  catch { return null; }
+  try {
+    const group = processTable({ commands: false, epochs: false }).find(row => row.pid === pid)?.group ?? null;
+    if (pid === process.pid && group !== null) cachedSelfProcessGroup = group;
+    return group;
+  } catch { return null; }
 }
 export function processStart(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  try { return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim() || null; }
-  catch { return null; }
+  const tz = process.env.TZ ?? "";
+  if (pid === process.pid && cachedSelfProcStart !== null && cachedSelfProcStart.tz === tz) {
+    return cachedSelfProcStart.value;
+  }
+  try {
+    const value = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim() || null;
+    if (pid === process.pid && value !== null) cachedSelfProcStart = { tz, value };
+    return value;
+  } catch { return null; }
 }
 function startEpoch(value) {
   const match = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})$/.exec(value.trim());
@@ -429,8 +450,45 @@ export function readStartEpoch(pid, run) {
   }));
 }
 export function processStartEpoch(pid) {
-  try { return readStartEpoch(pid, execFileSync); }
-  catch { return null; }
+  if (pid === process.pid && cachedSelfProcStartEpoch !== null) return cachedSelfProcStartEpoch;
+  try {
+    const epoch = readStartEpoch(pid, execFileSync);
+    if (pid === process.pid && Number.isFinite(epoch)) cachedSelfProcStartEpoch = epoch;
+    return epoch;
+  } catch { return null; }
+}
+// Lightweight single-PID probe (`ps -p <pid>`) avoiding full processTable() and python3 sysctl scans.
+// Returns null when the PID does not exist; throws when ps itself is unavailable or returns an unexpected format.
+export function processInfo(pid, { epoch = false } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const result = spawnSync("ps", ["-p", String(pid), "-o", "pid=,ppid=,pgid=,stat=,uid=,lstart="], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error) throw result.error;
+  const line = String(result.stdout ?? "").split("\n").map(part => part.trim()).find(Boolean);
+  if (!line) {
+    const stderr = String(result.stderr ?? "").trim();
+    if ((result.status === 0 || result.status === 1) && !stderr) return null;
+    if (/process id (?:too large|out of range)|(?:illegal|invalid) process id/i.test(stderr)) return null;
+    throw new Error(stderr || `ps -p ${pid} exited ${result.status}`);
+  }
+  const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
+  if (!match) {
+    const err = new Error("process tree unavailable");
+    err.code = "EFORMAT";
+    throw err;
+  }
+  const rowPid = Number(match[1]);
+  return {
+    pid: rowPid,
+    ppid: Number(match[2]),
+    group: Number(match[3]),
+    state: match[4],
+    uid: Number(match[5]),
+    procStart: match[6].trim(),
+    procStartEpoch: epoch ? processStartEpoch(rowPid) : null,
+    command: "",
+  };
 }
 export const NOINDEX_MARKER = ".metadata_never_index";
 export function findMonoStateRoot(targetPath) {
@@ -487,13 +545,17 @@ export function syncDir(dir) {
   const fd = fs.openSync(dir, "r");
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
-export function atomicJson(file, value) {
-  durableDirectory(path.dirname(file));
+export function atomicJson(file, value, { durable = true } = {}) {
+  if (durable) durableDirectory(path.dirname(file));
+  else fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${crypto.randomUUID()}.tmp`;
   const fd = fs.openSync(temp, "wx", 0o600);
-  try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + "\n"); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
-  fs.renameSync(temp, file); syncDir(path.dirname(file));
+  try {
+    fs.writeFileSync(fd, JSON.stringify(value, null, 2) + "\n");
+    if (durable) fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  fs.renameSync(temp, file);
+  if (durable) syncDir(path.dirname(file));
 }
 function readDarwinCommands(pids) {
   const input = JSON.stringify({ pids });
@@ -746,34 +808,38 @@ const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{
 const RECLAIM_CREATOR_RE = /(?:^|[\s/])(?:pack-install|task-change|retire)(?:\.mjs)?(?:\s|$)/u;
 
 export function currentBootUuid() {
+  if (cachedBootUuid !== null) return cachedBootUuid;
   try {
     if (process.platform === "darwin") {
       const out = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
         encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "pipe"],
       }).trim();
-      return BOOT_UUID_RE.test(out) ? out : null;
+      if (BOOT_UUID_RE.test(out)) { cachedBootUuid = out; return out; }
+      return null;
     }
     if (process.platform === "linux") {
       const out = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-      return BOOT_UUID_RE.test(out) ? out : null;
+      if (BOOT_UUID_RE.test(out)) { cachedBootUuid = out; return out; }
+      return null;
     }
   } catch {}
   return null;
 }
 
 export function currentBootEpochMs() {
+  if (cachedBootEpochMs !== null) return cachedBootEpochMs;
   try {
     if (process.platform === "darwin") {
       const out = execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], {
         encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "pipe"],
       });
       const m = /sec\s*=\s*(\d+)/u.exec(out);
-      if (m) return Number(m[1]) * 1000;
+      if (m) { cachedBootEpochMs = Number(m[1]) * 1000; return cachedBootEpochMs; }
     }
     if (process.platform === "linux") {
       const stat = fs.readFileSync("/proc/stat", "utf8");
       const m = /^btime\s+(\d+)/m.exec(stat);
-      if (m) return Number(m[1]) * 1000;
+      if (m) { cachedBootEpochMs = Number(m[1]) * 1000; return cachedBootEpochMs; }
     }
   } catch {}
   return null;
@@ -846,11 +912,36 @@ const sameLockProcStart = (row, record) => {
 };
 
 export function lockTreeDead(holder, { processes = null } = {}) {
-  const rows = (processes ?? processTable({ commands: false, epochs: false })).filter(row => !row.state.startsWith("Z"));
+  let rows = processes ? processes.filter(row => !row.state.startsWith("Z")) : null;
+  const ensureRows = () => {
+    if (rows === null) rows = processTable({ commands: false, epochs: false }).filter(row => !row.state.startsWith("Z"));
+    return rows;
+  };
   const dead = record => {
     if (!Number.isInteger(record?.pid) || record.pid <= 0 || !record.procStart ||
         !Number.isInteger(record.processGroup) || record.processGroup <= 0) return false;
-    const leaderRow = rows.find(row => row.pid === record.pid);
+    if (rows === null) {
+      // Fast single-PID / PGID path when caller did not supply a pre-read table.
+      const info = processInfo(record.pid);
+      if (info && !info.state.startsWith("Z")) {
+        if (sameLockProcStart(info, record)) return false;
+        if (Number.isFinite(record.procStartEpoch)) {
+          const epoch = processStartEpoch(record.pid);
+          if (Number.isFinite(epoch) && epoch === record.procStartEpoch) return false;
+        }
+        if (record.processGroup === record.pid) {
+          // Live process reused the group-leader PID with a different start time: original group emptied.
+          return !record.gate || dead(record.gate);
+        }
+      } else if (!info && record.processGroup > 1) {
+        try { process.kill(-record.processGroup, 0); }
+        catch (error) {
+          if (error.code === "ESRCH") return !record.gate || dead(record.gate);
+        }
+      }
+    }
+    const table = ensureRows();
+    const leaderRow = table.find(row => row.pid === record.pid);
     if (leaderRow && sameLockProcStart(leaderRow, record)) return false;
     // If record led its own process group (pid === processGroup) and a live process now occupies
     // that PID with a different start time, the kernel could only reuse the PID once the original
@@ -870,7 +961,7 @@ export function lockTreeDead(holder, { processes = null } = {}) {
       }
       return true;
     };
-    if (!leaderReused && rows.some(possibleGroupMember)) return false;
+    if (!leaderReused && table.some(possibleGroupMember)) return false;
     return !record.gate || dead(record.gate);
   };
   return Boolean(dead(holder));
@@ -1264,29 +1355,47 @@ export function withLockSync(file, action, {
     createdAt: new Date().toISOString(),
   };
   const deadline = reclaimDead ? Date.now() + waitMs : 0;
-  let fd, waitStep = 0;
-  for (let attempt = 1; ; attempt++) {
-    try { ({ fd } = createLockFileAtomically(file, holder)); break; }
-    catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      if (reclaimDead) {
-        if (tryReclaimDeadSyncLock(file, holder, lockChecks)) continue;
-        if (Date.now() >= deadline) {
-          const locked = new Error(`operation locked: ${file}; retry after the holder completes`);
-          locked.code = "ELOCKED";
-          throw locked;
+  // Write and fsync the temp lock file once before the retry loop so contended retries
+  // only attempt atomic hard-link without creating/fsyncing a new temp file per retry.
+  const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, "wx+", 0o600);
+  let linked = false;
+  let waitStep = 0;
+  try {
+    fs.writeFileSync(fd, JSON.stringify(holder));
+    fs.fsyncSync(fd);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        fs.linkSync(temp, file);
+        linked = true;
+        break;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        if (reclaimDead) {
+          if (tryReclaimDeadSyncLock(file, holder, lockChecks)) continue;
+          if (Date.now() >= deadline) {
+            const locked = new Error(`operation locked: ${file}; retry after the holder completes`);
+            locked.code = "ELOCKED";
+            throw locked;
+          }
+          waitStep += 1;
+          if (typeof onWait === "function" && onWait({ file, attempt: waitStep, holder }) === true) continue;
+          const remaining = Math.max(1, deadline - Date.now());
+          const stepDelay = Math.min(pollMs * waitStep, maxPollMs, remaining);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stepDelay);
+          continue;
         }
-        waitStep += 1;
-        if (typeof onWait === "function" && onWait({ file, attempt: waitStep, holder }) === true) continue;
-        const remaining = Math.max(1, deadline - Date.now());
-        const stepDelay = Math.min(pollMs * waitStep, maxPollMs, remaining);
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stepDelay);
-        continue;
+        if (attempt >= tries) { const locked = new Error(`operation locked: ${file}; retry after the holder completes`); locked.code = "ELOCKED"; throw locked; }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(delayMs * attempt, 1000));
       }
-      if (attempt >= tries) { const locked = new Error(`operation locked: ${file}; retry after the holder completes`); locked.code = "ELOCKED"; throw locked; }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(delayMs * attempt, 1000));
+    }
+  } finally {
+    try { fs.unlinkSync(temp); } catch {}
+    if (!linked) {
+      try { fs.closeSync(fd); } catch {}
     }
   }
+  syncDir(path.dirname(file));
   try {
     return action(holder);
   } finally {

@@ -6,7 +6,7 @@ import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { atomicJson, baseModelConfig, canonical, digest, ensureNoIndexMarker, findMonoStateRoot, readJson, lockTreeDead, syncDir, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, baseModelConfig, canonical, digest, ensureNoIndexMarker, findMonoStateRoot, readJson, lockTreeDead, syncDir, processInfo, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
@@ -25,21 +25,73 @@ export function directoryEntries(directory) {
   try { return fs.readdirSync(directory); }
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
-export function receiptHistoryEntries(evidenceRoot) {
-  const history = path.join(evidenceRoot, "history");
-  return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
-    const file = path.join(history, name);
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat?.isFile()) return [];
-    if (stat.nlink !== 1) throw new Error("linked review history receipt: " + file);
-    try {
-      const receipt = readJson(file)?.receipt;
-      return receipt ? [{ file, receipt }] : [];
-    } catch (error) {
-      if (accessDenied(error)) throw error;
-      return [];
+// Per-file stat cache for immutable evidence/history receipts (avoids re-reading and
+// re-parsing tens of MB of JSON every tick while still checking nlink/stat on every call).
+const receiptHistoryCache = new Map();
+const MAX_HISTORY_ROOT_CACHES = 32;
+
+function getHistoryCache(historyDir) {
+  let cache = receiptHistoryCache.get(historyDir);
+  if (!cache) {
+    cache = new Map();
+    receiptHistoryCache.set(historyDir, cache);
+    while (receiptHistoryCache.size > MAX_HISTORY_ROOT_CACHES) {
+      receiptHistoryCache.delete(receiptHistoryCache.keys().next().value);
     }
-  });
+  }
+  return cache;
+}
+
+function scanHistoryEntries(evidenceRoot, { rejectHardLinks = true } = {}) {
+  const history = path.join(evidenceRoot, "history");
+  const names = directoryEntries(history).filter(name => name.endsWith(".json"));
+  const cache = getHistoryCache(history);
+  const seen = new Set();
+  const entries = [];
+  for (const name of names) {
+    const file = path.join(history, name);
+    seen.add(file);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+    if (!stat?.isFile()) {
+      cache.delete(file);
+      continue;
+    }
+    if (stat.nlink !== 1n) {
+      cache.delete(file);
+      if (rejectHardLinks) throw new Error("linked review history receipt: " + file);
+      continue;
+    }
+    const cached = cache.get(file);
+    if (cached &&
+        cached.dev === stat.dev &&
+        cached.ino === stat.ino &&
+        cached.mode === stat.mode &&
+        cached.size === stat.size &&
+        cached.mtimeNs === stat.mtimeNs &&
+        cached.ctimeNs === stat.ctimeNs) {
+      if (cached.receipt) entries.push({ file, receipt: cached.receipt });
+      continue;
+    }
+    try {
+      const receipt = readJson(file)?.receipt ?? null;
+      cache.set(file, {
+        dev: stat.dev, ino: stat.ino, mode: stat.mode, size: stat.size,
+        mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, receipt,
+      });
+      if (receipt) entries.push({ file, receipt });
+    } catch (error) {
+      cache.delete(file);
+      if (accessDenied(error)) throw error;
+    }
+  }
+  for (const key of cache.keys()) {
+    if (!seen.has(key)) cache.delete(key);
+  }
+  return entries;
+}
+
+export function receiptHistoryEntries(evidenceRoot) {
+  return scanHistoryEntries(evidenceRoot, { rejectHardLinks: true });
 }
 export function collectionReceiptFiles(evidenceRoot, collectionId, pins) {
   return receiptHistoryEntries(evidenceRoot).filter(({ receipt }) => receiptMatchesCollection(receipt, collectionId, pins))
@@ -658,16 +710,72 @@ export function withHostRunLock(root, action, { exclusive = false } = {}) {
   } finally { fs.closeSync(fd); }
 }
 
-function dispatchPinPaths(root) {
+// Cache dispatch/<KEY>-aN/pins.json discovery and parsed metadata by directory and file stat
+// so dispatchEvidenceRoots() and hostVerificationInRoot() do not re-read hundreds of historical
+// pins.json files (or contend on launch.lock) on every call.
+const dispatchPinsCache = new Map();
+const MAX_DISPATCH_ROOT_CACHES = 32;
+const workersJsonCache = new Map();
+
+function fileStatKey(stat) {
+  return stat ? `${stat.dev}:${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : null;
+}
+
+function readCachedPinMeta(cache, pinsFile) {
+  const stat = fs.lstatSync(pinsFile, { throwIfNoEntry: false, bigint: true });
+  if (!stat?.isFile()) {
+    cache.delete(pinsFile);
+    return null;
+  }
+  const key = fileStatKey(stat);
+  const cached = cache.get(pinsFile);
+  if (cached && cached.key === key) return cached;
+  const record = readRunRecord(pinsFile);
+  const entry = {
+    key,
+    evidenceRoot: typeof record?.evidenceRoot === "string" && path.isAbsolute(record.evidenceRoot) ? record.evidenceRoot : null,
+    hostVerification: record?.hostVerification === true,
+    record,
+  };
+  cache.set(pinsFile, entry);
+  return entry;
+}
+
+function cachedDispatchState(root) {
   const dispatch = path.join(root, "dispatch");
-  return directoryEntries(dispatch).map(name => path.join(dispatch, name, "pins.json")).filter(issueOf);
+  let state = dispatchPinsCache.get(dispatch);
+  if (!state) {
+    state = { dirKey: null, pinPaths: [], existingPinPaths: [], files: new Map() };
+    dispatchPinsCache.set(dispatch, state);
+    while (dispatchPinsCache.size > MAX_DISPATCH_ROOT_CACHES) {
+      dispatchPinsCache.delete(dispatchPinsCache.keys().next().value);
+    }
+  }
+  const dirStat = fs.lstatSync(dispatch, { throwIfNoEntry: false, bigint: true });
+  const dirKey = dirStat?.isDirectory() ? fileStatKey(dirStat) : null;
+  if (dirKey !== state.dirKey) {
+    state.dirKey = dirKey;
+    state.pinPaths = dirKey
+      ? directoryEntries(dispatch).map(name => path.join(dispatch, name, "pins.json")).filter(issueOf)
+      : [];
+    const present = new Set(state.pinPaths);
+    for (const key of state.files.keys()) {
+      if (!present.has(key)) state.files.delete(key);
+    }
+  }
+  return state;
+}
+
+function dispatchPinPaths(root) {
+  return cachedDispatchState(root).pinPaths;
 }
 
 export function dispatchEvidenceRoots(root) {
+  const state = cachedDispatchState(root);
   const roots = new Set();
-  for (const pinsFile of dispatchPinPaths(root)) {
-    const evidenceRoot = readRunRecord(pinsFile)?.evidenceRoot;
-    if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot);
+  for (const pinsFile of state.pinPaths) {
+    const meta = readCachedPinMeta(state.files, pinsFile);
+    if (meta?.evidenceRoot) roots.add(meta.evidenceRoot);
   }
   return roots;
 }
@@ -785,9 +893,12 @@ export function needsGreptileCalls(pins) {
 
 function hostRunNeedsShipLock(root) {
   try {
-    return dispatchPinPaths(root).some(file => {
-      const pins = readRunRecord(file);
-      return pins && needsGreptileCalls(pins);
+    const state = cachedDispatchState(root);
+    return state.pinPaths.some(file => {
+      const meta = readCachedPinMeta(state.files, file);
+      if (!meta?.record) return false;
+      if (meta.needsGreptile === undefined) meta.needsGreptile = needsGreptileCalls(meta.record);
+      return meta.needsGreptile;
     });
   } catch { return true; }
 }
@@ -830,6 +941,8 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     options?.onOpen?.(state);
     return marker;
   };
+  // Pre-warm dispatch pin cache outside launch.lock so no cold historical pin scan happens under lock.
+  try { dispatchEvidenceRoots(root); } catch {}
   // The launch lock keeps an undispatched reader from starting before an unguarded marker becomes visible.
   return withLockSync(path.join(root, "launch.lock"), () => hostRunNeedsShipLock(root)
     ? withHostRunLock(root, openMarker, { exclusive: true }) : openMarker(), options);
@@ -920,6 +1033,26 @@ export async function stopHostGroup(group, procStart = null, {
   leaderConfirmed: initialConfirmed = false,
   stoppedEpoch = null,
   readProcessTable = processTable,
+  ...rest
+} = {}) {
+  const effectiveReadTable = readProcessTable === processTable
+    ? () => processTable({ commands: false })
+    : readProcessTable;
+  return stopHostGroupImpl(group, procStart, {
+    procStartEpoch,
+    leaderExited,
+    leaderConfirmed: initialConfirmed,
+    stoppedEpoch,
+    readProcessTable: effectiveReadTable,
+    ...rest,
+  });
+}
+async function stopHostGroupImpl(group, procStart = null, {
+  procStartEpoch = null,
+  leaderExited = false,
+  leaderConfirmed: initialConfirmed = false,
+  stoppedEpoch = null,
+  readProcessTable = () => processTable({ commands: false }),
   signal = (target, sig) => process.kill(target, sig),
   waitMs = 100,
 } = {}) {
@@ -1627,14 +1760,9 @@ export function clearCiVerified(head, binding) {
 
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {
-  const history = path.join(evidenceRoot, "history");
-  return directoryEntries(history).filter(name => name.endsWith(".json")).filter(name => {
-    try {
-      const file = path.join(history, name), stat = fs.lstatSync(file);
-      const receipt = stat.isFile() && !stat.isSymbolicLink() ? readJson(file).receipt : null;
-      return receipt?.producer === REVIEW_PRODUCER && attemptOf(receipt.pins?.file, pinsFile) && receipt.review?.spent === true;
-    } catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; return false; }
-  }).length;
+  return scanHistoryEntries(evidenceRoot, { rejectHardLinks: false }).filter(({ receipt }) =>
+    receipt?.producer === REVIEW_PRODUCER && attemptOf(receipt.pins?.file, pinsFile) && receipt.review?.spent === true,
+  ).length;
 }
 // What holds the attempt's first round: null when it may run, otherwise {state: waiting|mismatches, reason}.
 // A result that is not a regular file, is unreadable, names another head, another attempt or other launch pins, or
@@ -1762,7 +1890,7 @@ export const collectorHeartbeatFile = (root, issue, attempt) =>
 
 export function writeCollectorHeartbeat(root, issue, attempt, { pid = process.pid, procStart = null, now = new Date().toISOString() } = {}) {
   const record = { issue, attempt, pid, procStart, beatAt: now };
-  atomicJson(collectorHeartbeatFile(root, issue, attempt), record);
+  atomicJson(collectorHeartbeatFile(root, issue, attempt), record, { durable: false });
   return record;
 }
 
@@ -1828,8 +1956,9 @@ function collectorProcessState(root, issue, attempt) {
     const holder = readJson(file);
     if (!holder || typeof holder !== "object" || Array.isArray(holder)) return "unknown";
     if (!Number.isInteger(holder.pid) || holder.pid <= 0 || typeof holder.procStart !== "string" || !holder.procStart) return "unknown";
-    const processes = processTable().filter(row => !row.state.startsWith("Z"));
-    return processes.some(row => row.pid === holder.pid && row.procStart === holder.procStart) ? "alive" : "dead";
+    const info = processInfo(holder.pid);
+    if (!info || info.state.startsWith("Z")) return "dead";
+    return sameStart(info.procStart, holder.procStart) ? "alive" : "dead";
   } catch { return "unknown"; }
 }
 
@@ -1941,16 +2070,37 @@ function reviewGroupsSnapshot(evidenceRoot, pinsFile, reader, scopedHead) {
 // MONO-494 review: host verification runs worker code with host rights, which could plant saved answers anywhere the
 // host can write. Instead of guarding the cache against it, reuse is off whenever host verification is in play: this
 // attempt's pins or any attempt of the orchestrator root (every registry entry's pins file and every dispatch pins
-// file), read under the root's launch.lock. Anything unreadable counts as on.
+// file). Read lock-free using atomic snapshots and stat-cached pins metadata; anything unreadable counts as on.
 export function hostVerificationInRoot(root, pins = null) {
   if (pins?.hostVerification === true) return true;
   if (!root) return false;
   try {
-    return withLockSync(path.join(root, "launch.lock"), () => {
-      const files = new Set(dispatchPinPaths(root)), registry = path.join(root, "workers.json");
-      for (const entry of Object.values(readRunRecord(registry) ?? {})) if (typeof entry?.pins?.file === "string") files.add(entry.pins.file);
-      return [...files].some(file => readRunRecord(file)?.hostVerification === true);
-    });
+    const state = cachedDispatchState(root);
+    for (const file of state.pinPaths) {
+      if (readCachedPinMeta(state.files, file)?.hostVerification === true) return true;
+    }
+    const registryPath = path.join(root, "workers.json");
+    const regStat = fs.lstatSync(registryPath, { throwIfNoEntry: false, bigint: true });
+    let regRecord = null;
+    if (regStat?.isFile()) {
+      const regKey = fileStatKey(regStat);
+      const cachedReg = workersJsonCache.get(registryPath);
+      if (cachedReg && cachedReg.key === regKey) {
+        regRecord = cachedReg.record;
+      } else {
+        regRecord = readRunRecord(registryPath);
+        workersJsonCache.set(registryPath, { key: regKey, record: regRecord });
+        while (workersJsonCache.size > MAX_DISPATCH_ROOT_CACHES) {
+          workersJsonCache.delete(workersJsonCache.keys().next().value);
+        }
+      }
+    }
+    for (const entry of Object.values(regRecord ?? {})) {
+      const file = entry?.pins?.file;
+      if (typeof file !== "string" || state.files.has(file)) continue;
+      if (readCachedPinMeta(state.files, file)?.hostVerification === true) return true;
+    }
+    return false;
   } catch { return true; }
 }
 export function reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile = null }, { root = null, pins = null } = {}) {

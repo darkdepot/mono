@@ -12,7 +12,7 @@ import { atomicJson, canonical, digest, identity, IDENTITY_FIELDS, isMain, readJ
 import { urgentRemark, SHIP_MARKER, ghJson, githubRepo, namesRemark } from './pr-publications.mjs';
 import { shipBinding, shipCertificateCore } from './ship-certificate.mjs';
 import { prRemarkFindings } from './code-review.mjs';
-import { hostRunsInProgress } from './review-rounds.mjs';
+import { dispatchEvidenceRoots, hostRunsInProgress } from './review-rounds.mjs';
 import { awakeWindow, powerEvents } from './qa-sleep.mjs';
 
 const SHA = /^[a-f0-9]{40}$/;
@@ -59,6 +59,7 @@ export function recordGreenShip({ root, worktree, grants }, report) {
   const roots = shipGrants(root, worktree, grants);
   validateEvidenceGrants(file, roots, 'green Ship history');
   const lock = validateEvidenceGrants(path.join(root, 'launch.lock'), roots, 'green Ship history lock');
+  try { dispatchEvidenceRoots(root); } catch {}
   withLockSync(lock, () => {
     // The host snapshot covers every attempt's Ship history in this root.
     // On the next watcher scan, use the same report's publication time.

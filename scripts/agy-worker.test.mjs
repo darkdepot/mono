@@ -1774,3 +1774,49 @@ test("regression(astra-r2 #13): worker-deaths rejects RetrieveEntities Issue re-
   ].join("\n");
   assert.equal(confirmedLinearWrites(matchingUuidLog, "Q-1").length, 1);
 });
+
+test("MONO-1119: agy-cli incremental log cursor reuses parsed state across appends, handles partial trailing lines, and resets on truncation", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cursor-1119-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "AGY-1119-mono-deliver-a1.jsonl");
+  const transport = workerTransport("agy-cli");
+  const entry = { issue: "AGY-1119", transport: "agy-cli", attempt: 1, thread_id: "cid-1119", log };
+
+  fs.writeFileSync(log, [
+    JSON.stringify({ event: "init", conversation_id: "cid-1119", init: { model: "gemini-4-neon-high" } }),
+    JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-1119", step_index: 1, step_type: "tool", tool_name: "run_command", state: "ACTIVE", tool_info: { parameters: { CommandLine: "npm test" } } } }),
+  ].join("\n") + "\n");
+
+  // Running command + turnState share the cached incremental cursor on unchanged file.
+  const cmd1 = transport.runningCommandState(entry);
+  assert.equal(cmd1, "cid-1119:0:1:1");
+  const origReadSync = fs.readSync;
+  let bytesRead = 0;
+  fs.readSync = (...args) => { const n = origReadSync.apply(fs, args); bytesRead += n; return n; };
+  try {
+    assert.equal(transport.turnState(entry), null);
+    assert.ok(bytesRead <= 128, `unchanged cursor hit should only check boundaries (<=128B), read ${bytesRead}B`);
+  } finally {
+    fs.readSync = origReadSync;
+  }
+
+  // Partial trailing line (no newline yet) does not drop active command and completes once flushed.
+  const doneStep = JSON.stringify({ event: "step_update", step_update: { conversation_id: "cid-1119", step_index: 1, step_type: "tool", tool_name: "run_command", state: "DONE" } });
+  const splitAt = Math.floor(doneStep.length / 2);
+  fs.appendFileSync(log, doneStep.slice(0, splitAt));
+  assert.equal(transport.runningCommandState(entry), "cid-1119:0:1:1", "incomplete JSON line must not drop open command");
+  fs.appendFileSync(log, doneStep.slice(splitAt) + "\n");
+  assert.equal(transport.runningCommandState(entry), null, "completed appended step_update closes open command");
+
+  // Appending final result without trailing newline is visible immediately and stays valid once newline arrives.
+  const doneLine = JSON.stringify({ event: "result", result: { conversation_id: "cid-1119", status: "SUCCESS" } });
+  fs.appendFileSync(log, doneLine);
+  assert.equal(transport.turnState(entry)?.status, "completed");
+  fs.appendFileSync(log, "\n");
+  assert.equal(transport.turnState(entry)?.status, "completed");
+
+  // Truncating/rewriting the log file resets the incremental cursor cleanly.
+  fs.writeFileSync(log, JSON.stringify({ event: "init", conversation_id: "cid-1119", init: { model: "gemini-4-neon-high" } }) + "\n");
+  assert.equal(transport.turnState(entry), null);
+  assert.equal(transport.runningCommandState(entry), null);
+});

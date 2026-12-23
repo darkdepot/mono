@@ -11,7 +11,7 @@ import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, 
 
 import { runReviewRound, prRemarkFindings, isOwnerOrCiRemark, remarkCheckEscalates, ROUND_LIMIT, RECHECK_ROUND } from './code-review.mjs';
 import { roundLimit, elapsed, timestamp } from './timing.mjs';
-import { powerEvents, awakeWindow } from './qa-sleep.mjs';
+import { powerEvents, awakeWindow, createAwakeDeadlineChecker } from './qa-sleep.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
@@ -579,7 +579,8 @@ const ghJsonAsync = (signal, ...args) => new Promise((resolve, reject) =>
     }));
 
 export async function reviewCI(pins, repo, head, base, { platform = process.platform, read,
-  sleep, signal } = {}) {
+  sleep, signal, now = Date.now, power, pollMs = CI_EVENT_POLL_MS,
+  waitSec = pins?.ciVerification?.waitSec ?? CI_EVENT_DEFAULT_WAIT_SEC } = {}) {
   if (!canUseReviewCI(pins, repo, head, base, platform)) return null;
   const fetch = read ?? ((...args) => ghJsonAsync(signal, ...args));
   const wait = sleep ?? (ms => new Promise(resolve => {
@@ -588,9 +589,15 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
     const timer = setTimeout(done, ms);
     signal?.addEventListener("abort", done, { once: true });
   }));
+  const effectiveWaitMs = Math.max(1, Number(waitSec) || CI_EVENT_DEFAULT_WAIT_SEC) * 1000;
+  const effectivePollMs = Math.max(1, Number(pollMs) || CI_EVENT_POLL_MS);
+  const effectivePower = power ?? (now === Date.now ? powerEvents : () => []);
+  const startedAt = now();
+  const deadline = createAwakeDeadlineChecker({ limitMs: effectiveWaitMs, power: effectivePower });
+  let virtualElapsedMs = 0;
   // The draft opens at first collection. Give GitHub time to register the
   // push, without tying up a machine slot while its matrix is running.
-  for (let poll = 0; poll <= 200; poll++) {
+  for (let poll = 0; ; poll++) {
     if (signal?.aborted) return null;
     let runs;
     try { runs = (await fetch("api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`))?.workflow_runs; }
@@ -607,12 +614,19 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
       return { id: run.id, head, base, conclusion: run.conclusion };
     }
     if (!run && poll >= 2) return null;
-    if (poll < 200) await wait(CI_EVENT_POLL_MS);
+    const beforeWaitMs = now();
+    const check = deadline.check(startedAt, beforeWaitMs);
+    if (check.reached || virtualElapsedMs >= effectiveWaitMs) break;
+    const stepMs = Math.min(effectivePollMs, Math.max(1, check.remainingMs));
+    await wait(stepMs);
+    if (signal?.aborted) return null;
+    const afterWaitMs = now();
+    if (sleep && afterWaitMs <= beforeWaitMs) virtualElapsedMs += stepMs;
   }
   return { refusal: `validate still pending on ${head}; request again when CI completes` };
 }
 
-export const CI_EVENT_POLL_MS = 3_000;
+export const CI_EVENT_POLL_MS = 30_000;
 export const CI_EVENT_DEFAULT_WAIT_SEC = 60 * 60;
 const VERIFIED_COMMIT_LOG_RE = /Verification passed \(\d+ checks on \d+ machines(, scope docs-only)?, commit ([a-f0-9]{40})\)\./;
 
@@ -955,7 +969,8 @@ export async function watchPinnedCiCheck({
   onEvent,
   pollMs = CI_EVENT_POLL_MS,
   waitSec = pins?.ciVerification?.waitSec ?? CI_EVENT_DEFAULT_WAIT_SEC,
-  now = () => Date.now(),
+  now = Date.now,
+  power,
   sleep,
   signal,
 } = {}) {
@@ -977,7 +992,9 @@ export async function watchPinnedCiCheck({
     return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: cannot resolve Git tree for ${head}` };
   }
   const effectiveWaitMs = Math.max(1, Number(waitSec) || CI_EVENT_DEFAULT_WAIT_SEC) * 1000;
+  const effectivePower = power ?? (now === Date.now ? powerEvents : () => []);
   const startedAt = now();
+  const deadline = createAwakeDeadlineChecker({ limitMs: effectiveWaitMs, power: effectivePower });
   const emitEvent = event => {
     try { onEvent?.({ repo: repoSlug, head, check: checkName, at: now(), ...event }); } catch { /* observer error never breaks wait */ }
   };
@@ -1077,13 +1094,13 @@ export async function watchPinnedCiCheck({
       }
       emitEvent({ type: "waiting", state: "unavailable", error: error.message });
     }
-    const remainingMs = startedAt + effectiveWaitMs - now();
-    if (remainingMs <= 0) {
+    const check = deadline.check(startedAt, now());
+    if (check.reached) {
       const reason = `CI check ${checkName} on ${head} did not complete within ${Math.round(effectiveWaitMs / 1000)}s; request again when CI completes`;
       emitEvent({ type: "timeout", state: "timeout", reason });
       return { status: "timeout", check: checkName, head, reason };
     }
-    await waitStep(Math.min(Math.max(0, Number(pollMs) || 0), remainingMs));
+    await waitStep(Math.min(Math.max(0, Number(pollMs) || 0), check.remainingMs));
   }
 }
 
@@ -1472,11 +1489,18 @@ function sizeNote(receipt) {
 // pass; its blockers are the open findings (finding key, P0/P1 critical) or blocking QA bugs (by item, always critical).
 export function issuePasses(root, issue, used) {
   const passes = [];
+  const pinsByEvidenceRoot = new Map();
   for (let attempt = 1; attempt <= used; attempt++) {
     const pinsFile = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
     let evidenceRoot; try { evidenceRoot = readJson(pinsFile).evidenceRoot; } catch { continue; }
     if (typeof evidenceRoot !== "string" || !path.isAbsolute(evidenceRoot)) continue;
-    for (const receipt of receiptHistory(evidenceRoot, pinsFile)) {
+    let list = pinsByEvidenceRoot.get(evidenceRoot);
+    if (!list) { list = []; pinsByEvidenceRoot.set(evidenceRoot, list); }
+    list.push(pinsFile);
+  }
+  for (const [evidenceRoot, pinsFiles] of pinsByEvidenceRoot) {
+    for (const { receipt } of receiptHistoryEntries(evidenceRoot)) {
+      if (!pinsFiles.some(pinsFile => sameAttempt(receipt.pins?.file, pinsFile))) continue;
       const review = receipt.review;
       // A reused round repeats a pass; refused and not-reviewed collections are none.
       if (receipt.producer !== REVIEW_PRODUCER || review?.reusedFrom || !['not-converged', ...ACCEPTED].includes(review?.outcome)) continue;

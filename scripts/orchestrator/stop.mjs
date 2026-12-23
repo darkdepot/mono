@@ -8,7 +8,7 @@ import process from "node:process";
 import { atomicJson, isMain, processGroupOf, processTable, readJson, withLock } from "../runtime.mjs";
 import { commandFlags, allowedFlags } from "./command-state.mjs";
 import { updateRegistryFiles } from "./launch.mjs";
-import { groupState } from "./retire.mjs";
+import { groupState, probeGroupState } from "./retire.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 
@@ -147,11 +147,12 @@ export async function stopWorkerGroup(entry, {
     procStartEpoch: entry.procStartEpoch ?? null,
     bootUuid: entry.bootUuid ?? null,
   };
-  const table = () => {
-    try { return readProcessTable(); }
+  const useLightProbe = readProcessTable === processTable;
+  const checkState = () => {
+    try { return useLightProbe ? probeGroupState(record) : groupState(record, readProcessTable()); }
     catch (error) { throw new StopError(`process table unavailable: ${error.message}`); }
   };
-  const initial = groupState(record, table());
+  const initial = checkState();
   if (initial === "stopped") return { stopped: true, alreadyStopped: true, signalled: false };
   if (initial !== "live") {
     throw new StopError(`worker ${pid} (group ${group}): identity not confirmed; no signal sent`);
@@ -159,7 +160,7 @@ export async function stopWorkerGroup(entry, {
   const { graceMs: gMs, killMs: kMs } = stopWaits({ graceMs, killMs });
   let signalled = false;
   for (const [index, signal] of ["SIGTERM", "SIGKILL"].entries()) {
-    const state = groupState(record, table());
+    const state = checkState();
     if (state === "stopped") return { stopped: true, alreadyStopped: false, signalled };
     if (state !== "live") {
       throw new StopError(`worker ${pid} (group ${group}): identity not confirmed before ${signal}`);
@@ -170,11 +171,11 @@ export async function stopWorkerGroup(entry, {
     } catch (error) {
       if (!["ESRCH", "EPERM"].includes(error.code)) throw error;
     }
-    if (await waitUntil(() => groupState(record, table()) === "stopped", index ? kMs : gMs)) {
+    if (await waitUntil(() => checkState() === "stopped", index ? kMs : gMs)) {
       return { stopped: true, alreadyStopped: false, signalled };
     }
   }
-  if (groupState(record, table()) === "stopped") {
+  if (checkState() === "stopped") {
     return { stopped: true, alreadyStopped: false, signalled };
   }
   throw new StopError(`worker ${pid} (group ${group}) did not stop within the wait`);

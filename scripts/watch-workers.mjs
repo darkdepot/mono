@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus } from './qa-sleep.mjs';
+import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump, hasOpenSleep, kernelSleepTimestamps, KERNEL_SLEEP_MARGIN_MS, SLEEP_JUMP_THRESHOLD_MS } from './qa-sleep.mjs';
 
 // External heartbeat for `mono:orchestrate` (skills/orchestrate/references/delivery.md,
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
@@ -277,10 +277,20 @@ const emittedGateAckVersions = new Map();
 const logInspectionStates = new Map();
 const commandObservations = new Map();
 const progressObservations = new Map();
+const progressStopCache = new Map();
 const warnedOnce = new Set();
 let lastEventAtMs = null;
 let oneShotNeedsRescan = false;
 let immediateScanScheduled = false;
+const KERNEL_SLEEP_PROBE_INTERVAL_MS = 60_000;
+const monoNowMs = () => Number(process.hrtime.bigint() / 1_000_000n);
+const watcherStartWallMs = Date.now();
+const watcherStartMonoMs = monoNowMs();
+let prevScanWallMs = watcherStartWallMs;
+let prevScanMonoMs = watcherStartMonoMs;
+let cachedPowerEvents = undefined;
+let lastKernelStamp = !args.once && !process.env.MONO_POWER_LOG_FILE ? kernelSleepTimestamps() : undefined;
+let lastKernelProbeAtMs = watcherStartWallMs;
 
 function warnOnce(message) {
   if (warnedOnce.has(message)) return;
@@ -554,15 +564,16 @@ function loadRegistry(registryPath) {
   return { entries: {}, mtimeMs: null, valid: false };
 }
 
-function loadControlState(controlPath) {
+function loadControlSnapshot(controlPath) {
   try {
     const parsed = JSON.parse(fs.readFileSync(controlPath, "utf8"));
-    if (["active", "draining", "idle"].includes(parsed?.state)) return parsed.state;
-    warnOnce(`control.json state is not active, draining, or idle: ${controlPath}`);
+    const state = ["active", "draining", "idle"].includes(parsed?.state) ? parsed.state : null;
+    if (state === null) warnOnce(`control.json state is not active, draining, or idle: ${controlPath}`);
+    return { state, halt: parsed?.halt === true };
   } catch {
     warnOnce(`control.json could not be parsed: ${controlPath}`);
   }
-  return null;
+  return { state: null, halt: false };
 }
 
 // "alive" / "dead" when the registry records a writer pid (verified by start time when recorded), "unknown" otherwise.
@@ -590,7 +601,7 @@ function writerPidState(registryEntry) {
   return "alive";
 }
 
-function collectLatestLogs(logsDir) {
+function collectLatestLogs(logsDir, registry = null) {
   let names = [];
   try {
     names = fs.readdirSync(logsDir);
@@ -603,6 +614,7 @@ function collectLatestLogs(logsDir) {
   for (const name of names) {
     const match = name.match(LOG_NAME_PATTERN);
     if (!match) continue;
+    if (registry && !Object.prototype.hasOwnProperty.call(registry, match[1])) continue;
     const filePath = path.join(logsDir, name);
     let stat;
     try {
@@ -1036,7 +1048,7 @@ function waitingContinuation(log, entry, nowMs, getPower = powerEvents) {
   if (entry?.handshake !== "wait" || entry.attempt !== log.attempt || !isCorrelatedDeliveryLog(log, entry)) return false;
   const consumedAt = Date.parse(entry.last_wait?.consumedAt), wallAge = nowMs - consumedAt;
   if (!Number.isFinite(consumedAt) || wallAge < 0 || log.stat.mtimeMs >= consumedAt) return false;
-  const awakeAge = wallAge >= args.stallSec * 1000 ? awakeWindow(consumedAt, nowMs, getPower()).ms : wallAge;
+  const awakeAge = wallAge >= args.stallSec * 1000 ? awakeWindow(consumedAt, nowMs, getPower(consumedAt)).ms : wallAge;
   if (awakeAge >= args.stallSec * 1000) return false;
   if (!entry.procStart || !entry.thread_id || entry.last_wait.pid !== entry.pid ||
       entry.last_wait.procStart !== entry.procStart || entry.last_wait.thread_id !== entry.thread_id ||
@@ -1073,6 +1085,52 @@ function emitLiveRun(entry, waiting, nowMs) {
     emitEvent("live-run", entry.issue, `live run needed: ${entry.issue} head ${head} attempt ${entry.attempt}`, `live-run:${entry.issue}:${entry.attempt}:${head}`, nowMs);
 }
 
+function statSignature(target) {
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false, bigint: true });
+  return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "missing";
+}
+
+function progressStopSignature(root, issue, attempt) {
+  const parts = [];
+  const evidenceRoots = new Set();
+  for (let a = 1; a <= attempt; a += 1) {
+    const pinsFile = path.join(root, "dispatch", `${issue}-a${a}`, "pins.json");
+    const sig = statSignature(pinsFile);
+    parts.push(`p${a}:${sig}`);
+    if (sig !== "missing") {
+      try {
+        const ev = JSON.parse(fs.readFileSync(pinsFile, "utf8")).evidenceRoot;
+        if (typeof ev === "string" && path.isAbsolute(ev)) evidenceRoots.add(ev);
+      } catch {}
+    }
+    parts.push(`r${a}:${statSignature(path.join(root, "consumed", `${issue}-a${a}`, "rounds"))}`);
+  }
+  for (const ev of [...evidenceRoots].sort()) {
+    parts.push(`h:${ev}:${statSignature(path.join(ev, "history"))}`);
+  }
+  const qaDir = path.join(root, "qa", issue);
+  const qaSig = statSignature(qaDir);
+  parts.push(`qa:${qaSig}`);
+  if (qaSig !== "missing") {
+    try {
+      for (const head of fs.readdirSync(qaDir).sort()) {
+        parts.push(`q:${head}:${statSignature(path.join(qaDir, head, "task-report.json"))}`);
+      }
+    } catch {}
+  }
+  return parts.join("|");
+}
+
+function cachedProgressStop(root, issue, attempt) {
+  const key = `${issue}:${attempt}`;
+  const signature = progressStopSignature(root, issue, attempt);
+  const cached = progressStopCache.get(key);
+  if (cached && cached.signature === signature) return cached.stop;
+  const stop = progressStop(issuePasses(root, issue, attempt));
+  progressStopCache.set(key, { signature, stop });
+  return stop;
+}
+
 function emitDeliveryWarnings(entry, gateAck, nowMs, getPower = powerEvents) {
   if (entry?.stage !== "mono-deliver") return;
   let config;
@@ -1081,7 +1139,7 @@ function emitDeliveryWarnings(entry, gateAck, nowMs, getPower = powerEvents) {
     const start = gateAck.stat.mtimeMs, key = `ack-warning:${entry.issue}:${entry.attempt}`;
     const since = Math.max(start, emittedAt.get(key) ?? start), interval = config.ackWaitSec * 1000;
     if (nowMs - since >= interval) {
-      const events = getPower();
+      const events = getPower(since);
       if (awakeWindow(since, nowMs, events).ms >= interval)
         emitEvent("deadline", entry.issue, `ackWaitSec exceeded; waiting for lifecycle read-back; ${awakeWindow(start, nowMs, events).text}`, key, nowMs, 0);
     }
@@ -1095,7 +1153,7 @@ function emitDeliveryWarnings(entry, gateAck, nowMs, getPower = powerEvents) {
   } catch {}
   try { emitLiveRun(entry, state, nowMs); } catch (error) { warnOnce(`live-run ${entry.issue}: ${error.message}`); }
   if (entry.pins) {
-    const stop = progressStop(issuePasses(args.root, entry.issue, entry.attempt));
+    const stop = cachedProgressStop(args.root, entry.issue, entry.attempt);
     if (stop) emitEvent("warning", entry.issue, `progressStop: ${stop}`, `progress-warning:${entry.issue}:${entry.attempt}`, nowMs);
   }
 }
@@ -1125,7 +1183,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
   const { firstLine, hasJsonEvent } = inspection;
   const activityMs = transport.activityTime(log.stat);
   const wallAgeMs = Math.max(0, nowMs - activityMs);
-  const awakeAgeMs = wallAgeMs >= args.stallSec * 1000 ? awakeWindow(activityMs, nowMs, getPower()).ms : wallAgeMs;
+  const awakeAgeMs = wallAgeMs >= args.stallSec * 1000 ? awakeWindow(activityMs, nowMs, getPower(activityMs)).ms : wallAgeMs;
   const ageSec = Math.round(awakeAgeMs / 1000);
   const inactiveSpawn = inactiveGateSpawnState(log, registryEntry, nowMs);
   const pidState = writerPidState(registryEntry);
@@ -1184,7 +1242,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     }
     const startupWallMs = Math.max(0, nowMs - inactiveSpawn.spawnedAtMs);
     const startupAgeMs = startupWallMs >= args.stallSec * 1000
-      ? awakeWindow(inactiveSpawn.spawnedAtMs, nowMs, getPower()).ms
+      ? awakeWindow(inactiveSpawn.spawnedAtMs, nowMs, getPower(inactiveSpawn.spawnedAtMs)).ms
       : startupWallMs;
     if (startupAgeMs < args.stallSec * 1000) return;
     if (!inspection.scanComplete) {
@@ -1267,7 +1325,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
       !pausedOnAck && !continuationPending && !phasePending && !decisionWait && !hasFreshReport &&
       inspection.turnOutcome !== "completed" && !progressObs.hungHandled &&
       nowMs - progressObs.since >= hangLimitMs) {
-    const awake = awakeWindow(progressObs.since, nowMs, getPower());
+    const awake = awakeWindow(progressObs.since, nowMs, getPower(progressObs.since));
     if (awake.ms >= hangLimitMs) {
       progressObs.hungHandled = true;
       emitEvent(
@@ -1353,7 +1411,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
   const ordinaryCommand = !pausedOnAck && !continuationPending && !phasePending ? command : null;
   if (ordinaryCommand) {
     if (nowMs - command.since < commandLimitMs) return;
-    if (awakeWindow(command.since, nowMs, getPower()).ms < commandLimitMs) return;
+    if (awakeWindow(command.since, nowMs, getPower(command.since)).ms < commandLimitMs) return;
     if (ordinaryCommand.expiredEmitted) return;
     ordinaryCommand.expiredEmitted = true;
     emitEvent(
@@ -1499,7 +1557,7 @@ function checkWake(registry, latestLogs, reportsDir, nowMs, getPower) {
     if (Number.isFinite(openedMs) && openedMs < earliestWorkMs) earliestWorkMs = openedMs;
   }
   if (!Number.isFinite(earliestWorkMs)) earliestWorkMs = Date.parse(startedAt);
-  const events = getPower();
+  const events = getPower(earliestWorkMs);
   if (!Array.isArray(events) || events.length === 0) return;
   const episodes = sleepEpisodes(events, earliestWorkMs, nowMs);
   if (episodes.length === 0) return;
@@ -1654,7 +1712,7 @@ function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents
   const idleSinceMs = Math.max(registrySnapshot.mtimeMs ?? 0, lastEventAtMs ?? 0);
   const wallIdleMs = Math.max(0, nowMs - idleSinceMs);
   if (wallIdleMs < args.idleSec * 1000) return;
-  const awakeIdleMs = awakeWindow(idleSinceMs, nowMs, getPower()).ms;
+  const awakeIdleMs = awakeWindow(idleSinceMs, nowMs, getPower(idleSinceMs)).ms;
   if (awakeIdleMs < args.idleSec * 1000) return;
   emitEvent(
     "idle",
@@ -1783,25 +1841,77 @@ function checkStop(log, entry, report, latestPhase, nowMs) {
 function scan() {
   oneShotNeedsRescan = false;
   const nowMs = Date.now();
+  const nowMono = monoNowMs();
+  let sleepSuspected = !args.once && detectClockJump({
+    prevWallMs: prevScanWallMs,
+    prevMonoMs: prevScanMonoMs,
+    nowWallMs: nowMs,
+    nowMonoMs: nowMono,
+    thresholdMs: SLEEP_JUMP_THRESHOLD_MS,
+    maxExpectedWallDeltaMs: args.intervalSec * 1000 + SLEEP_JUMP_THRESHOLD_MS,
+  });
+  prevScanWallMs = nowMs;
+  prevScanMonoMs = nowMono;
+  if (!args.once && !sleepSuspected && !process.env.MONO_POWER_LOG_FILE &&
+      nowMs - lastKernelProbeAtMs >= KERNEL_SLEEP_PROBE_INTERVAL_MS) {
+    lastKernelProbeAtMs = nowMs;
+    const stamp = kernelSleepTimestamps();
+    if (stamp !== null && lastKernelStamp !== undefined &&
+        (lastKernelStamp === null || stamp.sleepMs !== lastKernelStamp.sleepMs || stamp.wakeMs !== lastKernelStamp.wakeMs)) {
+      sleepSuspected = true;
+    }
+    if (stamp !== null) lastKernelStamp = stamp;
+  }
+  if (sleepSuspected) {
+    cachedPowerEvents = undefined;
+    if (!process.env.MONO_POWER_LOG_FILE) {
+      lastKernelStamp = kernelSleepTimestamps() ?? lastKernelStamp;
+      lastKernelProbeAtMs = nowMs;
+    }
+  }
   let scanPower = undefined;
-  const getPower = () => {
-    if (scanPower === undefined) scanPower = powerEvents();
+  const getPower = (sinceMs = null) => {
+    if (scanPower !== undefined) return scanPower;
+    if (process.env.MONO_POWER_LOG_FILE) {
+      scanPower = powerEvents();
+      return scanPower;
+    }
+    if (!sleepSuspected && cachedPowerEvents !== undefined && !hasOpenSleep(cachedPowerEvents, nowMs)) {
+      scanPower = cachedPowerEvents;
+      return scanPower;
+    }
+    if (!sleepSuspected && cachedPowerEvents === undefined && Number.isFinite(sinceMs)) {
+      if (lastKernelStamp === undefined) {
+        lastKernelStamp = kernelSleepTimestamps();
+        lastKernelProbeAtMs = nowMs;
+      }
+      if (lastKernelStamp !== null &&
+          lastKernelStamp.wakeMs >= lastKernelStamp.sleepMs &&
+          lastKernelStamp.sleepMs <= sinceMs - KERNEL_SLEEP_MARGIN_MS &&
+          lastKernelStamp.wakeMs <= sinceMs - KERNEL_SLEEP_MARGIN_MS) {
+        return [];
+      }
+    }
+    scanPower = powerEvents({ force: sleepSuspected, sinceMs: null, nowMs, monoMs: nowMono });
+    cachedPowerEvents = scanPower;
     return scanPower;
   };
   if (!args.once) atomicJson(path.join(args.root, "watcher.json"), { pid: process.pid, procStart, packVersion, startedAt,
-    beatAt: new Date(nowMs).toISOString(), intervalSec: args.intervalSec });
+    beatAt: new Date(nowMs).toISOString(), intervalSec: args.intervalSec }, { durable: false });
   const registrySnapshot = loadRegistry(path.join(args.root, "workers.json"));
   const registry = registrySnapshot.entries;
-  const controlState = loadControlState(path.join(args.root, "control.json"));
-  try {
-    if (JSON.parse(fs.readFileSync(path.join(args.root, "control.json"), "utf8")).halt === true)
-      emitEvent("halt", "-", "new spawns and resumes disabled; running workers untouched", "halt", nowMs);
-  } catch { /* loadControlState already reports unreadable control */ }
-  const latestLogs = collectLatestLogs(path.join(args.root, "logs"));
+  const control = loadControlSnapshot(path.join(args.root, "control.json"));
+  const controlState = control.state;
+  if (control.halt) {
+    emitEvent("halt", "-", "new spawns and resumes disabled; running workers untouched", "halt", nowMs);
+  }
+  const latestLogs = collectLatestLogs(path.join(args.root, "logs"), registry);
   const reportsDir = path.join(args.root, "reports");
   try { checkWake(registry, latestLogs, reportsDir, nowMs, getPower); } catch (error) { warnOnce(`wake check: ${error.message}`); }
   const currentLogPaths = new Set();
+  const activeProgressKeys = new Set();
   for (const [issueKey, entry] of Object.entries(registry)) {
+    if (Number.isInteger(entry?.attempt)) activeProgressKeys.add(`${issueKey}:${entry.attempt}`);
     if (typeof entry?.log === "string") {
       currentLogPaths.add(path.resolve(expandHome(entry.log)));
     }
@@ -1814,6 +1924,9 @@ function scan() {
       progressObservations.delete(filePath);
       commandObservations.delete(filePath);
     }
+  }
+  for (const key of progressStopCache.keys()) {
+    if (!activeProgressKeys.has(key)) progressStopCache.delete(key);
   }
   for (const log of latestLogs.values()) {
     // The watcher observes the active registry, not the directory's history:

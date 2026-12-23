@@ -280,8 +280,8 @@ test("shared check-runs reader filters exact head_sha, paginates, and selects la
   );
 });
 
-test("MONO-1102: CI and review overlap for every non-Mono ciVerification repo, poll every 3s, and removed Mono-only hardcode & serial waitCiBeforeCollection", async t => {
-  assert.equal(CI_EVENT_POLL_MS, 3_000, "CI poll interval must be 3s");
+test("MONO-1102: CI and review overlap for every non-Mono ciVerification repo, poll every 30s, and removed Mono-only hardcode & serial waitCiBeforeCollection", async t => {
+  assert.equal(CI_EVENT_POLL_MS, 30_000, "CI poll interval must be 30s");
   assert.equal("isMonoCiReview" in reviewRoundsModule, false, "darkdepot/mono hardcode isMonoCiReview must be removed");
   assert.equal("waitCiBeforeCollection" in collectorModule, false, "serial waitCiBeforeCollection must be removed");
 
@@ -352,7 +352,7 @@ test("MONO-1102: CI and review overlap for every non-Mono ciVerification repo, p
   assert.equal(hostCalls, 0);
   assert.equal(reviewStartedWhileCiOpen, true, "non-Mono repo review must start while CI is still open");
   assert.equal(hostReservedDuringReview, false, "non-Mono ciVerification must not reserve hostVerification");
-  assert.deepEqual(sleepDurations, [3_000], "default CI watch poll must use 3s interval");
+  assert.deepEqual(sleepDurations, [30_000], "default CI watch poll must use 30s interval");
   assert.match(res1.reason, /review clean \(round 1 of 1\) and CI \(ci-tests #4201\) verification verified on head/);
   const rec1 = JSON.parse(fs.readFileSync(res1.receipt.path, "utf8")).receipt;
   assert.equal(rec1.verification.source, "ci");
@@ -1437,4 +1437,47 @@ test("MONO-1102 Astra #2: post-review check-runs re-read catches failing/pending
     assert.equal(receipt.review.outcome, "refused");
     assert.equal(receipt.review.spent, false);
   }
+});
+
+test("MONO-1119: watchPinnedCiCheck excludes host sleep from waitSec deadline without post-wake power() storms", async t => {
+  const env = makeCollectorEnv(t, {
+    issue: "APP-1119",
+    hostVerification: false,
+    ciVerification: { check: "ci-tests", waitSec: 90 },
+  });
+  const head = env.commit("sleep-ci.txt", "awake ci wait\n");
+  const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+  let clock = t0;
+  let polls = 0;
+  let powerCalls = 0;
+  const sleepEvents = [
+    { at: t0 + 10_000, type: "Sleep", reason: "Clamshell Sleep" },
+    { at: t0 + 7_210_000, type: "Wake", reason: null },
+  ];
+  const res = await watchPinnedCiCheck({
+    pins: env.pins,
+    repo: env.repo,
+    head,
+    waitSec: 90,
+    pollMs: 10_000,
+    now: () => clock,
+    power: () => { powerCalls += 1; return sleepEvents; },
+    sleep: async ms => {
+      clock += ms;
+      // Simulate a 2-hour Mac sleep right after poll 1 (> waitSec=90s wall time, only 10s awake).
+      if (polls === 1) clock = t0 + 7_210_000;
+    },
+    readPrHead: () => head,
+    readChecks: () => {
+      polls += 1;
+      // Return green on poll 6 (10s awake before sleep + 40s awake after wake = 50s awake < 90s).
+      if (polls < 6) {
+        return [{ id: 5119, name: "ci-tests", head_sha: head, status: "in_progress", conclusion: null }];
+      }
+      return [{ id: 5119, name: "ci-tests", head_sha: head, status: "completed", conclusion: "success", completed_at: "2026-12-22T12:01:00Z" }];
+    },
+  });
+  assert.equal(res.status, "green", `2-hour sleep must not cause 90s CI timeout: ${res.reason}`);
+  assert.equal(polls, 6);
+  assert.equal(powerCalls, 1, `expected 1 power() call across 4 post-wake polls, got ${powerCalls}`);
 });
