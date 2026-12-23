@@ -175,3 +175,29 @@ test("landing U4: atomic replacement preserves target permissions despite umask"
   assert.equal(fs.statSync(f.target).mode & 0o7777, 0o664);
   assert.equal(fs.readFileSync(f.target, "utf8"), golden.expected);
 });
+
+test("landing U4: reopened issue key already present in a prior release assembles cleanly into Unreleased", t => {
+  const f = fixture(t);
+  for (const name of fs.readdirSync(path.join(f.root, "changelog.d"))) fs.unlinkSync(path.join(f.root, "changelog.d", name));
+  fs.writeFileSync(
+    f.target,
+    [
+      "# Changelog",
+      "",
+      "## [Unreleased]",
+      "",
+      "## [0.80.0] - 2026-12-23",
+      "",
+      `<!-- fragment: MONO-1118 sha256:${"a".repeat(64)} -->`,
+      "- Old entry (MONO-1118).",
+      "",
+    ].join("\n"),
+  );
+  fs.writeFileSync(path.join(f.root, "changelog.d/MONO-1118.md"), "- New keyless outbox entry (MONO-1118).\n");
+  const r = f.run();
+  assert.equal(r.status, 0, r.stderr);
+  const out = fs.readFileSync(f.target, "utf8");
+  assert.match(out, /## \[Unreleased\]\n\n<!-- fragment: MONO-1118 sha256:[a-f0-9]{64} -->\n- New keyless outbox entry \(MONO-1118\)\./);
+  assert.match(out, /## \[0\.80\.0\] - 2026-12-23\n\n<!-- fragment: MONO-1118 sha256:a{64} -->/);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, "changelog.d")), []);
+});

@@ -17,7 +17,7 @@ import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
-import { triggerIssueMerged, triggerReleaseUpdate } from './linear-sync.mjs';
+import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 import { commandFlags, allowedFlags, registryEntry, confirmedShip, retireState, effectivePins, attemptDeployContext } from './orchestrator/command-state.mjs';
 import { checkStandaloneWorktree } from './orchestrator/retire.mjs';
@@ -1627,11 +1627,13 @@ export async function runDeploy(command, request, clock = {}) {
           nowMs: now(),
         });
       } else {
-        triggerIssueMerged({
+        enqueueIssueMerged({
           issueKey: request.issue,
           root: request.root,
-          configPath: request.config,
           repo: request.repo,
+          pr: request.pr ?? null,
+          mergeSha: state.merge ?? null,
+          nowMs: now(),
         });
       }
     } catch (error) {
@@ -1665,12 +1667,12 @@ export async function runDeploy(command, request, clock = {}) {
               nowMs: now(),
             });
           } else {
-            triggerReleaseUpdate({
+            enqueueReleaseUpdate({
               version: releaseVersion,
               issues,
               root: request.root,
-              configPath: request.config,
               repo: request.repo,
+              nowMs: now(),
             });
           }
         }
@@ -1684,11 +1686,13 @@ export async function runDeploy(command, request, clock = {}) {
             nowMs: now(),
           });
         } else {
-          triggerIssueMerged({
+          enqueueIssueMerged({
             issueKey: request.issue,
             root: request.root,
-            configPath: request.config,
             repo: request.repo,
+            pr: request.pr ?? null,
+            summary: state.outcome ?? null,
+            nowMs: now(),
           });
         }
       } catch (error) {

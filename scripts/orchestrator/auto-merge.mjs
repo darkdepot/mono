@@ -29,7 +29,7 @@ import { requestFromAttempt, runDeploy } from '../deploy.mjs';
 import { shipBinding } from '../ship-certificate.mjs';
 import { inFlight, readLedger } from '../review-rounds.mjs';
 import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
-import { triggerIssueMerged } from '../linear-sync.mjs';
+import { enqueueIssueMerged } from '../linear-sync.mjs';
 import { extractIssueKey } from '../speed-report.mjs';
 
 const SHA40 = /^[a-f0-9]{40}$/;
@@ -797,11 +797,13 @@ export async function tryAutoMergeAttempt(options, io = {}) {
             nowMs,
           });
         } else {
-          triggerIssueMerged({
+          enqueueIssueMerged({
             issueKey: issue,
             root,
-            configPath: request.config,
             repo: request.repo,
+            pr: binding.pr,
+            mergeSha: merged.merge,
+            nowMs,
           });
         }
       } catch (error) {
@@ -1029,11 +1031,15 @@ export async function autoMergePr(
               nowMs: now(),
             });
           } else {
-            triggerIssueMerged({
+            enqueueIssueMerged({
               issueKey: mergedIssueKey,
               root,
-              configPath,
               repo,
+              pr,
+              prUrl: prData?.html_url ?? null,
+              mergeSha: mergeCommitSha,
+              summary: prData?.title ?? snapshot?.title ?? null,
+              nowMs: now(),
             });
           }
         } catch (error) {

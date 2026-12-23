@@ -26,4 +26,6 @@ On start/resume, reconcile worktree, HEAD, gh PR, and Linear per worker-contract
 2. Preflight (required before Ship and auto-merge): commit, open/push draft PR (`scripts/ship-pr.mjs open|push`), request the review round (`reports/<ISSUE>-round-a<N>.json`), run one foreground `delivery-state.mjs wait-round`, and verify `gate.mjs preflight collect:false` on the exact `HEAD` (under `ciVerification`, `workerVerification` only on CI fallback); cap 2 strict rounds + 1 recheck-only pass, remainder to one Triage issue.
 3. Ship: with the passing review receipt on `HEAD`, run `ship-pr.mjs ready --preflight <file>` (no Greptile wait or second checks poll) and `gate.mjs ship` against branch protection and latest `HEAD` checks, then `ship-pr.mjs report` without a manual certificate.
 
+When running manually without an orchestrator, apply your Issue's pending entries from `linear-sync.mjs pending` via Linear MCP and confirm with `linear-sync.mjs ack`.
+
 Keep context across phases; final worker Report includes factual verification items.

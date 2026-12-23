@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -82,12 +82,14 @@ import { maybeTriggerWatcherHousekeep } from "./housekeep.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
 import {
+  DEFAULT_NOTIFY_INTERVAL_SEC,
   DEFAULT_RECONCILE_INTERVAL_SEC,
+  enqueueReconcile,
+  isNotifyDue,
   isReconcileDue,
-  isReconcileLockHeld,
-  linearSyncConfigured,
-  readReconcileState,
-  triggerReconcile,
+  readLinearSyncState,
+  readPendingOutbox,
+  writeLinearSyncState,
 } from "./linear-sync.mjs";
 
 const DEFAULT_STALL_SEC = 120;
@@ -130,7 +132,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
@@ -139,7 +141,8 @@ function usage(exitCode = 2) {
   console.error("  --config <file>     Product delivery config; validate ackWaitSec against the effective threshold");
   console.error("  --repo <owner/repo> GitHub repo to monitor for late merged-PR bot remarks (repeatable)");
   console.error(`  --late-remark-interval-sec <n> Awake interval for late merged-PR bot remark checks (default ${DEFAULT_LATE_REMARK_INTERVAL_SEC})`);
-  console.error(`  --reconcile-interval-sec <n> Awake interval for daily Linear reconcile without a model (default ${DEFAULT_RECONCILE_INTERVAL_SEC})`);
+  console.error(`  --linear-sync-interval-sec <n> Awake interval for batched EVENT:linear-sync notifications (default ${DEFAULT_NOTIFY_INTERVAL_SEC})`);
+  console.error(`  --reconcile-interval-sec <n> Awake interval to enqueue daily Linear reconcile (default ${DEFAULT_RECONCILE_INTERVAL_SEC})`);
   console.error(`  --repeat-sec <n>    Do not repeat the same event more often than this (default ${DEFAULT_REPEAT_SEC})`);
   console.error(`  --interval-sec <n>  Scan interval in seconds (default ${DEFAULT_INTERVAL_SEC})`);
   console.error(`  --idle-sec <n>      Emit idle after no active workers for this long (default ${DEFAULT_IDLE_SEC})`);
@@ -175,6 +178,7 @@ function parseArgs(argv) {
     config: null,
     repos: [],
     lateRemarkIntervalSec: DEFAULT_LATE_REMARK_INTERVAL_SEC,
+    linearSyncIntervalSec: DEFAULT_NOTIFY_INTERVAL_SEC,
     reconcileIntervalSec: DEFAULT_RECONCILE_INTERVAL_SEC,
     repeatSec: DEFAULT_REPEAT_SEC,
     repeatExplicit: false,
@@ -202,6 +206,8 @@ function parseArgs(argv) {
       args.repos.push(repo);
     } else if (arg === "--late-remark-interval-sec") {
       args.lateRemarkIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
+    } else if (arg === "--linear-sync-interval-sec") {
+      args.linearSyncIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--reconcile-interval-sec") {
       args.reconcileIntervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--repeat-sec") {
@@ -251,12 +257,13 @@ const hangLimitMs = (args.hangSec ?? args.configHangSec ?? DEFAULT_HANG_SEC) * 1
 const commandLimitMs = args.hangSec !== null
   ? args.hangSec * 1000
   : (args.configHangSec && args.configHangSec !== DEFAULT_HANG_SEC ? args.configHangSec * 1000 : RUNNING_COMMAND_LIMIT_MS);
-const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake", "late-remark"]);
+const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake", "late-remark", "linear-sync"]);
 const configuredGithubRepo = args.config ? resolveConfigGithubRepo(args.config) : null;
 const configuredRepos = [...args.repos, ...(configuredGithubRepo ? [configuredGithubRepo] : [])];
 const emittedLateRemarks = new Set();
+const emittedLinearSyncIds = new Set();
 let lateRemarkScanInFlight = false;
-let linearReconcileInFlight = false;
+let lastLinearSyncEmitMs = 0;
 const emittedAt = new Map();
 const wakeReportedFailed = new Set();
 try {
@@ -1677,36 +1684,54 @@ function checkLateRemarks(nowMs, getPower) {
   });
 }
 
-// MONO-1118: Daily Linear reconcile without a model on awake-time cadence.
-// Runs in a detached background child with an on-disk lock so watch-workers never blocks on network or gh.
-function checkLinearReconcile(nowMs, getPower) {
-  if (args.once || linearReconcileInFlight) return;
-  const syncCfg = linearSyncConfigured();
-  if (!syncCfg.configured) return;
-  const state = readReconcileState(args.root);
-  if (!isReconcileDue(state, nowMs, args.reconcileIntervalSec, getPower)) return;
-  if (isReconcileLockHeld(args.root, { nowMs })) return;
-  const launched = triggerReconcile({
-    root: args.root,
-    repos: configuredRepos,
-    configPath: args.config ? path.resolve(expandHome(args.config)) : null,
-  });
-  if (!launched?.spawned) return;
-  linearReconcileInFlight = true;
-  const child = launched.child;
-  if (child && typeof child.once === "function") {
-    const finish = () => {
-      linearReconcileInFlight = false;
-      const nextState = readReconcileState(args.root);
-      if (nextState?.lastSummary) {
-        console.error(`watch-workers: ${nextState.lastSummary}`);
-      }
-    };
-    child.once("exit", finish);
-    child.once("error", () => { linearReconcileInFlight = false; });
-  } else {
-    linearReconcileInFlight = false;
+// MONO-1118: Daily Linear reconcile enqueue (24 awake hours) + batched EVENT:linear-sync
+// (at most once per 10 awake minutes when new unshown pending outbox records exist).
+function checkLinearSync(nowMs, getPower) {
+  if (args.once) return;
+  let state = readLinearSyncState(args.root);
+  let stateDirty = false;
+  if (!state.lastReconcileAt && !state.reconcileAnchorAt) {
+    state = { ...state, reconcileAnchorAt: new Date(nowMs).toISOString() };
+    stateDirty = true;
+  } else if (isReconcileDue(state, nowMs, args.reconcileIntervalSec, getPower)) {
+    const queued = enqueueReconcile({ root: args.root, repos: configuredRepos, nowMs });
+    if (queued?.ok) {
+      state = { ...state, lastReconcileAt: new Date(nowMs).toISOString() };
+      stateDirty = true;
+    }
   }
+  if (stateDirty) writeLinearSyncState(args.root, state);
+
+  const pending = readPendingOutbox(args.root);
+  if (pending.length === 0) return;
+  const shown = new Set([...emittedLinearSyncIds, ...(state.emittedIds ?? [])]);
+  const unshown = pending.filter(rec => !shown.has(rec.id));
+  if (unshown.length === 0) return;
+
+  const effectiveState = lastLinearSyncEmitMs > (Date.parse(state.lastEmittedAt ?? "") || 0)
+    ? { ...state, lastEmittedAt: new Date(lastLinearSyncEmitMs).toISOString() }
+    : state;
+  if (!isNotifyDue(effectiveState, nowMs, args.linearSyncIntervalSec, getPower)) return;
+
+  const entry = { event: "linear-sync", target: String(pending.length), detail: "pending", nowMs };
+  let records;
+  try {
+    records = appendEvents(args.root, [entry], { nonBlocking: true });
+  } catch (error) {
+    if (error?.code === "ELOCKED") return;
+    throw error;
+  }
+  const line = records?.[0]?.line ?? `${new Date(nowMs).toISOString()} EVENT:linear-sync ${pending.length} pending`;
+  console.log(line);
+  lastEventAtMs = nowMs;
+  lastLinearSyncEmitMs = nowMs;
+  emittedLinearSyncIds.clear();
+  for (const rec of pending) emittedLinearSyncIds.add(rec.id);
+  writeLinearSyncState(args.root, {
+    ...state,
+    lastEmittedAt: new Date(nowMs).toISOString(),
+    emittedIds: pending.map(r => r.id),
+  });
 }
 
 function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {
@@ -1985,7 +2010,7 @@ function scan() {
       });
     } catch (error) { warnOnce(`housekeep: ${error.message}`); }
   }
-  try { checkLinearReconcile(nowMs, getPower); } catch (error) { warnOnce(`linear-reconcile check: ${error.message}`); }
+  try { checkLinearSync(nowMs, getPower); } catch (error) { warnOnce(`linear-sync check: ${error.message}`); }
   if (!args.once && oneShotNeedsRescan && !immediateScanScheduled) {
     immediateScanScheduled = true;
     setImmediate(() => { immediateScanScheduled = false; scan(); });

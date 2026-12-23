@@ -19,7 +19,7 @@ import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } f
 import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   greptileAuthor, urgentBotReplies, threadEvidence, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
-import { triggerIssueInReview } from './linear-sync.mjs';
+import { enqueueIssueInReview } from './linear-sync.mjs';
 import { extractIssueKey } from './speed-report.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
@@ -663,7 +663,14 @@ async function main(argv) {
       });
       if (attemptIssue) {
         try {
-          triggerIssueInReview({ issueKey: attemptIssue, root: request.root ?? null, repo: args.repo });
+          enqueueIssueInReview({
+            issueKey: attemptIssue,
+            root: request.root ?? null,
+            repo: args.repo,
+            pr: Number(args.pr),
+            prUrl: context.pr?.url ?? context.pr?.html_url ?? null,
+            summary: context.snapshot?.title ?? context.pr?.title ?? null,
+          });
         } catch (error) {
           console.error(`linear-sync: warning: issueInReview(${attemptIssue}) failed: ${error?.message ?? error}`);
         }
@@ -696,7 +703,14 @@ async function main(argv) {
     });
     if (readyIssue) {
       try {
-        triggerIssueInReview({ issueKey: readyIssue, root: args.root ? path.resolve(args.root) : null, configPath: args.config ? path.resolve(args.config) : null, repo: args.repo });
+        enqueueIssueInReview({
+          issueKey: readyIssue,
+          root: args.root ? path.resolve(args.root) : null,
+          repo: args.repo,
+          pr: Number(args.pr),
+          prUrl: found.pr?.url ?? found.pr?.html_url ?? null,
+          summary: found.snapshot?.title ?? found.pr?.title ?? null,
+        });
       } catch (error) {
         console.error(`linear-sync: warning: issueInReview(${readyIssue}) failed: ${error?.message ?? error}`);
       }

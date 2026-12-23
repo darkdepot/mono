@@ -18,7 +18,7 @@ import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
 import { evaluateProcessReturn } from "../workbench-operation.mjs";
 import { readPublication } from "../workbench-publication.mjs";
-import { triggerIssueStarted } from "../linear-sync.mjs";
+import { enqueueIssueStarted } from "../linear-sync.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -673,10 +673,9 @@ export async function finishSpawn(request, launched, sameFamily = null) {
   let pins = null;
   try { pins = request.pins?.file ? readJson(request.pins.file) : null; } catch {}
   try {
-    triggerIssueStarted({
+    enqueueIssueStarted({
       issueKey: request.issue,
       root: request.root,
-      configPath: typeof request.config === "string" ? request.config : null,
       sizeForecast: pins?.sizeForecast ?? null,
       projectId: pins?.idea?.projectId ?? null,
       repo: pins?.shipRepo ?? null,
