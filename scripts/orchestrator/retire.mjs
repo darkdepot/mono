@@ -14,7 +14,7 @@ import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
 import { spawnHousekeepBackground } from "../housekeep.mjs";
-import { triggerIssueCanceled } from "../linear-sync.mjs";
+import { enqueueIssueCanceled } from "../linear-sync.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
@@ -695,11 +695,11 @@ export async function retire(options, runtimeOptions = {}) {
           configPath: retiredConfigPath,
         });
       } else {
-        triggerIssueCanceled({
+        enqueueIssueCanceled({
           issueKey: issue,
+          attempt,
           reason: retiredReason || "Попытка снята, задача отменена",
           root,
-          configPath: retiredConfigPath,
         });
       }
     } catch (error) {

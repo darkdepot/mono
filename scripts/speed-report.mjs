@@ -13,7 +13,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-export const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
+const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const PROJECT_OR_INIT_PREFIX_RE = /\b(?:P-[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*|I-[1-9][0-9]*)\b/gi;
 const ISSUE_KEY_RE = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*)(?![A-Za-z0-9])/;
@@ -354,7 +354,7 @@ export function normalizeLinearApiKey(apiKey) {
   return /^(?:Bearer )?[\x21-\x7e]+$/.test(trimmed) ? trimmed : null;
 }
 
-export function formatSafeLinearError(err, ...secrets) {
+function formatSafeLinearError(err, ...secrets) {
   const raw = String(err?.message || "");
   if (raw === "LINEAR_API_KEY invalid" || /\bheaders?\b|authorization|bearer|invalid header/i.test(raw)) {
     return "LINEAR_API_KEY invalid";
@@ -543,7 +543,7 @@ export function filterLinearProjectsByTeam(projects, teamScope) {
   });
 }
 
-export async function linearGraphql({
+async function linearGraphql({
   query,
   variables = {},
   apiKey,

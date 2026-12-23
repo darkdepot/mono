@@ -18,7 +18,7 @@ import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
 import { evaluateProcessReturn } from "../workbench-operation.mjs";
 import { readPublication } from "../workbench-publication.mjs";
-import { triggerIssueStarted } from "../linear-sync.mjs";
+import { enqueueIssueStarted } from "../linear-sync.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -556,6 +556,11 @@ export async function spawnWorker(request, preparation = {}) {
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
+      try {
+        fs.mkdirSync(path.join(request.root, "reports", "linear-outbox"), { recursive: true });
+      } catch (error) {
+        console.error(`linear-sync: warning: outbox dir(${request.issue}) failed: ${error?.message ?? error}`);
+      }
       const roots = precheckedGrants &&
         resolvedLocation(request.root) === precheckedGrants.resolvedRoot &&
         localGrantStamp(request.root, { extraFiles: stampFiles }) === precheckedGrants.stamp &&
@@ -673,10 +678,10 @@ export async function finishSpawn(request, launched, sameFamily = null) {
   let pins = null;
   try { pins = request.pins?.file ? readJson(request.pins.file) : null; } catch {}
   try {
-    triggerIssueStarted({
+    enqueueIssueStarted({
       issueKey: request.issue,
+      attempt: launched.entry.attempt,
       root: request.root,
-      configPath: typeof request.config === "string" ? request.config : null,
       sizeForecast: pins?.sizeForecast ?? null,
       projectId: pins?.idea?.projectId ?? null,
       repo: pins?.shipRepo ?? null,

@@ -19,7 +19,7 @@ import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } f
 import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   greptileAuthor, urgentBotReplies, threadEvidence, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
-import { triggerIssueInReview } from './linear-sync.mjs';
+import { enqueueIssueInReview } from './linear-sync.mjs';
 import { extractIssueKey } from './speed-report.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
@@ -591,6 +591,12 @@ async function main(argv) {
     return;
   }
   if (command === 'ready') {
+    const resolveReadyAttempt = ({ attempt = null, request = null, pins = null } = {}) => {
+      const direct = Number(attempt ?? request?.attempt ?? pins?.attempt);
+      if (Number.isInteger(direct) && direct > 0) return direct;
+      const m = request?.pins?.file ? /-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file))) : null;
+      return m ? Number(m[1]) : null;
+    };
     const resolveReadyIssueKey = ({ issue = null, request = null, pr = null, snapshot = null } = {}) => {
       const fromPins = request?.pins?.file
         ? path.basename(path.dirname(request.pins.file)).replace(/-a[1-9]\d*$/, '')
@@ -661,9 +667,20 @@ async function main(argv) {
         pr: context.pr,
         snapshot: context.snapshot,
       });
+      const readyRoot = request.root ?? attemptPins?.root ?? (args.root ? path.resolve(args.root) : null);
       if (attemptIssue) {
         try {
-          triggerIssueInReview({ issueKey: attemptIssue, root: request.root ?? null, repo: args.repo });
+          enqueueIssueInReview({
+            issueKey: attemptIssue,
+            attempt: resolveReadyAttempt({ attempt: args.attempt, request, pins: attemptPins }),
+            root: readyRoot,
+            preflight: request,
+            pins: attemptPins,
+            repo: args.repo,
+            pr: Number(args.pr),
+            prUrl: context.pr?.url ?? context.pr?.html_url ?? null,
+            summary: context.snapshot?.title ?? context.pr?.title ?? null,
+          });
         } catch (error) {
           console.error(`linear-sync: warning: issueInReview(${attemptIssue}) failed: ${error?.message ?? error}`);
         }
@@ -671,7 +688,7 @@ async function main(argv) {
       const autoMerge = await runAutoMergeIfRequested({
         worktree: request.worktree,
         baseRef: request.baseRef,
-        root: request.root,
+        root: readyRoot,
         issue: attemptIssue,
         preflight: request,
         receiptFile: context.proof?.receipt?.path ?? null,
@@ -696,7 +713,15 @@ async function main(argv) {
     });
     if (readyIssue) {
       try {
-        triggerIssueInReview({ issueKey: readyIssue, root: args.root ? path.resolve(args.root) : null, configPath: args.config ? path.resolve(args.config) : null, repo: args.repo });
+        enqueueIssueInReview({
+          issueKey: readyIssue,
+          attempt: resolveReadyAttempt({ attempt: args.attempt }),
+          root: args.root ? path.resolve(args.root) : null,
+          repo: args.repo,
+          pr: Number(args.pr),
+          prUrl: found.pr?.url ?? found.pr?.html_url ?? null,
+          summary: found.snapshot?.title ?? found.pr?.title ?? null,
+        });
       } catch (error) {
         console.error(`linear-sync: warning: issueInReview(${readyIssue}) failed: ${error?.message ?? error}`);
       }

@@ -77,8 +77,12 @@ function assemble(args) {
   const escaped = policy.heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const heading = new RegExp(`^${escaped}(\\r?\\n|$)`, "m").exec(text);
   if (!heading) throw new Error(`missing heading: ${policy.heading}`);
+  const offset = heading.index + heading[0].length;
+  const rest = text.slice(offset);
+  const nextRelease = /^## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}(?:\r?$)/m.exec(rest);
+  const targetSection = nextRelease ? rest.slice(0, nextRelease.index) : rest;
   const markers = new Map();
-  for (const match of text.matchAll(fragmentMarker)) {
+  for (const match of targetSection.matchAll(fragmentMarker)) {
     const hashes = markers.get(match[1]) ?? new Set(); hashes.add(match[2]); markers.set(match[1], hashes);
   }
   const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.endsWith(".md")) : [];
@@ -94,7 +98,6 @@ function assemble(args) {
   const newline = heading[1] || "\n";
   const additions = fragments.filter(f => !f.collected).map(f =>
     `<!-- fragment: ${f.key} sha256:${f.digest} -->${newline}${f.body}${f.body.endsWith("\n") ? "" : newline}`).join(newline);
-  const offset = heading.index + heading[0].length;
   const result = additions ? text.slice(0, offset) + (heading[1] ? "" : newline) + newline + additions + text.slice(offset) : text;
   if (args.check) { process.stdout.write(result); return; }
   if (additions) replaceAtomic(target, Buffer.from(result));

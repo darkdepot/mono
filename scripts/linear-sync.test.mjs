@@ -1,2155 +1,854 @@
 import "./test-fixtures/orphan-guard.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
 import {
-  CANCEL_COMMENT_MARKER,
-  STALE_COMMENT_MARKER,
-  STALE_JOURNAL_KEY_MS,
-  canAutoCompleteProject,
-  computeProjectTargetDate,
-  formatDateRu,
-  formatProjectUpdateBody,
-  formatReleaseUpdateBody,
+  DEFAULT_NOTIFY_INTERVAL_SEC,
+  DEFAULT_RECONCILE_INTERVAL_SEC,
+  DEFAULT_REMIND_INTERVAL_SEC,
+  ackOutbox,
+  enqueueIssueCanceled,
+  enqueueIssueInReview,
+  enqueueIssueMerged,
+  enqueueIssueStarted,
+  enqueueReconcile,
+  enqueueReleaseUpdate,
+  formatPendingOutput,
+  formatRecordInstruction,
+  groupPendingRecords,
+  isNotifyDue,
   isReconcileDue,
-  isReconcileLockHeld,
-  issueCanceled,
-  issueInReview,
-  issueMerged,
-  issueStarted,
-  journalKeyIssueCanceled,
-  journalKeyProjectCompleted,
-  journalKeyProjectIssueUpdate,
-  journalKeyReleaseUpdate,
-  pickIssueState,
-  postedJournalDir,
-  projectCompleted,
-  projectUpdate,
-  readReconcileState,
-  reconcile,
-  reconcileLockFile,
-  releaseUpdate,
-  resolveReleaseTargetProject,
-  sanitizeProductText,
-  setDates,
-  triggerIssueInReview,
-  triggerIssueMerged,
-  triggerIssueStarted,
+  isRemindDue,
+  outboxDir,
+  outboxRecordFile,
+  readLinearSyncState,
+  readOutbox,
+  readPendingOutbox,
+  resolveOutboxRoot,
+  stableEventId,
+  writeLinearSyncState,
 } from "./linear-sync.mjs";
-import { check as proseCheck } from "./prose-check.mjs";
-import { autoMergePr } from "./orchestrator/auto-merge.mjs";
-import { collectReleaseIssues, syncPackReleaseToLinear } from "./pack-release.mjs";
-import { retire } from "./orchestrator/retire.mjs";
-import { atomicJson, processStart, processStartEpoch, verificationEnvironment } from "./runtime.mjs";
+import * as speedReportModule from "./speed-report.mjs";
+import { autoMergePr, tryAutoMergeAttempt } from "./orchestrator/auto-merge.mjs";
+import { hasOpenReleaseDeploy, syncPackReleaseToLinear } from "./pack-release.mjs";
+import { runDeploy } from "./deploy.mjs";
+import { readEvents } from "./orchestrator/wait.mjs";
+import { REVIEW_PRODUCER, atomicJson, digest, verificationEnvironment } from "./runtime.mjs";
+import { startDeployCli } from "./test-fixtures/cli-worker.mjs";
+import { copyPluginFixture } from "./plugin-fixture.mjs";
+import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
+import { fixtureGitEnv } from "./fixtures/workbench.mjs";
+import { recordProductCatalog } from "./decision-storage.mjs";
 
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const linearSyncScript = path.join(checkout, "scripts", "linear-sync.mjs");
 const watchScript = path.join(checkout, "scripts", "watch-workers.mjs");
-const cliScript = path.join(checkout, "scripts", "linear-sync.mjs");
+const retireScript = path.join(checkout, "scripts", "orchestrator", "retire.mjs");
 
 const NOW_ISO = "2026-12-23T12:00:00.000Z";
 const NOW_MS = Date.parse(NOW_ISO);
-const FAKE_KEY = "lin_api_fake_test_key_0001";
-const MAX_LINEAR_COMPLEXITY = 10_000;
-const MAX_LINEAR_PAGE_SIZE = 50;
 
-function makeJournalDir(t, prefix = "mono-ls-journal-") {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+function makeVerifyDir(t, prefix = "linear-sync-") {
+  const base = (() => {
+    const preferred = path.join(os.homedir(), ".mono-agent-workflow", "verify-wt");
+    try { fs.mkdirSync(preferred, { recursive: true }); return preferred; }
+    catch { return os.tmpdir(); }
+  })();
+  const raw = fs.mkdtempSync(path.join(base, prefix));
+  const dir = `${raw}.noindex`;
+  fs.renameSync(raw, dir);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-// Conservative Linear GraphQL query complexity & page-size validator:
-// - Rejects any `first: N` where N > 50.
-// - Multiplies child selection cost by `first` on list connections (nested lists multiply!).
-function analyzeGraphqlQuery(query) {
-  const clean = String(query ?? "").replace(/#[^\n]*/g, " ");
-  const listFields = new Set([
-    "projects",
-    "issues",
-    "comments",
-    "projectUpdates",
-    "states",
-    "teams",
-    "projectStatuses",
-  ]);
-  const openIdx = clean.indexOf("{");
-  if (openIdx < 0) return { complexity: 1, maxFirst: 0 };
-
-  let maxFirst = 0;
-  let pos = openIdx;
-
-  function parseBlock() {
-    if (clean[pos] !== "{") return 0;
-    pos += 1;
-    let cost = 0;
-    while (pos < clean.length) {
-      while (pos < clean.length && /[\s,]/.test(clean[pos])) pos += 1;
-      if (pos >= clean.length) break;
-      if (clean[pos] === "}") {
-        pos += 1;
-        break;
-      }
-      const nameMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(clean.slice(pos));
-      if (!nameMatch) {
-        pos += 1;
-        continue;
-      }
-      const fieldName = nameMatch[0];
-      pos += fieldName.length;
-      while (pos < clean.length && /\s/.test(clean[pos])) pos += 1;
-
-      let firstArg = null;
-      if (clean[pos] === "(") {
-        let depth = 0;
-        const start = pos;
-        while (pos < clean.length) {
-          if (clean[pos] === "(") depth += 1;
-          else if (clean[pos] === ")") {
-            depth -= 1;
-            if (depth === 0) { pos += 1; break; }
-          }
-          pos += 1;
-        }
-        const argsStr = clean.slice(start, pos);
-        const m = /\bfirst\s*:\s*(\d+)/.exec(argsStr);
-        if (m) {
-          firstArg = Number(m[1]);
-          if (firstArg > maxFirst) maxFirst = firstArg;
-        }
-      }
-      while (pos < clean.length && /\s/.test(clean[pos])) pos += 1;
-
-      if (clean[pos] === "{") {
-        const subCost = parseBlock();
-        if (listFields.has(fieldName)) {
-          const multiplier = firstArg ?? 50;
-          cost += multiplier * Math.max(1, subCost);
-        } else {
-          cost += 1 + subCost;
-        }
-      } else {
-        cost += 1;
-      }
-    }
-    return cost;
-  }
-
-  const complexity = parseBlock();
-  return { complexity, maxFirst };
-}
-
-function paginateSlice(items, first = MAX_LINEAR_PAGE_SIZE, after = null) {
-  const limit = Math.min(MAX_LINEAR_PAGE_SIZE, Math.max(1, Number(first) || MAX_LINEAR_PAGE_SIZE));
-  let start = 0;
-  if (after != null) {
-    const parsed = Number(String(after).replace(/^cursor:/, ""));
-    if (Number.isInteger(parsed) && parsed >= 0) start = parsed;
-  }
-  const slice = items.slice(start, start + limit);
-  const nextIdx = start + slice.length;
-  const hasNextPage = nextIdx < items.length;
-  return {
-    nodes: slice,
-    pageInfo: {
-      hasNextPage,
-      endCursor: hasNextPage ? `cursor:${nextIdx}` : null,
-    },
-  };
-}
-
-function createFakeLinear({
-  teams = null,
-  projectStatuses = null,
-  projects = [],
-  issues = [],
-  failMode = null,
-  mutationFail = null,
-  delayMs = 0,
-  maxComplexity = MAX_LINEAR_COMPLEXITY,
-  maxPageSize = MAX_LINEAR_PAGE_SIZE,
-} = {}) {
-  const defaultTeams = teams ?? [
-    {
-      id: "team-acme",
-      key: "ACME",
-      name: "Acme Product",
-      states: [
-        { id: "st-backlog", name: "Backlog", type: "backlog", position: 1 },
-        { id: "st-todo", name: "Todo", type: "unstarted", position: 2 },
-        { id: "st-in-progress", name: "In Progress", type: "started", position: 3 },
-        { id: "st-in-review", name: "In Review", type: "started", position: 4 },
-        { id: "st-done", name: "Done", type: "completed", position: 5 },
-        { id: "st-canceled", name: "Canceled", type: "canceled", position: 6 },
-      ],
-    },
-    {
-      id: "team-norev",
-      key: "NOREV",
-      name: "NoReview Team",
-      states: [
-        { id: "nr-backlog", name: "Backlog", type: "backlog", position: 1 },
-        { id: "nr-in-progress", name: "In Progress", type: "started", position: 2 },
-        { id: "nr-done", name: "Done", type: "completed", position: 3 },
-        { id: "nr-canceled", name: "Canceled", type: "canceled", position: 4 },
-      ],
-    },
-  ];
-  const statuses = projectStatuses ?? [
-    { id: "ps-backlog", name: "Backlog", type: "backlog", position: 1 },
-    { id: "ps-planned", name: "Planned", type: "planned", position: 2 },
-    { id: "ps-paused", name: "Paused", type: "paused", position: 3 },
-    { id: "ps-started", name: "In Progress", type: "started", position: 4 },
-    { id: "ps-completed", name: "Completed", type: "completed", position: 5 },
-    { id: "ps-canceled", name: "Canceled", type: "canceled", position: 6 },
-  ];
-
-  const teamsById = new Map(defaultTeams.map((t) => [t.id, t]));
-  const teamsByKey = new Map(defaultTeams.map((t) => [t.key.toUpperCase(), t]));
-  const statusesById = new Map(statuses.map((s) => [s.id, s]));
-
-  const projectsById = new Map();
-  for (const p of projects) {
-    const teamList = (p.teamKeys ?? ["ACME"]).map((k) => teamsByKey.get(k.toUpperCase())).filter(Boolean);
-    const st = statusesById.get(p.statusId) ?? statuses.find((s) => s.type === (p.statusType ?? "planned")) ?? statuses[1];
-    projectsById.set(p.id, {
-      id: p.id,
-      slugId: p.slugId ?? p.id,
-      name: p.name,
-      url: p.url ?? `https://linear.app/acme/project/${p.slugId ?? p.id}`,
-      state: st.type,
-      status: { id: st.id, name: st.name, type: st.type },
-      startDate: p.startDate ?? null,
-      targetDate: p.targetDate ?? null,
-      createdAt: p.createdAt ?? "2026-12-20T08:00:00.000Z",
-      updatedAt: p.updatedAt ?? "2026-12-20T08:00:00.000Z",
-      teams: teamList.map((t) => ({ id: t.id, key: t.key, name: t.name })),
-      projectUpdates: [...(p.projectUpdates ?? [])],
-    });
-  }
-
-  const issuesById = new Map();
-  const issuesByKey = new Map();
-  for (const raw of issues) {
-    const team = teamsByKey.get((raw.teamKey ?? "ACME").toUpperCase());
-    const st = team.states.find((s) => s.id === raw.stateId || s.name === raw.stateName || s.type === raw.stateType) ?? team.states[0];
-    const numMatch = /-(\d+)$/.exec(raw.identifier);
-    const issue = {
-      id: raw.id ?? `iss-${raw.identifier.toLowerCase()}`,
-      identifier: raw.identifier.toUpperCase(),
-      number: numMatch ? Number(numMatch[1]) : 1,
-      title: raw.title ?? `Task ${raw.identifier}`,
-      url: raw.url ?? `https://linear.app/acme/issue/${raw.identifier.toUpperCase()}`,
-      description: raw.description ?? "",
-      dueDate: raw.dueDate ?? null,
-      estimate: raw.estimate ?? null,
-      startedAt: raw.startedAt ?? null,
-      completedAt: raw.completedAt ?? null,
-      canceledAt: raw.canceledAt ?? null,
-      createdAt: raw.createdAt ?? "2026-12-20T08:00:00.000Z",
-      updatedAt: raw.updatedAt ?? "2026-12-20T08:00:00.000Z",
-      teamId: team.id,
-      state: { id: st.id, name: st.name, type: st.type },
-      projectId: raw.projectId ?? null,
-      comments: [...(raw.comments ?? [])],
-    };
-    issuesById.set(issue.id, issue);
-    issuesByKey.set(issue.identifier, issue);
-  }
-
-  const mutations = [];
-  const queries = [];
-  const mutFail = { ...(mutationFail ?? {}) };
-  let currentFailMode = failMode;
-  let currentNowIso = NOW_ISO;
-  let onQueryHook = null;
-  let seq = 1;
-
-  function hydrateIssue(issue) {
-    const team = teamsById.get(issue.teamId);
-    const proj = issue.projectId ? projectsById.get(issue.projectId) : null;
-    return {
-      id: issue.id,
-      identifier: issue.identifier,
-      title: issue.title,
-      url: issue.url,
-      description: issue.description,
-      dueDate: issue.dueDate,
-      estimate: issue.estimate,
-      startedAt: issue.startedAt,
-      completedAt: issue.completedAt,
-      canceledAt: issue.canceledAt,
-      createdAt: issue.createdAt,
-      updatedAt: issue.updatedAt,
-      state: { ...issue.state },
-      team: {
-        id: team.id,
-        key: team.key,
-        name: team.name,
-        states: { nodes: team.states.map((s) => ({ ...s })) },
-      },
-      project: proj
-        ? {
-          id: proj.id,
-          slugId: proj.slugId,
-          name: proj.name,
-          url: proj.url,
-          state: proj.state,
-          status: { ...proj.status },
-          startDate: proj.startDate,
-          targetDate: proj.targetDate,
-          createdAt: proj.createdAt,
-          updatedAt: proj.updatedAt,
-        }
-        : null,
-    };
-  }
-
-  function hydrateProject(proj) {
-    return {
-      id: proj.id,
-      slugId: proj.slugId,
-      name: proj.name,
-      url: proj.url,
-      state: proj.state,
-      status: { ...proj.status },
-      startDate: proj.startDate,
-      targetDate: proj.targetDate,
-      createdAt: proj.createdAt,
-      updatedAt: proj.updatedAt,
-      teams: { nodes: proj.teams.map((t) => ({ ...t })) },
-    };
-  }
-
-  function matchesTeamFilter(teamsArr, vars) {
-    if (vars.teamKey) return teamsArr.some((t) => t.key.toUpperCase() === vars.teamKey.toUpperCase());
-    if (vars.teamId) return teamsArr.some((t) => t.id.toLowerCase() === vars.teamId.toLowerCase());
-    if (vars.teamName) return teamsArr.some((t) => t.name.toLowerCase() === vars.teamName.toLowerCase());
-    return true;
-  }
-
-  function matchesIssueFilter(issue, filter) {
-    if (!filter || typeof filter !== "object") return true;
-    if (Array.isArray(filter.or)) {
-      return filter.or.some((clause) => matchesIssueFilter(issue, clause));
-    }
-    if (filter.team?.key?.eq) {
-      const team = teamsById.get(issue.teamId);
-      if (!team || team.key.toUpperCase() !== String(filter.team.key.eq).toUpperCase()) return false;
-    }
-    if (filter.number) {
-      if (Array.isArray(filter.number.in) && !filter.number.in.includes(issue.number)) return false;
-      if (filter.number.eq != null && issue.number !== Number(filter.number.eq)) return false;
-    }
-    if (filter.project?.id?.eq && issue.projectId !== filter.project.id.eq) return false;
-    return true;
-  }
-
-  function handleGraphql(query, variables = {}, headers = {}) {
-    if (currentFailMode === "http-500") {
-      return { status: 500, body: { error: "internal error" } };
-    }
-    if (currentFailMode === "graphql-error") {
-      return { status: 200, body: { errors: [{ message: "Linear rate limit exceeded" }] } };
-    }
-    if (currentFailMode === "network-leak") {
-      throw new Error(`request failed with authorization ${headers.authorization}`);
-    }
-
-    const analysis = analyzeGraphqlQuery(query);
-    if (analysis.maxFirst > maxPageSize) {
-      return {
-        status: 200,
-        body: { errors: [{ message: `Query page size ${analysis.maxFirst} exceeds limit ${maxPageSize}` }] },
-      };
-    }
-    if (analysis.complexity > maxComplexity) {
-      return {
-        status: 200,
-        body: { errors: [{ message: `Query complexity ${analysis.complexity} exceeds max ${maxComplexity}` }] },
-      };
-    }
-
-    queries.push({ query, variables, complexity: analysis.complexity });
-    if (typeof onQueryHook === "function") onQueryHook({ query, variables });
-
-    if (query.includes("mutation LinearSyncIssueUpdate")) {
-      if (mutFail.issueUpdate === "success-false") {
-        mutations.push({ op: "issueUpdate", id: variables.id, input: { ...(variables.input ?? {}) }, failed: true });
-        return { status: 200, body: { data: { issueUpdate: { success: false, issue: null } } } };
-      }
-      if (mutFail.issueUpdate === "error") {
-        return { status: 200, body: { errors: [{ message: "issueUpdate denied" }] } };
-      }
-      const issue = issuesById.get(variables.id) ?? issuesByKey.get(String(variables.id).toUpperCase());
-      if (!issue) return { status: 200, body: { errors: [{ message: "Issue not found" }] } };
-      const team = teamsById.get(issue.teamId);
-      const input = variables.input ?? {};
-      mutations.push({ op: "issueUpdate", id: issue.identifier, input: { ...input } });
-      if (input.stateId) {
-        const nextState = team.states.find((s) => s.id === input.stateId);
-        if (!nextState) return { status: 200, body: { errors: [{ message: "Unknown stateId" }] } };
-        issue.state = { id: nextState.id, name: nextState.name, type: nextState.type };
-        if (nextState.type === "started" && !issue.startedAt) issue.startedAt = NOW_ISO;
-        if (nextState.type === "completed") issue.completedAt = NOW_ISO;
-        if (nextState.type === "canceled") issue.canceledAt = NOW_ISO;
-      }
-      if (Object.hasOwn(input, "dueDate")) issue.dueDate = input.dueDate;
-      issue.updatedAt = NOW_ISO;
-      return { status: 200, body: { data: { issueUpdate: { success: true, issue: hydrateIssue(issue) } } } };
-    }
-
-    if (query.includes("mutation LinearSyncProjectUpdate(")) {
-      if (mutFail.projectUpdate === "success-false") {
-        mutations.push({ op: "projectUpdate", id: variables.id, input: { ...(variables.input ?? {}) }, failed: true });
-        return { status: 200, body: { data: { projectUpdate: { success: false, project: null } } } };
-      }
-      const proj = projectsById.get(variables.id);
-      if (!proj) return { status: 200, body: { errors: [{ message: "Project not found" }] } };
-      const input = variables.input ?? {};
-      mutations.push({ op: "projectUpdate", id: proj.id, input: { ...input } });
-      if (input.statusId) {
-        const nextStatus = statusesById.get(input.statusId);
-        if (!nextStatus) return { status: 200, body: { errors: [{ message: "Unknown statusId" }] } };
-        proj.status = { id: nextStatus.id, name: nextStatus.name, type: nextStatus.type };
-        proj.state = nextStatus.type;
-      }
-      if (Object.hasOwn(input, "startDate")) proj.startDate = input.startDate;
-      if (Object.hasOwn(input, "targetDate")) proj.targetDate = input.targetDate;
-      proj.updatedAt = NOW_ISO;
-      return { status: 200, body: { data: { projectUpdate: { success: true, project: hydrateProject(proj) } } } };
-    }
-
-    if (query.includes("mutation LinearSyncProjectUpdateCreate")) {
-      if (mutFail.projectUpdateCreate === "success-false") {
-        mutations.push({ op: "projectUpdateCreate", projectId: variables.input?.projectId, failed: true });
-        return { status: 200, body: { data: { projectUpdateCreate: { success: false, projectUpdate: null } } } };
-      }
-      const input = variables.input ?? {};
-      const proj = projectsById.get(input.projectId);
-      if (!proj) return { status: 200, body: { errors: [{ message: "Project not found" }] } };
-      const created = {
-        id: `upd-${seq++}`,
-        body: input.body,
-        health: input.health ?? "onTrack",
-        createdAt: currentNowIso,
-      };
-      proj.projectUpdates.unshift(created);
-      mutations.push({ op: "projectUpdateCreate", projectId: proj.id, body: created.body, health: created.health });
-      return { status: 200, body: { data: { projectUpdateCreate: { success: true, projectUpdate: created } } } };
-    }
-
-    if (query.includes("mutation LinearSyncCommentCreate")) {
-      if (mutFail.commentCreate === "success-false") {
-        mutations.push({ op: "commentCreate", issueId: variables.input?.issueId, failed: true });
-        return { status: 200, body: { data: { commentCreate: { success: false, comment: null } } } };
-      }
-      const input = variables.input ?? {};
-      const issue = issuesById.get(input.issueId);
-      if (!issue) return { status: 200, body: { errors: [{ message: "Issue not found" }] } };
-      const created = { id: `cmt-${seq++}`, body: input.body, createdAt: currentNowIso };
-      issue.comments.push(created);
-      mutations.push({ op: "commentCreate", issueKey: issue.identifier, body: created.body });
-      return { status: 200, body: { data: { commentCreate: { success: true, comment: created } } } };
-    }
-
-    if (query.includes("query LinearSyncIssueState")) {
-      const id = String(variables.id ?? "");
-      const found = issuesById.get(id) ?? issuesByKey.get(id.toUpperCase()) ?? null;
-      return {
-        status: 200,
-        body: {
-          data: {
-            issue: found ? { id: found.id, state: { ...found.state } } : null,
-          },
-        },
-      };
-    }
-
-    if (query.includes("query LinearSyncIssueComments")) {
-      const id = String(variables.id ?? "");
-      const found = issuesById.get(id) ?? issuesByKey.get(id.toUpperCase()) ?? null;
-      if (!found) return { status: 200, body: { data: { issue: null } } };
-      return {
-        status: 200,
-        body: {
-          data: {
-            issue: {
-              id: found.id,
-              comments: paginateSlice(found.comments.map((c) => ({ ...c })), maxPageSize, variables.after),
-            },
-          },
-        },
-      };
-    }
-
-    if (query.includes("query LinearSyncIssue(")) {
-      const id = String(variables.id ?? "");
-      const found = issuesById.get(id) ?? issuesByKey.get(id.toUpperCase()) ?? null;
-      return { status: 200, body: { data: { issue: found ? hydrateIssue(found) : null } } };
-    }
-
-    if (query.includes("query LinearSyncProjectUpdates")) {
-      const found = projectsById.get(variables.id) ?? null;
-      if (!found) return { status: 200, body: { data: { project: null } } };
-      return {
-        status: 200,
-        body: {
-          data: {
-            project: {
-              id: found.id,
-              projectUpdates: paginateSlice(found.projectUpdates.map((u) => ({ ...u })), maxPageSize, variables.after),
-            },
-          },
-        },
-      };
-    }
-
-    if (query.includes("query LinearSyncProjectIssues")) {
-      const list = [...issuesById.values()]
-        .filter((i) => i.projectId === variables.projectId)
-        .map((i) => ({
-          id: i.id,
-          identifier: i.identifier,
-          title: i.title,
-          url: i.url,
-          dueDate: i.dueDate,
-          estimate: i.estimate,
-          startedAt: i.startedAt,
-          completedAt: i.completedAt,
-          canceledAt: i.canceledAt,
-          updatedAt: i.updatedAt,
-          state: { ...i.state },
-        }));
-      return { status: 200, body: { data: { issues: paginateSlice(list, maxPageSize, variables.after) } } };
-    }
-
-    if (query.includes("query LinearSyncProject(")) {
-      const found = projectsById.get(variables.id) ?? null;
-      return { status: 200, body: { data: { project: found ? hydrateProject(found) : null } } };
-    }
-
-    if (query.includes("query LinearSyncReleaseIssues")) {
-      const list = [...issuesById.values()]
-        .filter((i) => matchesIssueFilter(i, variables.filter))
-        .map((i) => ({
-          id: i.id,
-          identifier: i.identifier,
-          title: i.title,
-          url: i.url,
-          project: i.projectId ? { id: i.projectId } : null,
-        }));
-      return { status: 200, body: { data: { issues: paginateSlice(list, maxPageSize, variables.after) } } };
-    }
-
-    if (query.includes("query LinearSyncProjectStatuses")) {
-      return { status: 200, body: { data: { projectStatuses: { nodes: statuses.map((s) => ({ ...s })) } } } };
-    }
-
-    if (query.includes("query LinearSyncTeamStates")) {
-      const matched = defaultTeams
-        .filter((t) => matchesTeamFilter([t], variables))
-        .map((t) => ({
-          id: t.id,
-          key: t.key,
-          name: t.name,
-          states: { nodes: t.states.map((s) => ({ ...s })) },
-        }));
-      return { status: 200, body: { data: { teams: { nodes: matched } } } };
-    }
-
-    if (query.includes("query LinearSyncTeamProjects")) {
-      const list = [...projectsById.values()]
-        .filter((p) => matchesTeamFilter(p.teams, variables))
-        .map(hydrateProject);
-      return { status: 200, body: { data: { projects: paginateSlice(list, maxPageSize, variables.after) } } };
-    }
-
-    if (query.includes("query LinearSyncTeamIssues")) {
-      const list = [...issuesById.values()]
-        .filter((i) => matchesTeamFilter([teamsById.get(i.teamId)], variables))
-        .map((i) => {
-          const team = teamsById.get(i.teamId);
-          return {
-            id: i.id,
-            identifier: i.identifier,
-            title: i.title,
-            url: i.url,
-            dueDate: i.dueDate,
-            estimate: i.estimate,
-            startedAt: i.startedAt,
-            completedAt: i.completedAt,
-            canceledAt: i.canceledAt,
-            updatedAt: i.updatedAt,
-            createdAt: i.createdAt,
-            state: { ...i.state },
-            team: { id: team.id, key: team.key },
-            project: i.projectId ? { id: i.projectId } : null,
-          };
-        });
-      return { status: 200, body: { data: { issues: paginateSlice(list, maxPageSize, variables.after) } } };
-    }
-
-    return { status: 400, body: { errors: [{ message: `Unhandled query: ${query.slice(0, 60)}` }] } };
-  }
-
-  const fetchImpl = async (_url, init) => {
-    if (currentFailMode === "hang") {
-      return new Promise((_resolve, reject) => {
-        if (init?.signal) {
-          init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true });
-        }
-      });
-    }
-    if (delayMs > 0) {
-      await new Promise((r) => setTimeout(r, delayMs));
-    }
-    const parsed = JSON.parse(init.body);
-    const res = handleGraphql(parsed.query, parsed.variables, init.headers ?? {});
-    return {
-      ok: res.status >= 200 && res.status < 300,
-      status: res.status,
-      json: async () => res.body,
-    };
-  };
-
-  async function startHttpServer(t) {
-    const openSockets = new Set();
-    const server = http.createServer((req, res) => {
-      if (currentFailMode === "hang") {
-        // Deliberately keep connection open without sending a response.
-        req.resume();
-        return;
-      }
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
-        const respond = () => {
-          try {
-            const parsed = JSON.parse(body || "{}");
-            const out = handleGraphql(parsed.query, parsed.variables, req.headers);
-            res.writeHead(out.status, { "content-type": "application/json" });
-            res.end(JSON.stringify(out.body));
-          } catch (err) {
-            res.writeHead(500, { "content-type": "application/json" });
-            res.end(JSON.stringify({ errors: [{ message: err.message }] }));
-          }
-        };
-        if (delayMs > 0) setTimeout(respond, delayMs);
-        else respond();
-      });
-    });
-    server.on("connection", (sock) => {
-      openSockets.add(sock);
-      sock.on("close", () => openSockets.delete(sock));
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(async () => {
-      for (const sock of openSockets) sock.destroy();
-      await new Promise((resolve) => server.close(resolve));
-    });
-    const { port } = server.address();
-    return `http://127.0.0.1:${port}/graphql`;
-  }
-
-  return {
-    fetchImpl,
-    startHttpServer,
-    mutations,
-    queries,
-    mutFail,
-    handleGraphql,
-    setNow: (iso) => { currentNowIso = iso; },
-    setFailMode: (mode) => { currentFailMode = mode; },
-    setOnQuery: (fn) => { onQueryHook = fn; },
-    setIssueState: (key, stateName) => {
-      const iss = issuesByKey.get(key.toUpperCase());
-      if (!iss) throw new Error(`unknown issue ${key}`);
-      const team = teamsById.get(iss.teamId);
-      const st = team.states.find((s) => s.name === stateName || s.type === stateName);
-      if (!st) throw new Error(`unknown state ${stateName}`);
-      iss.state = { id: st.id, name: st.name, type: st.type };
-      iss.updatedAt = currentNowIso;
-    },
-    getIssue: (key) => issuesByKey.get(key.toUpperCase()),
-    getProject: (id) => projectsById.get(id),
-  };
-}
-
-function assertCleanRussianUpdate(body, label = "update") {
-  assert.equal(/[—–]/.test(body), false, `${label} must not contain long dashes: ${body}`);
-  assert.doesNotMatch(body, /\bPR\s*#?\d+\b|#\d+\b/i, `${label} must not contain PR numbers: ${body}`);
-  assert.doesNotMatch(body, /\b(?=[a-f0-9]*\d)(?=[a-f0-9]*[a-f])[a-f0-9]{7,40}\b/, `${label} must not contain commit SHAs: ${body}`);
-  const hints = proseCheck(body, { kind: "update" });
-  assert.deepEqual(hints, [], `${label} failed prose-check: ${JSON.stringify(hints)}\n${body}`);
-}
-
-test("issueStarted moves Backlog issue to In Progress, activates Backlog and Paused projects, sets dates, and is idempotent", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    projects: [
-      { id: "proj-backlog", name: "Ускорение поиска", statusType: "backlog" },
-      { id: "proj-paused", name: "Новые уведомления", statusType: "paused" },
-    ],
-    issues: [
-      { identifier: "ACME-10", title: "Кэш подсказок поиска", projectId: "proj-backlog", stateType: "backlog", estimate: 3 },
-      { identifier: "ACME-11", title: "Повторная отправка пушей", projectId: "proj-paused", stateType: "unstarted", estimate: 2 },
-    ],
-  });
-
-  const first = await issueStarted("ACME-10", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(first.ok, true);
-  assert.equal(first.updated.issueState, "In Progress");
-  assert.equal(first.updated.issueDueDate, "2026-12-25");
-  assert.equal(first.updated.projectStatus, "In Progress");
-  assert.equal(first.updated.projectStartDate, "2026-12-23");
-  assert.equal(first.updated.projectTargetDate, "2026-12-25");
-  assert.equal(linear.getProject("proj-backlog").status.type, "started");
-
-  // Paused project also activates to In Progress when work starts.
-  const pausedRes = await issueStarted("ACME-11", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(pausedRes.ok, true);
-  assert.equal(linear.getProject("proj-paused").status.type, "started");
-
-  // Idempotent second call.
-  const mutCount = linear.mutations.length;
-  const second = await issueStarted("ACME-10", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(second.ok, true);
-  assert.equal(second.skipped, true);
-  assert.equal(linear.mutations.length, mutCount);
-});
-
-test("issueInReview picks only started states matching Review/Ревью/Проверка and never non-started states", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    teams: [
-      {
-        id: "t-ru",
-        key: "RU",
-        name: "Russian Team",
-        states: [
-          { id: "ru-todo", name: "Проверка", type: "unstarted", position: 1 }, // wrong type!
-          { id: "ru-prog", name: "В работе", type: "started", position: 2 },
-          { id: "ru-rev", name: "На проверке", type: "started", position: 3 }, // right type + name!
-          { id: "ru-done", name: "Готово", type: "completed", position: 4 },
-        ],
-      },
-      {
-        id: "t-wrong",
-        key: "WRONG",
-        name: "Wrong Type Review Team",
-        states: [
-          { id: "w-rev-backlog", name: "Review", type: "backlog", position: 1 },
-          { id: "w-rev-unstarted", name: "Ревью", type: "unstarted", position: 2 },
-          { id: "w-prog", name: "In Progress", type: "started", position: 3 },
-          { id: "w-rev-done", name: "Review Done", type: "completed", position: 4 },
-        ],
-      },
-    ],
-    issues: [
-      { identifier: "RU-1", teamKey: "RU", stateName: "В работе" },
-      { identifier: "RU-2", teamKey: "RU", stateName: "Готово" },
-      { identifier: "WRONG-1", teamKey: "WRONG", stateName: "In Progress" },
-    ],
-  });
-
-  // Picks started "На проверке", skipping unstarted "Проверка".
-  const resRu = await issueInReview("RU-1", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir });
-  assert.equal(resRu.ok, true);
-  assert.equal(linear.getIssue("RU-1").state.id, "ru-rev");
-
-  // Team with Review/Ревью only in backlog/unstarted/completed -> must NOT move issue!
-  const resWrong = await issueInReview("WRONG-1", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir });
-  assert.equal(resWrong.ok, true);
-  assert.equal(resWrong.skipped, true);
-  assert.equal(resWrong.reason, "no-review-state");
-  assert.equal(linear.getIssue("WRONG-1").state.id, "w-prog");
-
-  // Closed issue is not reopened.
-  const resClosed = await issueInReview("RU-2", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir });
-  assert.equal(resClosed.skipped, true);
-  assert.equal(linear.getIssue("RU-2").state.id, "ru-done");
-
-  // Direct unit check on pickIssueState.
-  assert.equal(
-    pickIssueState([{ id: "1", name: "Review", type: "unstarted" }, { id: "2", name: "In Progress", type: "started" }], "in_review"),
-    null,
-  );
-  assert.equal(
-    pickIssueState([{ id: "1", name: "Code Review", type: "started" }], "in_review")?.id,
-    "1",
-  );
-});
-
-test("issueMerged paginates >100 project issues before concluding allClosed (101st Todo prevents completion)", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const issues = [];
-  for (let i = 1; i <= 99; i += 1) {
-    issues.push({ identifier: `ACME-${i}`, title: `Закрытая задача ${i}`, projectId: "p-big", stateName: "Done" });
-  }
-  issues.push({ identifier: "ACME-100", title: "Сотая задача вливается", projectId: "p-big", stateName: "In Review" });
-  issues.push({ identifier: "ACME-101", title: "Сто первая открытая задача", projectId: "p-big", stateName: "Todo" });
-
-  const linear = createFakeLinear({
-    projects: [{ id: "p-big", name: "Большой проект", statusType: "started", startDate: "2026-12-01", targetDate: "2026-12-30" }],
-    issues,
-  });
-
-  // Merging ACME-100 must inspect page 3 (finding ACME-101 still Todo) and NOT complete project!
-  const res100 = await issueMerged("ACME-100", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(res100.ok, true);
-  assert.equal(linear.getIssue("ACME-100").state.name, "Done");
-  assert.equal(linear.getProject("p-big").status.type, "started", "project must stay started while 101st issue is open");
-  assert.equal(linear.getProject("p-big").projectUpdates.length, 1);
-  assertCleanRussianUpdate(linear.getProject("p-big").projectUpdates[0].body, "ACME-100 update");
-
-  // Confirm pagination actually made 3 pages of LinearSyncProjectIssues (50 + 50 + 1).
-  const projIssuePages = linear.queries.filter((q) => q.query.includes("query LinearSyncProjectIssues"));
-  assert.equal(projIssuePages.length, 3);
-
-  // Now merge the 101st issue -> all 101 issues closed -> project completes!
-  const res101 = await issueMerged("ACME-101", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(res101.ok, true);
-  assert.equal(res101.updated.projectCompleted, true);
-  assert.equal(linear.getProject("p-big").status.type, "completed");
-  assert.match(linear.getProject("p-big").projectUpdates[0].body, /^\*\*Проект завершён:/);
-  assertCleanRussianUpdate(linear.getProject("p-big").projectUpdates[0].body, "p-big completion");
-});
-
-test("concurrent issueMerged from auto-merge and deploy posts exactly one update via O_EXCL journal, and retries after failure", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    projects: [{ id: "p-race", name: "Оплата картой", statusType: "started", startDate: "2026-12-20", targetDate: "2026-12-30" }],
-    issues: [
-      { identifier: "ACME-30", title: "Быстрый возврат платежа", projectId: "p-race", stateName: "In Review" },
-      { identifier: "ACME-31", title: "Квитанция на почту", projectId: "p-race", stateName: "Todo" },
-    ],
-    delayMs: 30,
-  });
-
-  // Two concurrent callers racing (simulating auto-merge and deploy firing at the same time).
-  const [r1, r2] = await Promise.all([
-    issueMerged("ACME-30", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS }),
-    issueMerged("ACME-30", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS }),
-  ]);
-  assert.equal(r1.ok, true);
-  assert.equal(r2.ok, true);
-  assert.equal(linear.getProject("p-race").projectUpdates.length, 1, "concurrent merge paths must post at most one update");
-  const keyFile = path.join(journalDir, journalKeyProjectIssueUpdate("p-race", "ACME-30"));
-  assert.equal(fs.existsSync(keyFile), true);
-
-  // If create fails (success: false), the O_EXCL file is deleted so a subsequent retry posts cleanly.
-  const linearRetry = createFakeLinear({
-    projects: [{ id: "p-retry", name: "Поиск заказов", statusType: "started", startDate: "2026-12-20", targetDate: "2026-12-30" }],
-    issues: [
-      { identifier: "ACME-32", title: "Фильтр по дате", projectId: "p-retry", stateName: "In Review" },
-      { identifier: "ACME-33", title: "Экспорт списка", projectId: "p-retry", stateName: "Todo" },
-    ],
-    mutationFail: { projectUpdateCreate: "success-false" },
-  });
-  const journalDir2 = makeJournalDir(t);
-  const failRes = await issueMerged("ACME-32", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linearRetry.fetchImpl,
-    journalDir: journalDir2,
-    nowMs: NOW_MS,
-    warn: () => {},
-  });
-  assert.equal(failRes.ok, false);
-  const retryKeyFile = path.join(journalDir2, journalKeyProjectIssueUpdate("p-retry", "ACME-32"));
-  assert.equal(fs.existsSync(retryKeyFile), false, "failed create must unlink O_EXCL journal file");
-
-  // Retry succeeds once Linear recovers.
-  linearRetry.mutFail.projectUpdateCreate = null;
-  const okRes = await issueMerged("ACME-32", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linearRetry.fetchImpl,
-    journalDir: journalDir2,
-    nowMs: NOW_MS,
-  });
-  assert.equal(okRes.ok, true);
-  assert.equal(linearRetry.getProject("p-retry").projectUpdates.length, 1);
-  assert.equal(fs.existsSync(retryKeyFile), true);
-});
-
-test("mutation success:false does not mutate in-memory state or falsely complete project", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    projects: [{ id: "p-sf", name: "Личный кабинет", statusType: "started", startDate: "2026-12-20", targetDate: "2026-12-30" }],
-    issues: [{ identifier: "ACME-40", title: "Единственная задача", projectId: "p-sf", stateName: "In Review" }],
-    mutationFail: { issueUpdate: "success-false" },
-  });
-
-  const mergedRes = await issueMerged("ACME-40", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-    warn: () => {},
-  });
-  assert.equal(mergedRes.ok, false);
-  assert.match(mergedRes.warning, /success=false/);
-  assert.equal(linear.getIssue("ACME-40").state.name, "In Review");
-  assert.equal(linear.getProject("p-sf").status.type, "started", "must not complete project when issueUpdate returned success:false");
-  assert.equal(linear.getProject("p-sf").projectUpdates.length, 0);
-
-  // Also test reconcile when issueUpdate returns success:false on a merged PR -> must NOT complete project!
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-sf-rec-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const recRes = await reconcile({
-    root,
-    repo: "acme/app",
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-    warn: () => {},
-    ghJson: () => [
-      { number: 99, title: "ACME-40: Единственная задача", head: { ref: "sasha/ACME-40-only" }, merged_at: "2026-12-23T11:00:00Z", updated_at: "2026-12-23T11:00:00Z" },
-    ],
-  });
-  assert.equal(recRes.ok, false);
-  assert.equal(recRes.counts.done, 0);
-  assert.equal(recRes.counts.completed, 0);
-  assert.equal(linear.getProject("p-sf").status.type, "started");
-});
-
-test("projectCompleted never transitions Canceled to Completed and skips open issues unless explicit owner CLI call", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    projects: [
-      { id: "p-canceled", name: "Отменённый проект", statusType: "canceled" },
-      { id: "p-open", name: "Проект с открытой задачей", statusType: "started", startDate: "2026-12-20" },
-    ],
-    issues: [
-      { identifier: "ACME-45", title: "Закрытая задача", projectId: "p-canceled", stateName: "Done" },
-      { identifier: "ACME-46", title: "Открытая задача", projectId: "p-open", stateName: "Todo" },
-    ],
-  });
-
-  // Never completes Canceled project (neither programmatic nor manual).
-  const cancelAuto = await projectCompleted("p-canceled", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(cancelAuto.ok, true);
-  assert.equal(cancelAuto.skipped, true);
-  assert.equal(cancelAuto.reason, "project-canceled");
-  assert.equal(linear.getProject("p-canceled").status.type, "canceled");
-  assert.equal(linear.getProject("p-canceled").projectUpdates.length, 0);
-
-  const cancelManual = await projectCompleted("p-canceled", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS, manual: true });
-  assert.equal(cancelManual.skipped, true);
-  assert.equal(cancelManual.reason, "project-canceled");
-  assert.equal(linear.getProject("p-canceled").status.type, "canceled");
-
-  // Programmatic projectCompleted skips when open Todo issues remain.
-  const openAuto = await projectCompleted("p-open", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(openAuto.ok, true);
-  assert.equal(openAuto.skipped, true);
-  assert.equal(openAuto.reason, "open-issues-remain");
-  assert.equal(linear.getProject("p-open").status.type, "started");
-
-  // Explicit owner CLI command can close a non-canceled project manually, and still refuses Canceled.
-  const apiUrl = await linear.startHttpServer(t);
-  const cliOpen = await new Promise((resolve) => {
-    const child = spawn(process.execPath, [cliScript, "project-completed", "--project", "p-open", "--journal-dir", journalDir], {
-      env: { ...process.env, LINEAR_API_KEY: FAKE_KEY, MONO_LINEAR_API_URL: apiUrl },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    child.stdout.on("data", (d) => { out += d; });
-    child.once("exit", (code) => resolve({ code, out }));
-  });
-  assert.equal(cliOpen.code, 0);
-  assert.equal(linear.getProject("p-open").status.type, "completed");
-
-  const cliCanceled = await new Promise((resolve) => {
-    const child = spawn(process.execPath, [cliScript, "project-completed", "--project", "p-canceled", "--journal-dir", journalDir], {
-      env: { ...process.env, LINEAR_API_KEY: FAKE_KEY, MONO_LINEAR_API_URL: apiUrl },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    child.stdout.on("data", (d) => { out += d; });
-    child.once("exit", (code) => resolve({ code, out }));
-  });
-  assert.equal(cliCanceled.code, 0);
-  assert.equal(linear.getProject("p-canceled").status.type, "canceled");
-});
-
-test("issueMerged cross-machine dedup paginates projectUpdates beyond page 1 and supports Тематический проект", async (t) => {
-  const journalDir = makeJournalDir(t);
-  // Put the existing ACME-35 update on page 2 (index 55 of 56 updates).
-  const oldUpdates = [];
-  for (let i = 0; i < 55; i += 1) {
-    oldUpdates.push({ id: `u-${i}`, body: `**Апдейт ${i}**\n\nДругое изменение.\n\n[ACME-${200 + i}](https://linear.app/acme/issue/ACME-${200 + i})`, createdAt: "2026-12-22T10:00:00.000Z" });
-  }
-  oldUpdates.push({ id: "u-55", body: "**Старая запись**\n\nУже опубликовано на другой машине.\n\n[ACME-35](https://linear.app/acme/issue/ACME-35)", createdAt: "2026-12-21T10:00:00.000Z" });
-
-  const linear = createFakeLinear({
-    projects: [{ id: "p-theme", name: "Скорость интерфейса", statusType: "started", projectUpdates: oldUpdates }],
-    issues: [
-      {
-        identifier: "ACME-35",
-        title: "Быстрее открывается меню",
-        description: "Тематический проект: Скорость интерфейса",
-        projectId: null,
-        stateName: "In Review",
-      },
-      {
-        identifier: "ACME-36",
-        title: "Кэш аватаров",
-        description: "Тематический проект: Скорость интерфейса",
-        projectId: null,
-        stateName: "In Review",
-      },
-    ],
-  });
-
-  // Empty local journal (simulating second machine): must paginate to page 2 and skip duplicate!
-  const dupRes = await issueMerged("ACME-35", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(dupRes.ok, true);
-  assert.equal(linear.getProject("p-theme").projectUpdates.length, 56, "must find existing update on page 2");
-
-  // New issue-only task posts to theme project without changing project status.
-  const newRes = await issueMerged("ACME-36", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(newRes.ok, true);
-  assert.equal(linear.getProject("p-theme").projectUpdates.length, 57);
-  assert.equal(linear.getProject("p-theme").status.type, "started");
-});
-
-test("issueCanceled paginates comments across pages, moves issue to Canceled, skips Done, and dedups", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const page2Comments = [];
-  for (let i = 0; i < 52; i += 1) {
-    page2Comments.push({ id: `c-${i}`, body: `Комментарий ${i}`, createdAt: "2026-12-21T10:00:00.000Z" });
-  }
-  page2Comments.push({ id: "c-cancel", body: `Задача снята (22.12.2026): Дубль.\n${CANCEL_COMMENT_MARKER}`, createdAt: "2026-12-22T10:00:00.000Z" });
-
-  const linear = createFakeLinear({
-    issues: [
-      { identifier: "ACME-41", stateName: "In Progress" },
-      { identifier: "ACME-42", stateName: "Done" },
-      { identifier: "ACME-43", stateName: "Canceled", comments: page2Comments },
-    ],
-  });
-
-  const res = await issueCanceled("ACME-41", "Задача устарела — решили иначе", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(res.ok, true);
-  assert.equal(linear.getIssue("ACME-41").state.type, "canceled");
-  assert.equal(linear.getIssue("ACME-41").comments.length, 1);
-  assert.match(linear.getIssue("ACME-41").comments[0].body, /23\.12\.2026/);
-  assert.equal(/[—–]/.test(linear.getIssue("ACME-41").comments[0].body), false);
-
-  // Page 2 cancel marker detected on second machine with empty local journal.
-  const resPage2 = await issueCanceled("ACME-43", "Другая формулировка", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(resPage2.ok, true);
-  assert.equal(linear.getIssue("ACME-43").comments.length, 53);
-
-  // Done issue untouched.
-  const doneRes = await issueCanceled("ACME-42", "Не трогать", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(doneRes.skipped, true);
-  assert.equal(linear.getIssue("ACME-42").state.name, "Done");
-});
-
-test("releaseUpdate batch-reads issues in one query, shares project picker between publish and deploy, and skips --no-push", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-rel-"));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const root = path.join(scratch, "root");
-  const repo = path.join(scratch, "repo");
-  fs.mkdirSync(root, { recursive: true });
-  fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
-  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@t.local", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@t.local" };
-  execFileSync("git", ["init", "-b", "main"], { cwd: repo, env: gitEnv });
-  execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/product.git"], { cwd: repo, env: gitEnv });
-  atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), { schemaVersion: 1, projectName: "Acme", linearTeam: "Acme Product" });
-  fs.writeFileSync(path.join(repo, "CHANGELOG.md"), [
-    "# Changelog",
-    "",
-    "## [2.1.0] - 2026-12-23",
-    "",
-    "- Ускорили поиск (ACME-80).",
-    "- Исправили оплату (ACME-81).",
-    "- Обновили профиль (ACME-82).",
-    "",
-  ].join("\n"));
-  execFileSync("git", ["add", "."], { cwd: repo, env: gitEnv });
-  execFileSync("git", ["commit", "-m", "Release v2.1.0"], { cwd: repo, env: gitEnv });
-  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8", env: gitEnv }).trim();
-
-  assert.deepEqual(collectReleaseIssues(repo, sha, "v2.1.0", gitEnv), ["ACME-80", "ACME-81", "ACME-82"]);
-
-  const linear = createFakeLinear({
-    projects: [
-      { id: "p-rel", name: "Выпуски Acme", statusType: "started", startDate: "2026-12-01", targetDate: "2026-12-31" },
-      { id: "p-other", name: "Другой проект", statusType: "started", startDate: "2026-12-01", targetDate: "2026-12-31" },
-    ],
-    issues: [
-      { identifier: "ACME-80", projectId: "p-rel", stateName: "Done" },
-      { identifier: "ACME-81", projectId: "p-rel", stateName: "Done" },
-      { identifier: "ACME-82", projectId: "p-other", stateName: "Done" },
-    ],
-  });
-
-  // publish --no-push (pushed: false) must NOT post a release update!
-  const noPushRes = await syncPackReleaseToLinear({
-    root,
-    repo,
-    tag: "v2.1.0",
-    commit: sha,
-    pushed: false,
-    env: { ...gitEnv, LINEAR_API_KEY: FAKE_KEY },
-    releaseUpdateFn: (opts) => releaseUpdate({ ...opts, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS }),
-  });
-  assert.equal(noPushRes.skipped, true);
-  assert.equal(noPushRes.reason, "not-pushed");
-  assert.equal(linear.getProject("p-rel").projectUpdates.length, 0);
-
-  // Real publish posts one release update using ONE batched query (zero per-issue LinearSyncIssue calls).
-  const pubRes = await syncPackReleaseToLinear({
-    root,
-    repo,
-    tag: "v2.1.0",
-    commit: sha,
-    pushed: true,
-    env: { ...gitEnv, LINEAR_API_KEY: FAKE_KEY },
-    releaseUpdateFn: (opts) => releaseUpdate({ ...opts, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS }),
-  });
-  assert.equal(pubRes.ok, true);
-  assert.equal(pubRes.projectId, "p-rel");
-  assert.equal(linear.queries.filter((q) => q.query.includes("query LinearSyncReleaseIssues")).length, 1);
-  assert.equal(linear.queries.filter((q) => q.query.includes("query LinearSyncIssue(")).length, 0, "release must batch-read issues, not query one-by-one");
-  assert.equal(linear.getProject("p-rel").projectUpdates.length, 1);
-
-  // Deploy closeout calling releaseUpdate for the same version resolves the same project and dedups via O_EXCL journal.
-  const deployRes = await releaseUpdate({
-    version: "2.1.0",
-    issues: ["ACME-80", "ACME-81", "ACME-82"],
-    root,
-    configPath: path.join(repo, ".agents/mono-workflow.config.json"),
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(deployRes.skipped, true);
-  assert.equal(linear.getProject("p-rel").projectUpdates.length, 1);
-
-  // Shared resolver picks the same project directly.
-  const resolvedId = await resolveReleaseTargetProject(
-    { request: async (q, v) => linear.handleGraphql(q, v).body.data },
-    { configPath: path.join(repo, ".agents/mono-workflow.config.json") },
-    [{ project: { id: "p-rel" } }, { project: { id: "p-rel" } }, { project: { id: "p-other" } }],
-  );
-  assert.equal(resolvedId, "p-rel");
-});
-
-test("reconcile obeys 10,000 complexity limit, skips Backlog/Paused/Canceled/empty projects, honors lock, and fixes all 5 drift categories", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-reconcile-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
-  // Sanity-check that our fake Linear really rejects an oversized nested query (> 10,000 complexity).
-  const dummyLinear = createFakeLinear();
-  const oversized = dummyLinear.handleGraphql(`
-    query TooBig {
-      projects(first: 100) {
-        nodes { id issues(first: 100) { nodes { id title state { id } } } }
-      }
-    }
-  `, {});
-  assert.ok(oversized.body.errors?.length > 0, "fake Linear must reject >50 page size / >10,000 complexity");
-
-  const linear = createFakeLinear({
-    projects: [
-      { id: "p-done", name: "Экспорт отчётов", statusType: "started", startDate: "2026-12-10", targetDate: "2026-12-24" },
-      { id: "p-backlog-closed", name: "Бэклог с закрытой задачей", statusType: "backlog" },
-      { id: "p-paused-closed", name: "Пауза с закрытой задачей", statusType: "paused" },
-      { id: "p-canceled-closed", name: "Отменённый с закрытой задачей", statusType: "canceled" },
-      { id: "p-empty", name: "Пустой проект", statusType: "started", startDate: "2026-12-10", targetDate: null },
-      { id: "p-nodate", name: "Платежи по счёту", statusType: "started", startDate: "2026-12-15", targetDate: null },
-      {
-        id: "p-quiet",
-        name: "Умный поиск",
-        statusType: "started",
-        startDate: "2026-12-10",
-        targetDate: "2026-12-30",
-        projectUpdates: [{ id: "u-old", body: "**Старт проекта**\n\nНачали работы.", createdAt: "2026-12-20T10:00:00.000Z" }],
-      },
-    ],
-    issues: [
-      // 1. Merged PR not Done -> Done -> closes p-done
-      { identifier: "ACME-50", title: "Выгрузка в CSV", projectId: "p-done", stateName: "In Review", updatedAt: "2026-12-23T10:00:00.000Z" },
-      // 2. Stale In Progress >24h -> 1 comment, keep status
-      { identifier: "ACME-51", title: "Синхронизация календаря", projectId: "p-quiet", stateName: "In Progress", startedAt: "2026-12-21T08:00:00.000Z", updatedAt: "2026-12-21T08:00:00.000Z" },
-      // 3. Closed issues inside Backlog / Paused / Canceled projects -> must NOT complete those projects!
-      { identifier: "ACME-52", title: "Задача в бэклоге", projectId: "p-backlog-closed", stateName: "Done" },
-      { identifier: "ACME-53", title: "Задача на паузе", projectId: "p-paused-closed", stateName: "Done" },
-      { identifier: "ACME-54", title: "Задача в отменённом", projectId: "p-canceled-closed", stateName: "Done" },
-      // 4. Project without targetDate gets date from due dates
-      { identifier: "ACME-55", title: "Форма реквизитов", projectId: "p-nodate", stateName: "Todo", dueDate: "2026-12-29" },
-      // 5. Moved issue on p-quiet with no update >24h
-      { identifier: "ACME-56", title: "Подсказки запросов", projectId: "p-quiet", stateName: "Done", completedAt: "2026-12-22T09:00:00.000Z", updatedAt: "2026-12-22T09:00:00.000Z" },
-    ],
-  });
-
-  // Live lock skips reconcile immediately.
-  atomicJson(reconcileLockFile(root), {
-    pid: process.pid,
-    procStart: processStart(process.pid),
-    procStartEpoch: processStartEpoch(process.pid),
-    startedAt: NOW_ISO,
-  });
-  assert.equal(isReconcileLockHeld(root, { nowMs: NOW_MS }), true);
-  const lockedRes = await reconcile({
-    root,
-    repo: "acme/app",
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-    ghJson: () => [],
-  });
-  assert.equal(lockedRes.skipped, true);
-  assert.equal(lockedRes.reason, "lock-held");
-  fs.unlinkSync(reconcileLockFile(root));
-
-  const res = await reconcile({
-    root,
-    repo: "acme/app",
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-    ghJson: () => [
-      { number: 42, title: "ACME-50: Выгрузка в CSV", head: { ref: "sasha/ACME-50-csv" }, merged_at: "2026-12-23T11:00:00Z", updated_at: "2026-12-23T11:00:00Z" },
-    ],
-  });
-
-  assert.equal(res.ok, true);
-  assert.equal(res.counts.done, 1);
-  assert.equal(res.counts.stale, 1);
-  assert.equal(res.counts.completed, 1);
-  assert.equal(res.counts.dates, 1);
-  assert.equal(res.counts.updates, 1);
-
-  // Every query obeyed the 10,000 complexity limit.
-  assert.ok(linear.queries.every((q) => q.complexity <= MAX_LINEAR_COMPLEXITY));
-  // Lock was cleaned up.
-  assert.equal(fs.existsSync(reconcileLockFile(root)), false);
-
-  // Backlog, Paused, Canceled projects were NOT completed!
-  assert.equal(linear.getProject("p-done").status.type, "completed");
-  assert.equal(linear.getProject("p-backlog-closed").status.type, "backlog");
-  assert.equal(linear.getProject("p-paused-closed").status.type, "paused");
-  assert.equal(linear.getProject("p-canceled-closed").status.type, "canceled");
-
-  // Empty project did NOT get a targetDate!
-  assert.equal(linear.getProject("p-empty").targetDate, null);
-  assert.equal(linear.getProject("p-nodate").targetDate, "2026-12-29");
-  assert.equal(computeProjectTargetDate({ startDate: "2026-12-10" }, { issues: [] }), null);
-
-  // Stale issue kept status and got 1 comment.
-  assert.equal(linear.getIssue("ACME-51").state.name, "In Progress");
-  assert.equal(linear.getIssue("ACME-51").comments.length, 1);
-  assert.match(linear.getIssue("ACME-51").comments[0].body, new RegExp(STALE_COMMENT_MARKER));
-
-  // Idempotent on immediate second run (even with a fresh empty local journal -> cross-machine check!).
-  const journalDir2 = makeJournalDir(t);
-  const second = await reconcile({
-    root,
-    repo: "acme/app",
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir: journalDir2,
-    nowMs: NOW_MS + 60_000,
-    ghJson: () => [
-      { number: 42, title: "ACME-50: Выгрузка в CSV", head: { ref: "sasha/ACME-50-csv" }, merged_at: "2026-12-23T11:00:00Z", updated_at: "2026-12-23T11:00:00Z" },
-    ],
-  });
-  assert.equal(second.ok, true);
-  assert.deepEqual(second.counts, { done: 0, stale: 0, updates: 0, dates: 0, completed: 0 });
-});
-
-test("failed reconcile does not advance lastRunAt and enforces 1-hour retry backoff plus awake-time sleep exclusion", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-rec-backoff-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
-  const broken = createFakeLinear({ failMode: "http-500" });
-  const failRes = await reconcile({
-    root,
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: broken.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-    warn: () => {},
-  });
-  assert.equal(failRes.ok, false);
-
-  const stateAfterFail = readReconcileState(root);
-  assert.equal(stateAfterFail.lastRunAt, null, "failed reconcile must NOT write lastRunAt");
-  assert.equal(stateAfterFail.lastFailedAt, NOW_ISO);
-
-  // Retry suppressed for < 1 hour (no spam!).
-  assert.equal(isReconcileDue(stateAfterFail, NOW_MS + 5 * 60_000, 86_400, () => []), false);
-  assert.equal(isReconcileDue(stateAfterFail, NOW_MS + 59 * 60_000, 86_400, () => []), false);
-  // Retry allowed after >= 1 hour.
-  assert.equal(isReconcileDue(stateAfterFail, NOW_MS + 60 * 60_000, 86_400, () => []), true);
-
-  // Awake-time cadence excludes Mac sleep.
-  const okState = { lastRunAt: "2026-12-22T12:00:00.000Z", lastFailedAt: null };
-  const sleepEvents = [
-    { type: "Sleep", at: Date.parse("2026-12-22T22:00:00.000Z") },
-    { type: "Wake", at: Date.parse("2026-12-23T08:00:00.000Z") },
-  ];
-  assert.equal(isReconcileDue(okState, Date.parse("2026-12-23T12:00:00.000Z"), 86_400, () => sleepEvents), false);
-  assert.equal(isReconcileDue(okState, Date.parse("2026-12-23T22:00:00.000Z"), 86_400, () => sleepEvents), true);
-});
-
-test("hung Linear never blocks callers (detached background) and synchronous calls honor timeout and never leak LINEAR_API_KEY", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-hung-"));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const root = path.join(scratch, "root");
+function makeWatcherRoot(t, prefix = "ls-watch-") {
+  const root = makeVerifyDir(t, prefix);
   fs.mkdirSync(path.join(root, "logs"), { recursive: true });
+  fs.mkdirSync(path.join(root, "reports", "linear-outbox"), { recursive: true });
+  atomicJson(path.join(root, "control.json"), { state: "active" });
+  atomicJson(path.join(root, "workers.json"), {});
+  return root;
+}
 
-  const hung = createFakeLinear({ failMode: "hang" });
-  const hungUrl = await hung.startHttpServer(t);
-  const env = {
-    ...process.env,
-    LINEAR_API_KEY: FAKE_KEY,
-    MONO_LINEAR_API_URL: hungUrl,
-    MONO_LINEAR_SYNC_DIR: journalDir,
-    MONO_LINEAR_SYNC_TIMEOUT_MS: "400",
-    MONO_LINEAR_SYNC_BUDGET_MS: "800",
+function envWithoutLinearKey(extra = {}) {
+  const env = { ...verificationEnvironment(process.env), ...extra };
+  delete env.LINEAR_API_KEY;
+  delete env.MONO_ORCHESTRATOR_ROOT;
+  delete env.MONO_LINEAR_SYNC_DIR;
+  return env;
+}
+
+function pmsetStamp(ms) {
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} +0000`;
+}
+
+function writeMutableClockPreload(dir, initialMs) {
+  const clockStateFile = path.join(dir, "clock-ms.txt");
+  const clockPreloadFile = path.join(dir, "clock-preload.mjs");
+  fs.writeFileSync(clockStateFile, String(initialMs));
+  fs.writeFileSync(
+    clockPreloadFile,
+    [
+      'import fs from "node:fs";',
+      `const statePath = ${JSON.stringify(clockStateFile)};`,
+      "Date.now = () => {",
+      '  try { const n = Number(fs.readFileSync(statePath, "utf8").trim()); if (Number.isFinite(n)) return n; } catch {}',
+      `  return ${initialMs};`,
+      "};",
+    ].join("\n") + "\n",
+  );
+  return {
+    preloadUrl: pathToFileURL(clockPreloadFile).href,
+    setNow: (ms) => fs.writeFileSync(clockStateFile, String(ms)),
   };
+}
 
-  // Detached background triggers return immediately without waiting for hung Linear!
-  const startedAt = Date.now();
-  const s1 = triggerIssueStarted({ issueKey: "ACME-91", root, env });
-  const s2 = triggerIssueInReview({ issueKey: "ACME-91", root, env });
-  const s3 = triggerIssueMerged({ issueKey: "ACME-91", root, env });
-  const elapsedMs = Date.now() - startedAt;
-  assert.equal(s1.spawned, true);
-  assert.equal(s2.spawned, true);
-  assert.equal(s3.spawned, true);
-  assert.ok(elapsedMs < 2000, `background triggers must return immediately, took ${elapsedMs}ms`);
-  t.after(() => {
-    for (const pid of [s1.pid, s2.pid, s3.pid]) {
-      if (pid) try { process.kill(pid, "SIGTERM"); } catch {}
-    }
-  });
+async function waitFor(predicate, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
 
-  // autoMergePr completes immediately even against hung Linear (no network wait in main process)!
-  const mergeStart = Date.now();
-  const prevUrl = process.env.MONO_LINEAR_API_URL;
-  const prevKey = process.env.LINEAR_API_KEY;
-  const prevDir = process.env.MONO_LINEAR_SYNC_DIR;
-  const prevTimeout = process.env.MONO_LINEAR_SYNC_TIMEOUT_MS;
-  process.env.MONO_LINEAR_API_URL = hungUrl;
-  process.env.LINEAR_API_KEY = FAKE_KEY;
-  process.env.MONO_LINEAR_SYNC_DIR = journalDir;
-  process.env.MONO_LINEAR_SYNC_TIMEOUT_MS = "400";
-  t.after(() => {
-    if (prevUrl === undefined) delete process.env.MONO_LINEAR_API_URL; else process.env.MONO_LINEAR_API_URL = prevUrl;
-    if (prevKey === undefined) delete process.env.LINEAR_API_KEY; else process.env.LINEAR_API_KEY = prevKey;
-    if (prevDir === undefined) delete process.env.MONO_LINEAR_SYNC_DIR; else process.env.MONO_LINEAR_SYNC_DIR = prevDir;
-    if (prevTimeout === undefined) delete process.env.MONO_LINEAR_SYNC_TIMEOUT_MS; else process.env.MONO_LINEAR_SYNC_TIMEOUT_MS = prevTimeout;
-  });
+// ---- 1. Architecture, zero network/API-key, cleaned speed-report exports ------------------
 
-  const head = "a".repeat(40);
-  const mergeRes = await autoMergePr(
-    {
-      repo: "acme/app",
-      pr: 7,
-      head,
-      issue: "ACME-91",
-      root,
-      judgment: { head },
-    },
-    {
-      readShipSnapshot: async () => ({
-        state: "OPEN",
-        isDraft: false,
-        viewer: "owner",
-        head,
-        headRefName: "sasha/ACME-91-hung",
-        title: "ACME-91: Hung test",
-        mergeable: "MERGEABLE",
-        mergeStateStatus: "CLEAN",
-        reviews: [{ id: 1, state: "APPROVED", commit_id: head, submitted_at: NOW_ISO, user: { login: "owner" } }],
-        threads: [],
-        botComments: [],
-        checks: [{ __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", head }],
-      }),
-      gh: () => "",
-      ghJson: () => ({ merge_commit_sha: "b".repeat(40) }),
-    },
-  );
-  const mergeElapsed = Date.now() - mergeStart;
-  assert.equal(mergeRes.merged, true);
-  assert.ok(mergeElapsed < 2000, `autoMergePr must not wait on hung Linear, took ${mergeElapsed}ms`);
+test("linear-sync.mjs is compact (<=400 lines), uses immutable per-file outbox, zero network/key/global fallback, and speed-report cleaned", () => {
+  const src = fs.readFileSync(linearSyncScript, "utf8");
+  const lineCount = src.split("\n").length;
+  assert.ok(lineCount <= 400, `expected linear-sync.mjs <= 400 lines, got ${lineCount}`);
+  assert.doesNotMatch(src, /api\.linear\.app/);
+  assert.doesNotMatch(src, /\bLINEAR_API_KEY\b/);
+  assert.doesNotMatch(src, /\blinearGraphql\b/);
+  assert.doesNotMatch(src, /\bfetch\s*\(/);
+  assert.doesNotMatch(src, /\bspawn\s*\(/);
+  assert.doesNotMatch(src, /node:http/);
+  assert.doesNotMatch(src, /\.mono-agent-workflow/);
+  assert.doesNotMatch(src, /replaceIfPending/);
 
-  // Synchronous call times out cleanly within timeoutMs and never leaks LINEAR_API_KEY.
-  const warnings = [];
-  const syncStart = Date.now();
-  const syncRes = await issueStarted("ACME-91", {
-    apiKey: FAKE_KEY,
-    fetchImpl: hung.fetchImpl,
-    timeoutMs: 150,
-    budgetMs: 300,
-    warn: (m) => warnings.push(m),
-  });
-  assert.equal(syncRes.ok, false);
-  assert.ok(Date.now() - syncStart < 2000);
-  assert.ok(!warnings.join("\n").includes(FAKE_KEY));
-
-  // Secret redaction on leaking network error.
-  const secretKey = "lin_api_SUPER_SECRET_TOKEN_987654";
-  const leakWarnings = [];
-  const leakLinear = createFakeLinear({ failMode: "network-leak" });
-  const leakRes = await issueStarted("ACME-91", {
-    apiKey: secretKey,
-    fetchImpl: leakLinear.fetchImpl,
-    warn: (m) => leakWarnings.push(m),
-  });
-  assert.equal(leakRes.ok, false);
-  assert.ok(!leakWarnings.join("\n").includes(secretKey));
-  assert.ok(!String(leakRes.warning).includes(secretKey));
+  assert.equal("LINEAR_GRAPHQL_URL" in speedReportModule, false);
+  assert.equal("formatSafeLinearError" in speedReportModule, false);
+  assert.equal("linearGraphql" in speedReportModule, false);
+  assert.equal(typeof speedReportModule.buildSpeedReport, "function");
+  assert.equal(typeof speedReportModule.extractIssueKey, "function");
+  assert.equal(typeof speedReportModule.fetchLinearProjectsApi, "function");
 });
 
-test("wired integration: autoMergePr extracts issue key from PR branch/title when --issue is omitted", async () => {
-  const head = "c".repeat(40);
-  const calls = [];
-  const res = await autoMergePr(
-    {
-      repo: "acme/app",
-      pr: 12,
-      head,
-      issue: null,
-      judgment: { head },
-    },
-    {
-      readShipSnapshot: async () => ({
-        state: "OPEN",
-        isDraft: false,
-        viewer: "owner",
-        head,
-        mergeable: "MERGEABLE",
-        mergeStateStatus: "CLEAN",
-        reviews: [{ id: 1, state: "APPROVED", commit_id: head, submitted_at: NOW_ISO, user: { login: "owner" } }],
-        threads: [],
-        botComments: [],
-        checks: [{ __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", head }],
-      }),
-      gh: () => "",
-      ghJson: () => ({
-        merge_commit_sha: "d".repeat(40),
-        head: { ref: "sasha/ACME-77-from-pr-branch" },
-        title: "ACME-77: From PR title",
-      }),
-      issueMerged: async (opts) => { calls.push(opts); },
-    },
-  );
-  assert.equal(res.merged, true);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].issueKey, "ACME-77");
+// ---- 2. Immutable per-file records, content-hash IDs (without time), second attempt -------
+
+test("immutable per-file records use content-hash IDs without timestamps, deduplicate identical pending content, never overwrite, and allow second attempt after ack", (t) => {
+  const root = makeVerifyDir(t);
+  const env = envWithoutLinearKey();
+
+  const s1 = enqueueIssueStarted({ issueKey: "acme-1", attempt: 1, root, sizeForecast: "m", projectId: "proj-1", repo: "acme/app", nowMs: NOW_MS, env });
+  assert.equal(s1.queued, true);
+  assert.match(s1.id, /^issue-started--ACME-1--[a-f0-9]{8}$/);
+  assert.equal(s1.record.dueDate, "2026-12-25");
+  assert.equal(fs.existsSync(outboxRecordFile(root, s1.id)), true);
+  const firstDiskBody = fs.readFileSync(outboxRecordFile(root, s1.id), "utf8");
+
+  // Repeat identical content at a later timestamp while pending -> deduplicated and file is immutable!
+  const s1Dup = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 1, root, sizeForecast: "M", projectId: "proj-1", repo: "acme/app", nowMs: NOW_MS + 10_000, env });
+  assert.equal(s1Dup.duplicate, true);
+  assert.equal(s1Dup.id, s1.id);
+  assert.equal(readPendingOutbox(root).length, 1);
+  assert.equal(fs.readFileSync(outboxRecordFile(root, s1.id), "utf8"), firstDiskBody, "existing outbox file must never be overwritten");
+
+  // Ack deletes the file cleanly.
+  const ack1 = ackOutbox({ root, ids: [s1.id], env });
+  assert.deepEqual(ack1.acked, [s1.id]);
+  assert.equal(ack1.remainingPending, 0);
+  assert.equal(fs.existsSync(outboxRecordFile(root, s1.id)), false);
+
+  // Second attempt after ack creates a fresh record with a distinct hash.
+  const s2 = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 2, root, sizeForecast: "L", nowMs: NOW_MS + 20_000, env });
+  assert.equal(s2.queued, true);
+  assert.match(s2.id, /^issue-started--ACME-1--[a-f0-9]{8}$/);
+  assert.notEqual(s2.id, s1.id);
+  assert.equal(s2.record.attempt, 2);
+
+  // Repeat of same content after ack is permitted (orchestrator checks Linear before writing).
+  const s1Again = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 1, root, sizeForecast: "M", projectId: "proj-1", repo: "acme/app", nowMs: NOW_MS + 30_000, env });
+  assert.equal(s1Again.queued, true);
+  assert.equal(s1Again.id, s1.id);
+
+  // Distinct PR / summary / attempt / project / date all produce distinct content-hash IDs.
+  const r1 = enqueueIssueInReview({ issueKey: "ACME-1", attempt: 1, pr: 42, root, repo: "acme/app", summary: "Очередь — без ключа", nowMs: NOW_MS, env });
+  const r2 = enqueueIssueInReview({ issueKey: "ACME-1", attempt: 1, pr: 43, root, repo: "acme/app", nowMs: NOW_MS, env });
+  assert.notEqual(r1.id, r2.id);
+  assert.equal(r1.record.summary, "Очередь: без ключа");
+
+  const c1 = enqueueIssueCanceled({ issueKey: "ACME-2", attempt: 1, reason: "Не актуально — закрыли иначе", root, nowMs: NOW_MS, env });
+  const c2 = enqueueIssueCanceled({ issueKey: "ACME-2", attempt: 2, reason: "Второй раз", root, nowMs: NOW_MS, env });
+  assert.notEqual(c1.id, c2.id);
+  assert.match(c1.id, /^issue-canceled--ACME-2--[a-f0-9]{8}$/);
+
+  const relAll = enqueueReleaseUpdate({ version: "v0.81.0", issues: ["ACME-1", "ACME-2"], projects: ["P-1", "P-2"], root, nowMs: NOW_MS, env });
+  const relProj = enqueueReleaseUpdate({ version: "0.81.0", issues: ["ACME-1"], projectId: "proj-core", root, nowMs: NOW_MS, env });
+  assert.match(relAll.id, /^release-update--0\.81\.0--[a-f0-9]{8}$/);
+  assert.notEqual(relAll.id, relProj.id);
+  assert.deepEqual(relAll.record.projects, ["P-1", "P-2"]);
+  assert.match(formatRecordInstruction(relAll.record), /skills\/deploy\/references\/pack\.md/);
+  assert.match(formatRecordInstruction(relAll.record), /только перечисляет версию и ссылки без повторов/);
+
+  const rec1 = enqueueReconcile({ root, repos: ["acme/app"], nowMs: NOW_MS, env });
+  const rec2 = enqueueReconcile({ root, repos: ["acme/app"], nowMs: NOW_MS + 86_400_000, env });
+  assert.match(rec1.id, /^reconcile--2026-12-23--[a-f0-9]{8}$/);
+  assert.match(rec2.id, /^reconcile--2026-12-24--[a-f0-9]{8}$/);
+  assert.notEqual(rec1.id, rec2.id);
+
+  // Deadlines & overdue rules in start and reconcile instructions.
+  assert.match(formatRecordInstruction(s2.record), /targetDate.*короткой причиной в апдейте/);
+  assert.match(formatRecordInstruction(rec1.record), /просроченных проектов.*короткой причиной в апдейте/);
 });
 
-test("wired integration: retire --mode cancel cancels current attempt only and ignores old superseded attempts", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-cancel-"));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+// ---- 3. Round 2 #2 & #4: deploy merge + confirmed outcome + Ship binding PR + old ack -----
+
+test("Round 2 #2 & #4: runDeploy resolves PR from Ship binding without request.pr, and old ack after confirmed outcome never erases confirmed outcome", async (t) => {
+  const cli = await startDeployCli();
+  t.after(async () => { await cli.close(); });
+
+  const root = makeVerifyDir(t, "ls-deploy-");
+  const H = "a".repeat(40), M = "b".repeat(40), OLD = "e".repeat(40);
+  const T = NOW_MS;
+  const vercelFixture = (name) => JSON.parse(fs.readFileSync(new URL(`./fixtures/vercel/${name}.json`, import.meta.url), "utf8")).response;
+  const web = { kind: "vercel", paths: ["src/**"], domain: "probe.vercel.app", team: "team_probe", check: "node health.mjs" };
+  const cert = `mono-ship green certificate\nShip: green\nIssue(s): MONO-423\nHead SHA: ${H}\nPR: https://github.com/test/product/pull/1`;
+
+  const file = path.join(root, "fake.json");
+  const config = path.join(root, "config.json");
+  cli.register(file);
+  const baseline = { ...vercelFixture("06-domain-read-before-rollback"), id: "old", url: "old.vercel.app", projectId: "prj_probe", meta: { githubCommitSha: OLD }, gitSource: { sha: OLD } };
+  const fresh = { ...vercelFixture("11-new-deploy-ready-staged"), id: "new", url: "new.vercel.app", projectId: "prj_probe", readySubstate: "PROMOTED", createdAt: T, meta: { githubCommitSha: M }, gitSource: { sha: M } };
+  const project = { ...vercelFixture("05-project-before-rollback"), id: "prj_probe", name: "probe", link: { repoId: 123, productionBranch: "main" }, latestDeployments: [], targets: { production: baseline } };
+  fs.writeFileSync(file, JSON.stringify({
+    clock: T, head: H, merge: M, merged: false, files: [{ filename: "src/a.js", patch: "+hello" }],
+    comments: [{ user: { login: "owner" }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }],
+    reviewComments: [], reviews: [],
+    checks: [{ __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { commit: { oid: H } } }],
+    threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M,
+    comparisons: {}, commitConfigs: { [M]: {}, [OLD]: {} }, calls: [], health: 0,
+  }));
+  fs.writeFileSync(config, JSON.stringify({ projectName: "Проба", deploy: { targets: [web] } }));
+  for (const name of ["gh", "vercel"]) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
+  fs.writeFileSync(path.join(root, "health.mjs"), "process.exit(0);\n");
+
+  const savedEnv = { PATH: process.env.PATH, MONO_DEPLOY_FIXTURE: process.env.MONO_DEPLOY_FIXTURE };
+  process.env.PATH = root + path.delimiter + savedEnv.PATH;
+  process.env.MONO_DEPLOY_FIXTURE = file;
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  });
+
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  const mutate = (fn) => { const s = read(); fn(s); fs.writeFileSync(file, JSON.stringify(s)); };
+  // Notice: request has certificate ONLY (NO request.pr), matching requestFromAttempt (deploy.mjs:1742)!
+  const request = { root, worktree: root, config, repo: "test/product", issue: "MONO-423", head: H, certificate: cert };
+  const call = (cmd, extra = {}) => runDeploy(cmd, { ...request, target: 0, ...extra }, {
+    now: () => read().clock,
+    sleep: async (ms) => mutate((s) => { s.clock += ms; }),
+  });
+
+  // 1. Merge writes immutable issue-merged with pr=1 resolved from Ship binding and projectUpdateAllowed=false.
+  const merged = await call("merge");
+  assert.equal(merged.state, "merged");
+  const afterMerge = readPendingOutbox(root);
+  assert.equal(afterMerge.length, 1);
+  const mergeRec = afterMerge[0];
+  assert.equal(mergeRec.event, "issue-merged");
+  assert.equal(mergeRec.pr, 1, "PR number must be resolved from Ship binding when request.pr is absent");
+  assert.equal(mergeRec.projectUpdateAllowed, false);
+  assert.match(formatRecordInstruction(mergeRec), /пока не публикуй/);
+
+  // 2. Agent reads `pending` (sees mergeRec.id). Meanwhile deploy prove + checks + outcome finish!
+  mutate((s) => { s.clock += 5_000; s.domain = s.deployments.new; s.project.latestDeployments = [s.deployments.new]; });
+  assert.equal((await call("prove")).state, "proven");
+  await call("check", { kind: "quick", result: "green", id: "new", surface: "browser", attempt: 1, url: "https://new.vercel.app" });
+  await call("check", { kind: "scenario", result: "green", id: "new", surface: "browser", attempt: 1, url: "https://new.vercel.app" });
+  mutate((s) => { s.clock += 5_000; });
+  const closed = await call("outcome");
+  assert.equal(closed.state, "closed");
+  assert.equal(closed.projectUpdateAllowed, true);
+
+  // 3. Confirmed outcome created a SECOND immutable file; pending groups both with confirmed outcome active!
+  const beforeOldAck = readPendingOutbox(root);
+  assert.equal(beforeOldAck.length, 2);
+  const outcomeRec = beforeOldAck.find((r) => r.id !== mergeRec.id);
+  assert.ok(outcomeRec, "confirmed outcome must create a distinct immutable file");
+  assert.equal(outcomeRec.pr, 1);
+  assert.equal(outcomeRec.mergeSha, M);
+  assert.equal(outcomeRec.projectUpdateAllowed, true);
+  const groups = groupPendingRecords(beforeOldAck);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].active.id, outcomeRec.id);
+  assert.deepEqual(groups[0].ids, [mergeRec.id, outcomeRec.id]);
+
+  // 4. Stale `ack --id <mergeRec.id>` deletes ONLY the old merge record; confirmed outcome survives!
+  const env = envWithoutLinearKey();
+  const staleAck = ackOutbox({ root, ids: [mergeRec.id], env });
+  assert.deepEqual(staleAck.acked, [mergeRec.id]);
+  assert.equal(staleAck.remainingPending, 1);
+  const remaining = readPendingOutbox(root);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].id, outcomeRec.id);
+  assert.equal(remaining[0].projectUpdateAllowed, true);
+  assert.match(formatRecordInstruction(remaining[0]), /не завершай тематический проект/);
+  assert.match(formatRecordInstruction(remaining[0]), /где все задачи отменены/);
+});
+
+// ---- 4. Round 2 #3: start a1 -> review PR -> start a2 -> review PR without ack ------------
+
+test("Round 2 #3: start a1 -> review PR -> start a2 -> review PR without ack keeps 4 immutable records and pending picks review a2 as active with all group ids for one ack", (t) => {
+  const root = makeVerifyDir(t, "ls-retry-review-");
+  const env = envWithoutLinearKey();
+
+  const s1 = enqueueIssueStarted({ issueKey: "ACME-10", attempt: 1, root, repo: "acme/app", nowMs: NOW_MS, env });
+  const r1 = enqueueIssueInReview({ issueKey: "ACME-10", attempt: 1, pr: 42, root, repo: "acme/app", nowMs: NOW_MS + 1000, env });
+  const s2 = enqueueIssueStarted({ issueKey: "ACME-10", attempt: 2, root, repo: "acme/app", nowMs: NOW_MS + 2000, env });
+  const r2 = enqueueIssueInReview({ issueKey: "ACME-10", attempt: 2, pr: 42, root, repo: "acme/app", nowMs: NOW_MS + 3000, env });
+
+  assert.equal(s1.queued, true);
+  assert.equal(r1.queued, true);
+  assert.equal(s2.queued, true);
+  assert.equal(r2.queued, true);
+  assert.notEqual(r1.id, r2.id, "attempt number must differentiate review PR events across attempts");
+  assert.equal(r1.record.attempt, 1);
+  assert.equal(r2.record.attempt, 2);
+
+  const pending = readPendingOutbox(root);
+  assert.equal(pending.length, 4);
+  assert.equal(pending.at(-1).id, r2.id, "latest event must be review a2");
+
+  const cliText = spawnSync(process.execPath, [linearSyncScript, "pending", "--root", root], { env, encoding: "utf8" });
+  assert.equal(cliText.status, 0, cliText.stderr);
+  assert.match(cliText.stdout, new RegExp(`ACME-10 \\(записей: 4, действует последнее событие \\[${r2.id}\\]\\)`));
+  assert.match(cliText.stdout, new RegExp(`Действует: \\[${r2.id}\\].*ревью ACME-10.*попытка 2.*PR #42`));
+  assert.match(cliText.stdout, new RegExp(`Ack группы:.*--id ${s1.id} --id ${r1.id} --id ${s2.id} --id ${r2.id}`));
+  assert.doesNotMatch(cliText.stdout, /[—–]/);
+
+  const cliJson = spawnSync(process.execPath, [linearSyncScript, "pending", "--root", root, "--json"], { env, encoding: "utf8" });
+  assert.equal(cliJson.status, 0, cliJson.stderr);
+  const parsed = JSON.parse(cliJson.stdout);
+  assert.equal(parsed.count, 4);
+  assert.equal(parsed.groups.length, 1);
+  assert.equal(parsed.groups[0].issue, "ACME-10");
+  assert.equal(parsed.groups[0].activeId, r2.id);
+  assert.deepEqual(parsed.groups[0].ids, [s1.id, r1.id, s2.id, r2.id]);
+
+  // Same-millisecond tie-break also puts review a2 last!
+  const sameMsRoot = makeVerifyDir(t, "ls-same-ms-");
+  const t1 = enqueueIssueStarted({ issueKey: "ACME-11", attempt: 1, root: sameMsRoot, nowMs: NOW_MS, env });
+  const t2 = enqueueIssueInReview({ issueKey: "ACME-11", attempt: 1, pr: 42, root: sameMsRoot, nowMs: NOW_MS, env });
+  const t3 = enqueueIssueStarted({ issueKey: "ACME-11", attempt: 2, root: sameMsRoot, nowMs: NOW_MS, env });
+  const t4 = enqueueIssueInReview({ issueKey: "ACME-11", attempt: 2, pr: 42, root: sameMsRoot, nowMs: NOW_MS, env });
+  const sameGroups = groupPendingRecords(readPendingOutbox(sameMsRoot));
+  assert.equal(sameGroups[0].active.id, t4.id);
+  assert.deepEqual(sameGroups[0].ids, [t1.id, t2.id, t3.id, t4.id]);
+
+  // Single ack with all 4 IDs clears the entire group.
+  const acked = ackOutbox({ root, ids: [s1.id, r1.id, s2.id, r2.id], env });
+  assert.equal(acked.remainingPending, 0);
+});
+
+// ---- 5. Round 2 #1 (blocker): launch outbox dir failure warns only and never blocks -------
+
+test("Round 2 #1 (blocker): launch outbox dir creation failure warns only and never blocks worker spawn", (t) => {
+  const scratch = makeVerifyDir(t, "ls-launch-warn-");
+  const home = path.join(scratch, "home");
+  const root = path.join(scratch, "root");
+  const pack = path.join(scratch, "pack");
+  const repo = path.join(scratch, "repo");
+  const bin = path.join(scratch, "bin");
+  const snapshot = path.join(scratch, "snapshot");
+  const evidence = path.join(scratch, "evidence");
+  const issue = "MONO-998";
+  const config = path.join(repo, ".agents/mono-workflow.config.json");
+  for (const d of [home, repo, bin, path.join(root, "reports")]) fs.mkdirSync(d, { recursive: true });
+  // Block <root>/reports/linear-outbox with a regular file so fs.mkdirSync fails!
+  fs.writeFileSync(path.join(root, "reports", "linear-outbox"), "blocked-not-a-directory");
+
+  copyPluginFixture(pack);
+  recordProductCatalog(scratch, { home, env: {} });
+  const put = (f, text) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
+  put(path.join(bin, "codex"), `#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ls-launch"}));setInterval(()=>{},1000);\n`);
+  fs.chmodSync(path.join(bin, "codex"), 0o700);
+  put(path.join(bin, "ps"), "#!/bin/sh\necho fixture-start\n");
+  fs.chmodSync(path.join(bin, "ps"), 0o700);
+
+  const policy = JSON.parse(fs.readFileSync(path.join(checkout, ".agents/mono-workflow.config.json"), "utf8"));
+  policy.orchestration.transport = "codex-cli";
+  policy.models = { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } };
+  policy.ideaGate = { since: "2026-10-17" };
+  policy.orchestration.dispatch = { product: "ls-launch-fixture", evidenceRoot: evidence, openDecisions: 0, lifecycle_moves: [], verification: { command: "node", args: ["scripts/verify.mjs"] } };
+  atomicJson(config, policy);
+  put(path.join(repo, ".gitignore"), ".worktrees/\n.orchestrator/\n");
+
+  const env = envWithoutLinearKey({
+    ...fixtureGitEnv,
+    HOME: home,
+    PATH: `${bin}:${process.env.PATH}`,
+    MONO_CODEX_PROBE_BIN: new URL("./test-fixtures/fake-codex-linear.mjs", import.meta.url).pathname,
+    MONO_LOGIN_PROBE_BIN: new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname,
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  });
+  const git = (args) => assert.equal(spawnSync("git", args, { cwd: repo, env, encoding: "utf8" }).status, 0);
+  git(["init", "-b", "main"]);
+  git(["add", "."]);
+  git(["commit", "-m", "base"]);
+  const origin = path.join(scratch, "origin.git");
+  assert.equal(spawnSync("git", ["init", "--bare", origin], { env, encoding: "utf8" }).status, 0);
+  git(["remote", "add", "origin", origin]);
+  git(["push", "origin", "main"]);
+
+  atomicJson(path.join(root, "control.json"), { state: "active" });
+  atomicJson(path.join(root, "workers.json"), {});
+  put(path.join(snapshot, `issue-${issue}.md`), "# Fixture\n# Что сделать\nWork.\n# Готовность агента\nAFK\n# Как проверить\nTest.\n# Ключевые контракты\nSafe.\nРиск: risky\n");
+  for (const name of ["approval", "project-brief", "prd", "tech-spec"]) put(path.join(snapshot, `${name}.md`), "Approved\n");
+  ideaDispatchFixture(snapshot, issue);
+  const writable = path.join(scratch, "writable.json");
+  atomicJson(writable, []);
+
+  t.after(() => {
+    try {
+      const workers = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"));
+      if (workers?.[issue]?.pid) process.kill(workers[issue].pid, "SIGKILL");
+    } catch {}
+  });
+
+  const disp = spawnSync(
+    process.execPath,
+    [path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root, "--config", config, "--snapshot", snapshot, "--skills-root", pack, "--worker-writable-roots", writable],
+    { cwd: repo, env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+  );
+  assert.equal(disp.status, 0, `dispatch must succeed despite blocked linear-outbox: ${disp.stderr}\n${disp.stdout}`);
+  assert.match(disp.stderr, /linear-sync: warning: outbox dir\(MONO-998\) failed/);
+  assert.match(disp.stderr, /linear-sync: warning: outbox write failed/);
+  const workers = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"));
+  assert.equal(workers[issue]?.attempt, 1);
+});
+
+// ---- 6. End-to-end with worker permissions (only reports/ writable) -----------------------
+
+test("end-to-end with worker permissions: only reports/ is writable; watcher and retire ignore reports/linear-outbox/", (t) => {
+  const scratch = makeVerifyDir(t, "ls-worker-perms-");
   const root = path.join(scratch, "root");
   const wt = path.join(scratch, "wt");
   fs.mkdirSync(path.join(root, "logs"), { recursive: true });
-  fs.mkdirSync(path.join(root, "reports"), { recursive: true });
+  fs.mkdirSync(path.join(root, "reports", "linear-outbox"), { recursive: true });
   fs.mkdirSync(wt, { recursive: true });
-
-  const linear = createFakeLinear({
-    issues: [
-      { identifier: "ACME-71", stateName: "In Progress" },
-      { identifier: "ACME-72", stateName: "In Progress" },
-    ],
-  });
-  const apiUrl = await linear.startHttpServer(t);
-
-  // Case A: OLD attempt (retiring a1 while attempts.json already has a2) -> must NOT cancel ACME-71!
-  atomicJson(path.join(root, "attempts.json"), { "ACME-71": 2, "ACME-72": 2 });
+  atomicJson(path.join(root, "control.json"), { state: "active" });
+  atomicJson(path.join(root, "attempts.json"), { "ACME-30": 1 });
   atomicJson(path.join(root, "workers.json"), {
-    "ACME-71": {
-      issue: "ACME-71",
-      attempt: 1,
-      stage: "mono-deliver",
-      worktree: wt,
-      pid: 999999,
-      procStart: "Mon Jan  1 00:00:00 2020",
-      procStartEpoch: 1577836800,
-    },
-    "ACME-72": {
-      issue: "ACME-72",
-      attempt: 2,
-      stage: "mono-deliver",
-      worktree: wt,
-      pid: 999998,
-      procStart: "Mon Jan  1 00:00:00 2020",
-      procStartEpoch: 1577836800,
-    },
+    "ACME-30": { issue: "ACME-30", attempt: 1, stage: "mono-deliver", worktree: wt, pid: 999991, procStart: "Mon Jan  1 00:00:00 2020", procStartEpoch: 1577836800 },
   });
 
-  const envClean = {
-    ...verificationEnvironment(process.env),
-    LINEAR_API_KEY: FAKE_KEY,
-    MONO_LINEAR_API_URL: apiUrl,
-    MONO_LINEAR_SYNC_DIR: journalDir,
-  };
+  const env = envWithoutLinearKey();
+  fs.chmodSync(root, 0o500);
+  t.after(() => { try { fs.chmodSync(root, 0o700); } catch {} });
 
-  const runRetire = (issueKey, attemptNum, reason) => new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        path.join(checkout, "scripts/orchestrator/retire.mjs"),
-        "--root", root,
-        "--issue", issueKey,
-        "--attempt", String(attemptNum),
-        "--mode", "cancel",
-        "--reason", reason,
-      ],
-      { env: envClean, stdio: ["ignore", "pipe", "pipe"] },
-    );
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => { stdout += d; });
-    child.stderr.on("data", (d) => { stderr += d; });
-    child.once("exit", (code) => resolve({ code, stdout, stderr }));
-  });
+  const queued = enqueueIssueInReview({ issueKey: "ACME-30", attempt: 1, pr: 30, root, repo: "acme/app", nowMs: NOW_MS, env });
+  assert.equal(queued.ok, true, queued.warning);
+  assert.equal(queued.queued, true);
+  assert.equal(fs.existsSync(outboxRecordFile(root, queued.id)), true);
 
-  const oldRun = await runRetire("ACME-71", 1, "Снимаем старую попытку");
-  assert.equal(oldRun.code, 0, oldRun.stdout + oldRun.stderr);
-  // Give a brief moment in case anything mistakenly spawned.
-  await new Promise((r) => setTimeout(r, 250));
-  assert.equal(linear.getIssue("ACME-71").state.name, "In Progress", "retiring old attempt must NOT touch Linear");
-  assert.equal(linear.getIssue("ACME-71").comments.length, 0);
+  const watchOnce = spawnSync(process.execPath, [watchScript, "--root", root, "--once"], { env, encoding: "utf8" });
+  assert.equal(watchOnce.status, 0, watchOnce.stderr);
+  assert.doesNotMatch(watchOnce.stdout, /EVENT:(report|phase|phase-rejected)/);
 
-  // Case B: CURRENT unfinished attempt (a2 === attempts.json["ACME-72"]) -> spawns detached cancel and updates Linear!
-  const curRun = await runRetire("ACME-72", 2, "Передумали делать фичу");
-  assert.equal(curRun.code, 0, curRun.stdout + curRun.stderr);
-
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && (linear.getIssue("ACME-72").state.type !== "canceled" || linear.getIssue("ACME-72").comments.length === 0)) {
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  assert.equal(linear.getIssue("ACME-72").state.type, "canceled");
-  assert.match(linear.getIssue("ACME-72").comments[0].body, /Передумали делать фичу/);
-
-  // Verify already-retired attempt (receipt already finalized) does NOT cancel Linear either.
-  const reRun = await runRetire("ACME-71", 1, "Повторный вызов на старой попытке");
-  assert.equal(reRun.code, 0, reRun.stdout + reRun.stderr);
-  assert.equal(linear.getIssue("ACME-71").state.name, "In Progress");
+  fs.chmodSync(root, 0o700);
+  const ret = spawnSync(process.execPath, [retireScript, "--root", root, "--issue", "ACME-30", "--attempt", "1", "--mode", "retry"], { env, encoding: "utf8" });
+  assert.equal(ret.status, 0, ret.stdout + ret.stderr);
+  assert.equal(fs.existsSync(outboxRecordFile(root, queued.id)), true, "retire must not touch pending outbox records");
 });
 
-test("wired integration: watch-workers runs daily reconcile in a separate background process without blocking", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-watcher-reconcile-"));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const root = path.join(scratch, "root");
-  const repoDir = path.join(scratch, "acme-repo");
-  fs.mkdirSync(path.join(root, "logs"), { recursive: true });
-  fs.mkdirSync(path.join(root, "reports"), { recursive: true });
-  fs.mkdirSync(path.join(repoDir, ".agents"), { recursive: true });
-  const configPath = path.join(repoDir, ".agents", "mono-workflow.config.json");
-  atomicJson(configPath, { schemaVersion: 1, projectName: "Acme", linearTeam: "Acme Product" });
-  atomicJson(path.join(root, "control.json"), { state: "active" });
-  atomicJson(path.join(root, "workers.json"), {});
+// ---- 7. Round 2 #6: Corrupted JSON & invalid field types skipped; unreadable dir errors ---
 
-  const linear = createFakeLinear({
-    projects: [{ id: "p-watch", name: "Автосинк сторожа", statusType: "started", startDate: "2026-12-20", targetDate: null }],
-    issues: [{ identifier: "ACME-90", projectId: "p-watch", stateName: "Todo", estimate: 3 }],
+test("Round 2 #6: corrupted JSON and invalid field types are skipped with warning while valid records remain visible, and unreadable dir errors in pending", (t) => {
+  const root = makeVerifyDir(t, "ls-corrupt-");
+  const env = envWithoutLinearKey();
+  const dir = outboxDir(root);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const valid = enqueueIssueStarted({ issueKey: "ACME-5", attempt: 1, root, sizeForecast: "S", nowMs: NOW_MS, env });
+  fs.writeFileSync(path.join(dir, "broken.json"), "{not-valid-json");
+  fs.writeFileSync(path.join(dir, "missing-fields.json"), JSON.stringify({ hello: "world" }));
+  fs.writeFileSync(path.join(dir, "bad-sha-type.json"), JSON.stringify({ id: "issue-merged--ACME-5--11111111", event: "issue-merged", issue: "ACME-5", mergeSha: 12345678 }));
+  fs.writeFileSync(path.join(dir, "bad-issues-type.json"), JSON.stringify({ id: "release-update--1.0.0--22222222", event: "release-update", version: "1.0.0", issues: "ACME-5" }));
+  fs.writeFileSync(path.join(dir, "bad-projects-type.json"), JSON.stringify({ id: "release-update--1.0.0--33333333", event: "release-update", version: "1.0.0", projects: [1, 2] }));
+  fs.writeFileSync(path.join(dir, "bad-pr-type.json"), JSON.stringify({ id: "issue-in-review--ACME-5--44444444", event: "issue-in-review", issue: "ACME-5", pr: "42" }));
+  fs.writeFileSync(path.join(dir, "bad-at-type.json"), JSON.stringify({ id: "issue-started--ACME-5--55555555", event: "issue-started", issue: "ACME-5", at: { bad: true } }));
+  fs.writeFileSync(path.join(dir, "bad-bool-type.json"), JSON.stringify({ id: "issue-merged--ACME-5--66666666", event: "issue-merged", issue: "ACME-5", projectUpdateAllowed: "yes" }));
+  fs.writeFileSync(path.join(dir, "missing-issue.json"), JSON.stringify({ id: "issue-started--ACME-5--77777777", event: "issue-started" }));
+  fs.writeFileSync(path.join(dir, ".tmp-in-flight.json"), "{partial");
+
+  const runCli = (args) => spawnSync(process.execPath, [linearSyncScript, ...args], { env, encoding: "utf8" });
+  const pendingRes = runCli(["pending", "--root", root]);
+  assert.equal(pendingRes.status, 0, pendingRes.stderr);
+  assert.match(pendingRes.stdout, /linear-sync: 1 pending/);
+  assert.match(pendingRes.stdout, new RegExp(valid.id));
+  assert.doesNotMatch(pendingRes.stdout, /[—–]/);
+  for (const name of ["broken.json", "missing-fields.json", "bad-sha-type.json", "bad-issues-type.json", "bad-projects-type.json", "bad-pr-type.json", "bad-at-type.json", "bad-bool-type.json", "missing-issue.json"]) {
+    assert.match(pendingRes.stderr, new RegExp(`skipping corrupted outbox file ${name.replace(".", "\\.")}`));
+  }
+  assert.doesNotMatch(pendingRes.stderr, /\.tmp-in-flight\.json/);
+
+  const jsonRes = runCli(["pending", "--root", root, "--json"]);
+  assert.equal(jsonRes.status, 0, jsonRes.stderr);
+  assert.equal(JSON.parse(jsonRes.stdout).count, 1);
+
+  // Unreadable / non-directory outbox must fail loudly in `pending`, NOT print "0 pending"!
+  const badRoot = makeVerifyDir(t, "ls-bad-dir-");
+  fs.mkdirSync(path.join(badRoot, "reports"), { recursive: true });
+  fs.writeFileSync(outboxDir(badRoot), "not-a-directory");
+  const badPending = runCli(["pending", "--root", badRoot]);
+  assert.notEqual(badPending.status, 0);
+  assert.doesNotMatch(badPending.stdout, /0 pending/);
+  assert.match(badPending.stderr, /outbox unreadable/);
+
+  const warnings = [];
+  const failedWrite = enqueueIssueStarted({ issueKey: "ACME-50", attempt: 1, root: badRoot, warn: (m) => warnings.push(m), env });
+  assert.equal(failedWrite.ok, false);
+  assert.equal(warnings.length, 1);
+});
+
+// ---- 8. Round 2 #4: single merge = single record + --preflight root + inline fallback -----
+
+test("Round 2 #4: tryAutoMergeAttempt delegates issue-merged to runDeploy without duplicating, autoMergePr resolves root from --preflight, and unknown root prints inline", async (t) => {
+  const scratch = makeVerifyDir(t, "ls-preflight-");
+  const root = path.join(scratch, "orch-root");
+  const attemptDir = path.join(root, "dispatch", "ACME-88-a1");
+  fs.mkdirSync(attemptDir, { recursive: true });
+  fs.mkdirSync(outboxDir(root), { recursive: true });
+
+  const head = "e".repeat(40);
+  const mergeSha = "f".repeat(40);
+  const pinsFile = path.join(attemptDir, "pins.json");
+  atomicJson(pinsFile, { root, issue: "ACME-88", attempt: 1 });
+  const preflightFile = path.join(scratch, "preflight.json");
+  atomicJson(preflightFile, { issue: "ACME-88", head, pins: { file: pinsFile } });
+
+  // A. Direct PR merge via autoMergePr writes exactly 1 issue-merged record resolving root from --preflight.
+  const res = await autoMergePr({ repo: "acme/app", pr: 88, head, root: null, preflightFile, judgment: { head } }, {
+    verifyPreflight: async () => ({ receipt: { head } }),
+    readShipSnapshot: async () => ({
+      state: "OPEN", isDraft: false, viewer: "owner", head,
+      mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+      reviews: [{ id: 1, state: "APPROVED", commit_id: head, submitted_at: NOW_ISO, user: { login: "owner" } }],
+      threads: [], botComments: [],
+      checks: [{ __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", head }],
+    }),
+    gh: () => "",
+    ghJson: () => ({
+      merge_commit_sha: mergeSha,
+      html_url: "https://github.com/acme/app/pull/88",
+      head: { ref: "sasha/ACME-88-feature" },
+      title: "ACME-88: Ship feature",
+    }),
   });
-  const apiUrl = await linear.startHttpServer(t);
+  assert.equal(res.merged, true);
+  const pending = readPendingOutbox(root);
+  assert.equal(pending.length, 1);
+  assert.match(pending[0].id, /^issue-merged--ACME-88--[a-f0-9]{8}$/);
+  assert.equal(pending[0].pr, 88);
+
+  // B. tryAutoMergeAttempt delegates merge to runDeploy: auto-merge itself must NOT write a second issue-merged record!
+  const amScratch = makeVerifyDir(t, "ls-am-single-");
+  const amHome = path.join(amScratch, "home");
+  const amRoot = path.join(amScratch, "root");
+  const amRepo = path.join(amScratch, "repo");
+  const amEvidence = path.join(amScratch, "evidence");
+  const cfgPath = path.join(amRepo, ".agents", "mono-workflow.config.json");
+  fs.mkdirSync(amHome, { recursive: true });
+  fs.mkdirSync(path.join(amRoot, "reports", "linear-outbox"), { recursive: true });
+  fs.mkdirSync(amEvidence, { recursive: true });
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  recordProductCatalog(amScratch, { home: amHome, env: {} });
+  atomicJson(cfgPath, { projectName: "Test", deploy: { targets: [{ kind: "pack" }] }, orchestration: { delivery: { autoMerge: true } }, qa: { beforeMerge: false } });
+  const issue = "ACME-89";
+  const amGitEnv = envWithoutLinearKey({ GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@example.com" });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: amRepo, env: amGitEnv });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/app.git"], { cwd: amRepo, env: amGitEnv });
+  const identity = { packVersion: "0.80.0", sourceCommit: "1".repeat(40), surfaceRevision: 6 };
+  const spawnedIso = new Date(NOW_MS - 120_000).toISOString();
+  const codeIso = new Date(NOW_MS - 60_000).toISOString();
+  const shipIso = new Date(NOW_MS - 10_000).toISOString();
+  const passingReceipt = { producer: REVIEW_PRODUCER, head, base: "3".repeat(40), review: { outcome: "clean", round: 1 }, consistency: { passed: true, error: null }, verification: { source: "ci", exitCode: 0 } };
+  atomicJson(path.join(amEvidence, `${head}.json`), { receipt: passingReceipt, checksum: digest(passingReceipt) });
+  atomicJson(path.join(amRoot, "workers.json"), {
+    [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree: amRepo, config: cfgPath, evidenceRoot: amEvidence, spawned_at: spawnedIso, ...identity },
+  });
+  const phaseBase = { issue, attempt: 1, stage: "mono-deliver", kind: "phase", ...identity };
+  atomicJson(path.join(amRoot, "reports", `${issue}-phase-code.json`), {
+    ...phaseBase, phase: "code", sequence: 1, status: "done", head, publishedAt: codeIso,
+    capsule: { phase: "code", head, decisions: [], writable_roots: [amRepo] },
+  });
+  atomicJson(path.join(amRoot, "reports", `${issue}-phase-ship.json`), {
+    ...phaseBase, phase: "ship", sequence: 2, status: "green", head, publishedAt: shipIso,
+    capsule: { phase: "ship", head, decisions: [], writable_roots: [amRepo] },
+    pr: 89, prReport: { repo: "acme/app", number: 89, head, checks: { passed: 1, total: 1 }, mergeState: "CLEAN" },
+  });
+  const savedHome = process.env.HOME;
+  process.env.HOME = amHome;
+  let amRes;
+  try {
+    amRes = await tryAutoMergeAttempt({ root: amRoot, issue, attempt: 1 }, {
+      now: () => NOW_MS,
+      recordGreenShip: () => {},
+      runDeploy: async (cmd) => {
+        if (cmd === "merge") {
+          // Simulates runDeploy writing the single merge record.
+          enqueueIssueMerged({ issueKey: issue, root: amRoot, repo: "acme/app", pr: 89, mergeSha, deployState: "merged", projectUpdateAllowed: false, nowMs: NOW_MS });
+          return { state: "merged", closed: true, merge: mergeSha, outcome: "влито, ждёт выпуска" };
+        }
+        throw new Error(`unexpected ${cmd}`);
+      },
+    });
+  } finally {
+    process.env.HOME = savedHome;
+  }
+  assert.equal(amRes.action, "merged", JSON.stringify(amRes));
+  assert.equal(readPendingOutbox(amRoot).length, 1, "single merge must produce exactly one outbox record");
+
+  // C. Unknown root prints one ready instruction line without $HOME fallback.
+  const env = envWithoutLinearKey();
+  assert.equal(resolveOutboxRoot({ root: null, env }), null);
+  const inlineLines = [];
+  const inlineRes = enqueueIssueInReview({
+    issueKey: "ACME-99", attempt: 1, pr: 99, root: null, repo: "acme/app",
+    env, printInline: (line) => inlineLines.push(line),
+  });
+  assert.equal(inlineRes.ok, true);
+  assert.equal(inlineRes.queued, false);
+  assert.equal(inlineRes.inline, true);
+  assert.equal(inlineLines.length, 1);
+  assert.match(inlineLines[0], /ревью ACME-99.*PR #99/);
+});
+
+// ---- 9. Wired callers: retire --mode cancel and Round 2 #5 pack-release -------------------
+
+test("wired callers: retire --mode cancel uses content-hash ID with attempt, ignores old attempt, and survives unwritable outbox", (t) => {
+  const scratch = makeVerifyDir(t, "ls-retire-");
+  const root = path.join(scratch, "root");
+  const wt = path.join(scratch, "wt");
+  fs.mkdirSync(path.join(root, "logs"), { recursive: true });
+  fs.mkdirSync(path.join(root, "reports", "linear-outbox"), { recursive: true });
+  fs.mkdirSync(wt, { recursive: true });
+
+  atomicJson(path.join(root, "attempts.json"), { "ACME-71": 2, "ACME-72": 2, "ACME-73": 1 });
+  atomicJson(path.join(root, "workers.json"), {
+    "ACME-71": { issue: "ACME-71", attempt: 1, stage: "mono-deliver", worktree: wt, pid: 999999, procStart: "Mon Jan  1 00:00:00 2020", procStartEpoch: 1577836800 },
+    "ACME-72": { issue: "ACME-72", attempt: 2, stage: "mono-deliver", worktree: wt, pid: 999998, procStart: "Mon Jan  1 00:00:00 2020", procStartEpoch: 1577836800 },
+  });
+
+  const env = envWithoutLinearKey();
+  const runRetire = (r, issueKey, attemptNum, reason) => spawnSync(
+    process.execPath,
+    [retireScript, "--root", r, "--issue", issueKey, "--attempt", String(attemptNum), "--mode", "cancel", "--reason", reason],
+    { env, encoding: "utf8" },
+  );
+
+  assert.equal(runRetire(root, "ACME-71", 1, "Старая").status, 0);
+  assert.equal(readPendingOutbox(root).length, 0);
+
+  assert.equal(runRetire(root, "ACME-72", 2, "Отменили фичу").status, 0);
+  const pending = readPendingOutbox(root);
+  assert.equal(pending.length, 1);
+  assert.match(pending[0].id, /^issue-canceled--ACME-72--[a-f0-9]{8}$/);
+  assert.equal(pending[0].attempt, 2);
+  assert.equal(pending[0].reason, "Отменили фичу");
+
+  const badRoot = path.join(scratch, "bad-root");
+  fs.mkdirSync(path.join(badRoot, "logs"), { recursive: true });
+  fs.mkdirSync(path.join(badRoot, "reports"), { recursive: true });
+  fs.writeFileSync(outboxDir(badRoot), "not-a-dir");
+  atomicJson(path.join(badRoot, "attempts.json"), { "ACME-73": 1 });
+  atomicJson(path.join(badRoot, "workers.json"), {
+    "ACME-73": { issue: "ACME-73", attempt: 1, stage: "mono-deliver", worktree: wt, pid: 999997, procStart: "Mon Jan  1 00:00:00 2020", procStartEpoch: 1577836800 },
+  });
+  const badRun = runRetire(badRoot, "ACME-73", 1, "Сбой очереди");
+  assert.equal(badRun.status, 0, badRun.stdout + badRun.stderr);
+  assert.match(badRun.stderr, /linear-sync: warning:/);
+});
+
+test("Round 2 #5: one release = one record (pack-release skips when open release deploy exists so confirmed outcome writes it, and writes when no open deploy exists)", async (t) => {
+  const scratch = makeVerifyDir(t, "ls-release-");
+  const root = path.join(scratch, "root");
+  const repoDir = path.join(scratch, "repo");
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const env = envWithoutLinearKey({ GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@example.com" });
+  const git = (args) => execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8" }).trim();
+  git(["init", "-q"]);
+  fs.writeFileSync(path.join(repoDir, "VERSION"), "2.4.0\n");
+  fs.writeFileSync(path.join(repoDir, "CHANGELOG.md"), "# Changelog\n\n## [2.4.0] - 2026-12-23\n\n- Первая (ACME-11)\n- Вторая (ACME-12)\n");
+  git(["add", "VERSION", "CHANGELOG.md"]);
+  git(["commit", "-q", "-m", "Release 2.4.0"]);
+  const sha = git(["rev-parse", "HEAD"]);
+
+  // 1. Not pushed -> skipped.
+  assert.equal((await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", pushed: false, env })).skipped, true);
+
+  // 2. Open release deploy run in <root>/landing/deploy/ -> publish skips so confirmed deploy outcome is the sole writer!
+  const openRunFile = path.join(root, "landing", "deploy", `${"c".repeat(40)}.json`);
+  atomicJson(openRunFile, { head: "c".repeat(40), repo: "acme/app", issue: "ACME-100", merge: sha, release: true, targets: [{ recipe: { kind: "pack" } }] });
+  assert.equal(hasOpenReleaseDeploy({ root, repo: repoDir, commit: sha, githubRepo: "acme/app", env }), true);
+  const duringDeploy = await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", pushed: true, env });
+  assert.equal(duringDeploy.skipped, true);
+  assert.equal(duringDeploy.reason, "deploy-in-progress");
+  assert.equal(readPendingOutbox(root).length, 0);
+
+  // 3. No open release deploy (closed or absent) -> publish writes exactly 1 release-update record and deduplicates repeats!
+  fs.rmSync(openRunFile);
+  assert.equal(hasOpenReleaseDeploy({ root, repo: repoDir, commit: sha, githubRepo: "acme/app", env }), false);
+  const pushed = await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", projects: ["Mono"], pushed: true, env });
+  assert.equal(pushed.queued, true);
+  assert.match(pushed.id, /^release-update--2\.4\.0--[a-f0-9]{8}$/);
+  assert.deepEqual(pushed.record.issues, ["ACME-11", "ACME-12"]);
+  assert.deepEqual(pushed.record.projects, ["Mono"]);
+  assert.equal((await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", projects: ["Mono"], pushed: true, env })).duplicate, true);
+  assert.equal(readPendingOutbox(root).length, 1);
+});
+
+// ---- 10. Watcher: immediate emit, missed event + hourly awake reminder, 10m batch, 24h rec
+
+test("watch-workers emits immediately on pending records, reminds once per awake hour if missed, and stops after ack", async (t) => {
+  const root = makeWatcherRoot(t, "ls-watch-remind-");
+  const clock = writeMutableClockPreload(root, NOW_MS);
+  const sleepStart = NOW_MS + 25 * 60_000;
+  const sleepEnd = NOW_MS + 55 * 60_000; // 30 min asleep
+  const powerLogFile = path.join(root, "pmset.log");
+  fs.writeFileSync(
+    powerLogFile,
+    [
+      `${pmsetStamp(sleepStart)} Sleep               \tEntering Sleep state due to 'Idle Sleep'`,
+      `${pmsetStamp(sleepEnd)} Wake                \tWake from Normal Sleep`,
+    ].join("\n") + "\n",
+  );
+  const env = envWithoutLinearKey({ MONO_POWER_LOG_FILE: powerLogFile });
+
+  const s1 = enqueueIssueStarted({ issueKey: "ACME-101", attempt: 1, root, nowMs: NOW_MS, env });
+  const r1 = enqueueIssueInReview({ issueKey: "ACME-101", attempt: 1, pr: 5, root, nowMs: NOW_MS, env });
 
   const child = spawn(
     process.execPath,
     [
+      "--import", clock.preloadUrl,
       watchScript,
       "--root", root,
-      "--config", configPath,
       "--interval-sec", "1",
-      "--reconcile-interval-sec", "3600",
-      "--idle-sec", "3600",
+      "--linear-sync-interval-sec", String(DEFAULT_NOTIFY_INTERVAL_SEC),
+      "--linear-sync-remind-sec", String(DEFAULT_REMIND_INTERVAL_SEC),
+      "--idle-sec", "360000",
     ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, LINEAR_API_KEY: FAKE_KEY, MONO_LINEAR_API_URL: apiUrl, MONO_LINEAR_SYNC_DIR: journalDir },
-    },
+    { env, stdio: ["ignore", "pipe", "pipe"] },
   );
+  let stdout = "";
   let stderr = "";
-  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  child.stdout.on("data", (c) => { stdout += c; });
+  child.stderr.on("data", (c) => { stderr += c; });
   t.after(() => { try { child.kill("SIGTERM"); } catch {} });
 
-  const stateFile = path.join(root, "linear-reconcile.json");
-  const ledgerFile = path.join(root, "ledger.md");
-  const deadline = Date.now() + 15_000;
-  while (
-    Date.now() < deadline &&
-    (!fs.existsSync(stateFile) || !fs.existsSync(ledgerFile) || !/watch-workers: linear-sync reconcile/.test(stderr))
-  ) {
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  assert.equal(await waitFor(() => /EVENT:linear-sync 2 pending/.test(stdout)), true, stderr);
+  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1);
+
+  clock.setNow(NOW_MS + 70 * 60_000);
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1, "must not remind before 60 awake minutes");
+
+  clock.setNow(NOW_MS + 91 * 60_000);
+  assert.equal(await waitFor(() => (stdout.match(/EVENT:linear-sync 2 pending/g) ?? []).length === 2), true, `expected hourly reminder; stdout=${stdout} stderr=${stderr}`);
+
+  ackOutbox({ root, ids: [s1.id, r1.id], env });
+  clock.setNow(NOW_MS + 160 * 60_000);
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 2, "no reminder once outbox is empty");
+  assert.equal(readEvents(root).events.filter((e) => e.event === "linear-sync").length, 2);
+
   child.kill("SIGTERM");
-  await new Promise((resolve) => child.once("exit", resolve));
-
-  assert.ok(fs.existsSync(stateFile), `expected linear-reconcile.json to be written; stderr=${stderr}`);
-  assert.ok(fs.existsSync(ledgerFile), `expected ledger.md to be written; stderr=${stderr}`);
-  assert.equal(linear.getProject("p-watch").targetDate, "2026-12-22");
-  const ledger = fs.readFileSync(ledgerFile, "utf8");
-  assert.match(ledger, /LINEAR_RECONCILE/);
-  assert.match(stderr, /watch-workers: linear-sync reconcile/);
+  await new Promise((r) => child.once("exit", r));
 });
 
-test("projectUpdate and setDates update dates and post clean updates idempotently", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    projects: [{ id: "p-dates", name: "Даты и апдейты", statusType: "started", startDate: null, targetDate: null }],
-    issues: [{ identifier: "ACME-65", title: "Поправить фильтр", projectId: "p-dates", stateName: "In Progress", estimate: 5 }],
-  });
+test("watch-workers batches new records under 10-awake-minute throttle and enqueues daily reconcile after 24 awake hours", async (t) => {
+  const root = makeWatcherRoot(t, "ls-watch-batch-rec-");
+  const clock = writeMutableClockPreload(root, NOW_MS);
+  const sleepStart = NOW_MS + 3 * 60_000;
+  const sleepEnd = NOW_MS + 13 * 60_000; // 10 min sleep
+  const powerLogFile = path.join(root, "pmset.log");
+  fs.writeFileSync(
+    powerLogFile,
+    [
+      `${pmsetStamp(sleepStart)} Sleep               \tEntering Sleep state due to 'Idle Sleep'`,
+      `${pmsetStamp(sleepEnd)} Wake                \tWake from Normal Sleep`,
+    ].join("\n") + "\n",
+  );
+  const env = envWithoutLinearKey({ MONO_POWER_LOG_FILE: powerLogFile });
+  enqueueIssueStarted({ issueKey: "ACME-201", attempt: 1, root, nowMs: NOW_MS, env });
 
-  const dRes = await setDates("ACME-65", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(dRes.ok, true);
-  assert.equal(linear.getIssue("ACME-65").dueDate, "2026-12-26");
-  assert.equal(linear.getProject("p-dates").startDate, "2026-12-23");
-  assert.equal(linear.getProject("p-dates").targetDate, "2026-12-26");
-
-  const uRes = await projectUpdate({
-    projectId: "p-dates",
-    summary: "Фильтр работает без задержек",
-    next: "Выгрузка отчёта",
-    issueKey: "ACME-65",
-    issueUrl: "https://linear.app/acme/issue/ACME-65",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(uRes.ok, true);
-  assertCleanRussianUpdate(uRes.body, "direct projectUpdate");
-
-  const uRes2 = await projectUpdate({
-    projectId: "p-dates",
-    summary: "Фильтр работает без задержек",
-    issueKey: "ACME-65",
-    issueUrl: "https://linear.app/acme/issue/ACME-65",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(uRes2.skipped, true);
-  assert.equal(linear.getProject("p-dates").projectUpdates.length, 1);
-});
-
-test("round 2: two separate machine journals re-read Linear marker before write so second write is skipped, and reconcile applies 0-120s jitter", async (t) => {
-  const journalA = makeJournalDir(t, "mono-machine-a-");
-  const journalB = makeJournalDir(t, "mono-machine-b-");
-  const linear = createFakeLinear({
-    projects: [{ id: "p-cross", name: "Синхронизация машин", statusType: "started", startDate: "2026-12-20", targetDate: "2026-12-30" }],
-    issues: [
-      { identifier: "ACME-201", title: "Быстрый экспорт", projectId: "p-cross", stateName: "In Review" },
-      { identifier: "ACME-202", title: "История действий", projectId: "p-cross", stateName: "Todo" },
+  const child = spawn(
+    process.execPath,
+    [
+      "--import", clock.preloadUrl,
+      watchScript,
+      "--root", root,
+      "--repo", "acme/app",
+      "--interval-sec", "1",
+      "--linear-sync-interval-sec", String(DEFAULT_NOTIFY_INTERVAL_SEC),
+      "--reconcile-interval-sec", String(DEFAULT_RECONCILE_INTERVAL_SEC),
+      "--idle-sec", "360000",
     ],
-  });
+    { env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (c) => { stdout += c; });
+  child.stderr.on("data", (c) => { stderr += c; });
+  t.after(() => { try { child.kill("SIGTERM"); } catch {} });
 
-  // Machine A writes update using journalA.
-  const resA = await issueMerged("ACME-201", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir: journalA, nowMs: NOW_MS });
-  assert.equal(resA.ok, true);
-  assert.equal(linear.getProject("p-cross").projectUpdates.length, 1);
+  assert.equal(await waitFor(() => /EVENT:linear-sync 1 pending/.test(stdout)), true, stderr);
 
-  // Machine B runs with a completely separate empty journalB -> re-reads Linear right before write and skips!
-  const resB = await issueMerged("ACME-201", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir: journalB, nowMs: NOW_MS });
-  assert.equal(resB.ok, true);
-  assert.equal(linear.getProject("p-cross").projectUpdates.length, 1, "second machine must see first write and skip");
+  clock.setNow(NOW_MS + 2 * 60_000);
+  enqueueIssueInReview({ issueKey: "ACME-201", attempt: 1, pr: 9, root, nowMs: NOW_MS + 2 * 60_000, env });
+  enqueueIssueMerged({ issueKey: "ACME-201", pr: 9, root, nowMs: NOW_MS + 2 * 60_000, env });
+  clock.setNow(NOW_MS + 15 * 60_000);
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1);
 
-  // Same for releaseUpdate across two separate journals.
-  const relA = await releaseUpdate({ version: "3.1.0", issues: ["ACME-201"], projectId: "p-cross", apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir: journalA, nowMs: NOW_MS });
-  assert.equal(relA.ok, true);
-  const relB = await releaseUpdate({ version: "3.1.0", issues: ["ACME-201"], projectId: "p-cross", apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir: journalB, nowMs: NOW_MS });
-  assert.equal(relB.skipped, true);
-  assert.equal(linear.getProject("p-cross").projectUpdates.filter((u) => u.body.includes("Вышла версия 3.1.0")).length, 1);
+  clock.setNow(NOW_MS + 21 * 60_000);
+  assert.equal(await waitFor(() => /EVENT:linear-sync 3 pending/.test(stdout)), true, stderr);
 
-  // Reconcile random jitter 0-120s is applied before pass when enabled.
-  const slept = [];
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-jitter-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const jitRes = await reconcile({
-    root,
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir: journalA,
-    nowMs: NOW_MS,
-    jitterMs: 120_000,
-    random: () => 0.5,
-    sleep: async (ms) => { slept.push(ms); },
-    ghJson: () => [],
-  });
-  assert.equal(jitRes.ok, true);
-  assert.deepEqual(slept, [60_000]);
+  clock.setNow(NOW_MS + 86_400_000 + 15 * 60_000);
+  assert.equal(await waitFor(() => /EVENT:linear-sync 4 pending/.test(stdout)), true, `expected reconcile + 4 pending; stdout=${stdout} stderr=${stderr}`);
+  assert.ok(readPendingOutbox(root).some((r) => r.event === "reconcile" && r.repos?.includes("acme/app")));
+  assert.ok(readLinearSyncState(root).lastReconcileAt);
+
+  child.kill("SIGTERM");
+  await new Promise((r) => child.once("exit", r));
 });
 
-test("round 2: stale journal key (>10m, dead PID, absent in Linear) is reclaimed and published while live/fresh/posted keys hold", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    projects: [{ id: "p-stale", name: "Восстановление ключа", statusType: "started", startDate: "2026-12-20", targetDate: "2026-12-30" }],
-    issues: [
-      { identifier: "ACME-210", title: "Первая фича", projectId: "p-stale", stateName: "Done" },
-      { identifier: "ACME-211", title: "Вторая фича", projectId: "p-stale", stateName: "Done" },
-      { identifier: "ACME-212", title: "Третья фича", projectId: "p-stale", stateName: "Todo" },
-    ],
-  });
+test("isNotifyDue, isRemindDue, and isReconcileDue compute awake intervals accurately", () => {
+  const sleep = [{ type: "Sleep", at: NOW_MS + 60_000 }, { type: "Wake", at: NOW_MS + 660_000 }]; // 10 min sleep
+  assert.equal(isNotifyDue({ lastEmittedAt: null }, NOW_MS, 600, () => []), true);
+  assert.equal(isNotifyDue({ lastEmittedAt: NOW_ISO }, NOW_MS + 15 * 60_000, 600, () => sleep), false);
+  assert.equal(isNotifyDue({ lastEmittedAt: NOW_ISO }, NOW_MS + 20 * 60_000, 600, () => sleep), true);
 
-  // 1. Fresh key (2 min old, dead PID) -> NOT stale yet -> skipped.
-  const key210 = journalKeyProjectIssueUpdate("p-stale", "ACME-210");
-  atomicJson(path.join(journalDir, key210), {
-    key: key210,
-    pid: 999999,
-    procStartEpoch: 1577836800,
-    claimedAt: new Date(NOW_MS - 2 * 60_000).toISOString(),
-  });
-  const freshSkip = await projectUpdate({
-    projectId: "p-stale",
-    summary: "Первая фича готова",
-    issueKey: "ACME-210",
-    issueUrl: "https://linear.app/acme/issue/ACME-210",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(freshSkip.skipped, true);
-  assert.equal(linear.getProject("p-stale").projectUpdates.length, 0);
+  assert.equal(isRemindDue({ lastEmittedAt: null }, NOW_MS, 3600, () => []), false);
+  assert.equal(isRemindDue({ lastEmittedAt: NOW_ISO }, NOW_MS + 65 * 60_000, 3600, () => sleep), false);
+  assert.equal(isRemindDue({ lastEmittedAt: NOW_ISO }, NOW_MS + 70 * 60_000, 3600, () => sleep), true);
 
-  // 2. Old key (15 min old > 10m), LIVE PID -> NOT stale -> skipped.
-  atomicJson(path.join(journalDir, key210), {
-    key: key210,
-    pid: process.pid,
-    procStart: processStart(process.pid),
-    procStartEpoch: processStartEpoch(process.pid),
-    claimedAt: new Date(NOW_MS - STALE_JOURNAL_KEY_MS - 5 * 60_000).toISOString(),
-  });
-  const liveSkip = await projectUpdate({
-    projectId: "p-stale",
-    summary: "Первая фича готова",
-    issueKey: "ACME-210",
-    issueUrl: "https://linear.app/acme/issue/ACME-210",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(liveSkip.skipped, true);
-  assert.equal(linear.getProject("p-stale").projectUpdates.length, 0);
+  assert.equal(isReconcileDue({ reconcileAnchorAt: null, lastReconcileAt: null }, NOW_MS, 86_400, () => []), false);
+  assert.equal(isReconcileDue({ reconcileAnchorAt: NOW_ISO }, NOW_MS + 86_400_000, 86_400, () => sleep), false);
+  assert.equal(isReconcileDue({ reconcileAnchorAt: NOW_ISO }, NOW_MS + 86_400_000 + 600_000, 86_400, () => sleep), true);
 
-  // 3. Stale key (15 min old > 10m, DEAD PID, absent in Linear) -> deleted, re-claimed, and published!
-  atomicJson(path.join(journalDir, key210), {
-    key: key210,
-    pid: 999999,
-    procStartEpoch: 1577836800,
-    claimedAt: new Date(NOW_MS - STALE_JOURNAL_KEY_MS - 5 * 60_000).toISOString(),
-  });
-  const reclaimed = await projectUpdate({
-    projectId: "p-stale",
-    summary: "Первая фича готова",
-    issueKey: "ACME-210",
-    issueUrl: "https://linear.app/acme/issue/ACME-210",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(reclaimed.ok, true);
-  assert.equal(reclaimed.skipped, undefined);
-  assert.equal(linear.getProject("p-stale").projectUpdates.length, 1);
-
-  // 4. Old key (15 min old, DEAD PID), marker IS present in Linear -> stays skipped, no duplicate!
-  atomicJson(path.join(journalDir, key210), {
-    key: key210,
-    pid: 999999,
-    procStartEpoch: 1577836800,
-    claimedAt: new Date(NOW_MS - STALE_JOURNAL_KEY_MS - 5 * 60_000).toISOString(),
-  });
-  const presentSkip = await projectUpdate({
-    projectId: "p-stale",
-    summary: "Первая фича готова",
-    issueKey: "ACME-210",
-    issueUrl: "https://linear.app/acme/issue/ACME-210",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-  });
-  assert.equal(presentSkip.skipped, true);
-  assert.equal(linear.getProject("p-stale").projectUpdates.length, 1);
-});
-
-test("round 2: Done issue never reverts to In Review or In Progress even when closed between read and write", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    issues: [
-      { identifier: "ACME-220", stateName: "In Progress" },
-      { identifier: "ACME-221", stateName: "Backlog" },
-      { identifier: "ACME-222", stateName: "Canceled" },
-    ],
-  });
-
-  // Simulate race: ACME-220 merges to Done right after LinearSyncIssue read, before LinearSyncIssueState re-read!
-  linear.setOnQuery(({ query }) => {
-    if (query.includes("query LinearSyncIssueState")) {
-      linear.setIssueState("ACME-220", "Done");
-    }
-  });
-  const revRes = await issueInReview("ACME-220", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir });
-  assert.equal(revRes.ok, true);
-  assert.equal(revRes.skipped, true);
-  assert.equal(revRes.reason, "already-closed");
-  assert.equal(linear.getIssue("ACME-220").state.name, "Done");
-  assert.equal(linear.mutations.filter((m) => m.op === "issueUpdate").length, 0);
-
-  // Same race for issueStarted: ACME-221 closes to Done before LinearSyncIssueState -> must NOT revert to In Progress!
-  linear.setOnQuery(({ query }) => {
-    if (query.includes("query LinearSyncIssueState")) {
-      linear.setIssueState("ACME-221", "Done");
-    }
-  });
-  const startRes = await issueStarted("ACME-221", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(startRes.ok, true);
-  assert.equal(startRes.skipped, true);
-  assert.equal(startRes.reason, "already-closed");
-  assert.equal(linear.getIssue("ACME-221").state.name, "Done");
-  assert.equal(linear.mutations.filter((m) => m.op === "issueUpdate").length, 0);
-
-  // Already-Canceled issue is also never moved by issueStarted or issueInReview.
-  linear.setOnQuery(null);
-  const canceledStart = await issueStarted("ACME-222", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(canceledStart.skipped, true);
-  assert.equal(linear.getIssue("ACME-222").state.type, "canceled");
-});
-
-test("round 2: issueMerged never completes Paused or Backlog project (shared canAutoCompleteProject rule)", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const linear = createFakeLinear({
-    projects: [
-      { id: "p-paused-merge", name: "Замороженный проект", statusType: "paused" },
-      { id: "p-backlog-merge", name: "Проект в бэклоге", statusType: "backlog" },
-    ],
-    issues: [
-      { identifier: "ACME-230", title: "Единственная задача на паузе", projectId: "p-paused-merge", stateName: "In Review" },
-      { identifier: "ACME-231", title: "Единственная задача в бэклоге", projectId: "p-backlog-merge", stateName: "In Review" },
-    ],
-  });
-
-  assert.equal(canAutoCompleteProject({ status: { type: "paused" } }, [{ state: { type: "completed" } }]), false);
-  assert.equal(canAutoCompleteProject({ status: { type: "backlog" } }, [{ state: { type: "completed" } }]), false);
-  assert.equal(canAutoCompleteProject({ status: { type: "canceled" } }, [{ state: { type: "completed" } }]), false);
-  assert.equal(canAutoCompleteProject({ status: { type: "started" } }, [{ state: { type: "completed" } }]), true);
-
-  const resPaused = await issueMerged("ACME-230", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(resPaused.ok, true);
-  assert.equal(linear.getIssue("ACME-230").state.name, "Done");
-  assert.equal(linear.getProject("p-paused-merge").status.type, "paused", "merge must NOT complete Paused project");
-  assert.equal(linear.getProject("p-paused-merge").projectUpdates.length, 1);
-  assert.doesNotMatch(linear.getProject("p-paused-merge").projectUpdates[0].body, /^\*\*Проект завершён:/);
-
-  const resBacklog = await issueMerged("ACME-231", { apiKey: FAKE_KEY, fetchImpl: linear.fetchImpl, journalDir, nowMs: NOW_MS });
-  assert.equal(resBacklog.ok, true);
-  assert.equal(linear.getProject("p-backlog-merge").status.type, "backlog", "merge must NOT complete Backlog project");
-});
-
-test("round 2: projectCompleted publishes final update FIRST; if publication fails, status stays unchanged and next reconcile completes it", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-fail-final-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
-  const linear = createFakeLinear({
-    projects: [{ id: "p-final-fail", name: "Финальный апдейт", statusType: "started", startDate: "2026-12-10", targetDate: "2026-12-30" }],
-    issues: [{ identifier: "ACME-240", title: "Последняя задача", projectId: "p-final-fail", stateName: "In Review" }],
-    mutationFail: { projectUpdateCreate: "success-false" },
-  });
-
-  // Merge marks issue Done, tries final update FIRST -> fails -> project MUST stay started (NOT Completed)!
-  const failRes = await issueMerged("ACME-240", {
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS,
-    warn: () => {},
-  });
-  assert.equal(failRes.ok, false);
-  assert.equal(linear.getIssue("ACME-240").state.name, "Done");
-  assert.equal(linear.getProject("p-final-fail").status.type, "started", "project must stay started when final update fails");
-  assert.equal(linear.getProject("p-final-fail").projectUpdates.length, 0);
-  assert.equal(fs.existsSync(path.join(journalDir, journalKeyProjectCompleted("p-final-fail"))), false);
-
-  // Next reconcile after Linear recovers posts final update FIRST, then transitions project to Completed!
-  linear.mutFail.projectUpdateCreate = null;
-  const mutsBefore = linear.mutations.length;
-  const recRes = await reconcile({
-    root,
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: NOW_MS + 60_000,
-    ghJson: () => [],
-  });
-  assert.equal(recRes.ok, true);
-  assert.equal(recRes.counts.completed, 1);
-  assert.equal(linear.getProject("p-final-fail").status.type, "completed");
-  assert.equal(linear.getProject("p-final-fail").projectUpdates.length, 1);
-  // Verify exact mutation order: projectUpdateCreate happened BEFORE projectUpdate!
-  const newMuts = linear.mutations.slice(mutsBefore).filter((m) => !m.failed);
-  const idxCreate = newMuts.findIndex((m) => m.op === "projectUpdateCreate");
-  const idxStatus = newMuts.findIndex((m) => m.op === "projectUpdate");
-  assert.ok(idxCreate >= 0 && idxStatus > idxCreate, `expected projectUpdateCreate before projectUpdate, got ${JSON.stringify(newMuts)}`);
-});
-
-test("round 2: repeating retire --mode cancel on current attempt retries failed Linear cancel and is idempotent afterwards", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-repeat-"));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const root = path.join(scratch, "root");
-  const wt = path.join(scratch, "wt");
-  fs.mkdirSync(path.join(root, "logs"), { recursive: true });
-  fs.mkdirSync(path.join(root, "reports"), { recursive: true });
-  fs.mkdirSync(wt, { recursive: true });
-
-  const linear = createFakeLinear({
-    issues: [{ identifier: "ACME-250", stateName: "In Progress" }],
-    failMode: "http-500",
-  });
-  const apiUrl = await linear.startHttpServer(t);
-
-  atomicJson(path.join(root, "attempts.json"), { "ACME-250": 2 });
-  atomicJson(path.join(root, "workers.json"), {
-    "ACME-250": {
-      issue: "ACME-250",
-      attempt: 2,
-      stage: "mono-deliver",
-      worktree: wt,
-      pid: 999995,
-      procStart: "Mon Jan  1 00:00:00 2020",
-      procStartEpoch: 1577836800,
-    },
-  });
-
-  const envClean = {
-    ...verificationEnvironment(process.env),
-    LINEAR_API_KEY: FAKE_KEY,
-    MONO_LINEAR_API_URL: apiUrl,
-    MONO_LINEAR_SYNC_DIR: journalDir,
-  };
-
-  const runRetire = () => new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        path.join(checkout, "scripts/orchestrator/retire.mjs"),
-        "--root", root,
-        "--issue", "ACME-250",
-        "--attempt", "2",
-        "--mode", "cancel",
-        "--reason", "Отменили задачу",
-      ],
-      { env: envClean, stdio: ["ignore", "pipe", "pipe"] },
-    );
-    let out = "";
-    child.stdout.on("data", (d) => { out += d; });
-    child.stderr.on("data", (d) => { out += d; });
-    child.once("exit", (code) => resolve({ code, out }));
-  });
-
-  // 1st call while Linear returns 500 -> local retire completes (plan.completedAt + receipt written), Linear still In Progress.
-  const r1 = await runRetire();
-  assert.equal(r1.code, 0, r1.out);
-  await new Promise((r) => setTimeout(r, 250));
-  assert.equal(linear.getIssue("ACME-250").state.name, "In Progress");
-
-  // 2nd call on the same current attempt after Linear recovers -> retries background issueCanceled even though local plan is complete!
-  linear.setFailMode(null);
-  const r2 = await runRetire();
-  assert.equal(r2.code, 0, r2.out);
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && (linear.getIssue("ACME-250").state.type !== "canceled" || linear.getIssue("ACME-250").comments.length === 0)) {
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  assert.equal(linear.getIssue("ACME-250").state.type, "canceled");
-  assert.equal(linear.getIssue("ACME-250").comments.length, 1);
-
-  // 3rd call is idempotent (no duplicate comment).
-  const r3 = await runRetire();
-  assert.equal(r3.code, 0, r3.out);
-  await new Promise((r) => setTimeout(r, 250));
-  assert.equal(linear.getIssue("ACME-250").comments.length, 1);
-  assert.equal(fs.existsSync(path.join(journalDir, "posted", journalKeyIssueCanceled("ACME-250"))), true);
-});
-
-test("round 2: repeat reconcile 3 days later advances lastRunAt without spamming unchanged items and posts when new movement occurs", async (t) => {
-  const journalDir = makeJournalDir(t);
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-rec-3days-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
-  const DAY0_ISO = "2026-12-23T12:00:00.000Z";
-  const DAY0_MS = Date.parse(DAY0_ISO);
-  const DAY3_ISO = "2026-12-26T12:00:00.000Z";
-  const DAY3_MS = Date.parse(DAY3_ISO);
-  const DAY6_ISO = "2026-12-29T12:00:00.000Z";
-  const DAY6_MS = Date.parse(DAY6_ISO);
-
-  const linear = createFakeLinear({
-    projects: [
-      {
-        id: "p-3d",
-        name: "Регулярная сверка",
-        statusType: "started",
-        startDate: "2026-12-10",
-        targetDate: "2026-12-31",
-        projectUpdates: [{ id: "u-init", body: "**Старт**\n\nНачали работы.", createdAt: "2026-12-20T10:00:00.000Z" }],
-      },
-    ],
-    issues: [
-      { identifier: "ACME-260", title: "Зависшая задача", projectId: "p-3d", stateName: "In Progress", startedAt: "2026-12-21T08:00:00.000Z", updatedAt: "2026-12-21T08:00:00.000Z" },
-      { identifier: "ACME-261", title: "Первая закрытая задача", projectId: "p-3d", stateName: "Done", completedAt: "2026-12-22T09:00:00.000Z", updatedAt: "2026-12-22T09:00:00.000Z" },
-      { identifier: "ACME-262", title: "Будущая задача", projectId: "p-3d", stateName: "Todo", updatedAt: "2026-12-20T09:00:00.000Z" },
-    ],
-  });
-
-  // Day 0: posts 1 stale comment on ACME-260 and 1 progress update on p-3d.
-  linear.setNow(DAY0_ISO);
-  const run0 = await reconcile({
-    root,
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: DAY0_MS,
-    ghJson: () => [],
-  });
-  assert.equal(run0.ok, true);
-  assert.equal(run0.counts.stale, 1);
-  assert.equal(run0.counts.updates, 1);
-  assert.equal(readReconcileState(root).lastRunAt, DAY0_ISO);
-
-  // Day 3 (+72h): due again; nothing moved -> advances lastRunAt, ZERO spam comments or updates!
-  assert.equal(isReconcileDue(readReconcileState(root), DAY3_MS, 86_400, () => []), true);
-  linear.setNow(DAY3_ISO);
-  const run3 = await reconcile({
-    root,
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: DAY3_MS,
-    ghJson: () => [],
-  });
-  assert.equal(run3.ok, true);
-  assert.deepEqual(run3.counts, { done: 0, stale: 0, updates: 0, dates: 0, completed: 0 });
-  assert.equal(readReconcileState(root).lastRunAt, DAY3_ISO);
-  assert.equal(linear.getIssue("ACME-260").comments.length, 1);
-  assert.equal(linear.getProject("p-3d").projectUpdates.length, 2);
-
-  // Day 4: ACME-262 moves to Done; Day 6 (+72h): reconcile posts 1 new progress update while ACME-260 stays at 1 stale comment!
-  linear.setNow("2026-12-27T10:00:00.000Z");
-  linear.setIssueState("ACME-262", "Done");
-  linear.getIssue("ACME-262").completedAt = "2026-12-27T10:00:00.000Z";
-  linear.setNow(DAY6_ISO);
-  const run6 = await reconcile({
-    root,
-    teamKey: "ACME",
-    apiKey: FAKE_KEY,
-    fetchImpl: linear.fetchImpl,
-    journalDir,
-    nowMs: DAY6_MS,
-    ghJson: () => [],
-  });
-  assert.equal(run6.ok, true);
-  assert.equal(run6.counts.updates, 1);
-  assert.equal(run6.counts.stale, 0);
-  assert.equal(linear.getProject("p-3d").projectUpdates.length, 3);
-  assert.equal(linear.getIssue("ACME-260").comments.length, 1);
-  assert.equal(typeof journalKeyReleaseUpdate("p-3d", "1.0.0"), "string");
-});
-
-test("CLI --help exits 0 and text helpers strip long dashes, SHAs, PR numbers, and format DD.MM.YYYY", () => {
-  const res = spawnSync(process.execPath, [cliScript, "--help"], { encoding: "utf8" });
-  assert.equal(res.status, 0);
-  assert.match(res.stdout, /reconcile/);
-  assert.equal(formatDateRu("2026-12-23"), "23.12.2026");
-  const clean = sanitizeProductText("ACME-1: Новая кнопка — PR #123 abc1234 (2026-12-23)");
-  assert.equal(/[—–]/.test(clean), false);
-  assert.doesNotMatch(clean, /#123|abc1234|ACME-1/);
-  assert.match(clean, /23\.12\.2026/);
-  const body = formatProjectUpdateBody({
-    title: "Кнопка оплаты — теперь работает быстрее PR #9",
-    summary: "Оплата проходит за один шаг без задержки.",
-    next: "История платежей",
-    issueKey: "ACME-1",
-    issueUrl: "https://linear.app/acme/issue/ACME-1",
-  });
-  assertCleanRussianUpdate(body, "formatProjectUpdateBody");
-  const relBody = formatReleaseUpdateBody({
-    version: "v3.0.0",
-    issues: [{ identifier: "ACME-1", url: "https://linear.app/acme/issue/ACME-1" }],
-    dateMs: NOW_MS,
-  });
-  assert.equal(/[—–]/.test(relBody), false);
-  assert.match(relBody, /^\*\*Вышла версия 3\.0\.0\*\*/);
-  assert.match(relBody, /23\.12\.2026/);
-  assert.equal(typeof postedJournalDir(), "string");
+  const id = stableEventId({ event: "issue-started", issue: "ACME-1", attempt: 1 });
+  const formatted = formatPendingOutput([{ id, at: NOW_ISO, date: "23.12.2026", event: "issue-started", issue: "ACME-1" }], "/var/root");
+  assert.match(formatted, new RegExp(id));
 });

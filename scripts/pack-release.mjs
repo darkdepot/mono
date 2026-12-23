@@ -10,7 +10,7 @@ import { MAC_TESTS, runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
 import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
-import { releaseUpdate as syncReleaseUpdate, triggerReleaseUpdate } from "./linear-sync.mjs";
+import { enqueueReleaseUpdate } from "./linear-sync.mjs";
 import { extractIssueKey } from "./speed-report.mjs";
 
 export const RELEASE_VERIFICATION_CONTEXT = "mono/release-verification";
@@ -891,32 +891,47 @@ export function collectReleaseIssues(repo, commit, tag, env = process.env) {
   return found;
 }
 
-export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, pushed = true, background = false, env = process.env, releaseUpdateFn = null } = {}) {
+export function hasOpenReleaseDeploy({ root, repo, commit = "HEAD", githubRepo = null, env = process.env } = {}) {
+  if (!root) return false;
+  const deployDir = path.join(path.resolve(root), "landing", "deploy");
+  let names;
+  try { names = fs.readdirSync(deployDir).filter((n) => n.endsWith(".json")); }
+  catch { return false; }
+  if (!names.length) return false;
+  let sha = commit;
+  try { sha = resolveCommit(repo, commit, env); } catch {}
+  let lastVersionChange = null;
+  try { lastVersionChange = git(repo, ["log", "--first-parent", "-1", "--format=%H", sha, "--", "VERSION"], env) || null; } catch {}
+  const resolvedRepo = parseGithubRepo(repo, { env, githubRepo });
+  for (const name of names) {
+    let run;
+    try { run = readJson(path.join(deployDir, name)); } catch { continue; }
+    if (!run || typeof run !== "object" || run.closedAt || run.supersededBy || !run.merge) continue;
+    if (resolvedRepo && run.repo && run.repo !== resolvedRepo) continue;
+    const isPack = run.release === true || (Array.isArray(run.targets) && run.targets.some((t) => t?.recipe?.kind === "pack"));
+    if (!isPack) continue;
+    if (run.merge === sha || (lastVersionChange && run.merge === lastVersionChange)) return true;
+  }
+  return false;
+}
+
+export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, projectId = null, projects = [], pushed = true, env = process.env, releaseUpdateFn = null } = {}) {
   if (pushed === false) return { ok: true, skipped: true, reason: "not-pushed" };
   const version = String(tag ?? "").trim().replace(/^v/i, "");
   if (!version) return { ok: true, skipped: true, reason: "no-version" };
   let sha = commit;
   try { sha = resolveCommit(repo, commit, env); } catch {}
-  const issues = collectReleaseIssues(repo, sha, tag, env);
-  const configPath = path.join(repo, ".agents/mono-workflow.config.json");
-  const resolvedConfig = fs.existsSync(configPath) ? configPath : null;
-  const resolvedRepo = parseGithubRepo(repo, { env, githubRepo });
-  if (background && !releaseUpdateFn) {
-    const launched = triggerReleaseUpdate({
-      version,
-      issues,
-      root,
-      configPath: resolvedConfig,
-      repo: resolvedRepo,
-      env,
-    });
-    return { ok: true, background: true, ...launched };
+  if (hasOpenReleaseDeploy({ root, repo, commit: sha, githubRepo, env })) {
+    return { ok: true, skipped: true, reason: "deploy-in-progress" };
   }
-  return (releaseUpdateFn ?? syncReleaseUpdate)({
+  const issues = collectReleaseIssues(repo, sha, tag, env);
+  const resolvedRepo = parseGithubRepo(repo, { env, githubRepo });
+  return (releaseUpdateFn ?? enqueueReleaseUpdate)({
     version,
     issues,
+    projectId,
+    projects,
     root,
-    configPath: resolvedConfig,
     repo: resolvedRepo,
     env,
   });
@@ -1022,7 +1037,6 @@ if (isMain(import.meta.url)) {
             commit: result.commit,
             githubRepo: options.githubRepo,
             pushed: result.pushed,
-            background: true,
           });
         } catch (error) {
           console.error(`linear-sync: warning: releaseUpdate(${options.tag}) failed: ${error?.message ?? error}`);
