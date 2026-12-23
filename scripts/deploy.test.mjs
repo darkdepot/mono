@@ -4804,8 +4804,10 @@ test('MONO-1150 review 3: repeating original rollback after repair merge+prove p
   assert.equal(beforeRepeat.fix.head, F);
   assert.equal(beforeRepeat.deployment.id, 'fix');
 
-  // Repeat original rollback on MONO-423 (without repairIssue): must keep fix, deployment, issue, and phase.
-  await f.call('rollback');
+  // Repeat original rollback on MONO-423 (without repairIssue): must not mutate rollback record and must return stopped without writing stop.
+  const repeat = await f.call('rollback');
+  assert.equal(repeat.state, 'stopped');
+  assert.match(repeat.reason, /починка уже привязана/);
   const afterRepeat = JSON.parse(fs.readFileSync(f.rbFile()));
   assert.deepEqual(afterRepeat.fix, beforeRepeat.fix);
   assert.deepEqual(afterRepeat.deployment, beforeRepeat.deployment);
@@ -4818,6 +4820,52 @@ test('MONO-1150 review 3: repeating original rollback after repair merge+prove p
   await f.check('scenario', 'green', 'fix', 'browser', 1, repairReq);
   const ret = await f.call('return', repairReq);
   assert.equal(ret.state, 'awaiting-prod-check');
+});
+
+test('MONO-1150 review 5: repeating original rollback during awaiting-prod leaves run/record untouched so return and outcome finish', async t => {
+  const f = fixture(t);
+  await f.badNew();
+  const rb = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rb.state, 'rolled-back');
+  // Original deploy run stays open; repair merges, proves, and promotes to production (awaiting-prod).
+  const repairReq = { issue: 'MONO-424', head: F, certificate: cert(F, 'MONO-424') };
+  f.mutate(s => {
+    s.head = F;
+    s.merge = FM;
+    s.main = FM;
+    s.merged = false;
+    s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+    s.deployments.fix = { ...s.deployments.new, id: 'fix', url: 'fix.vercel.app', meta: { githubCommitSha: FM }, gitSource: { sha: FM }, readySubstate: 'STAGED' };
+    s.project.latestDeployments = [s.deployments.fix];
+  });
+  await f.call('merge', { ...repairReq, fix: 'MONO-424' });
+  await f.call('prove', repairReq);
+  await f.check('quick', 'green', 'fix', 'browser', 1, repairReq);
+  await f.check('scenario', 'green', 'fix', 'browser', 1, repairReq);
+  assert.equal((await f.call('return', repairReq)).state, 'awaiting-prod-check');
+  assert.equal(f.read().domain.id, 'fix');
+  const rbBefore = JSON.parse(fs.readFileSync(f.rbFile()));
+  assert.equal(rbBefore.phase, 'awaiting-prod');
+
+  // Repeating original rollback must not claim prod is on old, must not call Vercel rollback again, must not write run.stop, and must leave rollback file intact.
+  const callsBefore = f.read().calls.length;
+  const repeat = await f.call('rollback');
+  assert.equal(repeat.state, 'stopped');
+  assert.match(repeat.reason, /починка уже привязана/);
+  assert.doesNotMatch(repeat.lines.join('\n'), /Прод на прошлой версии/i);
+  assert.equal(f.read().calls.length, callsBefore, 'early stopped reply must not invoke Vercel rollback');
+  assert.equal(f.savedRun().stop, undefined, 'early stopped reply must not write stop into deploy run');
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.rbFile())), rbBefore);
+  assert.equal(f.read().domain.id, 'fix');
+
+  // Repair return and outcome complete cleanly to verified production delivery.
+  await f.check('scenario', 'green', 'fix', 'domain', 1, repairReq);
+  assert.equal((await f.call('return', repairReq)).state, 'returned');
+  assert.equal(fs.existsSync(f.rbFile()), false);
+  const out = await f.call('outcome', repairReq);
+  assert.equal(out.state, 'closed');
+  assert.equal(out.outcome, 'выкатили и проверили');
 });
 
 test('MONO-1150 review 4: scenario-only browser rollback reports scenario failure instead of domain quick check', async t => {
