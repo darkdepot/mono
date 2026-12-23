@@ -1308,4 +1308,3 @@ export function computePlaceSnapshotSha256(placeDir, { kind = 'claude', workbenc
     return { ok: false, sha256: null, reason: error.message };
   }
 }
-

@@ -1029,4 +1029,3 @@ export function locateSessionJournal(configDir, claudeId, cwd = null) {
   }
   return null;
 }
-
