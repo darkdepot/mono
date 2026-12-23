@@ -17,12 +17,10 @@
 - Runtime scripts: {{runtime_scripts}}
 - Product: {{product}}
 - evidenceRoot: {{evidence_root}} (вне корней записи исполнителя)
-- Model routes: {{model_routes}}
-- Preflight pins: {{preflight_pins}}
 - workerWritableRoots: {{writable_roots}} (внутри корня оркестратора только `reports/`; скопируй в `capsule.writable_roots`)
 - Сбор ревью: коллектор запускает `collect:true` вне песочницы; исполнитель только `collect:false`
 - Round request: {{round_request}}
-- Worktree/branch: {{worktree}} / {{branch}}
+- Worktree/branch/base: {{worktree}} / {{branch}} / {{base}}
 - Сессия исполнителя: `{{issue}}: mono-deliver` | Карточка: `{{issue}}: доставка`
 - packVersion: `{{pack_version}}` | sourceCommit: `{{source_commit}}` | surfaceRevision: `{{surface_revision}}`
 
@@ -50,6 +48,9 @@
 <!-- live-run:start -->
 Для этой задачи закреплён `liveRun`: запроси ревью сразу после отчёта о коде. Ship дождётся прогона оркестратора на текущей голове; при провале чини в той же попытке.
 <!-- live-run:end -->
+<!-- screen-check:start -->
+Закреплён `screenCheck: true`: живую сверку экранов выполнит хост до первого круга ревью; до отчёта хоста на текущем `head` отмечай экран `unverified` с причиной «сверка экранов на хосте».
+<!-- screen-check:end -->
 ## Запрос сбора
 
 Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` и увеличивай номер сбора при повторе. В каталоге задания исполнителю открыты только `snapshot/design.json` и `snapshot/design/*.{png,json}`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с пустым стандартным вводом и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready`.
@@ -60,10 +61,8 @@
 
 ## Договор цели
 
-- Результат: {{outcome}}
-- Критерии проверки: {{verification_items}}
-  Сохрани дословно и по порядку в `verification_items` по `{{pack_root}}/references/worker-contract.md`.
-- Ограничения: {{constraints}}
+- Результат, критерии проверки и ограничения: см. разделы «Что сделать», «Как проверить» и «Ключевые контракты» / «Что не входит» в задаче ниже.
+- Сохрани пункты раздела «Как проверить» дословно и по порядку в `verification_items` по `{{pack_root}}/references/worker-contract.md`.
 - Смена подхода: {{approach_change}}
 - При сбое проверки сообщай честно, без обхода.
 
@@ -71,8 +70,8 @@
 
 - Транспорт: {{transport}} | Скилл доставки: {{delivery_skill}} (для `codex-cli` прочитай полностью)
 - Конфиг продукта: `.agents/mono-workflow.config.json`
-- Проверка пака: {{identity_command}} (одинарные кавычки, exit 0, `pack-state: identity verified`, не подменяй `SURFACE_REVISION`)
-- Песочница: штатные настройки хоста (запись {{writable_roots}}, сеть включена), границы фаз сохраняются
+- Проверка пака: выполни команду ниже (одинарные кавычки, exit 0, `pack-state: identity verified`, не подменяй `SURFACE_REVISION`)
+- Песочница: штатные настройки хоста (запись в `workerWritableRoots` выше, сеть включена), границы фаз сохраняются
 - Отчёт: {{mailbox}}; запасной {{fallback}}
 
 <!-- claude-delivery:start -->
@@ -98,13 +97,14 @@
 - PRD: {{prd}}
 - Tech Spec: {{spec}}
 - Задача: {{issue_body}}
+<!-- issue-only:start -->
 - Issue-only marker: {{marker}}
 - Verified label: {{label}}
 - Scope fingerprint: {{fingerprint}}
 - Issue-only config: {{issue_only_config}}
 - Owner approval: {{owner_approval}}
+<!-- issue-only:end -->
 - Context seam: {{context_seam}}
-- Решения: {{decisions}}
 
 ## Фаза старта
 

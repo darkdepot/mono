@@ -691,6 +691,13 @@ test("dispatch-placeholder-scope: inserted Issue fields stay literal and templat
   for (const template of ["{{missing}}", "{{}}", "{{issue_body}} {{missing}}"])
     assert.throws(() => renderDispatch(template, { issue_body: "Issue text" }), /unfilled dispatch placeholder/u);
   assert.throws(() => renderDispatch("{{issue_body}}", { issue_body: "" }), /unfilled dispatch placeholder/u);
+  const realTemplate = fs.readFileSync(path.join(checkout, "skills/orchestrator/templates/orchestrator-dispatch.md"), "utf8");
+  for (const retired of ["{{outcome}}", "{{verification_items}}", "{{constraints}}", "{{decisions}}", "{{model_routes}}", "{{preflight_pins}}"])
+    assert.equal(realTemplate.includes(retired), false, `retired duplicate placeholder ${retired} must stay removed`);
+  assert.equal(renderDispatch("a\n<!-- screen-check:start -->\nSC\n<!-- screen-check:end -->\nb", {}), "a\nb");
+  assert.match(renderDispatch("a\n<!-- screen-check:start -->\nSC\n<!-- screen-check:end -->\nb", { screen_check: true }), /SC/u);
+  assert.equal(renderDispatch("a\n<!-- issue-only:start -->\n- Marker: {{marker}}\n<!-- issue-only:end -->\nb", {}), "a\nb");
+  assert.match(renderDispatch("a\n<!-- issue-only:start -->\n- Marker: {{marker}}\n<!-- issue-only:end -->\nb", { issue_only: true, marker: "m1" }), /- Marker: m1/u);
 });
 
 test("accept-rejected-incomplete-ack: rejection consumes without allowing applied or blocked", async t => {
@@ -959,6 +966,17 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       retry(snapshot, 'full');
       assert.equal(fs.existsSync(path.join(preparedSnapshot, 'chain.json')), false, 'stray source reports do not create a chain');
       assert.equal(fs.existsSync(path.join(preparedSnapshot, 'predecessors')), false);
+      const renderedProject = fs.readFileSync(path.join(root, 'dispatch/MONO-999-a1/dispatch.md'), 'utf8');
+      const count = (text, needle) => text.split(needle).length - 1;
+      const approvalText = fs.readFileSync(path.join(snapshot, 'approval.md'), 'utf8').trim();
+      assert.equal(count(renderedProject, approvalText), 1, 'approval must appear once (no Решения duplicate)');
+      assert.equal(count(renderedProject, 'verify-pack-state.mjs'), 1, 'identity command must appear once');
+      assert.equal(count(renderedProject, '"modelRoutes"'), 1, 'modelRoutes must appear once inside collection_request');
+      assert.equal(count(renderedProject, '# Что сделать'), 1, 'Issue Что сделать must not be duplicated in Договор цели');
+      assert.equal(count(renderedProject, '# Как проверить'), 1, 'Issue Как проверить must not be duplicated in Договор цели');
+      for (const absent of ['- Preflight pins:', '- Model routes:', '- Решения:', '- Issue-only marker:', 'screenCheck: true'])
+        assert.equal(renderedProject.includes(absent), false, `project-first dispatch must omit ${absent}`);
+      assert.match(renderedProject, new RegExp(`Worktree/branch/base: .* / ${merged}`), 'base SHA stays visible without Preflight pins');
       const laneSource = path.join(scratch, "refused-lane-snapshot");
       write(path.join(laneSource, "issue-MONO-999.md"), body); write(path.join(laneSource, "approval.md"), "Approved lane fixture.");
       write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body.trimEnd()).digest("hex"),
@@ -967,8 +985,26 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       retry(laneSource, "short", ["--owner-comments", ownerComments(protectedComment("refused-lane-comments.json"),
         [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body.trimEnd()).digest("hex"))])]);
       assert.deepEqual(names(), ["approval.md", "idea", "issue-MONO-999.md", "issue-only.json"]);
+      const renderedLane = fs.readFileSync(path.join(root, 'dispatch/MONO-999-a1/dispatch.md'), 'utf8');
+      for (const present of ['- Issue-only marker: fixture marker', '- Verified label: issue-only', '- Scope fingerprint:', '- Issue-only config: enabled=true', '"id":"approval-fixture"'])
+        assert.equal(renderedLane.includes(present), true, `issue-only dispatch must keep ${present}`);
+      assert.equal(renderedLane.includes('[object Object]'), false, 'object ownerApproval must serialize cleanly');
       retry(snapshot, "short");
       assert.deepEqual(names(), ["approval.json", "approval.md", "idea", "issue-MONO-999.md", "issue-context.json", "prd-extract.md", "project-brief.md", "spec-extract.md"]);
+    });
+    await t.test("dispatch-required-issue-sections: missing sections still refuse without duplicate placeholders", () => {
+      try {
+        for (const [label, mutated, missing] of [
+          ["missing-what", body.replace("# Что сделать", "# Другое"), "Что сделать"],
+          ["missing-verify", body.replace("# Как проверить", "# Другое"), "Как проверить"],
+          ["missing-constraints", body.replace("# Ключевые контракты", "# Другое").replace("# Что не входит", "# Ещё другое"), "Что не входит"],
+        ]) {
+          write(path.join(snapshot, "issue-MONO-999.md"), mutated);
+          const response = run(process.execPath, [command, ...options]);
+          assert.notEqual(response.status, 0, label);
+          assert.match(response.stderr, new RegExp(`missing or duplicate section: ${missing}`, "u"), label);
+        }
+      } finally { write(path.join(snapshot, "issue-MONO-999.md"), body); }
     });
     await t.test("dispatch-afk-leading-token: only leading AFK selects the short profile", async t => {
       try {
