@@ -53,7 +53,7 @@
 <!-- screen-check:end -->
 ## Запрос сбора
 
-Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` и увеличивай номер сбора при повторе. В каталоге задания исполнителю открыты только `snapshot/design.json` и `snapshot/design/*.{png,json}`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с пустым стандартным вводом и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready`.
+Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` и увеличивай номер сбора при повторе. В каталоге задания исполнителю открыты только `snapshot/design.json`, `snapshot/design/*.{png,json}` и `snapshot/predecessors/*`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с пустым стандартным вводом и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready`.
 
 ```json
 {{collection_request}}
@@ -86,7 +86,7 @@
 
 ## Снимок контекста
 
-Цепочка предшественников: {{chain_context}}
+Цепочка предшественников (полные отчёты открыты на чтение по `reportPath` в `snapshot/predecessors/`): {{chain_context}}
 Дизайн (прочитай PNG/JSON из снимка до UI-кода, не копируй в worktree): {{design_context}}
 Состав снимка: {{snapshot_note}}.
 

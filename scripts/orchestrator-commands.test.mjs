@@ -958,12 +958,23 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
         input.body += '\nmono-package: start issues=T1:MONO-998,T2:MONO-999';
       });
       const merged = git('rev-parse', 'origin/main');
-      write(path.join(snapshot, 'predecessors/MONO-998/code-report.md'), 'Предшественница: команды работают.');
+      write(path.join(snapshot, 'predecessors/MONO-998/code-report.json'), {
+        issue: 'MONO-998', phase: 'code', phase_result: 'implemented-needs-preflight', head: merged,
+        summary: 'Предшественница: команды работают.',
+        criteria: [{ criterion: 'Команды работают', done: true, outcome: 'confirmed', proof: 'raw proof '.repeat(400) }],
+        not_verified: [{ what: 'Живой прогон', why: 'Отложен', risk: 'Низкий риск' }],
+        capsule: { confirmed_queue: 'C'.repeat(8000) },
+      });
       write(path.join(snapshot, 'predecessors/MONO-998/merge.json'), { issue: 'MONO-998', mergeCommit: merged });
       retry(snapshot, 'full');
       assert.equal(readJson(path.join(preparedSnapshot, 'chain.json')).predecessors[0].mergeCommit, merged);
-      assert.match(fs.readFileSync(path.join(root, 'dispatch/MONO-999-a1/dispatch.md'), 'utf8'), /Предшественница: команды работают/);
-      assert.equal(fs.readFileSync(path.join(preparedSnapshot, 'predecessors/MONO-998/code-report.md'), 'utf8'), 'Предшественница: команды работают.');
+      const chainDispatch = fs.readFileSync(path.join(root, 'dispatch/MONO-999-a1/dispatch.md'), 'utf8');
+      assert.match(chainDispatch, /Предшественница: команды работают/);
+      assert.equal(chainDispatch.includes(path.join(preparedSnapshot, 'predecessors/MONO-998/code-report.json')), true, 'reportPath must point to final snapshot path');
+      assert.equal(chainDispatch.includes('confirmed_queue'), false, 'dispatch.md must omit capsule bloat from predecessor card');
+      assert.equal(chainDispatch.includes('snapshot/predecessors/*'), true, 'dispatch.md must advertise snapshot/predecessors/* read access');
+      assert.equal(readJson(path.join(preparedSnapshot, 'predecessors/MONO-998/code-report.json')).capsule.confirmed_queue.length, 8000);
+      fs.unlinkSync(path.join(snapshot, 'predecessors/MONO-998/code-report.json'));
       ideaDispatchFixture(snapshot);
       retry(snapshot, 'full');
       assert.equal(fs.existsSync(path.join(preparedSnapshot, 'chain.json')), false, 'stray source reports do not create a chain');

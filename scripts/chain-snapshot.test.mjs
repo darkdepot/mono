@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { test } from './test-fixtures/shard.mjs';
-import { copyChainSnapshot } from './orchestrator/chain-snapshot.mjs';
+import { copyChainSnapshot, formatChainContext } from './orchestrator/chain-snapshot.mjs';
 
 function fixture(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-chain-'));
@@ -68,4 +68,85 @@ test('chain dispatch accepts an earlier code head when Preflight commits advance
   assert.equal(result.predecessors[0].mergeCommit, merged);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.target, 'predecessors', f.key, 'code-report.json'))).head, f.base);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.target, 'predecessors', f.key, 'merge.json'))).head, merged);
+}));
+
+test('chain context strips only known bulky machine fields and preserves capsule.decisions and custom fields', () => fixture(f => {
+  f.write(path.join(f.directory, 'code-report.json'), {
+    issue: f.key, phase: 'code', phase_result: 'implemented-needs-preflight', head: f.base,
+    summary: 'Добавлена миграция 0042.',
+    criteria: [{ criterion: 'Миграция работает', done: true, outcome: 'confirmed' }],
+    verification_items: ['Миграция работает'],
+    not_verified: [{ what: 'Экран', why: 'Песочница', risk: 'Риск верстки' }],
+    custom_contract: { version: 2, notes: 'Неизвестное поле должно сохраниться' },
+    linear_mutations_pending: [{ body: 'P'.repeat(12000) }],
+    superseded_reports: ['old.json'],
+    capsule: {
+      decisions: ['Выбран fallback для v1 на один релиз'],
+      open_queue: [{ body: 'Q'.repeat(12000) }],
+      pendingPreviousPhase: [{ body: 'R'.repeat(12000) }],
+      confirmed_queue: [{ body: 'S'.repeat(12000) }],
+      writable_roots: ['/tmp/x'],
+    },
+  });
+  const finalSnap = path.join(f.root, 'final-snapshot');
+  const formatted = formatChainContext(f.copy(), finalSnap);
+  const pred = formatted.predecessors[0];
+  const parsed = JSON.parse(pred.body);
+  assert.equal(pred.reportPath, path.join(finalSnap, 'predecessors', f.key, 'code-report.json'));
+  assert.deepEqual(parsed.capsule, { decisions: ['Выбран fallback для v1 на один релиз'] });
+  assert.deepEqual(parsed.custom_contract, { version: 2, notes: 'Неизвестное поле должно сохраниться' });
+  assert.equal(parsed.not_verified[0].risk, 'Риск верстки');
+  assert.equal('linear_mutations_pending' in parsed, false);
+  assert.deepEqual(parsed.verification_items, ['Миграция работает']);
+  assert.equal('superseded_reports' in parsed, false);
+  const onDisk = JSON.parse(fs.readFileSync(path.join(f.target, 'predecessors', f.key, 'code-report.json'), 'utf8'));
+  assert.equal(onDisk.capsule.open_queue[0].body.length, 12000);
+}));
+
+test('chain context keeps .md, corrupt JSON, and unknown JSON formats verbatim with reportPath', () => fixture(f => {
+  const finalSnap = path.join(f.root, 'final-snapshot');
+  // 1. Markdown with arbitrary custom headings stays verbatim
+  fs.unlinkSync(path.join(f.directory, 'code-report.json'));
+  const md = '# Произвольный заголовок\n## Нестандартный раздел\nЗначение X=42.\n';
+  f.write(path.join(f.directory, 'code-report.md'), md);
+  const mdPred = formatChainContext(f.copy(), finalSnap).predecessors[0];
+  assert.equal(mdPred.body, md);
+  assert.equal(mdPred.reportPath, path.join(finalSnap, 'predecessors', f.key, 'code-report.md'));
+  // 2. Corrupt JSON does not crash and stays verbatim
+  f.write(path.join(f.directory, 'code-report.json'), '{"issue": "MONO-991", broken');
+  const corruptPred = formatChainContext(f.copy(), finalSnap).predecessors[0];
+  assert.equal(corruptPred.legacy, true);
+  assert.equal(corruptPred.body, '{"issue": "MONO-991", broken');
+  // 3. Unknown non-object JSON stays verbatim
+  f.write(path.join(f.directory, 'code-report.json'), '["произвольный массив"]');
+  const arrayPred = formatChainContext(f.copy(), finalSnap).predecessors[0];
+  assert.equal(arrayPred.body, '["произвольный массив"]');
+  // 4. Unknown JSON objects without report fields stay verbatim (never fail as invalid code report)
+  for (const raw of ['{"owner_decision":"оставить запасной путь"}', '{}']) {
+    f.write(path.join(f.directory, 'code-report.json'), raw);
+    const objPred = formatChainContext(f.copy(), finalSnap).predecessors[0];
+    assert.equal(objPred.legacy, true);
+    assert.equal(objPred.body, raw);
+  }
+}));
+
+test('chain context handles empty report without crashing while keeping ownership and mergeCommit checks', () => fixture(f => {
+  f.write(path.join(f.directory, 'code-report.json'), '   \n\t  ');
+  const pred = formatChainContext(f.copy(), path.join(f.root, 'final')).predecessors[0];
+  assert.equal(pred.body, 'отчёт пустой');
+  assert.equal(pred.reportPath, path.join(f.root, 'final/predecessors', f.key, 'code-report.json'));
+  // Ownership check still refuses valid JSON belonging to another issue
+  f.write(path.join(f.directory, 'code-report.json'), { issue: 'OTHER-9', phase: 'code', phase_result: 'implemented-needs-preflight', criteria: [] });
+  assert.throws(f.copy, /invalid final code report/);
+}));
+
+test('chain context truncates oversized predecessor body with explicit path notice', () => fixture(f => {
+  f.write(path.join(f.directory, 'code-report.json'), {
+    issue: f.key, phase: 'code', phase_result: 'implemented-needs-preflight', head: f.base,
+    summary: 'Кратко', criteria: [{ criterion: 'C1' }], text: 'Длинный текст '.repeat(200),
+  });
+  const finalSnap = path.join(f.root, 'final-snapshot');
+  const pred = formatChainContext(f.copy(), finalSnap, 200).predecessors[0];
+  assert.ok(pred.body.endsWith(`\nсокращено, полный отчёт: ${path.join(finalSnap, 'predecessors', f.key, 'code-report.json')}`));
+  assert.ok(pred.body.length < 360);
 }));
