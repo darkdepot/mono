@@ -772,6 +772,7 @@ export async function resumeWorker(request, options = {}) {
     if (death?.instance === workerInstance(entry) && death.retryAt !== null && Date.now() < death.retryAt)
       return { waiting: true, cause: death.cause, retryAt: new Date(death.retryAt).toISOString() };
     const resumeBound = rebindMissingSkillPathsInText(fs.readFileSync(request.resumeFile, "utf8"), entry.packRoot);
+    const resumeText = resumeBound.text;
     // A dead writer may have emitted its thread id before the launcher registered it.
     const threadId = entry.thread_id ?? await readCodexThread(entry, transport);
     const dispatchRaw = entry.dispatchFile && fs.existsSync(entry.dispatchFile) ? fs.readFileSync(entry.dispatchFile, "utf8") : "";
@@ -781,9 +782,9 @@ export async function resumeWorker(request, options = {}) {
       const skillNote = dispatchBound.rebound.length
         ? `\n\nПуть скилла в ${entry.packRoot} обновлён: ${dispatchBound.rebound.map(r => `${r.from} -> ${r.to}`).join("; ")}.`
         : "";
-      context = `${resumeBound.text}${skillNote}`;
+      context = `${resumeText}${skillNote}`;
     } else {
-      context = `${dispatchBound.text}\n\n${resumeBound.text}`;
+      context = `${dispatchBound.text}\n\n${resumeText}`;
     }
     const timing = deliveryTiming(request.root, entry.issue, { entry, next: true });
     const prompt = [timing && workerTiming(timing), context, RESUME_RECONCILIATION].filter(Boolean).join('\n\n');
