@@ -429,7 +429,7 @@ test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-i
   assert.match(read('skills/orchestrator/SKILL.md'), /короткий пакет прямо в этой сессии/i);
   assert.match(read('skills/orchestrator/SKILL.md'), /явный стоп владельца/i);
   assert.match(read('skills/orchestrator/references/stages.md'), /Короткий пакет в одном контексте/);
-  assert.match(read('references/second-voice.md'), /opt-in/i);
+  assert.match(read('references/second-voice.md'), /добровольн|opt-in/i);
   assert.match(read('skills/handoff/references/review.md'), /добровольн/i);
   assert.match(read('skills/handoff/references/review.md'), /second-voice\.md/);
 

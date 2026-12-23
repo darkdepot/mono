@@ -3345,7 +3345,7 @@ PRD, одобрения пакета и записи «да», если теку
 
 Продукт может включить Discovery раньше в `.agents/mono-workflow.config.json`:
 `"discoveryGate": { "since": "2026-10-19" }`. Эта дата перекрывает спящую отсечку
-из [lifecycle](references/lifecycle.md#discovery); с неё действует новый путь
+из [lifecycle](references/lifecycle.md#этапы-подготовки); с неё действует новый путь
 с утверждённым PRD. Настройка меняет границу старого пути, а не пины и receipt.
 Задачи этапов, метка `Этап`, Ready и поведение без Ready описаны
 [выше](HANDBOOK.md#задачи-этапов-и-ready).

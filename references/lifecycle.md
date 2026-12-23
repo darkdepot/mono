@@ -1,262 +1,81 @@
-# Linear Lifecycle
+# Жизненный цикл в Linear
 
-## Order And Statuses
+## Порядок и статусы
 
-For a clear idea, one orchestrator session may prepare a short task package directly (short decision plus execution Issues with goal, dependencies, expected outcome and criteria) without running separate Idea → Research → Discovery → Tech → Handoff stages or mandatory separate `mono:review` before start. Open dedicated stage skills only when a real gap in facts, product choice, UI mockup or complex architecture exists. Delivery runs Implementation → review round (inside `mono:delivery`) → Ship → QA (when configured) → Deploy.
+Для ясной идеи оркестратор может собрать короткий пакет прямо в своей сессии (короткое решение и задачи исполнения с целью, зависимостями, результатом и критериями) без отдельных скиллов этапов и обязательного `mono:review` до старта. Отдельные этапы открывай при реальном пробеле в фактах, продуктовом выборе, макете UI или сложной архитектуре. Доставка: `mono:implementation` -> круг ревью (в `mono:delivery`) -> `mono:ship` -> `mono:qa` (если настроен) -> `mono:deploy`.
 
-Project statuses: `Idea` until work/discovery starts; `Ready` once the package/Issues are ready (a workspace without `Ready` keeps `Discovery`); `mono:implementation` moves it to `Delivery`; `mono:deploy` completes it after the last shipment. Close sets `Canceled`; defer keeps the status. One owner consent on Idea (`mono-idea: approved ... consent=start`, or a legacy Idea record) authorizes preparation through work start (`by=idea`, plus legacy `by=owner`/`by=orchestrator` with reason) without separate stage/start consents; only owner-list questions ask the owner without blocking unrelated work. The owner's explicit stop always holds. Stage sessions and the orchestrator follow `references/owner-dialog.md` and `skills/orchestrator/references/stages.md`.
+Статусы проекта: `Idea` до старта исследования/работы; `Ready` после готовности пакета (без `Ready` остаётся `Discovery`); `mono:implementation` переводит в `Delivery`; `mono:deploy` завершает после последней выкладки. Закрытие ставит `Canceled`, отсрочка сохраняет статус. Одно согласие владельца на идею (`mono-idea: approved ... consent=start` или старая запись Idea) разрешает подготовку до старта работ (`by=idea`, старые `by=owner`/`by=orchestrator` с причиной) без отдельных согласий на этапы; владельцу выносятся только вопросы из его списка без блокировки несвязанных задач. Явный стоп владельца всегда действует (`references/owner-dialog.md`, `skills/orchestrator/references/stages.md`).
 
-## Initiative
+## Этапы подготовки
 
-Owner intake has three routes: one projectless PR to `mono:issue`, one Project
-idea to `mono:idea`, several Projects to `mono:initiative`. Initiative runs only
-in the owner's session; the orchestrator neither launches nor approves it.
-The stage first classifies the idea honestly as task, project or initiative and
-routes the first two. For an initiative it sharpens the idea with the owner,
-records the owner's approval of the shown initiative, then proposes a map of
-Projects that each deliver complete value, records approval of the map and
-creates/links map Projects in Idea. It never starts Projects.
+- **Инициатива (`mono:initiative`, `skills/initiative/`)**: только в сессии владельца (оркестратор не запускает и не утверждает). Классифицирует масштаб (один PR -> `mono:issue`, один проект -> `mono:idea`, несколько -> инициатива), утверждает инициативу, карту проектов и заводит проекты в `Idea` без старта. Повторный вход показывает статусы из Linear (`Canceled` отменён, `Completed` завершён, `Discovery`/`Ready`/`Delivery`+ в работе, `Idea` с записью разрешён к запуску, `Idea` без записи заведён, без проекта предложен); после `Planned` статус инициативы не меняет. Исключение тела/брифа: PC-005/PC-013.
+- **Идея (`mono:idea`, `skills/idea/SKILL.md`)**: превращает сырую идею в проект `Idea` с прочитанной обратно записью `mono-idea` (`consent=start`) и брифом, затем сразу переходит в Research (или уводит правку на один PR в `mono:issue`). Добровольная проверка: `mono:review idea`.
+- **Исследование (`mono:research`, `skills/research/SKILL.md`)**: переводит проект в `Discovery` по согласию на идею, пишет документ «Исследование» и сразу переходит в `mono:discovery` (в старом пути в `mono:handoff`), если не `outcome=hold`.
+- **Discovery (`mono:discovery`, `skills/discovery/SKILL.md`)**: превращает идею и исследование в PRD с записью `mono-prd: approved` (`by=idea`). Tech Evaluation пропускается по умолчанию (`next=handoff` с однострочной причиной; `next=tech-evaluation` только при открытом техническом выборе, необратимости или запросе). Владельцу выносятся только невыводимые продуктовые/бизнес/юридические развилки (или закрытие/отсрочка). Старый путь определяется по записям, не по датам (`discoveryGate.since` маршрут не меняет). Добровольно: `mono:review discovery`.
+- **Дизайн (`mono:design`, `skills/design/SKILL.md`)**: макеты при `design=needed next=design`, затем `mono-design: approved` (`by=idea`, `next=handoff` по умолчанию). Владельцу выносятся только эталоны первого продукта, новые правила вкуса и невыводимый продуктовый выбор. Добровольно: `mono:review design`.
+- **Tech Evaluation (`mono:tech-evaluation`, `skills/tech-evaluation/SKILL.md`)**: пропускается по умолчанию (`next=handoff`); запускается при открытом техническом выборе, необратимости (`next=tech-evaluation`) или запросе. Пишет Tech Spec и `mono-tech: approved` (`mono-tech-page`, `by=idea`) без отдельного утверждения страницы; при правке PRD без смены строк страницы сразу перезаписывает прежнюю. Добровольно: `mono:review tech`.
+- **Handoff (`mono:handoff`, `skills/handoff/SKILL.md`)**: сверяет входы, нарезает задачи исполнения, пишет запись пакета, переводит в `Ready` и записывает старт (`by=idea`, `by=owner` или `by=orchestrator`) без отдельного вопроса. Не пишет PRD/Spec, не меняет код и не переводит в `Delivery`. Добровольно: `mono:review handoff`.
 
-Re-entry resumes from the first missing step and shows Project states from
-Linear, status first: Canceled means отменён; Completed — завершён; Discovery,
-Ready, Delivery and later work states — в работе. Idea with a valid recorded
-Idea approval means разрешён к запуску; Idea without it — заведён; an item
-without a Project — предложен. The path does not change Initiative status after
-Planned or close it: completed Projects do not prove the result. Project
-body/Brief exception is in PC-005/PC-013; stage writing and recovery live in
-`skills/initiative/`.
+### Цепь записей
 
-## Idea
-
-`mono:idea` (`skills/idea/SKILL.md`): turns a raw idea into an Idea Project with an
-owner-approved, read-back `mono-idea` (`consent=start`) record and Brief, then
-moves directly to Research without a second start question (or routes one-PR
-projectless work to `mono:issue`). Optional check: `mono:review idea`.
-
-## Research
-
-`mono:research` (`skills/research/SKILL.md`): moves an approved Idea Project to
-Discovery directly under Idea consent and writes one «Исследование» document.
-Proceeds directly to `mono:discovery` (or `mono:handoff` on the old path)
-without asking a start question, unless Research sets `outcome=hold`.
-
-## Discovery
-
-`mono:discovery` (`skills/discovery/SKILL.md`): turns the approved idea and
-Research into a PRD with one `mono-prd: approved` (`by=idea`) route record
-without a separate PRD consent, skipping Tech Evaluation by default
-(`next=handoff` with a one-line reason; `next=tech-evaluation` only on an open
-technical choice, irreversible change, or explicit request) and asking the owner
-only on uninferable product/business/legal forks (or closes/defers the Project).
-The old path is decided by records, never dates; product `discoveryGate.since`
-no longer changes routing. Optional diagnostic: `skills/review/SKILL.md`, mode `discovery`.
-
-## Design
-
-`mono:design` (`skills/design/SKILL.md`): mockups for a PRD with
-`design=needed next=design`, then one `mono-design: approved` (`by=idea`)
-record routing onward (`next=handoff` with a one-line reason by default;
-`next=tech-evaluation` only on an open technical choice, irreversible change, or
-explicit request). Only first-product exemplars, new taste rules and
-uninferable product choices ask the owner. Optional check: `mono:review design`.
-
-### Record chain
-
-When checking chain integrity on request or doubt (including opt-in `mono:review` readiness modes
-`discovery`, `tech`, `handoff` and `delivery`), save raw Project and
-complete comment responses with `offset` pagination and run:
+По запросу или при сомнении (включая добровольные режимы `mono:review` `discovery`, `tech`, `handoff`, `delivery`) сохрани `project.json`, для каждой страницы `comments-N.json` и `comments-N.request.json` с фактическим offset (`{}` или `{"offset":0}` для первой, `{"offset":<следующий>}` для последующих), начиная с N=1 до `hasMore: false`, в виде `{entities:[...]}` без MCP-обёртки (`structuredContent` или распакованный `content[0].text`), и запусти:
 `node <pack-root>/scripts/idea-gate.mjs route --mode fresh --dump <dir> --config <path>`.
-Running `route` is optional for ordinary stages, not a mandatory pre-entry gate.
-`requiredRecords` names the records to verify; route validates fields and
-closed dictionaries, not freshness or stage completion. `bad-record` names the
-writer stage to repair; it is never absence. The most recent approval by `createdAt`
-wins; no fallback from a damaged newer one. A PRD without `design=` is the Design
-old path, with or without `next=`. Records, never dates.
 
-The chain follows the last approval: PRD → Design when required → Tech Evaluation
-when named → Handoff. Record formats and
-writing order live with their writers: `mono-prd: approved` in
-`skills/discovery/references/prd.md`, `mono-design: approved` in
-`skills/design/references/approval.md`, `mono-tech: approved` with its
-`mono-tech-page` fence in `skills/tech-evaluation/references/spec.md`.
+Запуск `route` доброволен. `requiredRecords` называет нужные записи; скрипт проверяет поля и закрытые словари (не свежесть). `bad-record` указывает этап-писатель для починки; побеждает последняя запись по `createdAt` без отката. PRD без `design=` означает старый путь без Design. Цепь: PRD -> Design (если нужен) -> Tech Evaluation (если указан) -> Handoff. Форматы: `mono-prd: approved` (`skills/discovery/references/prd.md`), `mono-design: approved` (`skills/design/references/approval.md`), `mono-tech: approved` с `mono-tech-page` (`skills/tech-evaluation/references/spec.md`).
 
-### Project Brief at stage entry
+### Бриф проекта на входе этапа
 
-Research, Discovery, Design, Tech Evaluation and Handoff (including repair) read
-the project Brief first, through the `Бриф:` URL in the Idea approval record.
-No such line means the preserved old path. A URL requires its actual document with
-the terminal `mono-brief` block bound to this project; missing/unreadable/wrong
-binding is FAIL → Idea, never a substitute Brief or silent fallback. Format and
-consent rules live in `references/brief.md`.
-
-## Tech Evaluation
-
-`mono:tech-evaluation` (`skills/tech-evaluation/SKILL.md`): skipped by default (`next=handoff` with a one-line reason); runs only on an open technical choice, irreversible change (`next=tech-evaluation`), or explicit request. Chooses one technical solution and writes the Tech Spec and `mono-tech: approved` (`mono-tech-page`, `by=idea`) directly under Idea consent without separate page approval (asking the owner only on owner-list choices). On PRD edit re-entry, checks whether page lines change first and re-records the same page immediately if unchanged. Optional check: `mono:review tech`.
+Research, Discovery, Design, Tech Evaluation и Handoff (включая ремонт) сначала читают бриф по `Бриф:` из записи Idea (без строки старый путь). По URL нужен реальный документ с финальным блоком `mono-brief`, привязанным к проекту; отсутствие или чужая привязка даёт FAIL -> Idea (`references/brief.md`).
 
 ## Задачи этапов
 
-Задачи реализации (execution Issues) не включают задачи с меткой `Этап`.
-Это определение действует для набора задач пакета, одобрения, ревью, проверок,
-Issue set во всех классах правки и запуска работы. Создание задачи этапа само по
-себе не меняет набор задач реализации и класс правки пакета.
+Задачи реализации (execution Issues) не включают задачи с меткой `Этап`; это действует для набора задач пакета, одобрения, ревью, проверок, всех классов ремонта и запуска работы.
 
-Своя задача есть у Research, Discovery, Design и Tech Evaluation. У Idea и
-Handoff задачи этапа нет. Роли: Idea — проджект-менеджер; Research и Discovery —
-продакт; Design — дизайнер; Tech Evaluation — техлид; Handoff — тимлид;
-Implementation — инженер.
+Своя задача есть у Research, Discovery, Design и Tech Evaluation (у Idea и Handoff нет). Роли: Idea (проджект-менеджер), Research/Discovery (продакт), Design (дизайнер), Tech Evaluation (техлид), Handoff (тимлид), Implementation (инженер).
 
-Каждый этап первым шагом (Research сразу после проверки входа и перехода из Idea) ищет свою задачу по проекту, метке `Этап` и началу
-названия: `Research:`, `Discovery:`, `Design:` или `Tech Evaluation:`. Название
-целиком: `Research: <проект>`, `Discovery: <проект>` и так же для остальных.
-Открытую берёт, закрытую при повторном входе открывает. Исключение для Discovery:
-перенос отложенного пункта по утверждённой странице техлида дописывает комментарий
-решений закрытой задачи без открытия (`skills/discovery/references/prd.md`).
-Другое исключение: отложенная,
-у которой условие возврата не наступило и владелец её не вернул; этап говорит,
-до чего отложено, и останавливается, задачу не открывает. Нет задачи: заводит по
-[шаблону задачи этапа](../templates/stage-task.md), исполнитель — владелец.
-Предыдущий этап задач не заводит; каждый отвечает только за свою.
-При создании и смене статуса передавай в `state` точное имя из списка статусов команды. Тип статуса для этого не подходит.
+Этап первым шагом (Research после проверки входа и перехода из Idea) ищет свою задачу по проекту, метке `Этап` и префиксу (`Research:`, `Discovery:`, `Design:`, `Tech Evaluation:`; имя `<Этап>: <проект>`). Открытую берёт, закрытую при повторном входе открывает. Исключение для Discovery: перенос отложенного пункта дописывает комментарий в закрытую задачу (`skills/discovery/references/prd.md`). Отложенную задачу открывает по наступлении условия возврата или по явному слову владельца. Если условие не наступило и владелец её не вернул, сообщает причину отсрочки и останавливается. Нет задачи: заводит по [шаблону задачи этапа](../templates/stage-task.md) на владельца (предыдущий этап чужих задач не заводит). В `state` передавай точное имя статуса команды, не тип.
 
-Метку `Этап` ищет в команде первый этап, которому она нужна; если её нет,
-создаёт. Задача этапа без ветки и PR: поручение роли, журнал в комментариях,
-результат в документе проекта. В конце этапа задача закрывается в Done.
-Research проверяет вход до любых записей и при отказе задачу не заводит: причина
-только в сессии. У остальных этапов при отказе входа (проверка идеи или Research)
-в задаче записываются причина и куда дальше, затем она закрывается. Каждая запись
-читается обратно.
+Метку `Этап` ищет или создаёт первый нуждающийся этап. Задача этапа без ветки и PR: журнал в комментариях, результат в документе проекта, в конце закрывается в `Done`. При отказе входа Research задачу не заводит; остальные записывают причину и закрывают её. Каждая запись читается обратно.
 
-## Handoff
+## Ремонт артефактов
 
-`mono:handoff` (`skills/handoff/SKILL.md`): reconciles the inputs, slices
-execution Issues, writes one package record, sets Ready and writes the start
-record (`by=idea`, or `by=owner`/`by=orchestrator`) directly under Idea consent
-without asking a separate start question (asking only on open owner-list items).
-It writes no PRD or Tech Spec, changes no code and never moves the Project to
-Delivery. A legacy package keeps its Tech Spec, approval and repair rules.
+Ремонт проектного пакета идёт через `mono:handoff` и `references/repair-machine.md`:
+- предпросмотр было/стало по стабильным ID и предложенный класс с доказательствами;
+- класс 1 сохраняет одобрение и задачи;
+- класс 2 останавливает затронутых активных исполнителей до правок, синхронизирует снимки задач, пересчитывает отпечатки и обнуляет прежние квитанции ревью;
+- класс 3 останавливает исполнителей, отменяет одобрения, обнуляет зависимые артефакты и требует нового старта (старый пакет откатывает проект в `Discovery`, запись пакета держит/возвращает в `Ready`; правка PRD после старта ждёт остановки работы от Handoff).
 
-Optional diagnostics: `mono:review handoff` on request only.
+Запрещено: занижать неоднозначность или рост риска ниже класса 3; чинить через Handoff тело `issue-only` (`mono:issue`) или принятый дрейф до Ship (`mono:ship`); оставлять исполнителя с устаревшим контрактом или выпускать по старой квитанции. Добровольно: `mono:review artifact`, `mono:review repair`.
 
-## Artifact Repair
+## Задача
 
-Repair an existing Project-first package through `mono:handoff` and
-`references/repair-machine.md` without reopening ordinary package creation.
+Контракт на один PR: привязка к проекту, `Прочитать сначала`, `AFK`/`HITL` с зависимостью, зависимости и блокеры, ревью-гейт, снимок контекста, текущее/желаемое поведение и воспроизведение (для багов и производительности), ключевые контракты, проверка и ссылки по [references/linear-links.md](linear-links.md). Запрещены вложения PRD/Tech Spec, голые URL без точных названий и код до готовности задачи. Добровольно: `mono:review issue`.
 
-Required:
+## Доставка
 
-- Exact before/after preview grouped by stable ID and a proposed class with
-  evidence.
-- Class 1 preserves approval and Issues.
-- Class 2 stops or quiesces every affected active worker before any repair
-  mutation, then synchronizes affected implementation-critical Issue snapshots,
-  re-derives fingerprints, and stales review receipts / preflight results issued before the
-  repair.
-- Class 3 stops workers, supersedes approvals, invalidates dependent artifacts,
-  and requires a new authorized start on a new summary. A legacy package moves a Delivery
-  or Ready Project back to Discovery and needs a new approval in its old format; a
-  package record keeps or returns it to Ready. After the start a PRD change waits
-  until Handoff has stopped affected work; then Discovery writes it.
+`mono:implementation` (`skills/implementation/SKILL.md`) запускает доставку по одобренным задачам после авторизованного старта (PC-016/019) из `Ready` (`Discovery` для старого проекта или пространства без `Ready`), переводит проект в `Delivery` и не открывает PR, не делает Ship и не выкладывает. Независимый QA (`mono:qa`) стартует параллельно с ревью после подтверждённого отчёта кода (`qa.earlyStart`, выключается `false`); слияние ждёт обоих. Добровольно: `mono:review delivery`.
 
-Forbidden:
+Внутри `mono:delivery` перед `mono:ship` обязателен круг код-ревью (`gate.mjs preflight`):
+- сверяет локальный дифф с проектом, PRD, Tech Spec, задачей и проверками;
+- запускает read-only ревью через [role:code-review](model-policy.md#roles) ([role:code-review-checker](model-policy.md#roles) для P0/P1 задачи `risky`, срочных замечаний ботов в управляемой попытке Greptile или эскалированных `remark-check`, а также серьёзных замечаний PR из «Изменения задачи»): `clean` или `clean-with-successors` за максимум два круга и зелёная проверка, иначе парковка;
+- публикует квитанцию ревью и статус фазы (`ready`, `blocked`, `drift-candidate`, `needs-human`; ручной сертификат в Linear не нужен; самостоятельный `gate.mjs ship` принимает опциональный `preflight` в JSON).
 
-- Downgrading ambiguity or risk growth below class 3.
-- Using handoff repair for issue-only body renewal; that belongs to
-  `mono:issue` and its create-then-approve transaction.
-- Using handoff repair for accepted pre-ship drift; that remains owned by
-  `mono:ship`.
-- Letting a stale-contract worker continue or shipping on a pre-repair
-  review receipt.
-
-Optional diagnostics: `mono:review artifact` and `mono:review repair` on request or when class is contested.
-
-## Issue
-
-Create the one-PR execution contract.
-
-Required:
-
-- Issue attached to the Project.
-- `Прочитать сначала` / Read first context.
-- `AFK` or `HITL` readiness with the exact human dependency when present.
-- Dependencies and blockers.
-- Review-gate record.
-- Context snapshot from Project, PRD, and the package record (legacy: Tech Spec or exception).
-- Current vs desired behavior plus reproduction or baseline for bug/perf work.
-- Key contracts when they matter for implementation.
-- Concrete validation.
-- Project, PRD and Tech Spec references per [references/linear-links.md](linear-links.md).
-
-Forbidden:
-
-- Attached PRD or Tech Spec documents on the Issue.
-- Bare document URLs without their exact titles (`references/linear-links.md`).
-- Code changes before the Issue is sufficient for another agent.
-
-Optional diagnostic: `mono:review issue` on request only.
-
-## Delivery
-
-`mono:implementation` (`skills/implementation/SKILL.md`) starts Delivery from approved
-execution Issue(s) after the authorized start per PC-016/019 (legacy: package
-approval) covers the current Issue set. Start from Ready; Discovery is accepted for a
-legacy Project or a workspace without Ready, with package checks passed. It moves the
-Project to Delivery and never creates PRs, runs pre-ship review/check, deploys or
-closes out. The code review round (`scripts/code-review.mjs` roles) runs inside `mono:delivery`;
-independent QA (`mono:qa`) starts in parallel with review from the confirmed code
-report by default (`qa.earlyStart`, opt out with `false`), and merge waits for both.
-
-Optional diagnostic: `mono:review delivery` on request only.
-
-## Preflight
-
-Prepare the local implementation branch for ship without taking over PR lifecycle.
-
-Required:
-
-- Approved Linear Issue(s) and implementation output.
-- Branch/worktree state inspected.
-- Local diff compared against Project, PRD, Tech Spec, and Issue.
-- Targeted tests/checks run or explicitly reported as not run.
-- The collection's read-only review round by [role:code-review](model-policy.md#roles) ([role:code-review-checker](model-policy.md#roles) for P0/P1 of a `risky` task, urgent PR remarks from any bot in a managed Greptile on-demand attempt or escalated by `remark-check`, and serious PR remarks named in a task change, on either path) ends `clean` or `clean-with-successors` within two rounds and verification passes, or preflight parks.
-- Commit state reported, with commits created only when safe and configured.
-- Passing review receipt and preflight status reported (`ready`, `blocked`, `drift-candidate`, or `needs-human`; no manual Linear certificate).
-
-In orchestrated delivery (`mono:delivery`), the code review round (`gate.mjs preflight`) is mandatory before `mono:ship` and auto-merge to produce a passing review receipt for `HEAD`; standalone `gate.mjs ship` accepts optional `preflight` in the JSON request without a manual Linear certificate.
+В оркестрации `mono:delivery` идёт в одном контексте: фазы `code`, `preflight`, `ship` сохраняют владельцев и барьеры (дрейф до `ready`, `ready` до ревью, `In Review` после `ready`), каждая публикует капсулу и читает записи обратно, запрос ревью ждёт итог через `wait-round`. После прерывания восстанавливается та же фаза; финал `green` или парковка со словарной причиной.
 
 ## Ship
 
-`mono:ship` (`skills/ship/SKILL.md`) moves the PR out of draft and checks host branch-protection requirements and latest `HEAD` checks in one pass (without waiting for Greptile, a second checks poll, second admission, manual certificate, or duplicate Linear write). The Ship report is built directly from the PR (`ship-pr.mjs report`). It never merges, deploys, closes Issues or records deploy evidence.
+`mono:ship` (`skills/ship/SKILL.md`) выводит PR из черновика и за один проход проверяет защиту ветки и статусы на текущем `HEAD` (без ожидания Greptile, второго опроса, ручного сертификата и дубля записи в Linear). Отчёт строится из PR (`ship-pr.mjs report`). Не сливает, не выкладывает и не закрывает задачи. Дальше: `mono:deploy`.
 
-Next: `mono:deploy`.
+## Выкладка
 
-## Deploy
+После зелёного Ship `mono:deploy` сливает PR, подтверждает поставку, закрывает задачу и завершает исполнителя ([skills/deploy/SKILL.md](../skills/deploy/SKILL.md)).
 
-After green Ship, `mono:deploy` merges, proves delivery, closes the Issue and retires the worker after closeout.
-Rules, outcomes and owner lines live in [skills/deploy/SKILL.md](../skills/deploy/SKILL.md) and its references.
+## Оркестрация
 
-## Orchestration
+Необязательный режим: `mono:orchestrator` ведёт одну управляющую сессию на продукт, собирает короткие пакеты для ясных идей и ведёт доставку через исполнителей.
 
-Optional mode: `mono:orchestrator` runs one control-plane session per
-product, prepares short task packages directly for clear ideas (opening stage
-skills only on real gaps), and sequences delivery through delegated workers.
-
-Required:
-
-- Delivery workers write and read back their own Issue reports, comments and
-  statuses. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …», and confirms QA publications (each tester publishes its own saved report, certificate and main recording; the orchestrator reads back and runs `confirm-publication`).
-  When optional pre-delivery stage agents run, they write and read back their own records.
-- Honor the owner's explicit stop at any point. Idea approval, uninferable product/business/legal forks, new taste rules, first-product exemplars and `AGENTS.md` hard lines stay with the owner (without blocking unrelated work). After Idea consent (`mono-idea: approved ... consent=start`, or legacy approval records), preparation and work start proceed directly (`by=idea` or `by=orchestrator` with reason).
-- Second Voice / countercheck and `mono:review` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; after round 2 the stage lead decides and records reason/disagreement); record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
-- In Workbench never store chats or link conversation files.
-- Deploy approval follows configured policy.
-
-Forbidden:
-
-- The orchestrator performing implement/preflight/ship feature-code work itself.
-- Workers orchestrating: spawning sub-workers or managing other sessions.
-- Moving delivery stage ownership: Delivery Start stays with `mono:implementation`, PR
-  lifecycle with `mono:ship`, merge/deploy and closeout with `mono:deploy`.
-
-## One Delivery Context
-
-For orchestrated work dispatch `mono:delivery` once. Its code, preflight and ship phases retain the owners and order above. Each phase publishes its capsule; the worker writes its Linear records and advances only after reading them back, and a review round request waits for its result with `wait-round`. In-phase barriers preserve drift-before-ready, ready-before-review and In-Review-after-ready ordering. Recover the same phase after interruption; final status is green or parked with a dictionary reason, read back from Linear in the same orchestrator turn.
+- Исполнители доставки сами пишут и читают обратно свои отчёты, комментарии и статусы; оркестратор пишет стартовые переводы, «Изменение задачи» (включая расхождения `screenCheck`, без комментария для `passed`), «Живой прогон: …» и `confirm-publication` для QA. Агенты этапов сами пишут и читают свои записи.
+- Явный стоп владельца действует всегда. За владельцем остаются утверждение идеи, невыводимые продуктовые/бизнес/юридические развилки, новые правила вкуса, эталоны первого продукта и границы `AGENTS.md`. После согласия на идею подготовка и старт идут напрямую (`by=idea` или `by=orchestrator` с причиной).
+- Второе мнение, встречная проверка и `mono:review` добровольны. При запуске `scripts/orchestrator/rounds.mjs` служит опциональным счётчиком (не ворота записи; после 2-го круга решает ведущий этапа с причиной и разногласиями); вердикт, модель, версию и «противовес той же семьи» пиши вне заборов комментария.
+- В Workbench не храни чаты и не ссылайся на файлы разговоров. Одобрение выкладки идёт по конфигу.
+- Запрещено: оркестратору делать код/Ship за исполнителя; исполнителям оркестрировать или запускать воркеров; переносить владение этапами (`mono:implementation`, `mono:ship`, `mono:deploy`).
