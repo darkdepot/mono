@@ -1186,50 +1186,19 @@ function stripQuotesAndCode(text) {
     .join('\n');
 }
 
-const JOURNAL_WINDOW_BYTES = 256 * 1024;
-
-function readJournalLines(journalFile) {
-  const info = stat(journalFile);
-  if (!info || !info.isFile() || info.isSymbolicLink() || fs.realpathSync(journalFile) !== journalFile) return null;
-  if (info.size <= JOURNAL_WINDOW_BYTES * 2) {
-    const raw = readRegularFile(journalFile, { allowMultiLink: true });
-    return raw === null ? null : raw.split('\n');
-  }
-  const fd = fs.openSync(journalFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  try {
-    const fstat = fs.fstatSync(fd);
-    if (!fstat.isFile()) return null;
-    const headBuf = Buffer.allocUnsafe(JOURNAL_WINDOW_BYTES);
-    const headN = fs.readSync(fd, headBuf, 0, JOURNAL_WINDOW_BYTES, 0);
-    const tailPos = Math.max(headN, fstat.size - JOURNAL_WINDOW_BYTES);
-    const tailLen = Math.min(JOURNAL_WINDOW_BYTES, fstat.size - tailPos);
-    const tailBuf = Buffer.allocUnsafe(tailLen);
-    const tailN = tailLen > 0 ? fs.readSync(fd, tailBuf, 0, tailLen, tailPos) : 0;
-    const headStr = headBuf.subarray(0, headN).toString('utf8');
-    const headCut = headStr.lastIndexOf('\n');
-    const headLines = headCut >= 0 ? headStr.slice(0, headCut).split('\n') : [];
-    const tailStr = tailBuf.subarray(0, tailN).toString('utf8');
-    const tailCut = tailStr.indexOf('\n');
-    const tailLines = tailCut >= 0 ? tailStr.slice(tailCut + 1).split('\n') : [];
-    return [...headLines, ...tailLines];
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 // U8: Orchestrator role is established ONLY by a Skill call to mono:orchestrator (or legacy mono:orchestrate)
 // or an explicit owner assignment in the first user prompt (never quotes,
 // assistant prose, or command history).
 export function inspectJournalIdentity(journalFile, expectedSessionId = null) {
   if (!journalFile) return { readable: false, firstRowMs: NaN, role: { inScope: false, kind: 'unknown', source: null } };
-  let lines;
-  try { lines = readJournalLines(journalFile); }
+  let raw;
+  try { raw = readRegularFile(journalFile, { allowMultiLink: true }); }
   catch { return { readable: false, firstRowMs: NaN, role: { inScope: false, kind: 'unknown', source: null } }; }
-  if (lines === null) return { readable: false, firstRowMs: NaN, role: { inScope: false, kind: 'unknown', source: null } };
+  if (raw === null) return { readable: false, firstRowMs: NaN, role: { inScope: false, kind: 'unknown', source: null } };
   let firstRowMs = NaN;
   let checkedFirstUser = false;
   let role = { inScope: false, kind: 'ordinary', source: null };
-  for (const line of lines) {
+  for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
     let row;
     try { row = JSON.parse(line); }
