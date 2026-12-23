@@ -612,7 +612,7 @@ export async function retire(options, runtimeOptions = {}) {
     return finish(options, next, runtimeOptions);
   });
   if (didRetire && runtimeOptions.housekeep !== false) {
-    try { spawnHousekeepBackground({ orchestratorRoot: root, issue, reason: "retire" }); } catch {}
+    try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
   }
   return result;
 }

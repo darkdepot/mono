@@ -1,10 +1,20 @@
 #!/usr/bin/env node
 // Non-blocking housekeeping for Mono local runtime state (~/.mono-agent-workflow).
-// Removes only regenerable data of retired/merged/closed attempts (checking workers.json,
-// attempt state, and live PIDs so nothing in flight is touched), drops .metadata_never_index
-// in Mono's state root, unlinks the live monotest auth.json symlink without touching its
-// target, keeps all small evidence and media (listing media totals separately in --dry-run),
-// and reports paths only of plain files containing token/PEM patterns.
+// Conservative rules:
+// - Never touches releases/, control.json.pre-update-*, private/, models/, research/,
+//   backups/, archive/, small evidence (json/md/reports/ledgers), or kept media.
+// - Deletes codex-home copies only when older than 7 days by mtime of dir AND newest file.
+// - Deletes qa-copies/qa-work only when belonging to a retired/closed attempt or older
+//   than 7 days unreferenced in workers.json, and skips any git repo with uncommitted edits.
+// - Removes verify-wt worktrees only when HEAD is an ancestor of origin/main and status
+//   (--ignored) has nothing outside regenerable node_modules/build dirs, via `git worktree remove`
+//   only (never `git worktree prune`).
+// - Uses one non-blocking lock (housekeep.lock), re-checks workers.json/current.json/live PIDs
+//   and symlink-free resolved parent under realpath(stateRoot) right before each target, then
+//   atomically renames into .trash.noindex/<run-id>/ before deleting the trash.
+// - Drops .metadata_never_index in Mono's state root, unlinks only the monotest auth.json
+//   symlink (never its target), and reports paths only of plain files with token/PEM patterns.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,20 +32,20 @@ import {
 import { readSystemArgv } from "./verify-pack-state.mjs";
 import { awakeWindow } from "./qa-sleep.mjs";
 
-export const DEFAULT_KEEP_PRE_UPDATE = 3;
-export const DEFAULT_KEEP_RELEASES = 3;
-export const DEFAULT_MIN_AGE_MS = 60 * 60 * 1000;
+export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_CODEX_HOME_MIN_AGE_MS = SEVEN_DAYS_MS;
+export const DEFAULT_STALE_COPY_MIN_AGE_MS = SEVEN_DAYS_MS;
+export const DEFAULT_PROBE_MIN_AGE_MS = 60 * 60 * 1000;
 export const DEFAULT_WATCHER_HOUSEKEEP_AWAKE_MS = 24 * 60 * 60 * 1000;
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const ISSUE_KEY_RE = /\b([A-Z][A-Z0-9]{0,11}-\d+)\b/g;
 const COMPACT_KEY_RE = /(?:^|[-_./])([a-zA-Z]{1,6})(\d{2,6})(?=$|[-_./])/g;
-const SHA40_RE = /^[a-f0-9]{40}$/i;
-const PR_DIR_RE = /^pr[-_]?(\d+)(?:[^0-9]|$)/i;
-const PRE_UPDATE_RE = /^control\.json\.pre-update-(.+)$/;
 const CODEX_HOME_NAME_RE = /^codex(?:[-_].*)?home(?:[-_.].*)?$/i;
 const QA_COPY_NAME_RE = /^(?:qcopy|copy)(?:[-_.\d].*)?$/i;
-const STAGING_RELEASE_RE = /^\.(?:staging|archive)-[a-f0-9]+-(\d+)-/i;
+const LEDGER_RETIRED_RE = /^- \S+ RETIRED (\{.+\})$/u;
+const TRASH_DIR_NAME = ".trash.noindex";
+const LOCK_FILE_NAME = "housekeep.lock";
 
 // Directories Mono must never clean or scan for removal.
 export const PROTECTED_TOP_DIRS = new Set([
@@ -50,29 +60,8 @@ export const PROTECTED_TOP_DIRS = new Set([
   "host-slots",
   "workbench-cache",
   "decisions",
-]);
-
-const PROTECTED_PRODUCT_DIRS = new Set([
-  "private",
-  "models",
-  "research",
-  "backups",
-  "archive",
-  "design",
-  "reports",
-  "consumed",
-  "dispatch",
-  "logs",
-  "confirmations",
-  "landing",
-  "workbench",
-  "hooks",
-  "locks",
-  "snapshots",
-  "discovery",
-  "handoff",
-  "issue-bodies",
-  "notes",
+  "releases",
+  TRASH_DIR_NAME,
 ]);
 
 const REGENERABLE_BUILD_DIRS = new Set([
@@ -92,6 +81,15 @@ const REGENERABLE_BUILD_DIRS = new Set([
   ".webpack",
   "__pycache__",
   ".pytest_cache",
+]);
+
+const VERIFY_WT_ALLOWED_IGNORED_DIRS = new Set([
+  ...REGENERABLE_BUILD_DIRS,
+  "dist",
+  "build",
+  ".cache",
+  "coverage",
+  ".swiftpm",
 ]);
 
 const QA_EVIDENCE_MARKERS = new Set([
@@ -135,6 +133,23 @@ const SECRET_PATTERNS = [
   /\bAKIA[0-9A-Z]{16}\b/,
 ];
 
+const SECRET_MARKERS = [
+  Buffer.from("PRIVATE KEY-----"),
+  Buffer.from("ghp_"),
+  Buffer.from("gho_"),
+  Buffer.from("ghu_"),
+  Buffer.from("ghs_"),
+  Buffer.from("ghr_"),
+  Buffer.from("github_pat_"),
+  Buffer.from("sk-ant-"),
+  Buffer.from("sk-proj-"),
+  Buffer.from("sk-svcacct-"),
+  Buffer.from("sk-live-"),
+  Buffer.from("lin_api_"),
+  Buffer.from("xox"),
+  Buffer.from("AKIA"),
+];
+
 const GIT_SAFE = ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
 const MAX_SECRET_SCAN_BYTES = 64 * 1024 * 1024;
 const SECRET_CHUNK_BYTES = 256 * 1024;
@@ -174,26 +189,62 @@ function normalizePathVariants(target) {
   return [...variants];
 }
 
-function isInsideDirectory(rootDir, candidate) {
-  const realRoot = safeRealpath(rootDir);
-  const resolvedCandidate = path.resolve(candidate);
-  const resolvedRoot = path.resolve(rootDir);
-  const withinResolved = resolvedCandidate.startsWith(resolvedRoot + path.sep);
-  const withinReal = resolvedCandidate.startsWith(realRoot + path.sep) ||
-    safeRealpath(path.dirname(candidate)).startsWith(realRoot + path.sep) ||
-    safeRealpath(path.dirname(candidate)) === realRoot;
-  return withinResolved || withinReal;
-}
+// Verifies component-by-component from realpath(rootDir) down to parent (and leaf) that:
+// - no path component is a symlink (unless allowTargetSymlink for the leaf),
+// - realpath(parent) stays strictly inside realpath(rootDir),
+// - returns the resolved safePath built from realParent + baseName.
+export function verifySafeTargetPath(rootDir, targetPath, { allowTargetSymlink = false } = {}) {
+  try {
+    const rootStat = safeLstat(rootDir);
+    if (!rootStat?.isDirectory()) return { ok: false, reason: "invalid-root" };
+    const realRoot = fs.realpathSync(rootDir);
+    const resolvedRoot = path.resolve(rootDir);
+    const resolvedTarget = path.resolve(targetPath);
 
-function hasSymlinkAncestorWithin(rootDir, candidate) {
-  const resolvedRoot = path.resolve(rootDir);
-  let cur = path.dirname(path.resolve(candidate));
-  while (cur !== resolvedRoot && cur !== path.dirname(cur)) {
-    const st = safeLstat(cur);
-    if (st?.isSymbolicLink()) return true;
-    cur = path.dirname(cur);
+    let rel;
+    if (resolvedTarget.startsWith(realRoot + path.sep)) {
+      rel = path.relative(realRoot, resolvedTarget);
+    } else if (resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+      rel = path.relative(resolvedRoot, resolvedTarget);
+    } else {
+      return { ok: false, reason: "outside-root" };
+    }
+    if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return { ok: false, reason: "outside-root" };
+    }
+
+    const parts = rel.split(path.sep);
+    let cur = realRoot;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const part = parts[i];
+      if (!part || part === "." || part === "..") return { ok: false, reason: "bad-segment" };
+      cur = path.join(cur, part);
+      const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+        return { ok: false, reason: "symlink-or-non-dir-ancestor" };
+      }
+    }
+
+    const realParent = fs.realpathSync(cur);
+    if (realParent !== cur || (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep))) {
+      return { ok: false, reason: "parent-escaped-root" };
+    }
+
+    const baseName = parts[parts.length - 1];
+    if (!baseName || baseName === "." || baseName === "..") return { ok: false, reason: "bad-leaf" };
+    const safePath = path.join(realParent, baseName);
+    const leafStat = fs.lstatSync(safePath, { throwIfNoEntry: false });
+    if (!leafStat) return { ok: false, reason: "missing" };
+    if (allowTargetSymlink) {
+      if (!leafStat.isSymbolicLink()) return { ok: false, reason: "expected-symlink" };
+    } else if (leafStat.isSymbolicLink()) {
+      return { ok: false, reason: "unexpected-symlink" };
+    }
+
+    return { ok: true, realRoot, realParent, baseName, safePath, leafStat };
+  } catch (error) {
+    return { ok: false, reason: error.code || error.message };
   }
-  return false;
 }
 
 export function resolveStateRootFromOrchestrator(orchestratorRoot) {
@@ -213,13 +264,11 @@ function extractIssueKeys(text) {
   for (const match of upper.matchAll(ISSUE_KEY_RE)) {
     const key = match[1];
     keys.add(key);
-    // Project-prefixed names like P-ZENI-356 also relate to ZENI-356.
     if (key.startsWith("P-")) {
       const rest = key.slice(2);
       if (/^[A-Z][A-Z0-9]*-\d+$/.test(rest)) keys.add(rest);
     }
   }
-  // Compact hostcheck names like w267 or mono358 map to W-267 / MONO-358.
   for (const match of text.matchAll(COMPACT_KEY_RE)) {
     const prefix = match[1].toUpperCase();
     const num = match[2];
@@ -233,8 +282,7 @@ function matchesIssueFilter(name, issueFilter) {
   if (!issueFilter) return true;
   const target = issueFilter.toUpperCase();
   if (name.toUpperCase().includes(target)) return true;
-  const keys = extractIssueKeys(name);
-  return keys.has(target);
+  return extractIssueKeys(name).has(target);
 }
 
 function classifyMediaFile(name) {
@@ -312,24 +360,27 @@ function measureTree(rootDir) {
   return { files, dirs, bytes, physicalBytes };
 }
 
-function parseSemver(text) {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(String(text ?? "").trim());
-  if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ?? ""];
-}
-
-function compareSemverDesc(a, b) {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa && !pb) return String(b).localeCompare(String(a));
-  if (!pa) return 1;
-  if (!pb) return -1;
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] !== pb[i]) return pb[i] - pa[i];
+// True only if BOTH dirPath itself AND every file/subdir inside it are at least minAgeMs old.
+// Short-circuits immediately on the first fresh entry (so active CODEX_HOME dirs stay untouched).
+function isTreeOlderThan(dirPath, nowMs, minAgeMs) {
+  const rootStat = safeLstat(dirPath);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+  if (nowMs - rootStat.mtimeMs < minAgeMs) return false;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    const entries = safeReaddir(current);
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      const st = safeLstat(full);
+      if (!st) return false; // Fail closed if stat fails mid-walk.
+      if (nowMs - st.mtimeMs < minAgeMs) return false;
+      if (!st.isSymbolicLink() && st.isDirectory()) {
+        stack.push(full);
+      }
+    }
   }
-  if (!pa[3] && pb[3]) return -1;
-  if (pa[3] && !pb[3]) return 1;
-  return pb[3].localeCompare(pa[3]);
+  return true;
 }
 
 function defaultGitExec(cwd, args) {
@@ -340,7 +391,8 @@ function defaultGitExec(cwd, args) {
     GIT_TERMINAL_PROMPT: "0",
     GIT_ALLOW_PROTOCOL: "",
   };
-  return spawnSync("git", [...GIT_SAFE, "-C", cwd, ...args], {
+  const cmdArgs = cwd ? [...GIT_SAFE, "-C", cwd, ...args] : [...GIT_SAFE, ...args];
+  return spawnSync("git", cmdArgs, {
     encoding: "utf8",
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -354,6 +406,90 @@ function readGitDirCommonDir(dir, gitExec) {
   if (res?.status !== 0 || !res.stdout) return null;
   const out = res.stdout.trim();
   return out ? path.resolve(dir, out) : null;
+}
+
+// Checks dirPath and non-build descendants (up to depth 2) to ensure neither the directory
+// nor recently edited top-level/nested user files are younger than minAgeMs.
+function isCopyOlderThan(dirPath, nowMs, minAgeMs, maxDepth = 2) {
+  const rootStat = safeLstat(dirPath);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+  if (nowMs - rootStat.mtimeMs < minAgeMs) return false;
+  const stack = [{ dir: dirPath, depth: 0 }];
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    if (depth >= maxDepth) continue;
+    for (const entry of safeReaddir(dir)) {
+      if (entry.name === ".git" || REGENERABLE_BUILD_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      const st = safeLstat(full);
+      if (!st) return false;
+      if (nowMs - st.mtimeMs < minAgeMs) return false;
+      if (!st.isSymbolicLink() && st.isDirectory()) {
+        stack.push({ dir: full, depth: depth + 1 });
+      }
+    }
+  }
+  return true;
+}
+
+function hasUncommittedGitChanges(dirPath, gitExec) {
+  // Find any .git repo at dirPath or nested non-build subdirs (up to depth 3).
+  const gitDirs = [];
+  const stack = [{ dir: dirPath, depth: 0 }];
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    if (safeLstat(path.join(dir, ".git"))) {
+      gitDirs.push(dir);
+      continue;
+    }
+    if (depth >= 3) continue;
+    for (const entry of safeReaddir(dir)) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (entry.name === ".git" || REGENERABLE_BUILD_DIRS.has(entry.name)) continue;
+      stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+    }
+  }
+  for (const repoDir of gitDirs) {
+    const status = gitExec(repoDir, ["status", "--porcelain", "--untracked-files=normal"]);
+    if (status?.status !== 0) return true; // Fail closed if git status cannot confirm clean.
+    if ((status.stdout ?? "").trim().length > 0) return true;
+  }
+  return false;
+}
+
+function isVerifyWorktreeRemovable(wtDir, gitExec) {
+  const dotGit = safeLstat(path.join(wtDir, ".git"));
+  if (!dotGit?.isFile() || dotGit.isSymbolicLink()) return { ok: false, reason: "not a linked git worktree" };
+
+  // Require origin/main to exist and HEAD to be a strict ancestor of origin/main.
+  const hasOriginMain = gitExec(wtDir, ["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]);
+  if (hasOriginMain?.status !== 0) return { ok: false, reason: "origin/main unavailable" };
+
+  const anc = gitExec(wtDir, ["merge-base", "--is-ancestor", "HEAD", "origin/main"]);
+  if (anc?.status !== 0) return { ok: false, reason: "HEAD is not an ancestor of origin/main" };
+
+  // Check status including ignored files: allow ONLY ignored regenerable node_modules/build dirs.
+  const status = gitExec(wtDir, ["status", "--porcelain", "--ignored=matching", "--untracked-files=all", "-z"]);
+  if (status?.status !== 0) return { ok: false, reason: "unreadable git status" };
+
+  const tokens = (status.stdout ?? "").split("\0").filter(Boolean);
+  for (const token of tokens) {
+    if (!token.startsWith("!! ")) {
+      return { ok: false, reason: "uncommitted or untracked files present" };
+    }
+    const rel = token.slice(3).replace(/\/+$/, "");
+    const parts = rel.split("/").filter(Boolean);
+    const allowed = parts.length > 0 && parts.some(part => VERIFY_WT_ALLOWED_IGNORED_DIRS.has(part));
+    if (!allowed) {
+      return { ok: false, reason: "non-build ignored file present" };
+    }
+  }
+
+  const commonDir = readGitDirCommonDir(wtDir, gitExec);
+  if (!commonDir || !safeLstat(commonDir)?.isDirectory()) {
+    return { ok: false, reason: "git common dir unavailable" };
+  }
+  return { ok: true, commonDir };
 }
 
 function readLiveProcessSnapshot({ readProcesses, readArgv }) {
@@ -378,7 +514,6 @@ function readLiveProcessSnapshot({ readProcesses, readArgv }) {
         }
       }
     } catch {
-      // Fallback: keep command strings if present on rows.
       for (const row of liveRows) {
         if (Array.isArray(row.argv)) argvMap.set(row.pid, row.argv);
         else if (typeof row.command === "string" && row.command.trim()) argvMap.set(row.pid, row.command.trim().split(/\s+/));
@@ -440,58 +575,35 @@ function createPathGuard(activePaths, argvTokens, cwd) {
   };
 }
 
-function extractReleaseCommitFromPath(value) {
-  if (typeof value !== "string" || !value) return null;
-  const m = /(?:^|[/\\])releases[/\\]([a-f0-9]{40})(?:[/\\]|$)/i.exec(value);
-  return m ? m[1].toLowerCase() : null;
+function readRetiredLedgerIssues(orchRoot, retiredIssues) {
+  const ledgerFile = path.join(orchRoot, "ledger.md");
+  const st = safeLstat(ledgerFile);
+  if (!st?.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > 64 * 1024 * 1024) return;
+  try {
+    const text = fs.readFileSync(ledgerFile, "utf8");
+    for (const line of text.split("\n")) {
+      const m = LEDGER_RETIRED_RE.exec(line);
+      if (!m) continue;
+      try {
+        const parsed = JSON.parse(m[1]);
+        if (typeof parsed?.issue === "string" && parsed.issue) {
+          retiredIssues.add(parsed.issue.toUpperCase());
+        }
+      } catch {}
+    }
+  } catch {}
 }
 
-function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
+function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs, includeLedger = true }) {
   const activeIssues = new Set();
   const activePaths = new Set();
-  const activeReleaseCommits = new Set();
-  const activeSnapshots = new Set();
   const retiredIssues = new Set();
 
-  const notePackRoot = value => {
-    if (typeof value !== "string" || !value) return;
-    activePaths.add(value);
-    const commit = extractReleaseCommitFromPath(value);
-    if (commit) activeReleaseCommits.add(commit);
-  };
-
-  for (const token of proc.argvTokens) {
-    const commit = extractReleaseCommitFromPath(token);
-    if (commit) activeReleaseCommits.add(commit);
-  }
-
-  // Inspect releases/current.json and bindings/
   if (stateRoot) {
-    const releasesRoot = path.join(stateRoot, "releases");
-    const current = safeReadJson(path.join(releasesRoot, "current.json"));
+    const current = safeReadJson(path.join(stateRoot, "releases", "current.json"));
     if (current) {
-      if (SHA40_RE.test(current.commit ?? "")) activeReleaseCommits.add(current.commit.toLowerCase());
-      if (SHA40_RE.test(current.previous?.commit ?? "")) activeReleaseCommits.add(current.previous.commit.toLowerCase());
-      notePackRoot(current.packRoot);
-      notePackRoot(current.previous?.packRoot);
-    }
-    const bindingsDir = path.join(releasesRoot, "bindings");
-    for (const entry of safeReaddir(bindingsDir)) {
-      if (!entry.name.endsWith(".json")) continue;
-      const full = path.join(bindingsDir, entry.name);
-      const binding = safeReadJson(full);
-      if (!binding) continue;
-      const commit = SHA40_RE.test(binding.commit ?? "") ? binding.commit.toLowerCase() : extractReleaseCommitFromPath(binding.packRoot);
-      if (!commit) continue;
-      const pid = binding.pid;
-      const hasPid = Number.isSafeInteger(pid) && pid > 0;
-      const pidLive = hasPid && proc.livePids.has(pid);
-      const st = safeLstat(full);
-      const updatedMs = Date.parse(binding.updatedAt ?? binding.createdAt ?? "") || st?.mtimeMs || 0;
-      const recent = nowMs - updatedMs < 24 * 60 * 60 * 1000;
-      if (pidLive || (!hasPid && recent)) {
-        activeReleaseCommits.add(commit);
-      }
+      if (typeof current.packRoot === "string" && current.packRoot) activePaths.add(current.packRoot);
+      if (typeof current.previous?.packRoot === "string" && current.previous.packRoot) activePaths.add(current.previous.packRoot);
     }
   }
 
@@ -504,7 +616,7 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
         if (typeof entry?.issue === "string" && entry.issue) activeIssues.add(entry.issue.toUpperCase());
         if (typeof entry?.worktree === "string" && entry.worktree) activePaths.add(entry.worktree);
         if (typeof entry?.pins?.file === "string" && entry.pins.file) activePaths.add(entry.pins.file);
-        notePackRoot(entry?.packRoot);
+        if (typeof entry?.packRoot === "string" && entry.packRoot) activePaths.add(entry.packRoot);
       }
     }
 
@@ -538,7 +650,12 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
       }
     }
 
-    // 3. reports/*-collector-a*.lock with live PID/group.
+    // 3. ledger.md RETIRED entries.
+    if (includeLedger) {
+      readRetiredLedgerIssues(orchRoot, retiredIssues);
+    }
+
+    // 4. reports/*-collector-a*.lock with live PID/group.
     const reportsDir = path.join(orchRoot, "reports");
     for (const entry of safeReaddir(reportsDir)) {
       const m = /^([A-Z][A-Z0-9]*-\d+)-collector-a\d+\.lock$/.exec(entry.name);
@@ -549,7 +666,7 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
       }
     }
 
-    // 4. landing/deploy/*.json: unclosed deploy runs.
+    // 5. landing/deploy/*.json: unclosed deploy runs protect, closed deploy runs mark retired.
     const deployDir = path.join(orchRoot, "landing", "deploy");
     for (const entry of safeReaddir(deployDir)) {
       if (!entry.name.endsWith(".json")) continue;
@@ -564,7 +681,7 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
       }
     }
 
-    // 5. waits.json: open waits.
+    // 6. waits.json: open waits.
     const waits = safeReadJson(path.join(orchRoot, "waits.json"));
     if (waits && typeof waits === "object") {
       for (const wait of Object.values(waits)) {
@@ -575,7 +692,7 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
       }
     }
 
-    // 6. qa/<KEY>/<head>/ open progress, fresh launch without report, or live *.pid.
+    // 7. qa/<KEY>/<head>/ open progress, fresh launch without report, or live *.pid.
     const qaDir = path.join(orchRoot, "qa");
     for (const issueEntry of safeReaddir(qaDir)) {
       if (!issueEntry.isDirectory() || issueEntry.isSymbolicLink()) continue;
@@ -615,31 +732,6 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
         }
       }
     }
-
-    // 7. workbench/ready.json & operation.json & active landing/install snapshots.
-    const ready = safeReadJson(path.join(orchRoot, "workbench", "ready.json"));
-    if (ready) {
-      notePackRoot(ready.packRoot);
-      if (ready.packRoots && typeof ready.packRoots === "object") {
-        for (const value of Object.values(ready.packRoots)) notePackRoot(value);
-      }
-    }
-    const operation = safeReadJson(path.join(orchRoot, "workbench", "operation.json"));
-    if (operation && !operation.outcome && !operation.completedAt) {
-      notePackRoot(operation.packRoot);
-      notePackRoot(operation.targetPackRoot);
-      if (typeof operation.snapshot === "string") activeSnapshots.add(path.resolve(operation.snapshot));
-    }
-    const installDir = path.join(orchRoot, "landing", "install");
-    for (const entry of safeReaddir(installDir)) {
-      if (!entry.name.endsWith(".progress.json")) continue;
-      const prog = safeReadJson(path.join(installDir, entry.name));
-      if (prog && !prog.outcome) {
-        const baselineName = entry.name.replace(/\.progress\.json$/, ".json");
-        const baseline = safeReadJson(path.join(installDir, baselineName));
-        if (typeof baseline?.snapshot === "string") activeSnapshots.add(path.resolve(baseline.snapshot));
-      }
-    }
   }
 
   // 8. evidence/<prod>/*.running host check markers.
@@ -662,7 +754,7 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs }) {
     }
   }
 
-  return { activeIssues, activePaths, activeReleaseCommits, activeSnapshots, retiredIssues };
+  return { activeIssues, activePaths, retiredIssues };
 }
 
 function isAnyKeyActive(keys, activeIssues, rawName = "") {
@@ -672,7 +764,13 @@ function isAnyKeyActive(keys, activeIssues, rawName = "") {
   if (rawName) {
     const upper = rawName.toUpperCase();
     for (const key of activeIssues) {
-      if (upper === key || upper.startsWith(key + "-") || upper.startsWith(key + "_") || upper.includes("-" + key + "-") || upper.includes("_" + key + "_")) {
+      if (
+        upper === key ||
+        upper.startsWith(key + "-") ||
+        upper.startsWith(key + "_") ||
+        upper.includes("-" + key + "-") ||
+        upper.includes("_" + key + "_")
+      ) {
         return true;
       }
     }
@@ -705,7 +803,11 @@ function isRepoCopyDirectory(dirName, entries, { allowNameOnly = false } = {}) {
   if (hasQaEvidenceMarker(entries)) return false;
   const names = new Set(entries.map(e => e.name));
   if (names.has(".git")) return true;
-  if (allowNameOnly && QA_COPY_NAME_RE.test(dirName) && (names.has("package.json") || names.has("node_modules") || names.has("AGENTS.md") || names.has("Package.swift"))) {
+  if (
+    allowNameOnly &&
+    QA_COPY_NAME_RE.test(dirName) &&
+    (names.has("package.json") || names.has("node_modules") || names.has("AGENTS.md") || names.has("Package.swift"))
+  ) {
     return true;
   }
   return false;
@@ -728,41 +830,6 @@ function isEmptyDirTree(dirPath, isProtected) {
   }
   return { empty: true, dirs };
 }
-
-function extractGitWorktreeCommonDir(dirPath) {
-  const dotGit = path.join(dirPath, ".git");
-  const st = safeLstat(dotGit);
-  if (!st?.isFile() || st.isSymbolicLink()) return null;
-  try {
-    const line = fs.readFileSync(dotGit, "utf8").trim();
-    if (!line.startsWith("gitdir: ")) return null;
-    const adminDir = path.resolve(dirPath, line.slice(8).trim());
-    const commondirFile = path.join(adminDir, "commondir");
-    const cst = safeLstat(commondirFile);
-    if (!cst?.isFile()) return null;
-    const rel = fs.readFileSync(commondirFile, "utf8").trim();
-    return rel ? path.resolve(adminDir, rel) : null;
-  } catch {
-    return null;
-  }
-}
-
-const SECRET_MARKERS = [
-  Buffer.from("PRIVATE KEY-----"),
-  Buffer.from("ghp_"),
-  Buffer.from("gho_"),
-  Buffer.from("ghu_"),
-  Buffer.from("ghs_"),
-  Buffer.from("ghr_"),
-  Buffer.from("github_pat_"),
-  Buffer.from("sk-ant-"),
-  Buffer.from("sk-proj-"),
-  Buffer.from("sk-svcacct-"),
-  Buffer.from("sk-live-"),
-  Buffer.from("lin_api_"),
-  Buffer.from("xox"),
-  Buffer.from("AKIA"),
-];
 
 function fileContainsSecret(filePath) {
   const st = safeLstat(filePath);
@@ -854,21 +921,110 @@ function scanPlainSecretFiles({ stateRoot, orchestratorRoots, productFilter }) {
   return [...found].sort();
 }
 
+function isPidLive(pid, readProcesses = null) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (readProcesses) {
+    try {
+      return readProcesses().some(r => r?.pid === pid && !String(r.state ?? "").startsWith("Z"));
+    } catch {
+      return false;
+    }
+  }
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return err.code === "EPERM"; }
+}
+
+// Single-run non-blocking lock: if another live housekeep holds it, return acquired: false immediately.
+function acquireNonBlockingLock(lockDir, { readProcesses = null, nowMs = Date.now() } = {}) {
+  const lockFile = path.join(lockDir, LOCK_FILE_NAME);
+  const token = `${process.pid}:${crypto.randomUUID()}`;
+  const payload = JSON.stringify({ pid: process.pid, token, startedAt: new Date(nowMs).toISOString() }) + "\n";
+
+  const tryCreate = () => {
+    const fd = fs.openSync(lockFile, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, payload, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return {
+      acquired: true,
+      lockFile,
+      release() {
+        try {
+          const cur = safeReadJson(lockFile);
+          if (cur?.token === token) fs.unlinkSync(lockFile);
+        } catch {}
+      },
+    };
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return tryCreate();
+    } catch (error) {
+      if (error.code !== "EEXIST") return { acquired: false, reason: error.code || error.message };
+      const st = safeLstat(lockFile);
+      if (st?.isSymbolicLink()) {
+        return { acquired: false, reason: "unsafe-lock", lockHolderPid: null };
+      }
+      const holder = safeReadJson(lockFile);
+      const holderPid = Number.isSafeInteger(holder?.pid) ? holder.pid : null;
+      if (holderPid !== null && isPidLive(holderPid, readProcesses)) {
+        return { acquired: false, reason: "locked", lockHolderPid: holderPid };
+      }
+      const staleUnreadable = !holder && Boolean(st && nowMs - st.mtimeMs > 10_000);
+      const staleDead = holderPid !== null && !isPidLive(holderPid, readProcesses);
+      if (attempt === 0 && (staleDead || staleUnreadable)) {
+        try { fs.unlinkSync(lockFile); } catch {}
+        continue;
+      }
+      return { acquired: false, reason: "locked", lockHolderPid: holderPid };
+    }
+  }
+  return { acquired: false, reason: "locked", lockHolderPid: null };
+}
+
+function emptyResult({ dryRun, stateRoot, productFilter, issueFilter, skippedLocked = false, lockHolderPid = null }) {
+  return {
+    dryRun,
+    skippedLocked,
+    lockHolderPid,
+    stateRoot,
+    productFilter,
+    issueFilter,
+    spotlightMarker: null,
+    totals: { entries: 0, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 },
+    byCategory: {},
+    items: [],
+    media: emptyMediaSummary(),
+    secretPlainFiles: [],
+    skippedActiveCount: 0,
+    warnings: [],
+    errors: [],
+  };
+}
+
 export function housekeep(options = {}) {
   const dryRun = Boolean(options.dryRun);
   const background = Boolean(options.background);
+  const retireAttempt = Boolean(options.retireAttempt);
   const measureSizes = options.measureSizes ?? (dryRun || !background);
-  const scanSecrets = options.scanSecrets ?? (!background && !options.issue);
-  const keepPreUpdate = Number.isInteger(options.keepPreUpdate) && options.keepPreUpdate >= 0
-    ? options.keepPreUpdate : DEFAULT_KEEP_PRE_UPDATE;
-  const keepReleases = Number.isInteger(options.keepReleases) && options.keepReleases >= 0
-    ? options.keepReleases : DEFAULT_KEEP_RELEASES;
-  const minAgeMs = Number.isFinite(options.minAgeMs) && options.minAgeMs >= 0
-    ? options.minAgeMs : DEFAULT_MIN_AGE_MS;
+  const scanSecrets = options.scanSecrets ?? (!background && !retireAttempt && !options.issue);
+  const codexHomeMinAgeMs = Number.isFinite(options.codexHomeMinAgeMs) && options.codexHomeMinAgeMs >= 0
+    ? options.codexHomeMinAgeMs : DEFAULT_CODEX_HOME_MIN_AGE_MS;
+  const staleCopyMinAgeMs = Number.isFinite(options.staleCopyMinAgeMs) && options.staleCopyMinAgeMs >= 0
+    ? options.staleCopyMinAgeMs : DEFAULT_STALE_COPY_MIN_AGE_MS;
+  const probeMinAgeMs = Number.isFinite(options.probeMinAgeMs) && options.probeMinAgeMs >= 0
+    ? options.probeMinAgeMs : DEFAULT_PROBE_MIN_AGE_MS;
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
   const gitExec = options.gitExec ?? defaultGitExec;
   const issueFilter = typeof options.issue === "string" && options.issue.trim() ? options.issue.trim().toUpperCase() : null;
+  const attemptFilter = Number.isSafeInteger(options.attempt) && options.attempt > 0 ? options.attempt : null;
+  const beforeDeleteTarget = typeof options.beforeDeleteTarget === "function" ? options.beforeDeleteTarget : null;
+  const onStagedToTrash = typeof options.onStagedToTrash === "function" ? options.onStagedToTrash : null;
 
   let stateRoot = options.stateRoot ? path.resolve(options.stateRoot) : null;
   let productFilter = typeof options.product === "string" && options.product.trim() ? options.product.trim() : null;
@@ -888,163 +1044,327 @@ export function housekeep(options = {}) {
     stateRoot = path.resolve(process.env.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), ".mono-agent-workflow"));
   }
 
-  const warnings = [];
-  const errors = [];
-  const candidates = [];
-  const skippedActive = [];
-  const media = emptyMediaSummary();
-  const gitPruneCommonDirs = new Set();
-
-  // Discover all orchestrator roots for active protection (always check ALL products so cross-product
-  // active issues/releases are protected even when filtering cleanup to one product).
-  const allOrchestratorRoots = [];
-  const seenOrch = new Set();
-  const addOrch = dir => {
-    const resolved = path.resolve(dir);
-    if (seenOrch.has(resolved)) return;
-    const st = safeLstat(resolved);
-    if (!st?.isDirectory() || st.isSymbolicLink()) return;
-    seenOrch.add(resolved);
-    allOrchestratorRoots.push(resolved);
-  };
-  for (const dir of explicitOrchestratorRoots) addOrch(dir);
-  if (stateRoot) {
-    const orchBase = path.join(stateRoot, "orchestrator");
-    for (const entry of safeReaddir(orchBase)) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      if (PROTECTED_TOP_DIRS.has(entry.name)) continue;
-      addOrch(path.join(orchBase, entry.name));
-    }
-  }
-
-  const targetOrchestratorRoots = productFilter && stateRoot
-    ? allOrchestratorRoots.filter(dir => path.basename(dir) === productFilter || explicitOrchestratorRoots.includes(dir))
-    : allOrchestratorRoots;
-
-  const proc = readLiveProcessSnapshot({ readProcesses: options.readProcesses, readArgv: options.readArgv });
-  if (!proc.available) {
-    warnings.push(`process table unavailable (${proc.error ?? "unknown"}); skipping PID-sensitive removals`);
-  }
-
-  const active = collectActiveState({ stateRoot, orchestratorRoots: allOrchestratorRoots, proc, nowMs });
-  const isProtected = createPathGuard(active.activePaths, proc.argvTokens, cwd);
-
-  // Spotlight marker status (never written during --dry-run).
-  let spotlightMarker = null;
-  if (stateRoot && safeLstat(stateRoot)?.isDirectory()) {
-    const markerPath = path.join(stateRoot, NOINDEX_MARKER);
-    const exists = Boolean(safeLstat(markerPath)?.isFile());
-    if (exists) {
-      spotlightMarker = { path: markerPath, exists: true, action: "present" };
-    } else if (dryRun) {
-      spotlightMarker = { path: markerPath, exists: false, action: "would-create" };
-    } else {
-      const created = ensureNoIndexMarker(stateRoot);
-      spotlightMarker = { path: markerPath, exists: created, action: created ? "created" : "failed" };
-    }
-  }
-
-  const recordCandidate = ({ category, targetPath, kind, rootAnchor, reason, commonDir = null, presetCounts = null }) => {
-    if (!isInsideDirectory(rootAnchor, targetPath)) {
-      warnings.push(`skipped out-of-root candidate: ${targetPath}`);
-      return;
-    }
-    if (hasSymlinkAncestorWithin(rootAnchor, targetPath)) {
-      warnings.push(`skipped candidate behind symlink: ${targetPath}`);
-      return;
-    }
-    if (commonDir) gitPruneCommonDirs.add(commonDir);
-
-    let files = 0;
-    let dirs = 0;
-    let bytes = 0;
-    let physicalBytes = 0;
-    if (presetCounts) {
-      ({ files, dirs, bytes, physicalBytes } = presetCounts);
-    } else if (kind === "symlink") {
-      files = 1;
-    } else if (kind === "file") {
-      const st = safeLstat(targetPath);
-      files = 1;
-      bytes = st?.size || 0;
-      physicalBytes = st && Number.isFinite(st.blocks) ? st.blocks * 512 : bytes;
-    } else if (kind === "dir") {
-      dirs = 1;
-      if (measureSizes) {
-        const stats = measureTree(targetPath);
-        files = stats.files;
-        dirs += stats.dirs;
-        bytes = stats.bytes;
-        physicalBytes = stats.physicalBytes;
-      }
-    }
-    candidates.push({ category, path: targetPath, kind, files, dirs, bytes, physicalBytes, reason });
-  };
-
-  // Helper to scan a dedicated qa-copies* or qa-work* container directory.
-  const scanCopyContainer = (containerDir, rootAnchor) => {
-    const st = safeLstat(containerDir);
-    if (!st?.isDirectory() || st.isSymbolicLink()) return;
-    for (const entry of safeReaddir(containerDir)) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      if (!matchesIssueFilter(entry.name, issueFilter)) continue;
-      const full = path.join(containerDir, entry.name);
-      const keys = extractIssueKeys(entry.name);
-      if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-        skippedActive.push({ path: full, reason: "active issue or live process" });
-        continue;
-      }
-      if (!proc.available) continue;
-      const entryStat = safeLstat(full);
-      const isRetired = isAnyKeyRetired(keys, active.retiredIssues);
-      if (!isRetired && entryStat && nowMs - entryStat.mtimeMs < minAgeMs) {
-        skippedActive.push({ path: full, reason: "recent copy within grace window" });
-        continue;
-      }
-      const commonDir = extractGitWorktreeCommonDir(full);
-      recordCandidate({
-        category: "qa-copies",
-        targetPath: full,
-        kind: "dir",
-        rootAnchor,
-        reason: isRetired ? "retired attempt QA copy" : "stale QA repo copy",
-        commonDir,
+  const lockAnchor = stateRoot ?? explicitOrchestratorRoots[0] ?? null;
+  let lock = null;
+  if (!dryRun && lockAnchor && safeLstat(lockAnchor)?.isDirectory()) {
+    lock = acquireNonBlockingLock(lockAnchor, { readProcesses: options.readProcesses, nowMs });
+    if (!lock.acquired) {
+      return emptyResult({
+        dryRun,
+        stateRoot,
+        productFilter,
+        issueFilter,
+        skippedLocked: true,
+        lockHolderPid: lock.lockHolderPid ?? null,
       });
     }
-  };
+  }
 
-  // Helper to scan a qa/ directory (orchestrator/<prod>/qa or evidence/<prod>/qa):
-  // keeps small evidence & media, removes ONLY regenerable copies/codex-home/node_modules/builds.
-  const scanQaRoot = (qaRoot, rootAnchor) => {
-    const qaStat = safeLstat(qaRoot);
-    if (!qaStat?.isDirectory() || qaStat.isSymbolicLink()) return;
+  try {
+    const warnings = [];
+    const errors = [];
+    const candidates = [];
+    const skippedActive = [];
+    const media = emptyMediaSummary();
 
-    for (const itemEntry of safeReaddir(qaRoot)) {
-      if (itemEntry.isSymbolicLink() || !itemEntry.isDirectory()) continue;
-      const itemPath = path.join(qaRoot, itemEntry.name);
-      const itemKeys = extractIssueKeys(itemEntry.name);
-      const itemActive = isAnyKeyActive(itemKeys, active.activeIssues, itemEntry.name) || isProtected(itemPath, { checkCwd: true });
-      const filterMatches = matchesIssueFilter(itemEntry.name, issueFilter);
+    // Discover all orchestrator roots for active protection.
+    const discoverOrchestratorRoots = () => {
+      const roots = [];
+      const seen = new Set();
+      const add = dir => {
+        const resolved = path.resolve(dir);
+        if (seen.has(resolved)) return;
+        const st = safeLstat(resolved);
+        if (!st?.isDirectory() || st.isSymbolicLink()) return;
+        seen.add(resolved);
+        roots.push(resolved);
+      };
+      for (const dir of explicitOrchestratorRoots) add(dir);
+      if (stateRoot) {
+        const orchBase = path.join(stateRoot, "orchestrator");
+        for (const entry of safeReaddir(orchBase)) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          if (PROTECTED_TOP_DIRS.has(entry.name)) continue;
+          add(path.join(orchBase, entry.name));
+        }
+      }
+      return roots;
+    };
+    const allOrchestratorRoots = discoverOrchestratorRoots();
 
-      // Even for active items, count kept media during dry-run/measurement without removing anything.
-      const stack = [{ dir: itemPath, depth: 1, canRemove: !itemActive && filterMatches && proc.available }];
-      while (stack.length > 0) {
-        const { dir, depth, canRemove } = stack.pop();
-        const entries = safeReaddir(dir);
-        for (const entry of entries) {
-          if (entry.isSymbolicLink()) continue;
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            const subProtected = !canRemove || isProtected(full, { checkCwd: true });
-            if (!subProtected) {
+    const targetOrchestratorRoots = productFilter && stateRoot
+      ? allOrchestratorRoots.filter(dir => path.basename(dir) === productFilter || explicitOrchestratorRoots.includes(dir))
+      : allOrchestratorRoots;
+
+    const proc = readLiveProcessSnapshot({ readProcesses: options.readProcesses, readArgv: options.readArgv });
+    if (!proc.available) {
+      warnings.push(`process table unavailable (${proc.error ?? "unknown"}); skipping PID-sensitive removals`);
+    }
+
+    const active = collectActiveState({
+      stateRoot,
+      orchestratorRoots: allOrchestratorRoots,
+      proc,
+      nowMs,
+      includeLedger: !retireAttempt,
+    });
+    const isProtected = createPathGuard(active.activePaths, proc.argvTokens, cwd);
+
+    // Spotlight marker status (never written during --dry-run).
+    let spotlightMarker = null;
+    if (stateRoot && safeLstat(stateRoot)?.isDirectory()) {
+      const markerPath = path.join(stateRoot, NOINDEX_MARKER);
+      const exists = Boolean(safeLstat(markerPath)?.isFile());
+      if (exists) {
+        spotlightMarker = { path: markerPath, exists: true, action: "present" };
+      } else if (dryRun) {
+        spotlightMarker = { path: markerPath, exists: false, action: "would-create" };
+      } else {
+        const created = ensureNoIndexMarker(stateRoot);
+        spotlightMarker = { path: markerPath, exists: created, action: created ? "created" : "failed" };
+      }
+    }
+
+    const recordCandidate = ({
+      category,
+      targetPath,
+      kind,
+      rootAnchor,
+      reason,
+      issueKeys = null,
+      rawName = "",
+      commonDir = null,
+      requireAgeRecheck = false,
+      presetCounts = null,
+    }) => {
+      const verified = verifySafeTargetPath(rootAnchor, targetPath, { allowTargetSymlink: kind === "symlink" });
+      if (!verified.ok) {
+        warnings.push(`skipped unsafe candidate (${verified.reason}): ${targetPath}`);
+        return;
+      }
+
+      let files = 0;
+      let dirs = 0;
+      let bytes = 0;
+      let physicalBytes = 0;
+      if (presetCounts) {
+        ({ files, dirs, bytes, physicalBytes } = presetCounts);
+      } else if (kind === "symlink") {
+        files = 1;
+      } else if (kind === "file") {
+        files = 1;
+        bytes = verified.leafStat.size || 0;
+        physicalBytes = Number.isFinite(verified.leafStat.blocks) ? verified.leafStat.blocks * 512 : bytes;
+      } else if (kind === "dir") {
+        dirs = 1;
+        if (measureSizes) {
+          const stats = measureTree(verified.safePath);
+          files = stats.files;
+          dirs += stats.dirs;
+          bytes = stats.bytes;
+          physicalBytes = stats.physicalBytes;
+        }
+      }
+      candidates.push({
+        category,
+        path: verified.safePath,
+        rootAnchor,
+        kind,
+        files,
+        dirs,
+        bytes,
+        physicalBytes,
+        reason,
+        issueKeys: issueKeys ? [...issueKeys] : [...extractIssueKeys(rawName || path.basename(verified.safePath))],
+        rawName: rawName || path.basename(verified.safePath),
+        commonDir,
+        requireAgeRecheck,
+      });
+    };
+
+    // Helper: dedicated qa-copies* or qa-work* container directory.
+    // Removes ONLY dirs belonging to a retired/closed attempt OR older than 7 days unreferenced
+    // in workers.json, and skips any git repo with uncommitted changes.
+    const scanCopyContainer = (containerDir, rootAnchor) => {
+      const st = safeLstat(containerDir);
+      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      for (const entry of safeReaddir(containerDir)) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        if (!matchesIssueFilter(entry.name, issueFilter)) continue;
+        const full = path.join(containerDir, entry.name);
+        const keys = extractIssueKeys(entry.name);
+        if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
+          skippedActive.push({ path: full, reason: "active issue or live process" });
+          continue;
+        }
+        const isRetired = isAnyKeyRetired(keys, active.retiredIssues) || (retireAttempt && issueFilter && keys.has(issueFilter));
+        const isOldEnough = !isRetired && isCopyOlderThan(full, nowMs, staleCopyMinAgeMs);
+        if (!isRetired && !isOldEnough) {
+          skippedActive.push({ path: full, reason: "not retired and younger than 7 days" });
+          continue;
+        }
+        if (hasUncommittedGitChanges(full, gitExec)) {
+          skippedActive.push({ path: full, reason: "git repo has uncommitted changes" });
+          continue;
+        }
+        recordCandidate({
+          category: "qa-copies",
+          targetPath: full,
+          kind: "dir",
+          rootAnchor,
+          reason: isRetired ? "retired attempt QA copy" : "stale QA repo copy (>7d)",
+          issueKeys: keys,
+          rawName: entry.name,
+          requireAgeRecheck: !isRetired,
+        });
+      }
+    };
+
+    // Helper: scan a qa/ directory (orchestrator/<prod>/qa or evidence/<prod>/qa):
+    // keeps small evidence & media; removes ONLY regenerable copies/codex-home (>7d)/builds.
+    const scanQaRoot = (qaRoot, rootAnchor) => {
+      const qaStat = safeLstat(qaRoot);
+      if (!qaStat?.isDirectory() || qaStat.isSymbolicLink()) return;
+
+      for (const itemEntry of safeReaddir(qaRoot)) {
+        if (itemEntry.isSymbolicLink() || !itemEntry.isDirectory()) continue;
+        const itemPath = path.join(qaRoot, itemEntry.name);
+        const itemKeys = extractIssueKeys(itemEntry.name);
+        const itemActive = isAnyKeyActive(itemKeys, active.activeIssues, itemEntry.name) || isProtected(itemPath, { checkCwd: true });
+        const filterMatches = matchesIssueFilter(itemEntry.name, issueFilter);
+        const itemStat = safeLstat(itemPath);
+        const itemRetiredOrOld = isAnyKeyRetired(itemKeys, active.retiredIssues) ||
+          Boolean(itemStat && nowMs - itemStat.mtimeMs >= staleCopyMinAgeMs);
+
+        const stack = [{ dir: itemPath, depth: 1, canRemove: !itemActive && filterMatches && proc.available && itemRetiredOrOld }];
+        while (stack.length > 0) {
+          const { dir, depth, canRemove } = stack.pop();
+          const entries = safeReaddir(dir);
+          for (const entry of entries) {
+            if (entry.isSymbolicLink()) continue;
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              const subProtected = !canRemove || isProtected(full, { checkCwd: true });
+              if (!subProtected) {
+                if (CODEX_HOME_NAME_RE.test(entry.name)) {
+                  if (isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
+                    recordCandidate({
+                      category: "codex-home-copies",
+                      targetPath: full,
+                      kind: "dir",
+                      rootAnchor,
+                      reason: "codex-home copy older than 7d inside retired QA dir",
+                      issueKeys: itemKeys,
+                      rawName: itemEntry.name,
+                    });
+                  } else {
+                    skippedActive.push({ path: full, reason: "codex-home younger than 7 days" });
+                  }
+                  continue;
+                }
+                if (REGENERABLE_BUILD_DIRS.has(entry.name)) {
+                  recordCandidate({
+                    category: "build-caches",
+                    targetPath: full,
+                    kind: "dir",
+                    rootAnchor,
+                    reason: `regenerable ${entry.name} inside retired QA dir`,
+                    issueKeys: itemKeys,
+                    rawName: itemEntry.name,
+                  });
+                  continue;
+                }
+                const subEntries = safeReaddir(full);
+                if (depth >= 2 && isStructuralCodexHome(subEntries)) {
+                  if (isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
+                    recordCandidate({
+                      category: "codex-home-copies",
+                      targetPath: full,
+                      kind: "dir",
+                      rootAnchor,
+                      reason: "embedded codex-home copy older than 7d inside retired QA dir",
+                      issueKeys: itemKeys,
+                      rawName: itemEntry.name,
+                    });
+                  } else {
+                    skippedActive.push({ path: full, reason: "embedded codex-home younger than 7 days" });
+                  }
+                  continue;
+                }
+                if (isRepoCopyDirectory(entry.name, subEntries, { allowNameOnly: true })) {
+                  if (hasUncommittedGitChanges(full, gitExec)) {
+                    skippedActive.push({ path: full, reason: "QA repo copy has uncommitted changes" });
+                  } else {
+                    recordCandidate({
+                      category: "qa-repo-copies",
+                      targetPath: full,
+                      kind: "dir",
+                      rootAnchor,
+                      reason: "git repo copy inside retired QA dir",
+                      issueKeys: itemKeys,
+                      rawName: itemEntry.name,
+                    });
+                  }
+                  continue;
+                }
+              }
+              stack.push({ dir: full, depth: depth + 1, canRemove: !subProtected });
+              continue;
+            }
+
+            // Regular file: keep all small evidence and keep all media; tally kept media when measuring.
+            if (measureSizes && entry.isFile()) {
+              const mediaKind = classifyMediaFile(entry.name);
+              if (mediaKind) {
+                const st = safeLstat(full);
+                if (st) {
+                  const sz = st.size || 0;
+                  const phys = Number.isFinite(st.blocks) ? st.blocks * 512 : sz;
+                  addMediaFile(media, mediaKind, sz, phys);
+                }
+              }
+            }
+          }
+        }
+        if (itemActive && filterMatches) {
+          skippedActive.push({ path: itemPath, reason: "active issue or live process" });
+        }
+      }
+    };
+
+    // Helper: cheap O(1)-depth cleanup for a single just-retired attempt (used by retire.mjs; NO full tree walk).
+    const scanRetiredAttemptOnly = () => {
+      if (!issueFilter || !proc.available) return;
+      if (stateRoot) {
+        for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
+          scanCopyContainer(path.join(stateRoot, name), stateRoot);
+        }
+      }
+      for (const orchRoot of targetOrchestratorRoots) {
+        const anchor = stateRoot ?? orchRoot;
+        for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
+          scanCopyContainer(path.join(orchRoot, name), anchor);
+        }
+        // Only check direct and <head>/ children of orchestrator/<prod>/qa/<ISSUE>/ (no tree walk outside this issue).
+        const issueQaDir = path.join(orchRoot, "qa", issueFilter);
+        if (safeLstat(issueQaDir)?.isDirectory() && !isProtected(issueQaDir, { checkCwd: true }) && !active.activeIssues.has(issueFilter)) {
+          const inspectAttemptQaDir = (dirPath, depth) => {
+            for (const entry of safeReaddir(dirPath)) {
+              if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+              const full = path.join(dirPath, entry.name);
+              if (isProtected(full, { checkCwd: true })) continue;
               if (CODEX_HOME_NAME_RE.test(entry.name)) {
-                recordCandidate({
-                  category: "codex-home-copies",
-                  targetPath: full,
-                  kind: "dir",
-                  rootAnchor,
-                  reason: "codex-home copy inside retired QA dir",
-                });
+                if (isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
+                  recordCandidate({
+                    category: "codex-home-copies",
+                    targetPath: full,
+                    kind: "dir",
+                    rootAnchor: anchor,
+                    reason: "retired attempt codex-home (>7d)",
+                    issueKeys: new Set([issueFilter]),
+                    rawName: issueFilter,
+                  });
+                }
                 continue;
               }
               if (REGENERABLE_BUILD_DIRS.has(entry.name)) {
@@ -1052,506 +1372,526 @@ export function housekeep(options = {}) {
                   category: "build-caches",
                   targetPath: full,
                   kind: "dir",
-                  rootAnchor,
-                  reason: `regenerable ${entry.name} inside retired QA dir`,
+                  rootAnchor: anchor,
+                  reason: `retired attempt regenerable ${entry.name}`,
+                  issueKeys: new Set([issueFilter]),
+                  rawName: issueFilter,
                 });
                 continue;
               }
               const subEntries = safeReaddir(full);
-              if (depth >= 2 && isStructuralCodexHome(subEntries)) {
-                recordCandidate({
-                  category: "codex-home-copies",
-                  targetPath: full,
-                  kind: "dir",
-                  rootAnchor,
-                  reason: "embedded codex-home copy inside retired QA dir",
-                });
+              if (isRepoCopyDirectory(entry.name, subEntries, { allowNameOnly: true })) {
+                if (!hasUncommittedGitChanges(full, gitExec)) {
+                  recordCandidate({
+                    category: "qa-repo-copies",
+                    targetPath: full,
+                    kind: "dir",
+                    rootAnchor: anchor,
+                    reason: "retired attempt QA repo copy",
+                    issueKeys: new Set([issueFilter]),
+                    rawName: issueFilter,
+                  });
+                }
                 continue;
               }
-              if (isRepoCopyDirectory(entry.name, subEntries, { allowNameOnly: true })) {
-                const commonDir = extractGitWorktreeCommonDir(full);
-                recordCandidate({
-                  category: "qa-repo-copies",
-                  targetPath: full,
-                  kind: "dir",
-                  rootAnchor,
-                  reason: "git repo copy inside retired QA dir",
-                  commonDir,
-                });
-                continue;
+              if (depth < 2 && entry.name !== ".git") {
+                inspectAttemptQaDir(full, depth + 1);
               }
             }
-            stack.push({ dir: full, depth: depth + 1, canRemove: !subProtected });
+          };
+          inspectAttemptQaDir(issueQaDir, 1);
+        }
+      }
+      // Check matching review-session codex-home only if >7 days old.
+      if (stateRoot && productFilter) {
+        const sessionsRoot = path.join(stateRoot, "evidence", productFilter, "review-sessions");
+        for (const scopeEntry of safeReaddir(sessionsRoot)) {
+          if (scopeEntry.isSymbolicLink() || !scopeEntry.isDirectory()) continue;
+          const scopeDir = path.join(sessionsRoot, scopeEntry.name);
+          const data = safeReadJson(path.join(scopeDir, "sessions.json"));
+          const pins = String(data?.pinsFile ?? "");
+          const expectedToken = attemptFilter ? `${issueFilter}-a${attemptFilter}` : issueFilter;
+          if (!pins.toUpperCase().includes(expectedToken)) continue;
+          for (const child of safeReaddir(scopeDir)) {
+            if (child.isSymbolicLink() || !child.isDirectory() || !CODEX_HOME_NAME_RE.test(child.name)) continue;
+            const full = path.join(scopeDir, child.name);
+            if (!isProtected(full, { checkCwd: true }) && isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
+              recordCandidate({
+                category: "codex-home-copies",
+                targetPath: full,
+                kind: "dir",
+                rootAnchor: stateRoot,
+                reason: "retired attempt review-session codex-home (>7d)",
+                issueKeys: new Set([issueFilter]),
+                rawName: issueFilter,
+              });
+            }
+          }
+        }
+      }
+    };
+
+    // Helper: orchestrator/<prod>/hostcheck/ duplicates.
+    const scanHostcheckDir = (hostcheckDir, rootAnchor) => {
+      const st = safeLstat(hostcheckDir);
+      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      for (const entry of safeReaddir(hostcheckDir)) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        if (!matchesIssueFilter(entry.name, issueFilter)) continue;
+        const full = path.join(hostcheckDir, entry.name);
+        const keys = extractIssueKeys(entry.name);
+        if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
+          skippedActive.push({ path: full, reason: "active issue or live process" });
+          continue;
+        }
+        const isRetired = isAnyKeyRetired(keys, active.retiredIssues);
+        const isOldEnough = !isRetired && isCopyOlderThan(full, nowMs, staleCopyMinAgeMs);
+        const subEntries = safeReaddir(full);
+
+        const hasEvidenceFiles = subEntries.some(e => e.isFile() && /\.(?:json|md|done|log|sha|py)$/i.test(e.name));
+        if (/^hct\./.test(entry.name) && !hasEvidenceFiles) {
+          if (!isRetired && !isOldEnough) {
+            skippedActive.push({ path: full, reason: "hostcheck temp dir younger than 7 days" });
             continue;
           }
+          if (hasUncommittedGitChanges(full, gitExec)) {
+            skippedActive.push({ path: full, reason: "hostcheck temp dir has uncommitted git changes" });
+            continue;
+          }
+          recordCandidate({
+            category: "hostcheck-copies",
+            targetPath: full,
+            kind: "dir",
+            rootAnchor,
+            reason: "duplicate hostcheck temp build/checkout dir",
+            issueKeys: keys,
+            rawName: entry.name,
+            requireAgeRecheck: !isRetired,
+          });
+          continue;
+        }
 
-          // Regular file: keep all small evidence and keep all media; tally kept media when measuring.
-          if (measureSizes && entry.isFile()) {
-            const mediaKind = classifyMediaFile(entry.name);
-            if (mediaKind) {
-              const st = safeLstat(full);
-              if (st) {
-                const sz = st.size || 0;
-                const phys = Number.isFinite(st.blocks) ? st.blocks * 512 : sz;
-                addMediaFile(media, mediaKind, sz, phys);
-              }
+        if (isRepoCopyDirectory(entry.name, subEntries)) {
+          if (!isRetired && !isOldEnough) {
+            skippedActive.push({ path: full, reason: "hostcheck repo copy younger than 7 days" });
+            continue;
+          }
+          if (hasUncommittedGitChanges(full, gitExec)) {
+            skippedActive.push({ path: full, reason: "hostcheck repo copy has uncommitted changes" });
+            continue;
+          }
+          recordCandidate({
+            category: "hostcheck-copies",
+            targetPath: full,
+            kind: "dir",
+            rootAnchor,
+            reason: "duplicate hostcheck repo copy",
+            issueKeys: keys,
+            rawName: entry.name,
+            requireAgeRecheck: !isRetired,
+          });
+          continue;
+        }
+
+        // Otherwise keep logs/results and only prune regenerable build/codex-home subdirs inside.
+        for (const sub of subEntries) {
+          if (sub.isSymbolicLink() || !sub.isDirectory()) continue;
+          const subFull = path.join(full, sub.name);
+          if (isProtected(subFull, { checkCwd: true })) continue;
+          if (CODEX_HOME_NAME_RE.test(sub.name)) {
+            if (isTreeOlderThan(subFull, nowMs, codexHomeMinAgeMs)) {
+              recordCandidate({
+                category: "codex-home-copies",
+                targetPath: subFull,
+                kind: "dir",
+                rootAnchor,
+                reason: "codex-home (>7d) inside hostcheck",
+                issueKeys: keys,
+                rawName: entry.name,
+              });
             }
+          } else if (REGENERABLE_BUILD_DIRS.has(sub.name) && (isRetired || isOldEnough)) {
+            recordCandidate({
+              category: "hostcheck-copies",
+              targetPath: subFull,
+              kind: "dir",
+              rootAnchor,
+              reason: `regenerable ${sub.name} inside hostcheck`,
+              issueKeys: keys,
+              rawName: entry.name,
+            });
           }
         }
       }
-      if (itemActive && filterMatches) {
-        skippedActive.push({ path: itemPath, reason: "active issue or live process" });
-      }
-    }
-  };
+    };
 
-  // Helper to scan orchestrator/<prod>/hostcheck/ (e.g. whispr/hostcheck/ duplicates).
-  const scanHostcheckDir = (hostcheckDir, rootAnchor) => {
-    const st = safeLstat(hostcheckDir);
-    if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
-    for (const entry of safeReaddir(hostcheckDir)) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      if (!matchesIssueFilter(entry.name, issueFilter)) continue;
-      const full = path.join(hostcheckDir, entry.name);
-      const keys = extractIssueKeys(entry.name);
-      if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-        skippedActive.push({ path: full, reason: "active issue or live process" });
-        continue;
-      }
-      const entryStat = safeLstat(full);
-      const isRetired = isAnyKeyRetired(keys, active.retiredIssues);
-      const subEntries = safeReaddir(full);
-
-      // hct.* temp hostcheck scratch dirs with no evidence files at root.
-      const hasEvidenceFiles = subEntries.some(e => e.isFile() && /\.(?:json|md|done|log|sha|py)$/i.test(e.name));
-      if (/^hct\./.test(entry.name) && !hasEvidenceFiles) {
-        if (!isRetired && entryStat && nowMs - entryStat.mtimeMs < minAgeMs) {
-          skippedActive.push({ path: full, reason: "recent hostcheck temp dir" });
+    // Helper: verify-wt* — remove ONLY when HEAD is strict ancestor of origin/main and
+    // git status --porcelain --ignored shows nothing outside node_modules/build dirs.
+    const scanVerifyWorktrees = (wtContainer, rootAnchor) => {
+      const st = safeLstat(wtContainer);
+      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      for (const entry of safeReaddir(wtContainer)) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        if (!matchesIssueFilter(entry.name, issueFilter)) continue;
+        const full = path.join(wtContainer, entry.name);
+        const keys = extractIssueKeys(entry.name);
+        if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
+          skippedActive.push({ path: full, reason: "active verify worktree" });
+          continue;
+        }
+        const check = isVerifyWorktreeRemovable(full, gitExec);
+        if (!check.ok) {
+          skippedActive.push({ path: full, reason: check.reason });
           continue;
         }
         recordCandidate({
-          category: "hostcheck-copies",
+          category: "verify-worktrees",
           targetPath: full,
           kind: "dir",
           rootAnchor,
-          reason: "duplicate hostcheck temp build/checkout dir",
+          reason: "merged verify worktree (HEAD ancestor of origin/main)",
+          issueKeys: keys,
+          rawName: entry.name,
+          commonDir: check.commonDir,
         });
-        continue;
       }
+    };
 
-      // Direct repo checkout/worktree inside hostcheck/ (e.g. hc-w258-*, release-*).
-      if (isRepoCopyDirectory(entry.name, subEntries)) {
-        if (!isRetired && entryStat && nowMs - entryStat.mtimeMs < minAgeMs) {
-          skippedActive.push({ path: full, reason: "recent hostcheck checkout" });
+    // Helper: empty probe dirs under workbench-probes*.
+    const scanEmptyProbes = (probesRoot, rootAnchor) => {
+      const st = safeLstat(probesRoot);
+      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      for (const entry of safeReaddir(probesRoot)) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        const full = path.join(probesRoot, entry.name);
+        const entryStat = safeLstat(full);
+        if (entryStat && nowMs - entryStat.mtimeMs < probeMinAgeMs) continue;
+        const check = isEmptyDirTree(full, isProtected);
+        if (!check.empty) continue;
+        recordCandidate({
+          category: "empty-probe-dirs",
+          targetPath: full,
+          kind: "dir",
+          rootAnchor,
+          reason: "empty workbench probe directory",
+          presetCounts: { files: 0, dirs: 1 + check.dirs, bytes: 0, physicalBytes: 0 },
+        });
+      }
+    };
+
+    // Helper: stale codex-home copies in evidence/<prod>/review-sessions/ — STRICT 7-day rule
+    // on mtime of the dir AND its newest file (never 1h; safe even when sessions.json doesn't exist yet).
+    const scanReviewSessions = (sessionsRoot, rootAnchor) => {
+      const st = safeLstat(sessionsRoot);
+      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      for (const scopeEntry of safeReaddir(sessionsRoot)) {
+        if (scopeEntry.isSymbolicLink() || !scopeEntry.isDirectory()) continue;
+        const scopeDir = path.join(sessionsRoot, scopeEntry.name);
+        if (isProtected(scopeDir, { checkCwd: true })) continue;
+        const sessFile = path.join(scopeDir, "sessions.json");
+        const data = safeReadJson(sessFile);
+        const keys = extractIssueKeys(String(data?.pinsFile ?? ""));
+        if (issueFilter && !keys.has(issueFilter)) continue;
+        if (isAnyKeyActive(keys, active.activeIssues)) {
+          skippedActive.push({ path: scopeDir, reason: "active review session" });
           continue;
         }
-        const commonDir = extractGitWorktreeCommonDir(full);
-        recordCandidate({
-          category: "hostcheck-copies",
-          targetPath: full,
-          kind: "dir",
-          rootAnchor,
-          reason: "duplicate hostcheck repo copy",
-          commonDir,
-        });
-        continue;
-      }
-
-      // Otherwise keep logs/results (like archive-w265-*) and only prune regenerable build/cache subdirs inside.
-      for (const sub of subEntries) {
-        if (sub.isSymbolicLink() || !sub.isDirectory()) continue;
-        const subFull = path.join(full, sub.name);
-        if (isProtected(subFull, { checkCwd: true })) continue;
-        if (REGENERABLE_BUILD_DIRS.has(sub.name) || CODEX_HOME_NAME_RE.test(sub.name)) {
+        for (const child of safeReaddir(scopeDir)) {
+          if (child.isSymbolicLink() || !child.isDirectory()) continue;
+          if (!CODEX_HOME_NAME_RE.test(child.name)) continue;
+          const full = path.join(scopeDir, child.name);
+          if (isProtected(full, { checkCwd: true })) {
+            skippedActive.push({ path: full, reason: "live process references review codex-home" });
+            continue;
+          }
+          if (!isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
+            skippedActive.push({ path: full, reason: "review codex-home younger than 7 days" });
+            continue;
+          }
           recordCandidate({
-            category: "hostcheck-copies",
-            targetPath: subFull,
+            category: "codex-home-copies",
+            targetPath: full,
             kind: "dir",
             rootAnchor,
-            reason: `regenerable ${sub.name} inside hostcheck`,
+            reason: "codex-home copy (>7d) inside review-sessions",
+            issueKeys: keys,
+            rawName: scopeEntry.name,
           });
         }
       }
-    }
-  };
-
-  // Helper to scan merged verify-wt* worktrees.
-  const scanVerifyWorktrees = (wtContainer, rootAnchor) => {
-    const st = safeLstat(wtContainer);
-    if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
-    const mergedPrCache = new Map();
-    const mainRefCache = new Map();
-
-    const mainRefFor = wtDir => {
-      const common = readGitDirCommonDir(wtDir, gitExec) ?? wtDir;
-      if (mainRefCache.has(common)) return { common, ref: mainRefCache.get(common) };
-      let ref = null;
-      for (const candidate of ["origin/main", "main"]) {
-        const check = gitExec(wtDir, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`]);
-        if (check?.status === 0) { ref = candidate; break; }
-      }
-      mainRefCache.set(common, ref);
-      return { common, ref };
     };
 
-    const mergedPrNumbers = (wtDir, common, mainRef) => {
-      const cacheKey = `${common}:${mainRef}`;
-      if (mergedPrCache.has(cacheKey)) return mergedPrCache.get(cacheKey);
-      const set = new Set();
-      const log = gitExec(wtDir, ["log", "-n", "1000", mainRef, "--format=%s"]);
-      if (log?.status === 0 && log.stdout) {
-        for (const match of log.stdout.matchAll(/\(#(\d+)\)/g)) set.add(match[1]);
-      }
-      mergedPrCache.set(cacheKey, set);
-      return set;
-    };
+    // ---- Execute discovery ----
+    if (retireAttempt) {
+      scanRetiredAttemptOnly();
+    } else {
+      if (stateRoot && safeLstat(stateRoot)?.isDirectory()) {
+        // Secrets hygiene: remove ONLY the symlink monotest/codex-home/auth.json (never its target).
+        if (!issueFilter) {
+          const authLink = path.join(stateRoot, "monotest", "codex-home", "auth.json");
+          const linkStat = safeLstat(authLink);
+          if (linkStat?.isSymbolicLink()) {
+            recordCandidate({
+              category: "secret-symlink",
+              targetPath: authLink,
+              kind: "symlink",
+              rootAnchor: stateRoot,
+              reason: "live credential symlink inside monotest/codex-home (removes symlink only, never target)",
+            });
+          }
+        }
 
-    for (const entry of safeReaddir(wtContainer)) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      if (!matchesIssueFilter(entry.name, issueFilter)) continue;
-      const full = path.join(wtContainer, entry.name);
-      const keys = extractIssueKeys(entry.name);
-      if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-        skippedActive.push({ path: full, reason: "active verify worktree" });
-        continue;
-      }
-      if (!safeLstat(path.join(full, ".git"))) continue;
-      const status = gitExec(full, ["status", "--porcelain", "--untracked-files=normal"]);
-      if (status?.status !== 0 || (status.stdout ?? "").trim().length > 0) {
-        skippedActive.push({ path: full, reason: "dirty or unreadable verify worktree" });
-        continue;
-      }
-      const { common, ref: mainRef } = mainRefFor(full);
-      if (!mainRef) continue;
+        if (!productFilter || issueFilter) {
+          for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
+            scanCopyContainer(path.join(stateRoot, name), stateRoot);
+          }
+        }
 
-      let merged = false;
-      const anc = gitExec(full, ["merge-base", "--is-ancestor", "HEAD", mainRef]);
-      if (anc?.status === 0) {
-        merged = true;
-      } else {
-        const prMatch = PR_DIR_RE.exec(entry.name);
-        if (prMatch && mergedPrNumbers(full, common, mainRef).has(prMatch[1])) {
-          merged = true;
+        if (!productFilter) {
+          for (const name of ["verify-wt", "verify-wt.noindex"]) {
+            scanVerifyWorktrees(path.join(stateRoot, name), stateRoot);
+          }
+          if (!issueFilter) {
+            for (const name of ["workbench-probes", "workbench-probes.noindex"]) {
+              scanEmptyProbes(path.join(stateRoot, name), stateRoot);
+            }
+          }
+        }
+
+        const evidenceBase = path.join(stateRoot, "evidence");
+        for (const prodEntry of safeReaddir(evidenceBase)) {
+          if (prodEntry.isSymbolicLink() || !prodEntry.isDirectory()) continue;
+          if (productFilter && prodEntry.name !== productFilter) continue;
+          const prodEvidence = path.join(evidenceBase, prodEntry.name);
+          scanQaRoot(path.join(prodEvidence, "qa"), stateRoot);
+          scanReviewSessions(path.join(prodEvidence, "review-sessions"), stateRoot);
         }
       }
-      if (!merged) {
-        skippedActive.push({ path: full, reason: "unmerged verify worktree" });
-        continue;
-      }
-      const commonDir = extractGitWorktreeCommonDir(full) ?? (common !== full ? common : null);
-      recordCandidate({
-        category: "verify-worktrees",
-        targetPath: full,
-        kind: "dir",
-        rootAnchor,
-        reason: `merged verify worktree (${mainRef})`,
-        commonDir,
-      });
-    }
-  };
 
-  // Helper to scan empty probe dirs under workbench-probes*.
-  const scanEmptyProbes = (probesRoot, rootAnchor) => {
-    const st = safeLstat(probesRoot);
-    if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
-    const probeGraceMs = Math.min(minAgeMs, 5 * 60 * 1000);
-    for (const entry of safeReaddir(probesRoot)) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      const full = path.join(probesRoot, entry.name);
-      const entryStat = safeLstat(full);
-      if (entryStat && nowMs - entryStat.mtimeMs < probeGraceMs) continue;
-      const check = isEmptyDirTree(full, isProtected);
-      if (!check.empty) continue;
-      recordCandidate({
-        category: "empty-probe-dirs",
-        targetPath: full,
-        kind: "dir",
-        rootAnchor,
-        reason: "empty workbench probe directory",
-        presetCounts: { files: 0, dirs: 1 + check.dirs, bytes: 0, physicalBytes: 0 },
-      });
-    }
-  };
+      for (const orchRoot of targetOrchestratorRoots) {
+        const anchor = stateRoot ?? orchRoot;
+        for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
+          scanCopyContainer(path.join(orchRoot, name), anchor);
+        }
+        scanQaRoot(path.join(orchRoot, "qa"), anchor);
+        scanHostcheckDir(path.join(orchRoot, "hostcheck"), anchor);
 
-  // Helper to prune old control.json.pre-update-* beyond the last N.
-  const scanPreUpdateBackups = (orchRoot, rootAnchor) => {
-    const items = [];
-    for (const entry of safeReaddir(orchRoot)) {
-      if (!entry.isFile() || entry.isSymbolicLink()) continue;
-      const m = PRE_UPDATE_RE.exec(entry.name);
-      if (!m) continue;
-      const full = path.join(orchRoot, entry.name);
-      if (active.activeSnapshots.has(path.resolve(full))) continue;
-      const st = safeLstat(full);
-      if (!st) continue;
-      items.push({ full, name: entry.name, version: m[1], mtimeMs: st.mtimeMs });
-    }
-    items.sort((a, b) => (b.mtimeMs - a.mtimeMs) || compareSemverDesc(a.version, b.version) || b.name.localeCompare(a.name));
-    for (const item of items.slice(keepPreUpdate)) {
-      recordCandidate({
-        category: "control-pre-update",
-        targetPath: item.full,
-        kind: "file",
-        rootAnchor,
-        reason: `old control.json.pre-update backup beyond last ${keepPreUpdate}`,
-      });
-    }
-  };
-
-  // Helper to prune old releases/<40hex> beyond the last N, keeping current/previous/active.
-  const scanOldReleases = (releasesRoot, rootAnchor) => {
-    const st = safeLstat(releasesRoot);
-    if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
-    const commits = [];
-    for (const entry of safeReaddir(releasesRoot)) {
-      if (entry.isSymbolicLink()) continue;
-      const full = path.join(releasesRoot, entry.name);
-      if (entry.isDirectory() && SHA40_RE.test(entry.name)) {
-        const manifest = safeReadJson(path.join(full, "release-manifest.json"));
-        const entryStat = safeLstat(full);
-        const publishedMs = Date.parse(manifest?.publishedAt ?? "") || entryStat?.mtimeMs || 0;
-        commits.push({ commit: entry.name.toLowerCase(), full, publishedMs });
-      } else {
-        const sm = STAGING_RELEASE_RE.exec(entry.name);
-        if (sm) {
-          const pid = Number(sm[1]);
-          const entryStat = safeLstat(full);
-          if (!proc.livePids.has(pid) && (!entryStat || nowMs - entryStat.mtimeMs >= minAgeMs)) {
+        // Regenerable .app build outputs in orchestrator/<prod>/builds/.
+        const buildsDir = path.join(orchRoot, "builds");
+        if (safeLstat(buildsDir)?.isDirectory() && proc.available) {
+          for (const entry of safeReaddir(buildsDir)) {
+            if (entry.isSymbolicLink() || !entry.isDirectory() || !entry.name.endsWith(".app")) continue;
+            if (!matchesIssueFilter(entry.name, issueFilter)) continue;
+            const full = path.join(buildsDir, entry.name);
+            const keys = extractIssueKeys(entry.name);
+            if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
+              skippedActive.push({ path: full, reason: "active build output" });
+              continue;
+            }
+            const entryStat = safeLstat(full);
+            const isRetired = isAnyKeyRetired(keys, active.retiredIssues);
+            const isOldEnough = Boolean(entryStat && nowMs - entryStat.mtimeMs >= staleCopyMinAgeMs);
+            if (!isRetired && !isOldEnough) {
+              skippedActive.push({ path: full, reason: "build output younger than 7 days" });
+              continue;
+            }
             recordCandidate({
-              category: "old-releases",
+              category: "build-caches",
               targetPath: full,
-              kind: entry.isDirectory() ? "dir" : "file",
-              rootAnchor,
-              reason: "abandoned release staging artifact (dead PID)",
+              kind: "dir",
+              rootAnchor: anchor,
+              reason: "regenerable .app build output",
+              issueKeys: keys,
+              rawName: entry.name,
             });
           }
         }
       }
     }
-    commits.sort((a, b) => (b.publishedMs - a.publishedMs) || b.commit.localeCompare(a.commit));
-    for (const item of commits.slice(keepReleases)) {
-      if (active.activeReleaseCommits.has(item.commit) || isProtected(item.full, { checkCwd: true })) {
-        skippedActive.push({ path: item.full, reason: "pinned or active release" });
-        continue;
-      }
-      recordCandidate({
-        category: "old-releases",
-        targetPath: item.full,
-        kind: "dir",
-        rootAnchor,
-        reason: `old release copy beyond last ${keepReleases}`,
-      });
-    }
-  };
 
-  // Helper to prune stale codex-home copies in evidence/<prod>/review-sessions/.
-  const scanReviewSessions = (sessionsRoot, rootAnchor) => {
-    const st = safeLstat(sessionsRoot);
-    if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
-    for (const scopeEntry of safeReaddir(sessionsRoot)) {
-      if (scopeEntry.isSymbolicLink() || !scopeEntry.isDirectory()) continue;
-      const scopeDir = path.join(sessionsRoot, scopeEntry.name);
-      if (isProtected(scopeDir, { checkCwd: true })) continue;
-      const sessFile = path.join(scopeDir, "sessions.json");
-      const data = safeReadJson(sessFile);
-      const keys = extractIssueKeys(String(data?.pinsFile ?? ""));
-      if (issueFilter && !keys.has(issueFilter)) continue;
-      if (isAnyKeyActive(keys, active.activeIssues)) {
-        skippedActive.push({ path: scopeDir, reason: "active review session" });
-        continue;
-      }
-      const sessStat = safeLstat(sessFile) ?? safeLstat(scopeDir);
-      const isRetired = isAnyKeyRetired(keys, active.retiredIssues);
-      if (!isRetired && sessStat && nowMs - sessStat.mtimeMs < minAgeMs) {
-        skippedActive.push({ path: scopeDir, reason: "recent review session" });
-        continue;
-      }
-      for (const child of safeReaddir(scopeDir)) {
-        if (child.isSymbolicLink() || !child.isDirectory()) continue;
-        if (!CODEX_HOME_NAME_RE.test(child.name)) continue;
-        const full = path.join(scopeDir, child.name);
-        if (isProtected(full, { checkCwd: true })) continue;
-        recordCandidate({
-          category: "codex-home-copies",
-          targetPath: full,
-          kind: "dir",
-          rootAnchor,
-          reason: "codex-home copy inside retired review-session",
-        });
-      }
-    }
-  };
+    // ---- Apply removals when not dry-run ----
+    // Before EACH target: re-read workers.json / current.json / live PIDs, verify symlink-free
+    // resolved parent under realpath(rootAnchor), then atomically rename into .trash.noindex/<run-id>/
+    // (same volume) and delete the trash (verify-wt uses `git worktree remove` only; secret-symlink
+    // unlinks only the symlink).
+    const removed = [];
+    const createdTrashDirs = new Set();
+    const runId = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
 
-  // ---- Execute discovery across all configured roots ----
+    if (!dryRun && candidates.length > 0) {
+      let seq = 0;
+      for (const item of candidates) {
+        try {
+          if (beforeDeleteTarget) beforeDeleteTarget(item);
 
-  // 1. State-root-level targets.
-  if (stateRoot && safeLstat(stateRoot)?.isDirectory()) {
-    // Secrets hygiene: remove ONLY the symlink monotest/codex-home/auth.json (never its target).
-    if (!issueFilter) {
-      const authLink = path.join(stateRoot, "monotest", "codex-home", "auth.json");
-      const linkStat = safeLstat(authLink);
-      if (linkStat?.isSymbolicLink()) {
-        recordCandidate({
-          category: "secret-symlink",
-          targetPath: authLink,
-          kind: "symlink",
-          rootAnchor: stateRoot,
-          reason: "live credential symlink inside monotest/codex-home (removes symlink only, never target)",
-        });
-      }
-    }
-
-    // Top-level qa-copies* and qa-work*
-    if (!productFilter || issueFilter) {
-      for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
-        scanCopyContainer(path.join(stateRoot, name), stateRoot);
-      }
-    }
-
-    // Top-level verify-wt* and workbench-probes* and releases/
-    if (!productFilter) {
-      for (const name of ["verify-wt", "verify-wt.noindex"]) {
-        scanVerifyWorktrees(path.join(stateRoot, name), stateRoot);
-      }
-      if (!issueFilter) {
-        for (const name of ["workbench-probes", "workbench-probes.noindex"]) {
-          scanEmptyProbes(path.join(stateRoot, name), stateRoot);
-        }
-        scanOldReleases(path.join(stateRoot, "releases"), stateRoot);
-      }
-    }
-
-    // Per-product evidence/<prod>/qa and evidence/<prod>/review-sessions
-    const evidenceBase = path.join(stateRoot, "evidence");
-    for (const prodEntry of safeReaddir(evidenceBase)) {
-      if (prodEntry.isSymbolicLink() || !prodEntry.isDirectory()) continue;
-      if (productFilter && prodEntry.name !== productFilter) continue;
-      const prodEvidence = path.join(evidenceBase, prodEntry.name);
-      scanQaRoot(path.join(prodEvidence, "qa"), stateRoot);
-      scanReviewSessions(path.join(prodEvidence, "review-sessions"), stateRoot);
-    }
-  }
-
-  // 2. Per-product orchestrator/<prod>/ targets.
-  for (const orchRoot of targetOrchestratorRoots) {
-    const anchor = stateRoot ?? orchRoot;
-    for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
-      scanCopyContainer(path.join(orchRoot, name), anchor);
-    }
-    scanQaRoot(path.join(orchRoot, "qa"), anchor);
-    scanHostcheckDir(path.join(orchRoot, "hostcheck"), anchor);
-
-    // Regenerable .app build outputs in orchestrator/<prod>/builds/.
-    const buildsDir = path.join(orchRoot, "builds");
-    if (safeLstat(buildsDir)?.isDirectory() && proc.available) {
-      for (const entry of safeReaddir(buildsDir)) {
-        if (entry.isSymbolicLink() || !entry.isDirectory() || !entry.name.endsWith(".app")) continue;
-        if (!matchesIssueFilter(entry.name, issueFilter)) continue;
-        const full = path.join(buildsDir, entry.name);
-        const keys = extractIssueKeys(entry.name);
-        if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-          skippedActive.push({ path: full, reason: "active build output" });
-          continue;
-        }
-        const entryStat = safeLstat(full);
-        if (!isAnyKeyRetired(keys, active.retiredIssues) && entryStat && nowMs - entryStat.mtimeMs < minAgeMs) {
-          skippedActive.push({ path: full, reason: "recent build output" });
-          continue;
-        }
-        recordCandidate({
-          category: "build-caches",
-          targetPath: full,
-          kind: "dir",
-          rootAnchor: anchor,
-          reason: "regenerable .app build output",
-        });
-      }
-    }
-
-    if (!issueFilter) {
-      scanPreUpdateBackups(orchRoot, anchor);
-    }
-  }
-
-  // 3. Apply removals when not dry-run (non-blocking: errors are collected, never fatal).
-  const removed = [];
-  if (!dryRun) {
-    for (const item of candidates) {
-      try {
-        if (item.kind === "symlink") {
-          const currentStat = safeLstat(item.path);
-          if (currentStat?.isSymbolicLink()) {
-            fs.unlinkSync(item.path);
-            removed.push(item);
+          // 1. Fresh symlink-free path check anchored to realpath(rootAnchor).
+          const verified = verifySafeTargetPath(item.rootAnchor, item.path, { allowTargetSymlink: item.kind === "symlink" });
+          if (!verified.ok) {
+            if (verified.reason !== "missing") {
+              skippedActive.push({ path: item.path, reason: `recheck unsafe path: ${verified.reason}` });
+            }
+            continue;
           }
-        } else if (item.kind === "file") {
-          const currentStat = safeLstat(item.path);
-          if (currentStat?.isFile() && !currentStat.isSymbolicLink()) {
-            fs.unlinkSync(item.path);
-            removed.push(item);
+
+          // 2. Fresh per-target state re-check (workers.json / current.json / live PIDs).
+          const freshProc = readLiveProcessSnapshot({ readProcesses: options.readProcesses, readArgv: options.readArgv });
+          if (!freshProc.available) {
+            skippedActive.push({ path: verified.safePath, reason: "recheck process table unavailable" });
+            continue;
           }
-        } else if (item.kind === "dir") {
-          const currentStat = safeLstat(item.path);
-          if (currentStat?.isDirectory() && !currentStat.isSymbolicLink()) {
-            fs.rmSync(item.path, { recursive: true, force: true });
-            removed.push(item);
+          const freshNowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+          const freshActive = collectActiveState({
+            stateRoot,
+            orchestratorRoots: discoverOrchestratorRoots(),
+            proc: freshProc,
+            nowMs: freshNowMs,
+            includeLedger: false,
+          });
+          const freshGuard = createPathGuard(freshActive.activePaths, freshProc.argvTokens, cwd);
+          const itemKeys = new Set(item.issueKeys ?? []);
+          if (item.category === "codex-home-copies") {
+            const siblingSessions = safeReadJson(path.join(path.dirname(verified.safePath), "sessions.json"));
+            for (const key of extractIssueKeys(String(siblingSessions?.pinsFile ?? ""))) itemKeys.add(key);
           }
+
+          if (item.category !== "secret-symlink") {
+            if (isAnyKeyActive(itemKeys, freshActive.activeIssues, item.rawName) || freshGuard(verified.safePath, { checkCwd: true })) {
+              skippedActive.push({ path: verified.safePath, reason: "became active on pre-delete recheck" });
+              continue;
+            }
+          }
+
+          // Category-specific freshness/cleanliness re-checks right before mutation.
+          if (item.category === "codex-home-copies") {
+            if (!isTreeOlderThan(verified.safePath, freshNowMs, codexHomeMinAgeMs)) {
+              skippedActive.push({ path: verified.safePath, reason: "codex-home modified within 7d on recheck" });
+              continue;
+            }
+          } else if (item.category === "qa-copies" || item.category === "qa-repo-copies" || item.category === "hostcheck-copies") {
+            if (item.requireAgeRecheck && !isCopyOlderThan(verified.safePath, freshNowMs, staleCopyMinAgeMs)) {
+              skippedActive.push({ path: verified.safePath, reason: "copy modified within 7d on recheck" });
+              continue;
+            }
+            if (hasUncommittedGitChanges(verified.safePath, gitExec)) {
+              skippedActive.push({ path: verified.safePath, reason: "git repo became dirty on recheck" });
+              continue;
+            }
+          } else if (item.category === "empty-probe-dirs") {
+            if (!isEmptyDirTree(verified.safePath, freshGuard).empty) {
+              skippedActive.push({ path: verified.safePath, reason: "probe dir became non-empty on recheck" });
+              continue;
+            }
+          } else if (item.category === "verify-worktrees") {
+            const wtCheck = isVerifyWorktreeRemovable(verified.safePath, gitExec);
+            if (!wtCheck.ok) {
+              skippedActive.push({ path: verified.safePath, reason: `verify-wt recheck: ${wtCheck.reason}` });
+              continue;
+            }
+            // Remove ONLY this worktree via `git worktree remove` (never `git worktree prune`).
+            const rmRes = gitExec(null, ["--git-dir", wtCheck.commonDir, "worktree", "remove", verified.safePath]);
+            if (rmRes?.status !== 0) {
+              errors.push({ path: verified.safePath, message: (rmRes?.stderr || "git worktree remove failed").trim() });
+              continue;
+            }
+            removed.push({ ...item, path: verified.safePath });
+            continue;
+          }
+
+          // 3. Secret symlink: unlink ONLY the link (never follow or touch its target).
+          if (item.kind === "symlink") {
+            fs.unlinkSync(verified.safePath);
+            removed.push({ ...item, path: verified.safePath });
+            continue;
+          }
+
+          // 4. Atomic rename into <realRoot>/.trash.noindex/<run-id>/ (same volume), then delete trash.
+          const trashBase = path.join(verified.realRoot, TRASH_DIR_NAME);
+          const trashBaseStatBefore = safeLstat(trashBase);
+          if (trashBaseStatBefore && (trashBaseStatBefore.isSymbolicLink() || !trashBaseStatBefore.isDirectory())) {
+            errors.push({ path: verified.safePath, message: `unsafe trash dir: ${trashBase}` });
+            continue;
+          }
+          fs.mkdirSync(trashBase, { recursive: true, mode: 0o700 });
+          const trashBaseStat = safeLstat(trashBase);
+          if (!trashBaseStat || trashBaseStat.isSymbolicLink() || !trashBaseStat.isDirectory()) {
+            errors.push({ path: verified.safePath, message: `unsafe trash dir: ${trashBase}` });
+            continue;
+          }
+          const trashRunDir = path.join(trashBase, runId);
+          fs.mkdirSync(trashRunDir, { recursive: true, mode: 0o700 });
+          const trashRunStat = safeLstat(trashRunDir);
+          if (!trashRunStat || trashRunStat.isSymbolicLink() || !trashRunStat.isDirectory()) {
+            errors.push({ path: verified.safePath, message: `unsafe trash run dir: ${trashRunDir}` });
+            continue;
+          }
+          createdTrashDirs.add(trashRunDir);
+
+          seq += 1;
+          const staged = path.join(trashRunDir, `${seq}-${verified.baseName}`);
+          fs.renameSync(verified.safePath, staged);
+          if (onStagedToTrash) onStagedToTrash({ item, safeTarget: verified.safePath, staged });
+          fs.rmSync(staged, { recursive: true, force: true });
+          removed.push({ ...item, path: verified.safePath });
+        } catch (error) {
+          errors.push({ path: item.path, message: error.message });
         }
-      } catch (error) {
-        errors.push({ path: item.path, message: error.message });
+      }
+
+      // Clean up empty per-run trash directories.
+      for (const trashRunDir of createdTrashDirs) {
+        try { fs.rmSync(trashRunDir, { recursive: true, force: true }); } catch {}
+        try {
+          const parentTrash = path.dirname(trashRunDir);
+          if (safeReaddir(parentTrash).length === 0) fs.rmdirSync(parentTrash);
+        } catch {}
       }
     }
-    // Prune dead git worktree administrative links non-blockingly.
-    for (const commonDir of gitPruneCommonDirs) {
-      try {
-        if (safeLstat(commonDir)?.isDirectory()) {
-          gitExec(commonDir, ["worktree", "prune"]);
-        }
-      } catch {}
+
+    // Plain-file secrets report (paths ONLY, never print values).
+    const secretPlainFiles = scanSecrets
+      ? scanPlainSecretFiles({ stateRoot, orchestratorRoots: targetOrchestratorRoots, productFilter })
+      : [];
+
+    const effectiveItems = dryRun ? candidates : removed;
+    const byCategory = {};
+    const totals = { entries: 0, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
+    for (const item of effectiveItems) {
+      totals.entries += 1;
+      totals.files += item.files;
+      totals.dirs += item.dirs;
+      totals.bytes += item.bytes;
+      totals.physicalBytes += item.physicalBytes;
+      if (!byCategory[item.category]) {
+        byCategory[item.category] = { entries: 0, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
+      }
+      const bucket = byCategory[item.category];
+      bucket.entries += 1;
+      bucket.files += item.files;
+      bucket.dirs += item.dirs;
+      bucket.bytes += item.bytes;
+      bucket.physicalBytes += item.physicalBytes;
     }
+
+    return {
+      dryRun,
+      skippedLocked: false,
+      lockHolderPid: null,
+      stateRoot,
+      productFilter,
+      issueFilter,
+      spotlightMarker,
+      totals,
+      byCategory,
+      items: effectiveItems,
+      media,
+      secretPlainFiles,
+      skippedActiveCount: skippedActive.length,
+      warnings,
+      errors,
+    };
+  } finally {
+    if (lock) lock.release();
   }
-
-  // 4. Plain-file secrets report (paths ONLY, never print values).
-  const secretPlainFiles = scanSecrets
-    ? scanPlainSecretFiles({ stateRoot, orchestratorRoots: targetOrchestratorRoots, productFilter })
-    : [];
-
-  // 5. Aggregate totals by category.
-  const effectiveItems = dryRun ? candidates : removed;
-  const byCategory = {};
-  const totals = { entries: 0, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
-  for (const item of effectiveItems) {
-    totals.entries += 1;
-    totals.files += item.files;
-    totals.dirs += item.dirs;
-    totals.bytes += item.bytes;
-    totals.physicalBytes += item.physicalBytes;
-    if (!byCategory[item.category]) {
-      byCategory[item.category] = { entries: 0, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
-    }
-    const bucket = byCategory[item.category];
-    bucket.entries += 1;
-    bucket.files += item.files;
-    bucket.dirs += item.dirs;
-    bucket.bytes += item.bytes;
-    bucket.physicalBytes += item.physicalBytes;
-  }
-
-  return {
-    dryRun,
-    stateRoot,
-    productFilter,
-    issueFilter,
-    spotlightMarker,
-    totals,
-    byCategory,
-    items: effectiveItems,
-    media,
-    secretPlainFiles,
-    skippedActiveCount: skippedActive.length,
-    warnings,
-    errors,
-  };
 }
 
 function formatGb(bytes) {
@@ -1559,6 +1899,9 @@ function formatGb(bytes) {
 }
 
 export function formatHousekeepReport(result) {
+  if (result.skippedLocked) {
+    return `Mono housekeep [SKIPPED: lock held by pid=${result.lockHolderPid ?? "unknown"}]`;
+  }
   const mode = result.dryRun ? "DRY-RUN (no files deleted)" : "CLEANED";
   const lines = [
     `Mono housekeep [${mode}]`,
@@ -1601,15 +1944,9 @@ export function formatHousekeepReport(result) {
     `Kept media (not deleted): ${result.media.files} files, ` +
     `${formatGb(result.media.bytes)} logical (${formatGb(result.media.physicalBytes)} physical)`,
   );
-  lines.push(
-    `  - video: ${result.media.byKind.video.files} files (${formatGb(result.media.byKind.video.bytes)})`,
-  );
-  lines.push(
-    `  - trace: ${result.media.byKind.trace.files} files (${formatGb(result.media.byKind.trace.bytes)})`,
-  );
-  lines.push(
-    `  - screenshot: ${result.media.byKind.screenshot.files} files (${formatGb(result.media.byKind.screenshot.bytes)})`,
-  );
+  lines.push(`  - video: ${result.media.byKind.video.files} files (${formatGb(result.media.byKind.video.bytes)})`);
+  lines.push(`  - trace: ${result.media.byKind.trace.files} files (${formatGb(result.media.byKind.trace.bytes)})`);
+  lines.push(`  - screenshot: ${result.media.byKind.screenshot.files} files (${formatGb(result.media.byKind.screenshot.bytes)})`);
   lines.push(`Skipped active/protected targets: ${result.skippedActiveCount}`);
   if (result.secretPlainFiles.length > 0) {
     lines.push("");
@@ -1631,17 +1968,12 @@ export function formatHousekeepReport(result) {
   return lines.join("\n");
 }
 
-function hasCleanableStandaloneContent(root) {
-  for (const name of ["qa", "qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex", "hostcheck", "builds"]) {
-    if (safeLstat(path.join(root, name))?.isDirectory()) return true;
+function hasCleanableStandaloneAttemptContent(root, issue) {
+  for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
+    const dir = path.join(root, name);
+    if (safeReaddir(dir).some(e => matchesIssueFilter(e.name, issue))) return true;
   }
-  let preCount = 0;
-  for (const entry of safeReaddir(root)) {
-    if (PRE_UPDATE_RE.test(entry.name)) {
-      preCount += 1;
-      if (preCount > DEFAULT_KEEP_PRE_UPDATE) return true;
-    }
-  }
+  if (issue && safeLstat(path.join(root, "qa", issue))?.isDirectory()) return true;
   return false;
 }
 
@@ -1650,6 +1982,8 @@ export function spawnHousekeepBackground({
   stateRoot = null,
   product = null,
   issue = null,
+  attempt = null,
+  retireAttempt = false,
   reason = "auto",
   scriptPath = SELF_PATH,
 } = {}) {
@@ -1662,7 +1996,7 @@ export function spawnHousekeepBackground({
       if (derived.stateRoot) {
         resolvedState = derived.stateRoot;
         resolvedProduct ??= derived.product;
-      } else if (reason === "retire" && !hasCleanableStandaloneContent(resolvedOrch)) {
+      } else if (reason === "retire" && !hasCleanableStandaloneAttemptContent(resolvedOrch, issue)) {
         return { spawned: false, reason: "standalone-nothing-to-clean" };
       }
     }
@@ -1671,10 +2005,12 @@ export function spawnHousekeepBackground({
       return { spawned: false, reason: "missing-root" };
     }
     const cliArgs = [scriptPath, "--background"];
+    if (retireAttempt || reason === "retire") cliArgs.push("--retire-attempt");
     if (resolvedState) cliArgs.push("--state-root", resolvedState);
     if (resolvedOrch && !resolvedState) cliArgs.push("--orchestrator-root", resolvedOrch);
     if (resolvedProduct) cliArgs.push("--product", resolvedProduct);
     if (issue) cliArgs.push("--issue", issue);
+    if (Number.isSafeInteger(attempt) && attempt > 0) cliArgs.push("--attempt", String(attempt));
 
     const logFile = path.join(logBase, "housekeep.log");
     const logFd = fs.openSync(logFile, "a", 0o600);
@@ -1699,21 +2035,8 @@ export function watcherHousekeepIntervalMs(env = process.env) {
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_WATCHER_HOUSEKEEP_AWAKE_MS;
 }
 
-function isPidLive(pid, readProcesses = null) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  if (readProcesses) {
-    try {
-      return readProcesses().some(r => r?.pid === pid && !String(r.state ?? "").startsWith("Z"));
-    } catch {
-      return false;
-    }
-  }
-  try { process.kill(pid, 0); return true; }
-  catch (err) { return err.code === "EPERM"; }
-}
-
-// Runs at most once per watcher day (24h awake time, excluding Mac sleep via awakeWindow).
-// Non-blocking: only spawns a background pass that logs to housekeep.log.
+// Runs full walk at most once per watcher day (24h awake time, excluding Mac sleep via awakeWindow).
+// Non-blocking: only spawns a nice-19 background pass that logs to housekeep.log.
 export function maybeTriggerWatcherHousekeep({
   root,
   nowMs = Date.now(),
@@ -1740,7 +2063,6 @@ export function maybeTriggerWatcherHousekeep({
       } catch {}
     }
 
-    // Fast wall-clock short-circuit before reading pmset power log.
     const wallElapsedMs = Math.max(0, nowMs - anchorMs);
     if (wallElapsedMs < intervalMs) {
       return { triggered: false, reason: "wall-window", wallElapsedMs };
@@ -1752,10 +2074,15 @@ export function maybeTriggerWatcherHousekeep({
     if (Number.isSafeInteger(state?.pid) && isPidLive(state.pid, readProcesses)) {
       return { triggered: false, reason: "already-running", pid: state.pid };
     }
+    const existingLock = safeReadJson(path.join(stateBase, LOCK_FILE_NAME));
+    if (Number.isSafeInteger(existingLock?.pid) && isPidLive(existingLock.pid, readProcesses)) {
+      return { triggered: false, reason: "locked", pid: existingLock.pid };
+    }
 
     const launched = spawnBg({
       orchestratorRoot: derived.stateRoot ? null : resolvedOrch,
       stateRoot: derived.stateRoot ?? null,
+      retireAttempt: false,
       reason: "watcher-daily",
     });
     if (launched?.spawned) {
@@ -1780,14 +2107,13 @@ function parseCliArgs(argv) {
     dryRun: false,
     json: false,
     background: false,
+    retireAttempt: false,
     scanSecrets: undefined,
     stateRoot: null,
     orchestratorRoot: null,
     product: null,
     issue: null,
-    keepPreUpdate: DEFAULT_KEEP_PRE_UPDATE,
-    keepReleases: DEFAULT_KEEP_RELEASES,
-    minAgeMs: DEFAULT_MIN_AGE_MS,
+    attempt: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -1795,15 +2121,14 @@ function parseCliArgs(argv) {
     if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--background") opts.background = true;
+    else if (arg === "--retire-attempt") opts.retireAttempt = true;
     else if (arg === "--no-secrets-scan") opts.scanSecrets = false;
     else if (arg === "--secrets-scan") opts.scanSecrets = true;
     else if (arg === "--state-root") opts.stateRoot = argv[(i += 1)];
     else if (arg === "--orchestrator-root") opts.orchestratorRoot = argv[(i += 1)];
     else if (arg === "--product") opts.product = argv[(i += 1)];
     else if (arg === "--issue") opts.issue = argv[(i += 1)];
-    else if (arg === "--keep-pre-update") opts.keepPreUpdate = Number.parseInt(argv[(i += 1)] ?? "", 10);
-    else if (arg === "--keep-releases") opts.keepReleases = Number.parseInt(argv[(i += 1)] ?? "", 10);
-    else if (arg === "--min-age-sec") opts.minAgeMs = Number.parseInt(argv[(i += 1)] ?? "", 10) * 1000;
+    else if (arg === "--attempt") opts.attempt = Number.parseInt(argv[(i += 1)] ?? "", 10);
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
@@ -1820,11 +2145,10 @@ const USAGE = [
   "  --orchestrator-root <dir>  Specific orchestrator root",
   "  --product <slug>           Limit cleanup to one product",
   "  --issue <KEY>              Limit cleanup to one issue",
-  "  --background               Low-priority background pass (logs one summary line, never blocks)",
+  "  --attempt <N>              Attempt number (used with --retire-attempt)",
+  "  --retire-attempt           Lightweight cleanup for one retired attempt's own paths only (no tree walk)",
+  "  --background               Nice-19 background pass (logs one summary line, never blocks)",
   "  --no-secrets-scan          Skip plain-file token/PEM path scan",
-  "  --keep-pre-update <n>      Number of control.json.pre-update-* backups to keep (default 3)",
-  "  --keep-releases <n>        Number of releases/<commit> copies to keep (default 3)",
-  "  --min-age-sec <n>          Grace period in seconds for unkeyed copies (default 3600)",
   "  --help, -h                 Show this help",
 ].join("\n");
 
@@ -1844,20 +2168,23 @@ if (isMain(import.meta.url)) {
     } else if (opts.background) {
       const stamp = new Date().toISOString();
       const reason = process.env.MONO_HOUSEKEEP_REASON || "background";
-      console.log(
-        `${stamp} housekeep(${reason}) state=${result.stateRoot ?? "standalone"}` +
-        `${result.productFilter ? ` product=${result.productFilter}` : ""}` +
-        `${result.issueFilter ? ` issue=${result.issueFilter}` : ""}` +
-        ` removed=${result.totals.entries} skippedActive=${result.skippedActiveCount}` +
-        ` errors=${result.errors.length}` +
-        `${result.spotlightMarker ? ` noindex=${result.spotlightMarker.action}` : ""}`,
-      );
+      if (result.skippedLocked) {
+        console.log(`${stamp} housekeep(${reason}) skipped=locked holderPid=${result.lockHolderPid ?? "unknown"}`);
+      } else {
+        console.log(
+          `${stamp} housekeep(${reason}) state=${result.stateRoot ?? "standalone"}` +
+          `${result.productFilter ? ` product=${result.productFilter}` : ""}` +
+          `${result.issueFilter ? ` issue=${result.issueFilter}` : ""}` +
+          ` removed=${result.totals.entries} skippedActive=${result.skippedActiveCount}` +
+          ` errors=${result.errors.length}` +
+          `${result.spotlightMarker ? ` noindex=${result.spotlightMarker.action}` : ""}`,
+        );
+      }
     } else {
       console.log(formatHousekeepReport(result));
     }
   } catch (error) {
     console.error(`housekeep: ${error.message}`);
-    // Non-blocking in background mode; exit 2 only on explicit CLI usage errors.
     process.exitCode = process.argv.includes("--background") ? 0 : 2;
   }
 }
