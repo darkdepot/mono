@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { digest, atomicJson, readJson, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 function decodeChildBytes(value) {
@@ -464,10 +464,10 @@ function transportEvents(stdout) {
     try { return JSON.parse(line); } catch { throw new Error('unreadable transport JSON'); }
   });
 }
-function codexResponse(result) {
+export function codexResponse(result) {
   const events = transportEvents(result.stdout);
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
-  requireValue(events.some(event => event.type === 'turn.completed') && final && !events.some(event => event.type === 'error' || event.type === 'turn.failed' || event.item?.type === 'error'), 'Codex did not complete');
+  requireValue(events.some(event => event.type === 'turn.completed') && final && !codexTurnFailed(events), 'Codex did not complete');
   const started = events.find(event => event.type === 'thread.started' && text(event.thread_id ?? event.session_id));
   const withId = started ?? events.find(event => text(event.thread_id ?? event.session_id));
   const sessionId = withId ? (withId.thread_id ?? withId.session_id) : null;
