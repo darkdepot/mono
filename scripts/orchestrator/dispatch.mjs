@@ -67,6 +67,8 @@ export function renderDispatch(template, values) {
   if (values.host_verification !== true) source = source.replace(/<!-- host-verification:start -->[\s\S]*?<!-- host-verification:end -->\s*/u, "");
   if (values.ci_verification !== true) source = source.replace(/<!-- ci-verification:start -->[\s\S]*?<!-- ci-verification:end -->\s*/u, "");
   if (values.live_run !== true) source = source.replace(/<!-- live-run:start -->[\s\S]*?<!-- live-run:end -->\s*/u, "");
+  if (values.screen_check !== true) source = source.replace(/<!-- screen-check:start -->[\s\S]*?<!-- screen-check:end -->\s*/u, "");
+  if (values.issue_only !== true) source = source.replace(/<!-- issue-only:start -->[\s\S]*?<!-- issue-only:end -->\s*/u, "");
   const rendered = source.replace(/\{\{([^{}]*)\}\}/gu, (_, key) => {
     if (!Object.hasOwn(values, key) || values[key] === undefined || values[key] === null || String(values[key]).trim() === "")
       throw new Error(`unfilled dispatch placeholder: ${key}`);
@@ -357,21 +359,29 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const collectionRequest = { product, root: pins.root, worktree, head: "HEAD", collectionId: "preflight-collect:HEAD:1", packRoot, skillsRoot,
         baseRef: pins.baseRef, evidenceRoot, modelRoutes: pins.modelRoutes, verification: pins.verification, risk: pins.risk, critical: pins.critical,
         workerWritableRoots: pins.workerWritableRoots, idea: pins.idea, pins: { file: pinsFile, digest: pinsDigest }, collect: false };
+      section(body, "Что сделать", true);
+      section(body, "Как проверить", true);
+      if (!section(body, "Ключевые контракты")) section(body, "Что не входит", true);
       const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, handshake, profile, pins_file: pinsFile, pins_digest: pinsDigest,
         collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true,
         ci_verification: Boolean(pins.ciVerification), ...(pins.ciVerification ? { ci_verification_check: pins.ciVerification.check } : {}),
-        live_run: pins.liveRun === true,
-        gate_request: gateFile, runtime_scripts: path.resolve(directory, ".."), product, evidence_root: evidenceRoot, model_routes: JSON.stringify(modelRoutes),
-        preflight_pins: JSON.stringify(pins), writable_roots: JSON.stringify(roots),
+        live_run: pins.liveRun === true, screen_check: pins.screenCheck === true, issue_only: issueOnly,
+        gate_request: gateFile, runtime_scripts: path.resolve(directory, ".."), product, evidence_root: evidenceRoot,
+        writable_roots: JSON.stringify(roots),
         round_request: path.join(args.root, "reports", `${issue}-round-a${attempt}.json`),
         wait_round: `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-round --request ${q(path.join(args.root, "reports", `${issue}-round-a${attempt}.json`))}`,
         worktree, branch, pack_version: installed.packVersion, source_commit: installed.sourceCommit ?? "not provided (plugin)", pack_root: packRoot, surface_revision: installed.surfaceRevision,
-        outcome: section(body, "Что сделать", true), verification_items: section(body, "Как проверить", true), constraints: section(body, "Ключевые контракты") || section(body, "Что не входит", true),
         transport: transport.transport, delivery_skill: layout.skill("delivery"), identity_command: identityCommand,
         mailbox: path.join(args.root, "reports"), fallback: path.join(worktree, ".orchestrator"),
-        project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval, marker: lane?.marker ?? "n/a (project-first)", label: lane?.label ?? "n/a (project-first)",
-        fingerprint: issueOnly ? lane.fingerprint : "n/a (project-first)", issue_only_config: lane?.config ?? "n/a (project-first)", owner_approval: lane?.ownerApproval ?? "n/a (project-first)",
-        context_seam: JSON.stringify(seam), decisions: approval, moves: JSON.stringify(moves), gates: JSON.stringify(gates), gate_ack: ack,
+        project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval,
+        ...(issueOnly ? {
+          marker: lane.marker,
+          label: lane.label,
+          fingerprint: lane.fingerprint,
+          issue_only_config: lane.config,
+          owner_approval: typeof lane.ownerApproval === "string" ? lane.ownerApproval : JSON.stringify(lane.ownerApproval),
+        } : {}),
+        context_seam: JSON.stringify(seam), moves: JSON.stringify(moves), gates: JSON.stringify(gates), gate_ack: ack,
         wait_or_resume: gates.length ? (handshake === "wait" ? `После записи ack выполни: ${waitCommand(ack)} (или запасной ${waitCommand(fallbackAck)}).` : "Остановись после ack; продолжение передаст обратное чтение.") : "Прямой старт: подтверждение двухфазных ворот не требуется.",
         approach_change: approach ? approach.reason : "нет (первый подход или повтор после сбоя среды или критичной причины)",
         snapshot_note: extracts.note === "Issue-only snapshot: Issue, approval, marker and label." ? "Снимок задачи без проекта: задача, утверждение, маркер и метка."
