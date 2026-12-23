@@ -3,15 +3,19 @@
 // Conservative rules:
 // - Never touches releases/, control.json.pre-update-*, private/, models/, research/,
 //   backups/, archive/, small evidence (json/md/reports/ledgers), or kept media.
-// - Deletes codex-home copies only when older than 7 days by mtime of dir AND newest file.
-// - Deletes qa-copies/qa-work only when belonging to a retired/closed attempt or older
-//   than 7 days unreferenced in workers.json, and skips any git repo with uncommitted edits.
-// - Removes verify-wt worktrees only when HEAD is an ancestor of origin/main and status
-//   (--ignored) has nothing outside regenerable node_modules/build dirs, via `git worktree remove`
+// - Universal liveness & age floor across EVERY directory category (including verify-wt):
+//   skip if ANY file/dir inside (full depth) was modified in the last 7 days, if any running
+//   process has its cwd inside it (one `lsof -a -d cwd -Fn` scan per run), if any live PID/argv
+//   or active workers.json/current.json state references it, or if any git repo at any depth
+//   (skipping node_modules/.git) has uncommitted changes.
+// - Matches retired/closed attempts by BOTH issue and attempt number (retiring a1 never covers a2).
+// - Removes verify-wt worktrees only when HEAD is an ancestor of origin/main, status (--ignored)
+//   has nothing outside node_modules/build dirs, and full-depth age >= 7d, via `git worktree remove`
 //   only (never `git worktree prune`).
-// - Uses one non-blocking lock (housekeep.lock), re-checks workers.json/current.json/live PIDs
-//   and symlink-free resolved parent under realpath(stateRoot) right before each target, then
-//   atomically renames into .trash.noindex/<run-id>/ before deleting the trash.
+// - Uses one non-blocking lock (housekeep.lock with pid + process start time + 6h max age),
+//   cleans leftover .trash.noindex/<old-run> dirs on startup under the lock, re-checks state and
+//   symlink-free resolved parent under realpath(stateRoot) right before each target, and atomically
+//   renames into .trash.noindex/<run-id>/ before deleting the trash.
 // - Drops .metadata_never_index in Mono's state root, unlinks only the monotest auth.json
 //   symlink (never its target), and reports paths only of plain files with token/PEM patterns.
 import crypto from "node:crypto";
@@ -26,6 +30,8 @@ import {
   atomicJson,
   ensureNoIndexMarker,
   isMain,
+  processStart,
+  processStartEpoch,
   processTable,
   readJson,
 } from "./runtime.mjs";
@@ -33,14 +39,14 @@ import { readSystemArgv } from "./verify-pack-state.mjs";
 import { awakeWindow } from "./qa-sleep.mjs";
 
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-export const DEFAULT_CODEX_HOME_MIN_AGE_MS = SEVEN_DAYS_MS;
-export const DEFAULT_STALE_COPY_MIN_AGE_MS = SEVEN_DAYS_MS;
-export const DEFAULT_PROBE_MIN_AGE_MS = 60 * 60 * 1000;
+export const DEFAULT_MIN_AGE_MS = SEVEN_DAYS_MS;
+export const DEFAULT_LOCK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_WATCHER_HOUSEKEEP_AWAKE_MS = 24 * 60 * 60 * 1000;
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const ISSUE_KEY_RE = /\b([A-Z][A-Z0-9]{0,11}-\d+)\b/g;
 const COMPACT_KEY_RE = /(?:^|[-_./])([a-zA-Z]{1,6})(\d{2,6})(?=$|[-_./])/g;
+const ISSUE_ATTEMPT_RE = /(?:^|[^A-Za-z0-9])([A-Z][A-Z0-9]{0,11}-\d+)[-_./]?(?:a|attempt[-_]?)(\d+)(?=$|[^0-9])/gi;
 const CODEX_HOME_NAME_RE = /^codex(?:[-_].*)?home(?:[-_.].*)?$/i;
 const QA_COPY_NAME_RE = /^(?:qcopy|copy)(?:[-_.\d].*)?$/i;
 const LEDGER_RETIRED_RE = /^- \S+ RETIRED (\{.+\})$/u;
@@ -150,7 +156,7 @@ const SECRET_MARKERS = [
   Buffer.from("AKIA"),
 ];
 
-const GIT_SAFE = ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+const GIT_SAFE = ["--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
 const MAX_SECRET_SCAN_BYTES = 64 * 1024 * 1024;
 const SECRET_CHUNK_BYTES = 256 * 1024;
 const SECRET_OVERLAP_BYTES = 256;
@@ -257,6 +263,31 @@ export function resolveStateRootFromOrchestrator(orchestratorRoot) {
   return { stateRoot: null, product: null };
 }
 
+function attemptKey(issue, attempt) {
+  if (typeof issue !== "string" || !issue.trim()) return null;
+  if (!Number.isSafeInteger(attempt) || attempt <= 0) return null;
+  return `${issue.trim().toUpperCase()}#a${attempt}`;
+}
+
+export function extractIssueAttempts(text) {
+  const attempts = new Set();
+  if (typeof text !== "string" || !text) return attempts;
+  for (const match of text.matchAll(ISSUE_ATTEMPT_RE)) {
+    const issue = match[1].toUpperCase();
+    const attempt = Number.parseInt(match[2], 10);
+    const key = attemptKey(issue, attempt);
+    if (key) attempts.add(key);
+    if (issue.startsWith("P-")) {
+      const rest = issue.slice(2);
+      if (/^[A-Z][A-Z0-9]*-\d+$/.test(rest)) {
+        const stripped = attemptKey(rest, attempt);
+        if (stripped) attempts.add(stripped);
+      }
+    }
+  }
+  return attempts;
+}
+
 function extractIssueKeys(text) {
   const keys = new Set();
   if (typeof text !== "string" || !text) return keys;
@@ -317,70 +348,66 @@ function addMediaFile(summary, kind, bytes, physicalBytes) {
   bucket.physicalBytes += physicalBytes;
 }
 
-function measureTree(rootDir) {
+// Universal full-depth age & size walk (zero depth cap):
+// - Returns { olderThan: false } immediately on the first entry (dirPath itself or ANY
+//   descendant file/dir/symlink at ANY depth) modified within minAgeMs of nowMs, or if
+//   any readdir/lstat fails (fail closed).
+// - When measureSizes is true, simultaneously measures { files, dirs, bytes, physicalBytes }
+//   so dry-run never walks the tree twice.
+function inspectTreeAgeAndSize(dirPath, { nowMs, minAgeMs, measureSizes = false }) {
+  const rootStat = safeLstat(dirPath);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return { olderThan: false, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
+  }
+  if (nowMs - rootStat.mtimeMs < minAgeMs) {
+    return { olderThan: false, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
+  }
   let files = 0;
-  let dirs = 0;
+  let dirs = 1;
   let bytes = 0;
   let physicalBytes = 0;
-  const seenMultiLinkInodes = new Set();
-  const stack = [rootDir];
+  const seenMultiLinkInodes = measureSizes ? new Set() : null;
+  const stack = [dirPath];
 
   while (stack.length > 0) {
     const current = stack.pop();
-    const entries = safeReaddir(current);
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return { olderThan: false, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
+    }
     for (const entry of entries) {
       const full = path.join(current, entry.name);
-      if (entry.isSymbolicLink()) {
+      const st = safeLstat(full);
+      if (!st) {
+        return { olderThan: false, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
+      }
+      if (nowMs - st.mtimeMs < minAgeMs) {
+        return { olderThan: false, files: 0, dirs: 0, bytes: 0, physicalBytes: 0 };
+      }
+      if (st.isSymbolicLink()) {
         files += 1;
         continue;
       }
-      if (entry.isDirectory()) {
-        dirs += 1;
-        stack.push(full);
-        continue;
-      }
-      const st = safeLstat(full);
-      if (!st) continue;
       if (st.isDirectory()) {
         dirs += 1;
         stack.push(full);
         continue;
       }
       files += 1;
-      if (st.isSymbolicLink()) continue;
-      if (st.nlink > 1) {
-        const key = `${st.dev}:${st.ino}`;
-        if (seenMultiLinkInodes.has(key)) continue;
-        seenMultiLinkInodes.add(key);
-      }
-      bytes += st.size || 0;
-      physicalBytes += Number.isFinite(st.blocks) ? st.blocks * 512 : (st.size || 0);
-    }
-  }
-  return { files, dirs, bytes, physicalBytes };
-}
-
-// True only if BOTH dirPath itself AND every file/subdir inside it are at least minAgeMs old.
-// Short-circuits immediately on the first fresh entry (so active CODEX_HOME dirs stay untouched).
-function isTreeOlderThan(dirPath, nowMs, minAgeMs) {
-  const rootStat = safeLstat(dirPath);
-  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
-  if (nowMs - rootStat.mtimeMs < minAgeMs) return false;
-  const stack = [dirPath];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    const entries = safeReaddir(current);
-    for (const entry of entries) {
-      const full = path.join(current, entry.name);
-      const st = safeLstat(full);
-      if (!st) return false; // Fail closed if stat fails mid-walk.
-      if (nowMs - st.mtimeMs < minAgeMs) return false;
-      if (!st.isSymbolicLink() && st.isDirectory()) {
-        stack.push(full);
+      if (measureSizes) {
+        if (st.nlink > 1) {
+          const key = `${st.dev}:${st.ino}`;
+          if (seenMultiLinkInodes.has(key)) continue;
+          seenMultiLinkInodes.add(key);
+        }
+        bytes += st.size || 0;
+        physicalBytes += Number.isFinite(st.blocks) ? st.blocks * 512 : (st.size || 0);
       }
     }
   }
-  return true;
+  return { olderThan: true, files, dirs, bytes, physicalBytes };
 }
 
 function defaultGitExec(cwd, args) {
@@ -390,6 +417,7 @@ function defaultGitExec(cwd, args) {
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
     GIT_ALLOW_PROTOCOL: "",
+    GIT_OPTIONAL_LOCKS: "0",
   };
   const cmdArgs = cwd ? [...GIT_SAFE, "-C", cwd, ...args] : [...GIT_SAFE, ...args];
   return spawnSync("git", cmdArgs, {
@@ -408,50 +436,31 @@ function readGitDirCommonDir(dir, gitExec) {
   return out ? path.resolve(dir, out) : null;
 }
 
-// Checks dirPath and non-build descendants (up to depth 2) to ensure neither the directory
-// nor recently edited top-level/nested user files are younger than minAgeMs.
-function isCopyOlderThan(dirPath, nowMs, minAgeMs, maxDepth = 2) {
-  const rootStat = safeLstat(dirPath);
-  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
-  if (nowMs - rootStat.mtimeMs < minAgeMs) return false;
-  const stack = [{ dir: dirPath, depth: 0 }];
-  while (stack.length > 0) {
-    const { dir, depth } = stack.pop();
-    if (depth >= maxDepth) continue;
-    for (const entry of safeReaddir(dir)) {
-      if (entry.name === ".git" || REGENERABLE_BUILD_DIRS.has(entry.name)) continue;
-      const full = path.join(dir, entry.name);
-      const st = safeLstat(full);
-      if (!st) return false;
-      if (nowMs - st.mtimeMs < minAgeMs) return false;
-      if (!st.isSymbolicLink() && st.isDirectory()) {
-        stack.push({ dir: full, depth: depth + 1 });
-      }
-    }
-  }
-  return true;
-}
-
+// Searches for git repos at ANY depth (no depth cap; stops descending only into node_modules and .git).
+// Fails closed if any directory cannot be read or any `git status` fails or reports changes.
 function hasUncommittedGitChanges(dirPath, gitExec) {
-  // Find any .git repo at dirPath or nested non-build subdirs (up to depth 3).
   const gitDirs = [];
-  const stack = [{ dir: dirPath, depth: 0 }];
+  const stack = [dirPath];
   while (stack.length > 0) {
-    const { dir, depth } = stack.pop();
+    const dir = stack.pop();
     if (safeLstat(path.join(dir, ".git"))) {
       gitDirs.push(dir);
-      continue;
     }
-    if (depth >= 3) continue;
-    for (const entry of safeReaddir(dir)) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
       if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      if (entry.name === ".git" || REGENERABLE_BUILD_DIRS.has(entry.name)) continue;
-      stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      stack.push(path.join(dir, entry.name));
     }
   }
   for (const repoDir of gitDirs) {
     const status = gitExec(repoDir, ["status", "--porcelain", "--untracked-files=normal"]);
-    if (status?.status !== 0) return true; // Fail closed if git status cannot confirm clean.
+    if (status?.status !== 0) return true;
     if ((status.stdout ?? "").trim().length > 0) return true;
   }
   return false;
@@ -492,6 +501,88 @@ function isVerifyWorktreeRemovable(wtDir, gitExec) {
   return { ok: true, commonDir };
 }
 
+// Parses stdout of `lsof -a -d cwd -Fn` into unique cwd paths of processes other than selfPid.
+export function parseLsofCwdOutput(stdout, selfPid = process.pid) {
+  const cwds = new Set();
+  if (typeof stdout !== "string" || !stdout) return [];
+  let currentPid = null;
+  let inCwd = true;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const tag = line[0];
+    if (tag === "p") {
+      const pid = Number.parseInt(line.slice(1), 10);
+      currentPid = Number.isSafeInteger(pid) ? pid : null;
+      inCwd = true;
+    } else if (tag === "f") {
+      inCwd = line === "fcwd";
+    } else if (tag === "n") {
+      if (inCwd && currentPid !== selfPid) {
+        const dir = line.slice(1);
+        if (dir.startsWith("/")) cwds.add(dir);
+      }
+    }
+  }
+  return [...cwds];
+}
+
+// One `lsof -a -d cwd -Fn` call per run, parsed once (with /proc fallback on Linux if lsof is absent).
+function readSystemProcessCwds() {
+  const runLsof = cmd => spawnSync(cmd, ["-w", "-a", "-d", "cwd", "-Fn"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 15_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+
+  let res = runLsof("lsof");
+  if (res.error?.code === "ENOENT" && process.platform === "darwin") {
+    res = runLsof("/usr/sbin/lsof");
+  }
+  if (!res.error && (res.status === 0 || (res.stdout ?? "").includes("\nn/"))) {
+    return { available: true, cwds: parseLsofCwdOutput(res.stdout, process.pid) };
+  }
+  if (res.error?.code === "ENOENT" && process.platform === "linux") {
+    try {
+      const cwds = new Set();
+      for (const entry of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number.parseInt(entry, 10);
+        if (pid === process.pid) continue;
+        try {
+          const link = fs.readlinkSync(`/proc/${entry}/cwd`);
+          if (link.startsWith("/")) cwds.add(link);
+        } catch {}
+      }
+      return { available: true, cwds: [...cwds] };
+    } catch (error) {
+      return { available: false, cwds: [], error: error.message };
+    }
+  }
+  return {
+    available: false,
+    cwds: [],
+    error: res.error?.message || (res.stderr || `lsof exited ${res.status}`).trim(),
+  };
+}
+
+function readProcessCwdsSnapshot(readProcessCwds) {
+  if (readProcessCwds) {
+    try {
+      const raw = readProcessCwds();
+      if (raw && typeof raw === "object" && !Array.isArray(raw) && !(raw instanceof Set) && "available" in raw) {
+        const list = Array.isArray(raw.cwds) ? raw.cwds : (raw.cwds instanceof Set ? [...raw.cwds] : []);
+        return { available: Boolean(raw.available), cwds: list.filter(p => typeof p === "string" && p), error: raw.error };
+      }
+      const list = raw instanceof Set ? [...raw] : (Array.isArray(raw) ? raw : []);
+      return { available: true, cwds: list.filter(p => typeof p === "string" && p) };
+    } catch (error) {
+      return { available: false, cwds: [], error: error.message };
+    }
+  }
+  return readSystemProcessCwds();
+}
+
 function readLiveProcessSnapshot({ readProcesses, readArgv }) {
   try {
     const rawRows = readProcesses ? readProcesses() : processTable({ commands: false, epochs: false });
@@ -500,6 +591,7 @@ function readLiveProcessSnapshot({ readProcesses, readArgv }) {
     );
     const livePids = new Set(liveRows.map(r => r.pid));
     const liveGroups = new Set(liveRows.map(r => r.group).filter(g => Number.isSafeInteger(g) && g > 0));
+    const rowCwds = liveRows.map(r => r.cwd).filter(c => typeof c === "string" && c.startsWith("/"));
     let argvMap = new Map();
     try {
       if (readArgv) {
@@ -527,18 +619,22 @@ function readLiveProcessSnapshot({ readProcesses, readArgv }) {
         }
       }
     }
-    return { available: true, livePids, liveGroups, argvTokens };
+    return { available: true, livePids, liveGroups, argvTokens, rowCwds };
   } catch (error) {
-    return { available: false, livePids: new Set(), liveGroups: new Set(), argvTokens: [], error: error.message };
+    return { available: false, livePids: new Set(), liveGroups: new Set(), argvTokens: [], rowCwds: [], error: error.message };
   }
 }
 
-function createPathGuard(activePaths, argvTokens, cwd) {
+function createPathGuard(activePaths, argvTokens, cwd, processCwds = []) {
   const exactActive = new Set();
   for (const p of activePaths) {
     for (const v of normalizePathVariants(p)) exactActive.add(v);
   }
   const cwdVariants = cwd ? normalizePathVariants(cwd) : [];
+  const procCwdVariants = new Set();
+  for (const p of processCwds) {
+    for (const v of normalizePathVariants(p)) procCwdVariants.add(v);
+  }
 
   function matchesArgvPath(variant) {
     const prefix = variant + path.sep;
@@ -564,6 +660,10 @@ function createPathGuard(activePaths, argvTokens, cwd) {
       for (const act of exactActive) {
         if (act.startsWith(prefix)) return true;
       }
+      if (procCwdVariants.has(variant)) return true;
+      for (const pcwd of procCwdVariants) {
+        if (pcwd.startsWith(prefix)) return true;
+      }
       if (checkCwd) {
         for (const c of cwdVariants) {
           if (c === variant || c.startsWith(prefix)) return true;
@@ -575,7 +675,7 @@ function createPathGuard(activePaths, argvTokens, cwd) {
   };
 }
 
-function readRetiredLedgerIssues(orchRoot, retiredIssues) {
+function readRetiredLedgerAttempts(orchRoot, retiredAttempts) {
   const ledgerFile = path.join(orchRoot, "ledger.md");
   const st = safeLstat(ledgerFile);
   if (!st?.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > 64 * 1024 * 1024) return;
@@ -586,9 +686,8 @@ function readRetiredLedgerIssues(orchRoot, retiredIssues) {
       if (!m) continue;
       try {
         const parsed = JSON.parse(m[1]);
-        if (typeof parsed?.issue === "string" && parsed.issue) {
-          retiredIssues.add(parsed.issue.toUpperCase());
-        }
+        const key = attemptKey(parsed?.issue, parsed?.attempt);
+        if (key) retiredAttempts.add(key);
       } catch {}
     }
   } catch {}
@@ -597,7 +696,7 @@ function readRetiredLedgerIssues(orchRoot, retiredIssues) {
 function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs, includeLedger = true }) {
   const activeIssues = new Set();
   const activePaths = new Set();
-  const retiredIssues = new Set();
+  const retiredAttempts = new Set();
 
   if (stateRoot) {
     const current = safeReadJson(path.join(stateRoot, "releases", "current.json"));
@@ -620,16 +719,20 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs, include
       }
     }
 
-    // 2. consumed/<KEY>-aN/: retired receipts + live collector/gate/reviewer PIDs.
+    // 2. consumed/<KEY>-aN/: retired receipts (by issue + attempt) + live collector/gate/reviewer PIDs.
     const consumedDir = path.join(orchRoot, "consumed");
     for (const entry of safeReaddir(consumedDir)) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      const m = /^([A-Z][A-Z0-9]*-\d+)-a\d+$/.exec(entry.name);
+      const m = /^([A-Z][A-Z0-9]*-\d+)-a(\d+)$/.exec(entry.name);
       if (!m) continue;
       const issueKey = m[1].toUpperCase();
+      const attemptNum = Number.parseInt(m[2], 10);
       const attemptDir = path.join(consumedDir, entry.name);
-      if (safeLstat(path.join(attemptDir, "retired.json"))?.isFile()) {
-        retiredIssues.add(issueKey);
+      const retiredPath = path.join(attemptDir, "retired.json");
+      if (safeLstat(retiredPath)?.isFile()) {
+        const receipt = safeReadJson(retiredPath);
+        const key = attemptKey(receipt?.issue ?? issueKey, receipt?.attempt ?? attemptNum);
+        if (key) retiredAttempts.add(key);
       }
       const collector = safeReadJson(path.join(attemptDir, "collector.json"));
       if (collector && (proc.livePids.has(collector.pid) || proc.liveGroups.has(collector.processGroup))) {
@@ -650,9 +753,9 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs, include
       }
     }
 
-    // 3. ledger.md RETIRED entries.
+    // 3. ledger.md RETIRED entries (issue + attempt).
     if (includeLedger) {
-      readRetiredLedgerIssues(orchRoot, retiredIssues);
+      readRetiredLedgerAttempts(orchRoot, retiredAttempts);
     }
 
     // 4. reports/*-collector-a*.lock with live PID/group.
@@ -666,13 +769,16 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs, include
       }
     }
 
-    // 5. landing/deploy/*.json: unclosed deploy runs protect, closed deploy runs mark retired.
+    // 5. landing/deploy/*.json: unclosed deploy runs protect, closed deploy runs mark retired (issue + attempt).
     const deployDir = path.join(orchRoot, "landing", "deploy");
     for (const entry of safeReaddir(deployDir)) {
       if (!entry.name.endsWith(".json")) continue;
       const run = safeReadJson(path.join(deployDir, entry.name));
       if (!run) continue;
-      if (run.closedAt && run.issue) retiredIssues.add(String(run.issue).toUpperCase());
+      if (run.closedAt) {
+        const key = attemptKey(run.issue, run.attempt);
+        if (key) retiredAttempts.add(key);
+      }
       if (!run.closedAt && !(run.supersededBy && !run.merge)) {
         if (typeof run.issue === "string" && run.issue) activeIssues.add(run.issue.toUpperCase());
         if (typeof run.issue === "string" && typeof run.head === "string") {
@@ -754,7 +860,7 @@ function collectActiveState({ stateRoot, orchestratorRoots, proc, nowMs, include
     }
   }
 
-  return { activeIssues, activePaths, retiredIssues };
+  return { activeIssues, activePaths, retiredAttempts };
 }
 
 function isAnyKeyActive(keys, activeIssues, rawName = "") {
@@ -778,11 +884,12 @@ function isAnyKeyActive(keys, activeIssues, rawName = "") {
   return false;
 }
 
-function isAnyKeyRetired(keys, retiredIssues) {
-  for (const key of keys) {
-    if (retiredIssues.has(key)) return true;
+function isAttemptRetired(attempts, retiredAttempts) {
+  if (!attempts || attempts.size === 0) return false;
+  for (const key of attempts) {
+    if (!retiredAttempts.has(key)) return false;
   }
-  return false;
+  return true;
 }
 
 function hasQaEvidenceMarker(entries) {
@@ -819,7 +926,12 @@ function isEmptyDirTree(dirPath, isProtected) {
   let dirs = 0;
   while (stack.length > 0) {
     const current = stack.pop();
-    const entries = safeReaddir(current);
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return { empty: false, dirs: 0 };
+    }
     for (const entry of entries) {
       const full = path.join(current, entry.name);
       if (isProtected(full)) return { empty: false, dirs: 0 };
@@ -934,11 +1046,95 @@ function isPidLive(pid, readProcesses = null) {
   catch (err) { return err.code === "EPERM"; }
 }
 
-// Single-run non-blocking lock: if another live housekeep holds it, return acquired: false immediately.
-function acquireNonBlockingLock(lockDir, { readProcesses = null, nowMs = Date.now() } = {}) {
+function readProcessStartIdentity(pid, { readProcesses = null, readProcessStart = null } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { procStart: null, procStartEpoch: null };
+  if (readProcessStart) {
+    try {
+      const raw = readProcessStart(pid);
+      if (raw && typeof raw === "object") {
+        return {
+          procStart: typeof raw.procStart === "string" && raw.procStart.trim() ? raw.procStart.trim() : null,
+          procStartEpoch: Number.isFinite(raw.procStartEpoch) ? raw.procStartEpoch : null,
+        };
+      }
+      return { procStart: typeof raw === "string" && raw.trim() ? raw.trim() : null, procStartEpoch: null };
+    } catch {
+      return { procStart: null, procStartEpoch: null };
+    }
+  }
+  if (readProcesses) {
+    try {
+      const row = readProcesses().find(r => r?.pid === pid && !String(r.state ?? "").startsWith("Z"));
+      return {
+        procStart: typeof row?.procStart === "string" && row.procStart.trim() ? row.procStart.trim() : null,
+        procStartEpoch: Number.isFinite(row?.procStartEpoch) ? row.procStartEpoch : null,
+      };
+    } catch {
+      return { procStart: null, procStartEpoch: null };
+    }
+  }
+  return {
+    procStart: processStart(pid),
+    procStartEpoch: processStartEpoch(pid),
+  };
+}
+
+// Reclaims a lock (returns false) when:
+// - lock age >= lockMaxAgeMs (default 6h),
+// - PID is dead, or
+// - PID was reused (current process start time differs from recorded start time).
+function isLockHolderLive(holder, lockStat, {
+  nowMs = Date.now(),
+  lockMaxAgeMs = DEFAULT_LOCK_MAX_AGE_MS,
+  readProcesses = null,
+  readProcessStart = null,
+} = {}) {
+  const startedMs = Number.isFinite(holder?.startedAtMs)
+    ? holder.startedAtMs
+    : (typeof holder?.startedAt === "string" && Number.isFinite(Date.parse(holder.startedAt))
+      ? Date.parse(holder.startedAt)
+      : (Number.isFinite(lockStat?.mtimeMs) ? lockStat.mtimeMs : NaN));
+  if (Number.isFinite(startedMs) && nowMs - startedMs >= lockMaxAgeMs) {
+    return false;
+  }
+  const holderPid = Number.isSafeInteger(holder?.pid) && holder.pid > 0 ? holder.pid : null;
+  if (holderPid === null) return false;
+  if (!isPidLive(holderPid, readProcesses)) return false;
+
+  const hasRecordedStart = typeof holder?.procStart === "string" && holder.procStart.trim().length > 0;
+  const hasRecordedEpoch = Number.isFinite(holder?.procStartEpoch);
+  if (hasRecordedStart || hasRecordedEpoch) {
+    const liveId = readProcessStartIdentity(holderPid, { readProcesses, readProcessStart });
+    if (hasRecordedStart) {
+      if (!liveId.procStart || liveId.procStart !== holder.procStart.trim()) return false;
+    }
+    if (hasRecordedEpoch) {
+      if (!Number.isFinite(liveId.procStartEpoch) || Math.abs(liveId.procStartEpoch - holder.procStartEpoch) > 2000) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Single-run non-blocking lock storing pid + process start time; reclaims when start time differs or age >= 6h.
+function acquireNonBlockingLock(lockDir, {
+  readProcesses = null,
+  readProcessStart = null,
+  nowMs = Date.now(),
+  lockMaxAgeMs = DEFAULT_LOCK_MAX_AGE_MS,
+} = {}) {
   const lockFile = path.join(lockDir, LOCK_FILE_NAME);
   const token = `${process.pid}:${crypto.randomUUID()}`;
-  const payload = JSON.stringify({ pid: process.pid, token, startedAt: new Date(nowMs).toISOString() }) + "\n";
+  const selfStart = readProcessStartIdentity(process.pid, { readProcessStart });
+  const payload = JSON.stringify({
+    pid: process.pid,
+    procStart: selfStart.procStart,
+    procStartEpoch: selfStart.procStartEpoch,
+    token,
+    startedAt: new Date(nowMs).toISOString(),
+    startedAtMs: nowMs,
+  }) + "\n";
 
   const tryCreate = () => {
     const fd = fs.openSync(lockFile, "wx", 0o600);
@@ -971,12 +1167,11 @@ function acquireNonBlockingLock(lockDir, { readProcesses = null, nowMs = Date.no
       }
       const holder = safeReadJson(lockFile);
       const holderPid = Number.isSafeInteger(holder?.pid) ? holder.pid : null;
-      if (holderPid !== null && isPidLive(holderPid, readProcesses)) {
+      if (holder && isLockHolderLive(holder, st, { nowMs, lockMaxAgeMs, readProcesses, readProcessStart })) {
         return { acquired: false, reason: "locked", lockHolderPid: holderPid };
       }
       const staleUnreadable = !holder && Boolean(st && nowMs - st.mtimeMs > 10_000);
-      const staleDead = holderPid !== null && !isPidLive(holderPid, readProcesses);
-      if (attempt === 0 && (staleDead || staleUnreadable)) {
+      if (attempt === 0 && (holder || staleUnreadable)) {
         try { fs.unlinkSync(lockFile); } catch {}
         continue;
       }
@@ -986,11 +1181,41 @@ function acquireNonBlockingLock(lockDir, { readProcesses = null, nowMs = Date.no
   return { acquired: false, reason: "locked", lockHolderPid: null };
 }
 
+// Deletes all leftover `.trash.noindex/<old-run>` entries from previous crashed runs while holding housekeep.lock.
+function sweepLeftoverTrash(rootAnchor, errors) {
+  let swept = 0;
+  try {
+    const realRoot = fs.realpathSync(rootAnchor);
+    const trashBase = path.join(realRoot, TRASH_DIR_NAME);
+    const st = safeLstat(trashBase);
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) return 0;
+    for (const entry of safeReaddir(trashBase)) {
+      const child = path.join(trashBase, entry.name);
+      try {
+        const cst = safeLstat(child);
+        if (!cst) continue;
+        if (cst.isSymbolicLink()) fs.unlinkSync(child);
+        else fs.rmSync(child, { recursive: true, force: true });
+        swept += 1;
+      } catch (error) {
+        errors.push({ path: child, message: `trash cleanup failed: ${error.message}` });
+      }
+    }
+    try {
+      if (safeReaddir(trashBase).length === 0) fs.rmdirSync(trashBase);
+    } catch {}
+  } catch (error) {
+    errors.push({ path: rootAnchor, message: `trash sweep failed: ${error.message}` });
+  }
+  return swept;
+}
+
 function emptyResult({ dryRun, stateRoot, productFilter, issueFilter, skippedLocked = false, lockHolderPid = null }) {
   return {
     dryRun,
     skippedLocked,
     lockHolderPid,
+    sweptTrashEntries: 0,
     stateRoot,
     productFilter,
     issueFilter,
@@ -1012,12 +1237,10 @@ export function housekeep(options = {}) {
   const retireAttempt = Boolean(options.retireAttempt);
   const measureSizes = options.measureSizes ?? (dryRun || !background);
   const scanSecrets = options.scanSecrets ?? (!background && !retireAttempt && !options.issue);
-  const codexHomeMinAgeMs = Number.isFinite(options.codexHomeMinAgeMs) && options.codexHomeMinAgeMs >= 0
-    ? options.codexHomeMinAgeMs : DEFAULT_CODEX_HOME_MIN_AGE_MS;
-  const staleCopyMinAgeMs = Number.isFinite(options.staleCopyMinAgeMs) && options.staleCopyMinAgeMs >= 0
-    ? options.staleCopyMinAgeMs : DEFAULT_STALE_COPY_MIN_AGE_MS;
-  const probeMinAgeMs = Number.isFinite(options.probeMinAgeMs) && options.probeMinAgeMs >= 0
-    ? options.probeMinAgeMs : DEFAULT_PROBE_MIN_AGE_MS;
+  const minAgeMs = Number.isFinite(options.minAgeMs) && options.minAgeMs >= 0
+    ? options.minAgeMs : DEFAULT_MIN_AGE_MS;
+  const lockMaxAgeMs = Number.isFinite(options.lockMaxAgeMs) && options.lockMaxAgeMs > 0
+    ? options.lockMaxAgeMs : DEFAULT_LOCK_MAX_AGE_MS;
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
   const gitExec = options.gitExec ?? defaultGitExec;
@@ -1047,7 +1270,12 @@ export function housekeep(options = {}) {
   const lockAnchor = stateRoot ?? explicitOrchestratorRoots[0] ?? null;
   let lock = null;
   if (!dryRun && lockAnchor && safeLstat(lockAnchor)?.isDirectory()) {
-    lock = acquireNonBlockingLock(lockAnchor, { readProcesses: options.readProcesses, nowMs });
+    lock = acquireNonBlockingLock(lockAnchor, {
+      readProcesses: options.readProcesses,
+      readProcessStart: options.readProcessStart,
+      nowMs,
+      lockMaxAgeMs,
+    });
     if (!lock.acquired) {
       return emptyResult({
         dryRun,
@@ -1066,6 +1294,11 @@ export function housekeep(options = {}) {
     const candidates = [];
     const skippedActive = [];
     const media = emptyMediaSummary();
+
+    // Clean any leftover `.trash.noindex/<old-run>` directories from previous crashed runs while holding the lock.
+    const sweptTrashEntries = (!dryRun && lockAnchor && safeLstat(lockAnchor)?.isDirectory())
+      ? sweepLeftoverTrash(lockAnchor, errors)
+      : 0;
 
     // Discover all orchestrator roots for active protection.
     const discoverOrchestratorRoots = () => {
@@ -1096,10 +1329,17 @@ export function housekeep(options = {}) {
       ? allOrchestratorRoots.filter(dir => path.basename(dir) === productFilter || explicitOrchestratorRoots.includes(dir))
       : allOrchestratorRoots;
 
+    // One process-table read + ONE `lsof -a -d cwd -Fn` scan per run (parsed once).
     const proc = readLiveProcessSnapshot({ readProcesses: options.readProcesses, readArgv: options.readArgv });
     if (!proc.available) {
       warnings.push(`process table unavailable (${proc.error ?? "unknown"}); skipping PID-sensitive removals`);
     }
+    const cwdSnap = readProcessCwdsSnapshot(options.readProcessCwds);
+    if (!cwdSnap.available) {
+      warnings.push(`process cwd scan unavailable (${cwdSnap.error ?? "unknown"}); skipping cwd-sensitive removals`);
+    }
+    const livenessAvailable = proc.available && cwdSnap.available;
+    const runProcessCwds = [...new Set([...cwdSnap.cwds, ...proc.rowCwds])];
 
     const active = collectActiveState({
       stateRoot,
@@ -1108,7 +1348,7 @@ export function housekeep(options = {}) {
       nowMs,
       includeLedger: !retireAttempt,
     });
-    const isProtected = createPathGuard(active.activePaths, proc.argvTokens, cwd);
+    const isProtected = createPathGuard(active.activePaths, proc.argvTokens, cwd, runProcessCwds);
 
     // Spotlight marker status (never written during --dry-run).
     let spotlightMarker = null;
@@ -1134,7 +1374,6 @@ export function housekeep(options = {}) {
       issueKeys = null,
       rawName = "",
       commonDir = null,
-      requireAgeRecheck = false,
       presetCounts = null,
     }) => {
       const verified = verifySafeTargetPath(rootAnchor, targetPath, { allowTargetSymlink: kind === "symlink" });
@@ -1156,14 +1395,12 @@ export function housekeep(options = {}) {
         bytes = verified.leafStat.size || 0;
         physicalBytes = Number.isFinite(verified.leafStat.blocks) ? verified.leafStat.blocks * 512 : bytes;
       } else if (kind === "dir") {
-        dirs = 1;
-        if (measureSizes) {
-          const stats = measureTree(verified.safePath);
-          files = stats.files;
-          dirs += stats.dirs;
-          bytes = stats.bytes;
-          physicalBytes = stats.physicalBytes;
+        const tree = inspectTreeAgeAndSize(verified.safePath, { nowMs, minAgeMs, measureSizes });
+        if (!tree.olderThan) {
+          skippedActive.push({ path: verified.safePath, reason: "modified within 7 days" });
+          return;
         }
+        ({ files, dirs, bytes, physicalBytes } = tree);
       }
       candidates.push({
         category,
@@ -1178,50 +1415,80 @@ export function housekeep(options = {}) {
         issueKeys: issueKeys ? [...issueKeys] : [...extractIssueKeys(rawName || path.basename(verified.safePath))],
         rawName: rawName || path.basename(verified.safePath),
         commonDir,
-        requireAgeRecheck,
       });
     };
 
+    // Universal evaluation helper for directory targets (other than verify-wt and empty-probes):
+    // Checks active state/cwd, full-depth dirty git repos (skipping node_modules/.git),
+    // and full-depth 7-day mtime floor (+ size tally in one walk).
+    const evaluateDirCandidate = ({
+      category,
+      targetPath,
+      rootAnchor,
+      reason,
+      issueKeys,
+      rawName,
+      checkDirtyGit = true,
+    }) => {
+      const rootStat = safeLstat(targetPath);
+      if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+      if (nowMs - rootStat.mtimeMs < minAgeMs) {
+        skippedActive.push({ path: targetPath, reason: "modified within 7 days" });
+        return false;
+      }
+      if (checkDirtyGit && hasUncommittedGitChanges(targetPath, gitExec)) {
+        skippedActive.push({ path: targetPath, reason: "git repo has uncommitted changes" });
+        return false;
+      }
+      const tree = inspectTreeAgeAndSize(targetPath, { nowMs, minAgeMs, measureSizes });
+      if (!tree.olderThan) {
+        skippedActive.push({ path: targetPath, reason: "nested file modified within 7 days" });
+        return false;
+      }
+      recordCandidate({
+        category,
+        targetPath,
+        kind: "dir",
+        rootAnchor,
+        reason,
+        issueKeys,
+        rawName,
+        presetCounts: tree,
+      });
+      return true;
+    };
+
     // Helper: dedicated qa-copies* or qa-work* container directory.
-    // Removes ONLY dirs belonging to a retired/closed attempt OR older than 7 days unreferenced
-    // in workers.json, and skips any git repo with uncommitted changes.
-    const scanCopyContainer = (containerDir, rootAnchor) => {
+    // Universal 7-day full-depth mtime + cwd + full-depth dirty-git checks; retired matched by (issue, attempt).
+    const scanCopyContainer = (containerDir, rootAnchor, { exactAttemptKey = null } = {}) => {
       const st = safeLstat(containerDir);
-      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      if (!st?.isDirectory() || st.isSymbolicLink() || !livenessAvailable) return;
       for (const entry of safeReaddir(containerDir)) {
         if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
         if (!matchesIssueFilter(entry.name, issueFilter)) continue;
+        const attempts = extractIssueAttempts(entry.name);
+        if (exactAttemptKey && !attempts.has(exactAttemptKey)) continue;
         const full = path.join(containerDir, entry.name);
         const keys = extractIssueKeys(entry.name);
         if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-          skippedActive.push({ path: full, reason: "active issue or live process" });
+          skippedActive.push({ path: full, reason: "active issue, live process, or process cwd" });
           continue;
         }
-        const isRetired = isAnyKeyRetired(keys, active.retiredIssues) || (retireAttempt && issueFilter && keys.has(issueFilter));
-        const isOldEnough = !isRetired && isCopyOlderThan(full, nowMs, staleCopyMinAgeMs);
-        if (!isRetired && !isOldEnough) {
-          skippedActive.push({ path: full, reason: "not retired and younger than 7 days" });
-          continue;
-        }
-        if (hasUncommittedGitChanges(full, gitExec)) {
-          skippedActive.push({ path: full, reason: "git repo has uncommitted changes" });
-          continue;
-        }
-        recordCandidate({
+        const retired = isAttemptRetired(attempts, active.retiredAttempts) ||
+          Boolean(exactAttemptKey && attempts.has(exactAttemptKey));
+        evaluateDirCandidate({
           category: "qa-copies",
           targetPath: full,
-          kind: "dir",
           rootAnchor,
-          reason: isRetired ? "retired attempt QA copy" : "stale QA repo copy (>7d)",
+          reason: retired ? "retired attempt QA copy (>7d)" : "stale unreferenced QA copy (>7d)",
           issueKeys: keys,
           rawName: entry.name,
-          requireAgeRecheck: !isRetired,
         });
       }
     };
 
     // Helper: scan a qa/ directory (orchestrator/<prod>/qa or evidence/<prod>/qa):
-    // keeps small evidence & media; removes ONLY regenerable copies/codex-home (>7d)/builds.
+    // keeps small evidence & media; removes ONLY regenerable copies/codex-home/builds obeying the universal 7-day rule.
     const scanQaRoot = (qaRoot, rootAnchor) => {
       const qaStat = safeLstat(qaRoot);
       if (!qaStat?.isDirectory() || qaStat.isSymbolicLink()) return;
@@ -1232,11 +1499,8 @@ export function housekeep(options = {}) {
         const itemKeys = extractIssueKeys(itemEntry.name);
         const itemActive = isAnyKeyActive(itemKeys, active.activeIssues, itemEntry.name) || isProtected(itemPath, { checkCwd: true });
         const filterMatches = matchesIssueFilter(itemEntry.name, issueFilter);
-        const itemStat = safeLstat(itemPath);
-        const itemRetiredOrOld = isAnyKeyRetired(itemKeys, active.retiredIssues) ||
-          Boolean(itemStat && nowMs - itemStat.mtimeMs >= staleCopyMinAgeMs);
 
-        const stack = [{ dir: itemPath, depth: 1, canRemove: !itemActive && filterMatches && proc.available && itemRetiredOrOld }];
+        const stack = [{ dir: itemPath, depth: 1, canRemove: !itemActive && filterMatches && livenessAvailable }];
         while (stack.length > 0) {
           const { dir, depth, canRemove } = stack.pop();
           const entries = safeReaddir(dir);
@@ -1247,28 +1511,22 @@ export function housekeep(options = {}) {
               const subProtected = !canRemove || isProtected(full, { checkCwd: true });
               if (!subProtected) {
                 if (CODEX_HOME_NAME_RE.test(entry.name)) {
-                  if (isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
-                    recordCandidate({
-                      category: "codex-home-copies",
-                      targetPath: full,
-                      kind: "dir",
-                      rootAnchor,
-                      reason: "codex-home copy older than 7d inside retired QA dir",
-                      issueKeys: itemKeys,
-                      rawName: itemEntry.name,
-                    });
-                  } else {
-                    skippedActive.push({ path: full, reason: "codex-home younger than 7 days" });
-                  }
+                  evaluateDirCandidate({
+                    category: "codex-home-copies",
+                    targetPath: full,
+                    rootAnchor,
+                    reason: "codex-home copy (>7d) inside QA dir",
+                    issueKeys: itemKeys,
+                    rawName: itemEntry.name,
+                  });
                   continue;
                 }
                 if (REGENERABLE_BUILD_DIRS.has(entry.name)) {
-                  recordCandidate({
+                  evaluateDirCandidate({
                     category: "build-caches",
                     targetPath: full,
-                    kind: "dir",
                     rootAnchor,
-                    reason: `regenerable ${entry.name} inside retired QA dir`,
+                    reason: `regenerable ${entry.name} (>7d) inside QA dir`,
                     issueKeys: itemKeys,
                     rawName: itemEntry.name,
                   });
@@ -1276,35 +1534,25 @@ export function housekeep(options = {}) {
                 }
                 const subEntries = safeReaddir(full);
                 if (depth >= 2 && isStructuralCodexHome(subEntries)) {
-                  if (isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
-                    recordCandidate({
-                      category: "codex-home-copies",
-                      targetPath: full,
-                      kind: "dir",
-                      rootAnchor,
-                      reason: "embedded codex-home copy older than 7d inside retired QA dir",
-                      issueKeys: itemKeys,
-                      rawName: itemEntry.name,
-                    });
-                  } else {
-                    skippedActive.push({ path: full, reason: "embedded codex-home younger than 7 days" });
-                  }
+                  evaluateDirCandidate({
+                    category: "codex-home-copies",
+                    targetPath: full,
+                    rootAnchor,
+                    reason: "embedded codex-home copy (>7d) inside QA dir",
+                    issueKeys: itemKeys,
+                    rawName: itemEntry.name,
+                  });
                   continue;
                 }
                 if (isRepoCopyDirectory(entry.name, subEntries, { allowNameOnly: true })) {
-                  if (hasUncommittedGitChanges(full, gitExec)) {
-                    skippedActive.push({ path: full, reason: "QA repo copy has uncommitted changes" });
-                  } else {
-                    recordCandidate({
-                      category: "qa-repo-copies",
-                      targetPath: full,
-                      kind: "dir",
-                      rootAnchor,
-                      reason: "git repo copy inside retired QA dir",
-                      issueKeys: itemKeys,
-                      rawName: itemEntry.name,
-                    });
-                  }
+                  evaluateDirCandidate({
+                    category: "qa-repo-copies",
+                    targetPath: full,
+                    rootAnchor,
+                    reason: "git repo copy (>7d) inside QA dir",
+                    issueKeys: itemKeys,
+                    rawName: itemEntry.name,
+                  });
                   continue;
                 }
               }
@@ -1327,74 +1575,74 @@ export function housekeep(options = {}) {
           }
         }
         if (itemActive && filterMatches) {
-          skippedActive.push({ path: itemPath, reason: "active issue or live process" });
+          skippedActive.push({ path: itemPath, reason: "active issue, live process, or process cwd" });
         }
       }
     };
 
-    // Helper: cheap O(1)-depth cleanup for a single just-retired attempt (used by retire.mjs; NO full tree walk).
+    // Helper: cheap cleanup for a single just-retired (issue, attempt) ONLY (used by retire.mjs; NO full tree walk).
+    // Strictly requires BOTH issueFilter AND attemptFilter so retiring a1 NEVER touches a2/a10/unnumbered copies.
     const scanRetiredAttemptOnly = () => {
-      if (!issueFilter || !proc.available) return;
+      const targetKey = attemptKey(issueFilter, attemptFilter);
+      if (!targetKey || !livenessAvailable) return;
       if (stateRoot) {
         for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
-          scanCopyContainer(path.join(stateRoot, name), stateRoot);
+          scanCopyContainer(path.join(stateRoot, name), stateRoot, { exactAttemptKey: targetKey });
         }
       }
       for (const orchRoot of targetOrchestratorRoots) {
         const anchor = stateRoot ?? orchRoot;
         for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
-          scanCopyContainer(path.join(orchRoot, name), anchor);
+          scanCopyContainer(path.join(orchRoot, name), anchor, { exactAttemptKey: targetKey });
         }
-        // Only check direct and <head>/ children of orchestrator/<prod>/qa/<ISSUE>/ (no tree walk outside this issue).
-        const issueQaDir = path.join(orchRoot, "qa", issueFilter);
+        // Only check paths inside orchestrator/<prod>/qa/<ISSUE>/ that explicitly carry this exact (issue, attempt).
+        const qaBase = path.join(orchRoot, "qa");
+        const issueQaDir = path.join(qaBase, issueFilter);
         if (safeLstat(issueQaDir)?.isDirectory() && !isProtected(issueQaDir, { checkCwd: true }) && !active.activeIssues.has(issueFilter)) {
           const inspectAttemptQaDir = (dirPath, depth) => {
             for (const entry of safeReaddir(dirPath)) {
               if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
               const full = path.join(dirPath, entry.name);
               if (isProtected(full, { checkCwd: true })) continue;
-              if (CODEX_HOME_NAME_RE.test(entry.name)) {
-                if (isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
-                  recordCandidate({
+              const relFromQa = path.relative(qaBase, full);
+              const matchesExactAttempt = extractIssueAttempts(relFromQa).has(targetKey);
+              if (matchesExactAttempt) {
+                if (CODEX_HOME_NAME_RE.test(entry.name)) {
+                  evaluateDirCandidate({
                     category: "codex-home-copies",
                     targetPath: full,
-                    kind: "dir",
                     rootAnchor: anchor,
                     reason: "retired attempt codex-home (>7d)",
                     issueKeys: new Set([issueFilter]),
-                    rawName: issueFilter,
+                    rawName: relFromQa,
                   });
+                  continue;
                 }
-                continue;
-              }
-              if (REGENERABLE_BUILD_DIRS.has(entry.name)) {
-                recordCandidate({
-                  category: "build-caches",
-                  targetPath: full,
-                  kind: "dir",
-                  rootAnchor: anchor,
-                  reason: `retired attempt regenerable ${entry.name}`,
-                  issueKeys: new Set([issueFilter]),
-                  rawName: issueFilter,
-                });
-                continue;
-              }
-              const subEntries = safeReaddir(full);
-              if (isRepoCopyDirectory(entry.name, subEntries, { allowNameOnly: true })) {
-                if (!hasUncommittedGitChanges(full, gitExec)) {
-                  recordCandidate({
+                if (REGENERABLE_BUILD_DIRS.has(entry.name)) {
+                  evaluateDirCandidate({
+                    category: "build-caches",
+                    targetPath: full,
+                    rootAnchor: anchor,
+                    reason: `retired attempt regenerable ${entry.name} (>7d)`,
+                    issueKeys: new Set([issueFilter]),
+                    rawName: relFromQa,
+                  });
+                  continue;
+                }
+                const subEntries = safeReaddir(full);
+                if (isRepoCopyDirectory(entry.name, subEntries, { allowNameOnly: true })) {
+                  evaluateDirCandidate({
                     category: "qa-repo-copies",
                     targetPath: full,
-                    kind: "dir",
                     rootAnchor: anchor,
-                    reason: "retired attempt QA repo copy",
+                    reason: "retired attempt QA repo copy (>7d)",
                     issueKeys: new Set([issueFilter]),
-                    rawName: issueFilter,
+                    rawName: relFromQa,
                   });
+                  continue;
                 }
-                continue;
               }
-              if (depth < 2 && entry.name !== ".git") {
+              if (depth < 3 && entry.name !== ".git" && entry.name !== "node_modules") {
                 inspectAttemptQaDir(full, depth + 1);
               }
             }
@@ -1402,7 +1650,7 @@ export function housekeep(options = {}) {
           inspectAttemptQaDir(issueQaDir, 1);
         }
       }
-      // Check matching review-session codex-home only if >7 days old.
+      // Check matching review-session codex-home ONLY for this exact (issue, attempt) and >7d full depth.
       if (stateRoot && productFilter) {
         const sessionsRoot = path.join(stateRoot, "evidence", productFilter, "review-sessions");
         for (const scopeEntry of safeReaddir(sessionsRoot)) {
@@ -1410,113 +1658,81 @@ export function housekeep(options = {}) {
           const scopeDir = path.join(sessionsRoot, scopeEntry.name);
           const data = safeReadJson(path.join(scopeDir, "sessions.json"));
           const pins = String(data?.pinsFile ?? "");
-          const expectedToken = attemptFilter ? `${issueFilter}-a${attemptFilter}` : issueFilter;
-          if (!pins.toUpperCase().includes(expectedToken)) continue;
+          if (!extractIssueAttempts(pins).has(targetKey)) continue;
           for (const child of safeReaddir(scopeDir)) {
             if (child.isSymbolicLink() || !child.isDirectory() || !CODEX_HOME_NAME_RE.test(child.name)) continue;
             const full = path.join(scopeDir, child.name);
-            if (!isProtected(full, { checkCwd: true }) && isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
-              recordCandidate({
-                category: "codex-home-copies",
-                targetPath: full,
-                kind: "dir",
-                rootAnchor: stateRoot,
-                reason: "retired attempt review-session codex-home (>7d)",
-                issueKeys: new Set([issueFilter]),
-                rawName: issueFilter,
-              });
-            }
+            if (isProtected(full, { checkCwd: true })) continue;
+            evaluateDirCandidate({
+              category: "codex-home-copies",
+              targetPath: full,
+              rootAnchor: stateRoot,
+              reason: "retired attempt review-session codex-home (>7d)",
+              issueKeys: new Set([issueFilter]),
+              rawName: scopeEntry.name,
+            });
           }
         }
       }
     };
 
-    // Helper: orchestrator/<prod>/hostcheck/ duplicates.
+    // Helper: orchestrator/<prod>/hostcheck/ duplicates (obeying universal 7-day full-depth + cwd + dirty-git rules).
     const scanHostcheckDir = (hostcheckDir, rootAnchor) => {
       const st = safeLstat(hostcheckDir);
-      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      if (!st?.isDirectory() || st.isSymbolicLink() || !livenessAvailable) return;
       for (const entry of safeReaddir(hostcheckDir)) {
         if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
         if (!matchesIssueFilter(entry.name, issueFilter)) continue;
         const full = path.join(hostcheckDir, entry.name);
         const keys = extractIssueKeys(entry.name);
         if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-          skippedActive.push({ path: full, reason: "active issue or live process" });
+          skippedActive.push({ path: full, reason: "active issue, live process, or process cwd" });
           continue;
         }
-        const isRetired = isAnyKeyRetired(keys, active.retiredIssues);
-        const isOldEnough = !isRetired && isCopyOlderThan(full, nowMs, staleCopyMinAgeMs);
         const subEntries = safeReaddir(full);
-
         const hasEvidenceFiles = subEntries.some(e => e.isFile() && /\.(?:json|md|done|log|sha|py)$/i.test(e.name));
         if (/^hct\./.test(entry.name) && !hasEvidenceFiles) {
-          if (!isRetired && !isOldEnough) {
-            skippedActive.push({ path: full, reason: "hostcheck temp dir younger than 7 days" });
-            continue;
-          }
-          if (hasUncommittedGitChanges(full, gitExec)) {
-            skippedActive.push({ path: full, reason: "hostcheck temp dir has uncommitted git changes" });
-            continue;
-          }
-          recordCandidate({
+          evaluateDirCandidate({
             category: "hostcheck-copies",
             targetPath: full,
-            kind: "dir",
             rootAnchor,
-            reason: "duplicate hostcheck temp build/checkout dir",
+            reason: "duplicate hostcheck temp build/checkout dir (>7d)",
             issueKeys: keys,
             rawName: entry.name,
-            requireAgeRecheck: !isRetired,
           });
           continue;
         }
-
         if (isRepoCopyDirectory(entry.name, subEntries)) {
-          if (!isRetired && !isOldEnough) {
-            skippedActive.push({ path: full, reason: "hostcheck repo copy younger than 7 days" });
-            continue;
-          }
-          if (hasUncommittedGitChanges(full, gitExec)) {
-            skippedActive.push({ path: full, reason: "hostcheck repo copy has uncommitted changes" });
-            continue;
-          }
-          recordCandidate({
+          evaluateDirCandidate({
             category: "hostcheck-copies",
             targetPath: full,
-            kind: "dir",
             rootAnchor,
-            reason: "duplicate hostcheck repo copy",
+            reason: "duplicate hostcheck repo copy (>7d)",
             issueKeys: keys,
             rawName: entry.name,
-            requireAgeRecheck: !isRetired,
           });
           continue;
         }
-
-        // Otherwise keep logs/results and only prune regenerable build/codex-home subdirs inside.
+        // Otherwise keep logs/results and only prune regenerable build/codex-home subdirs (>7d) inside.
         for (const sub of subEntries) {
           if (sub.isSymbolicLink() || !sub.isDirectory()) continue;
           const subFull = path.join(full, sub.name);
           if (isProtected(subFull, { checkCwd: true })) continue;
           if (CODEX_HOME_NAME_RE.test(sub.name)) {
-            if (isTreeOlderThan(subFull, nowMs, codexHomeMinAgeMs)) {
-              recordCandidate({
-                category: "codex-home-copies",
-                targetPath: subFull,
-                kind: "dir",
-                rootAnchor,
-                reason: "codex-home (>7d) inside hostcheck",
-                issueKeys: keys,
-                rawName: entry.name,
-              });
-            }
-          } else if (REGENERABLE_BUILD_DIRS.has(sub.name) && (isRetired || isOldEnough)) {
-            recordCandidate({
+            evaluateDirCandidate({
+              category: "codex-home-copies",
+              targetPath: subFull,
+              rootAnchor,
+              reason: "codex-home (>7d) inside hostcheck",
+              issueKeys: keys,
+              rawName: entry.name,
+            });
+          } else if (REGENERABLE_BUILD_DIRS.has(sub.name)) {
+            evaluateDirCandidate({
               category: "hostcheck-copies",
               targetPath: subFull,
-              kind: "dir",
               rootAnchor,
-              reason: `regenerable ${sub.name} inside hostcheck`,
+              reason: `regenerable ${sub.name} (>7d) inside hostcheck`,
               issueKeys: keys,
               rawName: entry.name,
             });
@@ -1525,18 +1741,19 @@ export function housekeep(options = {}) {
       }
     };
 
-    // Helper: verify-wt* — remove ONLY when HEAD is strict ancestor of origin/main and
-    // git status --porcelain --ignored shows nothing outside node_modules/build dirs.
+    // Helper: verify-wt* — remove ONLY when HEAD is strict ancestor of origin/main,
+    // git status --porcelain --ignored shows nothing outside node_modules/build dirs,
+    // no live process/cwd is inside it, AND every file inside (full depth) is older than 7 days.
     const scanVerifyWorktrees = (wtContainer, rootAnchor) => {
       const st = safeLstat(wtContainer);
-      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      if (!st?.isDirectory() || st.isSymbolicLink() || !livenessAvailable) return;
       for (const entry of safeReaddir(wtContainer)) {
         if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
         if (!matchesIssueFilter(entry.name, issueFilter)) continue;
         const full = path.join(wtContainer, entry.name);
         const keys = extractIssueKeys(entry.name);
         if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-          skippedActive.push({ path: full, reason: "active verify worktree" });
+          skippedActive.push({ path: full, reason: "active verify worktree or process cwd" });
           continue;
         }
         const check = isVerifyWorktreeRemovable(full, gitExec);
@@ -1544,46 +1761,58 @@ export function housekeep(options = {}) {
           skippedActive.push({ path: full, reason: check.reason });
           continue;
         }
+        const tree = inspectTreeAgeAndSize(full, { nowMs, minAgeMs, measureSizes });
+        if (!tree.olderThan) {
+          skippedActive.push({ path: full, reason: "verify worktree modified within 7 days" });
+          continue;
+        }
         recordCandidate({
           category: "verify-worktrees",
           targetPath: full,
           kind: "dir",
           rootAnchor,
-          reason: "merged verify worktree (HEAD ancestor of origin/main)",
+          reason: "merged verify worktree (>7d, HEAD ancestor of origin/main)",
           issueKeys: keys,
           rawName: entry.name,
           commonDir: check.commonDir,
+          presetCounts: tree,
         });
       }
     };
 
-    // Helper: empty probe dirs under workbench-probes*.
+    // Helper: empty probe dirs under workbench-probes* (universal 7-day full-depth rule + cwd check).
     const scanEmptyProbes = (probesRoot, rootAnchor) => {
       const st = safeLstat(probesRoot);
-      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      if (!st?.isDirectory() || st.isSymbolicLink() || !livenessAvailable) return;
       for (const entry of safeReaddir(probesRoot)) {
         if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
         const full = path.join(probesRoot, entry.name);
-        const entryStat = safeLstat(full);
-        if (entryStat && nowMs - entryStat.mtimeMs < probeMinAgeMs) continue;
+        if (isProtected(full, { checkCwd: true })) {
+          skippedActive.push({ path: full, reason: "active probe or process cwd" });
+          continue;
+        }
         const check = isEmptyDirTree(full, isProtected);
         if (!check.empty) continue;
+        const tree = inspectTreeAgeAndSize(full, { nowMs, minAgeMs, measureSizes: false });
+        if (!tree.olderThan) {
+          skippedActive.push({ path: full, reason: "empty probe modified within 7 days" });
+          continue;
+        }
         recordCandidate({
           category: "empty-probe-dirs",
           targetPath: full,
           kind: "dir",
           rootAnchor,
-          reason: "empty workbench probe directory",
+          reason: "empty workbench probe directory (>7d)",
           presetCounts: { files: 0, dirs: 1 + check.dirs, bytes: 0, physicalBytes: 0 },
         });
       }
     };
 
-    // Helper: stale codex-home copies in evidence/<prod>/review-sessions/ — STRICT 7-day rule
-    // on mtime of the dir AND its newest file (never 1h; safe even when sessions.json doesn't exist yet).
+    // Helper: stale codex-home copies in evidence/<prod>/review-sessions/ — universal 7-day full-depth + cwd rules.
     const scanReviewSessions = (sessionsRoot, rootAnchor) => {
       const st = safeLstat(sessionsRoot);
-      if (!st?.isDirectory() || st.isSymbolicLink() || !proc.available) return;
+      if (!st?.isDirectory() || st.isSymbolicLink() || !livenessAvailable) return;
       for (const scopeEntry of safeReaddir(sessionsRoot)) {
         if (scopeEntry.isSymbolicLink() || !scopeEntry.isDirectory()) continue;
         const scopeDir = path.join(sessionsRoot, scopeEntry.name);
@@ -1601,17 +1830,12 @@ export function housekeep(options = {}) {
           if (!CODEX_HOME_NAME_RE.test(child.name)) continue;
           const full = path.join(scopeDir, child.name);
           if (isProtected(full, { checkCwd: true })) {
-            skippedActive.push({ path: full, reason: "live process references review codex-home" });
+            skippedActive.push({ path: full, reason: "live process or cwd references review codex-home" });
             continue;
           }
-          if (!isTreeOlderThan(full, nowMs, codexHomeMinAgeMs)) {
-            skippedActive.push({ path: full, reason: "review codex-home younger than 7 days" });
-            continue;
-          }
-          recordCandidate({
+          evaluateDirCandidate({
             category: "codex-home-copies",
             targetPath: full,
-            kind: "dir",
             rootAnchor,
             reason: "codex-home copy (>7d) inside review-sessions",
             issueKeys: keys,
@@ -1678,29 +1902,21 @@ export function housekeep(options = {}) {
 
         // Regenerable .app build outputs in orchestrator/<prod>/builds/.
         const buildsDir = path.join(orchRoot, "builds");
-        if (safeLstat(buildsDir)?.isDirectory() && proc.available) {
+        if (safeLstat(buildsDir)?.isDirectory() && livenessAvailable) {
           for (const entry of safeReaddir(buildsDir)) {
             if (entry.isSymbolicLink() || !entry.isDirectory() || !entry.name.endsWith(".app")) continue;
             if (!matchesIssueFilter(entry.name, issueFilter)) continue;
             const full = path.join(buildsDir, entry.name);
             const keys = extractIssueKeys(entry.name);
             if (isAnyKeyActive(keys, active.activeIssues, entry.name) || isProtected(full, { checkCwd: true })) {
-              skippedActive.push({ path: full, reason: "active build output" });
+              skippedActive.push({ path: full, reason: "active build output or process cwd" });
               continue;
             }
-            const entryStat = safeLstat(full);
-            const isRetired = isAnyKeyRetired(keys, active.retiredIssues);
-            const isOldEnough = Boolean(entryStat && nowMs - entryStat.mtimeMs >= staleCopyMinAgeMs);
-            if (!isRetired && !isOldEnough) {
-              skippedActive.push({ path: full, reason: "build output younger than 7 days" });
-              continue;
-            }
-            recordCandidate({
+            evaluateDirCandidate({
               category: "build-caches",
               targetPath: full,
-              kind: "dir",
               rootAnchor: anchor,
-              reason: "regenerable .app build output",
+              reason: "regenerable .app build output (>7d)",
               issueKeys: keys,
               rawName: entry.name,
             });
@@ -1711,9 +1927,9 @@ export function housekeep(options = {}) {
 
     // ---- Apply removals when not dry-run ----
     // Before EACH target: re-read workers.json / current.json / live PIDs, verify symlink-free
-    // resolved parent under realpath(rootAnchor), then atomically rename into .trash.noindex/<run-id>/
-    // (same volume) and delete the trash (verify-wt uses `git worktree remove` only; secret-symlink
-    // unlinks only the symlink).
+    // resolved parent under realpath(rootAnchor), verify universal full-depth 7-day age & dirty-git
+    // cleanliness, then atomically rename into .trash.noindex/<run-id>/ (same volume) and delete the
+    // trash (verify-wt uses `git worktree remove` only; secret-symlink unlinks only the symlink).
     const removed = [];
     const createdTrashDirs = new Set();
     const runId = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
@@ -1733,10 +1949,10 @@ export function housekeep(options = {}) {
             continue;
           }
 
-          // 2. Fresh per-target state re-check (workers.json / current.json / live PIDs).
+          // 2. Fresh per-target state re-check (workers.json / current.json / live PIDs + run process cwds).
           const freshProc = readLiveProcessSnapshot({ readProcesses: options.readProcesses, readArgv: options.readArgv });
-          if (!freshProc.available) {
-            skippedActive.push({ path: verified.safePath, reason: "recheck process table unavailable" });
+          if (!freshProc.available || !cwdSnap.available) {
+            skippedActive.push({ path: verified.safePath, reason: "recheck liveness unavailable" });
             continue;
           }
           const freshNowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
@@ -1747,7 +1963,8 @@ export function housekeep(options = {}) {
             nowMs: freshNowMs,
             includeLedger: false,
           });
-          const freshGuard = createPathGuard(freshActive.activePaths, freshProc.argvTokens, cwd);
+          const freshCwds = [...new Set([...runProcessCwds, ...freshProc.rowCwds])];
+          const freshGuard = createPathGuard(freshActive.activePaths, freshProc.argvTokens, cwd, freshCwds);
           const itemKeys = new Set(item.issueKeys ?? []);
           if (item.category === "codex-home-copies") {
             const siblingSessions = safeReadJson(path.join(path.dirname(verified.safePath), "sessions.json"));
@@ -1761,22 +1978,16 @@ export function housekeep(options = {}) {
             }
           }
 
-          // Category-specific freshness/cleanliness re-checks right before mutation.
-          if (item.category === "codex-home-copies") {
-            if (!isTreeOlderThan(verified.safePath, freshNowMs, codexHomeMinAgeMs)) {
-              skippedActive.push({ path: verified.safePath, reason: "codex-home modified within 7d on recheck" });
+          // Universal full-depth 7-day age re-check for EVERY directory target.
+          if (item.kind === "dir") {
+            if (!inspectTreeAgeAndSize(verified.safePath, { nowMs: freshNowMs, minAgeMs, measureSizes: false }).olderThan) {
+              skippedActive.push({ path: verified.safePath, reason: "modified within 7d on pre-delete recheck" });
               continue;
             }
-          } else if (item.category === "qa-copies" || item.category === "qa-repo-copies" || item.category === "hostcheck-copies") {
-            if (item.requireAgeRecheck && !isCopyOlderThan(verified.safePath, freshNowMs, staleCopyMinAgeMs)) {
-              skippedActive.push({ path: verified.safePath, reason: "copy modified within 7d on recheck" });
-              continue;
-            }
-            if (hasUncommittedGitChanges(verified.safePath, gitExec)) {
-              skippedActive.push({ path: verified.safePath, reason: "git repo became dirty on recheck" });
-              continue;
-            }
-          } else if (item.category === "empty-probe-dirs") {
+          }
+
+          // Category-specific cleanliness re-checks right before mutation.
+          if (item.category === "empty-probe-dirs") {
             if (!isEmptyDirTree(verified.safePath, freshGuard).empty) {
               skippedActive.push({ path: verified.safePath, reason: "probe dir became non-empty on recheck" });
               continue;
@@ -1795,6 +2006,11 @@ export function housekeep(options = {}) {
             }
             removed.push({ ...item, path: verified.safePath });
             continue;
+          } else if (item.kind === "dir") {
+            if (hasUncommittedGitChanges(verified.safePath, gitExec)) {
+              skippedActive.push({ path: verified.safePath, reason: "git repo became dirty on recheck" });
+              continue;
+            }
           }
 
           // 3. Secret symlink: unlink ONLY the link (never follow or touch its target).
@@ -1876,6 +2092,7 @@ export function housekeep(options = {}) {
       dryRun,
       skippedLocked: false,
       lockHolderPid: null,
+      sweptTrashEntries,
       stateRoot,
       productFilter,
       issueFilter,
@@ -1968,12 +2185,25 @@ export function formatHousekeepReport(result) {
   return lines.join("\n");
 }
 
-function hasCleanableStandaloneAttemptContent(root, issue) {
+function appendLogBestEffort(logFile, line) {
+  try {
+    fs.appendFileSync(logFile, line, { encoding: "utf8", mode: 0o600 });
+  } catch {}
+}
+
+function hasCleanableStandaloneAttemptContent(root, issue, attempt) {
+  const targetKey = attemptKey(issue, attempt);
+  if (!targetKey) return false;
   for (const name of ["qa-copies", "qa-copies.noindex", "qa-work", "qa-work.noindex"]) {
     const dir = path.join(root, name);
-    if (safeReaddir(dir).some(e => matchesIssueFilter(e.name, issue))) return true;
+    if (safeReaddir(dir).some(e => extractIssueAttempts(e.name).has(targetKey))) return true;
   }
-  if (issue && safeLstat(path.join(root, "qa", issue))?.isDirectory()) return true;
+  const issueQa = path.join(root, "qa", issue);
+  if (safeLstat(issueQa)?.isDirectory()) {
+    for (const entry of safeReaddir(issueQa)) {
+      if (extractIssueAttempts(`${issue}/${entry.name}`).has(targetKey)) return true;
+    }
+  }
   return false;
 }
 
@@ -1986,7 +2216,9 @@ export function spawnHousekeepBackground({
   retireAttempt = false,
   reason = "auto",
   scriptPath = SELF_PATH,
+  spawnFn = spawn,
 } = {}) {
+  let logFile = null;
   try {
     let resolvedState = stateRoot ? path.resolve(stateRoot) : null;
     let resolvedProduct = product;
@@ -1996,7 +2228,7 @@ export function spawnHousekeepBackground({
       if (derived.stateRoot) {
         resolvedState = derived.stateRoot;
         resolvedProduct ??= derived.product;
-      } else if (reason === "retire" && !hasCleanableStandaloneAttemptContent(resolvedOrch, issue)) {
+      } else if (reason === "retire" && !hasCleanableStandaloneAttemptContent(resolvedOrch, issue, attempt)) {
         return { spawned: false, reason: "standalone-nothing-to-clean" };
       }
     }
@@ -2012,21 +2244,32 @@ export function spawnHousekeepBackground({
     if (issue) cliArgs.push("--issue", issue);
     if (Number.isSafeInteger(attempt) && attempt > 0) cliArgs.push("--attempt", String(attempt));
 
-    const logFile = path.join(logBase, "housekeep.log");
+    logFile = path.join(logBase, "housekeep.log");
     const logFd = fs.openSync(logFile, "a", 0o600);
     try {
-      const child = spawn(process.execPath, cliArgs, {
+      const child = spawnFn(process.execPath, cliArgs, {
         detached: true,
         stdio: ["ignore", logFd, logFd],
         env: { ...process.env, MONO_HOUSEKEEP_REASON: reason },
       });
-      child.unref();
-      return { spawned: true, pid: child.pid ?? null, logFile };
+      // Always attach an error listener so async spawn failures (EAGAIN/EMFILE/ENOENT) only log and never crash caller.
+      if (child && typeof child.on === "function") {
+        child.on("error", err => {
+          const code = err?.code || err?.message || "unknown";
+          appendLogBestEffort(logFile, `${new Date().toISOString()} housekeep(${reason}) spawn-error=${code}\n`);
+        });
+      }
+      try { child?.unref?.(); } catch {}
+      return { spawned: true, pid: child?.pid ?? null, logFile };
     } finally {
-      fs.closeSync(logFd);
+      try { fs.closeSync(logFd); } catch {}
     }
-  } catch {
-    return { spawned: false, reason: "spawn-error" };
+  } catch (err) {
+    const code = err?.code || err?.message || "spawn-error";
+    if (logFile) {
+      appendLogBestEffort(logFile, `${new Date().toISOString()} housekeep(${reason}) spawn-error=${code}\n`);
+    }
+    return { spawned: false, reason: code };
   }
 }
 
@@ -2043,8 +2286,10 @@ export function maybeTriggerWatcherHousekeep({
   startedAtMs = nowMs,
   getPower = () => null,
   intervalMs = watcherHousekeepIntervalMs(),
+  lockMaxAgeMs = DEFAULT_LOCK_MAX_AGE_MS,
   spawnBg = spawnHousekeepBackground,
   readProcesses = null,
+  readProcessStart = null,
 } = {}) {
   try {
     const resolvedOrch = path.resolve(root);
@@ -2059,7 +2304,7 @@ export function maybeTriggerWatcherHousekeep({
 
     if (!state) {
       try {
-        atomicJson(stateFile, { anchorMs, lastRunMs: null, lastRunAt: null, pid: null });
+        atomicJson(stateFile, { anchorMs, lastRunMs: null, lastRunAt: null, pid: null, procStart: null, procStartEpoch: null });
       } catch {}
     }
 
@@ -2071,11 +2316,17 @@ export function maybeTriggerWatcherHousekeep({
     if (awake.ms < intervalMs) {
       return { triggered: false, reason: "awake-window", awakeMs: awake.ms };
     }
-    if (Number.isSafeInteger(state?.pid) && isPidLive(state.pid, readProcesses)) {
+    if (state?.pid && isLockHolderLive(
+      { pid: state.pid, procStart: state.procStart, procStartEpoch: state.procStartEpoch, startedAtMs: state.lastRunMs },
+      null,
+      { nowMs, lockMaxAgeMs, readProcesses, readProcessStart },
+    )) {
       return { triggered: false, reason: "already-running", pid: state.pid };
     }
-    const existingLock = safeReadJson(path.join(stateBase, LOCK_FILE_NAME));
-    if (Number.isSafeInteger(existingLock?.pid) && isPidLive(existingLock.pid, readProcesses)) {
+    const lockFile = path.join(stateBase, LOCK_FILE_NAME);
+    const lockStat = safeLstat(lockFile);
+    const existingLock = safeReadJson(lockFile);
+    if (existingLock && isLockHolderLive(existingLock, lockStat, { nowMs, lockMaxAgeMs, readProcesses, readProcessStart })) {
       return { triggered: false, reason: "locked", pid: existingLock.pid };
     }
 
@@ -2086,12 +2337,17 @@ export function maybeTriggerWatcherHousekeep({
       reason: "watcher-daily",
     });
     if (launched?.spawned) {
+      const childStart = launched.pid
+        ? readProcessStartIdentity(launched.pid, { readProcesses, readProcessStart })
+        : { procStart: null, procStartEpoch: null };
       try {
         atomicJson(stateFile, {
           anchorMs,
           lastRunMs: nowMs,
           lastRunAt: new Date(nowMs).toISOString(),
           pid: launched.pid ?? null,
+          procStart: childStart.procStart,
+          procStartEpoch: childStart.procStartEpoch,
         });
       } catch {}
       return { triggered: true, pid: launched.pid ?? null, logFile: launched.logFile ?? null, awakeMs: awake.ms };
@@ -2146,7 +2402,7 @@ const USAGE = [
   "  --product <slug>           Limit cleanup to one product",
   "  --issue <KEY>              Limit cleanup to one issue",
   "  --attempt <N>              Attempt number (used with --retire-attempt)",
-  "  --retire-attempt           Lightweight cleanup for one retired attempt's own paths only (no tree walk)",
+  "  --retire-attempt           Lightweight cleanup for one retired (issue, attempt) only (no tree walk)",
   "  --background               Nice-19 background pass (logs one summary line, never blocks)",
   "  --no-secrets-scan          Skip plain-file token/PEM path scan",
   "  --help, -h                 Show this help",
@@ -2175,7 +2431,7 @@ if (isMain(import.meta.url)) {
           `${stamp} housekeep(${reason}) state=${result.stateRoot ?? "standalone"}` +
           `${result.productFilter ? ` product=${result.productFilter}` : ""}` +
           `${result.issueFilter ? ` issue=${result.issueFilter}` : ""}` +
-          ` removed=${result.totals.entries} skippedActive=${result.skippedActiveCount}` +
+          ` removed=${result.totals.entries} sweptTrash=${result.sweptTrashEntries} skippedActive=${result.skippedActiveCount}` +
           ` errors=${result.errors.length}` +
           `${result.spotlightMarker ? ` noindex=${result.spotlightMarker.action}` : ""}`,
         );

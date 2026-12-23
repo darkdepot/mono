@@ -1,18 +1,23 @@
 import "./test-fixtures/orphan-guard.mjs";
 import "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_LOCK_MAX_AGE_MS,
   SEVEN_DAYS_MS,
+  extractIssueAttempts,
   housekeep,
   formatHousekeepReport,
   maybeTriggerWatcherHousekeep,
+  parseLsofCwdOutput,
   resolveStateRootFromOrchestrator,
+  spawnHousekeepBackground,
 } from "./housekeep.mjs";
 import {
   NOINDEX_MARKER,
@@ -113,6 +118,383 @@ test("guard: runLiveHousekeep refuses paths outside os.tmpdir()", () => {
   );
 });
 
+// ---- Round-2 final blocker fixtures (R2-1 through R2-6) ----
+
+test("R2-1: universal 7-day full-depth mtime rule and single lsof process-cwd scan protect every category including verify-wt", async t => {
+  const tmp = makeTempDir(t);
+  const stateRoot = path.join(tmp, ".mono-agent-workflow");
+  const nowMs = Date.now();
+  const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
+  const twoHoursAgo = nowMs - 2 * 3600 * 1000;
+
+  // Verify parseLsofCwdOutput ignores selfPid and non-cwd entries while keeping all other process cwds.
+  const parsedCwds = parseLsofCwdOutput([
+    `p${process.pid}`,
+    "fcwd",
+    "n/should-ignore-self",
+    "p4242",
+    "fcwd",
+    "n/Users/sasha/.mono-agent-workflow/qa-copies/whispr-old/sub",
+    "p4243",
+    "ftxt",
+    "n/usr/bin/node",
+    "fcwd",
+    "n/Users/sasha/.mono-agent-workflow/verify-wt/wt-live",
+  ].join("\n"), process.pid);
+  assert.deepEqual(parsedCwds.sort(), [
+    "/Users/sasha/.mono-agent-workflow/qa-copies/whispr-old/sub",
+    "/Users/sasha/.mono-agent-workflow/verify-wt/wt-live",
+  ]);
+
+  // 1. Old (>10d) qa-copy with a REAL running child process whose cwd is inside a subdir (relative-path QA, no path in argv!).
+  const copyWithRealCwd = path.join(stateRoot, "qa-copies", "whispr-old-cwd");
+  const cwdSubdir = path.join(copyWithRealCwd, "nested", "work");
+  makeCleanGitRepo(copyWithRealCwd);
+  fs.mkdirSync(cwdSubdir, { recursive: true });
+  setMtimeRecursive(copyWithRealCwd, tenDaysAgo);
+
+  const sleeper = spawn(process.execPath, ["-e", "process.stdout.write('ready\\n'); setTimeout(() => {}, 30000)"], {
+    cwd: cwdSubdir,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  t.after(() => { try { sleeper.kill("SIGKILL"); } catch {} });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("sleeper did not start")), 5000);
+    sleeper.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+    sleeper.once("error", err => { clearTimeout(timer); reject(err); });
+    sleeper.once("exit", code => { clearTimeout(timer); reject(new Error(`sleeper exited early: ${code}`)); });
+  });
+
+  // 2. Old (>10d) qa-copy with NO live cwd -> removed.
+  const copySafe = path.join(stateRoot, "qa-copies", "whispr-old-idle");
+  makeCleanGitRepo(copySafe, tenDaysAgo);
+
+  // 3. Clean merged verify-wt whose files are <7d old -> MUST STAY under universal 7-day rule!
+  //    Clean merged verify-wt whose files are >10d old AND has no cwd -> REMOVED!
+  const repo = path.join(tmp, "repo");
+  const wtRoot = path.join(stateRoot, "verify-wt");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(wtRoot, { recursive: true });
+  gitRun(repo, ["init", "-b", "main"]);
+  writeFile(path.join(repo, "a.txt"), "v1\n");
+  gitRun(repo, ["add", "."]);
+  gitRun(repo, ["commit", "-m", "init"]);
+  const sha = gitRun(repo, ["rev-parse", "HEAD"]);
+  gitRun(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+  const wtFresh = path.join(wtRoot, "wt-merged-fresh");
+  const wtOld = path.join(wtRoot, "wt-merged-old");
+  gitRun(repo, ["worktree", "add", "--detach", wtFresh, sha]);
+  gitRun(repo, ["worktree", "add", "--detach", wtOld, sha]);
+  setMtimeRecursive(wtFresh, twoHoursAgo);
+  setMtimeRecursive(wtOld, tenDaysAgo);
+
+  // 4. Empty probe dir younger than 7d (2h old) -> MUST STAY under universal 7-day rule!
+  const probeFresh = path.join(stateRoot, "workbench-probes", "fresh-probe");
+  fs.mkdirSync(path.join(probeFresh, "hooks"), { recursive: true });
+  setMtimeRecursive(probeFresh, twoHoursAgo);
+
+  // Run with REAL lsof (no readProcessCwds override!) so the real child's cwd protects copyWithRealCwd.
+  const res = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [] });
+  assert.equal(res.errors.length, 0);
+  assert.equal(fs.existsSync(copyWithRealCwd), true, "old copy with live child cwd (no path in argv) must stay");
+  assert.equal(fs.existsSync(copySafe), false, "old idle copy removed");
+  assert.equal(fs.existsSync(wtFresh), true, "clean merged verify-wt <7d must stay");
+  assert.equal(fs.existsSync(wtOld), false, "clean merged verify-wt >7d removed");
+  assert.equal(fs.existsSync(probeFresh), true, "empty probe <7d must stay");
+
+  // Also verify readProcessCwds is called ONCE per run (parsed once).
+  let cwdCalls = 0;
+  const copySecond = path.join(stateRoot, "qa-copies", "second-copy");
+  const copyThird = path.join(stateRoot, "qa-copies", "third-copy");
+  makeCleanGitRepo(copySecond, tenDaysAgo);
+  makeCleanGitRepo(copyThird, tenDaysAgo);
+  const resCounted = runLiveHousekeep({
+    stateRoot,
+    nowMs,
+    readProcesses: () => [],
+    readProcessCwds: () => {
+      cwdCalls += 1;
+      return [path.join(copySecond, "inner")];
+    },
+  });
+  assert.equal(cwdCalls, 1, "process cwds scan must execute exactly once per run");
+  assert.equal(resCounted.errors.length, 0);
+  assert.equal(fs.existsSync(copySecond), true, "injected process cwd protects target");
+  assert.equal(fs.existsSync(copyThird), false, "unprotected old target removed");
+});
+
+test("R2-2: retiring a1 matches only (issue, a1) and never covers a2, a10, or unnumbered copies", t => {
+  const tmp = makeTempDir(t);
+  const stateRoot = path.join(tmp, ".mono-agent-workflow");
+  const monoRoot = path.join(stateRoot, "orchestrator", "mono-agent-workflow");
+  const nowMs = Date.now();
+  const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
+  const twoHoursAgo = nowMs - 2 * 3600 * 1000;
+
+  assert.deepEqual([...extractIssueAttempts("MONO-50-a1-deadbeef")], ["MONO-50#a1"]);
+  assert.deepEqual([...extractIssueAttempts("MONO-50-a10-deadbeef")], ["MONO-50#a10"]);
+  assert.deepEqual([...extractIssueAttempts("MONO-50-deadbeef")], []);
+
+  // Only MONO-50 a1 is retired (in consumed/ and ledger.md); a2 is NOT retired.
+  atomicJson(path.join(monoRoot, "consumed", "MONO-50-a1", "retired.json"), { issue: "MONO-50", attempt: 1 });
+  writeFile(
+    path.join(monoRoot, "ledger.md"),
+    '- 2026-12-23T01:00:00Z RETIRED {"issue":"MONO-50","attempt":1,"mode":"retry"}\n',
+  );
+
+  // Copies for a1 (old), a2 (old + fresh), a10 (old), and unnumbered (old) + review-session for a1 vs a10.
+  const copyA1Old = path.join(stateRoot, "qa-copies", "MONO-50-a1-old");
+  const copyA2Old = path.join(stateRoot, "qa-copies", "MONO-50-a2-old");
+  const copyA2Fresh = path.join(stateRoot, "qa-copies", "MONO-50-a2-fresh");
+  const copyA10Old = path.join(stateRoot, "qa-copies", "MONO-50-a10-old");
+  const copyUnnumbered = path.join(stateRoot, "qa-copies", "MONO-50-unnumbered");
+  makeCleanGitRepo(copyA1Old, tenDaysAgo);
+  makeCleanGitRepo(copyA2Old, tenDaysAgo);
+  makeCleanGitRepo(copyA2Fresh, twoHoursAgo);
+  makeCleanGitRepo(copyA10Old, tenDaysAgo);
+  makeCleanGitRepo(copyUnnumbered, tenDaysAgo);
+
+  const sessA1 = path.join(stateRoot, "evidence", "mono-agent-workflow", "review-sessions", "s1", "codex-home-code-review.noindex");
+  atomicJson(path.join(path.dirname(sessA1), "sessions.json"), { pinsFile: path.join(monoRoot, "dispatch", "MONO-50-a1", "pins.json") });
+  writeFile(path.join(sessA1, "cache.bin"), "a1", tenDaysAgo);
+  setMtimeRecursive(sessA1, tenDaysAgo);
+
+  const sessA10 = path.join(stateRoot, "evidence", "mono-agent-workflow", "review-sessions", "s10", "codex-home-code-review.noindex");
+  atomicJson(path.join(path.dirname(sessA10), "sessions.json"), { pinsFile: path.join(monoRoot, "dispatch", "MONO-50-a10", "pins.json") });
+  writeFile(path.join(sessA10, "cache.bin"), "a10", tenDaysAgo);
+  setMtimeRecursive(sessA10, tenDaysAgo);
+
+  // 1. --retire-attempt for (MONO-50, a1) removes ONLY a1 targets (never a2, a10, or unnumbered!).
+  const retireRes = runLiveHousekeep({
+    stateRoot,
+    product: "mono-agent-workflow",
+    issue: "MONO-50",
+    attempt: 1,
+    retireAttempt: true,
+    nowMs,
+    readProcesses: () => [],
+    readProcessCwds: () => [],
+  });
+  assert.equal(retireRes.errors.length, 0);
+  assert.equal(fs.existsSync(copyA1Old), false, "retired a1 old copy removed");
+  assert.equal(fs.existsSync(sessA1), false, "retired a1 old review codex-home removed");
+  assert.equal(fs.existsSync(copyA2Old), true, "a2 old copy NOT touched by a1 retirement");
+  assert.equal(fs.existsSync(copyA2Fresh), true, "a2 fresh copy NOT touched by a1 retirement");
+  assert.equal(fs.existsSync(copyA10Old), true, "a10 copy NOT falsely matched by a1 prefix");
+  assert.equal(fs.existsSync(copyUnnumbered), true, "unnumbered copy NOT matched by a1 retirement");
+  assert.equal(fs.existsSync(sessA10), true, "a10 review session NOT matched by a1");
+
+  // 2. Full run: a2 fresh copy STILL protected (never treated as retired by a1!).
+  const fullRes = runLiveHousekeep({
+    stateRoot,
+    nowMs,
+    readProcesses: () => [],
+    readProcessCwds: () => [],
+  });
+  assert.equal(fullRes.errors.length, 0);
+  assert.equal(fs.existsSync(copyA2Fresh), true, "fresh a2 copy kept in full run even though a1 is retired");
+});
+
+test("R2-3: full-depth age check and unlimited-depth dirty git search (skipping node_modules/.git)", t => {
+  const tmp = makeTempDir(t);
+  const stateRoot = path.join(tmp, ".mono-agent-workflow");
+  const zeniRoot = path.join(stateRoot, "orchestrator", "zeni");
+  const nowMs = Date.now();
+  const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
+  const twoHoursAgo = nowMs - 2 * 3600 * 1000;
+
+  // 1. Fresh file buried 6 levels deep inside an otherwise 10-day-old qa-work dir -> MUST STAY!
+  const deepFreshDir = path.join(zeniRoot, "qa-work", "deep-fresh-file");
+  const deepFile = path.join(deepFreshDir, "l1", "l2", "l3", "l4", "l5", "l6", "recent.txt");
+  writeFile(deepFile, "fresh at depth 6\n", twoHoursAgo);
+  setMtimeRecursive(deepFreshDir, tenDaysAgo);
+  fs.utimesSync(deepFile, new Date(twoHoursAgo), new Date(twoHoursAgo));
+
+  // 2. Dirty git repo buried 5 levels deep inside a clean outer git repo -> MUST STAY!
+  const deepDirtyOuter = path.join(zeniRoot, "qa-work", "deep-dirty-git");
+  makeCleanGitRepo(deepDirtyOuter);
+  writeFile(path.join(deepDirtyOuter, ".gitignore"), "node_modules/\nscratch/\n");
+  gitRun(deepDirtyOuter, ["add", ".gitignore"]);
+  gitRun(deepDirtyOuter, ["commit", "-m", "ignore scratch"]);
+  const deepInnerRepo = path.join(deepDirtyOuter, "scratch", "l1", "l2", "l3", "l4", "inner-repo");
+  makeCleanGitRepo(deepInnerRepo);
+  writeFile(path.join(deepInnerRepo, "README.md"), "uncommitted deep edit\n");
+  setMtimeRecursive(deepDirtyOuter, tenDaysAgo);
+
+  // 3. Clean >10d repo whose node_modules/pkg contains a stray dirty .git (node_modules is skipped in git scan) -> REMOVED!
+  const cleanWithNmGit = path.join(zeniRoot, "qa-work", "clean-with-nm-git");
+  makeCleanGitRepo(cleanWithNmGit);
+  const nmFakeGit = path.join(cleanWithNmGit, "node_modules", "some-dep");
+  makeCleanGitRepo(nmFakeGit);
+  writeFile(path.join(nmFakeGit, "dirty-in-nm.txt"), "regenerable dep\n");
+  setMtimeRecursive(cleanWithNmGit, tenDaysAgo);
+
+  const res = runLiveHousekeep({
+    stateRoot,
+    nowMs,
+    readProcesses: () => [],
+    readProcessCwds: () => [],
+  });
+  assert.equal(res.errors.length, 0);
+  assert.equal(fs.existsSync(deepFreshDir), true, "dir with fresh file at depth 6 must stay");
+  assert.equal(fs.existsSync(deepDirtyOuter), true, "dir with dirty git repo at depth 5 inside clean outer repo must stay");
+  assert.equal(fs.existsSync(cleanWithNmGit), false, "clean >7d repo removes regenerable node_modules without descending into node_modules for git status");
+});
+
+test("R2-4: leftover .trash.noindex/<old-run> dirs from crashed runs are swept at startup under housekeep.lock", t => {
+  const tmp = makeTempDir(t);
+  const stateRoot = path.join(tmp, ".mono-agent-workflow");
+  const nowMs = Date.now();
+
+  const leftoverRun1 = path.join(stateRoot, ".trash.noindex", "99999-abcdef123456", "1-crashed-copy");
+  const leftoverRun2 = path.join(stateRoot, ".trash.noindex", "88888-fedcba654321", "1-other-copy");
+  writeFile(path.join(leftoverRun1, "big.bin"), "leftover1");
+  writeFile(path.join(leftoverRun2, "big.bin"), "leftover2");
+
+  // Dry-run must NOT touch leftover trash.
+  const dry = housekeep({ stateRoot, dryRun: true, nowMs, readProcesses: () => [], readProcessCwds: () => [] });
+  assert.equal(dry.sweptTrashEntries, 0);
+  assert.equal(fs.existsSync(leftoverRun1), true, "dry-run leaves .trash.noindex untouched");
+
+  // Live run (even with zero new candidates) sweeps all leftover run dirs under the lock.
+  const live = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [], readProcessCwds: () => [] });
+  assert.equal(live.errors.length, 0);
+  assert.equal(live.sweptTrashEntries, 2);
+  assert.equal(fs.existsSync(path.join(stateRoot, ".trash.noindex")), false, "leftover .trash.noindex fully removed");
+});
+
+test("R2-5: housekeep.lock stores pid + process start time and reclaims on reused PID or lock older than 6h", t => {
+  const tmp = makeTempDir(t);
+  const stateRoot = path.join(tmp, ".mono-agent-workflow");
+  const orchRoot = path.join(stateRoot, "orchestrator", "demo");
+  fs.mkdirSync(orchRoot, { recursive: true });
+  const nowMs = Date.now();
+  const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
+  const tenMinAgo = nowMs - 10 * 60 * 1000;
+  const sevenHoursAgo = nowMs - 7 * 3600 * 1000;
+  const lockFile = path.join(stateRoot, "housekeep.lock");
+
+  const copy1 = path.join(stateRoot, "qa-copies", "ZENI-701-old");
+  makeCleanGitRepo(copy1, tenDaysAgo);
+
+  // 1. Live holder with MATCHING start time and age < 6h -> blocked!
+  writeFile(lockFile, JSON.stringify({
+    pid: 999111,
+    procStart: "Wed Dec 23 13:00:00 2026",
+    token: "active",
+    startedAt: new Date(tenMinAgo).toISOString(),
+    startedAtMs: tenMinAgo,
+  }));
+  const blocked = runLiveHousekeep({
+    stateRoot,
+    nowMs,
+    readProcesses: () => [{ pid: 999111, ppid: 1, group: 999111, state: "S", uid: 501, procStart: "Wed Dec 23 13:00:00 2026" }],
+    readProcessCwds: () => [],
+  });
+  assert.equal(blocked.skippedLocked, true);
+  assert.equal(fs.existsSync(copy1), true, "valid live lock blocks cleanup");
+
+  // 2. Same PID is live, but process start time DIFFERS (reused PID!) -> reclaimed!
+  const reclaimedReusedPid = runLiveHousekeep({
+    stateRoot,
+    nowMs,
+    readProcesses: () => [{ pid: 999111, ppid: 1, group: 999111, state: "S", uid: 501, procStart: "Wed Dec 23 14:10:00 2026" }],
+    readProcessCwds: () => [],
+  });
+  assert.equal(reclaimedReusedPid.skippedLocked, false);
+  assert.equal(fs.existsSync(copy1), false, "reused-PID lock reclaimed and cleanup succeeded");
+  assert.equal(fs.existsSync(lockFile), false, "lock released after run");
+
+  // 3. Same PID is live with MATCHING start time, but lock is > 6h old -> reclaimed!
+  const copy2 = path.join(stateRoot, "qa-copies", "ZENI-702-old");
+  makeCleanGitRepo(copy2, tenDaysAgo);
+  writeFile(lockFile, JSON.stringify({
+    pid: 999112,
+    procStart: "Wed Dec 23 07:00:00 2026",
+    token: "stuck",
+    startedAt: new Date(sevenHoursAgo).toISOString(),
+    startedAtMs: sevenHoursAgo,
+  }), sevenHoursAgo);
+  const reclaimedOld = runLiveHousekeep({
+    stateRoot,
+    nowMs,
+    readProcesses: () => [{ pid: 999112, ppid: 1, group: 999112, state: "S", uid: 501, procStart: "Wed Dec 23 07:00:00 2026" }],
+    readProcessCwds: () => [],
+  });
+  assert.equal(reclaimedOld.skippedLocked, false);
+  assert.equal(fs.existsSync(copy2), false, ">6h lock reclaimed and cleanup succeeded");
+  assert.equal(DEFAULT_LOCK_MAX_AGE_MS, 6 * 60 * 60 * 1000);
+
+  // 4. Watcher trigger also reclaims reused-PID lock and >6h lock instead of staying stuck.
+  const t0 = nowMs - 25 * 3600 * 1000;
+  writeFile(lockFile, JSON.stringify({
+    pid: 999113,
+    procStart: "Tue Dec 22 10:00:00 2026",
+    token: "old",
+    startedAtMs: tenMinAgo,
+  }));
+  const spawned = [];
+  const watcherRes = maybeTriggerWatcherHousekeep({
+    root: orchRoot,
+    nowMs,
+    startedAtMs: t0,
+    getPower: () => [],
+    spawnBg: opts => { spawned.push(opts); return { spawned: true, pid: 555002 }; },
+    readProcesses: () => [{ pid: 999113, ppid: 1, group: 999113, state: "S", uid: 501, procStart: "Wed Dec 23 14:00:00 2026" }],
+  });
+  assert.equal(watcherRes.triggered, true, "watcher ignores lock with reused PID");
+  assert.equal(spawned.length, 1);
+});
+
+test("R2-6: background spawn attaches error handler for async EAGAIN and catches sync EMFILE without crashing caller", async t => {
+  const tmp = makeTempDir(t);
+  const stateRoot = path.join(tmp, ".mono-agent-workflow");
+  fs.mkdirSync(stateRoot, { recursive: true });
+  const logFile = path.join(stateRoot, "housekeep.log");
+
+  // 1. Async EventEmitter 'error' event (EAGAIN) on next tick -> handled, logged, no crash!
+  let fakeChild = null;
+  const asyncRes = spawnHousekeepBackground({
+    stateRoot,
+    reason: "retire",
+    retireAttempt: true,
+    issue: "MONO-9",
+    attempt: 1,
+    spawnFn: () => {
+      fakeChild = new EventEmitter();
+      fakeChild.pid = undefined;
+      fakeChild.unref = () => {};
+      process.nextTick(() => {
+        const err = new Error("spawn EAGAIN");
+        err.code = "EAGAIN";
+        fakeChild.emit("error", err);
+      });
+      return fakeChild;
+    },
+  });
+  assert.equal(asyncRes.spawned, true);
+  assert.ok(fakeChild.listenerCount("error") >= 1, "child must have an error listener attached");
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.match(fs.readFileSync(logFile, "utf8"), /housekeep\(retire\) spawn-error=EAGAIN/);
+
+  // 2. Synchronous throw (EMFILE) -> caught, logged, never throws!
+  const syncRes = spawnHousekeepBackground({
+    stateRoot,
+    reason: "watcher-daily",
+    spawnFn: () => {
+      const err = new Error("spawn EMFILE");
+      err.code = "EMFILE";
+      throw err;
+    },
+  });
+  assert.equal(syncRes.spawned, false);
+  assert.equal(syncRes.reason, "EMFILE");
+  assert.match(fs.readFileSync(logFile, "utf8"), /housekeep\(watcher-daily\) spawn-error=EMFILE/);
+});
+
+// ---- Round-1 blocker fixtures (B1 through B8b) ----
+
 test("B1 & B7: releases/ and control.json.pre-update-* are never deleted", t => {
   const tmp = makeTempDir(t);
   const stateRoot = path.join(tmp, ".mono-agent-workflow");
@@ -120,7 +502,6 @@ test("B1 & B7: releases/ and control.json.pre-update-* are never deleted", t => 
   const nowMs = Date.now();
   const veryOldMs = nowMs - 30 * 24 * 3600 * 1000;
 
-  // 5 old release commits (unpinned, >30 days old)
   const shas = ["1", "2", "3", "4", "5"].map(ch => ch.repeat(40));
   for (const sha of shas) {
     const dir = path.join(stateRoot, "releases", sha);
@@ -130,13 +511,12 @@ test("B1 & B7: releases/ and control.json.pre-update-* are never deleted", t => 
   }
   atomicJson(path.join(stateRoot, "releases", "current.json"), { commit: shas[4] });
 
-  // 8 old control.json.pre-update-* backups
   const versions = ["0.72.0", "0.73.0", "0.74.0", "0.75.0", "0.76.0", "0.77.0", "0.78.0", "0.79.0"];
   for (const ver of versions) {
     writeFile(path.join(monoRoot, `control.json.pre-update-${ver}`), `{"v":"${ver}"}\n`, veryOldMs);
   }
 
-  const res = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [] });
+  const res = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(res.errors.length, 0);
   assert.equal(res.byCategory["old-releases"], undefined);
   assert.equal(res.byCategory["control-pre-update"], undefined);
@@ -159,24 +539,20 @@ test("B2: codex-home copies are deleted only when older than 7 days by mtime of 
 
   atomicJson(path.join(monoRoot, "consumed", "MONO-50-a1", "retired.json"), { issue: "MONO-50", attempt: 1 });
 
-  // 1. Live review >1h without sessions.json (2h old) -> MUST STAY!
   const noSessionsReview = path.join(stateRoot, "evidence", "mono-agent-workflow", "review-sessions", "in-flight-no-json", "codex-home-code-review.noindex");
   writeFile(path.join(noSessionsReview, "sessions", "rollout.jsonl"), "live", twoHoursAgo);
   setMtimeRecursive(noSessionsReview, twoHoursAgo);
 
-  // 2. Review codex-home whose dir is 10d old, but a nested file was modified 1 day ago -> MUST STAY!
   const nestedFreshReview = path.join(stateRoot, "evidence", "mono-agent-workflow", "review-sessions", "nested-fresh", "codex-home-code-review.noindex");
   writeFile(path.join(nestedFreshReview, "config.toml"), "[mcp]\n", tenDaysAgo);
   writeFile(path.join(nestedFreshReview, "sessions", "active-rollout.jsonl"), "recent", oneDayAgo);
   fs.utimesSync(nestedFreshReview, new Date(tenDaysAgo), new Date(tenDaysAgo));
 
-  // 3. QA codex-home whose dir is 10d old, but nested file is 1 day old -> MUST STAY!
   const qaNestedFresh = path.join(monoRoot, "qa", "MONO-50", "a".repeat(40), "run-fresh", "codex-home");
   writeFile(path.join(qaNestedFresh, "models_cache.json"), "old", tenDaysAgo);
   writeFile(path.join(qaNestedFresh, "sessions", "recent.jsonl"), "recent", oneDayAgo);
   fs.utimesSync(qaNestedFresh, new Date(tenDaysAgo), new Date(tenDaysAgo));
 
-  // 4. Truly stale (>7d dir AND all files) review codex-home and QA codex-home (including structural "home") -> REMOVED!
   const staleReview = path.join(stateRoot, "evidence", "mono-agent-workflow", "review-sessions", "old-scope", "codex-home-code-review.noindex");
   atomicJson(path.join(path.dirname(staleReview), "sessions.json"), { pinsFile: path.join(monoRoot, "dispatch", "MONO-50-a1", "pins.json"), roles: {} });
   writeFile(path.join(staleReview, "cache.bin"), "stale-review", tenDaysAgo);
@@ -192,7 +568,7 @@ test("B2: codex-home copies are deleted only when older than 7 days by mtime of 
   writeFile(path.join(path.dirname(staleEvStructural), "report.md"), "keep report\n", tenDaysAgo);
   setMtimeRecursive(staleEvStructural, tenDaysAgo);
 
-  const res = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [] });
+  const res = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(res.errors.length, 0);
   assert.equal(fs.existsSync(noSessionsReview), true, "2h codex-home without sessions.json must stay");
   assert.equal(fs.existsSync(nestedFreshReview), true, "codex-home with 1d nested file must stay");
@@ -216,9 +592,9 @@ test("B3: TOCTOU per-target re-check skips newly active/live targets and atomica
   atomicJson(path.join(monoRoot, "consumed", "MONO-202-a1", "retired.json"), { issue: "MONO-202", attempt: 1 });
   atomicJson(path.join(monoRoot, "consumed", "MONO-203-a1", "retired.json"), { issue: "MONO-203", attempt: 1 });
 
-  const copyWorkersRace = path.join(stateRoot, "qa-copies", "MONO-201-aaaa");
-  const copyPidRace = path.join(stateRoot, "qa-copies", "MONO-202-bbbb");
-  const copySafe = path.join(stateRoot, "qa-copies", "MONO-203-cccc");
+  const copyWorkersRace = path.join(stateRoot, "qa-copies", "MONO-201-a1-aaaa");
+  const copyPidRace = path.join(stateRoot, "qa-copies", "MONO-202-a1-bbbb");
+  const copySafe = path.join(stateRoot, "qa-copies", "MONO-203-a1-cccc");
   makeCleanGitRepo(copyWorkersRace, tenDaysAgo);
   makeCleanGitRepo(copyPidRace, tenDaysAgo);
   makeCleanGitRepo(copySafe, tenDaysAgo);
@@ -232,15 +608,14 @@ test("B3: TOCTOU per-target re-check skips newly active/live targets and atomica
     nowMs,
     readProcesses: () => liveRows,
     readArgv: () => liveArgv,
+    readProcessCwds: () => [],
     beforeDeleteTarget(item) {
       if (item.path === copyWorkersRace) {
-        // Worker starts for MONO-201 right between discovery and deletion!
         atomicJson(path.join(monoRoot, "workers.json"), {
           "MONO-201": { issue: "MONO-201", attempt: 2, stage: "mono-deliver", pid: 888001 },
         });
       }
       if (item.path === copyPidRace) {
-        // Live process starts touching MONO-202 right between discovery and deletion!
         liveRows = [{ pid: 888002, ppid: 1, group: 888002, state: "S", uid: 501 }];
         liveArgv = new Map([[888002, ["node", path.join(copyPidRace, "run.mjs")]]]);
       }
@@ -265,11 +640,13 @@ test("B3: TOCTOU per-target re-check skips newly active/live targets and atomica
   assert.equal(fs.existsSync(path.join(stateRoot, ".trash.noindex")), false, "empty .trash.noindex cleaned up after run");
 });
 
-test("B4: verify-wt removes only strict origin/main ancestors with clean --ignored (node_modules/build only) via git worktree remove and never prunes", t => {
+test("B4: verify-wt removes only >7d strict origin/main ancestors with clean --ignored (node_modules/build only) via git worktree remove and never prunes", t => {
   const tmp = makeTempDir(t);
   const stateRoot = path.join(tmp, ".mono-agent-workflow");
   const repo = path.join(tmp, "repo");
   const wtRoot = path.join(stateRoot, "verify-wt");
+  const nowMs = Date.now();
+  const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(wtRoot, { recursive: true });
 
@@ -280,21 +657,18 @@ test("B4: verify-wt removes only strict origin/main ancestors with clean --ignor
   gitRun(repo, ["commit", "-m", "initial"]);
   const baseSha = gitRun(repo, ["rev-parse", "HEAD"]);
 
-  // Unmerged commit representing PR #774 pre-squash
   gitRun(repo, ["checkout", "-b", "feat-774"]);
   writeFile(path.join(repo, "f774.txt"), "feature\n");
   gitRun(repo, ["add", "f774.txt"]);
   gitRun(repo, ["commit", "-m", "feat 774"]);
   const pr774Sha = gitRun(repo, ["rev-parse", "HEAD"]);
 
-  // Squash-merge (#774) onto main and update origin/main
   gitRun(repo, ["checkout", "main"]);
   writeFile(path.join(repo, "f774.txt"), "feature squashed\n");
   gitRun(repo, ["add", "f774.txt"]);
   gitRun(repo, ["commit", "-m", "Fix disk growth (#774)"]);
   gitRun(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
-  // Worktrees:
   const wtMergedWithBuild = path.join(wtRoot, "main758");
   const wtSquashNotAncestor = path.join(wtRoot, "pr774");
   const wtIgnoredEnv = path.join(wtRoot, "main-with-env");
@@ -306,15 +680,14 @@ test("B4: verify-wt removes only strict origin/main ancestors with clean --ignor
   gitRun(repo, ["worktree", "add", "--detach", wtDirty, baseSha]);
   gitRun(repo, ["worktree", "add", "--detach", wtLive, baseSha]);
 
-  // Ignored node_modules + .next are allowed in wtMergedWithBuild
   writeFile(path.join(wtMergedWithBuild, "node_modules", "pkg", "index.js"), "ok");
   writeFile(path.join(wtMergedWithBuild, ".next", "cache.bin"), "ok");
-  // Ignored .env must NOT be deleted!
   writeFile(path.join(wtIgnoredEnv, ".env"), "LOCAL_VAR=1\n");
-  // Untracked file must NOT be deleted!
   writeFile(path.join(wtDirty, "scratch.txt"), "keep me\n");
+  for (const wt of [wtMergedWithBuild, wtSquashNotAncestor, wtIgnoredEnv, wtDirty, wtLive]) {
+    setMtimeRecursive(wt, tenDaysAgo);
+  }
 
-  // Plant a foreign missing worktree admin dir in shared repo to prove `git worktree prune` is NEVER called!
   const foreignWt = path.join(tmp, "foreign-wt");
   gitRun(repo, ["worktree", "add", "--detach", foreignWt, baseSha]);
   fs.rmSync(foreignWt, { recursive: true, force: true });
@@ -323,12 +696,14 @@ test("B4: verify-wt removes only strict origin/main ancestors with clean --ignor
 
   const res = runLiveHousekeep({
     stateRoot,
+    nowMs,
     readProcesses: () => [{ pid: 777777, ppid: 1, group: 777777, state: "S", uid: 501 }],
     readArgv: () => new Map([[777777, ["node", path.join(wtLive, "scripts/verify.mjs")]]]),
+    readProcessCwds: () => [],
   });
 
   assert.equal(res.errors.length, 0);
-  assert.equal(fs.existsSync(wtMergedWithBuild), false, "strict origin/main ancestor with only ignored node_modules/.next removed");
+  assert.equal(fs.existsSync(wtMergedWithBuild), false, "strict >7d origin/main ancestor with only ignored node_modules/.next removed");
   assert.equal(fs.existsSync(path.join(repo, ".git", "worktrees", "main758")), false, "git worktree remove cleaned its own admin dir");
   assert.equal(fs.existsSync(wtSquashNotAncestor), true, "non-ancestor pr774 kept even though (#774) appears in origin/main log");
   assert.equal(fs.existsSync(wtIgnoredEnv), true, "ancestor with ignored .env kept");
@@ -337,13 +712,12 @@ test("B4: verify-wt removes only strict origin/main ancestors with clean --ignor
   assert.equal(fs.existsSync(foreignAdmin), true, "foreign worktree admin entry untouched (git worktree prune was never run)");
 });
 
-test("B5: qa-copies and qa-work require retired/closed in registry/ledger OR >7d unreferenced, and skip dirty git repos", t => {
+test("B5: qa-copies and qa-work obey universal 7-day rule, workers.json protection, and skip dirty git repos", t => {
   const tmp = makeTempDir(t);
   const stateRoot = path.join(tmp, ".mono-agent-workflow");
   const monoRoot = path.join(stateRoot, "orchestrator", "mono-agent-workflow");
   const zeniRoot = path.join(stateRoot, "orchestrator", "zeni");
   const nowMs = Date.now();
-  const tenMinAgo = nowMs - 10 * 60 * 1000;
   const twoHoursAgo = nowMs - 2 * 3600 * 1000;
   const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
 
@@ -356,54 +730,34 @@ test("B5: qa-copies and qa-work require retired/closed in registry/ledger OR >7d
     '- 2026-12-23T01:00:00Z RETIRED {"issue":"MONO-301","attempt":1,"mode":"closeout"}\n',
   );
 
-  // 1. 2h old, NOT retired -> MUST STAY (never removed by a 1h rule!)
-  const recentUnretired = path.join(stateRoot, "qa-copies", "MONO-300-abc");
+  const recentUnretired = path.join(stateRoot, "qa-copies", "MONO-300-a1-abc");
   makeCleanGitRepo(recentUnretired, twoHoursAgo);
 
-  // 2. 10m old, explicitly RETIRED in ledger.md, clean git repo -> REMOVED!
-  const retiredInLedger = path.join(stateRoot, "qa-copies", "MONO-301-def");
-  makeCleanGitRepo(retiredInLedger, tenMinAgo);
+  const retiredInLedgerOld = path.join(stateRoot, "qa-copies", "MONO-301-a1-def");
+  makeCleanGitRepo(retiredInLedgerOld, tenDaysAgo);
 
-  // 3. Retired in consumed/, but has uncommitted tracked modification -> MUST STAY!
-  const retiredDirty = path.join(stateRoot, "qa-copies", "MONO-302-ghi");
+  const retiredDirty = path.join(stateRoot, "qa-copies", "MONO-302-a1-ghi");
   makeCleanGitRepo(retiredDirty, tenDaysAgo);
   writeFile(path.join(retiredDirty, "README.md"), "edited locally\n", tenDaysAgo);
 
-  // 4. 10 days old (>7d), unreferenced in workers.json, clean git repo -> REMOVED!
   const oldClean = path.join(zeniRoot, "qa-work", "scratch-old-clean");
   makeCleanGitRepo(oldClean, tenDaysAgo);
 
-  // 5. 10 days old (>7d), unreferenced in workers.json, git repo with untracked user file -> MUST STAY!
   const oldDirty = path.join(zeniRoot, "qa-work", "scratch-old-dirty");
   makeCleanGitRepo(oldDirty, tenDaysAgo);
   writeFile(path.join(oldDirty, "user-notes.txt"), "do not lose\n", tenDaysAgo);
 
-  // 6. 10 days old, but issue MONO-999 is still in workers.json -> MUST STAY!
-  const oldActive = path.join(stateRoot, "qa-copies", "MONO-999-old");
+  const oldActive = path.join(stateRoot, "qa-copies", "MONO-999-a1-old");
   makeCleanGitRepo(oldActive, tenDaysAgo);
 
-  // 7. 10-day-old non-git qa-work dir whose nested file was edited 2h ago -> MUST STAY!
-  const oldDirRecentFile = path.join(zeniRoot, "qa-work", "scratch-fresh-child");
-  writeFile(path.join(oldDirRecentFile, "notes.txt"), "edited today\n", twoHoursAgo);
-  fs.utimesSync(oldDirRecentFile, new Date(tenDaysAgo), new Date(tenDaysAgo));
-
-  // 8. 10-day-old wrapper dir containing a nested dirty git repo at depth 2 -> MUST STAY!
-  const nestedDirtyParent = path.join(zeniRoot, "qa-work", "nested-wrapper");
-  const nestedDirtyRepo = path.join(nestedDirtyParent, "sub", "app");
-  makeCleanGitRepo(nestedDirtyRepo, tenDaysAgo);
-  writeFile(path.join(nestedDirtyRepo, "README.md"), "dirty nested\n", tenDaysAgo);
-  setMtimeRecursive(nestedDirtyParent, tenDaysAgo);
-
-  const res = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [] });
+  const res = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(res.errors.length, 0);
   assert.equal(fs.existsSync(recentUnretired), true, "2h unretired copy kept");
-  assert.equal(fs.existsSync(retiredInLedger), false, "ledger-retired clean copy removed");
+  assert.equal(fs.existsSync(retiredInLedgerOld), false, "ledger-retired >7d clean copy removed");
   assert.equal(fs.existsSync(retiredDirty), true, "retired copy with uncommitted changes kept");
   assert.equal(fs.existsSync(oldClean), false, ">7d unreferenced clean copy removed");
   assert.equal(fs.existsSync(oldDirty), true, ">7d copy with untracked user file kept");
   assert.equal(fs.existsSync(oldActive), true, ">7d copy referenced in workers.json kept");
-  assert.equal(fs.existsSync(oldDirRecentFile), true, "dir with recently edited child file kept");
-  assert.equal(fs.existsSync(nestedDirtyParent), true, "wrapper dir containing nested dirty git repo kept");
 });
 
 test("B6: parent swapped for a symlink between discovery and delete cannot escape ~/.mono-agent-workflow", t => {
@@ -421,7 +775,6 @@ test("B6: parent swapped for a symlink between discovery and delete cannot escap
   const targetCopy = path.join(qaCopies, "ZENI-500-aaa");
   makeCleanGitRepo(targetCopy, tenDaysAgo);
 
-  // Also test monotest/codex-home parent swap right before unlinking auth.json symlink
   const realCodexTarget = path.join(tmp, "real-codex-target.json");
   writeFile(realCodexTarget, "REAL");
   const monoCodexHome = path.join(stateRoot, "monotest", "codex-home");
@@ -433,14 +786,13 @@ test("B6: parent swapped for a symlink between discovery and delete cannot escap
     stateRoot,
     nowMs,
     readProcesses: () => [],
+    readProcessCwds: () => [],
     beforeDeleteTarget(item) {
       if (item.path === targetCopy) {
-        // Swap parent qa-copies/ for a symlink pointing outside stateRoot!
         fs.rmSync(qaCopies, { recursive: true, force: true });
         fs.symlinkSync(outsideVictim, qaCopies);
       }
       if (item.path === monoAuthLink) {
-        // Swap parent monotest/codex-home/ for a symlink pointing to outsideCodex!
         fs.rmSync(monoCodexHome, { recursive: true, force: true });
         fs.symlinkSync(outsideCodex, monoCodexHome);
       }
@@ -453,40 +805,7 @@ test("B6: parent swapped for a symlink between discovery and delete cannot escap
   assert.equal(fs.existsSync(realCodexTarget), true, "real target untouched");
 });
 
-test("B8a: single-run non-blocking housekeep.lock exits immediately when held by live PID and reclaims stale dead-PID lock", t => {
-  const tmp = makeTempDir(t);
-  const stateRoot = path.join(tmp, ".mono-agent-workflow");
-  const nowMs = Date.now();
-  const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
-
-  const staleCopy = path.join(stateRoot, "qa-copies", "ZENI-700-old");
-  makeCleanGitRepo(staleCopy, tenDaysAgo);
-
-  // 1. Live holder -> exit immediately, remove NOTHING
-  const lockFile = path.join(stateRoot, "housekeep.lock");
-  writeFile(lockFile, JSON.stringify({ pid: 999111, token: "other", startedAt: new Date(nowMs).toISOString() }));
-  const blocked = runLiveHousekeep({
-    stateRoot,
-    nowMs,
-    readProcesses: () => [{ pid: 999111, ppid: 1, group: 999111, state: "S", uid: 501 }],
-  });
-  assert.equal(blocked.skippedLocked, true);
-  assert.equal(blocked.lockHolderPid, 999111);
-  assert.equal(fs.existsSync(staleCopy), true, "locked run must not delete anything");
-  assert.equal(fs.existsSync(lockFile), true, "live holder lock untouched");
-
-  // 2. Dead holder -> stale lock reclaimed and run succeeds
-  const unblocked = runLiveHousekeep({
-    stateRoot,
-    nowMs,
-    readProcesses: () => [],
-  });
-  assert.equal(unblocked.skippedLocked, false);
-  assert.equal(fs.existsSync(staleCopy), false, "stale lock reclaimed and target cleaned");
-  assert.equal(fs.existsSync(lockFile), false, "lock released after completion");
-});
-
-test("B8b: retire.mjs triggers cheap attempt-only cleanup (no full tree walk) and logs to housekeep.log", async t => {
+test("B8b: retire.mjs triggers cheap attempt-only cleanup (exact issue+attempt, >7d, no full tree walk) and logs to housekeep.log", async t => {
   const tmp = makeTempDir(t);
   const stateRoot = path.join(tmp, ".mono-agent-workflow");
   const orchRoot = path.join(stateRoot, "orchestrator", "demo");
@@ -522,14 +841,20 @@ test("B8b: retire.mjs triggers cheap attempt-only cleanup (no full tree walk) an
   atomicJson(path.join(orchRoot, "attempts.json"), { "MONO-777": 1, "MONO-888": 1 });
   writeFile(path.join(orchRoot, "ledger.md"), "");
 
-  // Target attempt copy (should be cleaned by retire's cheap pass)
-  const copy777 = path.join(stateRoot, "qa-copies", "MONO-777-deadbeef");
-  makeCleanGitRepo(copy777);
+  // Target retired attempt >7d copy (should be cleaned by retire's cheap pass)
+  const copy777a1Old = path.join(stateRoot, "qa-copies", "MONO-777-a1-deadbeef");
+  makeCleanGitRepo(copy777a1Old, tenDaysAgo);
+  // Target retired attempt fresh copy (<7d, must stay under universal 7-day rule!)
+  const copy777a1Fresh = path.join(stateRoot, "qa-copies", "MONO-777-a1-fresh");
+  makeCleanGitRepo(copy777a1Fresh);
+  // Another attempt a2 (>7d, must stay because only a1 is retired!)
+  const copy777a2Old = path.join(stateRoot, "qa-copies", "MONO-777-a2-deadbeef");
+  makeCleanGitRepo(copy777a2Old, tenDaysAgo);
   // Active issue copy (must stay)
-  const copy888 = path.join(stateRoot, "qa-copies", "MONO-888-cafebabe");
-  makeCleanGitRepo(copy888);
-  // Unrelated 10d-old copy and empty probe dir (must NOT be touched by retire's cheap attempt-only pass!)
-  const unrelatedOld = path.join(stateRoot, "qa-copies", "ZENI-100-unrelated");
+  const copy888 = path.join(stateRoot, "qa-copies", "MONO-888-a1-cafebabe");
+  makeCleanGitRepo(copy888, tenDaysAgo);
+  // Unrelated 10d-old copy and empty probe dir (must NOT be touched by retire's cheap pass!)
+  const unrelatedOld = path.join(stateRoot, "qa-copies", "ZENI-100-a1-unrelated");
   makeCleanGitRepo(unrelatedOld, tenDaysAgo);
   const unrelatedProbe = path.join(stateRoot, "workbench-probes", "empty-probe-01");
   fs.mkdirSync(path.join(unrelatedProbe, "hooks"), { recursive: true });
@@ -546,12 +871,14 @@ test("B8b: retire.mjs triggers cheap attempt-only cleanup (no full tree walk) an
   const logFile = path.join(stateRoot, "housekeep.log");
   const deadline = Date.now() + 8_000;
   while (Date.now() < deadline) {
-    if (fs.existsSync(logFile) && fs.readFileSync(logFile, "utf8").includes("housekeep(retire)") && !fs.existsSync(copy777)) {
+    if (fs.existsSync(logFile) && fs.readFileSync(logFile, "utf8").includes("housekeep(retire)") && !fs.existsSync(copy777a1Old)) {
       break;
     }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  assert.equal(fs.existsSync(copy777), false, "retired MONO-777 QA copy cleaned in background");
+  assert.equal(fs.existsSync(copy777a1Old), false, "retired MONO-777 a1 >7d QA copy cleaned in background");
+  assert.equal(fs.existsSync(copy777a1Fresh), true, "fresh <7d copy kept by universal 7-day rule");
+  assert.equal(fs.existsSync(copy777a2Old), true, "a2 copy untouched when a1 is retired");
   assert.equal(fs.existsSync(copy888), true, "active MONO-888 QA copy untouched");
   assert.equal(fs.existsSync(unrelatedOld), true, "retire pass does not sweep unrelated issues");
   assert.equal(fs.existsSync(unrelatedProbe), true, "retire pass does not run full probe walk");
@@ -568,7 +895,6 @@ test("dry-run measures regenerable totals and kept media separately without muta
   const nowMs = Date.now();
   const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
 
-  // Protected dirs
   writeFile(path.join(stateRoot, "private", "owner.json"), "owner-data", tenDaysAgo);
   writeFile(path.join(stateRoot, "models", "model.bin"), "weights", tenDaysAgo);
   writeFile(path.join(stateRoot, "research", "report.md"), "# Report\n", tenDaysAgo);
@@ -581,7 +907,6 @@ test("dry-run measures regenerable totals and kept media separately without muta
   });
   atomicJson(path.join(monoRoot, "consumed", "MONO-50-a1", "retired.json"), { issue: "MONO-50", attempt: 1 });
 
-  // QA dir with small evidence, kept media, node_modules, clean qcopy, and stale codex-home
   const qaHead = path.join(monoRoot, "qa", "MONO-50", "b".repeat(40));
   writeFile(path.join(qaHead, "task-report.json"), "{\"verdict\":\"passed\"}", tenDaysAgo);
   writeFile(path.join(qaHead, "report.md"), "# Passed\n", tenDaysAgo);
@@ -593,10 +918,8 @@ test("dry-run measures regenerable totals and kept media separately without muta
   makeCleanGitRepo(qcopy, tenDaysAgo);
   const staleCodex = path.join(qaHead, "scenarios", "run-1", "codex-home");
   writeFile(path.join(staleCodex, "models_cache.json"), "C".repeat(6000), tenDaysAgo);
-  setMtimeRecursive(staleCodex, tenDaysAgo);
   setMtimeRecursive(path.join(monoRoot, "qa", "MONO-50"), tenDaysAgo);
 
-  // whispr/hostcheck duplicates (>7d) vs active W-267 and archive logs
   const whHc = path.join(whisprRoot, "hostcheck");
   writeFile(path.join(whHc, "WINDOW-PROTOCOL.md"), "# Protocol", tenDaysAgo);
   writeFile(path.join(whHc, "archive-w265-run1", "result.json"), "{}", tenDaysAgo);
@@ -608,12 +931,10 @@ test("dry-run measures regenerable totals and kept media separately without muta
   const hcActive = path.join(whHc, "hc-w267-live");
   makeCleanGitRepo(hcActive, tenDaysAgo);
 
-  // zeni/builds .app (>7d)
   const oldApp = path.join(zeniRoot, "builds", "Zeni-241-accept.app");
   writeFile(path.join(oldApp, "Contents", "bin"), "A".repeat(3000), tenDaysAgo);
   setMtimeRecursive(oldApp, tenDaysAgo);
 
-  // empty probe dir vs active probe
   const emptyProbe = path.join(stateRoot, "workbench-probes", "deadbeef01");
   fs.mkdirSync(path.join(emptyProbe, "hooks", "sub1"), { recursive: true });
   setMtimeRecursive(emptyProbe, tenDaysAgo);
@@ -622,7 +943,7 @@ test("dry-run measures regenerable totals and kept media separately without muta
 
   fs.rmSync(path.join(stateRoot, NOINDEX_MARKER), { force: true });
 
-  const dry = housekeep({ stateRoot, dryRun: true, nowMs, readProcesses: () => [] });
+  const dry = housekeep({ stateRoot, dryRun: true, nowMs, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(dry.spotlightMarker.action, "would-create");
   assert.equal(fs.existsSync(path.join(stateRoot, NOINDEX_MARKER)), false);
   assert.equal(dry.media.files, 3);
@@ -632,7 +953,7 @@ test("dry-run measures regenerable totals and kept media separately without muta
   assert.equal(dry.media.byKind.screenshot.files, 1);
   assert.match(formatHousekeepReport(dry), /Kept media \(not deleted\): 3 files/);
 
-  const live = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [] });
+  const live = runLiveHousekeep({ stateRoot, nowMs, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(live.errors.length, 0);
   assert.equal(fs.existsSync(path.join(stateRoot, NOINDEX_MARKER)), true);
   assert.equal(fs.existsSync(path.join(qaHead, "node_modules")), false);
@@ -643,7 +964,6 @@ test("dry-run measures regenerable totals and kept media separately without muta
   assert.equal(fs.existsSync(oldApp), false);
   assert.equal(fs.existsSync(emptyProbe), false);
 
-  // Kept evidence, media, active items, protected dirs
   for (const kept of [
     path.join(qaHead, "task-report.json"),
     path.join(qaHead, "report.md"),
@@ -689,22 +1009,21 @@ test("secrets hygiene: unlinks only monotest auth.json symlink (never target) an
   writeFile(evSecret, fakePem);
   writeFile(privateFile, fakeGhToken);
 
-  const dry = housekeep({ stateRoot, dryRun: true, readProcesses: () => [] });
+  const dry = housekeep({ stateRoot, dryRun: true, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(dry.byCategory["secret-symlink"]?.entries, 1);
   assert.deepEqual(dry.secretPlainFiles, [evSecret, logSecret, confSecret].sort());
   assert.ok(!formatHousekeepReport(dry).includes(fakeGhToken));
   assert.ok(!formatHousekeepReport(dry).includes("MIIFAKEBODY"));
   assert.ok(!JSON.stringify(dry).includes(fakeGhToken));
 
-  const live = runLiveHousekeep({ stateRoot, readProcesses: () => [] });
+  const live = runLiveHousekeep({ stateRoot, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(live.byCategory["secret-symlink"]?.entries, 1);
   assert.equal(fs.lstatSync(monoAuthLink, { throwIfNoEntry: false }), undefined, "symlink removed");
   assert.equal(fs.existsSync(realAuth), true, "symlink target untouched");
   assert.equal(JSON.parse(fs.readFileSync(realAuth, "utf8")).sentinel, "DO-NOT-DELETE-TARGET");
 
-  // Regular file auth.json is never deleted.
   writeFile(monoAuthLink, JSON.stringify({ regular: true }));
-  const second = runLiveHousekeep({ stateRoot, readProcesses: () => [] });
+  const second = runLiveHousekeep({ stateRoot, readProcesses: () => [], readProcessCwds: () => [] });
   assert.equal(second.byCategory["secret-symlink"], undefined);
   assert.equal(fs.lstatSync(monoAuthLink).isFile(), true);
 });
@@ -750,35 +1069,37 @@ test("watcher daily housekeep counts awake time excluding Mac sleep, skips when 
     return { spawned: true, pid: 555001, logFile: path.join(stateRoot, "housekeep.log") };
   };
 
-  // Seed anchor; 14h awake at 24h wall -> does NOT trigger
   maybeTriggerWatcherHousekeep({ root: orchRoot, nowMs: t0 + hour, startedAtMs: t0, getPower: () => events, spawnBg: fakeSpawn, readProcesses: () => [] });
   const r1 = maybeTriggerWatcherHousekeep({ root: orchRoot, nowMs: t0 + 24 * hour, startedAtMs: t0, getPower: () => events, spawnBg: fakeSpawn, readProcesses: () => [] });
   assert.equal(r1.triggered, false);
   assert.equal(r1.reason, "awake-window");
 
-  // Lock held at 34h wall (24h awake) -> skips
   const lockFile = path.join(stateRoot, "housekeep.lock");
-  writeFile(lockFile, JSON.stringify({ pid: 555999, token: "t" }));
+  const lockStamp = t0 + 34 * hour - 5 * 60 * 1000;
+  writeFile(lockFile, JSON.stringify({
+    pid: 555999,
+    procStart: "Mon Dec 21 09:55:00 2026",
+    token: "t",
+    startedAtMs: lockStamp,
+  }));
   const rLocked = maybeTriggerWatcherHousekeep({
     root: orchRoot,
     nowMs: t0 + 34 * hour,
     startedAtMs: t0,
     getPower: () => events,
     spawnBg: fakeSpawn,
-    readProcesses: () => [{ pid: 555999, ppid: 1, group: 555999, state: "S", uid: 501 }],
+    readProcesses: () => [{ pid: 555999, ppid: 1, group: 555999, state: "S", uid: 501, procStart: "Mon Dec 21 09:55:00 2026" }],
   });
   assert.equal(rLocked.triggered, false);
   assert.equal(rLocked.reason, "locked");
   fs.unlinkSync(lockFile);
 
-  // Unlocked at 34h wall (24h awake) -> triggers full daily pass once
   const r2 = maybeTriggerWatcherHousekeep({ root: orchRoot, nowMs: t0 + 34 * hour, startedAtMs: t0, getPower: () => events, spawnBg: fakeSpawn, readProcesses: () => [] });
   assert.equal(r2.triggered, true);
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].retireAttempt, false);
   assert.equal(spawned[0].reason, "watcher-daily");
 
-  // 1h later -> does NOT re-trigger
   const r3 = maybeTriggerWatcherHousekeep({ root: orchRoot, nowMs: t0 + 35 * hour, startedAtMs: t0, getPower: () => events, spawnBg: fakeSpawn, readProcesses: () => [] });
   assert.equal(r3.triggered, false);
   assert.equal(spawned.length, 1);
@@ -788,7 +1109,7 @@ test("CLI --dry-run --json exits 0 with structured totals and enforces 7-day thr
   const tmp = makeTempDir(t);
   const stateRoot = path.join(tmp, ".mono-agent-workflow");
   const tenDaysAgo = Date.now() - SEVEN_DAYS_MS - 3 * 24 * 3600 * 1000;
-  const copyDir = path.join(stateRoot, "qa-copies", "MONO-12-abc");
+  const copyDir = path.join(stateRoot, "qa-copies", "MONO-12-a1-abc");
   makeCleanGitRepo(copyDir, tenDaysAgo);
   writeFile(path.join(copyDir, "node_modules", "a.js"), "hello", tenDaysAgo);
   setMtimeRecursive(copyDir, tenDaysAgo);
