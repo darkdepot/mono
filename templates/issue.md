@@ -1,8 +1,6 @@
-# Issue Template
+# Шаблон задачи
 
-Use the configured Linear language (Russian by default) for the Issue description.
-
-Required sections (the three behavior sections only for bug or performance work):
+Язык из конфига Linear (по умолчанию русский). Три раздела про поведение пиши только для багов и задач производительности.
 
 ```markdown
 # Коротко
@@ -42,47 +40,23 @@ Required sections (the three behavior sections only for bug or performance work)
 # Ревью-гейт
 ```
 
-Rules:
+Правила:
 
-- Issue is a one-PR execution contract.
-- `Коротко` comes first: two or three sentences on what changes and why, in words, without requirement codes, paths or links. In English Issues the section is `# Summary`.
-- Include `Прочитать сначала` references for Project, PRD, Tech Spec when it exists, and relevant repo docs; for a package-record package also Research and the package record (a link to its comment). A legacy package keeps its approved set and previous tracing. Use the entity formats in [references/linear-links.md](../references/linear-links.md).
-- Add PRD and Tech Spec as Linear resources/links when the connector supports it.
-- Write document links with their exact titles, per `references/linear-links.md`.
-- Include an implementation-critical context snapshot.
-- For UI work, Read first includes a design line: exact mono-design record id,
-  canvas HTTPS link, tool (paper|wonder|figma) and images hash, or no mockup; plus owner-taste, product-memory and
-  immutable PNG-version paths under `~/.mono-agent-workflow/design/`. Copy
-  applicable owner/product taste rules as text into `Снимок контекста` (including
-  reason, correct/incorrect examples, source and weight), even without mockups or
-  a Project. A rule whose source is harsh is copied as a business paraphrase with
-  the same meaning, examples and weight (`references/owner-dialog.md`); memory files
-  stay unchanged. Explicitly say when no rules exist; unavailable existing rules block
-  preparation. Dispatch delivers approved PNGs in the task snapshot, outside the
-  worktree, without a commit; a worker reads those copies and the textual rules.
-- Do not copy PRD or Tech Spec wholesale into the Issue. Pull only the context needed for one PR.
-- Map the Issue scope to PRD requirement IDs, the `AE` examples of those requirements, and package-record or Tech Spec `U` units when available.
-- `Готовность агента` must say `AFK` or `HITL`. Bare tokens come first so `mono:review` can parse them; each must carry a Russian gloss: `AFK (агент справится без тебя)` or `HITL (нужно твоё участие: <что именно>)`. Use `AFK` only when a zero-context implementation agent can execute without new human judgment. Use `HITL` when product, design, external access, manual QA, or risk acceptance is still required, and name the exact dependency.
-- `Зависимости` should identify the parent/source package, the slicing reason, `Blocked by`, whether the Issue can start immediately, and (for every new package Issue except `доводка`) the forecast line `Размер: M, около 350 строк, тесты около 40%` (tests included; lockfiles, snapshots, generated and binary files excluded) plus `Неделимая: <почему>` when an indivisible goal exceeds 1000 lines. Polish (`доводка`), issue-only, and legacy package Issues do not require `Размер:`.
-- `Связи` in an issue-only Issue must carry the theme-project line, in one of exactly two forms: `Тематический проект: <точное имя проекта в Linear>` when the work continues the theme of a project — an already completed project counts — or `Тематический проект: нет — <почему>` when it continues none. The name is everything after the first `: ` to the end of the line. The line is plain text: no chip, no link, and no Project relation, so the issue-only lane's own rules are unchanged by it. `Тематический проект:` is a machine, language-independent token like `Project update:` — it is written exactly this way whatever the configured language is, while the value after it is written in the Linear language. Exactly one such line belongs in the section: a second one makes the field malformed, and closeout refuses to guess between them.
-- `Ключевые контракты` should name stable behavior, types, config shapes, endpoints, invariants, or domain contracts that matter for implementation. Do not use it as a brittle file-by-file edit script.
-- `Текущее поведение`, `Желаемое поведение`, and `Шаги воспроизведения` are required for bug or performance Issues. Other Issues omit these sections instead of marking them `Не относится`. If reproduction is not possible yet, say that explicitly and describe the smallest useful feedback loop to build.
-- Include concrete validation and acceptance criteria starting `Готово, когда:`. `Что не входит` is required in every Issue and is never empty.
-- In English Issues the section is `# Acceptance criteria` and the list starts with `Done when:`.
-- Acceptance criteria should be checkable by another implementation agent without reading the whole discovery conversation.
-- Do not attach PRD or Tech Spec docs to the Issue.
-- Include validation commands or exact manual checks.
-- Include risk classification, whether `mono:review` was required/advisory/skipped, verdict, review evidence or comment link, finding disposition, owner workflow, and next step.
-- For an issue-only Issue, `Ревью-гейт` contains exactly one risk-class word; put negations, history and comparisons with other classes in other sections.
-- Only Handoff slices work, by independent verifiable goal (never by layer, no Issue count cap), with one recorded reason per Issue (`цель`, `shared-base`, `probe`, or `доводка` for the last polish Issue of a mockup package on the polish rules; legacy records with `одна` and `too-big` stay valid); ceiling about 1000 counted lines including tests (T-shirt sizes `XS` ≤ 50, `S` ≤ 200, `M` ≤ 500, `L` ≤ 800, `XL` ≤ 1000). `Зависимости` names that reason and size; Issues touching the same surfaces are chained.
-- Keep the Issue durable: avoid line numbers, stale-prone edit choreography, and instructions that assume today's internal file layout will survive. File paths belong in read-first context when they are stable surfaces, and in `Где менять` marked «на момент нарезки <дата>».
-- Without a Tech Spec, an Issue integrating an external service carries live response samples in `Ключевые контракты`, or it is blocked by its probe Issue.
+- Контракт на один PR: не копируй целиком и не прикладывай вложением PRD или Tech Spec, вытяни только контекст этого PR.
+- `Коротко` (EN: `# Summary`) первым: 2–3 предложения словами без кодов, путей и ссылок.
+- `Прочитать сначала`: проект, PRD, Tech Spec (если есть), доки репо, а для пакета с записью ещё Research и комментарий записи пакета. Ссылки и точные названия по [references/linear-links.md](../references/linear-links.md); добавляй PRD/Spec ресурсами Linear при поддержке коннектора.
+- **UI**: в `Прочитать сначала` добавь дизайн-строку (id записи `mono-design`, HTTPS-ссылку холста, инструмент `paper|wonder|figma`, хэш `images`, либо отсутствие макета) и пути под `~/.mono-agent-workflow/design/` (правила вкуса, память продукта, архив PNG). Применимые правила вкуса перенеси текстом в `Снимок контекста` (причина, верно/неверно, источник, вес; резкое перескажи по-деловому по `references/owner-dialog.md`, файлы памяти не меняй); отсутствие правил укажи явно, недоступные правила блокируют подготовку. Диспатч передаёт PNG в снимке вне worktree.
+- `Покрытие PRD/Spec`: коды требований `R`, примеров `AE` и единиц `U`.
+- `Готовность агента`: голый токен первым + русская расшифровка: `AFK (агент справится без тебя)` (если агент без чата сделает сам) или `HITL (нужно твоё участие: <что именно>)`.
+- `Зависимости`: пакет, причина нарезки (`цель`, `shared-base`, `probe`, `доводка`; старые `одна`, `too-big` действительны), `Blocked by`, можно ли стартовать сразу и (для новых задач пакета, кроме `доводка`) прогноз `Размер: M, около 350 строк, тесты около 40%` (с тестами; без lock-файлов, снапшотов, генерации, бинарников; `XS`<=50, `S`<=200, `M`<=500, `L`<=800, `XL`<=1000) плюс `Неделимая: <почему>` свыше 1000 строк. Нарезает только Handoff по независимой цели (не по слоям); задачи по общим поверхностям связываются цепочкой. Для `доводка`, `issue-only` и старых пакетов `Размер:` не нужен.
+- `Ключевые контракты`: устойчивые контракты, типы, эндпоинты и инварианты (не пофайловый скрипт правок); без Tech Spec внешняя интеграция несёт живые примеры ответов или блокируется `probe`.
+- `Текущее поведение`, `Желаемое поведение`, `Шаги воспроизведения`: только для багов и производительности, в остальных задачах опусти (не `Не относится`). Нет воспроизведения: скажи прямо и опиши минимальную петлю проверки.
+- `Где менять`: с пометкой «на момент нарезки <дата>», без номеров строк.
+- `Как проверить` и `Критерии приемки` (EN: `# Acceptance criteria`): команды или точные ручные проверки и критерии со строкой `Готово, когда:` (EN: `Done when:`), проверяемые без истории чата. `Что не входит` обязателен и не пуст.
+- `Связи` (`issue-only`): ровно одна строка простым текстом без чипа, ссылки и связи с Project: `Тематический проект: <точное имя проекта в Linear>` (включая завершённые) или `Тематический проект: нет — <почему>`. Токен `Тематический проект:` не переводится; дубль ломает разбор.
+- `Ревью-гейт`: класс риска, режим `mono:review`, вердикт, ссылка/доказательства, судьба находок, маршрут владельца и следующий шаг. В `issue-only` ровно одно слово класса риска; отрицания, историю и сравнения выноси в другие разделы.
 
-Optional pre-application section (issue-only; Project-first dispatch materializes
-it from the approved Tech Spec or package-record unit). Substitute raw content and its hash; the
-path item may be indented and followed by blank lines before a column-zero `text`
-fence. Blank lines after the marker and between items are allowed. Hash the raw
-UTF-8 lines, each ending in LF, without trimming or adding indentation.
+Необязательный раздел (`issue-only`; в проектном пути собирает диспатч). Допустимы отступ у пути и пустые строки до забора `text` в нулевой колонке; хэшируй сырые строки UTF-8 с завершающим LF:
 
 ````markdown
 # Предприменение
