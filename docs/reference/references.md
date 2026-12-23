@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежат <!-- count:references -->39<!-- /count --> файла с правилами для скиллов, требованиями к документам и пояснениями к решениям.
+summary: В папке references/ лежат <!-- count:references -->38<!-- /count --> файлов с правилами для скиллов, требованиями к документам и пояснениями к решениям.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -64,7 +64,6 @@ sources:
 | Файл | Назначение |
 | --- | --- |
 | [`execution-quality.md`](../../references/execution-quality.md) | Как доказать результат изменения |
-| [`ui-implementation.md`](../../references/ui-implementation.md) | Как сверять интерфейс с макетом |
 | [`readiness-gates.md`](../../references/readiness-gates.md) | Риски и условия перехода между этапами |
 | [`review-rubric.md`](../../references/review-rubric.md) | Оценка качества документов и задач |
 | [`review-admission.md`](../../references/review-admission.md) | Условия допуска к проверке кода |

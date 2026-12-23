@@ -1,46 +1,31 @@
-# Execution Quality Layer
+# Качество реализации и проверок
 
-Linear owns package/approvals/drift; GitHub branch/PR/review/CI/deploy/merge. PRD WHAT, Spec HOW, Issue one PR.
+## Покрытие PRD
 
-## PRD Coverage
+Цепочка `actor -> capability -> benefit` до Handoff без длинных историй; проверка описывает видимый результат, без команд и имён тестов.
 
-Cover actor -> capability -> benefit, sharpened before handoff; no default long user-story section. Proof intent is user-visible, without commands/test filenames.
+## Устойчивая формулировка задач
 
-## Durable Issue Writing
+Текущее и желаемое поведение, контракты, инварианты, стабильные имена и независимые критерии. Без номеров строк, хрупких пошаговых правок и копий документов; пути только для стабильного чтения и мест изменений с датой.
 
-Current/desired behavior, observable contracts/invariants, stable type/config/endpoint/domain names, independent acceptance. No line numbers, brittle edit scripts/choreography or full-doc copies; paths only for stable required reading and dated change surfaces.
+## Готовность для агента
 
-## Agent Readiness
+`AFK`: хватает данных для кода и проверки без новых решений; `HITL`: остались решения, дизайн, доступы, ручная проверка или риск. Нарезка по сквозной проверяемой цели с `Blocked by` или `None - can start immediately`.
 
-AFK = package supports execution/proof without new judgment; HITL = decisions/design/access/manual-QA/risk remain. Slice by verifiable goal (Handoff's named reasons); legacy slicing stays. Each completes a demoable/verifiable path across layers with `Blocked by` or `None - can start immediately`.
+## Доказательство правок и ускорений
 
-## Bug And Performance Proof
+До кода зафиксируй контракт обратной связи (воспроизведение, падающий тест, браузер/CLI/бенчмарк или причину недоступности). До `mono:ship` покажи исходный симптом или замер, доказательство исправления и пробелы регрессии; просто зелёные тесты симптом не заменяют.
 
-Before code, record a feedback-loop contract: repro, failing test/command, browser/CLI/curl/trace/fixture/benchmark loop, or reason unavailable. Before ship: symptom/baseline, fix/improvement proof, regression/test-seam gap, unrun manual/browser/prod/deploy/mobile. Passing tests never replace symptom proof.
+## Реализация сквозным срезом
 
-## Tracer-Bullet Implementation
+Одно доказательство поведения -> минимальная правка -> повтор; рефакторинг после зелёной проверки. Не пиши сначала все тесты, потом весь код.
 
-One behavior proof → smallest satisfying change → repeat; refactor after green. Never all tests then all code.
+## Архитектурная проверка
 
-## Architecture Lens
+Для `deep`/`risky`: отделяй интерфейс (инварианты, порядок, ошибки, конфиг) от адаптера; интерфейс служит поверхностью тестирования. Применяй тест удалением (удаление модуля перераспределяет реальную сложность, тонкие обёртки лишние). Реальный стык доказывают два адаптера.
 
-Deep/risky: module = interface/implementation; interface = caller invariants/order/errors/config; the interface is the test surface; seam = interface location; adapter = implementation. Apply the deletion test: removal should redistribute meaningful complexity; reject pass-through/shallow modules. One adapter is hypothetical, two evidence a real seam.
+## Доказательство реализации
 
-## Implementation Proof
+До правок выбери проверку для каждого критерия. Для прав, данных, денег, переходов состояний (включая ворота и доставку), внешних сервисов и релизов запиши таблицу значимых состояний в отчёт до правок, проверь каждое и намеренно сломай поведение, чтобы тест упал. Для остального нужен тест, падающий на старом коде, либо фиксация текущего поведения; для правок без смены поведения укажи «поведение не меняется» с причиной. Падение запуска/импорта и заглушки ничего не доказывают.
 
-Before edits, choose proof for every acceptance criterion. Permissions/access,
-user data, money, state transitions (including gates and pack delivery), external
-services and releases: write significant states as a table in the report's evidence
-layer before editing; test each state and break behavior on purpose to show each
-test turns red. Working evidence, not a separate step or gate.
-Other behavior: a test failing on old code or a characterization of existing behavior.
-Text without behavior: record the exception «поведение не меняется» and why.
-Startup/import failures and stub responses prove nothing about the target behavior.
-
-Each test names the defect it catches, uses a real consumer and an expectation
-independent of the tested code. A mismatch means fix code or stop, never fit the
-expectation to the implementation. Unrun/skipped tests do not count. A sentence
-in a skill file does not prove agent behavior; use behavioral scenarios.
-After an edit touches checked behavior, rerun its proof on the delivered state.
-Confirm only by exit 0 at recorded head/fingerprint after the last edit; failed-run
-subtests never confirm, narrow passes can. Screens without browser stay unverified.
+Тест называет дефект, использует реального потребителя и независимое ожидание (при расхождении чини код, не подгоняй тест; пропущенные тесты не считаются; строка в скилле не доказывает поведение). После правки перепрогони проверку на итоговом состоянии: подтверждает только код 0 на записанном `head` и отпечатке после последней правки (подтесты упавшего прогона не засчитываются). Экраны без браузера остаются непроверенными.

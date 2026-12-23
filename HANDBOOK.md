@@ -1026,8 +1026,8 @@ Linear estimates (`scripts/linear-estimates.mjs`) map T-shirt sizes by position 
 `mono:review issue` и `mono:implementation`, проверяет его `--verify-owner`: автор равен
 строке и заданному `ownerPrincipal`, прежнее одобрение без строки проходит только
 от заданного `ownerPrincipal`. Оркестратор утверждает только
-[мелкую починку](references/issue-only-lane.md#delegated-small-fix) по
-`orchestration.smallFixes.permission` или [выпуск по постоянному разрешению](references/issue-only-lane.md#delegated-release)
+[мелкую починку](references/issue-only-lane.md#делегированная-мелкая-починка) по
+`orchestration.smallFixes.permission` или [выпуск по постоянному разрешению](references/issue-only-lane.md#делегированный-выпуск)
 по `orchestration.releases.permission`. Мелкая починка восстанавливает утверждённый критерий
 без расширения объёма, новых доступов, необратимого действия или нового
 продуктового решения. Для отчёта тестировщика при запуске сверяются свежий
@@ -2039,7 +2039,7 @@ Migration is one machine-wide installation shared by all products. The product
 performing it installs a wave that ends with the approved migration release;
 the owner authorizes the migration in that release task. The first migration release `v0.23.0` contains the former installer for rollback. Do not install intervening pack changes
 between this migration and the project's final release.
-After migration, the pack's deploy live pass uses [plugin installation proof](references/landing.md#plugin-installation-proof) and any other machine state blocks closeout.
+After migration, the pack's deploy live pass uses [plugin installation proof](references/landing.md#доказательство-установки-плагина) and any other machine state blocks closeout.
 
 1. **Halt launches in every product.** Each product's own orchestrator pauses
    dispatch/resume and keeps it paused through migration and installation
@@ -2047,7 +2047,7 @@ After migration, the pack's deploy live pass uses [plugin installation proof](re
    configuration, control files or registry.
 2. **Check each product's conditions.** In the installing product, all attempts
    in the wave must be landed and stopped under
-   [wave installation](references/landing.md#install); retain their records until
+   [wave installation](references/landing.md#установка); retain their records until
    the wave is closed. Each **other** product's orchestrator confirms its current
    quiescence: `control.state` is `idle` and `workers.json` is empty. That
    orchestrator runs the existing read-only check and reports its result:
@@ -2452,7 +2452,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 
 `--write` creates a new product's file with only its name, Linear team and languages; `--check` no longer requires `artifactRoots` or `workflows.*`. A legacy file it migrates keeps what it carried. Configure narrow artifact roots, documentation and deploy targets when needed. Ship and review feedback are built into `mono:ship`: `workflows.ship` and `workflows.reviewFeedback` are deprecated, get a warning whatever they hold and are not read. The old `prerequisites.autoreviewHelper` field is no longer required and gets a deprecation warning. `workflows.implementation` remains valid for existing configs (with a warning) but is no longer read by mono:implementation; no external implementation engine or learnings helper is needed. Optional workflows may be `null`. Without a `deploy` block a green PR still merges after all pre-merge checks and closes «выкатили, не проверено»; an invalid block refuses; old `workflows.deploy` and `deployApproval` are accepted and ignored. Optional QA/authentication policy defines how live verification accesses the product; owner-session access requires permission. `--clean` removes legacy generated Mono and previous-brand workflow files while migrating project policy.
 
-Optional `models.roles` overrides model routes within the [role/transport matrix](references/model-policy.md#product-overrides).
+Optional `models.roles` overrides model routes within the [role/transport matrix](references/model-policy.md#переопределения-продукта).
 A role override names `engine` or `transport`, `model`, `effort` or `effortByRisk`
 and `provider{id,endpoint,credentialEnv}`; an engine change needs a compatible
 model, effort and provider. Efforts: Claude/Codex low|medium|high|xhigh|max;
@@ -2525,7 +2525,7 @@ config fields in the Project Config section above.
 ## Landing
 
 Handoff chains Issues that must edit the same file; independent work stays parallel.
-See [scheduling](references/landing.md#scheduling).
+See [scheduling](references/landing.md#порядок-слияния).
 
 Products can opt in to a landing policy for parallel task delivery. The rule and
 operator instructions live in [Landing](references/landing.md), with a complete
@@ -2544,14 +2544,14 @@ the records with `changelog-assemble.mjs`, then prepares the version section.
 A pack PR the orchestrator opens or edits outside Ship (a release, a control-plane
 change) takes the same title and language as a Ship PR: its author text goes
 through `scripts/prose-check.mjs --kind pr` once (advice only) and is published with `ship-pr.mjs body`, not edited by hand.
-See [assembly and recovery](references/landing.md#changelog-assembly) for the
+See [assembly and recovery](references/landing.md#сборка-changelog) for the
 command, preview and retry behavior. Mono also enables `landing.validation` with
 `check: "validate"` and `timeoutSec: 1800`: merge and check the exact merge commit.
 Ordinary merges and installation wait
 for a green main tip; a repair uses the named corrective exception, which also
 unblocks an open unvalidated run on that red tip so it closes once the corrective
 merge turns green. See
-[merge validation](references/landing.md#merge-validation) for commands, result
+[merge validation](references/landing.md#проверка-слияния) for commands, result
 codes and first-rollout qualification. Mono selects `landing.install: "wave-drain"`:
 Deploy records each registered task's merge in `pending-install.json`. The task
 is Done on merge and its worker is retired after that closeout; the records do
@@ -2559,16 +2559,16 @@ not block retirement. Each release installs by plugin update with cache and
 fresh-run checks ([Plugin Updates](references/install.md#plugin-updates)), and
 nothing closes these records. Collecting a wave (`landing-drain verify/close`,
 `pack-install --wave`) is optional and not used now. See
-[install and recovery](references/landing.md#install) and
+[install and recovery](references/landing.md#установка) and
 [one-time migration](#migrate-from-the-local-installer).
 
 ## Owner Rules
 
 The following 34 numbered entries are the sole owner-rule index, transferred from the former constitution. Each line states the obligation, its reason and the executable source; it is not a second full copy of the source text. Rule numbers preserve traceability. Link validation proves that a file and section are addressable; pack checks and same-PR handbook freshness preserve truth. Change rules through a Linear Issue and the orchestrator.
 
-- **K-01.** Write statuses, reports and briefs with the product or user outcome as their subject so the owner can understand them without knowing the workflow — [Product Language For The Owner](references/human-friendly-output.md#product-language-for-the-owner).
-- **K-02.** Put Issue keys, slice codes, SHAs, stage names and internal labels in the closing technical block rather than making them the subject, so identifiers cannot hide the result — [Product Language For The Owner](references/human-friendly-output.md#product-language-for-the-owner).
-- **K-03.** Distinguish live production verification, automatic post-deploy verification and deployment without live inspection, reserving “works” or “in production” claims for current live proof so unverified delivery cannot masquerade as verified behavior — [Product Language For The Owner](references/human-friendly-output.md#product-language-for-the-owner).
+- **K-01.** Write statuses, reports and briefs with the product or user outcome as their subject so the owner can understand them without knowing the workflow — [Язык продукта для владельца](references/human-friendly-output.md#язык-продукта-для-владельца).
+- **K-02.** Put Issue keys, slice codes, SHAs, stage names and internal labels in the closing technical block rather than making them the subject, so identifiers cannot hide the result — [Язык продукта для владельца](references/human-friendly-output.md#язык-продукта-для-владельца).
+- **K-03.** Distinguish live production verification, automatic post-deploy verification and deployment without live inspection, reserving “works” or “in production” claims for current live proof so unverified delivery cannot masquerade as verified behavior — [Язык продукта для владельца](references/human-friendly-output.md#язык-продукта-для-владельца).
 - **K-04.** End every status with the owner's required decisions (including “none”) and repeat the decision count at the start so requests cannot get lost — [Статус](skills/orchestrator/templates/orchestrator-brief.md#статус).
 - **K-05.** Include “What went wrong” in every status, naming delays over five minutes and departures from agreements or explicitly saying none, so the real cost remains visible — [Статус](skills/orchestrator/templates/orchestrator-brief.md#статус).
 - **K-06.** Publish one shipment-form project update for each deployed Issue with an outcome title, one or two sentences and the Issue link last, so releases appear in the project feed — [Shape](templates/project-update.md#shape).
@@ -2577,7 +2577,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-09.** Give separate outcomes separate updates and use no subheadings, lists or more than one link inside an update, so each result stays visible — [Invariants, item 14](templates/project-update.md#invariants).
 - **K-10.** Use the State form when no shipment occurred, report factual Project health, make the link optional and end with the owner's needed action, so progress cannot look like delivery — [State update](templates/project-update.md#state-update).
 - **K-11.** Complete a Project only through the shipment of its last open Issue and begin its final update with the configured “Project completed” prefix, so the feed has a delivered conclusion — [Deploy project update](skills/deploy/references/project-update.md#апдейт-проекта) and [Invariants, item 13](templates/project-update.md#invariants).
-- **K-12.** Name the theme Project in an issue-only Issue and send its shipment update there, so a projectless result still has a visible home — [Theme project](references/issue-only-lane.md#theme-project).
+- **K-12.** Name the theme Project in an issue-only Issue and send its shipment update there, so a projectless result still has a visible home — [Тематический проект](references/issue-only-lane.md#тематический-проект).
 - **K-13.** Assign new agent-created Project leads and Issue assignees to the acting owner while preserving existing assignments, so created work reaches the owner's lists — [Linear Artifact Rules](references/artifact-rules.md#linear-artifact-rules).
 - **K-14.** Treat project updates as informational closeout results whose absence or failure cannot block delivery or change its verdict, so reporting cannot stop shipment — [Linear Artifact Rules](references/artifact-rules.md#linear-artifact-rules).
 - **K-15.** Clarify unclear ideas with the owner before delivery; for a clear idea, one orchestrator session may write a short decision and execution Issues directly without separate stage agents, opening extra skills only on a gap — [Order And Statuses](references/lifecycle.md#order-and-statuses).
@@ -2585,17 +2585,17 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Встречная проверка и второе мнение](skills/orchestrator/references/stages.md#встречная-проверка-и-второе-мнение).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Autonomy Defaults](references/questioning.md#autonomy-defaults).
 - **K-19.** Require a green Ship report (or legacy green Ship certificate) bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
-- **K-20.** Grant issue-only delivery only when all nine conditions hold and the exact Issue fingerprint has a verified approval, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
+- **K-20.** Grant issue-only delivery only when all nine conditions hold and the exact Issue fingerprint has a verified approval, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Граница доверия](references/issue-only-lane.md#граница-доверия).
 - **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
-- **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on `risky` tasks, urgent PR remarks from any bot (`bot` source) in a managed Greptile on-demand attempt or escalated by `remark-check`, and serious PR remarks named in a task change, on both fast and strict paths. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
-- **K-23.** Classify work as tiny, standard, deep or risky to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Risk Classification](references/readiness-gates.md#risk-classification).
-- **K-24.** Treat pre-write `mono:review` (artifact quality and readiness modes) before start as opt-in diagnostics at every risk class (including single-Issue and tiny/standard/deep/risky), capped at 2 rounds via `scripts/orchestrator/rounds.mjs` when run (after round 2 the stage lead decides and records reason/disagreement), while keeping the owner's explicit stop intact — [Review Gate Policy](references/readiness-gates.md#review-gate-policy).
+- **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on `risky` tasks, urgent PR remarks from any bot (`bot` source) in a managed Greptile on-demand attempt or escalated by `remark-check`, and serious PR remarks named in a task change, on both fast and strict paths. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Допуск и круги ревью](references/review-admission.md#допуск-и-круги-ревью).
+- **K-23.** Classify work as tiny, standard, deep or risky to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Классификация риска](references/readiness-gates.md#классификация-риска).
+- **K-24.** Treat pre-write `mono:review` (artifact quality and readiness modes) before start as opt-in diagnostics at every risk class (including single-Issue and tiny/standard/deep/risky), capped at 2 rounds via `scripts/orchestrator/rounds.mjs` when run (after round 2 the stage lead decides and records reason/disagreement), while keeping the owner's explicit stop intact — [Политика проверок до записи](references/readiness-gates.md#политика-проверок-до-записи).
 - **K-25.** Close an Issue on confirmed merge and keep delivery truth, proof, checker and date in its closeout comment — [Deploy](skills/deploy/SKILL.md#порядок-работы).
 - **K-26.** Verify user-facing changes live against Issue acceptance after deployment and file defects as immediate out-of-queue hotfixes, and keep unverified results visible in the closed Issue, so automated checks cannot substitute for the user experience — [Deploy](skills/deploy/SKILL.md#порядок-работы).
-- **K-27.** Include a compact checked/not-checked boundary in every stage result and call uninspected work unverified, so the owner cannot infer unsupported confidence — [Checked / Not Checked](references/human-friendly-output.md#checked--not-checked).
-- **K-28.** Report a stop with completed work, the exact blocking point, unperformed work and the smallest unblock action, so unfinished work cannot be mistaken for ready — [Blocked / Timed-Out Shape](references/human-friendly-output.md#blocked--timed-out-shape).
+- **K-27.** Include a compact checked/not-checked boundary in every stage result and call uninspected work unverified, so the owner cannot infer unsupported confidence — [Проверено и не проверено](references/human-friendly-output.md#проверено-и-не-проверено).
+- **K-28.** Report a stop with completed work, the exact blocking point, unperformed work and the smallest unblock action, so unfinished work cannot be mistaken for ready — [Остановки и решения](references/human-friendly-output.md#остановки-и-решения).
 - **K-29.** Append only observed facts with actual recording times to the ledger and append corrections instead of rewriting history, so invented history cannot conceal delays — [Почтовый ящик и журнал](skills/orchestrator/references/orchestration.md#почтовый-ящик-и-журнал).
-- **K-30.** Let the delivery worker write and read back its own Issue reports, comments and statuses through Linear MCP. Apply [Барьеры записей и коллектор](skills/orchestrator/references/delivery.md#барьеры-записей-и-коллектор) for the orchestrator's Issue records. Optional pre-delivery stage agents write and read back their own records when invoked — [Linear Writes](references/worker-contract.md#linear-writes).
+- **K-30.** Let the delivery worker write and read back its own Issue reports, comments and statuses through Linear MCP. Apply [Барьеры записей и коллектор](skills/orchestrator/references/delivery.md#барьеры-записей-и-коллектор) for the orchestrator's Issue records. Optional pre-delivery stage agents write and read back their own records when invoked — [Записи в Linear](references/worker-contract.md#записи-в-linear).
 - **K-31.** Start every pack change with a Linear Issue before the first edit, so no shortcut evades review and verification — [Change Discipline](AGENTS.md#change-discipline).
 - **K-32.** Update affected checks with behavior changes using structure and named behavior fixtures, keep prose free of pins and agent-only rules free of a second machine encoding, and preserve the four bounded contracts and fingerprints unless explicitly changed, so editorial rewrites stay green while protected invariants remain checked — [Fixture Coupling](AGENTS.md#fixture-coupling).
 - **K-33.** Write Linear artifacts, comments, templates, examples, `references/owner-dialog.md` and all pack skills (`scripts/russian-stages.mjs`) in the configured project language (Russian here), while keeping machine tokens in English, so the owner can read the artifacts and models can execute the pack consistently — [Source Of Truth](AGENTS.md#source-of-truth).
@@ -2691,7 +2691,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | Runtime and worker recovery | [Orchestration](skills/orchestrator/references/orchestration.md) with its parts for [stages](skills/orchestrator/references/stages.md), [dispatch](skills/orchestrator/references/dispatch.md) and [delivery](skills/orchestrator/references/delivery.md), [worker contract](references/worker-contract.md), [dispatch](skills/orchestrator/templates/orchestrator-dispatch.md), [report](skills/orchestrator/templates/orchestrator-report.md) |
 | Linear artifact templates | [Project](templates/project.md), [PRD](templates/prd.md), [Tech Spec](templates/tech-spec.md), [Issue](templates/issue.md), [project updates](templates/project-update.md); templates define form, contracts define obligations |
 | Review, check and delivery output | [Review](templates/review-output.md), [check](templates/check-output.md), [ship](templates/ship-output.md), [interactive ship status](templates/ship-status-ux.md), [deploy](skills/deploy/references/output.md); examples are placeholders, not evidence |
-| Installation and policy | [Install](references/install.md), [versioning](references/install.md), [models](references/model-policy.md), [risk classes](references/readiness-gates.md#risk-classification) |
+| Installation and policy | [Install](references/install.md), [versioning](references/install.md), [models](references/model-policy.md), [risk classes](references/readiness-gates.md#классификация-риска) |
 | Rationale outside worker reading | [Audience](references/rationale/audience.md), [review](references/rationale/review.md), [output](references/rationale/output.md), [delivery](references/rationale/delivery.md); explanation adds no obligations |
 | Worked examples and history | [Consumer dogfood](examples/consumer-dogfood.md), [profile regression](examples/profile-workbench-regression.md), [CHANGELOG](CHANGELOG.md) |
 
@@ -3234,7 +3234,7 @@ Wiki sync program: `scripts/wiki-sync/program.js` is the one file an agent will 
 
 Pack installation fixtures: `node --test scripts/pack-install.test.mjs` uses fake Claude/Codex/Antigravity CLIs and temporary profiles; it covers interrupted installation, immutable rollback targets, holders, dual-file pins, tree proof, fresh-session discovery, the separate opt-in Antigravity step (digest ownership, login precheck, own-copy rollback, skip/removal) and the wave cycle.
 
-The recorded [Claude PR publication probe](references/worker-contract.md#claude-pr-probe)
+The recorded [Claude PR publication probe](references/worker-contract.md#проба-pr-в-claude)
 on Claude Code 2.1.316 / pack 0.42.0 confirmed replies, thread resolution and PR
 comments with existing transport permissions. Use one bare `gh api` per Bash
 call. A denial means retry the same write once, bare; only a second denial

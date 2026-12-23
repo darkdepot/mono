@@ -543,7 +543,7 @@ blocker. The checkout verifies Git objects; GitHub is the plugin copy source.
 
 ### Wave Installation Source
 
-Optional wave path, not used now. Apply [Landing Install](landing.md#install): halt, retain landed/stopped records,
+Optional wave path, not used now. Apply [Landing Install](landing.md#установка): halt, retain landed/stopped records,
 verify T/ancestry/validation, install released plugin, verify both tools, close,
 then release halts. A changed GitHub tip requires matching checkout and complete
 verification again. Record both installed folders/versions, T, tag target and
@@ -557,7 +557,7 @@ git rev-parse "v$(git show "$T:VERSION")^{commit}"
 
 Both tools' versions must equal `VERSION` at T and the tag must resolve to T,
 together with matching cache trees. [Migration](../HANDBOOK.md#migrate-from-the-local-installer)
-and [plugin live proof](landing.md#plugin-installation-proof) own their boundaries.
+and [plugin live proof](landing.md#доказательство-установки-плагина) own their boundaries.
 
 ## Project Config Contract
 

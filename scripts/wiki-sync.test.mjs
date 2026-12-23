@@ -204,7 +204,7 @@ test("all twenty wiki pages are carried without errors", async () => {
   const references = results["docs/reference/references.md"];
   assert.equal(references.fields.title, "Референсы");
   assert.equal(references.counts.tables, 8);
-  assert.match(references.fields.summary, /^В папке references\/ лежат \d+ файла с правилами/);
+  assert.match(references.fields.summary, /^В папке references\/ леж(?:ит|ат) \d+ файл(?:а|ов)? с правилами/);
   assert.equal(results["docs/README.md"].fields.section, "");
   assert.equal(results["docs/README.md"].fields.slug, "README");
 });

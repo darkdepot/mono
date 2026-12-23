@@ -5614,7 +5614,7 @@ function checkModelPolicy(base) {
     roles = policyRoles(body(MODEL_POLICY_PATH), defaults);
   }
   catch (error) { return [`${MODEL_POLICY_PATH}: ${error.message}`]; }
-  for (const section of ["Reviewer and producer", "Product overrides", "Audience profile", "Application boundary", "Orchestrator self-check", "Launch evidence"]) {
+  for (const section of ["Ревьюер и автор", "Переопределения продукта", "Граница применения", "Самопроверка оркестратора", "Доказательства запуска"]) {
     if (!modelSection(body(MODEL_POLICY_PATH), section).trim()) errors.push(`${MODEL_POLICY_PATH}: missing policy section ${section}`);
   }
   function binding(file, section, expected) {
@@ -6300,7 +6300,6 @@ const STRING_PINS = [
   ["skills/design/references/approval.md", "`unavailable_states`"],
   ["references/lifecycle.md", "design="],
   // MONO-481: the host, not Deploy or the worker, compares screens with the mockups when the recipe turns it on.
-  ["references/ui-implementation.md", "screenCheck"],
   ["references/worker-contract.md", "screenCheck"],
   ["skills/implementation/SKILL.md", "screenCheck"],
   ["skills/qa/SKILL.md", "screenCheck"],
@@ -6327,8 +6326,8 @@ const REQUIRED_HEADINGS = [
   ["skills/implementation/SKILL.md", "Порядок работы"],
   ["skills/implementation/SKILL.md", "Результат"],
   ["skills/implementation/references/start.md", "Вход и старт"],
-  ["references/execution-quality.md", "Implementation Proof"],
-  ["references/worker-contract.md", "Implementation exit evidence"],
+  ["references/execution-quality.md", "Доказательство реализации"],
+  ["references/worker-contract.md", "Доказательства на выходе из реализации"],
   ["skills/design/SKILL.md", "mono:design"],
   ["skills/design/references/run.md", "Задача этапа"],
   ["skills/design/references/memory.md", "Первый запуск"],
@@ -6370,9 +6369,9 @@ const REQUIRED_HEADINGS = [
   ["templates/stage-task.md", "Когда готово"],
   ["templates/stage-task.md", "Чего не делать"],
   ["skills/research/SKILL.md", "mono:research"],
-  ["references/worker-contract.md", "AFK Contract"],
-  ["references/worker-contract.md", "Direct Start"],
-  ["references/worker-contract.md", "Delivery Reports and Capsule"],
+  ["references/worker-contract.md", "Режим AFK"],
+  ["references/worker-contract.md", "Прямой старт"],
+  ["references/worker-contract.md", "Отчёты доставки и капсула"],
   ["skills/delivery/SKILL.md", "Порядок работы"],
   ["references/repair-machine.md","Class 2 effect fixture: snapshot-sync"],
   ["references/repair-machine.md","Class 2 effect fixture: stale-preflight-cert"],
@@ -6422,8 +6421,8 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/templates/orchestrator-report.md","Запись журнала (ledger.md)"],
   ["skills/orchestrator/templates/orchestrator-report.md","Реестр исполнителей (workers.json)"],
   ["references/lifecycle.md","Artifact Repair"],
-  ["references/issue-only-lane.md","Pre-code exit"],
-  ["references/issue-only-lane.md","Post-`ready` exit"],
+  ["references/issue-only-lane.md","Выход до кода"],
+  ["references/issue-only-lane.md","Выход после `ready`"],
   ["references/contracts/issue.md","IS-005 — Issue-only branch"],
   ["references/contracts/issue.md","IS-008 — Project-first sources"],
   ["references/contracts/issue.md","IS-019 — Project-first chips"],
@@ -6436,19 +6435,19 @@ const REQUIRED_HEADINGS = [
   ["examples/consumer-dogfood.md","Anti-Example: Required Review Skipped"],
   ["examples/consumer-dogfood.md","Anti-Example: Review Mutates Linear"],
   ["examples/consumer-dogfood.md","Anti-Example: Preflight Owns Ship"],
-  ["references/readiness-gates.md","Tiny Output Profile"],
+  ["references/readiness-gates.md","Краткий формат вывода"],
   ["references/artifact-quality.md","PRD"],
   ["references/artifact-quality.md","Tech Spec"],
   ["references/artifact-quality.md","Issue"],
   ["references/artifact-quality.md","Review Findings"],
   ["references/artifact-quality.md","Preflight Certificate"],
-  ["references/human-friendly-output.md","Machine Blocks In Linear Comments"],
-  ["references/human-friendly-output.md","Linear Exit Comments"],
-  ["references/execution-quality.md","PRD Coverage"],
-  ["references/execution-quality.md","Durable Issue Writing"],
-  ["references/execution-quality.md","Agent Readiness"],
-  ["references/execution-quality.md","Bug And Performance Proof"],
-  ["references/execution-quality.md","Architecture Lens"],
+  ["references/human-friendly-output.md","Машинные блоки в комментариях Linear"],
+  ["references/human-friendly-output.md","Комментарии об остановке в Linear"],
+  ["references/execution-quality.md","Покрытие PRD"],
+  ["references/execution-quality.md","Устойчивая формулировка задач"],
+  ["references/execution-quality.md","Готовность для агента"],
+  ["references/execution-quality.md","Доказательство правок и ускорений"],
+  ["references/execution-quality.md","Архитектурная проверка"],
   ["skills/orchestrator/references/orchestration.md","Роли и владение этапами"],
   ["skills/orchestrator/references/orchestration.md","Полномочия и решения"],
   ["skills/orchestrator/references/dispatch.md","Транспорты и модели исполнителей"],
@@ -6472,7 +6471,7 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/templates/orchestrator-brief.md","Целостность брифа"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Статус"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Итог волны"],
-  ["references/human-friendly-output.md","Product Language For The Owner"],
+  ["references/human-friendly-output.md","Язык продукта для владельца"],
   ["skills/deploy/SKILL.md","mono:deploy"],
   ["skills/delivery/SKILL.md","mono:delivery"],
   ["skills/handoff/SKILL.md","mono:handoff"],
@@ -6481,7 +6480,7 @@ const REQUIRED_HEADINGS = [
   ["skills/review/SKILL.md","mono:review"],
   ["skills/ship/SKILL.md","mono:ship"],
   ["templates/ship-status-ux.md","Ship status UX (interactive mode)"],
-  ["references/readiness-gates.md","Review Gate Policy"],
+  ["references/readiness-gates.md","Политика проверок до записи"],
   ["skills/orchestrator/references/stages.md","Недоступный маршрут"],
   ["templates/prd.md","PRD Template"],
   ["templates/tech-spec.md","Tech Spec Template"],
@@ -6492,11 +6491,11 @@ const REQUIRED_HEADINGS = [
   ["AGENTS.md","Source Of Truth"],
 
   ["skills/orchestrator/references/dispatch.md","Транспорты Claude"],
-  ["references/issue-only-lane.md","Marker ≠ Route-Record"],
-  ["references/issue-only-lane.md","The Context Contract (the seam)"],
-  ["references/issue-only-lane.md","The Resolver"],
-  ["references/issue-only-lane.md","Trust boundary"],
-  ["references/issue-only-lane.md","Deterministic Project-first fallback"],
+  ["references/issue-only-lane.md","Маркер ≠ route-record"],
+  ["references/issue-only-lane.md","Контекстный контракт (шов)"],
+  ["references/issue-only-lane.md","Резолвер"],
+  ["references/issue-only-lane.md","Граница доверия"],
+  ["references/issue-only-lane.md","Переход на путь проекта"],
   ["skills/issue/references/decisions.md","Ответы по порядку"],
   ["references/artifact-rules.md","Linear Artifact Rules"],
   ["skills/issue/references/run.md","Девять условий"],
@@ -6511,7 +6510,7 @@ const REQUIRED_HEADINGS = [
   ["examples/consumer-dogfood.md","Consumer Dogfood Example"],
   ["references/artifact-intake.md","Source Precedence"],
   ["references/artifact-intake.md","Configured Artifact Roots"],
-  ["references/readiness-gates.md","Risk Classification"],
+  ["references/readiness-gates.md","Классификация риска"],
 
   ["skills/orchestrator/references/dispatch.md","Выбор модели исполнителя"],
   ["references/install.md","Project Config Contract"],
@@ -6521,7 +6520,7 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/references/dispatch.md","Прямой старт и старый handshake"],
   ["references/lifecycle.md","Deploy"],
   ["references/install.md","Project Policy"],
-  ["references/worker-contract.md","Worker Report"],
+  ["references/worker-contract.md","Отчёт исполнителя"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","Шаблон задания исполнителю"],
   ["references/ship-feedback-loop.md","Review Bot Configuration Check"],
   ["references/ship-feedback-loop.md","Published Replies"],
@@ -6530,7 +6529,7 @@ const REQUIRED_HEADINGS = [
   ["references/review-rubric.md","Mono Review Rubric"],
   ["references/lifecycle.md","Linear Lifecycle"],
   ["AGENTS.md","AGENTS.md"],
-  ["references/issue-only-lane.md","Issue-Only Lane Foundation"],
+  ["references/issue-only-lane.md","Путь задачи без проекта (issue-only)"],
   ["skills/orchestrator/references/orchestration.md","Политика оркестрации"],
   ["references/contracts/issue.md","Issue artifact contract"],
   ["references/questioning.md","Questioning Policy"],
@@ -6538,8 +6537,8 @@ const REQUIRED_HEADINGS = [
   ["HANDBOOK.md","Mono Agent Workflow"],
   ["references/install.md","Plugin Installation and Compatibility"],
   ["skills/orchestrator/templates/orchestrator-report.md","Шаблоны отчётов, реестра и журнала"],
-  ["references/readiness-gates.md","Readiness Gates"],
-  ["references/human-friendly-output.md","Human-Friendly Workflow Output"],
+  ["references/readiness-gates.md","Ворота готовности"],
+  ["references/human-friendly-output.md","Человекопонятный вывод"],
   ["templates/project-update.md","Project Update Template"],
   ["skills/orchestrator/templates/orchestrator-report.md","Происхождение модели"],
   ["references/lifecycle.md","Delivery"],
@@ -6680,7 +6679,7 @@ const MACHINE_TOKENS = new Set([
   "research-missing", "research-bad-record", "research-other-project", "research-not-referenced",
   "session-selected", "Модель оркестратора:", "<модель запуска>", "не удалось определить",
   "git show",
-  "references/landing.md#scheduling",
+  "references/landing.md#порядок-слияния",
   "landing-drain.mjs", "LANDED", "DRAIN-CLOSE", "--install-sha", "--evidence", "--attempt", "--pr",
   "landing-guard.mjs", "LANDING-CORRECTIVE", "--repo", "--sha", "--root", "--json", "--issue", "--red-sha", "--reason", "filter=all",
   "changelog-assemble.mjs", "--worktree", "--config", "--check", "--test-concurrency=1",
@@ -6887,6 +6886,7 @@ const MACHINE_TOKENS = new Set([
   "blocked",
   "branch",
   "certificate",
+  "prReport",
   "changed_files",
   "claude-code-desktop",
   "codex exec resume",
@@ -7159,10 +7159,10 @@ function documentSection(text, title) {
 }
 // The four lane fields are the explicit, bounded dictionary exception.
 const LANE_FIELDS = [
-  ["Deterministic Project-first fallback", "Promotion mode:", "forbidden"],
-  ["Pre-code exit", "Exit disposition:", "park-and-restart-project-first"],
-  ["Post-`ready` exit", "Expansion destination:", "separate-follow-up-project"],
-  ["Post-`ready` exit", "Frozen slice disposition:", "ship-unchanged-or-cancel"],
+  ["Переход на путь проекта", "Promotion mode:", "forbidden"],
+  ["Выход до кода", "Exit disposition:", "park-and-restart-project-first"],
+  ["Выход после `ready`", "Expansion destination:", "separate-follow-up-project"],
+  ["Выход после `ready`", "Frozen slice disposition:", "ship-unchanged-or-cancel"],
 ];
 function laneFieldFaults(text) {
   const faults = [];
@@ -7257,14 +7257,14 @@ function validateLandingSurface() {
     const targets = isRussianStage(file) ? [target, `<корень>/${target}`] : [target, `../../${target}`];
     if (targets.reduce((count, link) => count + read(file).split(`](${link})`).length - 1, 0) !== 1) fail(`${file}: expected one landing reference`);
   }
-  for (const heading of ["Landing", "Shared paths", "Configuration", "Task fragment", "Release task", "Changelog assembly", "Merge validation", "Install", "Scheduling", "Landing journal"])
+  for (const heading of ["Правила слияния и релиза", "Общие файлы", "Конфигурация", "Фрагмент задачи", "Задача выпуска", "Сборка changelog", "Проверка слияния", "Установка", "Порядок слияния", "Журнал слияний"])
     if (documentSection(read("references/landing.md"), heading) === null) fail(`landing reference: missing or duplicate section ${heading}`);
   if (documentSection(read("HANDBOOK.md"), "Landing") === null) fail("HANDBOOK: missing Landing section");
   for (const token of ["landing", "serialPaths", "changelog", "fragmentDir", "target", "heading", "validation", "check", "timeoutSec", "install", "per-merge", "wave-drain", "release", "--release", "--no-renames", "landing.serialPaths", "serial path touched: <path>", "landing policy requires pinned dispatch"])
     assertIncludes("references/landing.md", token);
   for (const token of ["<!-- landing:start -->", "<!-- landing:end -->", "{{landing_paths}}", "{{landing_fragments}}", "{{landing_release}}"])
     assertIncludes("skills/orchestrator/templates/orchestrator-dispatch.md", token);
-  for (const [file, targets] of [["skills/handoff/SKILL.md", ["references/landing.md#scheduling"]], ["skills/orchestrator/SKILL.md", ["references/landing.md#scheduling"]]])
+  for (const [file, targets] of [["skills/handoff/SKILL.md", ["references/landing.md#порядок-слияния"]], ["skills/orchestrator/SKILL.md", ["references/landing.md#порядок-слияния"]]])
     for (const target of targets) {
       requireMachineToken(target);
       const links = isRussianStage(file) ? [target, `<корень>/${target}`] : [target];
@@ -7479,7 +7479,7 @@ function validateMachineShapes() {
     if (!record || required.some((field) => !Object.hasOwn(record, field))) fail(`${label}: missing mandatory machine field`);
   }
   const report = example("references/worker-contract.md", (value) => value.issue === "<ISSUE-KEY>" && Object.hasOwn(value, "stage"));
-  fields(report, ["issue", "stage", "head", "phase_result", "status", "packVersion", "sourceCommit", "surfaceRevision", "branch", "changed_files", "tests", "verification_items", "question", "recommendation", "linear_mutations_pending", "certificate", "notes", "next"], "worker report");
+  fields(report, ["issue", "stage", "head", "phase_result", "status", "packVersion", "sourceCommit", "surfaceRevision", "branch", "changed_files", "tests", "verification_items", "question", "recommendation", "linear_mutations_pending", "prReport", "notes", "next"], "worker report");
   if (report) {
     fields(report.tests, ["run", "result"], "report tests");
     fields(report.verification_items?.[0], ["item", "status", "evidence"], "verification item");
@@ -7582,7 +7582,7 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     // editorial rewrite too; no baseline sentence is required by the fixture.
     for (const [name, heading] of [
       ["skills/implementation/SKILL.md", "mono:implementation"],
-      ["references/issue-only-lane.md", "Post-`ready` exit"],
+      ["references/issue-only-lane.md", "Выход после `ready`"],
       ["skills/orchestrator/references/orchestration.md", "Учёт цены"],
     ]) change(name, (text) => {
       const paragraph = documentSection(text, heading)?.join("\n").split(/\n\s*\n/)
@@ -7620,7 +7620,7 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     negative("Handoff conditional Issue contract removed", () => change("skills/handoff/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/issue\.md`:[^\n]+\n/m, "")), "must read references/contracts/issue.md as its normative artifact source");
     negative("Discovery conditional PRD contract removed", () => change("skills/discovery/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/prd\.md`:[^\n]+\n/m, "")), "must read references/contracts/prd.md as its normative artifact source");
     negative("Idea conditional Project contract removed", () => change("skills/idea/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/project\.md`:[^\n]+\n/m, "")), "must read references/contracts/project.md as its normative artifact source");
-    negative("required section removed", () => change("references/issue-only-lane.md", (text) => text.replace("### Post-`ready` exit\n", "")), "missing or duplicate section");
+    negative("required section removed", () => change("references/issue-only-lane.md", (text) => text.replace("### Выход после `ready`\n", "")), "missing or duplicate section");
     for (const [, field, value] of LANE_FIELDS) {
       negative(`required lane field removed: ${field}`, () => change("references/issue-only-lane.md", (text) => text.replace(`${field} ${value}\n`, "")), `${field} missing or duplicate field`);
     }
