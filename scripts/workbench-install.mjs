@@ -13,8 +13,8 @@ import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
 import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
-import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { atomicJson as atomicPubJson, claudeReadyDigest, classifySession, defaultTransitionRules, locateSessionJournal, markPublicationReady, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
+import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { atomicJson as atomicPubJson, claudeReadyDigest, classifySession, defaultTransitionRules, listLiveProbeRoots, locateSessionJournal, markPublicationReady, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
@@ -671,6 +671,367 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
   }, { reclaim: true });
 }
 
+const WB_ROLE_FILE_RE = /^mono-([a-z0-9][a-z0-9-]*)-wb-([a-f0-9]{20})-([a-z-]+)\.md$/u;
+
+function parseWorkbenchRoleFilename(filename) {
+  if (typeof filename !== 'string' || filename.length === 0 || filename.length > 255) return null;
+  const match = WB_ROLE_FILE_RE.exec(filename);
+  if (!match) return null;
+  const [, product, hash20, roleId] = match;
+  return {
+    product,
+    hash20,
+    roleId,
+    baseName: filename.slice(0, -3),
+    prefix: `mono-${product}-wb-${hash20}-`,
+  };
+}
+
+function hasMonoRoleFrontmatter(raw, expectedName) {
+  if (typeof raw !== 'string') return false;
+  let bodyStart = 0;
+  if (raw.startsWith('---\n')) bodyStart = 4;
+  else if (raw.startsWith('---\r\n')) bodyStart = 5;
+  else return false;
+  const endIdx = raw.indexOf('\n---', bodyStart);
+  if (endIdx < 0) return false;
+  const afterEnd = raw.slice(endIdx + 4);
+  if (!afterEnd.startsWith('\n') && !afterEnd.startsWith('\r\n')) return false;
+  const header = raw.slice(bodyStart, endIdx).replace(/\r$/u, '');
+  const fields = new Map();
+  for (const line of header.split(/\r?\n/u)) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) return false;
+    const key = line.slice(0, colon);
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/u.test(key)) return false;
+    const rest = line.slice(colon + 1);
+    if (!/^[ \t]+/u.test(rest)) return false;
+    const value = rest.trim();
+    if (!value || fields.has(key)) return false;
+    fields.set(key, value);
+  }
+  return fields.get('name') === expectedName &&
+    Boolean(fields.get('description')) &&
+    Boolean(fields.get('model')) &&
+    Boolean(fields.get('effort'));
+}
+
+function addReadyRolePrefixes(targetSet, pointer) {
+  if (!pointer || typeof pointer !== 'object') return;
+  if (Array.isArray(pointer.products)) {
+    for (const row of pointer.products) {
+      const product = row?.binding?.product;
+      if (typeof product !== 'string' || !product) continue;
+      for (const id of Object.values(row?.profiles ?? {})) {
+        if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) {
+          targetSet.add(rolePrefix(product, id));
+        }
+      }
+    }
+  } else if (pointer.profiles && typeof pointer.profiles === 'object') {
+    for (const id of Object.values(pointer.profiles)) {
+      if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) {
+        targetSet.add(rolePrefix('mono', id));
+      }
+    }
+  }
+}
+
+function collectInstallJournalHistory(root) {
+  const fileHashes = new Map();
+  const knownProducts = new Set();
+  const addPointerProducts = pointer => {
+    if (!pointer || typeof pointer !== 'object') return;
+    if (Array.isArray(pointer.products)) {
+      for (const row of pointer.products) {
+        if (typeof row?.binding?.product === 'string' && row.binding.product) {
+          knownProducts.add(row.binding.product);
+        }
+      }
+    } else if (pointer.profiles && typeof pointer.profiles === 'object') {
+      knownProducts.add('mono');
+    }
+    if (Array.isArray(pointer.owners)) {
+      for (const entry of pointer.owners) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0]) {
+          knownProducts.add(entry[0]);
+        }
+      }
+    }
+  };
+  const installDir = path.join(root, 'landing/install');
+  const dirInfo = stat(installDir);
+  if (dirInfo?.isDirectory() && !dirInfo.isSymbolicLink() && fs.realpathSync(installDir) === installDir) {
+    for (const name of fs.readdirSync(installDir)) {
+      if (!name.endsWith('.progress.json')) continue;
+      const file = path.join(installDir, name);
+      try {
+        const raw = readRegularFile(file);
+        if (raw === null) continue;
+        const progress = JSON.parse(raw);
+        const wb = progress?.workbench;
+        if (!wb || typeof wb !== 'object') continue;
+        addPointerProducts(wb.active);
+        addPointerProducts(wb.target);
+        if (typeof wb.previous === 'string') {
+          try { addPointerProducts(JSON.parse(wb.previous)); } catch {}
+        }
+        for (const row of wb.created ?? []) {
+          if (typeof row?.file !== 'string' || typeof row?.sha256 !== 'string') continue;
+          let set = fileHashes.get(row.file);
+          if (!set) {
+            set = new Set();
+            fileHashes.set(row.file, set);
+          }
+          set.add(row.sha256);
+          const parsed = parseWorkbenchRoleFilename(path.basename(row.file));
+          if (parsed) knownProducts.add(parsed.product);
+        }
+      } catch { /* ignore unreadable historical progress files */ }
+    }
+  }
+  return { fileHashes, knownProducts };
+}
+
+function collectKnownProducts({ root, ready, previousReady, history }) {
+  const knownProducts = new Set(history.knownProducts);
+  const addFromReady = (pointer, isActive) => {
+    if (!pointer || typeof pointer !== 'object') return;
+    if (Array.isArray(pointer.products)) {
+      for (const row of pointer.products) {
+        const product = row?.binding?.product;
+        if (typeof product === 'string' && product) knownProducts.add(product);
+      }
+      // In multi-product mode, legacy pre-0.74 single-product 'mono' bundles are known retired sets.
+      if (isActive) knownProducts.add('mono');
+    } else if (pointer.profiles && typeof pointer.profiles === 'object') {
+      knownProducts.add('mono');
+    }
+    if (Array.isArray(pointer.owners)) {
+      for (const entry of pointer.owners) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0]) {
+          knownProducts.add(entry[0]);
+        }
+      }
+    }
+  };
+  addFromReady(ready, true);
+  addFromReady(previousReady, false);
+  const ownersFile = path.join(root, 'workbench/owners.json');
+  try {
+    const ownersRaw = readRegularFile(ownersFile);
+    if (ownersRaw !== null) {
+      const owners = JSON.parse(ownersRaw);
+      if (Array.isArray(owners)) {
+        for (const row of owners) {
+          if (typeof row?.product === 'string' && row.product) knownProducts.add(row.product);
+        }
+      }
+    }
+  } catch { /* ignore unreadable owners.json */ }
+  return knownProducts;
+}
+
+function isMonoOwnedRoleFile(file, baseName, rawBytes, recordedHashes) {
+  const actualSha = sha(rawBytes);
+  const expectedHashes = recordedHashes?.get(file);
+  if (expectedHashes && expectedHashes.size > 0) {
+    // Recorded in an install journal: require exact SHA-256 match so user-edited files stay untouched.
+    return expectedHashes.has(actualSha);
+  }
+  let textContent;
+  try { textContent = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes); }
+  catch { return false; }
+  return hasMonoRoleFrontmatter(textContent, baseName);
+}
+
+function archiveSubdirName(realHome, agents) {
+  const owner = path.dirname(agents);
+  return profileName(realHome, owner) ?? customProfileName(owner);
+}
+
+function uniqueArchiveDest(destDir, name) {
+  let candidate = path.join(destDir, name);
+  if (!stat(candidate)) return candidate;
+  const ext = path.extname(name);
+  const stem = ext ? name.slice(0, -ext.length) : name;
+  for (;;) {
+    candidate = path.join(destDir, `${stem}.${randomUUID().slice(0, 8)}${ext}`);
+    if (!stat(candidate)) return candidate;
+  }
+}
+
+function archiveRoleFile(src, destDir, name, rawBytes, expectedSha) {
+  directory(destDir);
+  durableDirectory(destDir);
+  const dest = uniqueArchiveDest(destDir, name);
+  try {
+    fs.renameSync(src, dest);
+    return dest;
+  } catch (error) {
+    if (error?.code !== 'EXDEV') throw error;
+    const temp = `${dest}.${randomUUID()}.tmp`;
+    const fd = fs.openSync(temp, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, rawBytes);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.renameSync(temp, dest);
+      syncDir(destDir);
+      const written = fs.readFileSync(dest);
+      if (sha(written) !== expectedSha) {
+        throw new Error('не совпала контрольная сумма архивной копии ' + dest);
+      }
+      try { fs.unlinkSync(src); } catch (unlinkErr) { if (unlinkErr?.code !== 'ENOENT') throw unlinkErr; }
+      return dest;
+    } catch (copyError) {
+      try { fs.unlinkSync(temp); } catch {}
+      throw copyError;
+    }
+  }
+}
+
+// Move superseded Mono-owned Workbench role bundles out of each profile's agents
+// folder into ~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/ while
+// preserving current, rollback (previous) and active probe hashes.
+export function pruneWorkbenchAgentFiles({ location, ready, previousReady = null, now = new Date() }) {
+  if (!location?.home || !location?.root || !ready) {
+    return {
+      archiveDir: null,
+      archivedCount: 0,
+      archived: [],
+      keptPrefixes: [],
+      skippedUnknownProducts: [],
+      skippedUnowned: [],
+      errors: [],
+    };
+  }
+  const realHome = fs.realpathSync(location.home);
+  const keepPrefixes = new Set();
+  addReadyRolePrefixes(keepPrefixes, ready);
+  addReadyRolePrefixes(keepPrefixes, previousReady);
+  for (const probe of listLiveProbeRoots(realHome)) {
+    try {
+      const probeReadyRaw = readRegularFile(path.join(probe.root, 'workbench/ready.json'));
+      if (probeReadyRaw !== null) addReadyRolePrefixes(keepPrefixes, JSON.parse(probeReadyRaw));
+    } catch { /* ignore unreadable probe ready */ }
+    try {
+      const probeJournalRaw = readRegularFile(path.join(probe.root, 'workbench/probe.json'));
+      if (probeJournalRaw !== null) {
+        const probeJournal = JSON.parse(probeJournalRaw);
+        addReadyRolePrefixes(keepPrefixes, probeJournal?.target);
+        for (const prev of probeJournal?.previousJournals ?? []) {
+          addReadyRolePrefixes(keepPrefixes, prev?.target);
+        }
+      }
+    } catch { /* ignore unreadable probe journal */ }
+  }
+
+  const history = collectInstallJournalHistory(location.root);
+  const knownProducts = collectKnownProducts({ root: location.root, ready, previousReady, history });
+  let profiles;
+  if (Array.isArray(location.profiles) && location.profiles.length) {
+    profiles = location.profiles;
+  } else {
+    const resolved = readyProfiles(ready, realHome);
+    const owners = resolved.map(p => p.dir);
+    profiles = resolved.map(p => ({ ...p, agents: agentsDir(p.dir, { home: realHome, allowedOwners: owners }) }));
+  }
+  const allowedOwners = profiles.map(p => p.dir);
+  const date = now instanceof Date ? now : (typeof now === 'string' || typeof now === 'number' ? new Date(now) : new Date());
+  const dateStamp = Number.isNaN(date.getTime()) ? new Date().toISOString().slice(0, 10) : date.toISOString().slice(0, 10);
+  const archiveRoot = path.join(realHome, '.mono-agent-workflow/archive/agent-files', dateStamp);
+
+  const seenDirs = new Set();
+  const archived = [];
+  const skippedUnknownProducts = new Set();
+  const skippedUnowned = [];
+  const errors = [];
+
+  for (const profile of profiles) {
+    let agents;
+    try {
+      agents = sameAgents({
+        configDir: profile.dir,
+        agents: profile.agents ?? agentsDir(profile.dir, { home: realHome, allowedOwners }),
+        pinned: profile,
+        home: realHome,
+        allowedOwners,
+      });
+      if (!stat(agents)?.isDirectory()) continue;
+      directory(agents);
+    } catch (error) {
+      errors.push(error?.message ?? String(error));
+      continue;
+    }
+    if (seenDirs.has(agents)) continue;
+    seenDirs.add(agents);
+
+    const destDir = path.join(archiveRoot, archiveSubdirName(realHome, agents));
+    let movedHere = 0;
+    for (const entry of fs.readdirSync(agents, { withFileTypes: true })) {
+      if (entry.isDirectory() || entry.isSymbolicLink() || !entry.isFile()) continue;
+      const parsed = parseWorkbenchRoleFilename(entry.name);
+      if (!parsed) continue;
+      if (keepPrefixes.has(parsed.prefix)) continue;
+      if (!knownProducts.has(parsed.product)) {
+        skippedUnknownProducts.add(parsed.product);
+        continue;
+      }
+      const file = path.join(agents, entry.name);
+      const info = stat(file);
+      if (!info) continue;
+      let realFile;
+      try { realFile = fs.realpathSync(file); }
+      catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        skippedUnowned.push(file);
+        continue;
+      }
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || realFile !== file) {
+        skippedUnowned.push(file);
+        continue;
+      }
+      let rawBytes;
+      try { rawBytes = fs.readFileSync(file); }
+      catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        errors.push(`${file}: ${error?.message ?? String(error)}`);
+        continue;
+      }
+      if (!isMonoOwnedRoleFile(file, parsed.baseName, rawBytes, history.fileHashes)) {
+        skippedUnowned.push(file);
+        continue;
+      }
+      try {
+        const dest = archiveRoleFile(file, destDir, entry.name, rawBytes, sha(rawBytes));
+        archived.push({ from: file, to: dest, product: parsed.product, hash: parsed.hash20 });
+        movedHere += 1;
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        errors.push(`${file}: ${error?.message ?? String(error)}`);
+      }
+    }
+    if (movedHere > 0) {
+      try { syncDir(destDir); } catch {}
+      try { syncDir(agents); } catch {}
+    }
+  }
+
+  return {
+    archiveDir: archived.length > 0 ? archiveRoot : null,
+    archivedCount: archived.length,
+    archived,
+    keptPrefixes: [...keepPrefixes].sort(),
+    skippedUnknownProducts: [...skippedUnknownProducts].sort(),
+    skippedUnowned: skippedUnowned.sort(),
+    errors,
+  };
+}
+
 export function publishWorkbench(location, journal, persist, places, expected, pubOptions = {}) {
   requireState(!(pubOptions?.revokedRights?.length), 'рабочий корень не принимает отзыв прав кандидата');
   const readSettings = () => {
@@ -775,6 +1136,31 @@ export function publishWorkbench(location, journal, persist, places, expected, p
     requireState(contents(location.file) === nextBytes, 'не совпадает указатель');
     journal.active = ready;
     persist();
+    if (ready) {
+      let previousReady = null;
+      if (typeof journal.previous === 'string' && journal.previous.trim()) {
+        try { previousReady = JSON.parse(journal.previous); } catch { previousReady = null; }
+      }
+      try {
+        const pruned = pruneWorkbenchAgentFiles({
+          location,
+          ready,
+          previousReady,
+          now: pubOptions.now,
+        });
+        pubOptions.onPrune?.(pruned);
+      } catch (error) {
+        pubOptions.onPrune?.({
+          archiveDir: null,
+          archivedCount: 0,
+          archived: [],
+          keptPrefixes: [],
+          skippedUnknownProducts: [],
+          skippedUnowned: [],
+          errors: [error?.message ?? String(error)],
+        });
+      }
+    }
     return ready;
   };
 }

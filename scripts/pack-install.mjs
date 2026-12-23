@@ -2382,7 +2382,7 @@ async function installMultiPlace(input, overrides = {}) {
           if ((await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         }
         if (progress.phase !== 'rollback') {
-          let admitted = false, admittedState, verifyWorkbench;
+          let admitted = false, admittedState, verifyWorkbench, agentPruneSummary = null;
           try {
             const current = places.map(place => ({ ...place, entries: readPlaceEntries(place) }));
             const inspections = places.map(place => inspectPlace(place, expected));
@@ -2417,6 +2417,16 @@ async function installMultiPlace(input, overrides = {}) {
                   selectedAt,
                   codexIncompatibleWithPrior,
                   codexDeferred: codexOutsideWorkbench,
+                  onPrune: pruned => {
+                    if (pruned && (pruned.archivedCount > 0 || pruned.skippedUnknownProducts?.length > 0 || pruned.errors?.length > 0)) {
+                      agentPruneSummary = {
+                        archiveDir: pruned.archiveDir,
+                        archivedCount: pruned.archivedCount,
+                        ...(pruned.skippedUnknownProducts?.length ? { skippedUnknownProducts: pruned.skippedUnknownProducts } : {}),
+                        ...(pruned.errors?.length ? { errors: pruned.errors } : {}),
+                      };
+                    }
+                  },
                 });
               }
               if (activeOp) {
@@ -2465,6 +2475,7 @@ async function installMultiPlace(input, overrides = {}) {
             if (wb) {
               setOpStepDeadline('profile-verify', 60);
               result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
+              if (agentPruneSummary) result.agentFilesPruned = agentPruneSummary;
             }
           }
           catch (error) {

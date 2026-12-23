@@ -3083,7 +3083,14 @@ without stopping active work:
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
-Keep the previous complete bundle available for rollback. A rollback to a pack
+Keep the previous complete bundle available for rollback. After `publishWorkbench`
+switches `ready.json` and verifies the new publication, `pruneWorkbenchAgentFiles`
+moves superseded Mono-owned `mono-<product>-wb-<hash>-*.md` role files (both older
+hashes of active products and leftover sets of products retired from
+`workbench/products.json`) into `~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/`
+instead of deleting them, keeping hashes referenced by the active `ready.json`,
+the rollback target (`previous`), and live probe roots, while leaving non-Workbench,
+symlinked, user-edited, or unknown-product files untouched. A rollback to a pack
 without Workbench support must revoke readiness and preserve personal edits.
 A repeat full install before publication keeps each profile's original `agents`
 target from the first attempt so rollback and retries never target a moved folder.
