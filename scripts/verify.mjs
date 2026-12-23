@@ -22,7 +22,6 @@ const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["claude-worker", 14], ["skills", 14], ["fast-review-auto-merge", 14],
   ["workbench-deploy-readiness", 14], ["workbench-holders", 14],
   ["workbench-agent", 14], ["workbench-rollback", 14],
-  ["workbench-agent-prune", 14],
 ]);
 
 function macPerfCores() {
@@ -330,7 +329,6 @@ const steps = [
   { id: "workbench-holders", weight: 12, label: "node --test Workbench holders", cmd: "node", cmdArgs: ["--test", "scripts/workbench-holders.test.mjs"] },
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
-  { id: "workbench-agent-prune", weight: [11, 12, 16], shards: 3, label: "node --test Workbench agent prune", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent-prune.test.mjs"] },
   { id: "validate-workflow", weight: [24, 24, 24], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   ...sessionAuditTestSteps(),
 ];

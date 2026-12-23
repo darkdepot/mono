@@ -2,7 +2,7 @@
 title: Шаблоны
 section: Справка
 order: 19
-summary: В папке templates/ собраны <!-- count:templates -->9<!-- /count --> файлов, включая служебные скрипты и <!-- count:template-docs -->8<!-- /count --> текстовых шаблонов для документов, заданий и отчётов.
+summary: В папке templates/ собраны <!-- count:templates -->7<!-- /count --> текстовых шаблонов (<!-- count:template-docs -->7<!-- /count --> документов) для карточек, заданий и отчётов.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -20,22 +20,8 @@ sources:
 
 ## Проверки и выпуск
 
-Шаблоны отчётов `review`, `ship` и `qa` лежат внутри `skills/review/templates/`, `skills/ship/templates/` и `skills/qa/templates/`.
+Шаблоны отчётов `review`, `ship`, `orchestrator` и `qa` лежат внутри `skills/*/templates/`, а общие роли субагентов — в `agents/`.
 
 | Файл | Назначение |
 | --- | --- |
 | [`pr-body.md`](../../templates/pr-body.md) | Описание изменений в PR |
-
-## Агенты и отчёты
-
-Шаблоны оркестратора и QA лежат внутри `skills/orchestrator/templates/` и `skills/qa/templates/`.
-
-| Файл | Назначение |
-| --- | --- |
-| [`stage-agent.md`](../../templates/stage-agent.md) | Инструкции агенту одного этапа |
-
-## Служебные скрипты
-
-| Файл | Назначение |
-| --- | --- |
-| [`stage-helper-hook.mjs`](../../templates/stage-helper-hook.mjs) | Проверяет разрешение на запуск помощника |

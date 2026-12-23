@@ -448,95 +448,43 @@ function issueOnlyLaneActivationError(config) {
 }
 
 const PLUGIN_SCOUTS = ["linear-scout", "code-scout", "web-scout"];
-const SCOUT_CLAUDE_DEFAULT = packDefaults(root).models.roles.scout.claude;
-function pluginAgentFaults(text, name, stageTemplate = false) {
-  const allowed = ["name", "description", "model", "effort", ...(stageTemplate ? ["hooks"] : [])];
+const PLUGIN_AGENTS = [
+  ...PLUGIN_SCOUTS.map(name => [name, "scout"]),
+  ["idea", "stage-idea"],
+  ["research", "stage-research"],
+  ["discovery", "stage-discovery"],
+  ["design", "stage-design"],
+  ["tech-evaluation", "stage-tech-evaluation"],
+  ["handoff", "stage-handoff"],
+  ["issue", "stage-handoff"],
+  ["qa", "qa"],
+];
+function pluginAgentFaults(text, name, role) {
+  const allowed = ["name", "description", "model", "effort"];
+  const expectedRoute = packDefaults(root).models.roles[role].claude;
   const header = /^---\n([\s\S]*?)\n---\n/.exec(text);
   if (!header) return ["missing agent frontmatter"];
   const lines = header[1].split("\n"), keys = lines.map(line => /^([A-Za-z][A-Za-z0-9_-]*):\s*.+$/.exec(line)?.[1]);
   if (keys.some(key => !allowed.includes(key)) || new Set(keys).size !== keys.length) return ["unknown, duplicate or malformed agent field"];
   const fields = parseFrontmatter(text), errors = [];
   if (fields.name !== name || !fields.description || fields.description.length < 20) errors.push("agent name/description invalid");
-  if (stageTemplate ? fields.model !== "{{model}}" || fields.effort !== "{{effort}}" :
-    fields.model !== SCOUT_CLAUDE_DEFAULT.model || fields.effort !== SCOUT_CLAUDE_DEFAULT.effort) errors.push("agent model/effort must match scout default");
+  if (fields.model !== expectedRoute.model || fields.effort !== expectedRoute.effort) errors.push(`agent model/effort must match ${role} default`);
   if (!text.slice(header[0].length).trim()) errors.push("agent body missing");
   return errors;
 }
 
-// MONO-239: agent rules stay prose/review; only structure, exact names/flags and
-// executable hook behavior are pinned. Do not resurrect stage-mode documents.
+// MONO-239: agent rules stay prose/review; only structure and exact names/flags are pinned.
 const STAGE_VOICE_FILES = [
   "skills/research/references/run.md", "skills/discovery/references/helpers.md",
   "skills/tech-evaluation/references/helpers.md", "skills/handoff/references/review.md",
   "skills/orchestrator/references/stages.md",
 ];
-function stageTemplateFaults(text) {
-  const faults = pluginAgentFaults(text, "mono-{{product}}-{{stage}}", true);
-  const fields = parseFrontmatter(text);
-  for (const token of ["hooks", "PreToolUse", "Agent|Task", "command", "type", "{{model}}", "{{effort}}",
-    "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}", "mono-{{product}}-{{stage}}"]) requireMachineToken(token);
-  try {
-    const hooks = JSON.parse(fields?.hooks);
-    const entries = hooks.PreToolUse;
-    if (Object.keys(hooks).length !== 1 || !Array.isArray(entries) || entries.length !== 1
-      || entries[0].matcher !== "Agent|Task" || entries[0].hooks?.length !== 1
-      || entries[0].hooks[0].type !== "command"
-      || entries[0].hooks[0].command !== 'node "{{hook_path}}" "{{linear_scout}}" "{{code_scout}}" "{{web_scout}}"') faults.push("stage template helper hook invalid");
-  } catch { faults.push("stage template helper hook malformed"); }
-  return faults;
-}
-// The standalone hook reads only argv and stdin. Keep observations private
-// to one scratch copy and one AE6 call. A change to the executable, cases,
-// or their harness runs the whole CLI matrix again.
-function stageHookCases(base, observed = null) {
-  const hook = path.join(base, "templates/stage-helper-hook.mjs");
-  const cases = [
-    ["allowed scout", ["mono-product-discovery-code"], {tool_input:{subagent_type:"mono-product-discovery-code"}}, 0],
-    ["foreign scout", ["mono-product-discovery-code"], {tool_input:{subagent_type:"mono-other-code"}}, 2],
-    ["Explore denied", ["mono-product-discovery-code"], {tool_input:{subagent_type:"Explore"}}, 2],
-    ["general-purpose denied", ["mono-product-discovery-code"], {tool_input:{subagent_type:"general-purpose"}}, 2],
-    ["missing type", ["mono-product-discovery-code"], {tool_input:{}}, 2],
-    ["empty allowlist", [], {tool_input:{subagent_type:"Explore"}}, 2],
-    ["wildcard denied", ["*"], {tool_input:{subagent_type:"Explore"}}, 2],
-    ["malformed input", ["mono-product-discovery-code"], "{", 2],
-  ];
-  const digest = createHash("sha256").update(fs.readFileSync(hook))
-    .update(JSON.stringify([hook, process.execPath, cases, stageHookCases.toString()])).digest("hex");
-  if (observed?.digest === digest && observed.results?.length === cases.length)
-    return { cases, digest, results: observed.results };
-  const results = cases.map(([, names, input]) => {
-    const { status, stderr } = spawnSync(process.execPath, [hook, ...names], {
-      cwd: base, input: typeof input === "string" ? input : JSON.stringify(input), encoding: "utf8",
-    });
-    return { status, stderr };
-  });
-  return { cases, digest, results };
-}
 
-function validateStageDelegation(observedOverride = null) {
+function validateStageDelegation() {
   const launchReference = "second-voice.md";
   requireMachineToken(launchReference);
   for (const file of STAGE_VOICE_FILES) {
     if (!read(file).includes(launchReference)) fail(`${file}: missing shared Second Voice launch reference`);
-  }
-  const file = "templates/stage-agent.md", text = read(file);
-  for (const fault of stageTemplateFaults(text)) fail(`${file}: ${fault}`);
-  for (const [label, altered] of [
-    ["fixed model", text.replace("{{model}}", "inherit")],
-    ["tool allowlist", text.replace("---\n", "---\ntools: Read\n")],
-    ["tool denylist", text.replace("---\n", "---\ndisallowedTools: Bash\n")],
-    ["broad helper matcher", text.replace("Agent|Task", "Agent")],
-    ["missing hook path", text.replace("{{hook_path}}", "relative-hook")],
-    ["unknown field", text.replace("---\n", "---\npermissionMode: bypassPermissions\n")],
-  ]) if (!stageTemplateFaults(altered).length) fail(`stage template ${label} fixture passed`);
-  // Only AE6's inner document checks receive an observation of this exact
-  // hook. Always re-evaluate the assertions, even on an unchanged copy.
-  const observed = observedOverride ?? (process.argv.includes("--document-skeleton-only") && process.argv.includes("--ae6-hook-observations")
-    ? JSON.parse(fs.readFileSync(0, "utf8")) : null);
-  const { cases, results } = stageHookCases(root, observed);
-  for (const [index, [label, , , status]] of cases.entries()) {
-    const result = results[index];
-    if (result.status !== status || (status === 2 && !result.stderr.trim())) fail(`stage helper hook fixture: ${label}`);
   }
   // Skeleton replaces the deleted mode-heading and provenance pins. Meaning
   // (Idea exclusion, owner-session boundary, two start cases) remains in review.
@@ -545,7 +493,7 @@ function validateStageDelegation(observedOverride = null) {
     requireMachineToken(token);
     if (!section?.join("\n").includes(token)) fail(`owner-dialog launch-context skeleton missing ${token}`);
   }
-  console.log("PASS stage delegation: shared Second Voice launch, template and helper-hook fixtures");
+  console.log("PASS stage delegation: shared Second Voice launch and owner-dialog skeleton");
 }
 
 function validateStageDialogueRules() {
@@ -595,17 +543,17 @@ function validateLabeledQuestionFixture() {
 }
 
 function validatePluginAgents() {
-  for (const name of PLUGIN_SCOUTS) {
+  for (const [name, role] of PLUGIN_AGENTS) {
     const file = `agents/${name}.md`;
     if (!exists(file)) { fail(`Missing plugin agent: ${file}`); continue; }
     const text = read(file);
-    for (const error of pluginAgentFaults(text, name)) fail(`${file}: ${error}`);
+    for (const error of pluginAgentFaults(text, name, role)) fail(`${file}: ${error}`);
     for (const field of ["hooks", "mcpServers", "permissionMode", "tools", "disallowedTools", "unknownField"]) {
       const altered = text.replace("---\n", `---\n${field}: forbidden\n`);
-      if (!pluginAgentFaults(altered, name).length) fail(`${file}: forbidden-field fixture ${field} passed`);
+      if (!pluginAgentFaults(altered, name, role).length) fail(`${file}: forbidden-field fixture ${field} passed`);
     }
     for (const field of ["model", "effort"]) {
-      if (!pluginAgentFaults(text.replace(new RegExp(`^${field}: .*$`, "m"), `${field}: inherit`), name).length) fail(`${file}: fixed route fixture passed`);
+      if (!pluginAgentFaults(text.replace(new RegExp(`^${field}: .*$`, "m"), `${field}: inherit`), name, role).length) fail(`${file}: fixed route fixture passed`);
     }
   }
 }
@@ -5545,11 +5493,7 @@ function checkModelPolicy(base) {
       const cells = defaultsPolicyCells(defaults, role);
       if (cells.model !== entry.model || cells.effort !== entry.effort) errors.push(`${MODEL_POLICY_PATH}: role ${role} differs from ${SETTINGS_DEFAULTS_PATH}`);
     }
-    const agentTemplates = [
-      ...PLUGIN_SCOUTS.map(name => [`agents/${name}.md`, "scout"]),
-      ...Object.keys(defaults.models.roles).filter(role => role.startsWith("stage-")).map(role => ["templates/stage-agent.md", role]),
-      ["skills/qa/templates/qa-agent.md", "qa"],
-    ];
+    const agentTemplates = PLUGIN_AGENTS.map(([name, role]) => [`agents/${name}.md`, role]);
     for (const [file, role] of agentTemplates) {
       const route = resolveRole(role, {}, { packRoot: base, host: "claude-code" });
       const fields = parseFrontmatter(renderAgentDefinition(body(file), route));
@@ -5882,7 +5826,7 @@ const STRING_PINS = [
   ["skills/qa/templates/qa-output.md", "expectedItems"],
   ["skills/qa/templates/qa-output.md", "taskCriteria"],
   ["skills/qa/templates/qa-output.md", "Среда:"],
-  ["templates/stage-agent.md", "Среда:"],
+  ["agents/idea.md", "Среда:"],
   ["skills/orchestrator/templates/orchestrator-brief.md", "Среда за неделю:"],
   ["references/worker-contract.md", "environment_problems"],
   ["references/lifecycle.md", "mono-tech: approved"],
@@ -7382,7 +7326,7 @@ function validateMachineShapes() {
   }
 }
 
-function runDocumentSkeletonChecks(targetRoot = root, { observed = null, quiet = false } = {}) {
+function runDocumentSkeletonChecks(targetRoot = root, { quiet = false } = {}) {
   const prevRoot = root;
   const prevFailures = failures;
   const prevLog = console.log;
@@ -7399,7 +7343,7 @@ function runDocumentSkeletonChecks(targetRoot = root, { observed = null, quiet =
     failures.push(...checkModelPolicy(root));
     failures.push(...checkPlugin(root));
     validatePluginAgents();
-    validateStageDelegation(observed);
+    validateStageDelegation();
     validateStageDialogueRules();
     validateLandingSurface();
     validateDocumentSkeleton();
@@ -7439,18 +7383,15 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     for (const [name, before] of originals) fs.writeFileSync(file(name), before);
     originals.clear();
   }
-  let hookObservations;
   const check = () => {
-    hookObservations ??= stageHookCases(scratch);
-    const { digest, results } = hookObservations;
     // Mutations to JS modules loaded by this validator must run in a child Node process
-    // so Node evaluates the mutated module code; pure document/hook mutations run in-process.
+    // so Node evaluates the mutated module code; pure document mutations run in-process.
     if (originals.has("scripts/validate-workflow.mjs") || originals.has("scripts/russian-stages.mjs")) {
-      return runNode([file("scripts/validate-workflow.mjs"), "--document-skeleton-only", "--ae6-hook-observations"], {
-        cwd: scratch, input: JSON.stringify({ digest, results }), stdio: ["pipe", "pipe", "pipe"],
+      return runNode([file("scripts/validate-workflow.mjs"), "--document-skeleton-only"], {
+        cwd: scratch, stdio: ["pipe", "pipe", "pipe"],
       });
     }
-    const found = runDocumentSkeletonChecks(scratch, { observed: { digest, results }, quiet: true });
+    const found = runDocumentSkeletonChecks(scratch, { quiet: true });
     if (found.length) {
       const error = new Error(found.join("\n"));
       error.stdout = "";
@@ -7496,8 +7437,6 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     restore(); check();
     if (mode === "reworded") return;
     console.log("PASS AE6 equivalent prose: skill, lane and cost rewordings green");
-    negative("changed helper hook refuses an allowed scout", () => change("templates/stage-helper-hook.mjs",
-      text => text + '\nprocess.exit(2);\n'), "stage helper hook fixture: allowed scout");
     for (const field of ["head", "phase_result"]) negative(`worker report missing top-level ${field}`,
       () => change("references/worker-contract.md", text => text.replace(new RegExp(`^  "${field}":\\s*[^\\n]+\\n`, "m"), "")),
       "worker report: missing mandatory machine field");

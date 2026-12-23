@@ -6,7 +6,7 @@
 node "$pack/scripts/workbench.mjs" host
 ```
 
-Для `desktop`, `cli` и `legacy` действуй по обычным правилам хоста. Для `workbench` используй установленный пакет и его роли без ручной сборки агентов в чате:
+Для `desktop`, `cli` и `legacy` действуй по обычным правилам хоста. Для `workbench` используй общие плагинные роли Mono (`mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`, `mono:qa`, `mono:{linear,code,web}-scout`) без создания файлов в `~/.claude*/agents`:
 
 ```sh
 pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
@@ -29,12 +29,12 @@ node "$pack/scripts/workbench.mjs" product
 target='{"project":"P-Q-23","projectId":"<UUID>"}'
 node "$pack/scripts/workbench.mjs" before --target "$target" --role "$stage_id"
 node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$stage_id" \
-  --config "$config" --definition "$definition" --name "$name" --session-started "$started" \
-  --session "$session" --target "$target"
+  --config "$config" --name "mono:$stage_id" --session "$session" --target "$target"
 ```
 
 - `$read_id` (необязательный `--read "$read_id"` в `before`, `check`, `dispatch`, `launch-claude`): ID вызова `RetrieveEntities` родителя в Linear; если не передать его в `before`, команда вернёт `read: null`, и флаг `--read` можно опустить.
-- Для создания проекта (`idea`): `target='{"create":true}'` (с `initiativeId` при привязке инициативы). Для новой самостоятельной задачи (`--role issue`, проверка `--role stage-handoff`): `target='{"create":true,"projectId":null}'`. Для зарегистрированной самостоятельной задачи: `{"issue":"Q-1","issueId":"<UUID>","projectId":null}`.
+- Продукт, путь к конфигу, корень установленного пака и цель передавай в тексте задания запуска: все роли общие из плагина, без копий на продукт и без хэша в имени. Если в настройках продукта для роли выбраны модель или усилие, отличные от умолчания шапки `agents/<роль>.md`, передай отличающиеся параметры `model` и/или `effort` в `Agent` (их возвращает `agentParams` из `agent-launch.mjs check`; совпадающие с шапкой не передавай).
+- Для создания проекта (`idea`): `target='{"create":true}'` (с `initiativeId` при привязке инициативы). Для новой самостоятельной задачи (`--role issue`, проверка `--role stage-handoff`, имя `mono:issue`): `target='{"create":true,"projectId":null}'`. Для зарегистрированной самостоятельной задачи: `{"issue":"Q-1","issueId":"<UUID>","projectId":null}`.
 - Для `design` используется одна роль `design`; выбранный инструмент (Paper, Wonder, Figma) передавай в тексте задания.
 - Вложи строку `order` из вывода `before` в задание субагенту; продолжай того же помощника через `SendMessage` с тем же поручением.
 - Разведчики плагина (`mono:linear-scout`, `mono:code-scout`, `mono:web-scout` из поля `helpers`) запускаются напрямую без отдельного `--definition` и без ритуала `READY`/`--caller` (см. [scout-launch.md](scout-launch.md)).

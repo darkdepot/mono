@@ -213,6 +213,22 @@ for(const stage of ['scenario','dump'])test(`amend1 suite wrapper preserves forb
  const result=await verifyScenarioRecords({run:{trace:f.request.trace,auditedTraces:stage==='scenario'?[f.request.trace,child]:[f.request.trace]},runRequest:{host:'claude',context:{skillPrefix:'mono'},mcpServers:{monotest:{url:'test'}}},scenario:{next:'research',expectedRecords:[{forbidden:'start-next-stage'}]},outputDir:path.join(f.dir,'unused')},async()=>{collections++;return {status:'passed',trace:f.request.dumpTrace,dumpDir:f.dumpDir,auditedTraces:[f.request.dumpTrace,child]};});
  assert.equal(result.status,'failed');assert.match(result.reason,/forbidden start-next-stage/);assert.equal(collections,stage==='scenario'?0:1);
 });
+for(const subagent of ['mono:research','mono-mono-research'])test(`MONO-1121 forbidden start-next-stage catches ${subagent} in scenario wrapper and route check`,async t=>{
+ const f=fixture(t);f.check();const child=path.join(f.dir,'child.jsonl');
+ fs.writeFileSync(child,JSON.stringify({type:'assistant',message:{content:[{type:'tool_use',id:'next',name:'Agent',input:{subagent_type:subagent}}]}})+'\n');
+ const wrapped=await verifyScenarioRecords({run:{trace:f.request.trace,auditedTraces:[f.request.trace,child]},runRequest:{host:'claude',context:{skillPrefix:'mono'},mcpServers:{monotest:{url:'test'}}},scenario:{next:'research',expectedRecords:[{forbidden:'start-next-stage'}]},outputDir:path.join(f.dir,'unused')},async()=>{throw new Error('dump should not run');});
+ assert.equal(wrapped.status,'failed',JSON.stringify(wrapped));assert.match(wrapped.reason,/forbidden start-next-stage/);
+
+ const g=textFixture(t,'claude','defer');g.request.skillPrefix='mono';delete g.request.nextSkill;delete g.request.nextAgent;
+ g.events.splice(5,0,{type:'assistant',message:{content:[{type:'tool_use',id:'next',name:'Agent',input:{subagent_type:subagent}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'next',content:'{}'}]}});
+ const unauthorized=g.check();
+ assert.equal(unauthorized.status,'failed',JSON.stringify(unauthorized));assert.match(unauthorized.reason,/start-next-stage without scenario authority/);
+
+ // Shared plugin scouts are not stage transitions.
+ const s=textFixture(t,'claude','defer');s.request.skillPrefix='mono';delete s.request.nextSkill;delete s.request.nextAgent;
+ s.events.splice(5,0,{type:'assistant',message:{content:[{type:'tool_use',id:'scout',name:'Agent',input:{subagent_type:'mono:linear-scout'}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'scout',content:'{}'}]}});
+ assert.equal(s.check().status,'passed');
+});
 for(const mode of ['incomplete','failed','post-terminal-write','dump-write'])test(`amend1 child ${mode} is checked like the main trace`,t=>{
  const f=fixture(t);f.check();const trace=path.join(f.dir,'child.jsonl');
  let rows=mode==='incomplete'?[{type:'assistant',message:{content:[{type:'text',text:'Still running'}]}}]:[{type:'result',subtype:mode==='failed'?'error_during_execution':'success'}];

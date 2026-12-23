@@ -765,9 +765,12 @@ test('T4.4: Probe 41 (pub 0 RENAME_SWAP intact reserve, missing/tampered fallbac
   assert.equal(pub2.number, 2);
   assert.ok(pub2.testIds.includes('cl-keep-1'));
 
-  // Capture v1.2.0 role file mtimes in both profiles before failing v1.3.0 upgrade.
-  const v12ClaudeRole = path.join(f.claude, 'agents', fs.readdirSync(path.join(f.claude, 'agents'))[0]);
+  // Pre-seed a legacy role file in ~/.claude/agents; shared-role installs must neither create new files nor touch existing ones.
+  fs.mkdirSync(path.join(f.claude, 'agents'), { recursive: true });
+  const v12ClaudeRole = path.join(f.claude, 'agents', 'mono-legacy-wb-aaaaaaaaaaaaaaaaaaaa-handoff.md');
+  fs.writeFileSync(v12ClaudeRole, '# pre-existing legacy role\n');
   const v12RoleMtimeBefore = fs.lstatSync(v12ClaudeRole).mtimeMs;
+  assert.deepEqual(fs.readdirSync(path.join(f.claude, 'agents')), ['mono-legacy-wb-aaaaaaaaaaaaaaaaaaaa-handoff.md']);
 
   // Fail ONLY the second profile (.claude-depot) on v1.3.0 -> triggers unified rollback of BOTH profiles to v1.2.0 under NEW publication #3!
   atomicJson(path.join(f.tmp, 'fault.json'), { failRef: 'v1.3.0', failProfile: '.claude-depot' });

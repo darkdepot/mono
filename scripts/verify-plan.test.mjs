@@ -102,7 +102,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   }
   for (const [step, count, files] of [["agent-launch", 4, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 8],
     ["skills", 5, 11], ["idea-gates", 3, 9], ["watcher-launch", 5, 5], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1],
-    ["validate-workflow", 3, 1], ["workbench-agent-prune", 3, 1], ["fast-review-auto-merge", 2, 1]]) {
+    ["validate-workflow", 3, 1], ["fast-review-auto-merge", 2, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
@@ -329,7 +329,7 @@ exit 0
     ["example markdown", ["examples/consumer-dogfood.md"], {}],
     ["code file", ["docs/a.md", "scripts/verify.mjs"], {}],
     ["non-doc file inside docs", ["docs/helper.mjs"], {}],
-    ["template hook script", ["templates/stage-helper-hook.mjs"], {}],
+    ["plugin agent markdown", ["agents/idea.md"], {}],
     ["skill shell hook", ["skills/orchestrate/templates/orchestrator-compaction-hook.sh"], {}],
     ["skill json schema", ["skills/code-review/reviewer.schema.json"], {}],
     ["example json config", ["examples/landing-config.json"], {}],

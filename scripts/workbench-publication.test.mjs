@@ -697,8 +697,6 @@ test('Transitioning chat refusals never advise opening a new chat (T2 item 10), 
     return true;
   });
 
-  const hookSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts/workbench-hook.mjs'), 'utf8');
-  assert.doesNotMatch(hookSource, /откройте новый чат|process\.exit\(2\)/u);
   const installSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts/workbench-install.mjs'), 'utf8');
   assert.doesNotMatch(installSource, /откройте новый чат/u);
 

@@ -117,19 +117,22 @@ function progress(action, args, resumeLaunch) {
 }
 
 async function launchClaudeQa(identity, args, checkExpected, budget) {
+  const name = args.name ?? 'mono:qa';
+  const isWorkbench = Boolean(checkExpected) || wbName(name);
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
-    definition: args.definition, name: args.name, 'session-started': args['session-started'] }, {}, budget);
+    definition: args.definition, name, 'session-started': args['session-started'] }, {}, budget);
   const recordingExtension = args.recording;
   const videoOmissionReason = args['video-omission-reason'];
   if ((recordingExtension === undefined) === (videoOmissionReason === undefined) ||
       (recordingExtension !== undefined && !['cast', 'webm', 'mp4'].includes(recordingExtension))) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
-  const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: args.name,
-    ...(wbName(args.name) ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
+  const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: name,
+    ...(isWorkbench ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
-  return checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
+  const opened = checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
+  return route.agentParams ? { ...opened, agentParams: route.agentParams } : opened;
 }
 
 function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
@@ -140,7 +143,7 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
     if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
-    verifyClaudeQaLog(log, agentId, launch, wbName(launch.agent), budget);
+    verifyClaudeQaLog(log, agentId, launch, Boolean(launch.workbench) || wbName(launch.agent), budget);
     const open = openPassReason(identity.root, identity.issue, identity.head, identity.scope);
     if (open) throw new Error(open);
     return activeClaudeQaPublication(identity, agentId);
@@ -152,7 +155,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     const [command, ...argv] = argvInput;
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
     const budget = processBudget();
-    const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench';
+    const workbench = wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench';
     const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command, budget) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
@@ -166,7 +169,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--launch-id <id> (Workbench report)]' +
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
       ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
-      ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --definition <file> --name <agent> --session-started <ISO> (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
+      ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
       ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +

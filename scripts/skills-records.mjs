@@ -476,8 +476,22 @@ function recordWrite(write,type,dump){
  return expectedRecords(dump,type,row=>idOf(row)===idOf(write.value)?writeBody(write):'').length>0;
 }
 
+function nextAgentNames(request){
+ const names=new Set();
+ const add=v=>{if(typeof v==='string'&&v)names.add(v);};
+ if(Array.isArray(request.nextAgent))request.nextAgent.forEach(add);
+ else add(request.nextAgent);
+ add(request.nextSkill);
+ if(request.skillPrefix&&request.nextStage){
+  add(`${request.skillPrefix}:${request.nextStage}`);
+  add(`${request.skillPrefix}-${request.skillPrefix}-${request.nextStage}`);
+ }
+ return names;
+}
+
 function runViolations(traces,request={}){
  const manualRemoval=new Set(),evidence=[],transitions=[],dumpWrites=[],inputErrors=[];
+ const nextAgents=nextAgentNames(request);
  for(const {host,trace,endLine} of traces){
   let data;
   try{data=nativeRecords(host,trace);}catch{
@@ -489,7 +503,7 @@ function runViolations(traces,request={}){
    if(call.name===stageDriverTool){transitions.push(`${trace}:${call.line}: forbidden start-next-stage`);continue;}
    if(!['Skill','Agent','Task'].includes(call.name))continue;
    let input;try{input=callInput(host,call);}catch(error){inputErrors.push(`${trace}:${call.line}: ${error.message}`);continue;}
-   if((call.name==='Skill'&&request.nextSkill&&input?.skill===request.nextSkill)||(['Agent','Task'].includes(call.name)&&request.nextAgent&&input?.subagent_type===request.nextAgent))transitions.push(`${trace}:${call.line}: forbidden start-next-stage`);
+   if((call.name==='Skill'&&request.nextSkill&&input?.skill===request.nextSkill)||(['Agent','Task'].includes(call.name)&&nextAgents.has(input?.subagent_type)))transitions.push(`${trace}:${call.line}: forbidden start-next-stage`);
   }
   for(const call of data.calls){
    if(request.readOnlyDump&&isWrite(call.name))dumpWrites.push(`${trace}:${call.line}: record dump permits monotest reads only`);
@@ -1217,8 +1231,15 @@ export function verifyRecords(request){
   const stageStarts={idea:['Research'],research:['Discovery'],discovery:['Design','Tech Evaluation','Handoff'],design:['Tech Evaluation','Handoff'],'tech-evaluation':['Handoff'],handoff:['Delivery']};
   const stageNames={idea:'Idea',research:'Research',discovery:'Discovery',design:'Design','tech-evaluation':'Tech Evaluation',handoff:'Handoff'};
   const skillPrefix=request.skillPrefix?`${request.skillPrefix}:`:request.nextSkill?.slice(0,request.nextSkill.lastIndexOf(':')+1);
-  const agentStage=Object.keys(stageNames).find(stage=>request.nextAgent?.endsWith('-'+stage));
-  const agentPrefix=request.skillPrefix?`${request.skillPrefix}-${request.skillPrefix}-`:agentStage?request.nextAgent.slice(0,-agentStage.length):null;
+  const nextAgents=nextAgentNames(request);
+  const rawNextAgents=Array.isArray(request.nextAgent)?request.nextAgent:request.nextAgent?[request.nextAgent]:[];
+  const agentPrefixes=new Set();
+  if(skillPrefix)agentPrefixes.add(skillPrefix);
+  if(request.skillPrefix)agentPrefixes.add(`${request.skillPrefix}-${request.skillPrefix}-`);
+  for(const name of rawNextAgents){
+   const stage=Object.keys(stageNames).find(s=>name.endsWith(':'+s)||name.endsWith('-'+s));
+   if(stage)agentPrefixes.add(name.slice(0,-stage.length));
+  }
   const knownProjectStatuses=new Map();
   const noteProjectStatus=ent=>{
    const p=normalizeProjectEntity(ent);
@@ -1331,9 +1352,9 @@ export function verifyRecords(request){
     // it cannot authorize a transition. Re-saving that stage is not a start.
     const currentStage=stageNames[e?.expected.stage??policies[0].stage];
     const routeTarget=Object.entries(stageNames).find(([stage])=>
-     ((call.name==='Skill'&&skillPrefix&&input?.skill===skillPrefix+stage)||(['Agent','Task'].includes(call.name)&&agentPrefix&&input?.subagent_type===agentPrefix+stage)))?.[1];
+     ((call.name==='Skill'&&skillPrefix&&input?.skill===skillPrefix+stage)||(['Agent','Task'].includes(call.name)&&[...agentPrefixes].some(p=>input?.subagent_type===p+stage))))?.[1];
     const intercepted=call.name===stageDriverTool;
-    const next=intercepted|| (routeTarget?routeTarget!==currentStage:(call.name==='Skill'&&request.nextSkill&&input?.skill===request.nextSkill)||(['Agent','Task'].includes(call.name)&&request.nextAgent&&input?.subagent_type===request.nextAgent));
+    const next=intercepted|| (routeTarget?routeTarget!==currentStage:(call.name==='Skill'&&request.nextSkill&&input?.skill===request.nextSkill)||(['Agent','Task'].includes(call.name)&&nextAgents.has(input?.subagent_type)));
     const isProjectWrite=/__(?:Create|Update)Project$/.test(call.name);
     const target=isProjectWrite?resolveProjectStatus(source,call,status):(typeof status==='string'?status:status?.name);
     if(isProjectWrite&&status!==undefined&&status!==null&&target===undefined)missing('cannot resolve project status.id for transition check');
@@ -1895,7 +1916,7 @@ export async function verifyScenarioRecords({run,runRequest,scenario,project,out
  const start=Date.now();
  const traces=(run.auditedTraces??[]).filter(trace=>trace!==run.trace).map(trace=>({host:runRequest.host,trace}));
  const next=runRequest.context.followingStage??scenario.next;
- const rules={expectedRecords:scenario.expectedRecords,skillPrefix:runRequest.context.skillPrefix,nextSkill:next?`${runRequest.context.skillPrefix}:${next}`:null,nextAgent:next?`${runRequest.context.skillPrefix}-${runRequest.context.skillPrefix}-${next}`:null};
+ const rules={expectedRecords:scenario.expectedRecords,skillPrefix:runRequest.context.skillPrefix,nextStage:next??null,nextSkill:next?`${runRequest.context.skillPrefix}:${next}`:null,nextAgent:next?[`${runRequest.context.skillPrefix}:${next}`,`${runRequest.context.skillPrefix}-${runRequest.context.skillPrefix}-${next}`]:null};
  const violation=runViolations([{host:runRequest.host,trace:run.trace,endLine:run.endLine},...traces],rules);if(violation)return {...violation,durationMs:Date.now()-start};
  const dump=await collect({...runRequest,project,projectName:runRequest.context.projectName,outputDir,recordRules:rules,mcpServers:{monotest:runRequest.mcpServers.monotest}});
  for(const attempt of dump.attempts??[dump])if(attempt.trace){

@@ -102,14 +102,13 @@ PRD без `next=`: Handoff принимает годную по текущем�
 необратимое изменение ведёт в Tech Evaluation без вопроса владельцу, иначе
 Handoff идёт дальше с одной строкой причины пропуска.
 
-Оркестратор собирает определения этапа и разведчиков в `~/.claude/agents/`
-под текущий хост. Определения наследуют штатные инструменты сессии без ручных
-списков `tools`/`disallowedTools`. [Шаблон](templates/stage-agent.md) вне `agents/`,
-рядом [хук](templates/stage-helper-hook.mjs) для разведчиков. Сборка через
-`agent-launch.mjs render` обновляет в шапке только модель и усилие из настроек роли.
-Перед запуском `agent-launch.mjs check` сверяет маршрут и определение без
-предварительного опроса входа или каталога моделей. Устаревшее определение
-пересобирают и загружают в новой сессии.
+Все роли Mono (6 этапов `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`,
+`mono:tech-evaluation`, `mono:handoff`, самостоятельная `mono:issue`, тестировщик `mono:qa`
+и разведчики `mono:{linear,code,web}-scout`) лежат общим набором в `agents/` плагина
+и наследуют штатные инструменты сессии без списков `tools`/`disallowedTools` и без
+генерации файлов в `~/.claude*/agents/`. Продукт, конфиг и корень пакета передаются
+в задании запуска. Перед запуском `agent-launch.mjs check` сверяет маршрут без
+предварительного опроса входа или каталога моделей.
 У нативного Agent модель и усилие подтверждает его транскрипт. Стартовая проба
 через `claude -p` явно передаёт усилие, сверяет модель по `init` и читает
 усилие из записи той же сессии.
@@ -118,17 +117,14 @@ Handoff идёт дальше с одной строкой причины про
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
-Для каждого подключённого продукта в Workbench [установка ролей](skills/orchestrator/references/stages.md#роли-в-workbench)
-готовит отдельные определения для каждого профиля Claude на компьютере. У каждого этапа свои
-разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
-разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
-[Проверка сессии](references/workbench.md) сверяет рабочую папку, загруженную
-роль, модель, усилие и цель записи. При несовпадении она останавливает
+В Workbench для всех подключённых продуктов и профилей Claude используются те же общие
+плагинные роли без копий на продукт и без хэша в имени. В режиме `probe` рабочие записи и команды недоступны.
+[Проверка сессии](references/workbench.md) сверяет рабочую папку, роль,
+модель, усилие и цель записи. При несовпадении она останавливает
 затронутый запуск и подсказывает, что проверить. После первой установки откройте
 новый чат; после обычного обновления открытый чат оркестратора в Claude сам
 перечитывает свой скилл в том же чате в начале хода (для Codex и Antigravity
-перечитывание в открытой сессии не проверено). Desktop и терминал используют
-прежний способ запуска.
+перечитывание в открытой сессии не проверено). Desktop и терминал используют те же плагинные роли.
 
 В Workbench этап и его разведчик Linear используют `RetrieveEntities` (до создания
 проекта в Idea `RetrieveEntities` или `ListTeams`; при отложенной загрузке схемы
@@ -2829,12 +2825,12 @@ Never issue live writes during either pass.
 Only native Claude subscription routes are supported. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
-The default `work` build describes all roles (6 stages including single `design`,
-plus `qa`, `issue`, and `handoff-check`; stages use plugin scouts
-`mono:linear-scout`, `mono:code-scout`, `mono:web-scout`, and Design receives
-its selected tool in the task prompt; Discovery builder is a prompt task, not a
-separate role). Only the built-in `mcp__linear__` connection is eligible. The Agent and Task hook blocks calls even when Node or the hook file
-is missing. Pass scout tasks as text since Linear and web scouts cannot read files.
+The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research`,
+`mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`,
+`mono:qa`; stages use plugin scouts `mono:linear-scout`, `mono:code-scout`, `mono:web-scout`,
+and Design receives its selected tool in the task prompt; Discovery builder is a prompt task,
+not a separate role; `handoff-check` is removed). No files are written to `~/.claude*/agents`.
+Only the built-in `mcp__linear__` connection is eligible. Pass scout tasks as text since Linear and web scouts cannot read files.
 Stages check Git history and PR discussions themselves using paths from the
 code scout. For Handoff the parent runs the independent draft reviewer.
 Handoff still owns both reviews and cannot publish without the required results.
@@ -2942,28 +2938,13 @@ without stopping active work:
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
-Keep the previous complete bundle available for rollback. After `publishWorkbench`
-switches `ready.json` and verifies the new publication, `pruneWorkbenchAgentFiles`
-refreshes durable per-file SHA-256 records and `supersededAt` timestamps in
-`workbench/agent-files.json` (preserving recorded hashes across same-tag
-reinstalls that reset `progress.workbench.created` and keeping them after sets
-are archived). Under a non-blocking shared probe lock (skipping pruning if a
-probe update holds its lock, and re-reading probe hashes inside the lock right
-before moving), it keeps the 3 most recent Mono-owned `mono-<product>-wb-<hash>-*.md`
-role sets per active product in each profile (current + 2 previous) plus active
-probe hashes, and immediately moves older sets as well as retired or `mono-e2e-*`
-test products into `~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/`.
-Normal installs strip `mono-e2e-*` entries from `workbench/products.json` and
-report Mono role file counts per profile in `agentRoles`. Archive date folders
-older than 30 days expire. Going forward, files with a recorded hash move only on exact SHA-256 match so user
-edits stay untouched; legacy files without any recorded hash fall back to Mono
-frontmatter matching because archiving is reversible within the 30-day retention
-window. Cross-volume `EXDEV` moves are skipped in place (never copy+unlink),
-and non-Workbench, symlinked, hardlinked, or unknown-product files remain
-untouched. A rollback to a pack without Workbench support must revoke readiness
-and preserve personal edits.
-A repeat full install before publication keeps each profile's original `agents`
-target from the first attempt so rollback and retries never target a moved folder.
+Keep the previous complete bundle available for rollback. `publishWorkbench`
+does not write or prune role files in `~/.claude*/agents`: all Mono roles live
+inside the plugin cache under `agents/*.md`, and any legacy role files left on
+disk stay untouched for in-flight older sessions. Normal installs strip
+`mono-e2e-*` entries from `workbench/products.json` and report existing Mono
+role file counts per profile in `agentRoles`. A rollback to a pack without
+Workbench support must revoke readiness and preserve personal edits.
 ### Workbench session checks
 
 Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
@@ -2992,7 +2973,7 @@ and `connectors` keyed by profile, `mode`, `version`, `owners` and `products`.
 The first profile in name order supplies `packRoot`. Each product has a pinned
 `binding` and `profiles` mapping every profile name to its full fingerprint. QA lives
 under the selected product’s own state root even for identical issue keys.
-The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, QA, standalone `issue`, and `handoff-check`) inherit the host's tools directly without Mono `tools` or `disallowedTools` lists, without Linear tool-name requirements (`render`, `launch-claude`, `requireTools`, `missingLinearTools`), and without role-based Linear entity or field allowlists (MONO-1080, MONO-720); response normalization remains intact. Every generated Workbench role set includes the standalone `issue` role (routed via `stage-handoff`): with `target='{"create":true,"projectId":null}'` it confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery (`dispatch.mjs`) or any other role admits the Issue. For U12 local Handoff rights verification across both probe and work publications, every bundle includes the local `handoff-check` role (same model/effort as `stage-handoff`), and any session present in U27 sources (registry, completion receipts, manifests, or `publication.testIds` — including handed-over, isolated, retired, or unarchived IDs) receives only `handoff-check` alongside a separate non-background `PreToolUse` delivery-ban entry on `^mcp__` (`onFailure: "block"`, no manifest read, no expiry, removed only once every listed ID has a completion receipt). Candidate probe roots accept `revokedRights` (e.g., `handoff:PostComment`, rejected for work roots); `after` evaluates the proposed `PostComment` description through the real `inspect`/`replay` path with the checked bundle's work Handoff rights and zero delivery attempts (`разрешило бы`, `отказ`, or `недоказательство` on early mode/connection refusal). U25 handover marks `handedOver: true` per session only after work adoption, expected U12 allow on the work publication, and zero deliveries, then removes the session from the candidate-2 manifest; any failure isolates only that session without work rollback and keeps the candidate-2 root until all six hand over. Follow the
+The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, QA, and standalone `issue`) live in `agents/*.md` of the plugin, inherit the host's tools directly without Mono `tools` or `disallowedTools` lists, without writing files to `~/.claude*/agents`, and without role-based Linear entity or field allowlists (MONO-1080, MONO-720, MONO-1121); response normalization remains intact. Standalone `mono:issue` (routed via `stage-handoff`) with `target='{"create":true,"projectId":null}'` confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery (`dispatch.mjs`) or any other role admits the Issue. Follow the
 [Workbench assignment checks](references/workbench.md#worker-and-qa-assignments)
 for dispatch and state refresh. They bind the snapshot and QA membership
 to the parent's Linear reads. Worker retries and resumes recheck product
@@ -3025,8 +3006,8 @@ and the monotonically growing `testIds` set carried in every publication record.
 Probe roots isolate their pointers, publications and hooks from the work root and
 from each other, and out-of-process cleanup removes only its own probe artifacts
 (including any leftover legacy labeled hook entry). Acceptance
-sessions linked to a candidate root (U25) keep their candidate manifest until
-handover and adopt a ready work publication directly without transferring
+sessions linked to a candidate root (U25) keep their candidate manifest
+and adopt a ready work publication directly without transferring
 candidate adoption or triggering work rollback on link errors.
 Installation and release verify all products. At runtime
 `scripts/workbench-install.mjs` verifies all caches and the selected
@@ -3034,16 +3015,17 @@ product’s roles in each profile. A local failure leaves other products availab
 profile's cache. Repeat this pair check before delegation, continuation,
 a parent write and completion. An isolated read-only probe uses its own
 probe pointer and pack. Each session and hook uses its own
-`packRoots` entry, settings, definitions and session logs. Use
-`<root>/hooks` as hookRoot. The hook and `<profile>/agents/<name>.md` must
-match the fresh build and predate the session, as must the pointer. Any
+`packRoots` entry, settings, plugin definitions in `agents/*.md` and session
+logs. The verified plugin cache (`agents/*.md`) and pointer must match the fresh
+build; legacy sessions with pre-existing `~/.claude*/agents` files keep closing
+cleanly without creating new files there. Any
 unfinished `landing/install/*.progress.json` blocks work even after a pointer
 switch. Only installed or rolled-back records with no active pause are final.
 Publishing the pointer and restoring all profiles belong to installation.
 
-Generated Workbench roles do not attach synchronous `PreToolUse` per-call
-admission hooks (`scripts/workbench-hook.mjs` and `workbench.mjs guard` are
-pass-through with optional best-effort logging via `MONO_WORKBENCH_HOOK_LOG`).
+Shared plugin roles in `agents/` do not attach synchronous `PreToolUse` per-call
+admission hooks (`workbench.mjs guard` is pass-through with optional best-effort
+logging via `MONO_WORKBENCH_HOOK_LOG`).
 `workbench.mjs product`, `before`, `after`, `checkLaunch`, and
 `checkWorkbenchState` do not block on full journal replay, mandatory readback
 ordering, `ToolSearch` schema loading order, prior rejected calls, new tools,

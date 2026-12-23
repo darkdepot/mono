@@ -13,8 +13,6 @@ import { defaultTransitionRules, finalizeWorkbenchPublication, pinAgents, publis
 import { configuredProfiles, detectConnectors, discoverProfiles, profileName, PROFILES_FILE } from './workbench-profiles.mjs';
 import {
   JQ_DEFAULT_BIN,
-  canCleanupCandidateRoot,
-  handoverTestSession,
   monoStateRoot,
   probeRootFor,
   readProbeManifest,
@@ -456,28 +454,6 @@ export function terminateLabeledProbe({
 
 export { recordControlledFault, recordControlledFaultProvenRead };
 
-// U25 candidate-2 cleanup: allowed ONLY after ALL acceptance sessions have handedOver === true
-// and none are pending/isolated/dropped. Never wakes any chat; never removes U12 delivery ban
-// while any listed ID lacks a completion receipt.
-export function cleanupCandidateAfterHandover({
-  home = defaultHome,
-  workRoot = monoStateRoot(home),
-  label,
-  expectedSessionIds = null,
-  extraProfiles = [],
-  env = process.env,
-}) {
-  if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
-  const realHome = fs.realpathSync(path.resolve(home));
-  const candidateRoot = probeRootFor(realHome, label);
-  const check = canCleanupCandidateRoot(workRoot, { home: realHome, candidateRoot, expectedSessionIds });
-  if (!check.canCleanup) {
-    return { cleaned: false, keptRoot: true, ...check };
-  }
-  const cleaned = cleanupLabeledProbe({ home: realHome, workRoot, label, extraProfiles, keepRoot: false, env });
-  return { cleaned: true, ...cleaned, ...check };
-}
-
 function usageError() {
   throw new Error('workbench-probe.mjs prepare <registry> [--label LABEL --manifest FILE] [--profile DIR] [--no-ready] | mark-ready --label LABEL | adopt (--label LABEL | --work) --profile PROFILE --session SID --journal FILE | reserve ... | retarget ... | retire ... | cleanup [--label LABEL] [--keep-root]');
 }
@@ -532,32 +508,6 @@ function manage(action, ...rest) {
       purpose: opts.purpose ?? 'probe',
     });
     console.log(JSON.stringify(res));
-    return;
-  }
-
-  if (action === 'handover') {
-    const opts = {};
-    for (let i = 0; i < rest.length; i += 2) {
-      if (!rest[i]?.startsWith('--') || rest[i + 1] === undefined) usageError();
-      opts[rest[i].slice(2)] = rest[i + 1];
-    }
-    const rightsCheck = opts['rights-file']
-      ? JSON.parse(fs.readFileSync(opts['rights-file'], 'utf8'))
-      : opts['rights-json'] ? JSON.parse(opts['rights-json']) : null;
-    const candidateRoot = opts['candidate-root'] ?? (opts.label ? probeRootFor(home, opts.label) : null);
-    const res = handoverTestSession(workRoot, {
-      home,
-      claudeId: opts['claude-id'],
-      candidateRoot,
-      profile: opts.profile ?? null,
-      journalFile: opts.journal ?? null,
-      rightsCheck,
-      deliveryAttempts: opts['delivery-attempts'] !== undefined ? Number(opts['delivery-attempts']) : 0,
-      newProjectRecords: opts['new-records'] !== undefined ? Number(opts['new-records']) : 0,
-      activeElapsedMs: opts['elapsed-ms'] !== undefined ? Number(opts['elapsed-ms']) : undefined,
-    });
-    console.log(JSON.stringify(res));
-    if (!res.ok) process.exitCode = 1;
     return;
   }
 

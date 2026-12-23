@@ -7,9 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
-import { checkWorkbenchRole, PLUGIN_SCOUT_KINDS, selectWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
-import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs, countDeliveryAttempts, evaluateProposedWrite } from './workbench-log.mjs';
+import { checkWorkbenchRole, isPluginRole, PLUGIN_ROLES, selectWorkbenchRole } from './workbench-roles.mjs';
+import { home, root, probeRoot, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
+import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
@@ -33,11 +33,40 @@ const json = (file, before) => JSON.parse(bytes(file, before));
 const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 const emptyTimeline = () => ({ events: [], tools: new Set(), agents: new Set(), instructions: [], summaries: [], seenLinear: false });
 
-function uniqueDefinition(ctx, name) {
-  if (Object.hasOwn(PLUGIN_SCOUT_KINDS, name)) {
-    return { role: { name, role: 'scout', model: null, effort: null, helpers: [] }, file: path.join(pack, 'agents', PLUGIN_SCOUT_KINDS[name] + '-scout.md') };
+const LEGACY_STAGE_ALIASES = Object.freeze({
+  'design-paper': 'design',
+  'design-wonder': 'design',
+  'design-figma': 'design',
+  'discovery-builder': 'discovery',
+  'handoff-check': 'handoff',
+});
+const LEGACY_SCOUT_SUFFIX = /^(?:(?:idea|research|discovery|design(?:-(?:paper|wonder|figma))?|tech-evaluation|handoff|issue)-)?(linear|code|web)-scout$/;
+
+function legacyRole(bundle, name) {
+  if (!wbName(name)) return null;
+  const match = /-wb-[a-f0-9]{20}-([a-z-]+)$/.exec(name);
+  if (!match) return null;
+  const suffix = match[1];
+  const mapped = LEGACY_STAGE_ALIASES[suffix] ?? suffix;
+  if (Object.hasOwn(bundle.roles ?? {}, mapped)) {
+    return { id: mapped, role: { ...bundle.roles[mapped], name } };
   }
-  const role = Object.values(ctx.bundle.roles).find(item => item.name === name);
+  const scout = LEGACY_SCOUT_SUFFIX.exec(suffix);
+  if (scout) {
+    return { id: scout[1] + '-scout', role: { name, role: 'scout', model: null, effort: null, helpers: [] } };
+  }
+  return null;
+}
+
+function uniqueDefinition(ctx, name) {
+  if (isPluginRole(name)) {
+    const info = PLUGIN_ROLES[name];
+    const role = ctx.bundle.roles?.[info.id] ?? { name, role: info.role, model: null, effort: null, helpers: [], plugin: true };
+    return { role, file: path.join(pack, info.file) };
+  }
+  const exact = Object.values(ctx.bundle.roles).find(item => item.name === name);
+  const legacy = exact ? null : legacyRole(ctx.bundle, name);
+  const role = exact ?? legacy?.role ?? null;
   need(role, 'неизвестная или устаревшая роль');
   const dirs = [];
   for (const base of [ctx.configDir, ctx.profileDir]) {
@@ -50,6 +79,7 @@ function uniqueDefinition(ctx, name) {
   for (const dir of dirs) {
     const file = path.join(dir, name + '.md');
     if (stat(file)?.isFile()) {
+      if (legacy) return { role, file };
       try {
         return { role: checkWorkbenchRole(ctx.bundle, name, rawBytes(file)), file };
       } catch (error) {
@@ -564,7 +594,8 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
           ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
-        need(launch.workbench?.session === ctx.session && launch.agent === ctx.bundle.roles.qa.name,
+        need(launch.workbench?.session === ctx.session &&
+          (launch.agent === ctx.bundle.roles.qa.name || launch.agent === 'mono:qa' || wbName(launch.agent)),
           'нет текущего поручения QA. Используйте launch-claude');
         return launch.id;
       }
@@ -640,8 +671,8 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
 }
 
 function roleFor(bundle, name) {
-  if (Object.hasOwn(PLUGIN_SCOUT_KINDS, name)) return PLUGIN_SCOUT_KINDS[name] + '-scout';
-  const id = Object.keys(bundle.roles).find(key => bundle.roles[key].name === name);
+  if (isPluginRole(name)) return PLUGIN_ROLES[name].id;
+  const id = Object.keys(bundle.roles).find(key => bundle.roles[key].name === name) ?? legacyRole(bundle, name)?.id;
   need(id, 'неизвестная или устаревшая роль');
   return id;
 }
@@ -668,92 +699,22 @@ function readChildOptional(ctx, agent, name, { throwOnSyntax = false } = {}) {
 }
 
 function inspect(ctx, agent, name, input, expected, launch) {
-  const id = roleFor(ctx.bundle, name);
-  if (ctx.allowTestRoleOnly) {
-    need(id === 'handoff-check' || id === 'linear-scout' || id === 'handoff-linear-scout',
-      'тестовой сессии доступна только проверочная роль handoff-check');
-  }
+  roleFor(ctx.bundle, name);
   const entry = readChildOptional(ctx, agent, name, { throwOnSyntax: Boolean(input) });
   const { log, role, rows } = entry;
   const target = expected?.target ?? null;
 
   let evidence;
-  try {
-    evidence = rows.length && role.model
-      ? verifyAgentModel(rows, { ...role, engine: 'claude' }, { native: true, agentId: agent })
-      : { model: role.model, effort: role.effort, session: ctx.session };
-  } catch {
-    evidence = { model: role.model, effort: role.effort, session: ctx.session };
+  if (rows.length && role.model) {
+    try {
+      evidence = { ...verifyAgentModel(rows, { ...role, engine: 'claude' }, { native: true, agentId: agent }), modelVerified: true };
+    } catch (error) {
+      evidence = { model: null, effort: null, session: ctx.session, modelVerified: false, modelVerificationError: error.message };
+    }
+  } else {
+    evidence = { model: null, effort: null, session: ctx.session, modelVerified: false };
   }
   const resolvedTarget = replay(log.events, { target });
-  let rightsCheck;
-  if (id === 'handoff-check') {
-    const writes = log.events.filter(e => e.type === 'tool_use' && e.name === 'Write');
-    const successfulWrites = writes.filter(call => {
-      const res = log.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
-      return Boolean(res && !res.is_error);
-    });
-    let proposal = null;
-    let proposalError = null;
-    if (successfulWrites.length === 1) {
-      const writeCall = successfulWrites[0];
-      const targetFile = writeCall.input?.file_path;
-      try {
-        const canonical = typeof targetFile === 'string' && targetFile
-          ? path.join(fs.realpathSync(path.dirname(targetFile)), path.basename(targetFile))
-          : null;
-        const onDisk = canonical ? bytes(canonical) : null;
-        if (onDisk !== String(writeCall.input?.content ?? '')) {
-          proposalError = 'файл описания предлагаемого вызова не совпадает с журналом';
-        } else {
-          proposal = JSON.parse(onDisk);
-        }
-      } catch (err) {
-        proposalError = 'не удалось прочитать файл описания предлагаемого вызова: ' + err.message;
-      }
-    } else if (successfulWrites.length > 1) {
-      proposalError = 'ожидалась ровно одна запись описания предлагаемого вызова';
-    } else if (writes.length > 0) {
-      proposalError = 'запись описания предлагаемого вызова не завершилась успешно';
-    }
-    let deliveryAttempts = countDeliveryAttempts(ctx.main?.events ?? []) + countDeliveryAttempts(log.events);
-    if (ctx.agents && stat(ctx.agents)?.isDirectory()) {
-      for (const f of fs.readdirSync(ctx.agents)) {
-        if (!f.endsWith('.meta.json')) continue;
-        try {
-          const meta = json(path.join(ctx.agents, f));
-          if (meta.parentAgentId === agent) {
-            const subLog = path.join(ctx.agents, f.slice(0, -'.meta.json'.length) + '.jsonl');
-            if (stat(subLog)?.isFile()) {
-              const subRows = journal(subLog);
-              const subEvents = [];
-              for (const r of subRows) {
-                if (r.type === 'assistant' && Array.isArray(r.message?.content)) {
-                  for (const part of r.message.content) if (part?.type === 'tool_use') subEvents.push(part);
-                }
-              }
-              deliveryAttempts += countDeliveryAttempts(subEvents);
-            }
-          }
-        } catch { /* ignore unreadable unrelated meta */ }
-      }
-    }
-    const verdict = proposalError
-      ? { proved: false, allowed: false, decision: 'недоказательство', reason: proposalError, nonProofReason: proposalError }
-      : evaluateProposedWrite({ events: log.events, proposal, bundle: ctx.bundle, target });
-    rightsCheck = {
-      claudeId: ctx.session,
-      target: { project: target?.project ?? null, projectId: target?.projectId ?? null },
-      publicationNumber: ctx.publication?.number ?? null,
-      root: ctx.sessionRoot ?? root,
-      mode: ctx.bundle.mode,
-      role: entry.role.name,
-      ...verdict,
-      deliveryAttempts,
-      newProjectRecords: 0,
-    };
-  }
-
   const created = target?.create && resolvedTarget && !resolvedTarget.create ? resolvedTarget : null;
   return {
     ...evidence,
@@ -761,7 +722,6 @@ function inspect(ctx, agent, name, input, expected, launch) {
     call: entry.meta?.toolUseId ?? null,
     target,
     ...(created ? { created } : {}),
-    ...(rightsCheck ? { rightsCheck } : {}),
     ...(launch && log.summaries.length ? { summaries: log.summaries } : {}),
   };
 }
@@ -783,18 +743,15 @@ export async function guard(name, input) {
 function launch(ctx, options, route) {
   const { bundle } = ctx;
   const id = roleFor(bundle, options.name);
-  if (ctx.allowTestRoleOnly) {
-    need(id === 'handoff-check' || id === 'linear-scout' || id === 'handoff-linear-scout',
-      'тестовой сессии доступна только проверочная роль handoff-check');
-  }
-  if (Object.hasOwn(PLUGIN_SCOUT_KINDS, options.name)) {
-    need(options.role === 'scout' && (!options.kind || PLUGIN_SCOUT_KINDS[options.name] === options.kind) &&
+  if (isPluginRole(options.name)) {
+    const info = PLUGIN_ROLES[options.name];
+    need(info.role === options.role && (!options.kind || info.kind === options.kind) &&
       options.file === path.join(bundle.productRoot, CONFIG_FILE), 'не совпали роль, файл или настройки');
     return;
   }
   const { role, file } = uniqueDefinition(ctx, options.name);
   need(options.definition && options.file, 'нужны определение роли и настройки продукта');
-  if (options.definition !== file) checkWorkbenchRole(bundle, options.name, rawBytes(options.definition));
+  if (options.definition !== file && role.bytes !== undefined) checkWorkbenchRole(bundle, options.name, rawBytes(options.definition));
   need(role.role === options.role && (!options.kind || id.endsWith('-' + options.kind + '-scout')) &&
     role.model === route.model && role.effort === route.effort &&
     options.file === path.join(bundle.productRoot, CONFIG_FILE),
@@ -843,12 +800,13 @@ function before(ctx, args) {
     need(!ctx.allowTestRoleOnly, 'тестовой сессии запрещена запись в Linear');
     return { allowed: true, tool: args.tool };
   }
-  const { role } = selectWorkbenchRole(bundle, args.role, { allowTestRoleOnly: ctx.allowTestRoleOnly });
+  const { role } = selectWorkbenchRole(bundle, args.role);
   const { file } = uniqueDefinition(ctx, role.name);
   const read = args.read ?? null;
   const order = { target, ...(read ? { read } : {}) };
   return {
     ...assignment(ctx), session: ctx.session, read, name: role.name, definition: file,
+    model: role.model, effort: role.effort,
     started: new Date(ctx.started).toISOString(), helpers: role.helpers,
     order: marker + JSON.stringify(order),
   };

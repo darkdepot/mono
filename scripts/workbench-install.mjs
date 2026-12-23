@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { atomicJson, boundPackRoot, canonical, durableDirectory, isMain, readJson, syncDir, tryDescriptorLock, withLock } from './runtime.mjs';
+import { atomicJson, boundPackRoot, canonical, durableDirectory, isMain, readJson, syncDir, withLock } from './runtime.mjs';
 import { RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, codexProof, codexRef, codexEntries, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
@@ -14,7 +14,7 @@ import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench
 import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { atomicJson as atomicPubJson, claudeReadyDigest, classifySession, defaultTransitionRules, locateSessionJournal, markPublicationReady, monoStateRoot, preparePublication, prepareU4Bundle, probesBaseDir, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
+import { atomicJson as atomicPubJson, claudeReadyDigest, classifySession, defaultTransitionRules, locateSessionJournal, markPublicationReady, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
@@ -105,10 +105,20 @@ function sameAgents({ configDir, agents, pinned, home, allowedOwners }) {
 
 function verifyWorkbenchBundle(ctx, snapshots = new Map()) {
   const { bundle, configDir, cwd, home, allowedOwners } = ctx;
+  const roles = Object.values(bundle.roles);
+  const fileRoles = roles.filter(role => typeof role.bytes === 'string');
+  for (const role of roles) {
+    if (role.plugin && role.file) {
+      requireState(Boolean(stat(role.file)?.isFile()), 'нет плагинного определения ' + role.file);
+    }
+  }
+  if (bundle.hook) {
+    requireState(contents(bundle.hook.path) === bundle.hook.bytes, 'не совпадает защита ' + bundle.profile);
+  }
+  if (!fileRoles.length) return;
   const agents = sameAgents(ctx);
   const ownerHome = home ? fs.realpathSync(home) : path.dirname(configDir);
-  requireState(contents(bundle.hook.path) === bundle.hook.bytes, 'не совпадает защита ' + bundle.profile);
-  const names = Object.values(bundle.roles).map(role => role.name);
+  const names = fileRoles.map(role => role.name);
   for (const name of names) {
     const file = path.join(agents, name + '.md');
     const source = contents(file);
@@ -362,7 +372,7 @@ function build(location, places, version, expected, restoring, previous, initial
       const bundle = JSON.parse(execFileSync(process.execPath, [path.join(pack, 'scripts/workbench-roles.mjs'), ...args],
         { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }));
       requireState(bundle?.profile === profile && bundle.version === version && bundle.productRoot === cwd &&
-        bundle.mode === 'work' && bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs') &&
+        bundle.mode === 'work' && (!bundle.hook || bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs')) &&
         (!binding || canonical(bundle.binding) === canonical(binding)), 'не совпадает сборка ' + profile);
       row.profiles[profile] = bundle.fingerprint;
       bundles.push({ bundle, configDir: dir, cwd, agents, pinned, home, allowedOwners });
@@ -494,6 +504,8 @@ function creations(location, journal) {
 function writeBundles(bundles, journal, persist) {
   for (const ctx of bundles) {
     const { bundle, pinned } = ctx;
+    const fileRoles = Object.values(bundle.roles).filter(role => typeof role.bytes === 'string');
+    if (!bundle.hook && !fileRoles.length) continue;
     // Pin a missing directory just before this profile's first write. A
     // conflict in an earlier profile must leave later directories untouched.
     if (pinned && !pinned.identity) {
@@ -506,8 +518,8 @@ function writeBundles(bundles, journal, persist) {
     const check = () => sameAgents(ctx);
     const agents = check();
     materializeBatch([
-      { file: bundle.hook.path, bytes: bundle.hook.bytes },
-      ...Object.values(bundle.roles).map(role => ({ file: path.join(agents, role.name + '.md'), bytes: role.bytes, check })),
+      ...(bundle.hook ? [{ file: bundle.hook.path, bytes: bundle.hook.bytes }] : []),
+      ...fileRoles.map(role => ({ file: path.join(agents, role.name + '.md'), bytes: role.bytes, check })),
     ], journal, persist);
   }
 }
@@ -672,12 +684,7 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 }
 
 const WB_ROLE_FILE_RE = /^mono-([a-z0-9][a-z0-9-]*)-wb-([a-f0-9]{20})-([a-z-]+)\.md$/u;
-const ARCHIVE_DATE_DIR_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
 const TEST_E2E_PRODUCT_RE = /^mono-e2e-\d+$/u;
-const AGENT_FILES_LEDGER_SCHEMA = 1;
-export const KEEP_RECENT_ROLE_SETS = 3;
-export const ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-export const agentFilesLedgerPath = root => path.join(root, 'workbench/agent-files.json');
 export const isTestE2eProduct = name => typeof name === 'string' && TEST_E2E_PRODUCT_RE.test(name);
 
 export function stripTestE2eProducts(root) {
@@ -742,650 +749,6 @@ function writeJsonAtomicClean(file, value) {
   } finally {
     if (!moved) { try { fs.unlinkSync(temp); } catch {} }
   }
-}
-
-function readAgentFilesLedger(root) {
-  const file = agentFilesLedgerPath(root);
-  const empty = { schema: AGENT_FILES_LEDGER_SCHEMA, files: Object.create(null), supersededAt: Object.create(null) };
-  try {
-    const raw = readRegularFile(file);
-    if (raw === null) return empty;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
-    const files = Object.create(null);
-    if (parsed.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files)) {
-      for (const [key, val] of Object.entries(parsed.files)) {
-        if (typeof key === 'string' && typeof val === 'string' && /^[a-f\d]{64}$/.test(val)) files[key] = val;
-      }
-    }
-    const supersededAt = Object.create(null);
-    if (parsed.supersededAt && typeof parsed.supersededAt === 'object' && !Array.isArray(parsed.supersededAt)) {
-      for (const [key, val] of Object.entries(parsed.supersededAt)) {
-        if (typeof key === 'string' && typeof val === 'string' && Number.isFinite(Date.parse(val))) supersededAt[key] = val;
-      }
-    }
-    return { schema: AGENT_FILES_LEDGER_SCHEMA, files, supersededAt };
-  } catch {
-    return empty;
-  }
-}
-
-function parseWorkbenchRoleFilename(filename) {
-  if (typeof filename !== 'string' || filename.length === 0 || filename.length > 255) return null;
-  const match = WB_ROLE_FILE_RE.exec(filename);
-  if (!match) return null;
-  const [, product, hash20, roleId] = match;
-  return {
-    product,
-    hash20,
-    roleId,
-    baseName: filename.slice(0, -3),
-    prefix: `mono-${product}-wb-${hash20}-`,
-  };
-}
-
-function hasMonoRoleFrontmatter(raw, expectedName) {
-  if (typeof raw !== 'string') return false;
-  let bodyStart = 0;
-  if (raw.startsWith('---\n')) bodyStart = 4;
-  else if (raw.startsWith('---\r\n')) bodyStart = 5;
-  else return false;
-  const endIdx = raw.indexOf('\n---', bodyStart);
-  if (endIdx < 0) return false;
-  const afterEnd = raw.slice(endIdx + 4);
-  if (!afterEnd.startsWith('\n') && !afterEnd.startsWith('\r\n')) return false;
-  const header = raw.slice(bodyStart, endIdx).replace(/\r$/u, '');
-  const fields = new Map();
-  for (const line of header.split(/\r?\n/u)) {
-    const colon = line.indexOf(':');
-    if (colon <= 0) return false;
-    const key = line.slice(0, colon);
-    if (!/^[A-Za-z][A-Za-z0-9_-]*$/u.test(key)) return false;
-    const rest = line.slice(colon + 1);
-    if (!/^[ \t]+/u.test(rest)) return false;
-    const value = rest.trim();
-    if (!value || fields.has(key)) return false;
-    fields.set(key, value);
-  }
-  return fields.get('name') === expectedName &&
-    Boolean(fields.get('description')) &&
-    Boolean(fields.get('model')) &&
-    Boolean(fields.get('effort'));
-}
-
-function addReadyRolePrefixes(targetSet, pointer, { excludeTestE2e = false } = {}) {
-  if (!pointer || typeof pointer !== 'object') return;
-  if (Array.isArray(pointer.products)) {
-    for (const row of pointer.products) {
-      const product = row?.binding?.product;
-      if (typeof product !== 'string' || !product || (excludeTestE2e && isTestE2eProduct(product))) continue;
-      for (const id of Object.values(row?.profiles ?? {})) {
-        if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) targetSet.add(rolePrefix(product, id));
-      }
-    }
-  } else if (pointer.profiles && typeof pointer.profiles === 'object') {
-    for (const id of Object.values(pointer.profiles)) {
-      if (typeof id === 'string' && /^[a-f\d]{64}$/.test(id)) targetSet.add(rolePrefix('mono', id));
-    }
-  }
-}
-
-function collectInstallJournalHistory(root) {
-  const fileHashes = new Map();
-  const knownProducts = new Set();
-  const addPointerProducts = pointer => {
-    if (!pointer || typeof pointer !== 'object') return;
-    if (Array.isArray(pointer.products)) {
-      for (const row of pointer.products) {
-        if (typeof row?.binding?.product === 'string' && row.binding.product) {
-          knownProducts.add(row.binding.product);
-        }
-      }
-    } else if (pointer.profiles && typeof pointer.profiles === 'object') {
-      knownProducts.add('mono');
-    }
-    if (Array.isArray(pointer.owners)) {
-      for (const entry of pointer.owners) {
-        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0]) {
-          knownProducts.add(entry[0]);
-        }
-      }
-    }
-  };
-  const installDir = path.join(root, 'landing/install');
-  const dirInfo = stat(installDir);
-  if (dirInfo?.isDirectory() && !dirInfo.isSymbolicLink() && fs.realpathSync(installDir) === installDir) {
-    for (const name of fs.readdirSync(installDir)) {
-      if (!name.endsWith('.progress.json')) continue;
-      const file = path.join(installDir, name);
-      try {
-        const raw = readRegularFile(file);
-        if (raw === null) continue;
-        const progress = JSON.parse(raw);
-        const wb = progress?.workbench;
-        if (!wb || typeof wb !== 'object') continue;
-        addPointerProducts(wb.active);
-        addPointerProducts(wb.target);
-        if (typeof wb.previous === 'string') {
-          try { addPointerProducts(JSON.parse(wb.previous)); } catch {}
-        }
-        for (const row of wb.created ?? []) {
-          if (typeof row?.file !== 'string' || typeof row?.sha256 !== 'string') continue;
-          let set = fileHashes.get(row.file);
-          if (!set) {
-            set = new Set();
-            fileHashes.set(row.file, set);
-          }
-          set.add(row.sha256);
-          const parsed = parseWorkbenchRoleFilename(path.basename(row.file));
-          if (parsed) knownProducts.add(parsed.product);
-        }
-      } catch { /* ignore unreadable historical progress files */ }
-    }
-  }
-  return { fileHashes, knownProducts };
-}
-
-function collectKnownProducts({ root, ready, previousReady, history, ledger }) {
-  const knownProducts = new Set(history.knownProducts);
-  for (const file of Object.keys(ledger?.files ?? {})) {
-    const parsed = parseWorkbenchRoleFilename(path.basename(file));
-    if (parsed) knownProducts.add(parsed.product);
-  }
-  const addFromReady = (pointer, isActive) => {
-    if (!pointer || typeof pointer !== 'object') return;
-    if (Array.isArray(pointer.products)) {
-      for (const row of pointer.products) {
-        const product = row?.binding?.product;
-        if (typeof product === 'string' && product) knownProducts.add(product);
-      }
-      // In multi-product mode, legacy pre-0.74 single-product 'mono' bundles are known retired sets.
-      if (isActive) knownProducts.add('mono');
-    } else if (pointer.profiles && typeof pointer.profiles === 'object') {
-      knownProducts.add('mono');
-    }
-    if (Array.isArray(pointer.owners)) {
-      for (const entry of pointer.owners) {
-        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0]) {
-          knownProducts.add(entry[0]);
-        }
-      }
-    }
-  };
-  addFromReady(ready, true);
-  addFromReady(previousReady, false);
-  const ownersFile = path.join(root, 'workbench/owners.json');
-  try {
-    const ownersRaw = readRegularFile(ownersFile);
-    if (ownersRaw !== null) {
-      const owners = JSON.parse(ownersRaw);
-      if (Array.isArray(owners)) {
-        for (const row of owners) {
-          if (typeof row?.product === 'string' && row.product) knownProducts.add(row.product);
-        }
-      }
-    }
-  } catch { /* ignore unreadable owners.json */ }
-  return knownProducts;
-}
-
-function isMonoOwnedRoleFile(file, baseName, rawBytes, recordedHashes, ledgerFiles) {
-  const actualSha = sha(rawBytes);
-  const ledgerSha = ledgerFiles && Object.hasOwn(ledgerFiles, file) ? ledgerFiles[file] : null;
-  const journalSet = recordedHashes?.get(file);
-  if (ledgerSha || (journalSet && journalSet.size > 0)) {
-    // Recorded in workbench/agent-files.json or install progress journal: require exact SHA-256 match
-    // so any user-edited file stays untouched.
-    return actualSha === ledgerSha || Boolean(journalSet?.has(actualSha));
-  }
-  // Legacy pre-ledger file with no recorded hash: accept valid Mono Workbench frontmatter
-  // because moving into the archive is reversible within the 30-day retention window.
-  let textContent;
-  try { textContent = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes); }
-  catch { return false; }
-  return hasMonoRoleFrontmatter(textContent, baseName);
-}
-
-function archiveSubdirName(realHome, agents) {
-  const owner = path.dirname(agents);
-  return profileName(realHome, owner) ?? customProfileName(owner);
-}
-
-function uniqueArchiveDest(destDir, name) {
-  let candidate = path.join(destDir, name);
-  if (!stat(candidate)) return candidate;
-  const ext = path.extname(name);
-  const stem = ext ? name.slice(0, -ext.length) : name;
-  for (;;) {
-    candidate = path.join(destDir, `${stem}.${randomUUID().slice(0, 8)}${ext}`);
-    if (!stat(candidate)) return candidate;
-  }
-}
-
-function archiveRoleFile(src, destDir, name) {
-  const dest = uniqueArchiveDest(destDir, name);
-  try {
-    fs.renameSync(src, dest);
-    return { moved: true, skippedExdev: false, dest };
-  } catch (error) {
-    // Never copy+unlink on EXDEV: a newer edit could race between read and unlink.
-    if (error?.code === 'EXDEV') {
-      return { moved: false, skippedExdev: true, dest: null };
-    }
-    throw error;
-  }
-}
-
-function listProbeSubdirs(probesDir) {
-  const info = stat(probesDir);
-  if (!info?.isDirectory() || info.isSymbolicLink()) return [];
-  try {
-    if (fs.realpathSync(probesDir) !== probesDir) return [];
-    return fs.readdirSync(probesDir, { withFileTypes: true })
-      .filter(entry => entry.isDirectory() && !entry.isSymbolicLink())
-      .map(entry => path.join(probesDir, entry.name))
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
-function lockProbeDirsNonBlocking(probesDir, held = { fds: [], lockedDirs: new Set() }) {
-  const dirs = listProbeSubdirs(probesDir);
-  for (const dir of dirs) {
-    if (held.lockedDirs.has(dir)) continue;
-    let fd;
-    try {
-      fd = fs.openSync(dir, 'r');
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      return { ok: false, busy: true, reason: error?.message ?? String(error) };
-    }
-    let locked = false;
-    try {
-      locked = tryDescriptorLock(fd, { exclusive: false, label: 'workbench probe lock' });
-    } catch (error) {
-      try { fs.closeSync(fd); } catch {}
-      return { ok: false, busy: true, reason: error?.message ?? String(error) };
-    }
-    if (!locked) {
-      try { fs.closeSync(fd); } catch {}
-      return { ok: false, busy: true, busyDir: dir };
-    }
-    held.fds.push(fd);
-    held.lockedDirs.add(dir);
-  }
-  return { ok: true, busy: false, held };
-}
-
-function releaseProbeLocks(held) {
-  for (const fd of held?.fds ?? []) {
-    try { fs.closeSync(fd); } catch {}
-  }
-  if (held?.fds) held.fds.length = 0;
-  if (held?.lockedDirs) held.lockedDirs.clear();
-}
-
-function readProbePrefixesFromDirs(dirs, targetSet) {
-  for (const dir of dirs) {
-    try {
-      const probeReadyRaw = readRegularFile(path.join(dir, 'workbench/ready.json'));
-      if (probeReadyRaw !== null) addReadyRolePrefixes(targetSet, JSON.parse(probeReadyRaw));
-    } catch { /* ignore unreadable probe ready */ }
-    try {
-      const probeJournalRaw = readRegularFile(path.join(dir, 'workbench/probe.json'));
-      if (probeJournalRaw !== null) {
-        const probeJournal = JSON.parse(probeJournalRaw);
-        addReadyRolePrefixes(targetSet, probeJournal?.target);
-        for (const prev of probeJournal?.previousJournals ?? []) {
-          addReadyRolePrefixes(targetSet, prev?.target);
-        }
-      }
-    } catch { /* ignore unreadable probe journal */ }
-  }
-}
-
-function pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs) {
-  const removed = [];
-  if (!Number.isFinite(retentionMs) || retentionMs < 0) return removed;
-  const info = stat(archiveBaseDir);
-  if (!info?.isDirectory() || info.isSymbolicLink()) return removed;
-  try {
-    if (fs.realpathSync(archiveBaseDir) !== archiveBaseDir) return removed;
-    for (const entry of fs.readdirSync(archiveBaseDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      if (!ARCHIVE_DATE_DIR_RE.test(entry.name)) continue;
-      const dayMs = Date.parse(`${entry.name}T00:00:00.000Z`);
-      if (!Number.isFinite(dayMs) || new Date(dayMs).toISOString().slice(0, 10) !== entry.name) continue;
-      const dayEndMs = dayMs + 24 * 60 * 60 * 1000;
-      if (nowMs - dayEndMs < retentionMs) continue;
-      const dir = path.join(archiveBaseDir, entry.name);
-      const subInfo = stat(dir);
-      if (!subInfo?.isDirectory() || subInfo.isSymbolicLink() || fs.realpathSync(dir) !== dir) continue;
-      fs.rmSync(dir, { recursive: true, force: true });
-      removed.push(entry.name);
-    }
-    if (removed.length > 0) {
-      try { syncDir(archiveBaseDir); } catch {}
-    }
-  } catch { /* best-effort archive expiry */ }
-  return removed.sort();
-}
-
-// Keep the 3 most recent Mono-owned Workbench role sets per active product in each
-// profile (current + 2 previous) plus active probe hashes, immediately archiving
-// older sets and retired/test mono-e2e-* sets into ~/.mono-agent-workflow/archive/agent-files/.
-export function pruneWorkbenchAgentFiles({
-  location,
-  ready,
-  previousReady = null,
-  publishedFiles = null,
-  retiredProducts = [],
-  now = new Date(),
-  keepRecent = KEEP_RECENT_ROLE_SETS,
-  archiveRetentionMs = ARCHIVE_RETENTION_MS,
-}) {
-  if (!location?.home || !location?.root || !ready) {
-    return {
-      archiveDir: null,
-      archivedCount: 0,
-      archived: [],
-      keptPrefixes: [],
-      skippedUnknownProducts: [],
-      skippedUnowned: [],
-      skippedExdev: [],
-      skippedBusyProbe: false,
-      expiredArchiveDirs: [],
-      errors: [],
-    };
-  }
-  const realHome = fs.realpathSync(location.home);
-  const realRoot = stat(location.root)?.isDirectory() ? fs.realpathSync(location.root) : path.resolve(location.root);
-  const date = now instanceof Date ? now : (typeof now === 'string' || typeof now === 'number' ? new Date(now) : new Date());
-  const nowMs = Number.isNaN(date.getTime()) ? Date.now() : date.getTime();
-  const nowIso = new Date(nowMs).toISOString();
-  const dateStamp = nowIso.slice(0, 10);
-  const keepSets = Number.isInteger(keepRecent) && keepRecent >= 1 ? keepRecent : KEEP_RECENT_ROLE_SETS;
-  const retentionMs = Number.isFinite(archiveRetentionMs) && archiveRetentionMs >= 0 ? archiveRetentionMs : ARCHIVE_RETENTION_MS;
-  const archiveBaseDir = path.join(realHome, '.mono-agent-workflow/archive/agent-files');
-  const archiveRoot = path.join(archiveBaseDir, dateStamp);
-
-  const activePrefixes = new Set();
-  addReadyRolePrefixes(activePrefixes, ready);
-  const previousPrefixes = new Set();
-  addReadyRolePrefixes(previousPrefixes, previousReady, { excludeTestE2e: true });
-  const keepPrefixes = new Set([...activePrefixes, ...previousPrefixes]);
-
-  const history = collectInstallJournalHistory(realRoot);
-  const ledger = readAgentFilesLedger(realRoot);
-  const ledgerFile = agentFilesLedgerPath(realRoot);
-  let ledgerDirty = !stat(ledgerFile);
-  const errors = [];
-
-  if (publishedFiles) {
-    const entries = publishedFiles instanceof Map ? publishedFiles.entries() : Object.entries(publishedFiles);
-    for (const [file, fileSha] of entries) {
-      if (typeof file === 'string' && typeof fileSha === 'string' && /^[a-f\d]{64}$/.test(fileSha) && ledger.files[file] !== fileSha) {
-        ledger.files[file] = fileSha;
-        ledgerDirty = true;
-      }
-    }
-  }
-  for (const [file, set] of history.fileHashes.entries()) {
-    if (set.size === 1 && !Object.hasOwn(ledger.files, file)) {
-      const [onlySha] = set;
-      if (/^[a-f\d]{64}$/.test(onlySha)) {
-        ledger.files[file] = onlySha;
-        ledgerDirty = true;
-      }
-    }
-  }
-  for (const prefix of activePrefixes) {
-    if (Object.hasOwn(ledger.supersededAt, prefix)) {
-      delete ledger.supersededAt[prefix];
-      ledgerDirty = true;
-    }
-  }
-  for (const prefix of previousPrefixes) {
-    if (!activePrefixes.has(prefix) && !Object.hasOwn(ledger.supersededAt, prefix)) {
-      ledger.supersededAt[prefix] = nowIso;
-      ledgerDirty = true;
-    }
-  }
-
-  const persistLedger = () => {
-    if (!ledgerDirty) return;
-    try {
-      writeJsonAtomicClean(ledgerFile, { schema: AGENT_FILES_LEDGER_SCHEMA, files: ledger.files, supersededAt: ledger.supersededAt });
-      ledgerDirty = false;
-    } catch (error) {
-      errors.push(`${ledgerFile}: ${error?.message ?? String(error)}`);
-    }
-  };
-  persistLedger();
-
-  const probesDir = probesBaseDir(realHome);
-  const probeLocks = { fds: [], lockedDirs: new Set() };
-  const initialLock = lockProbeDirsNonBlocking(probesDir, probeLocks);
-  if (!initialLock.ok) {
-    releaseProbeLocks(probeLocks);
-    console.error('Workbench: очистка файлов ролей пропущена (активна блокировка корня проб)');
-    return {
-      archiveDir: null,
-      archivedCount: 0,
-      archived: [],
-      keptPrefixes: [...keepPrefixes].sort(),
-      skippedUnknownProducts: [],
-      skippedUnowned: [],
-      skippedExdev: [],
-      skippedBusyProbe: true,
-      expiredArchiveDirs: [],
-      errors,
-    };
-  }
-
-  const archived = [];
-  const skippedUnknownProducts = new Set();
-  const skippedUnowned = [];
-  const skippedExdev = [];
-  let skippedBusyProbe = false;
-  let expiredArchiveDirs = [];
-
-  try {
-    readProbePrefixesFromDirs(probeLocks.lockedDirs, keepPrefixes);
-    const knownProducts = collectKnownProducts({ root: realRoot, ready, previousReady, history, ledger });
-    for (const product of retiredProducts ?? []) {
-      if (typeof product === 'string' && product) knownProducts.add(product);
-    }
-    let profiles;
-    if (Array.isArray(location.profiles) && location.profiles.length) {
-      profiles = location.profiles;
-    } else {
-      const resolved = readyProfiles(ready, realHome);
-      const owners = resolved.map(p => p.dir);
-      profiles = resolved.map(p => ({ ...p, agents: agentsDir(p.dir, { home: realHome, allowedOwners: owners }) }));
-    }
-    const allowedOwners = profiles.map(p => p.dir);
-
-    const seenDirs = new Set();
-    const survivingPrefixes = new Set(keepPrefixes);
-
-    for (const profile of profiles) {
-      let agents;
-      try {
-        agents = sameAgents({
-          configDir: profile.dir,
-          agents: profile.agents ?? agentsDir(profile.dir, { home: realHome, allowedOwners }),
-          pinned: profile,
-          home: realHome,
-          allowedOwners,
-        });
-        if (!stat(agents)?.isDirectory()) continue;
-        directory(agents);
-      } catch (error) {
-        errors.push(error?.message ?? String(error));
-        continue;
-      }
-      if (seenDirs.has(agents)) continue;
-      seenDirs.add(agents);
-
-      const activeByProduct = new Map();
-      const prevByProduct = new Map();
-      const candidatesByProduct = new Map();
-      for (const entry of fs.readdirSync(agents, { withFileTypes: true })) {
-        if (entry.isDirectory() || entry.isSymbolicLink() || !entry.isFile()) continue;
-        const parsed = parseWorkbenchRoleFilename(entry.name);
-        if (!parsed) continue;
-        if (keepPrefixes.has(parsed.prefix)) {
-          survivingPrefixes.add(parsed.prefix);
-          if (activePrefixes.has(parsed.prefix)) {
-            if (!activeByProduct.has(parsed.product)) activeByProduct.set(parsed.product, new Set());
-            activeByProduct.get(parsed.product).add(parsed.prefix);
-          } else if (previousPrefixes.has(parsed.prefix)) {
-            if (!prevByProduct.has(parsed.product)) prevByProduct.set(parsed.product, new Set());
-            prevByProduct.get(parsed.product).add(parsed.prefix);
-          }
-          continue;
-        }
-        if (!knownProducts.has(parsed.product) && !isTestE2eProduct(parsed.product)) {
-          skippedUnknownProducts.add(parsed.product);
-          continue;
-        }
-        const file = path.join(agents, entry.name);
-        const info = stat(file);
-        if (!info) continue;
-        if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) {
-          skippedUnowned.push(file);
-          survivingPrefixes.add(parsed.prefix);
-          continue;
-        }
-        let byPrefix = candidatesByProduct.get(parsed.product);
-        if (!byPrefix) {
-          byPrefix = new Map();
-          candidatesByProduct.set(parsed.product, byPrefix);
-        }
-        let bucket = byPrefix.get(parsed.prefix);
-        if (!bucket) {
-          bucket = { prefix: parsed.prefix, items: [], maxMtimeMs: 0 };
-          byPrefix.set(parsed.prefix, bucket);
-        }
-        bucket.items.push({ file, name: entry.name, parsed });
-        if (info.mtimeMs > bucket.maxMtimeMs) bucket.maxMtimeMs = info.mtimeMs;
-      }
-
-      const eligible = [];
-      for (const [product, byPrefix] of candidatesByProduct.entries()) {
-        const activeCount = activeByProduct.get(product)?.size ?? 0;
-        const prevCount = prevByProduct.get(product)?.size ?? 0;
-        const extraSlots = isTestE2eProduct(product) || activeCount === 0
-          ? 0
-          : Math.max(0, activeCount * keepSets - activeCount - prevCount);
-        const ordered = [...byPrefix.values()].sort((a, b) => {
-          const aSup = Object.hasOwn(ledger.supersededAt, a.prefix) ? Date.parse(ledger.supersededAt[a.prefix]) : -1;
-          const bSup = Object.hasOwn(ledger.supersededAt, b.prefix) ? Date.parse(ledger.supersededAt[b.prefix]) : -1;
-          return (bSup - aSup) || (b.maxMtimeMs - a.maxMtimeMs) || (b.prefix < a.prefix ? -1 : b.prefix > a.prefix ? 1 : 0);
-        });
-        for (const bucket of ordered.slice(0, extraSlots)) {
-          keepPrefixes.add(bucket.prefix);
-          survivingPrefixes.add(bucket.prefix);
-        }
-        for (const bucket of ordered.slice(extraSlots)) {
-          for (const item of bucket.items) eligible.push(item);
-        }
-      }
-
-      if (eligible.length === 0) continue;
-
-      const recheckLock = lockProbeDirsNonBlocking(probesDir, probeLocks);
-      if (!recheckLock.ok) {
-        skippedBusyProbe = true;
-        console.error('Workbench: очистка файлов ролей пропущена (активна блокировка корня проб)');
-        break;
-      }
-      readProbePrefixesFromDirs(probeLocks.lockedDirs, keepPrefixes);
-
-      const destDir = path.join(archiveRoot, archiveSubdirName(realHome, agents));
-      let destReady = false;
-      let movedHere = 0;
-
-      for (const { file, name, parsed } of eligible) {
-        if (keepPrefixes.has(parsed.prefix)) {
-          survivingPrefixes.add(parsed.prefix);
-          continue;
-        }
-        let rawBytes;
-        try { rawBytes = fs.readFileSync(file); }
-        catch (error) {
-          if (error?.code === 'ENOENT') continue;
-          errors.push(`${file}: ${error?.message ?? String(error)}`);
-          survivingPrefixes.add(parsed.prefix);
-          continue;
-        }
-        if (!isMonoOwnedRoleFile(file, parsed.baseName, rawBytes, history.fileHashes, ledger.files)) {
-          skippedUnowned.push(file);
-          survivingPrefixes.add(parsed.prefix);
-          continue;
-        }
-        if (!destReady) {
-          try {
-            directory(destDir);
-            durableDirectory(destDir);
-            destReady = true;
-          } catch (error) {
-            errors.push(`${file}: ${error?.message ?? String(error)}`);
-            for (const item of eligible) survivingPrefixes.add(item.parsed.prefix);
-            break;
-          }
-        }
-        try {
-          const res = archiveRoleFile(file, destDir, name);
-          if (res.moved) {
-            archived.push({ from: file, to: res.dest, product: parsed.product, hash: parsed.hash20 });
-            movedHere += 1;
-          } else if (res.skippedExdev) {
-            skippedExdev.push(file);
-            survivingPrefixes.add(parsed.prefix);
-          }
-        } catch (error) {
-          if (error?.code === 'ENOENT') continue;
-          errors.push(`${file}: ${error?.message ?? String(error)}`);
-          survivingPrefixes.add(parsed.prefix);
-        }
-      }
-      if (movedHere > 0) {
-        try { syncDir(destDir); } catch {}
-        try { syncDir(agents); } catch {}
-      }
-    }
-
-    if (!skippedBusyProbe && errors.length === 0) {
-      for (const prefix of Object.keys(ledger.supersededAt)) {
-        if (!survivingPrefixes.has(prefix)) {
-          delete ledger.supersededAt[prefix];
-          ledgerDirty = true;
-        }
-      }
-      expiredArchiveDirs = pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs);
-    } else if (!skippedBusyProbe) {
-      expiredArchiveDirs = pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs);
-    }
-    persistLedger();
-  } finally {
-    releaseProbeLocks(probeLocks);
-  }
-
-  return {
-    archiveDir: archived.length > 0 ? archiveRoot : null,
-    archivedCount: archived.length,
-    archived,
-    keptPrefixes: [...keepPrefixes].sort(),
-    skippedUnknownProducts: [...skippedUnknownProducts].sort(),
-    skippedUnowned: skippedUnowned.sort(),
-    skippedExdev: skippedExdev.sort(),
-    skippedBusyProbe,
-    expiredArchiveDirs,
-    errors,
-  };
 }
 
 export function publishWorkbench(location, journal, persist, places, expected, pubOptions = {}) {
@@ -1492,43 +855,6 @@ export function publishWorkbench(location, journal, persist, places, expected, p
     requireState(contents(location.file) === nextBytes, 'не совпадает указатель');
     journal.active = ready;
     persist();
-    if (ready) {
-      let previousReady = null;
-      if (typeof journal.previous === 'string' && journal.previous.trim()) {
-        try { previousReady = JSON.parse(journal.previous); } catch { previousReady = null; }
-      }
-      const publishedFiles = new Map();
-      for (const ctx of bundles) {
-        for (const role of Object.values(ctx.bundle.roles)) {
-          publishedFiles.set(path.join(ctx.agents, role.name + '.md'), role.sha256 ?? sha(role.bytes));
-        }
-      }
-      try {
-        const pruned = pruneWorkbenchAgentFiles({
-          location,
-          ready,
-          previousReady,
-          publishedFiles,
-          retiredProducts: pubOptions.retiredProducts,
-          now: pubOptions.now,
-          ...(pubOptions.archiveRetentionMs !== undefined ? { archiveRetentionMs: pubOptions.archiveRetentionMs } : {}),
-        });
-        pubOptions.onPrune?.(pruned);
-      } catch (error) {
-        pubOptions.onPrune?.({
-          archiveDir: null,
-          archivedCount: 0,
-          archived: [],
-          keptPrefixes: [],
-          skippedUnknownProducts: [],
-          skippedUnowned: [],
-          skippedExdev: [],
-          skippedBusyProbe: false,
-          expiredArchiveDirs: [],
-          errors: [error?.message ?? String(error)],
-        });
-      }
-    }
     return ready;
   };
 }
@@ -1625,31 +951,6 @@ export function restoreWorkbench(location, journal, rollbackOptions = {}) {
     }
   } finally {
     for (const dir of dirs) syncDir(dir);
-  }
-  if (priorReadyObj && location?.root) {
-    try {
-      const realRoot = stat(location.root)?.isDirectory() ? fs.realpathSync(location.root) : path.resolve(location.root);
-      const ledgerFile = agentFilesLedgerPath(realRoot);
-      if (stat(ledgerFile)?.isFile()) {
-        const ledger = readAgentFilesLedger(realRoot);
-        const restoredPrefixes = new Set();
-        addReadyRolePrefixes(restoredPrefixes, priorReadyObj);
-        let dirty = false;
-        for (const prefix of restoredPrefixes) {
-          if (Object.hasOwn(ledger.supersededAt, prefix)) {
-            delete ledger.supersededAt[prefix];
-            dirty = true;
-          }
-        }
-        if (dirty) {
-          writeJsonAtomicClean(ledgerFile, {
-            schema: AGENT_FILES_LEDGER_SCHEMA,
-            files: ledger.files,
-            supersededAt: ledger.supersededAt,
-          });
-        }
-      }
-    } catch { /* best-effort ledger refresh on rollback */ }
   }
   journal.active = priorReadyObj;
 }
