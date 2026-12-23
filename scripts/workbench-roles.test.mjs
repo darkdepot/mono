@@ -131,27 +131,8 @@ for (const [role, provider] of Object.entries({
   const options = fixture(t);
   const roles = { [role]: { engine: 'claude', provider } };
   fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, models: { roles } }));
-  for (const mode of ['work', 'probe']) {
-    assert.throws(() => buildWorkbenchRoles({ ...options, mode }), new RegExp(role + '.*native Claude'));
-  }
-});
-
-test('both private probes keep the routes and shared plugin names with distinct fingerprints', t => {
-  const options = fixture(t);
-  for (const profile of ['claude', 'claude-depot']) {
-    const work = buildWorkbenchRoles({ ...options, profile });
-    const probe = buildWorkbenchRoles({ ...options, profile, mode: 'probe' });
-    assert.notEqual(probe.fingerprint, work.fingerprint);
-    assert.deepEqual(probe.summary, work.summary);
-    assert.deepEqual(Object.keys(probe.roles), Object.keys(work.roles));
-    for (const [id, item] of Object.entries(probe.roles)) {
-      const current = work.roles[id];
-      assert.equal(item.name, current.name);
-      assert.equal(item.model, current.model);
-      assert.equal(item.effort, current.effort);
-      assert.equal(item.plugin, true);
-    }
-  }
+  assert.throws(() => buildWorkbenchRoles({ ...options, mode: 'work' }), new RegExp(role + '.*native Claude'));
+  assert.throws(() => buildWorkbenchRoles({ ...options, mode: 'probe' }), /Unknown Workbench profile or mode/);
 });
 
 test('the CLI emits repeatable bundles, binds fingerprint to inputs, and leaves the checkout alone', t => {

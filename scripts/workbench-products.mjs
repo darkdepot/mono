@@ -206,7 +206,6 @@ export function registrations(file, mode = 'work') {
       return checkout(dir, binding);
     });
     checkProductConfig(binding, mode);
-    if (mode === 'probe') binding.targets = { projectIds: [probe.projectId], standaloneIssueIds: [], initiativeIds: [] };
     return binding;
   });
   checkTeamTargets(entries);

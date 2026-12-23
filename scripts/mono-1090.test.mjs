@@ -15,7 +15,7 @@ import { resolveCodexTaskPack } from './codex-entry.mjs';
 import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, installClaudeStableEntry, resolveHostTaskPack } from './host-entry.mjs';
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
-import { checkOperationEntryBan, createOperation, readOperation } from './workbench-operation.mjs';
+import { createOperation, readOperation } from './workbench-operation.mjs';
 import { checkCodexCompatibility, guard } from './orchestrator/launch.mjs';
 import { recordLegacyQaPublications, legacyPublicationsAtAdmission } from './qa-setup.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
@@ -204,7 +204,6 @@ test('MONO-1090: install runs without global product locks, installer halt, hold
 
   // Verify removed runtime gates always allow:
   assert.equal(checkCodexCompatibility({ root: f.root, home: f.home }).allowed, true);
-  assert.equal(checkOperationEntryBan(f.root).blocked, false);
   assert.deepEqual(recordLegacyQaPublications([{ root: f.root, config: f.config }]), { written: [], errors: [] });
   assert.equal(legacyPublicationsAtAdmission(f.root, ['MONO-1'], 'config', { tasks: {} }), undefined);
 

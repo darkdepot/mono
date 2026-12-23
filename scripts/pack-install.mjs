@@ -22,7 +22,7 @@ import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication, stripTestE2eProducts, countWorkbenchAgentFiles, archiveLegacyAgentFiles } from './workbench-install.mjs';
 import { claudeReadyDigest, neutralizeLegacyCompactionHook, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
-import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, isOperationProcessDead, nextRollbackPublicationNumber, preserveRollbackOrigin, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, stageAdapterCopy, updateOperation } from './workbench-operation.mjs';
+import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, isOperationProcessDead, nextRollbackPublicationNumber, preserveRollbackOrigin, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, updateOperation } from './workbench-operation.mjs';
 import {
   agentLogPath,
   appendAgentLog,
@@ -2355,8 +2355,6 @@ async function installMultiPlace(input, overrides = {}) {
         }
         const existingReadyRaw = readRegularFile(path.join(wb.root, 'workbench/ready.json'));
         const preOpReadySha = existingReadyRaw !== null ? claudeReadyDigest(existingReadyRaw) : null;
-        let stagedAdapter = null;
-        try { stagedAdapter = stageAdapterCopy(wb.root, activeOp.id, installerRoot); } catch { /* partial mock tree */ }
         activeOp = updateOperation(wb.root, activeOp.id, op => {
           op.locksTaken = false;
           op.holdU3 = false;
@@ -2365,10 +2363,6 @@ async function installMultiPlace(input, overrides = {}) {
           if (!Object.keys(op.previousControl ?? {}).length) op.previousControl = prevControlMap;
           if (!op.preOpPlacesSha256 && Object.keys(preOpPlacesMap).length) op.preOpPlacesSha256 = preOpPlacesMap;
           if (!op.preOpReadySha256 && preOpReadySha) op.preOpReadySha256 = preOpReadySha;
-          if (stagedAdapter) {
-            op.adapterPackRoot = stagedAdapter.adapterPackRoot;
-            op.adapterFiles = stagedAdapter.adapterFiles;
-          }
         });
         progress.operationId = activeOp.id;
         if (hasFactualRollback) {

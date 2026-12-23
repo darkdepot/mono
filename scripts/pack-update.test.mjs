@@ -31,7 +31,7 @@ import {
 import { installPack } from './pack-install.mjs';
 import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { agentLeftoversPath } from './workbench-agent.mjs';
-import { checkOperationEntryBan, createOperation, readOperation, updateOperation } from './workbench-operation.mjs';
+import { createOperation, readOperation, updateOperation } from './workbench-operation.mjs';
 import { readPublication } from './workbench-publication.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -244,10 +244,9 @@ test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly 
   });
   assert.equal(crashed.status, 137, crashed.stderr);
 
-  // Confirm post-crash state: op open without readyAt, while MONO-1090 leaves control.json unhalted and Workbench entry unlocked!
+  // Confirm post-crash state: op open without readyAt, while MONO-1090 leaves control.json unhalted!
   assert.notEqual(readJson(path.join(f.root, 'control.json')).halt, true);
   assert.equal(readOperation(f.root)?.readyAt, null);
-  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(201) }).blocked, false);
 
   // 4. Recovery restart of the same update request finishes finalization: working v1.2.0, control untouched, entry open!
   const recovered = await runBackgroundUpdate({ root: f.root, requestId: r12.requestId, home: f.home, env: f.env }, {
@@ -260,7 +259,6 @@ test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly 
   assert.equal(pubAfter.version, '1.2.0');
   assert.ok(pubAfter.readyAt);
   assert.notEqual(readJson(path.join(f.root, 'control.json')).halt, true);
-  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(203) }).blocked, false);
   assert.equal(readOperation(f.root), null);
 });
 

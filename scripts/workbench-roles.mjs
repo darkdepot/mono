@@ -65,7 +65,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   if (binding?.productRoot !== productRoot) throw new Error('Workbench: не совпал корень регистрации');
   checkSettings(binding, raw, mode);
   const known = Object.keys(DEFAULT_CONNECTORS);
-  if (!validProfile(profile) || !['work', 'probe'].includes(mode) ||
+  if (!validProfile(profile) || mode !== 'work' ||
       Object.keys(connectors ?? {}).sort().join() !== [...known].sort().join() ||
       !known.every(key => typeof connectors[key] === 'string' && /^[\w-]+$/u.test(connectors[key]))) {
     throw new Error('Unknown Workbench profile or mode');

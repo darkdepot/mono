@@ -11,10 +11,10 @@ import { AGY_INSTALL_METADATA, agyTreeDigest, codexProof, codexRef, codexEntries
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
-import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
+import { currentAntigravitySession, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { atomicJson as atomicPubJson, claudeReadyDigest, classifySession, defaultTransitionRules, locateSessionJournal, markPublicationReady, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
+import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
@@ -521,96 +521,6 @@ function writeBundles(bundles, journal, persist) {
       ...(bundle.hook ? [{ file: bundle.hook.path, bytes: bundle.hook.bytes }] : []),
       ...fileRoles.map(role => ({ file: path.join(agents, role.name + '.md'), bytes: role.bytes, check })),
     ], journal, persist);
-  }
-}
-
-// Apply the installer's file, ownership and rollback checks to a separate
-// probe pointer. No access to the work installation or account files.
-export function publishProbe(location, bundles, target, options = {}) {
-  const file = path.join(location.root, 'workbench/probe.json');
-  const prior = contents(file);
-  const labeled = Boolean(options?.label);
-  if (!target) {
-    if (prior === null) {
-      requireState(contents(location.file) === null, 'нет журнала пробы');
-      return;
-    }
-    const journal = JSON.parse(prior);
-    requireState(journal.target.mode === 'probe' &&
-      (labeled ? journal.label === options.label : journal.target.packRoot === path.resolve(import.meta.dirname, '..')) &&
-      journal.previous === null, 'изменён журнал пробы');
-    restoreWorkbench(location, journal);
-    for (const prev of journal.previousJournals ?? []) {
-      const prevRows = creations(location, prev);
-      const dirs = new Set();
-      try {
-        for (const row of prevRows) {
-          if (removeOwned(row, row.temp, false)) dirs.add(path.dirname(row.temp));
-          if (removeOwned(row, row.file, false)) dirs.add(path.dirname(row.file));
-        }
-      } finally {
-        for (const dir of dirs) syncDir(dir);
-      }
-    }
-    const pubFile = publicationPath(location.root);
-    if (stat(pubFile)) {
-      fs.unlinkSync(pubFile);
-      syncDir(path.dirname(pubFile));
-    }
-    fs.unlinkSync(file);
-    syncDir(path.dirname(file));
-    return;
-  }
-  if (target.revokedRights?.length) {
-    requireState(target.mode === 'probe', 'рабочий корень не принимает отзыв прав кандидата');
-  }
-  const previousReady = contents(location.file);
-  if (!labeled) {
-    requireState(prior === null && previousReady === null, 'сначала завершите прежнюю пробу командой cleanup');
-  }
-  const previousPublication = labeled
-    ? readPublication(location.root, { home: location.home, mode: 'probe', allowLegacyPub0: false })
-    : null;
-  const previousJournals = [];
-  if (labeled && prior !== null) {
-    const prevJournal = JSON.parse(prior);
-    requireState(prevJournal.target?.mode === 'probe' && prevJournal.label === options.label, 'изменён журнал пробы');
-    if (Array.isArray(prevJournal.previousJournals)) previousJournals.push(...prevJournal.previousJournals);
-    previousJournals.push({ target: prevJournal.target, agents: prevJournal.agents, created: prevJournal.created ?? [] });
-  }
-  const agents = location.profiles ?? [...new Map(bundles.map(ctx => [
-    ctx.bundle.profile,
-    ctx.pinned ?? { name: ctx.bundle.profile, dir: ctx.configDir, agents: ctx.agents, identity: agentIdentity(ctx.agents) },
-  ])).values()];
-  const journal = {
-    target,
-    previous: null,
-    agents,
-    created: [],
-    ...(labeled ? { label: options.label, ...(previousJournals.length ? { previousJournals } : {}) } : {}),
-  };
-  const persist = () => atomicJson(file, journal);
-  persist();
-  writeBundles(bundles, journal, persist);
-  verifyBundles(bundles);
-  for (const ctx of bundles) sameAgents(ctx);
-  const nextBytes = text(target);
-  switchReady(location, previousReady, nextBytes);
-  if (labeled) {
-    const manifestInfo = readProbeManifest(location.root, { expectedLabel: options.label });
-    requireState(Boolean(manifestInfo), 'нет манифеста корня проб');
-    return preparePublication({
-      root: location.root,
-      home: location.home,
-      mode: 'probe',
-      probeLabel: options.label,
-      ready: target,
-      readyBytes: nextBytes,
-      manifestSha256: manifestInfo.sha256,
-      monoRoot: options.monoRoot ?? monoStateRoot(location.home),
-      previousPublication,
-      knownOrchestrators: options.knownOrchestrators ?? [],
-    });
   }
 }
 
@@ -1313,90 +1223,8 @@ function readVerifiedBoundPack(explicitBound = null, env = process.env) {
 // The pointer, journal and caches are shared. Settings and roles are local.
 export function verifyWorkPair(cwd, expected, profile, before = Infinity, options = {}) {
   const home = fs.realpathSync(os.homedir());
-  const defaultWorkRoot = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
-  const activeProbeRoot = options.probeRoot ?? probeRoot;
-  if (expected?.mode === 'probe') {
-    const file = path.join(activeProbeRoot, 'workbench/ready.json');
-    const bundles = checkBundles({ home, root: activeProbeRoot }, expected, selectProduct(expected, cwd), cwd);
-    requireState(canonical(JSON.parse(contents(file))) === canonical(expected), 'сменилась проба');
-    return bundles[profile];
-  }
-  // U10 + U27: When invoked as CLI version selector for a known Claude session,
-  // resolve the session's root (work or probe) and verify adoption if transitioning.
-  let root = defaultWorkRoot;
-  let sessionMode = 'work';
-  let claudeSid = options.sessionId ?? (process.env.CLAUDE_SESSION_ID || null);
-  let sessionCls = null;
-  let sessionRegMs = NaN;
-  let sessionJournalFile = null;
-  if (!expected && !profile && options.allowVersionSelection) {
-    try {
-      const budget = processBudget();
-      if (workbenchClient('оркестратор', budget) === 'claude') {
-        const configDir = sessionDirectory(home);
-        const live = currentSession(configDir, cwd, budget, undefined, claudeSid ?? undefined);
-        if (typeof live === 'string' && live) {
-          if (claudeSid && claudeSid !== live) throw new Error('другая сессия Workbench');
-          claudeSid = live;
-        }
-      }
-    } catch (error) {
-      const msg = error?.message ?? '';
-      const absent = msg === 'не подтверждён процесс Linear Coding Worker' ||
-        msg === 'нет регистрации сессии процесса Claude';
-      if (!absent) throw error;
-    }
-  }
-  if (!expected && !profile && claudeSid) {
-    const configDir = sessionDirectory(home);
-    const workPub = readPublication(defaultWorkRoot, { home, mode: 'work', allowLegacyPub0: true });
-    const proc = readSessionProcessRecord(configDir, claudeSid, { checkAlive: false });
-    sessionJournalFile = locateSessionJournal(configDir, claudeSid, cwd);
-    sessionRegMs = proc.record?.procStart ? (typeof proc.record.procStart === 'number'
-      ? (proc.record.procStart > 1e12 ? proc.record.procStart : proc.record.procStart * 1000)
-      : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
-    sessionCls = classifySession({
-      home,
-      claudeId: claudeSid,
-      authentic: proc.found ? !proc.error && Boolean(proc.record) : true,
-      authReason: proc.error,
-      journalFile: sessionJournalFile,
-      regMs: sessionRegMs,
-      workPublication: workPub,
-    });
-    if (sessionCls.membership === 'isolated') throw new Error(sessionCls.isolatedReason);
-    if (sessionCls.membership === 'probe') {
-      const resolved = resolveSessionPublication({
-        home,
-        classification: sessionCls,
-        workPublication: workPub,
-        requestedMode: sessionCls.purpose === 'acceptance' && workPub?.ready && !workPub.legacyPub0 ? 'work' : 'probe',
-      });
-      if (!resolved.ok) throw new Error(resolved.reason);
-      root = resolved.root;
-      sessionMode = resolved.publication.mode;
-    }
-  }
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const file = path.join(root, 'workbench/ready.json');
-  if (sessionMode === 'probe') {
-    const saved = contents(file);
-    if (saved === null) throw new Error(NOT_INSTALLED);
-    const pointer = JSON.parse(saved);
-    const pub = readPublication(root, { home, mode: 'probe', allowLegacyPub0: false });
-    requireState(Boolean(pub && pub.ready && pub.readySha256 === claudeReadyDigest(saved)), 'публикация корня проб ещё не готова или повреждена');
-    const selected = sessionProfile(pointer, home, sessionDirectory(home));
-    const targetPack = pointer.packRoots?.[selected];
-    requireState(Boolean(targetPack) && targetPack === pub.packRoots?.[selected], 'не найден проверенный пакет профиля ' + selected);
-    requireState(Boolean(stat(targetPack)?.isDirectory()), 'отсутствует папка пакета ' + targetPack);
-    const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
-    const crossVersion = fs.realpathSync(path.resolve(targetPack)) !== currentPack;
-    if (crossVersion) {
-      requireState(Boolean(options.allowVersionSelection) && !process.env.MONO_WB_NO_REEXEC,
-        'проверка запущена из другой версии плагина');
-    }
-    checkBundles({ home, root }, pointer, selectProduct(pointer, cwd), cwd, { allowTargetPackRoles: crossVersion });
-    return pointer.packRoots[selected];
-  }
   const saved = expected ? undefined : contents(file);
   if (saved === null) throw new Error(NOT_INSTALLED);
   const pointer = expected ?? JSON.parse(saved);
@@ -1429,7 +1257,6 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
       mode: pointer.mode,
       hookRoot: path.join(root, 'hooks'),
       connectors,
-      revokedRights: [],
     });
   }
   const { productRoot = null } = pointer;
@@ -1445,22 +1272,10 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   }
   const isAgy = selected === ANTIGRAVITY_PROFILE;
   const allowVersionSelection = Boolean(options.allowVersionSelection);
-  const { ready, bundles, selected: product, publication } = checkReady(
+  const { ready, bundles, selected: product } = checkReady(
     { home, root, file, productRoot }, null, cwd, { antigravity: isAgy, before, allowVersionSelection }
   );
   requireState(!expected || canonical(ready) === canonical(expected), 'сменился комплект');
-  // MONO-1090: No U4 adoption refusal or MIN_CLAUDE_VERSION gate during version selection;
-  // isolated probe sessions still stay separated.
-  if (allowVersionSelection && !isAgy && claudeSid && publication && !publication.legacyPub0) {
-    const configDir = sessionDirectory(home);
-    const proc = readSessionProcessRecord(configDir, claudeSid, { checkAlive: false });
-    const journalFile = locateSessionJournal(configDir, claudeSid, cwd);
-    const regMs = proc.record?.procStart ? (typeof proc.record.procStart === 'number'
-      ? (proc.record.procStart > 1e12 ? proc.record.procStart : proc.record.procStart * 1000)
-      : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
-    const cls = classifySession({ home, claudeId: claudeSid, profile: selected, journalFile, regMs, workPublication: publication });
-    if (cls.membership === 'isolated') throw new Error(cls.isolatedReason);
-  }
   if (isAgy && profile) {
     return { product: product.binding.product, productRoot: product.binding.productRoot,
       binding: product.binding, mode: ready.mode, profile: ANTIGRAVITY_PROFILE, version: ready.version };
@@ -1477,7 +1292,6 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
   for (const { name: profile, dir } of profiles) {
     const connectors = ready.connectors?.[profile];
     requireState(connectors, 'нет подключений профиля ' + profile);
-    const revokedRights = ready.mode === 'probe' ? (ready.revokedRights ?? []) : [];
     const targetPack = ready.packRoots?.[profile];
     let bundle = null;
     if (allowTargetPackRoles && targetPack) {
@@ -1495,7 +1309,6 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
           '--binding', JSON.stringify(binding),
           '--connectors', JSON.stringify(connectors),
         ];
-        if (revokedRights.length) args.push('--revoked-rights', JSON.stringify(revokedRights));
         bundle = JSON.parse(execFileSync(process.execPath, args, {
           encoding: 'utf8',
           timeout: 30_000,
@@ -1505,7 +1318,7 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
     }
     if (!bundle) {
       bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
-        hookRoot: path.join(root, 'hooks'), connectors, revokedRights });
+        hookRoot: path.join(root, 'hooks'), connectors });
     }
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);

@@ -28,7 +28,7 @@ export function checkLinear({ teamId, teamKey, workspace, probe, targets } = {},
     need(targets && fields.every(key => Array.isArray(targets[key]) && targets[key].every(uuid)) &&
       Object.keys(targets).every(key => fields.includes(key)), 'нужны проверенные UUID целей продукта');
   }
-  if (mode === 'probe' || probe !== undefined) {
+  if (probe !== undefined) {
     need(uuid(probe?.projectId) && typeof probe.project === 'string' &&
       probe.project.startsWith('P-' + teamKey + '-') && /^P-[A-Z0-9]+-\d+$/.test(probe.project) &&
       Object.keys(probe).length === 2, 'нет точной цели приватной пробы');

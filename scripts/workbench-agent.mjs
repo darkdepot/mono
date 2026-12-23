@@ -287,7 +287,7 @@ function cachedVerifyU4Chain(cache, cacheKey, u4, journalFile, claudeId) {
 }
 
 // Verify completed U4 read chains during Mode 3 (`collect`) and record verified adoptions
-// through the same `verifyU4Chain` + `recordAdoption` path as `workbench-probe.mjs adopt --work`.
+// through `verifyU4Chain` + `recordAdoption`.
 // Broken or incomplete chains stay refused; operation.json closes only once every selected
 // session holds a verified adoption record.
 export function collectPublicationAdoptions({

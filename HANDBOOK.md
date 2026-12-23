@@ -2676,14 +2676,14 @@ settings, choices and routes. A missing binding blocks publication.
 
 ### Installed role checks
 
-Repeat after installation without `--probe` with the verified installed pack in fresh
-private chats, reading only the same preassigned project per product.
+After installation, check the verified installed pack in fresh private chats,
+reading only one preassigned project per product.
 Pass the exact project key for the query and the expected UUID to both
 Handoff and its scout. Keep one chat open while checking another, then
 return to the first.
 Reject a neighboring project, an old role and a foreign helper. Verify the
 actual child and nested model and effort before acting and at completion.
-Never issue live writes during either pass.
+Never issue live writes during the check.
 
 Only native Claude subscription routes are supported. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
@@ -2708,28 +2708,19 @@ a user MCP server of that name, then a server of an enabled user plugin
 `claude_ai_Wonder` or `claude_ai_Exa`. A changed connection needs a full
 reinstall. Web search can fall back to built-in tools when Exa is absent.
 
-The `probe` build keeps the routes and helper boundaries, removes commands,
-web search, design and write access and limits Linear to project reads.
-QA only gets `Read` to inspect its own definition. In private chats check
-only the assigned project and the roles themselves.
-
-Before release and after installation, use fresh private chats on every profile
+After installation, use fresh private chats on every profile
 to confirm the loaded name changed, the actual model and effort match, parent,
 Handoff and its scout read the same project and foreign helpers are refused.
 
-### Operation boundary, rollback publication N+1, and adapter recovery (U5, U6, U11)
+### Operation record and rollback publication N+1 (U6)
 
 `scripts/workbench-operation.mjs` manages the single machine operation record
 (`<root>/workbench/operation.json`, created via `linkSync`, single-writer checked),
-U5 operation-boundary waiting before locks/pause (30-minute active-time holder
-report on the U2 clock, single helper receipt acceptance by order ID, dead sessions
-never hold), U11 pre/post-switch selection (Probe 25 strict `>` boundary and entry
-ban from first lock until `readyAt`), U6 rollback as a new publication `N+1` with
+crash-recovery decisions, and U6 rollback as a new publication `N+1` with
 `ready.json` switched last (pub-0 atomic `RENAME_SWAP` with verified byte-copy
-fallback, Probe 41), and U6 in-chat adapter recovery verifying adapter
-SHA-256 hashes and rejecting revoked rights before writes. `pack-install.mjs --detach`
+fallback, Probe 41). `pack-install.mjs --detach`
 starts the isolated installer process and returns the operation ID immediately;
-`--operation-status <id>` reads recorded outcome after adoption. Verified by
+`--operation-status <id>` reads recorded outcome. Verified by
 `scripts/workbench-rollback.test.mjs`.
 
 ### Temporary launchd agent, proven-death locks, and read-only process return (T5)
@@ -2764,13 +2755,7 @@ and leftover cleanup on next run). `scripts/runtime.mjs` creates lock files atom
 `linkSync` and continuous open descriptors, implements proven-death `reclaimLock` (positive-control
 `lsof` for empty locks/settings locks without `packInstall`/empty `.reclaim` markers, `lockTreeDead`
 for full holders and `packInstall` settings locks, prior boot for group-less `launch.lock`), and
-adds gapless `transferLock` + adopted-lock handoff in `withLock`. `scripts/workbench-operation.mjs`,
-`scripts/workbench.mjs`, `scripts/workbench-install.mjs`,
-`scripts/orchestrator/launch.mjs` and `scripts/orchestrator/task-change.mjs` implement read-only
-process return («Возврат процесса») for dead operations (matching SHA-256 places bypass installer
-`halt`/U3 hold/entry ban without touching owner `halt`; dead operations with `readyAt` allow the
-releasing Mono orchestrator only the verified ready `pack-install.mjs`/`deploy.mjs` recovery call),
-plus post-pause selection re-check for 0.75.1 first transitions. Verified by
+adds gapless `transferLock` + adopted-lock handoff in `withLock`. Verified by
 `scripts/workbench-agent.test.mjs`.
 
 ### Non-blocking updates, integrity verification and crash recovery (MONO-1090)
@@ -2850,31 +2835,18 @@ and plugin versions for each scope before any replacement, even on repeats
 of a tag. The restored pointer requires matching caches and roles. Otherwise
 the journal remains open for a full retry.
 
-#### Publications and U27 session classification
+#### Publications
 
 For releases carrying `scripts/workbench-publication.mjs`, the installer writes
-a single `workbench/publication.json` per root (`work` or each labeled isolated
-probe root under `~/.mono-agent-workflow/workbench-probes/<label>`) covering
+a single `workbench/publication.json` per work root covering
 all verified profiles under one incrementing publication number. A pre-existing
 0.75.x installation without `publication.json` is recognized and verified as
 publication `0` by its `ready.json` and release checksums. Readiness (`ready: true`
 and `readyAt`) is recorded after `installed` and profile verification; U3 hook
-injection, U4 adoption checks, U5 turn waiting, and U11 selection checks are
-removed (MONO-1090), so active sessions continue without interruption while
-new sessions pick up the active publication.
-
-Session membership (U27) is resolved fresh on every decision by Claude ID across
-the digest-checked test registry (`workbench/test-registry.json`), completion
-receipts (`workbench/retired-receipts/<workbenchId>__<claudeId>.receipt`, whose
-presence unconditionally isolates the ID even over `handedOver`), probe manifests
-and the monotonically growing `testIds` set carried in every publication record.
-Probe roots isolate their pointers, publications and hooks from the work root and
-from each other, and out-of-process cleanup removes only its own probe artifacts
-(including any leftover legacy labeled hook entry). Acceptance
-sessions linked to a candidate root (U25) keep their candidate manifest
-and adopt a ready work publication directly without transferring
-candidate adoption or triggering work rollback on link errors.
-Installation and release verify all products. At runtime
+injection, U4 adoption checks, U5 turn waiting, U11 selection checks, U12/U27
+probe isolation and `--probe` mode are removed (`MONO-1090`, `MONO-1121`), so
+active sessions continue without interruption while new sessions pick up the
+active publication. Installation and release verify all products. At runtime
 `scripts/workbench-install.mjs` verifies all caches and the selected
 product’s roles in each profile. A local failure leaves other products available. On entry or resume, run the latter from the current
 profile's cache. Repeat this pair check before delegation, continuation,

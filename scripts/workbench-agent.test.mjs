@@ -29,13 +29,10 @@ import { probeLoginStatus } from './login-preflight.mjs';
 import { guard } from './orchestrator/launch.mjs';
 import { installPack, startDetachedInstall } from './pack-install.mjs';
 import {
-  checkOperationEntryBan,
   closeOperation,
   computePlaceSnapshotSha256,
   createOperation,
-  evaluateProcessReturn,
   isOperationDeadReadOnly,
-  isReleasingMonoRecoveryCall,
   nextRollbackPublicationNumber,
   readOperation,
   readOperationById,
@@ -831,18 +828,16 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
   });
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: deadOp.id });
 
-  // 1. While launchd job is STILL registered without terminal exit -> NOT dead; MONO-1090 entry ban is always open.
+  // 1. While launchd job is STILL registered without terminal exit -> NOT dead.
   const aliveJob = isOperationDeadReadOnly(f.root, {
     currentBootUuid: BOOT_A,
     isLockTreeDead: () => true,
     checkLaunchdJob: () => ({ ok: true, registered: true }),
   });
   assert.equal(aliveJob.dead, false, 'registered launchd job without terminal mark must NOT be considered dead');
-  assert.equal(checkOperationEntryBan(f.root, {
-    home: f.home, currentBootUuid: BOOT_A, isLockTreeDead: () => true, checkLaunchdJob: () => ({ ok: true, registered: true }),
-  }).blocked, false);
 
-  // 2. After logout (launchctl print confirms job absent) OR reboot (bootUuid changed) -> DEAD without readyAt, places match SHA-256!
+  // 2. After logout (launchctl print confirms job absent) OR reboot (bootUuid changed) -> DEAD without readyAt;
+  //    halt: true ALWAYS wins regardless of operationId!
   const prOpts = {
     home: f.home,
     places: [f.claude],
@@ -850,32 +845,19 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
     isLockTreeDead: () => true,
     checkLaunchdJob: () => ({ ok: true, registered: false }),
   };
-  const prOk = evaluateProcessReturn(f.root, prOpts);
-  assert.equal(prOk.applies, true);
-  assert.equal(prOk.dead, true);
-  assert.equal(prOk.hasReadyAt, false);
-  assert.equal(prOk.allowAction, true);
-  assert.equal(prOk.bypassHoldU3, true);
-  assert.equal(prOk.bypassOpHalt, true);
+  const deadJob = isOperationDeadReadOnly(f.root, prOpts);
+  assert.equal(deadJob.dead, true);
 
-  // Read-only: nothing written to operation.json; halt: true ALWAYS wins regardless of operationId!
   const opBytesBefore = fs.readFileSync(operationPath(f.root), 'utf8');
-  assert.equal(checkOperationEntryBan(f.root, prOpts).blocked, false);
   assert.throws(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }), /halt:/u, 'halt: true must always win even when operationId is present');
-  assert.equal(fs.readFileSync(operationPath(f.root), 'utf8'), opBytesBefore, 'Возврат процесса must be strictly read-only');
+  assert.equal(fs.readFileSync(operationPath(f.root), 'utf8'), opBytesBefore, 'dead-op check must be strictly read-only');
 
   // Owner halt (NO operationId) also blocks when operation is dead!
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true });
   assert.throws(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }), /halt:/u, 'owner halt without operationId must always remain enforced');
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: deadOp.id });
 
-  // 3. Mismatched place SHA-256 is reported by evaluateProcessReturn.
-  const tamperedOpts = { ...prOpts, verifyPlace: () => ({ ok: false, reason: 'sha mismatch' }) };
-  const prBad = evaluateProcessReturn(f.root, tamperedOpts);
-  assert.equal(prBad.allowAction, false);
-  assert.equal(prBad.reason, 'место не сверено, нужен Deploy');
-
-  // 4. Next Deploy after reboot (bootUuid changed) closes prior collecting op and installs new tag cleanly!
+  // 3. Next Deploy after reboot (bootUuid changed) closes prior collecting op and installs new tag cleanly!
   updateOperation(f.root, deadOp.id, d => {
     d.holdU3 = false;
     d.phase = 'collecting';

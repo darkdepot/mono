@@ -8,13 +8,12 @@ import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole, isPluginRole, PLUGIN_ROLES, selectWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, probeRoot, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
+import { home, root, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { classifySession, probesBaseDir, readProbeManifest, readPublication, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { boundPackRoot, digest, isMain } from './runtime.mjs';
 
@@ -286,14 +285,13 @@ function resolveProfileWithFallback(ready, realHome, configDir) {
   }
 }
 
-function sessionContext(requested, probe = false, budget, { probeRootOverride = null } = {}) {
+function sessionContext(requested, budget) {
   const cwd = fs.realpathSync('.');
   const resolved = workbenchSession(cwd, budget, () => sessionDirectory(home), (id, client) => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (client === 'antigravity' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
   }, requested);
   if (resolved.client === 'antigravity') {
-    need(!probe, 'приватная проба Workbench доступна только для Claude');
     const readyFile = path.join(root, 'workbench/ready.json');
     need(stat(readyFile), NOT_INSTALLED);
     const { session, started } = resolved;
@@ -316,60 +314,11 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
   }
   const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
-
   const realHome = fs.realpathSync(home);
-  const proc = readSessionProcessRecord(configDir, session, { checkAlive: false });
-  const regMs = proc.record?.procStart ? (typeof proc.record.procStart === 'number'
-    ? (proc.record.procStart > 1e12 ? proc.record.procStart : proc.record.procStart * 1000)
-    : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
-  const workPub = (() => {
-    try { return readPublication(root, { home: realHome, mode: 'work', allowLegacyPub0: true }); }
-    catch { return null; }
-  })();
-  const cls = classifySession({
-    home: realHome,
-    claudeId: session,
-    authentic: true,
-    journalFile: file,
-    regMs,
-    workPublication: workPub,
-  });
-  need(cls.membership !== 'isolated', cls.isolatedReason ?? 'тестовая сессия изолирована');
+  const readyFile = path.join(root, 'workbench/ready.json');
+  need(stat(readyFile), NOT_INSTALLED);
 
-  let sessionRoot = root;
-  let effectiveProbe = Boolean(probe);
-  let activePublication = workPub;
-  if (probeRootOverride) {
-    sessionRoot = probeRootOverride;
-    effectiveProbe = true;
-    activePublication = readPublication(sessionRoot, { home: realHome, mode: 'probe', allowLegacyPub0: false });
-  } else if (cls.membership === 'probe') {
-    const resolvedPub = resolveSessionPublication({
-      home: realHome,
-      classification: cls,
-      workPublication: workPub,
-      requestedMode: !probe && cls.purpose === 'acceptance' && workPub?.ready && !workPub.legacyPub0 ? 'work' : 'probe',
-    });
-    need(resolvedPub.ok, resolvedPub.reason);
-    sessionRoot = resolvedPub.root;
-    effectiveProbe = resolvedPub.publication.mode === 'probe';
-    activePublication = resolvedPub.publication;
-  } else if (probe) {
-    sessionRoot = probeRoot;
-    effectiveProbe = true;
-    activePublication = null;
-  }
-
-  const readyFile = path.join(sessionRoot, 'workbench/ready.json');
-  if (!effectiveProbe) need(stat(readyFile), NOT_INSTALLED);
-  if (activePublication && !activePublication.legacyPub0) {
-    need(activePublication.ready && activePublication.readyAt, 'публикация ещё не готова');
-  }
-
-  // MONO-1090: Running sessions stay on their own version without U3/U4/U5/U11 adoption ceremony
-  // or blocking on unfinished update journals.
-  const readyRaw = stat(readyFile) ? bytes(readyFile) : null;
-  need(readyRaw !== null, effectiveProbe ? 'нет обычного файла, подготовленного до старта сессии' : NOT_INSTALLED);
+  const readyRaw = bytes(readyFile);
   const readyPreview = JSON.parse(readyRaw);
   const profile = resolveProfileWithFallback(readyPreview, realHome, configDir);
 
@@ -381,40 +330,22 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
   const resolvedProfiles = readyProfiles(ready, realHome);
   const allowedOwners = resolvedProfiles.map(p => p.dir);
   const profileDir = resolvedProfiles.find(p => p.name === profile)?.dir ?? null;
-  const bound = !effectiveProbe ? boundPackRoot(process.env) : null;
+  const bound = boundPackRoot(process.env);
   const realPack = fs.realpathSync(pack);
   if (bound) {
     const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
     need(boundReal === realPack && ready.mode === 'work', 'не совпадает пакет');
   } else {
-    need(ready.packRoots[profile] === pack && ready.mode === (effectiveProbe ? 'probe' : 'work'), 'не совпадает пакет');
+    need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
     need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
   }
-  const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, {
-    probeRoot: effectiveProbe ? sessionRoot : undefined,
-    ...(bound ? { boundPack: realPack } : {}),
-  });
+  const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, bound ? { boundPack: realPack } : {});
   const { binding } = bundle;
   const state = path.join(path.dirname(root), binding.product);
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
-  let testTarget = null;
-  if (cls.allowTestRoleOnly) {
-    if (probeRootOverride) {
-      try { testTarget = readProbeManifest(probeRootOverride)?.manifest?.target ?? null; }
-      catch { testTarget = null; }
-    } else {
-      testTarget = cls.target ?? null;
-      if (!testTarget && cls.membership === 'probe' && cls.root) {
-        try { testTarget = readProbeManifest(cls.root)?.manifest?.target ?? null; }
-        catch { testTarget = null; }
-      }
-    }
-  }
   return {
     client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted: true, bound: Boolean(bound),
-    allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
-    testTarget,
-    publication: activePublication, sessionRoot, configDir, profileDir, allowedOwners,
+    sessionRoot: root, configDir, profileDir, allowedOwners,
     agents: file ? path.join(path.dirname(file), session, 'subagents') : null,
   };
 }
@@ -761,22 +692,22 @@ function launch(ctx, options, route) {
 export function checkLaunch(options, route, budget) {
   let ctx;
   try {
-    ctx = sessionContext(options.session, options.probe, budget);
+    ctx = sessionContext(options.session, budget);
     if (!route) {
       need(options.file && options.file === path.join(ctx.bundle.productRoot, CONFIG_FILE),
         'нужны настройки зарегистрированного продукта');
-      return { adopted: Boolean(ctx.adopted), publication: ctx.publication ?? null };
+      return { adopted: Boolean(ctx.adopted), publication: null };
     }
     need(ctx.client !== 'antigravity', 'проверка определения роли Claude требует сессию Claude Workbench');
     launch(ctx, { ...options, target: options.target && JSON.parse(options.target) }, route);
-    return { adopted: Boolean(ctx.adopted), publication: ctx.publication ?? null };
+    return { adopted: Boolean(ctx.adopted), publication: null };
   } catch (error) { throw diagnostic(options.role, error, ctx?.bundle.product); }
 }
 
-export function after({ session, probe, agent, name, call, log, launch, target, read, publication, reconcile }, budget) {
+export function after({ session, agent, name, call, log, launch, target, read, publication, reconcile }, budget) {
   let ctx;
   try {
-    ctx = sessionContext(session, probe, budget);
+    ctx = sessionContext(session, budget);
     need(ctx.client !== 'antigravity', 'команда after требует сессию Claude Workbench');
     const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), ...(read ? { read } : {}) };
     const result = inspect(ctx, agent, name, null, expected, launch, publication, reconcile);
@@ -790,14 +721,7 @@ function before(ctx, args) {
   need(ctx.client !== 'antigravity', 'команда before требует сессию Claude Workbench');
   const target = args.target ? JSON.parse(args.target) : {};
   const { bundle } = ctx;
-  if (ctx.bundle.mode === 'probe' || ctx.allowTestRoleOnly) {
-    const assigned = ctx.testTarget ?? ctx.bundle.binding.probe;
-    if (assigned && target && Object.keys(target).length) {
-      need(isDeepStrictEqual(target, assigned), 'другая цель приватной пробы');
-    }
-  }
   if (args.tool) {
-    need(!ctx.allowTestRoleOnly, 'тестовой сессии запрещена запись в Linear');
     return { allowed: true, tool: args.tool };
   }
   const { role } = selectWorkbenchRole(bundle, args.role);
@@ -812,23 +736,22 @@ function before(ctx, args) {
   };
 }
 
-export async function productContext(requested, probe = false, { budget } = {}) {
-  return sessionContext(requested, probe, budget ?? processBudget());
+export async function productContext(requested, _unused = false, { budget } = {}) {
+  return sessionContext(requested, budget ?? processBudget());
 }
 
 export async function runWorkbenchCli(argv = process.argv.slice(2), stdinText = null) {
   const [action, ...args] = argv;
   const keys = ['session', 'target', 'read', 'role', 'tool', 'name', 'agent', 'call', 'caller'];
-  const { values } = parseArgs({ args, options: {
-    ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])), probe: { type: 'boolean' } } });
+  const { values } = parseArgs({ args, options: Object.fromEntries(keys.map(key => [key, { type: 'string' }])) });
   let ctx;
   try {
     if (action === 'host') console.log(hostKind(values.role));
-    else if (action === 'product') console.log(JSON.stringify(assignment(await productContext(values.session, values.probe))));
+    else if (action === 'product') console.log(JSON.stringify(assignment(await productContext(values.session))));
     else if (action === 'after') console.log(JSON.stringify(after(values)));
     else {
       need(action === 'before', 'укажите host, before или after');
-      ctx = sessionContext(values.session, values.probe);
+      ctx = sessionContext(values.session);
       console.log(JSON.stringify(before(ctx, values)));
     }
   } catch (error) {
