@@ -215,7 +215,10 @@ test('MONO-529 finding 14: kind needs a complete start; the polish check needs e
   assert.deepEqual(kind(bare), { kind: false, code: 'start-incomplete', record: 'r1' });
   assert.equal(kind(start(r1, at, { approval: null })).code, 'start-incomplete');
   assert.equal(kind(start(r1, at, { approval: 'approval_status=rejected' })).code, 'start-incomplete');
-  assert.equal(kind(start(r1, at, { issues: 'T1:P-1,T2:P-2' })).code, 'start-incomplete');
+  assert.equal(kind(start(r1, at, { issues: 'T1:P-1,T2:P-2' })).code, 'start-names-polish');
+  assert.equal(kind(start(r1, at, { issues: 'T1:P-1,T9:P-9' })).code, 'start-incomplete');
+  const noIssues = start(r1, at); noIssues.body = noIssues.body.replace(/ issues=\S+/, '');
+  assert.equal(kind(noIssues).code, 'start-incomplete');
   assert.equal(kind(start(r1, at, { issues: 'T1:P-1,T2:P-1,T3:P-3' })).code, 'start-incomplete');
   const wrongHash = start(r1, at); wrongHash.body = wrongHash.body.replace(/sha256=[0-9a-f]{64}/, `sha256=${'b'.repeat(64)}`);
   assert.equal(kind(wrongHash).code, 'start-incomplete');

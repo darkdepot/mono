@@ -17,7 +17,7 @@ import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackL
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
 import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
 import { settleRetiredHostRunsSync } from "../review-rounds.mjs";
-import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, parsePackageStart } from '../idea-gate.mjs';
+import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, isDirectIdeaApproval, parsePackageStart } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
@@ -170,7 +170,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   }
   let shortStart = null;
   try { shortStart = !issueOnly ? parsePackageStart(approval) : null; } catch {}
-  const isShortPackage = shortStart?.mode === "short";
+  const isIdeaConsent = !issueOnly && isDirectIdeaApproval(approval);
+  const isShortPackage = shortStart?.mode === "short" || (isIdeaConsent && !fs.existsSync(path.join(args.snapshot, "prd.md")));
   const optionalDoc = name => fs.existsSync(path.join(args.snapshot, name)) ? read(args.snapshot, name) : null;
   const briefFile = issueOnly ? null : (isShortPackage ? optionalDoc("project-brief.md") : read(args.snapshot, "project-brief.md"));
   const prdFile = issueOnly ? null : (isShortPackage ? optionalDoc("prd.md") : read(args.snapshot, "prd.md"));

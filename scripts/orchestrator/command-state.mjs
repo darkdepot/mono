@@ -14,7 +14,7 @@ import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
-import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
+import { checkIdea, isDirectIdeaApproval, readSnapshotReferences, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices, validateCiVerification } from '../settings.mjs';
 import { roundLimit } from '../timing.mjs';
 
@@ -34,12 +34,14 @@ export function dispatchIdea(directory, config, issue, lane = null) {
     const issueContext = readJson(path.join(directory, 'issue-context.json'));
     if (typeof issueContext.issueId !== 'string' || !issueContext.issueId || issueContext.issueKey !== issue) refuse('read-failed');
     if (approval.bodySha256 !== sha256File(path.join(directory, 'approval.md'))) refuse('read-failed');
-    const result = checkIdea({ mode: 'approved', project, records, approval, issueContext, since, headings: config.ideaGate?.headings });
+    const references = readSnapshotReferences(directory);
+    const result = checkIdea({ mode: 'approved', project, records, approval, issueContext, since, headings: config.ideaGate?.headings, references });
     if (!result.ok) refuse(result.code);
+    const isIdeaConsentApproval = result.code === 'pass' && isDirectIdeaApproval(approval.body) && result.recordId === approval.commentId;
     const statuses = [...approval.body.matchAll(/\bapproval_status\s*=\s*([\w-]+)/gu)].map(match => match[1]);
-    if (statuses.length ? statuses.length !== 1 || statuses[0] !== 'approved' :
-      !(Number.isFinite(Date.parse(approval.createdAt)) && Date.parse(approval.createdAt) < Date.parse(since))) refuse('read-failed');
-    if (!statuses.length || result.code === 'legacy-before-cutoff') console.error(`idea-gate: pass: legacy-before-cutoff project=${project.id}`);
+    if (!isIdeaConsentApproval && (statuses.length ? statuses.length !== 1 || statuses[0] !== 'approved' :
+      !(Number.isFinite(Date.parse(approval.createdAt)) && Date.parse(approval.createdAt) < Date.parse(since)))) refuse('read-failed');
+    if (!isIdeaConsentApproval && (!statuses.length || result.code === 'legacy-before-cutoff')) console.error(`idea-gate: pass: legacy-before-cutoff project=${project.id}`);
     return result;
   } catch (error) {
     if (error.message.startsWith('idea-gate: fail:')) throw error;

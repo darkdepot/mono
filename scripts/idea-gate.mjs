@@ -80,7 +80,8 @@ export function validateResearchGate(config) {
     throw Object.assign(new Error('researchGate.since must be a valid YYYY-MM-DD date'), { code: 'bad-since' });
 }
 
-const START_ISSUE_PAIR = /^[^:\s,]+:[A-Z][A-Z0-9]*-\d+$/u;
+const START_ISSUE_PAIR = /^[^:\s,]+:([A-Z][A-Z0-9]*-\d+)$/u;
+const RECORD_ID = /^[A-Za-z0-9-]+$/;
 export function parsePackageStart(body) {
   if (typeof body !== 'string' || !body.includes('mono-package: start')) return null;
   let parsed;
@@ -97,7 +98,8 @@ export function parsePackageStart(body) {
     if (!match || Object.hasOwn(fields, match[1])) fail('bad-record');
     fields[match[1]] = match[2];
   }
-  if (!uuid(fields.project) || !['owner', 'orchestrator'].includes(fields.by)) fail('bad-record');
+  if (!uuid(fields.project) || !['owner', 'orchestrator', 'idea'].includes(fields.by)) fail('bad-record');
+  if (fields.idea !== undefined && !RECORD_ID.test(fields.idea)) fail('bad-record');
   const pairs = typeof fields.issues === 'string' ? fields.issues.split(',').filter(Boolean) : [];
   if (!pairs.length || pairs.some(pair => !START_ISSUE_PAIR.test(pair))) fail('bad-record');
   const statuses = [...body.matchAll(/\bapproval_status\s*=\s*([\w-]+)/gu)].map(match => match[1]);
@@ -105,8 +107,16 @@ export function parsePackageStart(body) {
   return fields;
 }
 
+export function isDirectIdeaApproval(body) {
+  if (typeof body !== 'string' || !body.includes('mono-idea: approved') || body.includes('mono-package: start ') || /\bapproval_status\s*=/.test(body)) return false;
+  let parsed;
+  try { parsed = blocks(body, true); } catch { return false; }
+  return parsed.some(block => block.fenced && (block.info === 'text' || block.info === '') &&
+    block.content.split(/\r?\n/).some(line => /^mono-idea: approved project=[a-f0-9-]+ sha256=[a-f0-9]{64} consent=(?:start|defer)$/.test(line.trim())));
+}
+
 export function checkResearch({ ideaVerdict, issueContext, project, document, approval, approvalBody,
-  since = RESEARCH_GATE_DEFAULT_SINCE } = {}) {
+  comments = [], since = RESEARCH_GATE_DEFAULT_SINCE } = {}) {
   const result = code => ({ ok: ['pass', 'not-required', 'issue-only', 'legacy-before-cutoff'].includes(code),
     code, documentId: document?.id ?? null });
   if (!ideaVerdict?.ok) return result('read-failed');
@@ -121,6 +131,17 @@ export function checkResearch({ ideaVerdict, issueContext, project, document, ap
     try { shortStart = parsePackageStart(approvalBody); } catch { return result('research-missing'); }
     if (shortStart?.mode === 'short') {
       return result(shortStart.project === project.id ? 'not-required' : 'research-other-project');
+    }
+    if (isDirectIdeaApproval(approvalBody)) {
+      const ideaLine = blocks(approvalBody, true)
+        .filter(block => block.info !== 'mono-idea-snapshot')
+        .flatMap(block => (block.fenced ? block.content : block.text).split(/\r?\n/))
+        .map(line => line.trim())
+        .find(line => /^mono-idea: approved project=([a-f0-9-]+) sha256=[a-f0-9]{64} consent=start$/.test(line));
+      if (ideaLine) {
+        const id = ideaLine.match(/project=([a-f0-9-]+)/)[1];
+        return result(id === project.id ? 'not-required' : 'research-other-project');
+      }
     }
     return result('research-missing');
   }
@@ -140,6 +161,23 @@ export function checkResearch({ ideaVerdict, issueContext, project, document, ap
         (['hold', 'not-required'].includes(record.outcome) && (typeof record.reason !== 'string' || !record.reason.trim())))
       return result('research-bad-record');
     if (record.project !== project.id) return result('research-other-project');
+    if (record.outcome === 'hold') {
+      let parsedStart = null;
+      try { parsedStart = parsePackageStart(approvalBody); } catch {}
+      const docAt = date(document.updatedAt ?? document.createdAt);
+      const ownerStart = (parsedStart ? parsedStart.by === 'owner' : !isDirectIdeaApproval(approvalBody)) &&
+        (!Number.isFinite(docAt) || date(approval.createdAt) > docAt);
+      const ownerAfter = Number.isFinite(docAt) && comments.some(c => date(c.createdAt) > docAt &&
+        ((c.id === ideaVerdict.recordId && isDirectIdeaApproval(c.body)) ||
+          blocks(c.body, true).some(b => b.fenced && (b.info === 'text' || b.info === '') &&
+            b.content.split(/\r?\n/).some(l => {
+              const t = l.trim();
+              if (!t.startsWith('mono-idea: resume ')) return false;
+              const f = parseKvTokens(t.slice('mono-idea: resume '.length));
+              return f?.project === project.id && f.by === 'owner';
+            }))));
+      if (!ownerStart && !ownerAfter) return result('research-needs-owner');
+    }
     return result(record.outcome === 'not-required' ? 'not-required' : 'pass');
   } catch { return result('research-bad-record'); }
 }
@@ -154,16 +192,18 @@ export function checkResearchSnapshot(snapshot, config = {}, ideaVerdict) {
     projectId = project?.id ?? issueContext?.projectId ?? null;
     validateResearchGate(config.researchGate);
     const approval = optionalJson(path.join(snapshot, 'approval.json'));
+    const records = project ? optionalJson(path.join(snapshot, 'idea/idea-records.json')) : undefined;
     let approvalBody;
     if (!ideaVerdict) {
       const lane = optionalJson(path.join(snapshot, 'issue-only.json'));
       approvalBody = approval ? fs.readFileSync(path.join(snapshot, 'approval.md'), 'utf8') : undefined;
       ideaVerdict = checkIdea({ mode: 'approved', project, issueContext, issueOnlySeam: lane?.seam,
         approval: approval ? { ...approval, body: approvalBody } : undefined,
-        records: project ? readJson(path.join(snapshot, 'idea/idea-records.json')) : undefined,
+        records: project ? (records ?? readJson(path.join(snapshot, 'idea/idea-records.json'))) : undefined,
+        references: project ? readSnapshotReferences(snapshot) : undefined,
         since: config.ideaGate?.since, headings: config.ideaGate?.headings });
     }
-    const input = { ideaVerdict, project, issueContext, approval,
+    const input = { ideaVerdict, project, issueContext, approval, comments: records?.comments ?? [],
       since: config.researchGate?.since === undefined ? RESEARCH_GATE_DEFAULT_SINCE : config.researchGate.since };
     const exempt = checkResearch(input);
     if (exempt.code !== 'research-missing') return { ...exempt, projectId };
@@ -364,17 +404,194 @@ function verdict(code, projectId = null, recordId = null, fingerprint = null) {
 function approvedRecord(comment, projectId, headings) {
   const parsed = blocks(comment.body);
   const markerText = parsed.filter(block => block.info !== 'mono-idea-snapshot').map(block => block.fenced ? block.content : block.text).join('\n');
-  const markers = markerText.split(/\r?\n/).filter(line => line.startsWith('mono-idea:'));
+  const allMarkers = markerText.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('mono-idea:'));
+  const markers = allMarkers.filter(line => !/^mono-idea: (?:defer|resume) /.test(line));
   const snapshots = parsed.filter(block => block.info === 'mono-idea-snapshot');
   if (!markers.length && !snapshots.length) return null;
   if (markers.length !== 1 || snapshots.length !== 1) fail('bad-record');
-  const match = markers[0].match(/^mono-idea: approved project=([a-f0-9-]+) sha256=([a-f0-9]{64})$/);
+  const match = markers[0].match(/^mono-idea: approved project=([a-f0-9-]+) sha256=([a-f0-9]{64})(?: consent=(start|defer))?$/);
   if (!match || !uuid(match[1])) fail('bad-record');
   if (match[1] !== projectId) fail('other-project');
   const found = sections(snapshots[0].content, headings);
   const fingerprint = fingerprintSections(found, headings);
   if (fingerprint !== match[2]) fail('bad-record');
-  return { recordId: comment.id, fingerprint, found };
+  return { recordId: comment.id, createdAt: comment.createdAt, fingerprint, found, consent: match[3] ?? 'legacy' };
+}
+
+function isIdeaBodyFresh(project, selected, headings, refs = new Map()) {
+  const live = sections(project.body, headings, false);
+  live.unknowns = selected.found.unknowns;
+  const selfKey = text(project.key) && PROJECT_KEY.test(project.key) ? project.key : null;
+  const selfUrl = text(project.url) ? project.url : null;
+  const cards = selfKey || refs.size
+    ? { self: selfKey ? { uuid: project.id, id: selfKey, url: selfUrl } : null, refs }
+    : null;
+  return fingerprintSections(live, headings) === selected.fingerprint ||
+    KEYS.every(key => freshnessText(live[key], cards) === freshnessText(selected.found[key], cards));
+}
+
+function parseKvTokens(raw) {
+  const fields = {};
+  for (const token of raw.split(/\s+/).filter(Boolean)) {
+    const match = token.match(/^([^=]+)=(.+)$/);
+    if (!match || Object.hasOwn(fields, match[1])) return null;
+    fields[match[1]] = match[2];
+  }
+  return fields;
+}
+
+function consentTimeline(comments, projectId, selected) {
+  const events = [], revokedGrants = new Set(), forwardGrants = new Map();
+  if (selected && selected.consent !== 'legacy')
+    events.push({ kind: selected.consent === 'defer' ? 'defer' : 'idea-start', createdAt: selected.createdAt });
+  for (const comment of comments) {
+    let parsed;
+    try { parsed = blocks(comment.body, true); } catch { continue; }
+    for (const block of parsed) {
+      if (block.info === 'mono-idea-snapshot' || block.info === 'mono-tech-page') continue;
+      if (!block.fenced) {
+        if (/Старт работ за владельцем/u.test(block.text) && !/^ {0,3}>/.test(block.text))
+          events.push({ kind: 'owner-only-start', createdAt: comment.createdAt });
+        continue;
+      }
+      if (block.info !== 'text' && block.info !== '') continue;
+      for (const raw of block.content.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (line.startsWith('mono-idea: approved ')) {
+          const f = parseKvTokens(line.slice('mono-idea: approved '.length));
+          if (f?.project === projectId && f.consent === 'defer') events.push({ kind: 'defer', createdAt: comment.createdAt });
+          continue;
+        }
+        for (const [prefix, kind] of [['mono-idea: defer ', 'defer'], ['mono-idea: resume ', 'resume'],
+          ['mono-forward: granted ', 'grant'], ['mono-forward: revoked ', 'forward-revoked']]) {
+          if (!line.startsWith(prefix)) continue;
+          const f = parseKvTokens(line.slice(prefix.length));
+          if (f?.project !== projectId) continue;
+          if (kind === 'grant') forwardGrants.set(comment.id, date(comment.createdAt));
+          else if (kind === 'resume') {
+            if (f.by === 'owner' && (!f.idea || !selected || f.idea === selected.recordId))
+              events.push({ kind, createdAt: comment.createdAt });
+          } else {
+            if (kind === 'forward-revoked' && f.consent) revokedGrants.add(f.consent);
+            events.push({ kind, createdAt: comment.createdAt });
+          }
+        }
+      }
+    }
+  }
+  const priority = { 'idea-start': 0, resume: 1, defer: 2, 'owner-only-start': 3, 'forward-revoked': 4 };
+  events.sort((a, b) => date(a.createdAt) - date(b.createdAt) || priority[a.kind] - priority[b.kind]);
+  const codes = { defer: 'start-deferred', 'owner-only-start': 'owner-start-required', 'forward-revoked': 'consent-revoked' };
+  let autoStart = true, restrictionCode = null, restrictedAt = -Infinity;
+  for (const ev of events) {
+    if (ev.kind === 'idea-start' || ev.kind === 'resume') { autoStart = true; restrictionCode = null; }
+    else { autoStart = false; restrictionCode = codes[ev.kind]; restrictedAt = Math.max(restrictedAt, date(ev.createdAt)); }
+  }
+  return { autoStart, restrictionCode, restrictedAt, revokedGrants, forwardGrants, events };
+}
+
+function citedForwardBlock(body, timeline) {
+  if (typeof body !== 'string') return null;
+  let parsed;
+  try { parsed = blocks(body, true); } catch { return null; }
+  const refs = parsed.filter(block => !block.fenced)
+    .map(block => block.text.trim().match(/^(?:[-*]\s+)?Согласие наперёд:\s*(.+)$/u)?.[1]?.trim())
+    .filter(Boolean);
+  for (const ref of refs) {
+    if ([...timeline.revokedGrants].some(id => ref === id || ref.endsWith('#comment-' + id))) return 'consent-revoked';
+    const grantId = [...timeline.forwardGrants.keys()].find(id => ref === id || ref.endsWith('#comment-' + id));
+    if (grantId !== undefined) {
+      const grantedAt = timeline.forwardGrants.get(grantId);
+      if (timeline.events.some(ev => ev.kind === 'forward-revoked' && date(ev.createdAt) >= grantedAt)) return 'consent-revoked';
+    }
+    if (!timeline.autoStart) return timeline.restrictionCode ?? 'start-deferred';
+  }
+  return null;
+}
+
+// Single source of truth for Idea consent validity and work-start authorization (rules A-D).
+export function evaluateIdeaConsent({
+  project, comments, headings, references = new Map(), approval, issueKey,
+  since = IDEA_GATE_DEFAULT_SINCE, requireFresh = false, requireStart = false, tryFallbackHeadings = false,
+} = {}) {
+  const projectId = project.id;
+  const sorted = [...comments].sort((a, b) => date(b.createdAt) - date(a.createdAt));
+  const candidates = tryFallbackHeadings ? [headings, DEFAULT_HEADINGS.ru, DEFAULT_HEADINGS.en] : [headings];
+  let selected = null, matchedHeadings = headings, error = null;
+  for (const comment of sorted) {
+    if (!comment.body.includes('mono-idea:') && !comment.body.includes('mono-idea-snapshot')) continue;
+    for (const dict of candidates) {
+      try {
+        const rec = approvedRecord(comment, projectId, dict);
+        if (rec) { selected = rec; matchedHeadings = dict; break; }
+      } catch (failure) {
+        if (tryFallbackHeadings && failure.code === 'missing-heading') continue;
+        error ??= failure.code;
+        break;
+      }
+    }
+    if (selected) break;
+  }
+  const out = (ok, code, extra = {}) => ({
+    ok, consentValid: extra.consentValid ?? ok, startAllowed: extra.startAllowed ?? ok, code, projectId,
+    recordId: 'recordId' in extra ? extra.recordId : (selected?.recordId ?? null),
+    fingerprint: 'fingerprint' in extra ? extra.fingerprint : (selected?.fingerprint ?? null), ...extra,
+  });
+  const timeline = consentTimeline(comments, projectId, selected);
+  const startComment = approval !== undefined
+    ? { id: approval.commentId, createdAt: approval.createdAt, body: approval.body }
+    : (requireStart ? sorted.find(comment => comment.body.includes('mono-package: start') && parsePackageStart(comment.body)) ?? null : null);
+  const start = startComment ? parsePackageStart(startComment.body) : null;
+  if (start) {
+    if (start.project !== projectId) fail('other-project');
+    if (start.by === 'idea' && issueKey && !start.issues.split(',').map(pair => pair.match(START_ISSUE_PAIR)?.[1]).includes(issueKey))
+      fail('issue-not-in-start');
+  }
+  const directIdea = !start && (approval !== undefined
+    ? isDirectIdeaApproval(approval.body)
+    : Boolean(requireStart && selected?.consent === 'start'));
+  const autonomous = Boolean(directIdea || start?.by === 'idea');
+  const isLegacyProject = date(project.createdAt) < date(since, true);
+  const preCutoff = Boolean(requireStart && isLegacyProject && approval && date(approval.createdAt) < date(since, true));
+
+  // Rule A: real owner consent on this project's idea (or accepted legacy/short/pre-cutoff format).
+  if (autonomous) {
+    if (!selected) return out(false, error ?? 'no-record', { recordId: null, fingerprint: null });
+    if (directIdea && approval && approval.commentId !== selected.recordId) return out(false, 'bad-record');
+    if (start?.by === 'idea' && start.idea !== selected.recordId) return out(false, 'bad-record');
+  } else if (!selected && requireStart && !preCutoff && start &&
+      (start.by === 'owner'
+        ? (start.mode === 'short' || isLegacyProject || (error !== null && error !== 'other-project'))
+        : (start.by === 'orchestrator' && !isLegacyProject && (start.mode === 'short' || (error !== null && error !== 'other-project'))))) {
+    selected = { recordId: startComment.id, createdAt: startComment.createdAt, fingerprint: sha256(startComment.body), syntheticStart: true };
+  }
+  if (!selected && !preCutoff)
+    return out(false, error ?? (!requireStart && isLegacyProject ? 'legacy-migrate' : 'no-record'), { recordId: null, fingerprint: null });
+
+  // Rule D: freshness checked once (stage/fresh checks, or direct Idea start without a package start).
+  if ((requireFresh || directIdea) && selected && !selected.syntheticStart && !isIdeaBodyFresh(project, selected, matchedHeadings, references))
+    return out(false, 'stale');
+  if (!requireStart) return out(true, 'pass', { startAllowed: timeline.autoStart, restrictionCode: timeline.restrictionCode });
+
+  // Rule C: Canceled blocks all start paths; Idea blocks only the autonomous path (by=idea / direct Idea).
+  if (project.status === 'Canceled' || (autonomous && project.status === 'Idea'))
+    return out(false, 'idea-status-blocked', { consentValid: true, startAllowed: false });
+
+  // Rule B: latest explicit owner word is not pause, revoke, or owner-only start.
+  if (start?.by === 'owner' && start.idea !== undefined && selected && !selected.syntheticStart && start.idea !== selected.recordId)
+    return out(false, 'bad-record', { consentValid: true, startAllowed: false });
+  const forwardBlock = startComment ? citedForwardBlock(startComment.body, timeline) : null;
+  if (forwardBlock) return out(false, forwardBlock, { consentValid: true, startAllowed: false });
+  if (!timeline.autoStart) {
+    const startAt = startComment ? date(startComment.createdAt) : NaN;
+    const citesPrePauseIdea = Boolean(start?.idea && selected && date(selected.createdAt) <= timeline.restrictedAt);
+    const newOwnerDecision = Boolean(startComment && !directIdea && !citesPrePauseIdea &&
+      Number.isFinite(startAt) && startAt > timeline.restrictedAt &&
+      (start?.by === 'owner' || (!start && timeline.restrictionCode !== 'owner-start-required')));
+    if (!newOwnerDecision) return out(false, timeline.restrictionCode ?? 'start-deferred', { consentValid: true, startAllowed: false });
+  }
+  if (preCutoff) return out(true, 'legacy-before-cutoff', { recordId: null, fingerprint: null });
+  return out(true, 'pass', { restrictionCode: null });
 }
 
 export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_DEFAULT_SINCE, headings, issueOnlySeam, issueContext, references } = {}) {
@@ -407,50 +624,16 @@ export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_
       if (!comment || comment.createdAt !== approval.createdAt) fail('other-project');
       if (sha256(approval.body) !== approval.bodySha256 || sha256(comment.body) !== approval.bodySha256) fail('read-failed');
     }
-    if (mode === 'approved' && date(project.createdAt) < date(since, true) && approval && date(approval.createdAt) < date(since, true))
-      return verdict('legacy-before-cutoff', projectId);
-    let selected = null, error = null;
-    const comments = [...records.comments].sort((a, b) => date(b.createdAt) - date(a.createdAt));
-    for (const comment of comments) {
-      if (!comment.body.includes('mono-idea:') && !comment.body.includes('mono-idea-snapshot')) continue;
-      try {
-        selected = approvedRecord(comment, projectId, headings);
-        if (selected) break;
-      } catch (failure) { error ??= failure.code; }
-    }
-    if (!selected && mode === 'approved') {
-      const candidate = approval !== undefined
-        ? { id: approval.commentId, body: approval.body }
-        : comments.find(comment => comment.body.includes('mono-package: start'));
-      if (candidate) {
-        try {
-          const start = parsePackageStart(candidate.body);
-          if (start) {
-            if (start.project !== projectId) fail('other-project');
-            const isLegacyProject = date(project.createdAt) < date(since, true);
-            if (start.mode === 'short' ? (!isLegacyProject || start.by === 'owner') : (isLegacyProject && start.by === 'owner')) {
-              selected = { recordId: candidate.id, fingerprint: sha256(candidate.body) };
-            }
-          }
-        } catch (failure) { error ??= failure.code; }
-      }
-    }
-    if (!selected) return verdict(error ?? (mode === 'fresh' && date(project.createdAt) < date(since, true) ? 'legacy-migrate' : 'no-record'), projectId);
-    if (mode === 'fresh') {
-      const live = sections(project.body, headings, false);
-      live.unknowns = selected.found.unknowns;
-      const selfKey = text(project.key) && PROJECT_KEY.test(project.key) ? project.key : null;
-      const selfUrl = text(project.url) ? project.url : null;
-      const cards = selfKey || refs.size
-        ? { self: selfKey ? { uuid: project.id, id: selfKey, url: selfUrl } : null, refs }
-        : null;
-      if (fingerprintSections(live, headings) !== selected.fingerprint &&
-          KEYS.some(key => freshnessText(live[key], cards) !== freshnessText(selected.found[key], cards)))
-        return verdict('stale', projectId, selected.recordId, selected.fingerprint);
-    }
-    return verdict('pass', projectId, selected.recordId, selected.fingerprint);
+    const consent = evaluateIdeaConsent({
+      project, comments: records.comments, headings, references: refs, approval,
+      issueKey: issueContext?.issueKey, since,
+      requireFresh: mode === 'fresh',
+      requireStart: mode === 'approved',
+    });
+    return verdict(consent.code, consent.projectId, consent.recordId, consent.fingerprint);
   } catch (error) {
-    return verdict(['bad-record', 'other-project', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed', 'read-failed'].includes(error.code) ? error.code : 'read-failed', projectId);
+    return verdict(['bad-record', 'other-project', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed', 'read-failed',
+      'start-deferred', 'owner-start-required', 'consent-revoked', 'idea-status-blocked', 'issue-not-in-start'].includes(error.code) ? error.code : 'read-failed', projectId);
   }
 }
 
@@ -624,10 +807,25 @@ function normalizeReferences(entries, project) {
 }
 
 function readReferenceFiles(files) {
-  return files?.map(file => readResponse(file, 'reference-read-failed'));
+  return files?.map(file => readResponse(file, 'reference-read-failed', 'Project'));
 }
 
-// Only record, verify and check --mode fresh consume these additional reads. A reference never becomes the target.
+export function readSnapshotReferences(snapshot, extraFiles) {
+  const dir = path.join(snapshot, 'idea/references');
+  const files = [];
+  if (fs.existsSync(dir)) {
+    if (fs.lstatSync(dir).isSymbolicLink() || !fs.statSync(dir).isDirectory()) fail('reference-read-failed');
+    for (const name of fs.readdirSync(dir).sort()) {
+      const file = path.join(dir, name);
+      if (!name.endsWith('.json') || fs.lstatSync(file).isSymbolicLink() || !fs.statSync(file).isFile()) fail('reference-read-failed');
+      files.push(file);
+    }
+  }
+  if (extraFiles?.length) files.push(...extraFiles);
+  return files.length ? readReferenceFiles(files) : undefined;
+}
+
+// Verified neighboring project reads used to resolve Linear project cards; a reference never becomes the target.
 function projectReferences(files, project) {
   return normalizeReferences(readReferenceFiles(files) ?? [], { id: project.uuid, key: project.id, url: project.url });
 }
@@ -863,12 +1061,14 @@ function recordIdea(options, config) {
     briefDraft = checkedBrief(options);
     // Without --decision (a session still on the older record steps) the owner's lines are not in the file.
     const decision = options['--decision'] ? `${ownerLines(fs.readFileSync(options['--decision'], 'utf8'))}\n\n` : '';
+    const consentMode = options['--consent'] ?? 'start';
+    if (!['start', 'defer'].includes(consentMode)) fail('read-failed');
     const runs = [...draft.matchAll(/`+/g)].map(match => match[0].length);
     const fence = '`'.repeat(Math.max(3, ...runs.map(length => length + 1)));
     // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
     // snapshot and the brief stay visible, the machine line sits last in the folded agent block.
     comment = `${ideaLead(config)}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\nБриф: ${options['--brief']}\n\n` +
-      `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint}\n\`\`\`\n>>>`;
+      `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint} consent=${consentMode}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);
   }
@@ -1013,7 +1213,7 @@ export function latestApproval(comments, marker, required, optional = []) {
     if (!match || Object.hasOwn(fields, match[1]) || ![...required, ...optional].includes(match[1])) fail('bad-record');
     fields[match[1]] = match[2];
   }
-  if (required.some(key => !Object.hasOwn(fields, key)) || !['owner', 'orchestrator'].includes(fields.by)) fail('bad-record');
+  if (required.some(key => !Object.hasOwn(fields, key)) || !['owner', 'orchestrator', 'idea'].includes(fields.by)) fail('bad-record');
   return { comment, fields, fenced, record };
 }
 
@@ -1027,7 +1227,7 @@ function figmaPage(text) {
 
 export function latestDesignApproval(comments) {
   const approval = latestApproval(comments, 'mono-design: approved',
-    ['project', 'prd', 'prd-updatedAt', 'images', 'next', 'by'], ['paper', 'canvas', 'tool']);
+    ['project', 'prd', 'prd-updatedAt', 'images', 'next', 'by'], ['paper', 'canvas', 'tool', 'idea']);
   if (!approval) return null;
   const d = approval.fields;
   if (Object.hasOwn(d, 'paper')) {
@@ -1044,15 +1244,30 @@ export function latestDesignApproval(comments) {
   return approval;
 }
 
-function approvalChain(root, config) {
+function approvalChain(root, config, referenceFiles) {
   let projectId = null, stage = null;
   try {
     const raw = readJson(path.join(root, 'project.json'));
-    const { project, records } = readDump(root, raw, config);
+    const { project, records, headings } = readDump(root, raw, config);
     projectId = project.id;
+    const refs = normalizeReferences(readReferenceFiles(referenceFiles), project);
+    let consentState;
+    const requireIdeaConsent = record => {
+      if (record.fields.idea !== undefined && !RECORD_ID.test(record.fields.idea)) fail('bad-record');
+      if (record.fields.by !== 'idea' && record.fields.idea === undefined) return;
+      if (consentState === undefined) {
+        consentState = evaluateIdeaConsent({
+          project, comments: records.comments, headings, references: refs,
+          requireFresh: true, requireStart: false, tryFallbackHeadings: true,
+        });
+      }
+      if (!consentState.consentValid) fail(consentState.code === 'stale' ? 'stale' : 'bad-record');
+      if (project.status === 'Idea' || project.status === 'Canceled') fail('idea-status-blocked');
+      if (record.fields.idea !== undefined && consentState.recordId !== record.fields.idea) fail('bad-record');
+    };
     stage = 'mono:discovery';
     const prd = latestApproval(records.comments, 'mono-prd: approved',
-      ['project', 'document', 'updatedAt', 'by'], ['next', 'design']);
+      ['project', 'document', 'updatedAt', 'by'], ['next', 'design', 'idea']);
     if (prd) {
       const p = prd.fields;
       if (p.project !== projectId || !uuid(p.document) || !Number.isFinite(date(p.updatedAt)) ||
@@ -1064,33 +1279,42 @@ function approvalChain(root, config) {
           (p.design === 'not-needed' && p.next === 'design')) fail('bad-record');
       if (p.design === 'not-needed' && p.next === undefined) {
         const previous = latestApproval(records.comments.filter(comment => comment !== prd.comment),
-          'mono-prd: approved', ['project', 'document', 'updatedAt', 'by'], ['next', 'design']);
+          'mono-prd: approved', ['project', 'document', 'updatedAt', 'by'], ['next', 'design', 'idea']);
         if (!previous || previous.fields.project !== projectId || previous.fields.next !== undefined) fail('bad-record');
       }
+      requireIdeaConsent(prd);
     }
     stage = 'mono:design';
     const design = latestDesignApproval(records.comments);
     if (design && (!DESIGN_ROUTE_ENABLED || design.fields.project !== projectId)) fail('bad-record');
+    const designActive = !prd || prd.fields.design !== 'not-needed';
+    if (design && designActive) requireIdeaConsent(design);
     stage = 'mono:tech-evaluation';
     const tech = latestApproval(records.comments, 'mono-tech: approved',
-      ['project', 'prd', 'prd-updatedAt', 'spec', 'spec-sha256', 'page-sha256', 'by'], ['design']);
+      ['project', 'prd', 'prd-updatedAt', 'spec', 'spec-sha256', 'page-sha256', 'by'], ['design', 'idea']);
     if (tech) {
       const t = tech.fields, pages = tech.fenced.filter(block => block.info === 'mono-tech-page');
       if ((!DESIGN_ROUTE_ENABLED && t.design !== undefined) || t.project !== projectId || !uuid(t.prd) ||
           !uuid(t.spec) || !Number.isFinite(date(t['prd-updatedAt'])) ||
           !/^[a-f0-9]{64}$/.test(t['spec-sha256']) || !/^[a-f0-9]{64}$/.test(t['page-sha256']) ||
-          (t.design !== undefined && t.design !== 'none' && !/^[A-Za-z0-9-]+$/.test(t.design)) ||
+          (t.design !== undefined && t.design !== 'none' && !RECORD_ID.test(t.design)) ||
           // MONO-558: the page stands before (new two-zone form) or after (older records) the record
           // line; the one page and its hash bind it, so a swapped page under the old hash still fails.
           pages.length !== 1 || !pages[0].content.trim() ||
           sha256(pages[0].content + '\n') !== t['page-sha256']) fail('bad-record');
+      const nextAfterDesign = prd?.fields.next === 'design' && design ? design.fields.next : prd?.fields.next;
+      const techActive = !prd || nextAfterDesign === 'tech-evaluation' || (prd.fields.design === undefined && Boolean(tech));
+      if (techActive) requireIdeaConsent(tech);
     }
     return { projectId, prd, design, tech };
-  } catch { return { ok: false, code: 'bad-record', projectId, stage }; }
+  } catch (error) {
+    const code = ['stale', 'idea-status-blocked', 'reference-read-failed'].includes(error.code) ? error.code : 'bad-record';
+    return { ok: false, code, projectId, stage };
+  }
 }
 
-function checkRouteDump(root, config) {
-  const chain = approvalChain(root, config);
+function checkRouteDump(root, config, _repo, _designDir, referenceFiles) {
+  const chain = approvalChain(root, config, referenceFiles);
   if (chain.code) return chain;
   const { projectId, prd, design, tech } = chain, requiredRecords = [];
   let next = prd?.fields.next ?? 'handoff';
@@ -1105,8 +1329,8 @@ function checkRouteDump(root, config) {
       tech: requiredRecords.includes('tech') ? tech?.comment.id ?? null : null } };
 }
 
-function checkTechDump(root, config) {
-  const chain = approvalChain(root, config);
+function checkTechDump(root, config, _repo, _designDir, referenceFiles) {
+  const chain = approvalChain(root, config, referenceFiles);
   if (chain.code) return chain;
   const { projectId, prd: approval, design, tech } = chain;
   try {
@@ -1124,7 +1348,7 @@ function checkTechDump(root, config) {
     if (t.prd !== p.document || prd.id !== p.document || t['prd-updatedAt'] !== p.updatedAt || prd.updatedAt !== p.updatedAt ||
         (p.design !== undefined && date(tech.comment.createdAt) <= date(approval.comment.createdAt)))
       code = 'stale-prd';
-    else if ((t.design ?? 'none') !== (design?.comment.id ?? 'none')) code = 'stale-design';
+    else if ((t.design ?? 'none') !== (p.design === 'not-needed' ? 'none' : (design?.comment.id ?? 'none'))) code = 'stale-design';
     else if (spec.id !== t.spec || sha256(spec.body) !== t['spec-sha256']) code = 'stale-spec';
     return { ok: code === 'pass', code, projectId, recordId: tech.comment.id, documentId: spec.id };
   } catch { return { ok: false, code: 'bad-record', projectId, stage: 'mono:tech-evaluation' }; }
@@ -1218,8 +1442,8 @@ export function designProductDirectory(config, repository, designRoot = DESIGN_H
   }
 }
 
-function checkDesignDump(root, config, repository, designDir = null) {
-  const chain = approvalChain(root, config);
+function checkDesignDump(root, config, repository, designDir = null, referenceFiles) {
+  const chain = approvalChain(root, config, referenceFiles);
   if (chain.code) return chain;
   const { projectId, prd: approval, design } = chain;
   try {
@@ -1260,6 +1484,11 @@ function approvalMain(command, argv) {
     const allowed = command === 'design' ? ['--mode', '--dump', '--config', '--design-dir'] : ['--mode', '--dump', '--config'];
     while (argv.length) {
       const key = argv.shift();
+      if (['route', 'design', 'tech'].includes(command) && key === '--reference-read') {
+        if (!argv.length || argv[0].startsWith('--')) fail('reference-read-failed');
+        (options[key] ??= []).push(argv.shift());
+        continue;
+      }
       if (!allowed.includes(key) || key in options || !argv.length) fail('bad-record');
       options[key] = argv.shift();
     }
@@ -1269,13 +1498,20 @@ function approvalMain(command, argv) {
     const configFile = options['--config'];
     result = check(options['--dump'], configFile ? readJson(configFile) : {},
       configFile ? path.dirname(path.dirname(path.resolve(configFile))) : null,
-      command === 'design' ? (options['--design-dir'] ?? null) : undefined);
-  } catch { result = { ok: false, code: 'bad-record', [command === 'initiative' ? 'initiativeId' : 'projectId']: null }; }
+      command === 'design' ? (options['--design-dir'] ?? null) : undefined,
+      options['--reference-read']);
+  } catch (error) {
+    result = { ok: false, code: error.code === 'reference-read-failed' ? 'reference-read-failed' : 'bad-record',
+      [command === 'initiative' ? 'initiativeId' : 'projectId']: null };
+  }
   const reasons = { 'no-record': `нет записи mono-${command}; нужен этап ${command === 'initiative' ? 'Инициатива' : command === 'design' ? 'Design' : 'Tech Evaluation'}`,
     'stale-brief': 'описание инициативы изменилось; нужен новый показ и согласие владельца',
     'stale-decision': 'решение инициативы изменилось; нужен новый показ и согласие владельца',
     'stale-prd': 'PRD изменился; нужна новая запись этапа', 'stale-spec': 'тело Tech Spec изменилось; нужен Tech Evaluation',
     'stale-images': result.detail + '. Нужен Design', 'stale-design': 'запись дизайна сменилась; нужен Tech Evaluation',
+    'stale': 'описание идеи изменилось; нужно новое утверждение в Idea',
+    'idea-status-blocked': 'проект в статусе Idea или отменён; нужен переход этапа до старта',
+    'reference-read-failed': BRIEF_ERRORS['reference-read-failed'],
     'bad-record': 'запись или ответы Linear неполны либо повреждены' };
   console.log(result.ok ? 'Готово' : `Стоп: ${reasons[result.code]}${result.stage ? '; ' + result.stage : ''}`);
   console.log(JSON.stringify(result));
@@ -1297,7 +1533,7 @@ function authoringMain(argv) {
   const command = argv.shift(), options = {};
   let result;
   try {
-    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--brief-read', '--project-read', '--decision', '--config', '--out'],
+    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--brief-read', '--project-read', '--decision', '--consent', '--config', '--out'],
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
     while (argv.length) {
       const key = argv.shift();
@@ -1557,7 +1793,6 @@ It never gates work; exit 1 means findings to fix before writing.`);
     const rawProj = raw ? normalizeProjectEntity(Array.isArray(raw.entities) && raw.entities.length === 1 ? raw.entities[0] : raw) : null;
     projectId = rawProj?.uuid ?? project?.id ?? null;
     if (options['--dump'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--config'])) fail('read-failed');
-    if (options['--reference-read'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--dump'])) fail('read-failed');
     const config = options['--config'] ? readJson(options['--config']) : {};
     try { validateIdeaGate(config.ideaGate); } catch (error) {
       fail(error.code === 'bad-since' ? 'bad-since' : 'read-failed');
@@ -1571,13 +1806,14 @@ It never gates work; exit 1 means findings to fix before writing.`);
       if (!Number.isFinite(date(since, true))) fail('bad-since');
       if (options['--dump']) {
         const input = readDump(options['--dump'], raw, config);
-        const references = readReferenceFiles(options['--reference-read']);
-        result = checkIdea({ ...input, mode: 'fresh', since, references });
+        result = checkIdea({ ...input, mode: 'fresh', since, references: readReferenceFiles(options['--reference-read']) });
       } else {
         const lane = optionalJson(path.join(snapshot, 'issue-only.json'));
         const approval = optionalJson(path.join(snapshot, 'approval.json'));
         if (approval !== undefined) approval.body = fs.readFileSync(path.join(snapshot, 'approval.md'), 'utf8');
-        result = checkIdea({ mode: options['--mode'], project, since,
+        const references = project ? readSnapshotReferences(snapshot, options['--reference-read'])
+          : (options['--reference-read'] ? readReferenceFiles(options['--reference-read']) : undefined);
+        result = checkIdea({ mode: options['--mode'], project, since, references,
           records: project ? readJson(path.join(snapshot, 'idea/idea-records.json')) : undefined,
           approval, headings: config.ideaGate?.headings ?? (config.languages?.linear ? configuredHeadings(config) : undefined), issueOnlySeam: lane?.seam,
           issueContext: optionalJson(path.join(snapshot, 'issue-context.json')) });

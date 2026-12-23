@@ -66,14 +66,11 @@ Apply `references/issue-only-lane.md` (fingerprint, provenance, fallback, freeze
 exit): `approval_status=approved-fresh`, matching fingerprints/owner, eligible
 risk, oracle; no Project docs. Phase outcomes: start.md, preflight step 1, ship step 1.
 
-Project start: by=owner, also via «Согласие наперёд:» (checked pre-dispatch; snapshot
-gaps not BLOCKED); PC-019 allows by=orchestrator with reason (optional countercheck
-verdict outside fence when run) only by «Ведёт оркестратор:» outside the last Idea
-approval fence or an owner «веди сам» comment, never «до Handoff». Delegated
-stale/legacy-migrate Idea needs new owner words, record, fresh check. Legacy
-package/start or bundled approval can authorize code; «запускай реализацию»
-permits Delivery/branch/code; documents alone do not.
-[PC-016/PC-019](contracts/project.md).
+Project start: Idea consent (`mono-idea: approved`, `consent=start` or legacy) via
+`mono-package: start ... by=idea` (or direct Idea consent for a short package), plus
+legacy/explicit `by=owner`, `by=orchestrator` with reason, or `mono-forward: granted`.
+Stale or `legacy-migrate` Idea needs fresh owner approval before autonomous start;
+documents alone never authorize code. [PC-016/PC-019](contracts/project.md).
 
 ## Delivery and pre-ship gates
 
