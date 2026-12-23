@@ -1369,7 +1369,7 @@ An attempt keeps its recorded transport and pins when the product settings
 change. Before registration, Mono checks the selected transport's model
 and login requirements. Claude workers require a native Anthropic route.
 Codex workers may use their existing provider configuration.
-[Dispatch and launch](skills/orchestrate/references/dispatch.md#транспорты-и-модели-воркеров).
+[Dispatch and launch](skills/orchestrate/references/dispatch.md#транспорты-и-модели-исполнителей).
 
 Both workers deliver one approved Issue to a green PR through the same gates,
 certificates, review rounds and Linear writes. Five differences are worth knowing
@@ -2704,7 +2704,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:ship](skills/ship/SKILL.md) | Accepted pre-ship drift, PR, docs, feedback and green certificate |
 | [mono:qa](skills/qa/SKILL.md) | Независимая проверка готовой задачи или всего проекта на хосте: ожидания до действий, доказательства, баги и сертификат; заданная версия без права вливания |
 | [mono:deploy](skills/deploy/SKILL.md) | Guarded merge, version proof, production checks, rollback/return and truthful outcome |
-| [mono:orchestrate](skills/orchestrate/SKILL.md) | Управляющая сессия продукта: короткие пакеты или нужные этапы, запуск воркеров, ожидания со сроком (`wait.mjs`), решения и выкладка |
+| [mono:orchestrate](skills/orchestrate/SKILL.md) | Управляющая сессия продукта: короткие пакеты или нужные этапы, запуск исполнителей, ожидания со сроком (`wait.mjs`), решения и выкладка |
 
 ## Documentation Map
 

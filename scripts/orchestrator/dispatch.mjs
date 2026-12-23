@@ -33,6 +33,15 @@ const run = (script, args, options = {}) => {
 };
 const read = (dir, name) => fs.readFileSync(path.join(dir, name), "utf8");
 
+function defaultVerification(repo) {
+  if (fs.existsSync(path.join(repo, "scripts/verify.mjs"))) return { command: "node", args: ["scripts/verify.mjs"] };
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8"));
+    if (typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim()) return { command: "npm", args: ["test"] };
+  } catch {}
+  return { command: "true", args: [] };
+}
+
 export function renderDispatch(template, values) {
   let source = template.replace(/<!-- generator:start -->[\s\S]*?<!-- generator:end -->\s*/u, "");
   if (values.landing_paths === undefined) source = source.replace(/<!-- landing:start -->[\s\S]*?<!-- landing:end -->\s*/u, "");
@@ -165,7 +174,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const critical = args.critical ?? settings.critical ?? null;
   if (!RISK_KEYS.slice(0, 4).includes(risk) || (critical !== null && (risk !== "risky" || !critical.trim()))) throw new Error("approved risk/critical required");
   const afk = /^\s*AFK\b/u.test(section(body, "Готовность агента", true).split("\n").slice(1).join("\n"));
-  const openDecisions = Number(args["open-decisions"] ?? settings.openDecisions);
+  const rawOpenDecisions = args["open-decisions"] ?? settings.openDecisions;
+  const openDecisions = rawOpenDecisions === undefined ? 0 : Number(rawOpenDecisions);
   if (!Number.isInteger(openDecisions) || openDecisions < 0) throw new Error("--open-decisions must explicitly count unresolved decisions");
   let profile = args.profile ?? (args["full-snapshot"] || !["tiny", "standard"].includes(risk) || critical || !afk || openDecisions ? "full" : "short");
   const handshake = args.handshake ?? "direct";
@@ -178,7 +188,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves must be an array");
   const gates = args.gates ? control("gates") : [];
   if (!Array.isArray(gates) || new Set(gates).size !== gates.length || gates.some(gate => typeof gate !== "string" || !gate.trim())) throw new Error("invalid gates");
-  const verification = args.verification ? control("verification") : settings.verification;
+  const verification = args.verification ? control("verification") : (settings.verification !== undefined ? settings.verification : defaultVerification(repo));
   if (typeof verification?.command !== "string" || !verification.command.trim() || !Array.isArray(verification.args) || verification.args.some(arg => typeof arg !== "string")) throw new Error("explicit verification command/args required");
   if (args.verification && settings.verification && canonical(verification) !== canonical(settings.verification)) {
     console.error(`Warning: --verification (${verification.command} ${verification.args.join(" ")}) differs from orchestration.dispatch.verification (${settings.verification.command} ${settings.verification.args.join(" ")}); release verification uses orchestration.dispatch.verification`);
@@ -334,11 +344,14 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval, marker: lane?.marker ?? "n/a (project-first)", label: lane?.label ?? "n/a (project-first)",
         fingerprint: issueOnly ? lane.fingerprint : "n/a (project-first)", issue_only_config: lane?.config ?? "n/a (project-first)", owner_approval: lane?.ownerApproval ?? "n/a (project-first)",
         context_seam: JSON.stringify(seam), decisions: approval, moves: JSON.stringify(moves), gates: JSON.stringify(gates), gate_ack: ack,
-        wait_or_resume: gates.length ? (handshake === "wait" ? `After writing ack run: ${waitCommand(ack)} (or fallback ${waitCommand(fallbackAck)}).` : "Stop after ack; resume carries read-back.") : "Direct start — no two-phase gate acknowledgement required.",
-        approach_change: approach ? approach.reason : "none (first approach or a retry after an environment or critical cause)",
-        snapshot_note: extracts.note ?? "Referenced definitions with transitive coverage and always-included common sections", spawn_request: spawnFile, base,
-        chain_context: chainSnapshot ? JSON.stringify(chainSnapshot, null, 2) : 'No Blocked by predecessor within this package.',
-        design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'No approved mockup for this task; apply textual taste rules from Issue context.' };
+        wait_or_resume: gates.length ? (handshake === "wait" ? `После записи ack выполни: ${waitCommand(ack)} (или запасной ${waitCommand(fallbackAck)}).` : "Остановись после ack; продолжение передаст обратное чтение.") : "Прямой старт: подтверждение двухфазных ворот не требуется.",
+        approach_change: approach ? approach.reason : "нет (первый подход или повтор после сбоя среды или критичной причины)",
+        snapshot_note: extracts.note === "Issue-only snapshot: Issue, approval, marker and label." ? "Снимок задачи без проекта: задача, утверждение, маркер и метка."
+          : extracts.note === "Short package snapshot: Issue, short decision and approval." ? "Снимок короткого пакета: задача, короткое решение и утверждение."
+          : extracts.note === "Full snapshot requested." ? "Запрошен полный снимок."
+          : (extracts.note ?? "Упомянутые определения с транзитивным покрытием и общие разделы"), spawn_request: spawnFile, base,
+        chain_context: chainSnapshot ? JSON.stringify(chainSnapshot, null, 2) : 'В этом пакете нет предшественников из Blocked by.',
+        design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'Утверждённого макета для этой задачи нет; опирайся на текстовые правила вкуса из контекста задачи.' };
       if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
         landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
       const template = fs.readFileSync(layout.file("skills/orchestrate/templates/orchestrator-dispatch.md"), "utf8");
@@ -427,7 +440,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
 if (isMain(import.meta.url)) {
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake direct|wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL]\nExplicit facts: --open-decisions N --verification JSON [--moves JSON] [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. Starts directly without watcher pulse, control.state admission, or two-phase ACK; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake direct|wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0; verification defaults to config or repo check). Starts directly without watcher pulse, control.state admission, or two-phase ACK; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

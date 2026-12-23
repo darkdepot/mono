@@ -560,3 +560,32 @@ test('MONO-1083 regression(blocker 2): real dispatch on legacy-migrate accepts b
     } finally { await fNew.cleanup(); }
   }
 });
+
+test('MONO-857: dispatch defaults openDecisions to 0 and verification to config/repo default when omitted', async () => {
+  const f = fixture();
+  try {
+    const cfg = read(f.config);
+    delete cfg.orchestration.dispatch.openDecisions;
+    delete cfg.orchestration.dispatch.verification;
+    cfg.orchestration.delivery.releaseVerification = false;
+    delete cfg.orchestration.delivery.ciVerification;
+    put(f.config, JSON.stringify(cfg));
+    pass(f.run('git', ['add', '.agents/mono-workflow.config.json']));
+    pass(f.run('git', ['commit', '-qm', 'drop dispatch openDecisions and verification']));
+    pass(f.run('git', ['push', '-q', 'origin', 'main']));
+
+    // Invalid explicit --open-decisions still fails closed.
+    const bad = f.dispatch('--open-decisions', '-1');
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--open-decisions/u);
+
+    // Without --open-decisions or --verification, dispatch defaults openDecisions=0 and verification={command:'true',args:[]}.
+    const launched = JSON.parse(pass(f.dispatch()));
+    const pins = read(launched.pins.file);
+    assert.equal(pins.profile, 'full');
+    assert.deepEqual(pins.verification, { command: 'true', args: [] });
+    const prompt = fs.readFileSync(launched.dispatchFile, 'utf8');
+    assert.match(prompt, /Прямой старт: подтверждение двухфазных ворот не требуется\./u);
+    assert.doesNotMatch(prompt, /—|Direct start|No approved mockup|No Blocked by predecessor/u);
+  } finally { await f.cleanup(); }
+});

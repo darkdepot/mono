@@ -21,10 +21,10 @@
     "docs/internals/roles.md": {
       "version": "0.79.1",
       "sources": {
-        "HANDBOOK.md#roles-and-decisions": "c9d15d748da3e60cecc0684d5eae03675c98ac567a43d71b42d3f0140c3ddda3",
+        "HANDBOOK.md#roles-and-decisions": "bf3fc54b0050a6ca4c28b4d30ecd87a75da14affa83a55b511834fb2b476c0f6",
         "README.md": "e546a77a8805878f435aa1512a4da034606d98841a906121e5ca9616e80150db",
         "references/worker-contract.md": "b7de1dbee19b46897d8939751a4c8dc96be829ab13ec5dcc308d21fce2c09957",
-        "skills/orchestrate/references/orchestration.md": "299eeaf500cd416d61daec59d7357d478653e8df0f042c0a7a0e7bdc023d1725"
+        "skills/orchestrate/references/orchestration.md": "ffc5ddca0552c40f91e175a579324f083e12afd4b2de4e48190e8f66f9163848"
       }
     },
     "docs/internals/storage.md": {

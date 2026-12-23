@@ -5817,7 +5817,7 @@ function checkModelPolicy(base) {
   const dispatchPolicy = body(dispatchFile);
   const voiceFile = "references/second-voice.md";
   binding(voiceFile, body(voiceFile), ["second-voice"]);
-  const workers = modelSection(dispatchPolicy, "Выбор модели воркера");
+  const workers = modelSection(dispatchPolicy, "Выбор модели исполнителя");
   binding(dispatchFile + " spawn", workers, ["worker-default", "worker-complex"]);
   binding(dispatchFile + " Claude transport", modelSection(dispatchPolicy, "Транспорты Claude"), ["worker-claude", "worker-complex"]);
   // Worker and Second Voice efforts cannot be copied into their consumers.
@@ -5827,7 +5827,7 @@ function checkModelPolicy(base) {
   }
   const registryFile = "skills/orchestrate/templates/orchestrator-report.md";
   try {
-    const section = modelSection(body(registryFile), "Реестр воркеров (workers.json)");
+    const section = modelSection(body(registryFile), "Реестр исполнителей (workers.json)");
     const block = /```json\s*\n([\s\S]*?)```/.exec(section)?.[1];
     const sample = JSON.parse(block.replace("<repeat the dispatch pin, integer>", "1"))["<ISSUE-KEY>"];
     for (const [field, keys] of [["model_policy", ["role", "model", "effort"]], ["model_launch", ["case", "model_parameter", "effort_parameter", "effort_source", "actual_model", "evidence"]]]) {
@@ -6637,7 +6637,7 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrate/templates/orchestrator-dispatch.md","Почтовый ящик"],
   ["skills/orchestrate/templates/orchestrator-dispatch.md","Права и восстановление"],
   ["skills/orchestrate/templates/orchestrator-report.md","Запись журнала (ledger.md)"],
-  ["skills/orchestrate/templates/orchestrator-report.md","Реестр воркеров (workers.json)"],
+  ["skills/orchestrate/templates/orchestrator-report.md","Реестр исполнителей (workers.json)"],
   ["references/lifecycle.md","Artifact Repair"],
   ["references/issue-only-lane.md","Pre-code exit"],
   ["references/issue-only-lane.md","Post-`ready` exit"],
@@ -6668,7 +6668,7 @@ const REQUIRED_HEADINGS = [
   ["references/execution-quality.md","Architecture Lens"],
   ["skills/orchestrate/references/orchestration.md","Роли и владение этапами"],
   ["skills/orchestrate/references/orchestration.md","Полномочия и решения"],
-  ["skills/orchestrate/references/dispatch.md","Транспорты и модели воркеров"],
+  ["skills/orchestrate/references/dispatch.md","Транспорты и модели исполнителей"],
   ["skills/orchestrate/references/orchestration.md","Почтовый ящик и журнал"],
   ["skills/orchestrate/references/delivery.md","Ожидания со сроком и события сторожа"],
   ["skills/orchestrate/references/orchestration.md","Брифы решений"],
@@ -6685,7 +6685,7 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrate/templates/compact-instructions.md","РЕШЕНИЯ ВЛАДЕЛЬЦА"],
   ["skills/orchestrate/templates/compact-instructions.md","РЕШИЛ САМ"],
   ["skills/orchestrate/templates/compact-instructions.md","ТУПИКИ"],
-  ["skills/orchestrate/templates/compact-instructions.md","ПРОТОКОЛЬНЫЕ ГОТЧИ"],
+  ["skills/orchestrate/templates/compact-instructions.md","Особенности восстановления"],
   ["skills/orchestrate/templates/compact-instructions.md","ОЧЕРЕДЬ ЗАДАЧ"],
   ["skills/orchestrate/templates/compact-instructions.md","ПРЕДПОЧТЕНИЯ ВЛАДЕЛЬЦА"],
   ["references/contracts/tech-spec.md","TS-015 — Observed backend contracts"],
@@ -6739,7 +6739,7 @@ const REQUIRED_HEADINGS = [
   ["references/artifact-intake.md","Configured Artifact Roots"],
   ["references/readiness-gates.md","Risk Classification"],
 
-  ["skills/orchestrate/references/dispatch.md","Выбор модели воркера"],
+  ["skills/orchestrate/references/dispatch.md","Выбор модели исполнителя"],
   ["references/install.md","Project Config Contract"],
   ["skills/orchestrate/templates/orchestrator-brief.md","Эталоны первого продукта"],
   ["HANDBOOK.md","Skills"],
@@ -6749,7 +6749,7 @@ const REQUIRED_HEADINGS = [
   ["references/lifecycle.md","Deploy"],
   ["references/install.md","Project Policy"],
   ["references/worker-contract.md","Worker Report"],
-  ["skills/orchestrate/templates/orchestrator-dispatch.md","Шаблон задания воркеру"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Шаблон задания исполнителю"],
   ["references/ship-feedback-loop.md","Review Bot Configuration Check"],
   ["references/ship-feedback-loop.md","Published Replies"],
   ["references/ship-feedback-loop.md","Green Exit"],

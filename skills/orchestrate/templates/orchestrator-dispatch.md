@@ -1,4 +1,4 @@
-# Шаблон задания воркеру
+# Шаблон задания исполнителю
 
 <!-- generator:start -->
 Генератору: заполни плейсхолдеры по `skills/orchestrate/references/dispatch.md` (`orchestration.workerAudience`, по умолчанию `gpt-worker`), не смягчая правила скилла. Передавай обеим аудиториям точные факты, пути, хэши, критерии проверки и команду `verify-pack-state.mjs identity`. Для Codex прогони `orchestrator/spawn.mjs --pins {{spawn_request}}`; для Claude `runtime.mjs --role worker-claude --worktree {{worktree}} --base {{base}}`. Копируй `modelRoutes` из базового конфига без изменений. При `--preapply` добавь блок «Предприменённые изменения» с ревизией и таблицей путей/sha256.
@@ -16,14 +16,14 @@
 - Pack root: {{pack_root}}
 - Runtime scripts: {{runtime_scripts}}
 - Product: {{product}}
-- evidenceRoot: {{evidence_root}} (вне корней записи воркера)
+- evidenceRoot: {{evidence_root}} (вне корней записи исполнителя)
 - Model routes: {{model_routes}}
 - Preflight pins: {{preflight_pins}}
 - workerWritableRoots: {{writable_roots}} (внутри корня оркестратора только `reports/`; скопируй в `capsule.writable_roots`)
-- Сбор ревью: коллектор запускает `collect:true` вне песочницы; воркер только `collect:false`
+- Сбор ревью: коллектор запускает `collect:true` вне песочницы; исполнитель только `collect:false`
 - Round request: {{round_request}}
 - Worktree/branch: {{worktree}} / {{branch}}
-- Сессия воркера: `{{issue}}: mono-deliver` | Карточка: `{{issue}}: доставка`
+- Сессия исполнителя: `{{issue}}: mono-deliver` | Карточка: `{{issue}}: доставка`
 - packVersion: `{{pack_version}}` | sourceCommit: `{{source_commit}}` | surfaceRevision: `{{surface_revision}}`
 
 <!-- landing:start -->
@@ -52,7 +52,7 @@
 <!-- live-run:end -->
 ## Запрос сбора
 
-Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` и увеличивай номер сбора при повторе. В каталоге диспатча воркеру открыты только `snapshot/design.json` и `snapshot/design/*.{png,json}`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с empty stdin и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready`.
+Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` и увеличивай номер сбора при повторе. В каталоге задания исполнителю открыты только `snapshot/design.json` и `snapshot/design/*.{png,json}`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с пустым стандартным вводом и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready`.
 
 ```json
 {{collection_request}}
@@ -113,7 +113,7 @@
 
 ## Договор AFK
 
-Следуй `references/worker-contract.md`: одна задача, без субагентов и вопросов пользователю (`AskUserQuestion` / `request_user_input*`, блокеры в почтовый ящик), отчёт перед остановкой. Ты единственный писатель отчётов, комментариев и статусов своей задачи в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением. Оркестратор пишет только стартовые переходы старого handshake, «Изменение задачи», «Живой прогон: ...» и свои публикации QA.
+Следуй `references/worker-contract.md`: одна задача, без передачи работы дальше другим агентам и без вопросов пользователю (`AskUserQuestion` / `request_user_input*`, блокеры в почтовый ящик), отчёт перед остановкой. Ты единственный писатель отчётов, комментариев и статусов своей задачи в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением. Оркестратор пишет только стартовые переходы старого handshake, «Изменение задачи», «Живой прогон: ...» и свои публикации QA.
 
 ## Почтовый ящик
 
