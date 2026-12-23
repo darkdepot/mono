@@ -1071,3 +1071,54 @@ test('MONO-1125: single mono-deliver.json report evolves code -> ship, carries f
     assert.equal(confirmedShip(root, entry2).report.attempt, 2);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MONO-1125: stale phase-preflight.json from attempt 1 does not block publishing Ship for attempt 2, while same-attempt mailbox conflict still refuses', async () => {
+  const { captureCriteria } = await import('./delivery-state.mjs');
+  const { confirmedShip } = await import('./orchestrator/command-state.mjs');
+  const { shipReportFromPr } = await import('./ship-certificate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1125-stale-preflight-'));
+  const reports = path.join(root, 'reports'), worktree = path.join(root, 'worktree');
+  const issue = 'MONO-1125', head1 = 'a'.repeat(40), head2 = 'b'.repeat(40), fp = 'f'.repeat(64);
+  const reportFile = path.join(reports, `${issue}-mono-deliver.json`);
+  const id = { packVersion: 'test', sourceCommit: 'c'.repeat(40), surfaceRevision: 6 };
+  try {
+    fs.mkdirSync(reports, { recursive: true });
+    fs.mkdirSync(worktree, { recursive: true });
+    const issueFile = path.join(root, 'issue.md');
+    fs.writeFileSync(issueFile, '# Критерии приемки\nГотово, когда:\n* Работает один отчёт\n');
+    captureCriteria({ root, issue, attempt: 2, issueFile });
+
+    // Stale legacy phase-preflight.json left behind by aborted attempt 1 (0.83.0).
+    fs.writeFileSync(path.join(reports, `${issue}-phase-preflight.json`), JSON.stringify({
+      ...id, issue, stage: 'mono-deliver', attempt: 1, phase: 'preflight', sequence: 1, kind: 'phase',
+      head: head1, phase_result: 'ready', publishedAt: new Date(Date.now() - 10_000).toISOString(),
+      capsule: { phase: 'preflight', head: head1, decisions: [], writable_roots: [reports, worktree] },
+    }));
+
+    // Attempt 2 publishes code and then Ship into the unified mono-deliver.json.
+    publishPhase({
+      ...id, issue, stage: 'mono-deliver', attempt: 2, phase: 'code', sequence: 1, kind: 'phase', head: head2,
+      phase_result: 'implemented-needs-preflight', summary: 'Попытка 2.',
+      criteria: [{ criterion: 'Работает один отчёт', done: true, outcome: 'confirmed', proof: 'test', result: 'pass', head: head2, worktree_fingerprint: fp }],
+      not_built: [], not_verified: [],
+      capsule: { phase: 'code', head: head2, decisions: [], writable_roots: [reports, worktree] },
+    }, reportFile, root);
+
+    const prReport = shipReportFromPr({ repo: 'o/r', number: 99, issue, head: head2, snapshot: { head: head2, checks: [], threads: [], botComments: [], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' } });
+    const ship = publishPhase({ phase: 'ship', sequence: 2, status: 'green', phase_result: 'green', prReport, text: 'ok', next: 'mono:deploy' }, reportFile, root);
+    assert.equal(ship.attempt, 2);
+    assert.equal(ship.phase, 'ship');
+
+    const entry2 = { issue, stage: 'mono-deliver', attempt: 2, ...id, worktree, spawned_at: new Date(Date.now() - 5000).toISOString() };
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ [issue]: entry2 }));
+    assert.equal(confirmedShip(root, entry2).report.attempt, 2);
+
+    // Same-attempt conflicting phase-preflight.json across mailboxes still refuses.
+    const pf2 = { ...id, issue, stage: 'mono-deliver', attempt: 2, phase: 'preflight', sequence: 1, kind: 'phase', head: head2, phase_result: 'ready', capsule: { phase: 'preflight', head: head2, decisions: [], writable_roots: [reports, worktree] } };
+    fs.writeFileSync(path.join(reports, `${issue}-phase-preflight.json`), JSON.stringify(pf2));
+    const fallbackPf = path.join(worktree, '.orchestrator', `${issue}-phase-preflight.json`);
+    fs.mkdirSync(path.dirname(fallbackPf), { recursive: true });
+    fs.writeFileSync(fallbackPf, JSON.stringify({ ...pf2, sequence: 2 }));
+    assert.throws(() => confirmedShip(root, entry2), /phase preflight report is foreign or conflicts between mailboxes/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

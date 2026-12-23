@@ -105,8 +105,9 @@ export function requirePredecessors(report, root, reportsDir, action) {
   const dirs = [...new Set([path.join(root, "reports"), reportsDir,
     ...report.capsule.writable_roots.map(grant => path.join(grant, ".orchestrator"))])];
   for (const phase of PHASES.slice(0, PHASES.indexOf(report.phase))) {
-    const files = phase === "code" ? attemptReportFiles(dirs, report.issue, phase, report.attempt)
-      : dirs.map(dir => path.join(dir, `${report.issue}-phase-${phase}.json`)).filter(file => fs.existsSync(file));
+    const files = (phase === "code" ? attemptReportFiles(dirs, report.issue, phase, report.attempt)
+      : dirs.map(dir => path.join(dir, `${report.issue}-phase-${phase}.json`)).filter(fs.existsSync))
+      .filter(file => { try { return readJson(file).attempt === report.attempt; } catch { return true; } });
     const candidates = files.map(file => validatePhase(readJson(file)));
     if (!candidates.length) {
       if (phase === "preflight") continue;
