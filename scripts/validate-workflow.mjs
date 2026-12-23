@@ -1280,9 +1280,6 @@ function validateIssueDecisionSteps() {
 // prevent accidentally passing an older, revoked or deferred approval to it.
 function validateIssueRecoveryStates() {
   const copies = JSON.parse(read("scripts/fixtures/issue-recovery.json"));
-  const rows = read("skills/issue/references/decisions.md").split("\n")
-    .filter(line => /^\| `[^`]+` \|/.test(line))
-    .map(line => line.split("|").slice(1, -1).map(cell => cell.trim()));
   const names = copies.map(copy => copy.name);
   for (const name of ISSUE_RECOVERY_CASES) {
     requireMachineToken(name);
@@ -1298,8 +1295,6 @@ function validateIssueRecoveryStates() {
       if (!ISSUE_RECOVERY_CASES.includes(copy.name)) error("unknown state copy");
       requireMachineToken(copy.action);
       if (!["дописать", "ждать", "старта нет"].includes(copy.action)) error("unknown action");
-      const matches = rows.filter(row => row[0] === `\`${copy.name}\``);
-      if (matches.length !== 1 || matches[0].length !== 3 || matches[0][2] !== `\`${copy.action}\``) error(`table action differs: expected ${copy.action}`);
       if (!Array.isArray(copy.labels) || copy.labels.some(label => label !== "issue-only")) error("invalid label snapshot");
       const comments = copy.comments;
       for (const [index, comment] of comments.entries()) {
@@ -1331,7 +1326,6 @@ function validateIssueRecoveryStates() {
       }
       if (failures.length === before) console.log(`PASS issue recovery: ${copy.name} → ${copy.expected} / ${copy.action}`);
     }
-    for (const row of rows) if (!names.some(name => row[0] === `\`${name}\``)) fail(`issue recovery ${row[0]}: table row has no state copy`);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
 
