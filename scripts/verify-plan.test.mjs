@@ -87,7 +87,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
   assert.ok(claude.every(unit => unit.files === 2));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ["agent-launch-6", "agent-launch-4", "orchestrator-commands-4", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"];
+  const busy = ["orchestrator-commands-5", "delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"];
   for (const machines of [12, 16, 20, 24]) {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
@@ -100,12 +100,17 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
       assert.doesNotMatch(second.id, /^(?:delivery-runtime|code-review|skills|idea-gates)-/);
     }
   }
-  for (const [step, count, files] of [["agent-launch", 25, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 9],
-    ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 4], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1], ["validate-workflow", 10, 1]]) {
+  for (const [step, count, files] of [["agent-launch", 4, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 9],
+    ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 4], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1],
+    ["validate-workflow", 3, 1], ["workbench-transition", 4, 1], ["workbench-agent-prune", 3, 1], ["fast-review-auto-merge", 2, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
   }
+  for (const id of ["skills-continuation", "model-routes", "orphan-guard", "decision-storage"]) {
+    assert.ok(ci.units.some((unit) => unit.id === id), `expected ${id} in plan`);
+  }
+  assert.equal(ci.units.some((unit) => unit.id === "other-tests"), false, "every repo script test is assigned explicitly or to workbench");
   const six = splits.get(6);
   const heaviest = [...six.units].sort((left, right) => right.weight - left.weight).slice(0, 3);
   assert.equal(new Set(heaviest.map((unit) => unit.machine)).size, 3, "the three heaviest checks go to different machines");
@@ -198,6 +203,7 @@ test("the final job waits for every part and stops on the first red, cancelled, 
   const job = (name, status, conclusion = null) => ({ name, status, conclusion });
   assert.deepEqual(partNames(2), ["verify 1/2", "verify 2/2"]);
   assert.equal(decide([job("validate", "in_progress")], 2).state, "pending");
+  assert.equal(decide([job("scope", "completed", "success"), job("validate", "in_progress")], 2).state, "pending");
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "in_progress")], 2).state, "pending");
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "done");
   for (const conclusion of ["failure", "cancelled", "skipped", "timed_out", null]) {
@@ -226,7 +232,7 @@ test("the final job polls faster near completion within the original request bud
   }
 });
 
-test("--pr-scope narrows only PR diffs strictly inside docs/changelog/plans/SECURITY.md and fails closed otherwise", (t) => {
+test("--pr-scope narrows only PR diffs strictly inside doc/skill/reference/template markdown and fails closed otherwise", (t) => {
   const { scratch, env } = fixture(t);
   const runWithDiff = (diffFiles, { baseRef = "main", failDiff = false } = {}) => {
     const gitBin = path.join(scratch, "bin/git");
@@ -244,35 +250,39 @@ exit 0
     return (...args) => spawnSync(process.execPath, [verify, ...args], { cwd: scratch, env: runEnv, encoding: "utf8" });
   };
 
-  const docsRun = runWithDiff(["docs/index.md", "docs/sources.lock.json", "changelog.d/MONO-1.md", "plans/note.md", "SECURITY.md"]);
-  const docsPlan = JSON.parse(docsRun("--list", "--machines", "20", "--pr-scope").stdout);
+  const docsRun = runWithDiff([
+    "docs/index.md", "docs/sources.lock.json", "changelog.d/MONO-1.md", "plans/note.md", "SECURITY.md",
+    "HANDBOOK.md", "README.md", "UPGRADING.md", "AGENTS.md", "CHANGELOG.md",
+    "skills/idea/SKILL.md", "references/lifecycle.md", "templates/issue.md", "agents/code-scout.md", "examples/consumer-dogfood.md",
+  ]);
+  const docsPlan = JSON.parse(docsRun("--list", "--machines", "1", "--pr-scope").stdout);
   assert.equal(docsPlan.scope, "docs-only");
   assert.deepEqual(docsPlan.units.map((u) => u.id).sort(), [
     "docs-check", "docs-check-test", "lint-artifacts", "prose-check",
-    "read-budget", "release-notes", "retired-adapters", "verify-plan", "whitespace", "wiki-sync",
+    "read-budget", "release-notes", "validate-workflow-fast", "whitespace", "wiki-sync",
   ]);
   // Without --pr-scope, even a docs-only diff plans the full suite.
   const forcedFull = JSON.parse(docsRun("--list", "--machines", "20").stdout);
   assert.equal(forcedFull.scope, "full");
   assert.notEqual(forcedFull.digest, docsPlan.digest);
 
-  // Every machine in docs-only (including those with 0 units) produces a report and --collect passes only under matching scope.
+  // Single-machine docs-only run produces a report and --collect passes only under matching scope.
   const reports = path.join(scratch, "docs-reports");
-  for (let m = 1; m <= 20; m++) {
-    const r = docsRun("--machine", `${m}/20`, "--report", path.join(reports, `part-${m}.json`), "--pr-scope");
-    assert.equal(r.status, 0, r.stdout + r.stderr);
-  }
-  const okCollect = docsRun("--collect", reports, "--machines", "20", "--pr-scope");
+  const r = docsRun("--machine", "1/1", "--report", path.join(reports, "part-1.json"), "--pr-scope");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const okCollect = docsRun("--collect", reports, "--machines", "1", "--pr-scope");
   assert.equal(okCollect.status, 0, okCollect.stdout + okCollect.stderr);
   assert.match(okCollect.stdout, /scope docs-only/);
-  assert.equal(docsRun("--collect", reports, "--machines", "20").status, 1, "docs-only reports cannot satisfy a full collection");
+  assert.equal(docsRun("--collect", reports, "--machines", "1").status, 1, "docs-only reports cannot satisfy a full collection");
 
-  // Any file outside the allowlist, empty diff, missing GITHUB_BASE_REF, or git failure falls back to full.
+  // Any code, schema, hook script, empty diff, missing GITHUB_BASE_REF, or git failure falls back to full.
   for (const [label, files, opts] of [
     ["code file", ["docs/a.md", "scripts/verify.mjs"], {}],
     ["non-doc file inside docs", ["docs/helper.mjs"], {}],
-    ["handbook", ["HANDBOOK.md"], {}],
-    ["skill", ["skills/idea/SKILL.md"], {}],
+    ["template hook script", ["templates/stage-helper-hook.mjs"], {}],
+    ["skill shell hook", ["skills/orchestrate/templates/orchestrator-compaction-hook.sh"], {}],
+    ["skill json schema", ["skills/code-review/reviewer.schema.json"], {}],
+    ["example json config", ["examples/landing-config.json"], {}],
     ["empty diff", [], {}],
     ["missing base ref", ["docs/a.md"], { baseRef: "" }],
     ["git error", ["docs/a.md"], { failDiff: true }],

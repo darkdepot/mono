@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
-import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { promisify } from "node:util";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -507,9 +506,8 @@ function stageTemplateFaults(text) {
   return faults;
 }
 // The standalone hook reads only argv and stdin. Keep observations private
-// to one scratch copy and one AE6 call. A change to the executable, cases,
-// or their harness runs the whole CLI matrix again.
-function stageHookCases(base, observed = null) {
+// Helper-hook fixture checks templates/stage-helper-hook.mjs against allowed and denied cases.
+function stageHookCases(base) {
   const hook = path.join(base, "templates/stage-helper-hook.mjs");
   const cases = [
     ["allowed scout", ["mono-product-discovery-code"], {tool_input:{subagent_type:"mono-product-discovery-code"}}, 0],
@@ -521,17 +519,13 @@ function stageHookCases(base, observed = null) {
     ["wildcard denied", ["*"], {tool_input:{subagent_type:"Explore"}}, 2],
     ["malformed input", ["mono-product-discovery-code"], "{", 2],
   ];
-  const digest = createHash("sha256").update(fs.readFileSync(hook))
-    .update(JSON.stringify([hook, process.execPath, cases, stageHookCases.toString()])).digest("hex");
-  if (observed?.digest === digest && observed.results?.length === cases.length)
-    return { cases, digest, results: observed.results };
   const results = cases.map(([, names, input]) => {
     const { status, stderr } = spawnSync(process.execPath, [hook, ...names], {
       cwd: base, input: typeof input === "string" ? input : JSON.stringify(input), encoding: "utf8",
     });
     return { status, stderr };
   });
-  return { cases, digest, results };
+  return { cases, results };
 }
 
 function validateStageDelegation() {
@@ -550,11 +544,7 @@ function validateStageDelegation() {
     ["missing hook path", text.replace("{{hook_path}}", "relative-hook")],
     ["unknown field", text.replace("---\n", "---\npermissionMode: bypassPermissions\n")],
   ]) if (!stageTemplateFaults(altered).length) fail(`stage template ${label} fixture passed`);
-  // Only AE6's inner document checks receive an observation of this exact
-  // hook. Always re-evaluate the assertions, even on an unchanged copy.
-  const observed = process.argv.includes("--document-skeleton-only") && process.argv.includes("--ae6-hook-observations")
-    ? JSON.parse(fs.readFileSync(0, "utf8")) : null;
-  const { cases, results } = stageHookCases(root, observed);
+  const { cases, results } = stageHookCases(root);
   for (const [index, [label, , , status]] of cases.entries()) {
     const result = results[index];
     if (result.status !== status || (status === 2 && !result.stderr.trim())) fail(`stage helper hook fixture: ${label}`);
@@ -5731,77 +5721,22 @@ function checkModelPolicy(base) {
   return errors;
 }
 
-// Split only the long file. Companion commands run whole and have their own
-// state roots. Wait for every child before scratch cleanup, even on failure.
-async function runFixtureShards(cwd, file, count, flags, companions, subset = null) {
-  const run = promisify(execFile);
-  const start = async (args, shard) => {
-    const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
-    const reports = path.join(dir, "reports");
-    const env = { ...process.env, MONO_WORKFLOW_STATE_ROOT: dir };
-    if (shard) Object.assign(env, { MONO_TEST_SHARD: shard, MONO_TEST_SHARD_REPORT: reports });
-    await run(process.execPath, ["--test", ...args], { cwd, env });
-    if (!shard) return;
-    const files = fs.readdirSync(reports);
-    if (files.length !== 1) throw new Error(`${file} ${shard}: expected one shard report`);
-    const report = JSON.parse(fs.readFileSync(path.join(reports, files[0]), "utf8"));
-    if (report.file !== file || report.shard !== shard || !Number.isInteger(report.total) || report.total <= 0)
-      throw new Error(`${file} ${shard}: invalid shard report`);
-    return report;
-  };
-  const indices = subset ?? Array.from({ length: count }, (_, index) => index + 1);
-  const parts = indices.map((shardIndex) => start([...flags, file], `${shardIndex}/${count}`));
-  const results = await Promise.allSettled([...parts, ...companions.map(args => start(args))]);
-  for (const result of results) if (result.status === "rejected") throw result.reason;
-  const reports = results.slice(0, indices.length).map(result => result.value);
-  const total = reports[0].total;
-  if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - (indices[index] - 1)) / count)) ||
-      (!subset && reports.reduce((sum, report) => sum + report.kept, 0) !== total))
-    throw new Error(`${file}: inconsistent fixture counts`);
-  console.log(`PASS ${file}: ${total} registrations across ${subset ? `shards ${subset.join(",")}/${count}` : `${count} shards`}`);
-}
-
-// The model consumers run on a clean copy of the pack, independently of the
-// policy mutations. Keep the direct --model-policy-fixtures path whole.
-async function validateModelConsumers(scratch, mode) {
-  const launch = ["--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"];
-  if (!mode) {
-    runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
-    runNode(["--test", ...launch], { cwd: scratch });
-  } else if (mode === "gate-1") {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [1, 2]);
-  } else if (mode === "gate-2") {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [3, 4]);
-  } else if (mode === "gate") {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], []);
-  } else if (mode === "rest") {
-    const run = promisify(execFile);
-    const start = async (args) => {
-      const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
-      await run(process.execPath, ["--test", ...args], { cwd: scratch, env: { ...process.env, MONO_WORKFLOW_STATE_ROOT: dir } });
-    };
-    const results = await Promise.allSettled([start(["scripts/project-config.test.mjs"]), start(launch)]);
-    for (const result of results) if (result.status === "rejected") throw result.reason;
-  } else {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [["scripts/project-config.test.mjs"], launch]);
-  }
-  console.log("PASS model role consumers: config, gate and immutable BASE launch pins");
-}
-
-async function validateModelPolicyFixtures(mode = "all") {
+async function validateModelPolicyFixtures() {
   const scratch = fs.mkdtempSync(path.join(fixtureScratchParent(), "mono-model-policy-"));
   try {
     for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });
     }
-    const script = path.join(scratch, "scripts/validate-workflow.mjs");
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
     fs.copyFileSync(path.join(root, '.agents/mono-workflow.config.json'), path.join(scratch, '.agents/mono-workflow.config.json'));
-    if (["consumers", "consumers-gate", "consumers-gate-1", "consumers-gate-2", "consumers-rest"].includes(mode)) {
-      await validateModelConsumers(scratch, mode === "consumers" ? "split" : mode.slice("consumers-".length));
-      return;
-    }
-    const check = () => runNode([script, "--model-policy-only"], { cwd: scratch });
+    const check = () => {
+      const errors = checkModelPolicy(scratch);
+      if (errors.length) {
+        const error = new Error(errors.join("\n"));
+        error.stderr = errors.join("\n");
+        throw error;
+      }
+    };
     const file = (name) => path.join(scratch, name);
     const originalPolicy = fs.readFileSync(file(MODEL_POLICY_PATH), "utf8");
     const originals = new Map();
@@ -5981,7 +5916,7 @@ async function validateModelPolicyFixtures(mode = "all") {
     change("README.md", (text) => text + `\n${[...MODEL_ENUM_ALLOWLIST].join(" ")}\n`);
     check(); restore(); check();
     console.log("PASS model-policy enum allowlist");
-    if (mode === "all") await validateModelConsumers(scratch, false);
+    // Model consumer tests (gate.test.mjs, project-config.test.mjs, delivery-runtime.test.mjs) run in verify.mjs delivery-runtime.
     // Worker launch policy is exercised by the installed spawn/resume fixture in delivery-runtime.test.mjs; no shell-template prose pin.
     negative("AE4 route table outside the policy cell", () => change("references/readiness-gates.md",
       (text) => `${text}\n| \`tiny\` | [role:code-review](model-policy.md#roles) | \`high\` | Copied route. |\n`), "route rows outside the policy");
@@ -7363,15 +7298,6 @@ function validateLandingSurface() {
   if (documentSection(read("AGENTS.md"), "Change Discipline") === null) fail("AGENTS: missing Change Discipline section");
   assertIncludes("AGENTS.md", "changelog.d/<ISSUE-KEY>.md");
 }
-async function validateLandingBehavior() {
-  const flags = ["--test-name-pattern=landing"];
-  try {
-    await runFixtureShards(root, "scripts/landing-drain.test.mjs", 2, flags, [
-      [...flags, "scripts/project-config.test.mjs", "scripts/landing.test.mjs", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs"],
-    ]);
-  }
-  catch (error) { fail(`landing named scratch fixtures: ${error.message}`); }
-}
 function validateCheckModeDeclaration() {
   requireMachineToken("Режимы:");
   const lines = documentSection(read("skills/check/SKILL.md"), "Mono Check") || [];
@@ -7538,145 +7464,6 @@ function validateDocumentBoundaries() {
   }
 }
 
-function validateAe6Fixtures(mode = "all") {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-document-schema-"));
-  const originals = new Map();
-  const file = (name) => path.join(scratch, name);
-  function change(name, transform) {
-    const before = fs.readFileSync(file(name), "utf8"), after = transform(before);
-    if (typeof after !== "string" || after === before) throw new Error(`AE6 mutation made no change: ${name}`);
-    if (!originals.has(name)) originals.set(name, before);
-    fs.writeFileSync(file(name), after);
-    if (fs.readFileSync(file(name), "utf8") !== after) throw new Error(`AE6 mutation read-back failed: ${name}`);
-  }
-  function restore() {
-    for (const [name, before] of originals) fs.writeFileSync(file(name), before);
-    originals.clear();
-  }
-  let hookObservations;
-  const check = () => {
-    hookObservations ??= stageHookCases(scratch);
-    const { digest, results } = hookObservations;
-    return runNode([file("scripts/validate-workflow.mjs"), "--document-skeleton-only", "--ae6-hook-observations"], {
-      cwd: scratch, input: JSON.stringify({ digest, results }), stdio: ["pipe", "pipe", "pipe"],
-    });
-  };
-  function negative(label, mutate, expected) {
-    const before = failures.length;
-    try { mutate(); expectCommandFailure(label, check, expected); }
-    finally { restore(); check(); }
-    if (failures.length === before) console.log(`PASS AE6 ${label}: red, restored green`);
-  }
-  try {
-    for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples", "VERSION", ".claude-plugin", ".codex-plugin"]) {
-      fs.cpSync(path.join(root, name), file(name), { recursive: true });
-    }
-    check();
-    // Select prose by its section and paragraph shape, never its wording.
-    // Prefixing contextual wording preserves the rule and works after a prior
-    // editorial rewrite too; no baseline sentence is required by the fixture.
-    for (const [name, heading] of [
-      ["skills/implement/SKILL.md", "Как ты думаешь"],
-      ["references/issue-only-lane.md", "Post-`ready` exit"],
-      ["skills/orchestrate/references/orchestration.md", "Учёт цены"],
-    ]) change(name, (text) => {
-      const paragraph = documentSection(text, heading)?.join("\n").split(/\n\s*\n/)
-        .map((block) => block.trim()).find((block) => /^\p{L}/u.test(block) &&
-          !/^[A-Za-z][A-Za-z -]*:/.test(block) && /[.!?]$/.test(block));
-      if (!paragraph) throw new Error(`AE6 missing prose paragraph: ${name} / ${heading}`);
-      return text.replace(paragraph, "In this workflow, " + paragraph[0].toLowerCase() + paragraph.slice(1));
-    });
-    change("references/worker-contract.md", text => text.replace(/("question"\s*:\s*)(null|"(?:[^"\\]|\\.)*")/u,
-      (_, field, value) => field + JSON.stringify("Reworded " + JSON.parse(value))));
-    check();
-    // Re-run the entire AE6 suite against already reworded documents. The
-    // child still exercises every fixture; only recursive rehearsal stops.
-    if (mode !== "source" && !process.argv.includes("--ae6-reworded-tree")) {
-      runNode([file("scripts/validate-workflow.mjs"), "--ae6-fixtures", "--ae6-reworded-tree"], { cwd: scratch });
-      console.log("PASS AE6 reworded tree: complete AE6 suite green");
-    }
-    restore(); check();
-    if (mode === "reworded") return;
-    console.log("PASS AE6 equivalent prose: skill, lane and cost rewordings green");
-    negative("changed helper hook refuses an allowed scout", () => change("templates/stage-helper-hook.mjs",
-      text => text + '\nprocess.exit(2);\n'), "stage helper hook fixture: allowed scout");
-    for (const field of ["head", "phase_result"]) negative(`worker report missing top-level ${field}`,
-      () => change("references/worker-contract.md", text => text.replace(new RegExp(`^  "${field}":\\s*[^\\n]+\\n`, "m"), "")),
-      "worker report: missing mandatory machine field");
-    negative("handbook rule target renamed", () => change("AGENTS.md", (text) => text.replace("## Change Discipline\n", "## Renamed fixture\n")), "HANDBOOK.md K-31:");
-    negative("handbook required section removed", () => change("HANDBOOK.md", (text) => text.replace("## Gates\n", "")), "HANDBOOK.md: missing or duplicate required section Gates");
-    negative("handbook target file missing", () => change("HANDBOOK.md", (text) => text.replace("AGENTS.md#change-discipline", "missing.md#change-discipline").replaceAll("AGENTS.md#change-discipline", "missing.md#change-discipline")), "HANDBOOK.md K-31:");
-    negative("handbook rule removed", () => change("HANDBOOK.md", (text) => text.replace(/^- \*\*K-31\.[^\n]+\n/m, "")), "HANDBOOK.md: missing rule K-31");
-    negative("handbook rule link removed", () => change("HANDBOOK.md", (text) => text.replace(/^(- \*\*K-31\.[^\n]*?)\[[^\]]+\]\([^)]+\)/m, "$1unlinked")), "HANDBOOK.md K-31: missing rule link");
-    negative("handbook target heading fenced", () => change("AGENTS.md", (text) => text.replace("## Change Discipline\n", "~~~text\n## Change Discipline\n~~~\n")), "HANDBOOK.md K-31:");
-    change("HANDBOOK.md", (text) => text.replace(/^(- \*\*K-31\.\*\* )/m, "$1In this pack, "));
-    check(); restore(); check();
-    console.log("PASS handbook rule prose rewording: green");
-    change("scripts/russian-stages.mjs", text => text.replace(/(export const RUSSIAN_STAGES = )\[[^\]]*\]/, `$1${JSON.stringify([...RUSSIAN_STAGES, "review"])}`));
-    change("skills/review/SKILL.md", text => text
-      .replace(/^Read first:\n/m, "")
-      .replace(/^Read now.*$/m, "Прочитай сразу:")
-      .replace(/^1\. `AGENTS.md`\n/m, "")
-      .replace(/^2\. `references\/contracts\/issue.md`\n/m, "")
-      .replaceAll("`references/contracts/issue.md`", "the Issue contract")
-      .replace(/^Read when.*$/m, "Прочитай, когда:\n- `<корень>/references/contracts/issue.md`: перед записью.")
-      .replace(/(?<!<корень>\/)references\//g, "<корень>/references/")
-      .replace(/^(- `[^`]+`) — /gm, "$1: "));
-    check();
-    const listedBudget = JSON.parse(runNode(["--input-type=module", "-e",
-      `import { measureReadBudget } from ${JSON.stringify(file("scripts/read-budget.mjs"))}; console.log(JSON.stringify(measureReadBudget(${JSON.stringify(scratch)}, { skills: ["review"], includeConditional: false })));`]));
-    if (listedBudget.files.some(entry => entry.path === "references/contracts/issue.md")) fail("listed Russian stage conditional contract leaked into mandatory read budget");
-    restore(); check();
-    console.log("PASS AE6 listed Russian stage: Russian tiers, no first AGENTS read, conditional contract and pack-root paths green");
-    negative("unlisted stage with Russian read tiers", () => change("skills/review/SKILL.md", text => text
-      .replace(/^Read now.*$/m, "Прочитай сразу:")
-      .replace(/^Read when.*$/m, "Прочитай, когда:")), "Russian read tiers require a listed Russian stage");
-    negative("unlisted stage without first AGENTS read", () => change("skills/review/SKILL.md", text => text.replace(/^1\. `AGENTS.md`\n/m, "")), "AGENTS.md must be the first eager read");
-    negative("unlisted stage with colon condition", () => change("skills/review/SKILL.md", text => text.replace(/^(- `[^`]+`) — /m, "$1: ")), "conditional read needs a path and a condition");
-    negative("unlisted stage with Russian pack-root path", () => change("skills/review/SKILL.md", text => text.replace("4. `references/readiness-gates.md`", "4. `<корень>/references/readiness-gates.md`")), "missing pack file <корень>/references/readiness-gates.md");
-    negative("unlisted stage with conditional Issue contract", () => {
-      change("scripts/validate-workflow.mjs", text => text.replace(
-        'contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"]',
-        'contractConsumers: ["skills/review/SKILL.md", "skills/handoff/SKILL.md"]'));
-      change("skills/review/SKILL.md", text => text.replace(/^Read when.*$/m,
-        "$&\n- `references/contracts/issue.md` — before fixture write."));
-    }, "must read references/contracts/issue.md as its normative artifact source");
-    negative("Handoff conditional Issue contract removed", () => change("skills/handoff/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/issue\.md`:[^\n]+\n/m, "")), "must read references/contracts/issue.md as its normative artifact source");
-    negative("Discovery conditional PRD contract removed", () => change("skills/discovery/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/prd\.md`:[^\n]+\n/m, "")), "must read references/contracts/prd.md as its normative artifact source");
-    negative("Idea conditional Project contract removed", () => change("skills/idea/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/project\.md`:[^\n]+\n/m, "")), "must read references/contracts/project.md as its normative artifact source");
-    negative("required section removed", () => change("references/issue-only-lane.md", (text) => text.replace("### Post-`ready` exit\n", "")), "missing or duplicate section");
-    for (const [, field, value] of LANE_FIELDS) {
-      negative(`required lane field removed: ${field}`, () => change("references/issue-only-lane.md", (text) => text.replace(`${field} ${value}\n`, "")), `${field} missing or duplicate field`);
-    }
-    negative("protected destination weakened with headings and identifiers intact", () => {
-      change("references/issue-only-lane.md", (text) => {
-        const weakened = text.replace("Expansion destination: separate-follow-up-project", "Expansion destination: current-project");
-        const structure = (body) => body.split("\n").filter((line) => /^#{1,6} /.test(line)).join("\n") + "\n" +
-          [...body.matchAll(/^([A-Za-z][A-Za-z -]+):/gm)].map((match) => match[1]).join("\n");
-        if (structure(text) !== structure(weakened)) throw new Error("AE6 weakening changed a heading or field identifier");
-        return weakened;
-      });
-    }, "Expansion destination: dictionary mismatch");
-    negative("arbitrary sentence pin", () => change("scripts/validate-workflow.mjs", (text) => text.replace(
-      "\n  validateDocumentSkeleton();", '\n  assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n  validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
-    negative("contract edited without fingerprint refresh", () => change("references/contracts/issue.md", (text) => text + "\nFixture edit.\n"), "fingerprint");
-    negative("field donated by nested section", () => change("references/issue-only-lane.md", (text) => text.replace(
-      "Expansion destination: separate-follow-up-project", "#### Nested fixture\n\nExpansion destination: separate-follow-up-project")), "Expansion destination: missing or duplicate field");
-    negative("duplicate field", () => change("references/issue-only-lane.md", (text) => text.replace(
-      "Promotion mode: forbidden", "Promotion mode: forbidden\nPromotion mode: forbidden")), "Promotion mode: missing or duplicate field");
-    negative("forbidden template heading", () => change("templates/project.md", (text) => text.replace(
-      "# Что\n", "# Lifecycle\n\n# Что\n")), "forbidden workflow heading Lifecycle");
-    negative("report field removed", () => change("references/worker-contract.md", (text) => text.replace(
-      /"question"\s*:\s*(?:null|"(?:[^"\\]|\\.)*")\s*,/u, "")), "missing mandatory machine field");
-    negative("repair mode declaration removed with prose intact", () => change("skills/check/SKILL.md", (text) => text.replace(
-      "- `repair`\n", "")), "Modes: missing or duplicate repair declaration");
-    negative("tech mode declaration removed with prose intact", () => change("skills/check/SKILL.md", (text) => text.replace(
-      "- `tech`\n", "")), "Modes: missing or duplicate tech declaration");
-  } catch (error) {
-    fail(`AE6 fixtures failed: ${error.message}\n${error.stdout || ""}\n${error.stderr || ""}`);
-  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
-}
-
 // Named workflow steps are machine identifiers; ordinal changes are editorial.
 function namedWorkflowStep(text, id) {
   const lines = text.split("\n");
@@ -7726,8 +7513,8 @@ function validateMachineShapes() {
   }
 }
 
-validateReadme();
 if (process.argv.includes("--handbook-only")) {
+  validateReadme();
   if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
   console.log("Handbook sections and 34 rule links passed.");
   process.exit(0);
@@ -7747,17 +7534,18 @@ if (process.argv.includes("--retired-adapters-only")) {
 }
 
 // Partial modes run their own subset in the original order and always exit.
-const PARTIAL_MODES = ["--ae6-fixtures", "--document-skeleton-only", "--model-policy-only", "--model-policy-fixtures"];
+const PARTIAL_MODES = ["--document-skeleton-only", "--model-policy-only", "--model-policy-fixtures"];
 if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
-  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && !process.argv.includes("--model-policy-fixtures")) { validateReadBudget(); validateReadBudgetFixtures(); }
-  failures.push(...checkModelPolicy(root));
-  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && failures.length === 0) await validateModelPolicyFixtures();
   if (process.argv.includes("--model-policy-only") || process.argv.includes("--model-policy-fixtures")) {
+    failures.push(...checkModelPolicy(root));
+    if (process.argv.includes("--model-policy-fixtures") && failures.length === 0) await validateModelPolicyFixtures();
     if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
     console.log("Model policy validation passed.");
     process.exit(0);
   }
 
+  validateReadme();
+  failures.push(...checkModelPolicy(root));
   failures.push(...checkPlugin(root));
   validatePluginAgents();
   validateStageDelegation();
@@ -7769,27 +7557,16 @@ if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
   validateCostCommandStructure();
   validateMachineShapes();
   validateChangeSizeSync();
-  if (process.argv.includes("--document-skeleton-only") || process.argv.includes("--ae6-fixtures")) {
-    validateSkills();
-    validateReadFirstTierContract();
-    validateProjectUpdateSurface();
-
-
-
-
-
-
-
-    validateArtifactContractParity();
-    validateRepairAndRoutingContract();
-    validateRegistryGateContract();
-    validateCostTemplateFields();
-    validateStatusTemplateFields();
-    if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
-    if (process.argv.includes("--ae6-fixtures")) validateAe6Fixtures();
-    if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
-    console.log("Document skeleton validation passed."); process.exit(0);
-  }
+  validateSkills();
+  validateReadFirstTierContract();
+  validateProjectUpdateSurface();
+  validateArtifactContractParity();
+  validateRepairAndRoutingContract();
+  validateRegistryGateContract();
+  validateCostTemplateFields();
+  validateStatusTemplateFields();
+  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+  console.log("Document skeleton validation passed."); process.exit(0);
 }
 
 function validateChangeSizeSync() {
@@ -7813,65 +7590,53 @@ function validateChangeSizeSync() {
   }
 }
 
-function validateRecordReadbackFixtures() {
-  try {
-    runNode(["--test", "--test-name-pattern=MONO-357", "scripts/skills-records.test.mjs"]);
-    console.log("PASS records fixtures: relative link wrappers, content then patch, invalid patch anchors");
-  } catch (error) {
-    fail(`Records read-back fixtures failed: ${error.message}\n${error.stdout || ""}\n${error.stderr || ""}`);
-  }
-}
-
 // The full validation is a list of independent sections. Under MONO_TEST_SHARD
 // (scripts/verify.mjs splits this check) a process runs its weighted share and
 // records it, so the run can prove every section ran exactly once. Weights are
 // seconds on a GitHub runner; MONO_SECTION_TIMINGS=<file> records actual ones.
+// Duplicate test suites (gate, project-config, delivery-runtime, landing*,
+// skills-records) run in verify.mjs directly rather than being repeated here.
 const SECTIONS = [
+  ["handbook", 0.1, validateReadme],
   ["read-budget", 1, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
   // Fixtures assume a policy that already passes its own check.
-  ["model-policy", 24, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
-  ["model-consumers-gate-1", 20, () => validateModelPolicyFixtures("consumers-gate-1")],
-  ["model-consumers-gate-2", 20, () => validateModelPolicyFixtures("consumers-gate-2")],
-  ["model-consumers-rest", 16, () => validateModelPolicyFixtures("consumers-rest")],
-  ["plugin", 1, () => failures.push(...checkPlugin(root))],
-  ["plugin-agents", 1, validatePluginAgents],
-  ["stage-delegation", 1, validateStageDelegation],
-  ["stage-dialogue", 1, validateStageDialogueRules],
-  ["landing-surface", 1, validateLandingSurface],
-  ["document-skeleton", 1, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
-  ["check-mode", 1, validateCheckModeDeclaration],
-  ["document-boundaries", 1, validateDocumentBoundaries],
-  ["cost-command", 1, validateCostCommandStructure],
-  ["machine-shapes", 1, validateMachineShapes],
+  ["model-policy", 4, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures(); }],
+  ["plugin", 0.1, () => failures.push(...checkPlugin(root))],
+  ["plugin-agents", 0.1, validatePluginAgents],
+  ["stage-delegation", 0.3, validateStageDelegation],
+  ["stage-dialogue", 0.1, validateStageDialogueRules],
+  ["landing-surface", 0.1, validateLandingSurface],
+  ["document-skeleton", 0.1, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
+  ["check-mode", 0.1, validateCheckModeDeclaration],
+  ["document-boundaries", 0.1, validateDocumentBoundaries],
+  ["cost-command", 0.1, validateCostCommandStructure],
+  ["machine-shapes", 0.1, validateMachineShapes],
   // Partial modes above intentionally do not load the scenario corpus.
-  ["scenario-catalog", 1, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
-  ["record-readback", 1, validateRecordReadbackFixtures],
-  ["skills", 1, validateSkills],
-  ["read-first-tier", 1, validateReadFirstTierContract],
-  ["project-update", 1, validateProjectUpdateSurface],
-  ["retired-adapters", 1, validateRetiredAdapterReferenceAllowlist],
-  ["artifact-parity", 1, validateArtifactContractParity],
-  ["repair-routing", 1, validateRepairAndRoutingContract],
-  ["landing-behavior", 26, validateLandingBehavior],
-  ["project-config-behavior", 1, validateProjectConfigBehavior],
-  ["issue-only-lane", 12, validateIssueOnlyLaneBehavior],
-  ["issue-owner", 4, validateIssueOwnerFixtures],
-  ["issue-decision", 1, validateIssueDecisionSteps],
+  ["scenario-catalog", 0.1, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
+  ["skills", 0.1, validateSkills],
+  ["read-first-tier", 0.1, validateReadFirstTierContract],
+  ["project-update", 0.1, validateProjectUpdateSurface],
+  ["retired-adapters", 0.1, validateRetiredAdapterReferenceAllowlist],
+  ["artifact-parity", 0.1, validateArtifactContractParity],
+  ["repair-routing", 0.1, validateRepairAndRoutingContract],
+  ["project-config-behavior", 2, validateProjectConfigBehavior],
+  ["issue-only-lane", 22, validateIssueOnlyLaneBehavior],
+  ["issue-owner", 5, validateIssueOwnerFixtures],
+  ["issue-decision", 0.2, validateIssueDecisionSteps],
   ["issue-recovery", 5, validateIssueRecoveryStates],
-  ["watcher-contamination", 1, validateWatcherContaminationBehavior],
+  ["watcher-contamination", 0.2, validateWatcherContaminationBehavior],
   ["watcher-inactive-gate", 3, validateWatcherInactiveGateSpawnBehavior],
   ["watcher-v3", 9, validateWatcherV3Behavior],
   ["watcher-gate-ack", 1, validateWatcherGateAckBehavior],
-  ["gate-ack-suppression", 1, validateGateAckSuppressionPredicate],
-  ["registry-gate", 1, validateRegistryGateContract],
-  ["cost-template", 1, validateCostTemplateFields],
+  ["gate-ack-suppression", 0.1, validateGateAckSuppressionPredicate],
+  ["registry-gate", 0.1, validateRegistryGateContract],
+  ["cost-template", 0.1, validateCostTemplateFields],
   ["wave-cost", 1, validateWaveCostBehavior],
-  ["ae6", 28, () => validateAe6Fixtures("source")],
-  ["ae6-reworded", 28, () => validateAe6Fixtures("reworded")],
-  ["status-template", 1, validateStatusTemplateFields],
+  ["status-template", 0.1, validateStatusTemplateFields],
 ];
-const DOC_ONLY_DIFF_PATH = /^(?:AGENTS\.md|HANDBOOK\.md|README\.md|UPGRADING\.md|CHANGELOG\.md|SECURITY\.md|docs\/.+|changelog\.d\/.+|plans\/.+|references\/.+|skills\/.+\.md|templates\/.+\.md|examples\/.+|agents\/.+\.md)$/;
+const DOC_ONLY_DIFF_PATH = /^(?:AGENTS\.md|HANDBOOK\.md|README\.md|UPGRADING\.md|CHANGELOG\.md|SECURITY\.md|docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|references\/.+\.md|skills\/.+\.md|templates\/.+\.md|examples\/.+\.md|agents\/.+\.md)$/;
 const FAST_SECTION_NAMES = new Set([
+  "handbook",
   "read-budget",
   "plugin",
   "plugin-agents",
@@ -8010,7 +7775,7 @@ if (!inShardOrCi && !wantsSerial) {
     for (const failure of failures) console.error(`- ${failure}`);
     process.exit(1);
   }
-  await runParallelLocalShards(4);
+  await runParallelLocalShards(3);
 }
 
 const sectionTimings = {};

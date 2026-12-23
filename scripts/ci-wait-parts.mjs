@@ -36,7 +36,7 @@ export function decide(jobs, machines) {
   }
   if (failed.length) return { state: "failed", reasons: failed };
   if (!pending) return { state: "done", reasons: [] };
-  const others = jobs.filter((job) => job.name !== FINAL);
+  const others = jobs.filter((job) => job.name !== FINAL && job.name.startsWith("verify "));
   const missing = expected.filter((name) => !jobs.some((job) => job.name === name));
   if (missing.length && others.length && others.every((job) => job.status === "completed")) {
     return { state: "failed", reasons: missing.map((name) => `${name}: missing from the run`) };

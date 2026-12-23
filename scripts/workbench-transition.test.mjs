@@ -1,6 +1,5 @@
-import './test-fixtures/orphan-guard.mjs';
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -212,7 +211,7 @@ test('the verification plan discovers new Workbench tests, runs roles once and f
   for (const dep of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'workbench-host.mjs', 'workbench-products.mjs', 'workbench-linear.mjs', 'pack-catalog.mjs']) {
     fs.symlinkSync(path.join(pack, 'scripts', dep), path.join(dir, dep));
   }
-  const names = ['agent-launch', 'workbench-roles', 'workbench-transition', 'workbench-new'];
+  const names = ['agent-launch', 'workbench-roles', 'workbench-publication', 'workbench-new'];
   const file = name => path.join(dir, name + '.test.mjs');
   for (const name of names) write(file(name), `import fs from 'node:fs'; fs.appendFileSync('ran', '${name}\\n');`);
   const stub = workerProcessStub(cwd);
@@ -231,8 +230,8 @@ test('the verification plan discovers new Workbench tests, runs roles once and f
   const result = step(workbench);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.deepEqual(fs.readFileSync(path.join(cwd, 'ran'), 'utf8').trim().split('\n').sort(),
-    ['workbench-new', 'workbench-transition']);
-  fs.unlinkSync(file('workbench-transition'));
+    ['workbench-new', 'workbench-publication']);
+  fs.unlinkSync(file('workbench-publication'));
   fs.unlinkSync(file('workbench-new'));
   const empty = step(workbench);
   assert.equal(empty.status, 1);

@@ -10,6 +10,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
+import { reapScratch } from "./test-fixtures/fixture-processes.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 import { requiredPairings, resolvedLocation, workerDeathCause } from "./runtime.mjs";
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -317,6 +318,7 @@ console.log(lstartFor(process.ppid));
     fs.mkdirSync(home, { recursive: true });
     recordProductCatalog(scratch, { home, env: {} });
     Object.assign(process.env, { HOME: home, PATH: bin, GH_TOKEN: secret });
+    delete process.env.LINEAR_API_KEY;
     const roots = [repo, path.join(repo, ".git"), path.join(root, "reports"), temp].sort();
     const request = { root, issue: "MONO-999", worktree: repo, branch: "fixture", base: git("rev-parse", "HEAD"),
       packRoot: pack, skillsRoot: skills, packVersion: fs.readFileSync(path.join(pack, "VERSION"), "utf8").trim(), surfaceRevision: 6,
@@ -331,19 +333,69 @@ console.log(lstartFor(process.ppid));
   } finally {
     delete globalThis.__monoTestAdvanceStartupClock;
     Date.now = realNow;
-    const file = path.join(root, "workers.json");
-    const stopped = [];
-    if (fs.existsSync(file)) for (const entry of Object.values(JSON.parse(fs.readFileSync(file)))) {
-      if (entry.pid) { try { process.kill(entry.pid, "SIGTERM"); stopped.push(entry.pid); } catch (error) { if (error.code !== "ESRCH") throw error; } }
+    // Collect every detached worker and collector process group spawned under
+    // this fixture (workers.json, consumed/*/collector.json, reports/*-collector-*.lock).
+    // Collectors write heartbeats and logs into control/ on background timers, so
+    // every group must be terminated and reaped before removing scratch.
+    const targets = new Map();
+    const addTarget = (pid, pgid = pid) => {
+      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+        const group = Number.isInteger(pgid) && pgid > 1 && pgid !== process.pid ? pgid : pid;
+        targets.set(pid, group);
+      }
+    };
+    const readJsonSafe = target => { try { return JSON.parse(fs.readFileSync(target, "utf8")); } catch { return null; } };
+    const workersFile = path.join(root, "workers.json");
+    const workers = readJsonSafe(workersFile);
+    if (workers && typeof workers === "object") {
+      for (const entry of Object.values(workers)) addTarget(entry?.pid, entry?.processGroup ?? entry?.pid);
     }
-    // A stopped worker can still be writing its control files: wait for it to
-    // exit, then retry the removal (ENOTEMPTY when a last file lands mid-rmdir).
-    const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
-    const pause = new Int32Array(new SharedArrayBuffer(4));
-    for (const until = Date.now() + 5_000; stopped.some(alive) && Date.now() < until;) Atomics.wait(pause, 0, 0, 50);
+    const consumedDir = path.join(root, "consumed");
+    if (fs.existsSync(consumedDir)) {
+      for (const name of fs.readdirSync(consumedDir)) {
+        const rec = readJsonSafe(path.join(consumedDir, name, "collector.json"));
+        if (rec) addTarget(rec.pid, rec.processGroup ?? rec.pid);
+      }
+    }
+    const reportsDir = path.join(root, "reports");
+    if (fs.existsSync(reportsDir)) {
+      for (const name of fs.readdirSync(reportsDir)) {
+        if (!/-collector-a\d+\.lock$/.test(name)) continue;
+        const rec = readJsonSafe(path.join(reportsDir, name));
+        if (rec) addTarget(rec.pid, rec.processGroup ?? rec.pid);
+      }
+    }
+    const signalAll = sig => {
+      for (const [pid, pgid] of targets) {
+        try { process.kill(-pgid, sig); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) throw error; }
+        try { process.kill(pid, sig); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) throw error; }
+      }
+    };
+    const anyAlive = () => {
+      for (const [pid, pgid] of targets) {
+        for (const id of [-pgid, pid]) {
+          try { process.kill(id, 0); return true; }
+          catch (error) { if (error.code === "EPERM") return true; }
+        }
+      }
+      return false;
+    };
+    if (targets.size) {
+      signalAll("SIGTERM");
+      for (const until = Date.now() + 2_000; anyAlive() && Date.now() < until;) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (anyAlive()) {
+        signalAll("SIGKILL");
+        for (const until = Date.now() + 3_000; anyAlive() && Date.now() < until;) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+    }
     for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
     Object.assign(process.env, savedEnv);
-    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try { await reapScratch(scratch, { graceMs: 0 }); } catch {}
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 
