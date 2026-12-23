@@ -250,20 +250,24 @@ export function hostKind(_role, budget = processBudget()) {
   const explicit = process.env.MONO_HOST;
   if (explicit && ['workbench', 'desktop', 'cli', 'legacy'].includes(explicit)) return explicit;
   const cwd = fs.realpathSync('.');
-  const readyList = readReadyFiles();
-  const workspace = isWorkbenchWorkspace(cwd, readyList);
+  const inWorker = inside(workerDir, cwd);
   const hasSessionEnv = Boolean(
+    process.env.LINEAR_LOCAL_CODING_WORKER ||
+    process.env.LINEAR_LOCAL_CODING_WORKER_ID ||
     process.env.MONO_WORKBENCH_CLIENT ||
     process.env.CLAUDE_SESSION_ID ||
     process.env.ANTIGRAVITY_AGENT ||
     process.env.ANTIGRAVITY_CONVERSATION_ID,
   );
-  if (hasSessionEnv && workspace) return 'workbench';
+  if (hasSessionEnv && inWorker) return 'workbench';
+  let readyList = null;
+  const readies = () => (readyList ??= readReadyFiles());
+  if (hasSessionEnv && isWorkbenchWorkspace(cwd, readies())) return 'workbench';
   if (process.env.CLAUDE_DESKTOP || process.env.ELECTRON_RUN_AS_NODE) return 'desktop';
   if (process.env.TERM_PROGRAM || process.env.TMUX || process.env.SSH_TTY) return 'cli';
   const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
   if (findSessionInDir(configDir, cwd)) return 'workbench';
-  if (workspace && process.env.CLAUDE_CONFIG_DIR && isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR, readyList)) {
+  if (process.env.CLAUDE_CONFIG_DIR && isWorkbenchWorkspace(cwd, readies()) && isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR, readies())) {
     return 'workbench';
   }
   return 'legacy';

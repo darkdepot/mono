@@ -16,7 +16,6 @@ import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
-import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
 const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
@@ -233,17 +232,15 @@ function checkDefinition(options, route, workbench) {
 }
 
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
-  assertDirectLaunchAllowed({ packRoot });
   let workbench = options.probe || wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
-  if (workbench) checkLaunch(options, undefined, budget);
+  const voice = options.role === 'second-voice' && options.host === 'claude-code' && !options.probe;
+  if (workbench && voice) checkLaunch(options, undefined, budget);
   const route = agentRoute(options);
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route);
-  const voice = options.role === 'second-voice' && options.host === 'claude-code' && !options.probe;
   if (workbench && !voice && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
-  if (workbench && voice) checkLaunch(options, undefined, budget);
   if (mode === 'claude-agent') {
     const isPluginScout = options.role === 'scout' && options.name === `mono:${options.kind}-scout`;
     if (workbench) checkLaunch(options, route, budget);
@@ -258,7 +255,6 @@ function observedClaudeModel(observed, requested) {
 }
 
 export function checkOwnerQaSession({ file, family, model, effort, launch }) {
-  assertDirectLaunchAllowed({ packRoot });
   const host = family === 'gpt' ? 'codex' : 'claude-code';
   const route = agentRoute({ role: 'qa', host, file });
   const routeFamily = engineFamily(route.engine);
@@ -412,7 +408,6 @@ function claudePrintFailure(result, launchArgs) {
 }
 
 async function runClaudePrint(route, options, args, prefix = '') {
-  assertDirectLaunchAllowed({ packRoot });
   const env = { ...process.env, [BOUND_PACK_ENV]: boundPackRoot() ?? packRoot };
   const prompt = fs.readFileSync(options.prompt, 'utf8');
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
@@ -518,7 +513,6 @@ function launchTiming(options, timing) {
 }
 
 function runCodexPrint(route, options, prefix = '') {
-  assertDirectLaunchAllowed({ packRoot });
   const env = hostCodexEnvironment();
   const prompt = fs.readFileSync(options.prompt, 'utf8');
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
@@ -540,7 +534,6 @@ function runCodexPrint(route, options, prefix = '') {
 }
 
 async function runCodexVoice(route, options) {
-  assertDirectLaunchAllowed({ packRoot });
   const { cwd, log, grants = [] } = options;
   if (path.dirname(log) !== decisionRoots(grants).service)
     throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
@@ -611,7 +604,6 @@ export function prepareCodexQa(_route, { temp } = {}) {
 }
 
 export function runCodexQa(route, { env, output, log, prompt, timeout }) {
-  assertDirectLaunchAllowed({ packRoot });
   const runEnv = env ?? hostCodexEnvironment();
   const args = [...codexArguments(route), '--cd', output, '-'];
   const result = spawnSync('codex', args, { cwd: output, env: runEnv, input: prompt, encoding: 'utf8',
@@ -626,7 +618,6 @@ export function requireQaCodexLinear() {
 }
 
 export async function runCodexQaPublication(turn, temp, lockFd) {
-  assertDirectLaunchAllowed({ packRoot });
   const { dir, launch } = turn;
   const env = hostCodexEnvironment(temp);
   const command = ['codex', ...codexArguments({ model: launch.model, effort: launch.effort }), '-'];

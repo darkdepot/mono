@@ -776,11 +776,24 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
   ok(original.launch());
   refused(original.run([wb, 'product', '--probe']), /до старта сессии/, 1);
+  // MONO-1121: macOS APFS reboots reassign st_dev; stale dev/ino in ready.json must keep working
+  // for both registered checkouts and worktrees while a clone with a wrong origin is still rejected.
+  const staleReady = structuredClone(ready);
+  for (const row of staleReady.products) {
+    for (const copy of row.binding.checkouts) {
+      copy.dev = '99999999';
+      copy.ino = '88888888';
+      copy.git.dev = '99999999';
+      copy.common.dev = '99999999';
+    }
+  }
+  assert.equal(selectProduct(staleReady, clone).binding.product, rows[0].product);
+  assert.equal(selectProduct(staleReady, trees[2]).binding.product, rows[0].product);
   const replaced = clone + '-old';
   fs.renameSync(clone, replaced);
   git('clone', '-q', rows[0].productRoot, clone);
-  git('-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git');
-  assert.throws(() => selectProduct(ready, clone), /заменена копия/);
+  git('-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:other/wrong.git');
+  assert.throws(() => selectProduct(ready, clone), /не подтверждена копия/);
   for (const change of [{ copies: [rows[1].productRoot] }, { teamId: other }, { workspace: 'other-space' }, { product: rows[1].product },
     { repository: 'wrong/app' }, { anchor: rows[1].anchor }, { probe: rows[1].probe, teamKey: 'B' }, { probe: null }]) {
     write(registry, [{ ...rows[0], ...change }, rows[1]]);

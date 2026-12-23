@@ -17,7 +17,6 @@ import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { qaRecipeDigest } from './qa-gate.mjs';
 import { normalizeShipBinding } from './ship-certificate.mjs';
-import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -289,7 +288,6 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
 
 export async function publishGptQa(identity) {
   try {
-    assertDirectLaunchAllowed({ packRoot });
     return await withGptQaPublication(identity, async (turn, lockFd) => {
       const temp = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-publish-');
       try {
@@ -381,8 +379,6 @@ export async function launchGptQa(identity, options, budget) {
       const latest = agentRoute(launchOptions);
       requireInput(latest.model === route.model && latest.effort === route.effort && latest.engine === route.engine,
         'маршрут изменился до запуска Codex');
-      // M1 second check right before starting Codex (terminal recipe above can run up to 120 min).
-      assertDirectLaunchAllowed({ packRoot });
       const log = path.join(host, 'codex.jsonl');
       const delivery = scope === 'task' ? deliveryTiming(root, issue) : undefined;
       const prepared = prepareCodexQa(route, { workspace, temp });

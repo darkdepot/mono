@@ -762,6 +762,18 @@ test('MONO-1133: inspectJournalIdentity recognizes both new mono:orchestrator an
         `question must stay ordinary: ${question}`
       );
     }
+
+    // MONO-1121: large (>1 MiB) transcripts read only head + tail windows without parsing the whole middle.
+    const bigFile = path.join(dir, 'large-transcript.jsonl');
+    const firstRow = JSON.stringify({ sessionId: 'sess-big', timestamp: '2026-12-23T10:00:00.000Z', type: 'user', message: { content: 'обычный старт' } });
+    const filler = JSON.stringify({ sessionId: 'sess-big', timestamp: '2026-12-23T10:05:00.000Z', type: 'assistant', message: { content: [{ type: 'text', text: 'x'.repeat(8000) }] } });
+    const tailSkill = JSON.stringify({ sessionId: 'sess-big', timestamp: '2026-12-23T11:00:00.000Z', type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Skill', input: { skill: 'mono:orchestrator' } }] } });
+    fs.writeFileSync(bigFile, `${firstRow}\n${`${filler}\n`.repeat(150)}${tailSkill}\n`);
+    assert.ok(fs.statSync(bigFile).size > 1024 * 1024);
+    const bigParsed = inspectJournalIdentity(bigFile, 'sess-big');
+    assert.equal(bigParsed.readable, true);
+    assert.equal(bigParsed.firstRowMs, Date.parse('2026-12-23T10:00:00.000Z'));
+    assert.deepEqual(bigParsed.role, { inScope: true, kind: 'orchestrator', source: 'skill' });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
