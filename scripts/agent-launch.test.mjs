@@ -329,6 +329,7 @@ test('three scout definitions get the scout model and effort without tool lists 
     const options = { role: 'scout', kind, file, host: claudeHost, definition: generated,
       name: kind + '-scout', 'session-started': started };
     assert.equal((await prepareAgentLaunch({ ...options, delegated: true }, goodLogins)).mode, 'claude-agent');
+    assert.equal((await prepareAgentLaunch({ role: 'scout', kind, file, host: claudeHost, delegated: true, name: `mono:${kind}-scout` }, goodLogins)).mode, 'claude-agent');
     assert.equal((await prepareAgentLaunch(options, goodLogins)).mode, 'claude-cli');
     assert.equal((await prepareAgentLaunch({ ...options, host: 'codex' }, goodLogins)).mode, 'claude-cli');
     f.write(kind + '.md', compiled.replace(/^model: .*$/m, 'model: ' + exact));

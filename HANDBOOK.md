@@ -2954,11 +2954,11 @@ Never issue live writes during either pass.
 Only native Claude subscription routes are supported. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
-The default `work` build describes all roles. Use `design-paper`, `design-wonder`
-or `design-figma` according to the selected tool. Only the built-in
-`mcp__linear__` connection is eligible. Each role lists its exact tools, optional
-subset, model, effort and permitted helpers. Only Discovery can call the
-builder. The Agent and Task hook blocks calls even when Node or the hook file
+The default `work` build describes all roles (6 stages including single `design`,
+plus `qa`, `issue`, and `handoff-check`; stages use plugin scouts
+`mono:linear-scout`, `mono:code-scout`, `mono:web-scout`, and Design receives
+its selected tool in the task prompt; Discovery builder is a prompt task, not a
+separate role). Only the built-in `mcp__linear__` connection is eligible. The Agent and Task hook blocks calls even when Node or the hook file
 is missing. Pass scout tasks as text since Linear and web scouts cannot read files.
 Stages check Git history and PR discussions themselves using paths from the
 code scout. For Handoff the parent runs the independent draft reviewer.

@@ -11,7 +11,8 @@ import { detectConnectors, profileDir, profileName, sessionDirectory, validProfi
 import { pinAgents, publishProbe } from './workbench-install.mjs';
 import { registrations, selectProduct } from './workbench-products.mjs';
 import { buildWorkbenchRoles, rolePrefix } from './workbench-roles.mjs';
-import { sessionTranscript } from './agent-launch.mjs';
+import { agentRoute, renderAgentDefinition, sessionTranscript } from './agent-launch.mjs';
+import { CONFIG_FILE } from './settings.mjs';
 import { timeline, need } from './workbench-log.mjs';
 import { uniqueDefinition } from './workbench.mjs';
 import { parseClock } from './workbench-transition-proof.mjs';
@@ -257,8 +258,15 @@ try {
 }
 `;
   hook.sha256 = sha(hook.bytes);
+  const scoutRoute = agentRoute({ role: 'scout', host: 'claude-code', file: path.join(binding.productRoot, CONFIG_FILE) });
+  const trialScout = {
+    ...bundle.roles.handoff, role: 'scout', model: scoutRoute.model, effort: scoutRoute.effort, helpers: [],
+    bytes: renderAgentDefinition(bundle.roles.handoff.bytes
+      .replace('— handoff', '— handoff-linear-scout')
+      .replace(/\nДоступные помощники: [^\n]*/u, ''), scoutRoute),
+  };
   for (const id of ['handoff-linear-scout', 'handoff']) {
-    const origin = bundle.roles[id];
+    const origin = id === 'handoff-linear-scout' ? trialScout : bundle.roles[id];
     const name = prefix + id;
     const helpers = id === 'handoff' ? [roles['handoff-linear-scout'].name] : [];
     const hooks = { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command',
