@@ -124,8 +124,11 @@ Handoff идёт дальше с одной строкой причины про
 разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
 [Проверка сессии](references/workbench.md) сверяет рабочую папку, загруженную
 роль, модель, усилие и цель записи. При несовпадении она останавливает
-затронутый запуск и подсказывает, что проверить. После установки откройте
-новый чат. Desktop и терминал используют прежний способ запуска.
+затронутый запуск и подсказывает, что проверить. После первой установки откройте
+новый чат; после обычного обновления открытый чат оркестратора в Claude сам
+перечитывает свой скилл в том же чате в начале хода (для Codex и Antigravity
+перечитывание в открытой сессии не проверено). Desktop и терминал используют
+прежний способ запуска.
 
 В Workbench этап и его разведчик Linear используют `RetrieveEntities` (до создания
 проекта в Idea `RetrieveEntities` или `ListTeams`; при отложенной загрузке схемы
@@ -1936,8 +1939,12 @@ from a staged `git archive v<VERSION>` (skipped cleanly on machines without
 `agy`), records tag and tree digest in `.mono-agy-install.json`, checks a fresh
 `agy -p --no-server` session, and rolls back only its own verified copy on
 failure. It compares every version cache with `git archive v<VERSION>` and
-checks that a fresh `claude -p` and `codex exec` load the new version; restart
-running sessions to load new rules. Exact commands and allowed service files:
+checks that a fresh `claude -p` and `codex exec` load the new version; in Claude,
+an open orchestrator chat checks `pack-releases.mjs current` at turn start and
+re-reads `mono:orchestrator` in the same chat without opening a new one (live
+workers stay on their bound version), while in Codex and Antigravity in-session
+reload is unverified so running sessions there need a restart to load new rules.
+Exact commands and allowed service files:
 [Plugin Updates](references/install.md#plugin-updates).
 
 `scripts/pack-update.mjs` provides on-demand background pack updates via macOS
