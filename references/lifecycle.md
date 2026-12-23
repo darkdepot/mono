@@ -18,7 +18,7 @@
 
 ### Цепь записей
 
-По запросу или при сомнении (включая добровольные режимы `mono:review` `discovery`, `tech`, `handoff`, `delivery`) сохрани полные ответы проекта и всех страниц комментариев с `offset`-пагинацией в виде `{entities:[...]}` без MCP-обёртки (`structuredContent` или распакованный `content[0].text`) и запусти:
+По запросу или при сомнении (включая добровольные режимы `mono:review` `discovery`, `tech`, `handoff`, `delivery`) сохрани `project.json`, для каждой страницы `comments-N.json` и `comments-N.request.json` с фактическим offset (`{}` или `{"offset":0}` для первой, `{"offset":<следующий>}` для последующих), начиная с N=1 до `hasMore: false`, в виде `{entities:[...]}` без MCP-обёртки (`structuredContent` или распакованный `content[0].text`), и запусти:
 `node <pack-root>/scripts/idea-gate.mjs route --mode fresh --dump <dir> --config <path>`.
 
 Запуск `route` доброволен. `requiredRecords` называет нужные записи; скрипт проверяет поля и закрытые словари (не свежесть). `bad-record` указывает этап-писатель для починки; побеждает последняя запись по `createdAt` без отката. PRD без `design=` означает старый путь без Design. Цепь: PRD -> Design (если нужен) -> Tech Evaluation (если указан) -> Handoff. Форматы: `mono-prd: approved` (`skills/discovery/references/prd.md`), `mono-design: approved` (`skills/design/references/approval.md`), `mono-tech: approved` с `mono-tech-page` (`skills/tech-evaluation/references/spec.md`).
@@ -33,7 +33,7 @@ Research, Discovery, Design, Tech Evaluation и Handoff (включая ремо
 
 Своя задача есть у Research, Discovery, Design и Tech Evaluation (у Idea и Handoff нет). Роли: Idea (проджект-менеджер), Research/Discovery (продакт), Design (дизайнер), Tech Evaluation (техлид), Handoff (тимлид), Implementation (инженер).
 
-Этап первым шагом (Research после проверки входа и перехода из Idea) ищет свою задачу по проекту, метке `Этап` и префиксу (`Research:`, `Discovery:`, `Design:`, `Tech Evaluation:`; имя `<Этап>: <проект>`). Открытую берёт, закрытую при повторном входе открывает. Исключения: перенос отложенного пункта в Discovery дописывает комментарий в закрытую задачу (`skills/discovery/references/prd.md`); отложенную с ненаступившим условием возврата не открывает и останавливается с причиной. Нет задачи: заводит по [шаблону задачи этапа](../templates/stage-task.md) на владельца (предыдущий этап чужих задач не заводит). В `state` передавай точное имя статуса команды, не тип.
+Этап первым шагом (Research после проверки входа и перехода из Idea) ищет свою задачу по проекту, метке `Этап` и префиксу (`Research:`, `Discovery:`, `Design:`, `Tech Evaluation:`; имя `<Этап>: <проект>`). Открытую берёт, закрытую при повторном входе открывает. Исключение для Discovery: перенос отложенного пункта дописывает комментарий в закрытую задачу (`skills/discovery/references/prd.md`). Отложенную задачу открывает по наступлении условия возврата или по явному слову владельца. Если условие не наступило и владелец её не вернул, сообщает причину отсрочки и останавливается. Нет задачи: заводит по [шаблону задачи этапа](../templates/stage-task.md) на владельца (предыдущий этап чужих задач не заводит). В `state` передавай точное имя статуса команды, не тип.
 
 Метку `Этап` ищет или создаёт первый нуждающийся этап. Задача этапа без ветки и PR: журнал в комментариях, результат в документе проекта, в конце закрывается в `Done`. При отказе входа Research задачу не заводит; остальные записывают причину и закрывают её. Каждая запись читается обратно.
 
