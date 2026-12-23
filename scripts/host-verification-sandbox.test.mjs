@@ -588,7 +588,7 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   const evidence = path.join(root, "peer-evidence");
   fs.writeFileSync(registry, JSON.stringify({ active: { evidenceRoot: evidence } }));
   assert.throws(() => workerGrants(path.join(products, "new"), { proposed: [path.join(evidence, "remark-checks")] }), /evidenceRoot.*overlapping grants/);
-  fs.writeFileSync(registry, "{}");
+  fs.writeFileSync(registry, JSON.stringify({ "MONO-99": { issue: "MONO-99", attempt: 1 } }));
   const archive = path.join(own, "dispatch", "MONO-99-a1");
   fs.mkdirSync(archive, { recursive: true });
   fs.writeFileSync(path.join(archive, "pins.json"), JSON.stringify({ evidenceRoot: evidence }));
@@ -597,10 +597,11 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   assert.doesNotThrow(() => admit(otherFile));
   fs.writeFileSync(registry, "[]");
   assert.throws(() => workerGrants(own), /invalid registry/);
-  fs.writeFileSync(registry, "{}");
+  fs.writeFileSync(registry, JSON.stringify({ "MONO-99": { issue: "MONO-99", attempt: 1 } }));
   fs.symlinkSync(own, path.join(products, "alias"));
   assert.throws(() => workerGrants(own), /worker registry.*without symlinks/);
   fs.unlinkSync(path.join(products, "alias"));
+  const savedRegistry = fs.readFileSync(registry, "utf8");
   fs.unlinkSync(registry);
   assert.throws(() => workerGrants(own, { productsRoot: root }), /under absolute --products-root/);
   registerFixtureCatalog(path.dirname(tempRoot), { t });
@@ -609,8 +610,10 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   if (process.platform !== "darwin") return;
   for (const dir of ["/private/tmp", "/tmp"]) assert.throws(() =>
     evidenceStorage(path.join(dir, "mono-evidence"), []), /overlapping grants/);
+  fs.writeFileSync(registry, savedRegistry);
   fs.writeFileSync(path.join(archive, "pins.json"), JSON.stringify({ evidenceRoot: "/private/tmp/retired" }));
   assert.throws(() => admit(otherFile), /evidenceRoot.*overlapping grants/);
+  fs.unlinkSync(registry);
   const file = path.join(grant, "judgment.json");
   fs.writeFileSync(file, "{}");
   assert.throws(() => protectedInput(file, "judgmentFile", [path.join(root, "gRANT")]), /overlapping grants/);

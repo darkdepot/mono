@@ -1805,11 +1805,14 @@ test('Claude checker can open the pinned export and S9 peer grants block review'
   assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
   assert.equal(checked, true);
 
-  // S9: retired pins.json in a peer registered catalog overlapping decision storage blocks both runReviewRound and runRemarkCheck.
+  // S9: live peer attempt in a registered catalog overlapping decision storage blocks both runReviewRound and runRemarkCheck.
   const peerCatalog = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-s9-review-peer-')));
   t.after(() => fs.rmSync(peerCatalog, { recursive: true, force: true }));
   registerFixtureCatalog(peerCatalog, { t });
   const peerRoot = path.join(peerCatalog, 'peer-product');
+  atomicJson(path.join(peerRoot, 'workers.json'), {
+    'PEER-1': { issue: 'PEER-1', attempt: 1 },
+  });
   atomicJson(path.join(peerRoot, 'dispatch/PEER-1-a1/pins.json'), {
     root: peerRoot, worktree: f.worktree, workerWritableRoots: [service],
   });
