@@ -2417,12 +2417,21 @@ async function installMultiPlace(input, overrides = {}) {
                   selectedAt,
                   codexIncompatibleWithPrior,
                   codexDeferred: codexOutsideWorkbench,
+                  ...(options.now !== undefined ? { now: options.now } : {}),
+                  ...(options.supersededGraceMs !== undefined ? { supersededGraceMs: options.supersededGraceMs } : {}),
+                  ...(options.archiveRetentionMs !== undefined ? { archiveRetentionMs: options.archiveRetentionMs } : {}),
                   onPrune: pruned => {
-                    if (pruned && (pruned.archivedCount > 0 || pruned.skippedUnknownProducts?.length > 0 || pruned.errors?.length > 0)) {
+                    if (pruned && (pruned.archivedCount > 0 || pruned.skippedUnknownProducts?.length > 0 ||
+                        pruned.skippedExdev?.length > 0 || pruned.skippedBusyProbe ||
+                        pruned.expiredArchiveDirs?.length > 0 || pruned.errors?.length > 0)) {
                       agentPruneSummary = {
                         archiveDir: pruned.archiveDir,
                         archivedCount: pruned.archivedCount,
+                        ...(pruned.deferredGraceCount > 0 ? { deferredGraceCount: pruned.deferredGraceCount } : {}),
                         ...(pruned.skippedUnknownProducts?.length ? { skippedUnknownProducts: pruned.skippedUnknownProducts } : {}),
+                        ...(pruned.skippedExdev?.length ? { skippedExdevCount: pruned.skippedExdev.length } : {}),
+                        ...(pruned.skippedBusyProbe ? { skippedBusyProbe: true } : {}),
+                        ...(pruned.expiredArchiveDirs?.length ? { expiredArchiveDirs: pruned.expiredArchiveDirs } : {}),
                         ...(pruned.errors?.length ? { errors: pruned.errors } : {}),
                       };
                     }
