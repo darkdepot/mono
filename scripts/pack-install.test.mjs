@@ -5226,3 +5226,174 @@ test('MONO-901 rollback and downgrade to 0.75.x and 0.74.0 preserve legacy forma
     assert.match(refusedNoMono.reason, /для прежнего выпуска нужна постоянная копия Mono/);
   }
 });
+
+test('MONO-1107: Darwin process table with batch readSystemArgv restarts running watchers with preserved argv and ignores --once/--help and stopped products', async t => {
+  await t.test('restarts running watchers via primary node scan and watcher.json fallback in one batch readArgv call while skipping --once, --help, zombie, and stopped products', async t => {
+    const f = fixture(t);
+    const products = path.dirname(f.root);
+    const whisprRoot = path.join(products, 'whispr');
+    const fallbackRoot = path.join(products, 'fallback-prod');
+    const onceRoot = path.join(products, 'once-prod');
+    const stoppedRoot = path.join(products, 'stopped-prod');
+    const whisprCfg = path.join(f.tmp, 'whispr.json');
+    const fallbackCfg = path.join(f.tmp, 'fallback.json');
+    const onceCfg = path.join(f.tmp, 'once.json');
+    const stoppedCfg = path.join(f.tmp, 'stopped.json');
+    for (const [dir, cfg] of [[whisprRoot, whisprCfg], [fallbackRoot, fallbackCfg], [onceRoot, onceCfg], [stoppedRoot, stoppedCfg]]) {
+      fs.mkdirSync(dir, { recursive: true });
+      atomicJson(path.join(dir, 'control.json'), { state: 'active' });
+      atomicJson(path.join(dir, 'workers.json'), {});
+      atomicJson(cfg, {});
+    }
+    const uid = process.getuid();
+    const fallbackPid = 70102;
+    const fallbackStart = 'Mon Dec 22 01:01:00 2026';
+    atomicJson(path.join(fallbackRoot, 'watcher.json'), { pid: fallbackPid, procStart: fallbackStart, packVersion: '1.0.0' });
+    atomicJson(path.join(stoppedRoot, 'watcher.json'), { pid: 79999, procStart: 'DEAD-PROC-START', packVersion: '1.0.0' });
+
+    const monoArgs = ['--root', f.root, '--config', f.options.config, '--interval-sec', '25', '--stall-sec', '180'];
+    const whisprArgs = ['--root', whisprRoot, '--config', whisprCfg, '--idle-sec', '90'];
+    const fallbackArgs = ['--root', fallbackRoot, '--config', fallbackCfg];
+
+    // Darwin processTable() puts ONLY the executable path in `command` (no argv).
+    const darwinRows = [
+      { pid: 70101, ppid: 1, group: 70101, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' },
+      { pid: fallbackPid, ppid: 1, group: fallbackPid, uid, state: 'S', procStart: fallbackStart, procStartEpoch: 1700000001, command: '/opt/custom/bin/mono-runtime' },
+      { pid: 70103, ppid: 1, group: 70103, uid, state: 'S', procStart: 'Mon Dec 22 01:02:00 2026', procStartEpoch: 1700000002, command: '/usr/local/bin/node' },
+      { pid: 70104, ppid: 1, group: 70104, uid, state: 'S', procStart: 'Mon Dec 22 01:03:00 2026', procStartEpoch: 1700000003, command: '/opt/homebrew/bin/node' },
+      { pid: 70105, ppid: 1, group: 70105, uid, state: 'S', procStart: 'Mon Dec 22 01:04:00 2026', procStartEpoch: 1700000004, command: '/opt/homebrew/bin/node' },
+      { pid: 70106, ppid: 1, group: 70106, uid, state: 'Z', procStart: 'Mon Dec 22 01:05:00 2026', procStartEpoch: 1700000005, command: '/opt/homebrew/bin/node' },
+      { pid: 70107, ppid: 1, group: 70107, uid, state: 'S', procStart: 'Mon Dec 22 01:06:00 2026', procStartEpoch: 1700000006, command: '/opt/homebrew/bin/node' },
+      { pid: 70108, ppid: 1, group: 70108, uid, state: 'S', procStart: 'Mon Dec 22 01:07:00 2026', procStartEpoch: 1700000007, command: '/bin/zsh' },
+    ];
+    const argvTable = new Map([
+      [70101, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...monoArgs]],
+      [fallbackPid, ['/opt/custom/bin/mono-runtime', '/old/pack/scripts/watch-workers.mjs', ...fallbackArgs]],
+      [70103, ['/usr/local/bin/node', '/old/pack/scripts/watch-workers.mjs', ...whisprArgs]],
+      [70104, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg, '--once']],
+      [70105, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg, '--help']],
+      [70106, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg]],
+      [70107, ['/opt/homebrew/bin/node', '/app/server.mjs', '--port', '3000']],
+    ]);
+
+    const readArgvCalls = [];
+    // Matches readSystemArgv(rows): requires an array of process rows and returns Map<pid, string[]>.
+    const darwinReadArgv = rows => {
+      if (!Array.isArray(rows)) throw new TypeError('rows.filter is not a function');
+      readArgvCalls.push(rows.map(row => row?.pid));
+      const map = new Map();
+      for (const row of rows) {
+        if (Number.isSafeInteger(row?.pid) && !row.state?.startsWith('Z') && argvTable.has(row.pid)) {
+          map.set(row.pid, argvTable.get(row.pid));
+        }
+      }
+      return map;
+    };
+
+    const restarted = [];
+    const res = await installPack({
+      ...f.options,
+      watcherConfigs: { [whisprRoot]: whisprCfg, [fallbackRoot]: fallbackCfg, [onceRoot]: onceCfg, [stoppedRoot]: stoppedCfg },
+    }, {
+      processes: () => darwinRows,
+      readArgv: darwinReadArgv,
+      cwdOf: () => f.tmp,
+      restartWatcher: async (folder, opts, exp) => {
+        restarted.push({ root: opts.root, config: opts.config, argv: opts.argv, version: exp.version, folder });
+      },
+      checkLogin: false,
+    });
+
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.equal(res.outcome, 'installed', JSON.stringify(res));
+    assert.equal(readArgvCalls.length, 1, `expected single batch readArgv call, got ${readArgvCalls.length}: ${JSON.stringify(readArgvCalls)}`);
+    assert.deepEqual(
+      restarted.map(({ root, config, argv, version }) => ({ root, config, argv, version })),
+      [
+        { root: fallbackRoot, config: fallbackCfg, argv: fallbackArgs, version: '1.1.0' },
+        { root: f.root, config: f.options.config, argv: monoArgs, version: '1.1.0' },
+        { root: whisprRoot, config: whisprCfg, argv: whisprArgs, version: '1.1.0' },
+      ],
+      'must restart only running long-lived watchers with exact preserved argv (skipping --once, --help, zombie, and stopped products)',
+    );
+    assert.equal(res.watchers.length, 3);
+    for (const item of restarted) {
+      assert.equal(fs.existsSync(path.join(item.folder, 'scripts/watch-workers.mjs')), true);
+    }
+  });
+
+  await t.test('does not start any watcher when only --once, --help, non-watcher node, and stopped products exist on Darwin', async t => {
+    const f = fixture(t);
+    const products = path.dirname(f.root);
+    const stoppedRoot = path.join(products, 'stopped-prod');
+    const stoppedCfg = path.join(f.tmp, 'stopped.json');
+    fs.mkdirSync(stoppedRoot, { recursive: true });
+    atomicJson(path.join(stoppedRoot, 'control.json'), { state: 'active' });
+    atomicJson(path.join(stoppedRoot, 'workers.json'), {});
+    atomicJson(path.join(stoppedRoot, 'watcher.json'), { pid: 79998, procStart: 'DEAD-PROC', packVersion: '1.0.0' });
+    atomicJson(stoppedCfg, {});
+    const uid = process.getuid();
+
+    const darwinRows = [
+      { pid: 70201, ppid: 1, group: 70201, uid, state: 'S', procStart: 'Mon Dec 22 02:00:00 2026', procStartEpoch: 1700000100, command: '/opt/homebrew/bin/node' },
+      { pid: 70202, ppid: 1, group: 70202, uid, state: 'S', procStart: 'Mon Dec 22 02:01:00 2026', procStartEpoch: 1700000101, command: '/opt/homebrew/bin/node' },
+      { pid: 70203, ppid: 1, group: 70203, uid, state: 'S', procStart: 'Mon Dec 22 02:02:00 2026', procStartEpoch: 1700000102, command: '/opt/homebrew/bin/node' },
+    ];
+    const argvTable = new Map([
+      [70201, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', f.root, '--config', f.options.config, '--once']],
+      [70202, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', stoppedRoot, '--config', stoppedCfg, '--help']],
+      [70203, ['/opt/homebrew/bin/node', '/app/worker.mjs']],
+    ]);
+    const readArgvCalls = [];
+    const darwinReadArgv = rows => {
+      if (!Array.isArray(rows)) throw new TypeError('rows.filter is not a function');
+      readArgvCalls.push(rows.map(row => row?.pid));
+      return new Map(rows.filter(row => argvTable.has(row.pid)).map(row => [row.pid, argvTable.get(row.pid)]));
+    };
+
+    const restarted = [];
+    const res = await installPack({
+      ...f.options,
+      watcherConfigs: { [stoppedRoot]: stoppedCfg },
+    }, {
+      processes: () => darwinRows,
+      readArgv: darwinReadArgv,
+      cwdOf: () => f.tmp,
+      restartWatcher: async (folder, opts, exp) => { restarted.push({ root: opts.root, argv: opts.argv, version: exp.version }); },
+      checkLogin: false,
+    });
+
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.equal(res.outcome, 'installed', JSON.stringify(res));
+    assert.equal(readArgvCalls.length, 1);
+    assert.deepEqual(restarted, [], 'must not start watchers when none were running');
+    assert.deepEqual(res.watchers, []);
+  });
+
+  await t.test('falls back per-row when batch readArgv throws on one unreadable process', async t => {
+    const f = fixture(t);
+    const uid = process.getuid();
+    const monoArgs = ['--root', f.root, '--config', f.options.config, '--interval-sec', '40'];
+    const rows = [
+      { pid: 70301, ppid: 1, group: 70301, uid, state: 'S', procStart: 'Mon Dec 22 03:00:00 2026', procStartEpoch: 1700000200, command: '/usr/bin/node' },
+      { pid: 70302, ppid: 1, group: 70302, uid, state: 'S', procStart: 'Mon Dec 22 03:01:00 2026', procStartEpoch: 1700000201, command: '/usr/bin/node' },
+    ];
+    const readArgvWithOneEacces = batch => {
+      if (!Array.isArray(batch)) throw new TypeError('rows.filter is not a function');
+      if (batch.some(row => row.pid === 70301)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return new Map([[70302, ['/usr/bin/node', '/old/pack/scripts/watch-workers.mjs', ...monoArgs]]]);
+    };
+
+    const restarted = [];
+    const res = await installPack(f.options, {
+      processes: () => rows,
+      readArgv: readArgvWithOneEacces,
+      cwdOf: () => f.tmp,
+      restartWatcher: async (folder, opts, exp) => { restarted.push({ root: opts.root, argv: opts.argv, version: exp.version }); },
+      checkLogin: false,
+    });
+
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.deepEqual(restarted, [{ root: f.root, argv: monoArgs, version: '1.1.0' }]);
+  });
+});
