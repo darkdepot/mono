@@ -21,12 +21,12 @@ PR от черновика до зелёного; `<корень>` = `../..`. [�
 - `<корень>/references/contracts/tech-spec.md`: дрейф Tech Spec;
 - `<корень>/templates/pr-body.md`: тело PR;
 - `<корень>/references/issue-only-lane.md`: `lifecycle_state_entity=issue`;
-- `<корень>/skills/preflight/SKILL.md`: запрошен локальный прогон/ревью;
+- `<корень>/skills/preflight/SKILL.md`: обязательный круг ревью перед выходом PR;
 - `<корень>/templates/ship-status-ux.md`: статус человеку.
 
 ## Порядок
 
-1. Сверь diff, целевую проверку и статус PR на `HEAD`. Preflight не обязателен; при запрошенном ревью передай `--preflight` (лимит: 2 строгих круга + 1 перепроверка правок, остальное — в одну задачу Triage).
+1. Сверь diff, целевую проверку, пройденную квитанцию ревью и статус PR на `HEAD`; передай `--preflight` (лимит: 2 строгих круга + 1 перепроверка правок, остальное — в одну задачу Triage).
 2. При необходимости обнови описание PR (`scripts/ship-pr.mjs body`).
 3. Выведи из черновика: `scripts/ship-pr.mjs ready --repo <R> --pr <N> --head <SHA>` (без ожидания Greptile и повторного опроса проверок); переведи задачу в In Review.
 4. Проверь PR и защиту ветки одним проходом `gate.mjs ship` (без `mono:review`/`mono:check pre-ship` и ожидания ботов).

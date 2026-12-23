@@ -175,10 +175,13 @@ test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, 
     "--output-format", "stream-json",
     "--model", "gemini-4-neon-high",
     "--effort", "high",
+    "--dangerously-skip-permissions",
     "--no-server",
     "--add-dir", "/fixture/control/reports",
   ]);
-  assert.equal(launch.args.includes("--dangerously-skip-permissions"), false);
+  assert.equal(launch.args.includes("--dangerously-skip-permissions"), true);
+  assert.equal(launch.args.includes("--sandbox"), false);
+  assert.equal(launch.args.includes("--settings"), false);
 
   const complexEntry = {
     ...entry,
@@ -194,11 +197,14 @@ test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, 
     "--output-format", "stream-json",
     "--model", "gemini-4-neon-xhigh",
     "--effort", "xhigh",
+    "--dangerously-skip-permissions",
     "--no-server",
     "--add-dir", "/fixture/control/reports",
     "--conversation", "ba61e729-3c96-4b40-a4c4-d6442f9ddb61",
   ]);
-  assert.equal(resumed.args.includes("--dangerously-skip-permissions"), false);
+  assert.equal(resumed.args.includes("--dangerously-skip-permissions"), true);
+  assert.equal(resumed.args.includes("--sandbox"), false);
+  assert.equal(resumed.args.includes("--settings"), false);
 
   // Environment inherits normal host HOME (never substitutes a temporary HOME for agy).
   const env = transport.environment(null, { HOME: "/Users/owner", PATH: "/usr/bin", CUSTOM_HOST_VAR: "keep", MONO_ATTEMPT: "1" });
@@ -551,8 +557,10 @@ test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, and re
   const calls = fs.readFileSync(recordFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.equal(calls.length, 2);
   assert.equal(calls[0].args.includes("--conversation"), false);
+  assert.equal(calls[0].args.includes("--dangerously-skip-permissions"), true);
   assert.equal(calls[0].args[calls[0].args.indexOf("--model") + 1], "gemini-4-neon-high");
   assert.equal(calls[0].args[calls[0].args.indexOf("--effort") + 1], "high");
+  assert.equal(calls[1].args.includes("--dangerously-skip-permissions"), true);
   assert.equal(calls[1].args[calls[1].args.indexOf("--conversation") + 1], "11111111-2222-4333-8444-555555555555");
   assert.equal(calls[1].args[calls[1].args.indexOf("--model") + 1], "gemini-4-neon-high");
 
