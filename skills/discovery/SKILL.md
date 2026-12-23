@@ -14,7 +14,7 @@ description: >-
 
 Прочитай, когда:
 - `<корень>/references/settings-check.md`: на входе с человеком;
-- `<корень>/references/simplicity.md`: состояния, настройки и экраны без реального случая в «Не делаем»;
+- `<корень>/references/simplicity.md`: состояния, настройки и экраны без реального случая не берём;
 - `<корень>/references/brief.md`: перед записью брифа;
 - `<корень>/references/writing.md`: перед текстом в Linear или GitHub;
 - `references/examples.md`: нужны примеры сообщений;

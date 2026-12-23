@@ -12,7 +12,7 @@ description: >-
 
 Прочитай, когда:
 - `<корень>/references/settings-check.md`: на входе с человеком;
-- `<корень>/references/simplicity.md`: состояния, настройки и экраны без реального случая в «Не делаем»;
+- `<корень>/references/simplicity.md`: состояния, настройки и экраны без реального случая не берём;
 - `references/examples.md`: нужны примеры формулировок;
 - `references/find-in-linear.md`: нужен поиск в Linear;
 - `references/find-in-code.md`: нужна проверка кода;
