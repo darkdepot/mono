@@ -42,7 +42,7 @@
 
 При связи с инициативой или пункте карты до выбора ветки прочитай `references/initiative.md` и назови связь владельцу. Если описание уже утверждено и не меняется, подтверждённую связь с инициативой допиши по шагу 2 (с обратным чтением), а тело и запись Idea переиспользуй без дубля.
 
-- **В Idea, запись проходит `verify`, запрос не меняет идею**: проверь версию и `verify`; при `consent=start` без отсрочки сразу иди в Research, при `consent=defer` жди явного возобновления владельцем. Если запрос меняет идею, иди обычным путём.
+- **В Idea, запись проходит `verify`, запрос не меняет идею**: проверь версию и `verify`; при `consent=start` без отсрочки сразу иди в Research, при `consent=defer` жди явного возобновления владельцем. Прежняя запись `mono-idea: approved` без `consent=start`, с машинной строкой первой и заметками остаётся действительной. При отсутствии более поздней отсрочки или отзыва повторное согласие не требуется. Если запрос меняет идею, иди обычным путём.
 - **Вернулся со следующего этапа без записи**: собери неизвестные заново, покажи все четыре раздела; над ними: «Под проектом «…» нет твоего утверждения. Что, Зачем и Образ результата те же, неизвестные собрал заново.» и задай вопрос своими словами. После ответа сравни первые три раздела с текущим телом:
   - совпали: тело, пакет и статус не меняй; выполни шаг 1, собери `approved.md`, при подтверждённой инициативе сделай только привязку шага 2 с обратным чтением, затем шаги 3 и 4;
   - изменились, пакета нет: обычный путь (архив прежнего тела в «Отброшено» брифа, новое тело, статус прежний);
@@ -118,10 +118,10 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
 
 ## 4. Проверить
 
-Одним сообщением прочитай проект и все страницы комментариев и сохрани сырые ответы `RetrieveEntities` в `<папка>/linear/`:
+Одним сообщением прочитай проект и все страницы комментариев и сохрани ответы `RetrieveEntities` в `<папка>/linear/`:
 
-- `project.json`: `selectByType: {"Project":{"identifier":true,"createdAt":true,"status":true,"content":true,"url":true,"teams":true}}` (`id`, `entityName`, `createdAt`, `status`, полный `content`, `trashed`, `identifier`, `url`, `teams`).
-- `comments-1.json`, `comments-2.json`…: `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"comments":{"offset":0,"limit":50}}}` (`comments: {page, items}`, полные ветки без обрезки ответов; уникальные `id`, ISO `createdAt`, не `trashed: true`, `body`). Для `verify` можно опустить `body` только у комментариев без `mono-idea`; для `check --mode fresh --dump` поле `body` обязательно везде.
+- `project.json`: `selectByType: {"Project":{"identifier":true,"createdAt":true,"status":true,"content":true,"url":true,"teams":true}}` (`id`, `entityName`, `createdAt`, `status`, полный `content`, `trashed`, `identifier`, `url`, `teams`). В `project.json` сохрани полный ответ `{entities:[...]}` без изменений значений полей. Если MCP оборачивает ответ, возьми `structuredContent` либо распакуй JSON из `content[0].text`. Саму обёртку в `project.json` не сохраняй.
+- `comments-1.json`, `comments-2.json`…: `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"comments":{"offset":0,"limit":50}}}` (`comments: {page, items}`, полные ветки без обрезки ответов; уникальные `id`, ISO `createdAt`, не `trashed: true`, `body`). Сохраняй полный ответ `{entities:[...]}` так же без MCP-обёртки (из `structuredContent` или распакованного `content[0].text`), без изменений значений полей. Для `verify` можно опустить `body` только у комментариев без `mono-idea`; для `check --mode fresh --dump` поле `body` обязательно везде.
 - `comments-N.request.json` рядом с каждой страницей (без пропусков и лишних `comments-*.json`): `{}` или `{"offset":0}` для первой, `{"offset":<предыдущий offset + число элементов>}` для следующих (`hasMore: false` на последней, при наличии `totalCount` сумма совпадает с ним).
 
 Никогда не подставляй `body`/`content` из `comment.md` или `body.md`. Если комментария нет, сохраняй как есть (`no-record`; два одинаковых совпадения дают `read-failed`). Сохрани файлы и запусти `verify` одним шагом:
