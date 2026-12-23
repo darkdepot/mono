@@ -119,7 +119,7 @@
 
 ## Почтовый ящик
 
-- Итоговый отчёт: {{mailbox}}/{{issue}}-mono-deliver.json (запасной {{fallback}}/{{issue}}-mono-deliver.json), формат Worker Report в `{{pack_root}}/references/worker-contract.md`.
+- Отчёт попытки (один файл, пополняется по фазам через `delivery-state.mjs publish`): {{mailbox}}/{{issue}}-mono-deliver.json (запасной {{fallback}}/{{issue}}-mono-deliver.json), формат в `{{pack_root}}/references/worker-contract.md`.
 - Пиши при завершении, блокере или остановке (кроме пройденного ack). Никогда не коммить `.orchestrator/`.
 
 ## Права и восстановление

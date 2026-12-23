@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES, resolvedLocation } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
-import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
+import { attemptReportFiles, findShipReportFile, validatePhase, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
 import { checkIdea, isDirectIdeaApproval, readSnapshotReferences, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices, validateCiVerification } from '../settings.mjs';
@@ -227,18 +227,6 @@ export function registryEntry(root, issue, attempt) {
 }
 export function attemptDirectory(root, report) { return path.join(root, "consumed", `${report.issue}-a${report.attempt}`); }
 
-export function correlatedPhase(root, file) {
-  const report = validatePhase(readJson(file));
-  const entry = registryEntry(root, report.issue, report.attempt);
-  const candidates = [path.join(root, "reports", `${report.issue}-phase-${report.phase}.json`),
-    path.join(entry.worktree, ".orchestrator", `${report.issue}-phase-${report.phase}.json`)].filter(name => fs.existsSync(name));
-  if (candidates.length !== 1 || fs.realpathSync(file) !== fs.realpathSync(candidates[0])) throw new Error("phase report absent, misplaced or in both locations");
-  if (IDENTITY_FIELDS.some(key => entry[key] !== report[key])) throw new Error("phase pack identity mismatch");
-  const published = Date.parse(report.publishedAt);
-  if (!Number.isFinite(published) || published > Date.now() || published < Date.parse(entry.spawned_at)) throw new Error("phase publication time invalid");
-  return { report, entry };
-}
-
 // Launch pins are immutable: a task change is a Linear comment plus resume, a risk or grant change a new attempt.
 export function effectivePins(entry) {
   if (!entry.pins || sha256File(entry.pins.file) !== entry.pins.digest) throw new Error("launch pins digest mismatch");
@@ -255,10 +243,13 @@ export function effectivePins(entry) {
 
 // Consumes sealed ship evidence, never the open-PR gate: that PR may be merged.
 export function confirmedShip(root, entry) {
-  const files = [path.join(root, "reports", `${entry.issue}-phase-ship.json`),
-    path.join(entry.worktree, ".orchestrator", `${entry.issue}-phase-ship.json`)].filter(file => fs.existsSync(file));
+  const files = attemptReportFiles([path.join(root, "reports"), path.join(entry.worktree, ".orchestrator")], entry.issue, "ship", entry.attempt);
   if (files.length !== 1) throw new Error("ship report absent or in both locations");
-  const { report } = correlatedPhase(root, files[0]);
+  const report = validatePhase(readJson(files[0]));
+  const registered = registryEntry(root, report.issue, report.attempt);
+  if (IDENTITY_FIELDS.some(key => registered[key] !== report[key])) throw new Error("phase pack identity mismatch");
+  const published = Date.parse(report.publishedAt);
+  if (!Number.isFinite(published) || published > Date.now() || published < Date.parse(registered.spawned_at)) throw new Error("phase publication time invalid");
   if (report.issue !== entry.issue || report.attempt !== entry.attempt || report.phase !== "ship" || report.status !== "green")
     throw new Error("ship report is not green for this attempt");
   // The phase chain still holds: earlier reports of this attempt exist.
@@ -373,9 +364,7 @@ export function attemptState(root, entry, config) {
     if (!identity(entry) || entry.stage !== "mono-deliver") return active("attempt identity unavailable");
     effectivePins(entry);
     config = qaConfig(root, entry, config);
-    const shipFile = path.join(root, 'reports', `${entry.issue}-phase-ship.json`);
-    const fallback = path.join(entry.worktree, '.orchestrator', `${entry.issue}-phase-ship.json`);
-    if (fs.existsSync(shipFile) || fs.existsSync(fallback)) {
+    if (findShipReportFile(root, entry)) {
       const { report } = confirmedShip(root, entry);
       const pinsRepo = effectivePins(entry)?.shipRepo;
       const ship = normalizeShipBinding(report, { issue: entry.issue, head: report.head, ...(pinsRepo ? { repo: pinsRepo } : {}) });
@@ -701,7 +690,7 @@ export function retiredShip(root, issue, attempt, repo) {
   const receipt = readJson(files.receipt), entry = readJson(path.join(files.archive, "entry.json"));
   if (receipt.issue !== issue || receipt.attempt !== attempt || entry.issue !== issue || entry.attempt !== attempt)
     throw new Error(`retire receipt or archived entry of ${issue} a${attempt} names another attempt`);
-  const reports = ["reports", "fallback"].map(place => path.join(files.archive, place, `${issue}-phase-ship.json`)).filter(file => fs.existsSync(file));
+  const reports = attemptReportFiles(["reports", "fallback"].map(place => path.join(files.archive, place)), issue, "ship", attempt);
   if (reports.length !== 1) throw new Error(`archived ship report of ${issue} a${attempt} absent or in both places`);
   const report = validatePhase(readJson(reports[0]));
   if (report.issue !== issue || report.attempt !== attempt || report.phase !== "ship" || report.status !== "green")

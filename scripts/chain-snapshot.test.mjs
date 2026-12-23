@@ -150,3 +150,26 @@ test('chain context truncates oversized predecessor body with explicit path noti
   assert.ok(pred.body.endsWith(`\nсокращено, полный отчёт: ${path.join(finalSnap, 'predecessors', f.key, 'code-report.json')}`));
   assert.ok(pred.body.length < 360);
 }));
+
+test('chain dispatch accepts a finished unified single report (phase=ship, status=green) and rejects parked/preflight', () => fixture(f => {
+  f.write(path.join(f.directory, 'code-report.json'), {
+    issue: f.key, stage: 'mono-deliver', attempt: 1, phase: 'ship', sequence: 2, kind: 'phase',
+    status: 'green', phase_result: 'green', head: f.base,
+    summary: 'Готово в одном отчёте.',
+    criteria: [{ criterion: 'Команда работает', done: true, outcome: 'confirmed' }],
+    capsule: { phase: 'ship', head: f.base, decisions: ['решение из code'], writable_roots: ['/tmp/x'] },
+  });
+  const pred = formatChainContext(f.copy(), path.join(f.root, 'final')).predecessors[0];
+  assert.equal(pred.legacy, false);
+  const parsed = JSON.parse(pred.body);
+  assert.equal(parsed.summary, 'Готово в одном отчёте.');
+  assert.deepEqual(parsed.capsule, { phase: 'ship', head: f.base, decisions: ['решение из code'] });
+
+  for (const bad of [
+    { issue: f.key, phase: 'ship', status: 'parked', phase_result: 'blocked', criteria: [] },
+    { issue: f.key, phase: 'preflight', phase_result: 'ready', criteria: [] },
+  ]) {
+    f.write(path.join(f.directory, 'code-report.json'), bad);
+    assert.throws(f.copy, /invalid final code report/);
+  }
+}));

@@ -182,10 +182,9 @@ function progress(root, entry) {
   const directories = [path.join(root, 'reports')];
   if (entry.worktree) directories.push(path.join(entry.worktree, '.orchestrator'));
   for (const directory of directories) {
-    for (const phase of ['code', 'preflight', 'ship', 'mono-deliver']) {
-      const name = phase === 'mono-deliver' ? '' : 'phase-';
+    for (const name of ['mono-deliver', 'phase-code', 'phase-preflight', 'phase-ship']) {
       try {
-        const value = readJson(path.join(directory, `${entry.issue}-${name}${phase}.json`));
+        const value = readJson(path.join(directory, `${entry.issue}-${name}.json`));
         if (value.issue === entry.issue && value.attempt === entry.attempt) reports.push(digest(value));
       } catch {}
     }

@@ -1526,22 +1526,8 @@ function workerCrashedAcrossSleep(issueKey, entry, latestLogs, reportsDir, nowMs
   const inspection = inspectLog(log.filePath, transport);
   const hasResumeOffsetAtEnd = Number.isFinite(entry?.logOffset) && log.stat.size <= entry.logOffset;
   if (inspection.turnOutcome === "completed" && !hasResumeOffsetAtEnd) return false;
-  if (entry?.stage === "mono-deliver" && isCorrelatedDeliveryLog(log, entry)) {
-    const roots = [args.root, ...(typeof entry.worktree === "string" ? [path.join(entry.worktree, ".orchestrator")] : [])];
-    for (const phase of ["code", "preflight", "ship"]) {
-      for (const base of roots) {
-        const file = path.join(base === args.root ? reportsDir : base, `${issueKey}-phase-${phase}.json`);
-        if (!fs.existsSync(file)) continue;
-        try {
-          const stat = fs.statSync(file);
-          if (stat.size > 4 * 1024 * 1024 || stat.mtimeMs > nowMs + FS_TIMESTAMP_SLACK_MS) continue;
-          const parsed = validatePhase(JSON.parse(fs.readFileSync(file, "utf8")));
-          if (parsed.issue !== issueKey || parsed.attempt !== entry.attempt) continue;
-          if (isDecisionWaitPhase({ file, stat, report: parsed }, log, entry)) return false;
-        } catch {}
-      }
-    }
-  }
+  if (entry?.stage === "mono-deliver" && isCorrelatedDeliveryLog(log, entry) &&
+      readPhaseReports(issueKey, entry, reportsDir, nowMs).phases.some(phase => isDecisionWaitPhase(phase, log, entry))) return false;
   return true;
 }
 
@@ -1762,36 +1748,46 @@ function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents
   );
 }
 
-function checkPhase(log, entry, nowMs) {
-  if (entry?.stage !== "mono-deliver" || !isCorrelatedDeliveryLog(log, entry)) return false;
-  const roots = [args.root, path.join(entry.worktree, ".orchestrator")];
+function readPhaseReports(issueKey, entry, reportsDir, nowMs, { emitRejections = false } = {}) {
+  const dirs = [reportsDir, ...(typeof entry.worktree === "string" ? [path.join(entry.worktree, ".orchestrator")] : [])];
   const phases = [];
-  for (const phase of ["code", "preflight", "ship"]) {
-    const files = [path.join(roots[0], "reports", `${log.issue}-phase-${phase}.json`), path.join(roots[1], `${log.issue}-phase-${phase}.json`)];
-    const present = files.filter(file => fs.existsSync(file));
-    if (present.length > 1) { warnOnce(`phase report in both locations for ${log.issue}`); return false; }
+  for (const name of ["mono-deliver", "phase-code", "phase-preflight", "phase-ship"]) {
+    const present = dirs.map(dir => path.join(dir, `${issueKey}-${name}.json`)).filter(fs.existsSync);
     if (!present.length) continue;
+    const isPhaseFile = file => { try { return JSON.parse(fs.readFileSync(file, "utf8"))?.kind === "phase"; } catch { return false; } };
+    if (present.length > 1) { if (name !== "mono-deliver" || present.some(isPhaseFile)) return { conflict: true, phases }; continue; }
     try {
       const file = present[0], stat = fs.statSync(file);
       if (stat.size > 4 * 1024 * 1024 || stat.mtimeMs > nowMs + FS_TIMESTAMP_SLACK_MS) continue;
-      const report = validatePhase(JSON.parse(fs.readFileSync(file, "utf8")));
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (name === "mono-deliver" && raw?.kind !== "phase") continue;
+      const report = validatePhase(raw);
       const mismatches = ["issue", "attempt", ...IDENTITY_FIELDS].filter(key => report[key] !== entry[key]);
       if (mismatches.length) {
         const version = `${stat.mtimeMs}:${stat.size}:${mismatches.join(",")}`;
-        if (emittedRejectedPhaseVersions.get(file) !== version) {
+        if (emitRejections && emittedRejectedPhaseVersions.get(file) !== version) {
           emittedRejectedPhaseVersions.set(file, version);
-          emitEvent("phase-rejected", log.issue, `phase report ${path.basename(file)} rejected for attempt ${entry.attempt}: identity mismatch (${mismatches.join(", ")})`, `phase-rejected:${file}:${version}`, nowMs);
+          emitEvent("phase-rejected", issueKey, `phase report ${path.basename(file)} rejected for attempt ${entry.attempt}: identity mismatch (${mismatches.join(", ")})`, `phase-rejected:${file}:${version}`, nowMs);
         }
         continue;
       }
       const publishedAtMs = Date.parse(report.publishedAt);
-      if (!Number.isFinite(publishedAtMs) || publishedAtMs > nowMs + FS_TIMESTAMP_SLACK_MS) continue;
+      if (emitRejections && (!Number.isFinite(publishedAtMs) || publishedAtMs > nowMs + FS_TIMESTAMP_SLACK_MS)) continue;
       phases.push({ file, stat, report, publishedAtMs });
-    } catch { continue; }
+    } catch {}
   }
+  return { conflict: false, phases };
+}
+
+function checkPhase(log, entry, nowMs) {
+  if (entry?.stage !== "mono-deliver" || !isCorrelatedDeliveryLog(log, entry)) return false;
+  const roots = [args.root, path.join(entry.worktree, ".orchestrator")];
+  const { conflict, phases } = readPhaseReports(log.issue, entry, path.join(roots[0], "reports"), nowMs, { emitRejections: true });
+  if (conflict) { warnOnce(`phase report in both locations for ${log.issue}`); return false; }
   for (const { file, stat, report } of phases) {
     const version = `${stat.mtimeMs}:${stat.size}`;
-    if (emittedReportVersions.get(file) !== version) {
+    const key = `phase:${file}`;
+    if (emittedReportVersions.get(key) !== version) {
       if (report.phase === "ship" && report.status === "green") {
         try {
           const { report: confirmed } = confirmedShip(args.root, entry);
@@ -1802,7 +1798,7 @@ function checkPhase(log, entry, nowMs) {
           return { awaitingGreenShip: true };
         }
       }
-      emittedReportVersions.set(file, version);
+      emittedReportVersions.set(key, version);
       emitEvent("phase", log.issue, `phase ${report.phase} sequence ${report.sequence}: ${file}`, `phase:${file}:${version}`, nowMs);
     }
   }

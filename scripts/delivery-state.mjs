@@ -18,13 +18,35 @@ import { environmentProblemLines, implementationComment, implementationExit } fr
 export { captureCriteria } from "./delivery-criteria.mjs";
 
 export const PHASES = ["code", "preflight", "ship"];
+const CARRY_FIELDS = ["issue", "stage", "attempt", "packVersion", "sourceCommit", "surfaceRevision", "kind",
+  "branch", "summary", "criteria", "not_built", "not_verified", "changed_files", "tests", "verification_items",
+  "environment_problems", "notes"];
+export function attemptReportFiles(dirs, issue, phase = null, attempt = null) {
+  const list = [...new Set(dirs.filter(Boolean))];
+  const unified = list.map(dir => path.join(dir, `${issue}-mono-deliver.json`)).filter(fs.existsSync);
+  const legacy = phase ? list.map(dir => path.join(dir, `${issue}-phase-${phase}.json`)).filter(fs.existsSync) : [];
+  const own = file => { try { const r = readJson(file); return r.kind === "phase" && (attempt === null || r.attempt === attempt); } catch { return false; } };
+  return (unified.length && (!legacy.length || (attempt !== null && unified.some(own) && !legacy.some(own)))) ? unified : (legacy.length ? legacy : unified);
+}
+export function findShipReportFile(root, entry) {
+  return attemptReportFiles([path.join(root, "reports"), entry?.worktree && path.join(entry.worktree, ".orchestrator")], entry.issue, "ship", entry.attempt)
+    .find(file => file.endsWith("-phase-ship.json") || (() => { try { return readJson(file).phase === "ship"; } catch { return false; } })()) ?? null;
+}
+function mergeAttemptReport(previous, report) {
+  if (!previous || (report.issue && report.issue !== previous.issue) || (report.attempt && report.attempt !== previous.attempt)) return report;
+  const merged = Object.fromEntries(CARRY_FIELDS.filter(key => previous[key] !== undefined).map(key => [key, previous[key]]));
+  Object.assign(merged, report);
+  if (!merged.head) merged.head = merged.phase === "ship" ? report.prReport?.head : previous.head;
+  merged.capsule = { ...previous.capsule, phase: merged.phase, head: merged.head, ...report.capsule };
+  return merged;
+}
 export const PARKED_REASONS = ["blocked", "needs-decision", "needs-human", "drift-candidate", "timed-out", "scope-drift-needs-handoff", "write-unconfirmed", "evidence-limit"];
 export function correlatedDeliveryReport(report, stat, entry, logStat, stallSec = deliveryConfig({}).stallSec) {
+  const terminal = (report.status === "green" && (report.kind !== "phase" || report.phase === "ship")) ||
+    (report.status === "parked" && PARKED_REASONS.includes(report.reason) && typeof report.text === "string" && report.text.trim().length > 0);
   return workerTransport(entry?.transport)?.correlatesReports === true && entry.stage === "mono-deliver" && identity(entry) && identity(report) &&
     report.issue === entry.issue && report.stage === entry.stage && report.attempt === entry.attempt &&
-    IDENTITY_FIELDS.every(field => report[field] === entry[field]) &&
-    ["green", "parked"].includes(report.status) && (report.status !== "parked" ||
-      (PARKED_REASONS.includes(report.reason) && typeof report.text === "string" && report.text.trim().length > 0)) &&
+    IDENTITY_FIELDS.every(field => report[field] === entry[field]) && terminal &&
     stat.isFile() && logStat.isFile() && stat.mtimeMs >= logStat.birthtimeMs &&
     stat.mtimeMs >= logStat.mtimeMs - stallSec * 1000 && stat.mtimeMs <= Date.now() + 5000;
 }
@@ -80,17 +102,22 @@ function refuseDecisionEntries(report) {
 export function requirePredecessors(report, root, reportsDir, action) {
   const sameAttempt = candidate => candidate.issue === report.issue && candidate.attempt === report.attempt &&
     IDENTITY_FIELDS.every(field => candidate[field] === report[field]);
+  const dirs = [...new Set([path.join(root, "reports"), reportsDir,
+    ...report.capsule.writable_roots.map(grant => path.join(grant, ".orchestrator"))])];
   for (const phase of PHASES.slice(0, PHASES.indexOf(report.phase))) {
-    const name = `${report.issue}-phase-${phase}.json`;
-    const candidates = [...new Set([path.join(root, "reports", name), path.join(reportsDir, name),
-      ...report.capsule.writable_roots.map(grant => path.join(grant, ".orchestrator", name))])]
-      .filter(file => fs.existsSync(file)).map(file => validatePhase(readJson(file)));
+    const files = phase === "code" ? attemptReportFiles(dirs, report.issue, phase, report.attempt)
+      : dirs.map(dir => path.join(dir, `${report.issue}-phase-${phase}.json`)).filter(file => fs.existsSync(file));
+    const candidates = files.map(file => validatePhase(readJson(file)));
     if (!candidates.length) {
       if (phase === "preflight") continue;
       throw new Error(`phase ${phase} report is missing; publish it before ${action} ${report.phase}`);
     }
     const latest = candidates[0];
-    if (!sameAttempt(latest) || latest.phase !== phase || candidates.some(other => canonical(other) !== canonical(latest)))
+    const unified = !files[0].endsWith(`-phase-${phase}.json`);
+    const phaseOk = unified
+      ? (latest.phase === "code" || latest.phase === "preflight" || (latest.phase === "ship" && latest.sequence >= 2))
+      : latest.phase === phase;
+    if (!sameAttempt(latest) || !phaseOk || candidates.some(other => canonical(other) !== canonical(latest)))
       throw new Error(`phase ${phase} report is foreign or conflicts between mailboxes; reconcile before ${action} ${report.phase}`);
   }
 }
@@ -98,6 +125,9 @@ function phaseHistory(report, directory) {
   return path.join(directory, `${report.issue}-phase-${report.phase}-a${report.attempt}-s${report.sequence}.json`);
 }
 export function publishPhase(report, output, root) {
+  const unified = output.endsWith("-mono-deliver.json");
+  let previous = unified && fs.existsSync(output) ? validatePhase(readJson(output)) : null;
+  if (previous) report = mergeAttemptReport(previous, report);
   validatePhase(report);
   if (report.phase === 'code' && report.pre_capture_stop?.kind === 'capture-refused') {
     const history = phaseHistory(report, path.dirname(output));
@@ -115,9 +145,7 @@ export function publishPhase(report, output, root) {
   const defaultRoot = path.dirname(path.dirname(output));
   const criteriaRoot = explicitRoot ? root : defaultRoot;
   if (implementationExit(report)) requireApprovedCriteria(report, criteriaRoot);
-  if (report.phase === "code" && report.phase_result !== undefined && report.phase_result !== "in-progress")
-    requireApprovedCriteria(report, criteriaRoot);
-  const previous = fs.existsSync(output) ? validatePhase(readJson(output)) : null;
+  if (!unified && fs.existsSync(output)) previous = validatePhase(readJson(output));
   if (report.phase === "ship" && report.kind === "phase" && report.status === "green") shipBinding(report);
   const content = value => { const { publishedAt, ...rest } = value; return rest; };
   const identical = previous && canonical(content(previous)) === canonical(content(report));
@@ -204,7 +232,7 @@ export async function waitForGateAck({ root, issue, attempt, ack, moves, config 
 if (isMain(import.meta.url)) {
   try {
     const [command, ...rest] = process.argv.slice(2); const args = flags(rest);
-    if (command === "--help" || args.help) console.log("Usage: delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <approved Issue read> --root <delivery root> | publish --report <file> --output <file> [--root <orchestrator root>] | comment --report <published code report> | wait-ack --root <root> --issue <KEY> --attempt <N> --ack <path> --moves <json-file> [--config <file>] | wait-round --request <KEY-round-aN.json>\nPhase: {issue,stage:'mono-deliver',attempt,packVersion,sourceCommit,surfaceRevision,phase:'code|preflight|ship',sequence,kind:'phase',head,capsule:{phase,head,decisions:[],writable_roots:[dispatch grants]}}. The worker writes Linear comments and statuses through Linear MCP and reads them back; there is no write queue. A review round: write {issue,attempt,request:<gate publishRequest>} to reports/KEY-round-aN.json, then wait-round prints the collector's result bound to that request (collectionId and digest) and exits 0 when the round ran; rerun gate preflight collect:false. Publish requires the latest earlier phase reports of this attempt. comment prints the Russian implementation comment body of a published code report for the worker to post verbatim.");
+    if (command === "--help" || args.help) console.log("Usage: delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <approved Issue read> --root <delivery root> | publish --report <file> --output <file> [--root <orchestrator root>] | comment --report <published code report> | wait-ack --root <root> --issue <KEY> --attempt <N> --ack <path> --moves <json-file> [--config <file>] | wait-round --request <KEY-round-aN.json>\nOne report per attempt: publish into reports/<KEY>-mono-deliver.json (phase: code -> preflight -> ship, advancing sequence); later phases inherit prior attempt fields automatically. A review round: write {issue,attempt,request:<gate publishRequest>} to reports/KEY-round-aN.json, then wait-round prints the collector's result bound to that request.");
     else if (command === 'qa-status') {
       const report = readJson(args.report);
       if (['stage', 'phase', 'attempt', 'sequence', 'capsule'].some(key => Object.hasOwn(report, key))) validatePhase(report);
