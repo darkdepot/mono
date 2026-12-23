@@ -93,7 +93,9 @@
 Запись утверждения:
 {{approval}}
 
+<!-- project-brief:start -->
 - Бриф: {{project_brief}}
+<!-- project-brief:end -->
 - PRD: {{prd}}
 - Tech Spec: {{spec}}
 - Задача: {{issue_body}}
