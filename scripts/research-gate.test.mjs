@@ -160,66 +160,77 @@ test('CLI exempts projectless and pre-cutoff snapshots without reading research'
 
 const draftFixture = name => fs.readFileSync(new URL(`./fixtures/research-draft/${name}`, import.meta.url), 'utf8');
 const kinds = result => result.findings.map(finding => finding.kind);
+const warningKinds = result => (result.warnings ?? []).map(warning => warning.kind);
 const draftProject = projectId;
 
 test('research-draft passes the rewritten Handoff document and its Linear read-back form', () => {
   const good = draftFixture('good.md');
   const result = lintResearchDraft(good, { project: draftProject });
+  assert.equal(result.ok, true);
   assert.deepEqual(result.findings, []);
+  assert.deepEqual(result.warnings, []);
   assert.ok(result.measures.body <= 1000 && result.measures.summary <= 150 && result.measures.sources === 25);
-  // Linear rewrites list markers and escapes brackets; neither may add findings.
+  // Linear rewrites list markers and escapes brackets; neither may add findings or warnings.
   const readBack = good.replace(/^- /gm, '* ').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
-  assert.deepEqual(lintResearchDraft(readBack, { project: draftProject }).findings, []);
-  assert.deepEqual(kinds(lintResearchDraft(good, { project: otherId })), ['other-project']);
+  const readBackRes = lintResearchDraft(readBack, { project: draftProject });
+  assert.deepEqual(readBackRes.findings, []);
+  assert.deepEqual(readBackRes.warnings, []);
+  const other = lintResearchDraft(good, { project: otherId });
+  assert.equal(other.ok, false);
+  assert.deepEqual(kinds(other), ['other-project']);
   // Linear read-back wraps project mentions in chips; markup is not reader text.
   const chip = '<project id="11111111-1111-1111-1111-111111111111" href="https://linear.app/example/project/x">';
   const chipped = readBack.replace(/«Оркестратор без присмотра»/g, `${chip}Оркестратор без присмотра</project>`);
   assert.notEqual(chipped, readBack);
-  assert.deepEqual(lintResearchDraft(chipped, { project: draftProject }).findings, []);
+  assert.deepEqual(lintResearchDraft(chipped, { project: draftProject }).warnings, []);
   // A bare project link in a source line becomes a chip with the project's long name.
   const longChip = `${chip}Этап Handoff: тимлид сверяет готовое и режет на задачи, длинное имя проекта из многих слов</project>`;
   const linked = readBack.replace(/https:\/\/linear\.app\/example\/project\/[^\s,]+/g, longChip);
   assert.notEqual(linked, readBack);
-  assert.deepEqual(lintResearchDraft(linked, { project: draftProject }).findings, []);
+  assert.deepEqual(lintResearchDraft(linked, { project: draftProject }).warnings, []);
 });
 
-test('research-draft reports the 0.34.0 live document problems by kind', () => {
+test('research-draft reports 0.34.0 prose and length problems as advisory warnings without failing', () => {
   const result = lintResearchDraft(draftFixture('live-0.34.0-excerpt.md'));
   for (const kind of ['lead-metadata', 'lead-words', 'summary-words', 'fact-code-in-text', 'paragraph-words', 'fact-not-cited'])
-    assert.ok(kinds(result).includes(kind), kind);
-  assert.equal(result.ok, false);
+    assert.ok(warningKinds(result).includes(kind), kind);
+  assert.deepEqual(result.findings, []);
+  assert.equal(result.ok, true);
 });
 
 test('research-draft finds the advice at the bottom of new documents and in the summary of old ones', () => {
   const bottom = draftFixture('good-advice-bottom.md'), old = draftFixture('good.md');
-  assert.deepEqual(lintResearchDraft(bottom, { project: draftProject }).findings, []);
-  assert.deepEqual(lintResearchDraft(old, { project: draftProject }).findings, []);
+  assert.deepEqual(lintResearchDraft(bottom, { project: draftProject }).warnings, []);
+  assert.deepEqual(lintResearchDraft(old, { project: draftProject }).warnings, []);
   // Linear's read-back escapes Markdown punctuation, backslashes included, in one pass.
   const readBack = bottom.replace(/^- /gm, '* ').replace(/[\\[\]*]/g, '\\$&');
   for (const text of [readBack, bottom.replace(/\n/g, '\r\n')])
-    assert.deepEqual(lintResearchDraft(text, { project: draftProject }).findings, []);
+    assert.deepEqual(lintResearchDraft(text, { project: draftProject }).warnings, []);
   for (const text of [bottom, old]) {
     const none = text.replace('**Совет: делать.**', 'Делать.');
     assert.notEqual(none, text);
-    assert.ok(kinds(lintResearchDraft(none)).includes('advice-missing'));
+    const res = lintResearchDraft(none);
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.findings, []);
+    assert.ok(warningKinds(res).includes('advice-missing'));
   }
   const advice = '**Совет: делать.**';
   const tail = bottom.slice(bottom.indexOf('## Источники'));
-  assert.ok(kinds(lintResearchDraft(bottom.replace(advice, 'Делать.').replace(tail, tail.replace('## Источники\n', `## Источники\n\n${advice}\n`)))).includes('advice-missing'));
+  assert.ok(warningKinds(lintResearchDraft(bottom.replace(advice, 'Делать.').replace(tail, tail.replace('## Источники\n', `## Источники\n\n${advice}\n`)))).includes('advice-missing'));
   const withoutAdvice = bottom.replace(`${advice} Нарезку`, 'Нарезку');
-  assert.ok(kinds(lintResearchDraft(withoutAdvice.replace('## Что узнали\n', `## Что узнали\n\nПоставщик пишет: ${advice}\n`))).includes('advice-missing'));
-  assert.ok(kinds(lintResearchDraft(bottom.replace(advice, '**Совет:**').replace('**Совет:** Нарезку', '**Совет:**\nНарезку'))).includes('advice-missing'));
-  assert.ok(kinds(lintResearchDraft(bottom.replace(advice, `> Поставщик пишет: ${advice}`))).includes('advice-missing'));
+  assert.ok(warningKinds(lintResearchDraft(withoutAdvice.replace('## Что узнали\n', `## Что узнали\n\nПоставщик пишет: ${advice}\n`))).includes('advice-missing'));
+  assert.ok(warningKinds(lintResearchDraft(bottom.replace(advice, '**Совет:**').replace('**Совет:** Нарезку', '**Совет:**\nНарезку'))).includes('advice-missing'));
+  assert.ok(warningKinds(lintResearchDraft(bottom.replace(advice, `> Поставщик пишет: ${advice}`))).includes('advice-missing'));
   const record = fence({ project: projectId, outcome: 'ready', reason: null, interface: false });
   const english = advicePlace => 'Messengers win for reminders. Ready 19.10.2026.\n\n## Summary\n\nClients read messengers.\n\n' +
     (advicePlace === 'summary' ? '**Advice: build.** Messengers win.\n\n' : '') + 'From: F1.\n\n## For Discovery\n\n- Interface: no.\n\n' +
     (advicePlace === 'bottom' ? '**Advice: build.** Messengers win.\n\n' : '') + 'From: F1.\n\n## Sources\n\n- F1. Survey: messengers win. https://example.com, 01.10.2026.\n\n' + record;
-  assert.deepEqual(lintResearchDraft(english('bottom'), { language: 'en' }).findings, []);
-  assert.deepEqual(lintResearchDraft(english('summary'), { language: 'en' }).findings, []);
-  assert.ok(kinds(lintResearchDraft(english('none'), { language: 'en' })).includes('advice-missing'));
+  assert.deepEqual(lintResearchDraft(english('bottom'), { language: 'en' }).warnings, []);
+  assert.deepEqual(lintResearchDraft(english('summary'), { language: 'en' }).warnings, []);
+  assert.ok(warningKinds(lintResearchDraft(english('none'), { language: 'en' })).includes('advice-missing'));
 });
 
-test('research-draft enforces dash, table, nested list, headings and source limits', () => {
+test('research-draft reports dash, table, nested list, headings and source limits as warnings (ok: true)', () => {
   const good = draftFixture('good.md');
   const cases = {
     'long-dash': good.replace('Готово 19.10.2026.', 'Готово — 19.10.2026.'),
@@ -233,7 +244,12 @@ test('research-draft enforces dash, table, nested list, headings and source limi
     'fact-code-in-text': good.replace('Готово 19.10.2026.', 'Готово 19.10.2026, см. Ф3.'),
     'short-date': good.replace('Готово 19.10.2026.', 'Готово 19.10.'),
   };
-  for (const [kind, text] of Object.entries(cases)) assert.ok(kinds(lintResearchDraft(text)).includes(kind), kind);
+  for (const [kind, text] of Object.entries(cases)) {
+    const res = lintResearchDraft(text);
+    assert.equal(res.ok, true, kind);
+    assert.deepEqual(res.findings, [], kind);
+    assert.ok(warningKinds(res).includes(kind), kind);
+  }
 });
 
 test('research-draft requires exactly one valid final top-level mono-research block', () => {
@@ -290,14 +306,16 @@ test('research-draft accepts a one-line not-required document and English marker
   const notRequired = 'Исследование не требуется: правка текста одной кнопки, вернуть можно одной правкой. 19.10.2026.\n\n' +
     fence({ project: projectId, outcome: 'not-required', reason: 'обратимо', interface: false });
   assert.deepEqual(lintResearchDraft(notRequired).findings, []);
+  assert.deepEqual(lintResearchDraft(notRequired).warnings, []);
   const english = 'Research for the decision on reminders. Ready 19.10.2026.\n\n## Summary\n\nClients read messengers.\n\n' +
     '**Advice: build.** Messengers win.\n\nFrom: F1.\n\n## Sources\n\n- F1. Survey: messengers win. https://example.com, 01.10.2026.\n\n' +
     fence({ project: projectId, outcome: 'ready', reason: null, interface: false });
   assert.deepEqual(lintResearchDraft(english, { language: 'en' }).findings, []);
-  assert.ok(kinds(lintResearchDraft(english)).includes('advice-missing'));
+  assert.deepEqual(lintResearchDraft(english, { language: 'en' }).warnings, []);
+  assert.ok(warningKinds(lintResearchDraft(english)).includes('advice-missing'));
 });
 
-test('research-draft excludes only one final localized sources section from body limits', () => {
+test('research-draft excludes only one final localized sources section from body-words warning', () => {
   for (const [language, summary, advice, answers, sources] of [
     ['ru', 'Кратко', 'Совет', 'Ответы на вопросы идеи', 'Источники'],
     ['en', 'Summary', 'Advice', 'Answers to the idea questions', 'Sources'],
@@ -313,28 +331,58 @@ test('research-draft excludes only one final localized sources section from body
     ]) {
       for (const text of [header + sections + record, (header + sections + record).replace(/\n/g, '\r\n')]) {
         const result = lintResearchDraft(text, { language });
-        assert.equal(result.ok, false, `${language}: ${sections.slice(0, 60)}`);
-        assert.ok(kinds(result).includes('sources-section'));
-        assert.ok(kinds(result).includes('body-words'));
+        assert.equal(result.ok, true, `${language}: ${sections.slice(0, 60)}`);
+        assert.deepEqual(result.findings, []);
+        assert.ok(warningKinds(result).includes('sources-section'));
+        assert.ok(warningKinds(result).includes('body-words'));
         assert.ok(result.measures.body >= 1100);
       }
     }
     const valid = lintResearchDraft(header + longAnswer + `## ${sources}\n\n` + record, { language });
-    assert.ok(!kinds(valid).includes('sources-section'));
-    assert.ok(kinds(valid).includes('body-words'));
+    assert.equal(valid.ok, true);
+    assert.deepEqual(valid.findings, []);
+    assert.ok(!warningKinds(valid).includes('sources-section'));
+    assert.ok(warningKinds(valid).includes('body-words'));
   }
 });
 
-test('research-draft CLI prints JSON and exits 1 only on findings or read errors', () => {
+test('research-draft CLI exits 0 on length/phrasing warnings and exits 1 only on block or read errors', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'research-draft-'));
   try {
     const run = args => spawnSync(process.execPath, ['scripts/idea-gate.mjs', 'research-draft', ...args], { encoding: 'utf8' });
     fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ languages: { linear: 'Russian' } }));
     let result = run(['--draft', fileURLToPathSafe('good.md'), '--config', path.join(root, 'config.json')]);
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.equal(JSON.parse(result.stdout).ok, true);
+    const goodOut = JSON.parse(result.stdout);
+    assert.equal(goodOut.ok, true);
+    assert.deepEqual(goodOut.findings, []);
+    assert.deepEqual(goodOut.warnings, []);
+    // Live excerpt with prose/length warnings but a valid mono-research block exits 0.
     result = run(['--draft', fileURLToPathSafe('live-0.34.0-excerpt.md')]);
-    assert.equal(result.status, 1); assert.equal(JSON.parse(result.stdout).ok, false);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const warnOut = JSON.parse(result.stdout);
+    assert.equal(warnOut.ok, true);
+    assert.deepEqual(warnOut.findings, []);
+    assert.ok(warnOut.warnings.some(w => w.kind === 'summary-words'));
+    // A 1150-word draft with a valid mono-research block warns on body-words and exits 0.
+    const goodDraft = draftFixture('good.md');
+    const longDraft = goodDraft.replace('## Ответы на вопросы идеи\n', `## Ответы на вопросы идеи\n\n${'слово '.repeat(1150)}\n\n`);
+    assert.notEqual(longDraft, goodDraft);
+    fs.writeFileSync(path.join(root, 'long.md'), longDraft);
+    result = run(['--draft', path.join(root, 'long.md'), '--config', path.join(root, 'config.json')]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const longOut = JSON.parse(result.stdout);
+    assert.equal(longOut.ok, true);
+    assert.deepEqual(longOut.findings, []);
+    assert.ok(longOut.warnings.some(w => w.kind === 'body-words'));
+    // A draft with a missing mono-research block still fails with exit 1.
+    const noBlock = draftFixture('good.md').replace(/```mono-research[\s\S]*```/, '');
+    fs.writeFileSync(path.join(root, 'no-block.md'), noBlock);
+    result = run(['--draft', path.join(root, 'no-block.md'), '--config', path.join(root, 'config.json')]);
+    assert.equal(result.status, 1);
+    const badOut = JSON.parse(result.stdout);
+    assert.equal(badOut.ok, false);
+    assert.ok(badOut.findings.some(f => f.kind === 'block-count'));
     fs.writeFileSync(path.join(root, 'en.json'), JSON.stringify({ languages: { linear: 'en' } }));
     fs.writeFileSync(path.join(root, 'en.md'), 'Research for the decision on reminders. Ready 19.10.2026.\n\n## Summary\n\nClients read messengers.\n\n' +
       '**Advice: build.** Messengers win.\n\nFrom: F1.\n\n## Sources\n\n- F1. Survey: messengers win. https://example.com, 01.10.2026.\n\n' +

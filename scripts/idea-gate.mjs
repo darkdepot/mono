@@ -1591,9 +1591,11 @@ const shortDate = /(?<!\p{N}|\p{N}\.)(?:0?[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])
 export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   const marker = RESEARCH_DRAFT_MARKERS[language];
   if (!marker || typeof markdown !== 'string') fail('read-failed');
-  const findings = [], add = (kind, extra = {}) => findings.push({ kind, ...extra });
+  const findings = [], warnings = [];
+  const add = (kind, extra = {}) => findings.push({ kind, ...extra });
+  const warn = (kind, extra = {}) => warnings.push({ kind, ...extra });
   let parts;
-  try { parts = blocks(markdown); } catch { return { ok: false, measures: {}, findings: [{ kind: 'unclosed-fence' }] }; }
+  try { parts = blocks(markdown); } catch { return { ok: false, measures: {}, findings: [{ kind: 'unclosed-fence' }], warnings: [] }; }
   const lines = [];
   let lineNo = 1, record;
   for (const part of parts) {
@@ -1626,24 +1628,24 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   const evidence = new RegExp(`^(?:[*+-][ \\t]+)?${marker.from}:\\s`, 'u');
   const factCode = new RegExp(`(?<![\\p{L}\\p{N}])${marker.fact}(\\d+)(?![\\p{L}\\p{N}])`, 'gu');
   for (const { text: line, line: n } of lines) {
-    if (line.includes('—')) add('long-dash', { line: n });
-    if (shortDate.test(stripUrls(line))) add('short-date', { line: n });
-    if (/^\s*\|/.test(line)) add('table', { line: n });
-    if (/^(?: {2,}|\t)(?:[*+-]|\d+[.)])[ \t]+/.test(line)) add('nested-list', { line: n });
+    if (line.includes('—')) warn('long-dash', { line: n });
+    if (shortDate.test(stripUrls(line))) warn('short-date', { line: n });
+    if (/^\s*\|/.test(line)) warn('table', { line: n });
+    if (/^(?: {2,}|\t)(?:[*+-]|\d+[.)])[ \t]+/.test(line)) warn('nested-list', { line: n });
   }
   const headings = lines.map((entry, index) => ({ ...entry, index })).filter(entry => /^## /.test(entry.text));
   const leadLines = lines.slice(0, headings[0]?.index ?? lines.length).filter(entry => entry.text.trim());
   const lead = countWords(leadLines.map(entry => entry.text).join(' '));
-  if (!leadLines.length) add('lead-missing');
-  else if (/ · |^\S[^:]{0,30}: .* · /.test(leadLines[0].text)) add('lead-metadata', { line: leadLines[0].line });
+  if (!leadLines.length) warn('lead-missing');
+  else if (/ · |^\S[^:]{0,30}: .* · /.test(leadLines[0].text)) warn('lead-metadata', { line: leadLines[0].line });
   const measures = { lead, summary: 0, body: lead, longestParagraph: 0, sources: 0, codesInText: 0 };
-  if (outcome === 'not-required') return { ok: !findings.length, measures, findings };
-  if (lead > RESEARCH_DRAFT_LIMITS.lead) add('lead-words', { value: lead, limit: RESEARCH_DRAFT_LIMITS.lead });
-  if (headings.length < 2) { add('sections', { value: headings.length }); return { ok: false, measures, findings }; }
+  if (outcome === 'not-required') return { ok: !findings.length, measures, findings, warnings };
+  if (lead > RESEARCH_DRAFT_LIMITS.lead) warn('lead-words', { value: lead, limit: RESEARCH_DRAFT_LIMITS.lead });
+  if (headings.length < 2) { warn('sections', { value: headings.length }); return { ok: !findings.length, measures, findings, warnings }; }
   const section = i => lines.slice(headings[i].index + 1, headings[i + 1]?.index ?? lines.length);
   const summary = section(0).filter(entry => !evidence.test(entry.text));
   measures.summary = countWords(summary.map(entry => entry.text).join(' '));
-  if (measures.summary > RESEARCH_DRAFT_LIMITS.summary) add('summary-words', { value: measures.summary, limit: RESEARCH_DRAFT_LIMITS.summary });
+  if (measures.summary > RESEARCH_DRAFT_LIMITS.summary) warn('summary-words', { value: measures.summary, limit: RESEARCH_DRAFT_LIMITS.summary });
   const sources = headings.filter(entry => entry.text.trimEnd() === `## ${marker.sources}`);
   const source = sources.length === 1 && sources[0] === headings.at(-1) ? sources[0] : null;
   // The advice line ends the part for the next stage; older documents carry it in the
@@ -1652,13 +1654,13 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   const nextIndex = headings.findIndex(entry => entry.text.trimEnd() === `## ${marker.next}`);
   const adviceBelow = nextIndex > 0 && section(nextIndex).some(({ text }) => text.startsWith(adviceMark) &&
     text.slice(adviceMark.length).replace(/\*\*/g, '').trim());
-  if (!summary.some(entry => entry.text.includes(adviceMark)) && !adviceBelow) add('advice-missing', { line: headings[0].line });
-  if (!source) add('sources-section');
+  if (!summary.some(entry => entry.text.includes(adviceMark)) && !adviceBelow) warn('advice-missing', { line: headings[0].line });
+  if (!source) warn('sources-section');
   const body = source ? lines.slice(0, source.index) : lines;
   const cited = new Set();
   let paragraph = null;
   const close = () => {
-    if (paragraph && paragraph.words > RESEARCH_DRAFT_LIMITS.paragraph) add('paragraph-words', { line: paragraph.line, value: paragraph.words, limit: RESEARCH_DRAFT_LIMITS.paragraph });
+    if (paragraph && paragraph.words > RESEARCH_DRAFT_LIMITS.paragraph) warn('paragraph-words', { line: paragraph.line, value: paragraph.words, limit: RESEARCH_DRAFT_LIMITS.paragraph });
     if (paragraph) measures.longestParagraph = Math.max(measures.longestParagraph, paragraph.words);
     paragraph = null;
   };
@@ -1673,11 +1675,11 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
     const words = countWords(line);
     measures.body += words;
     const codes = [...line.matchAll(factCode)].length;
-    if (codes) { measures.codesInText += codes; add('fact-code-in-text', { line: n, value: codes }); }
+    if (codes) { measures.codesInText += codes; warn('fact-code-in-text', { line: n, value: codes }); }
     if (/^#{2,} /.test(line)) {
       close();
       const heading = countWords(line.replace(/^#+\s+\d+\.\s*/, ''));
-      if (/^### /.test(line) && heading > RESEARCH_DRAFT_LIMITS.heading) add('heading-words', { line: n, value: heading, limit: RESEARCH_DRAFT_LIMITS.heading });
+      if (/^### /.test(line) && heading > RESEARCH_DRAFT_LIMITS.heading) warn('heading-words', { line: n, value: heading, limit: RESEARCH_DRAFT_LIMITS.heading });
       continue;
     }
     if (!line.trim()) { close(); continue; }
@@ -1686,7 +1688,7 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
     paragraph.words += words;
   }
   close();
-  if (measures.body > RESEARCH_DRAFT_LIMITS.body) add('body-words', { value: measures.body, limit: RESEARCH_DRAFT_LIMITS.body });
+  if (measures.body > RESEARCH_DRAFT_LIMITS.body) warn('body-words', { value: measures.body, limit: RESEARCH_DRAFT_LIMITS.body });
   const sourceIds = new Set();
   const sourceLine = new RegExp(`^[*+-][ \\t]+${marker.fact}(\\d+)\\.\\s`, 'u');
   for (const { text: line, line: n } of source ? lines.slice(source.index + 1) : []) {
@@ -1694,12 +1696,12 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
     if (!match) continue;
     sourceIds.add(Number(match[1]));
     const words = countWords(line.replace(/\[([^\]]*)\]\(<?[^)]*>?\)/g, ' '));
-    if (words > RESEARCH_DRAFT_LIMITS.source) add('source-words', { line: n, value: words, limit: RESEARCH_DRAFT_LIMITS.source });
+    if (words > RESEARCH_DRAFT_LIMITS.source) warn('source-words', { line: n, value: words, limit: RESEARCH_DRAFT_LIMITS.source });
   }
   measures.sources = sourceIds.size;
-  for (const id of sourceIds) if (!cited.has(id)) add('fact-not-cited', { value: `${marker.fact}${id}` });
-  for (const id of cited) if (!sourceIds.has(id)) add('fact-unknown', { value: `${marker.fact}${id}` });
-  return { ok: !findings.length, measures, findings };
+  for (const id of sourceIds) if (!cited.has(id)) warn('fact-not-cited', { value: `${marker.fact}${id}` });
+  for (const id of cited) if (!sourceIds.has(id)) warn('fact-unknown', { value: `${marker.fact}${id}` });
+  return { ok: !findings.length, measures, findings, warnings };
 }
 
 function researchDraftMain(argv) {
@@ -1716,7 +1718,7 @@ function researchDraftMain(argv) {
     const linear = config.languages?.linear;
     const language = ({ Russian: 'ru', English: 'en' })[linear] ?? (['ru', 'en'].includes(linear) ? linear : 'ru');
     result = lintResearchDraft(fs.readFileSync(options['--draft'], 'utf8'), { language, project: options['--project'] });
-  } catch { result = { ok: false, measures: {}, findings: [{ kind: 'read-failed' }] }; }
+  } catch { result = { ok: false, measures: {}, findings: [{ kind: 'read-failed' }], warnings: [] }; }
   console.log(JSON.stringify(result));
   process.exitCode = result.ok ? 0 : 1;
 }
@@ -1756,10 +1758,9 @@ record --brief-draft (with or without --project) adds advisory "warnings" for lo
 repository paths that do not exist: blob/tree links on the branch they name (local or origin/),
 backticked paths in the checkout holding the current directory. Outside a checkout, drafts with
 such paths add "paths":"unchecked".
-research-draft prints {ok, measures, findings} for a Research document draft or its read-back:
-reader limits in words, fact codes outside evidence lines, dates without a year, long dashes,
-tables, one final block.
-It never gates work; exit 1 means findings to fix before writing.`);
+research-draft prints {ok, measures, findings, warnings} for a Research document draft or its read-back:
+length, phrasing and formatting checks are advisory warnings (ok: true, exit 0);
+only a missing, misplaced, invalid or foreign mono-research block (or read-failed) is a finding (ok: false, exit 1).`);
     return;
   }
   if (argv[0] === 'research-draft') return researchDraftMain(argv.slice(1));

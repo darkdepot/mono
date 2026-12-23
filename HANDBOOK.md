@@ -364,21 +364,21 @@ Discovery.
 от условно читаемых справок [Paper](skills/design/references/paper.md),
 [Wonder](skills/design/references/wonder.md) и [Figma](skills/design/references/figma.md). PRD меняет Discovery одним касанием с утверждением макета.
 
-Владелец после Discovery соглашается с показанным PRD и стартом Design: свежая сессия дизайнера получает
-задание с PRD, исследованием, памятью и размером. В делегированном проекте эти этапы идут агентами оркестратора;
+После записи PRD с `design=needed next=design` свежая сессия дизайнера получает
+задание с PRD, исследованием и памятью. В делегированном проекте эти этапы идут агентами оркестратора;
 он выбирает направление по эталонам и вкусу, этап пишет `by=orchestrator`
-с причиной и вердиктом противовеса.
+с причиной (вердикт противовеса, только если он запускался по запросу).
 Нет памяти продукта — один вопрос «на кого равняться» с предложенными эталонами;
 только этот проект ждёт, остальные идут. Итог Handoff показывает решение
-дизайнера рядом с решением техлида. Idea остаётся у владельца; старт работы следует правилу делегирования выше.
+дизайнера рядом с решением техлида. Idea остаётся у владельца; старт работы следует правилу одного согласия выше.
 
-В сессии дизайна макет показан картинкой в чате, затем итог, позиция и вопрос о макете последним сообщением хода. После записи, обратного чтения и проверки дизайнер
+В сессии дизайна макет показан картинкой в чате (вопрос владельцу нужен только для эталонов первого продукта, нового правила вкуса или невыводимого продуктового выбора; иначе запись `by=idea` и показ для сведения). После записи, обратного чтения и проверки дизайнер
 закрывает задачу и пишет строку закрытия. В проекте владельца Claude Code он
 пишет `.claude/session-views/design-<ключ проекта>-round-<n>.done` с «Дизайн
 закончил», итогом и ссылкой; путь исключён из Git через `.git/info/exclude`,
 если ещё не игнорируется. Родитель ставит фоновое ожидание именно этой отметки
-при открытии дизайна и молчит. После пробуждения читает отметку, проверяет
-`mono-design` командой и показывает итог, позицию и вопрос о старте следующего этапа.
+при открытии дизайна и молчит. После пробуждения читает отметку, сверяет
+`mono-design` и показывает краткий итог для сведения, сразу переходя по `next=`.
 Обсуждение идёт у родителя, правка макета новым кругом дизайна. Папка PNG не
 сигнал; межсессионные сообщения не используются. В Codex владелец возвращается
 сам, родитель проверяет запись на первом сообщении. В делегированном проекте
@@ -2699,7 +2699,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 
 The [writing guide](references/writing.md) gives the form of every text kind for people (project description, brief, Research, PRD, Tech Spec, Issue body, Issue comment, stage record, project update, PR, PR thread reply, commit), before/after pairs on a neutral product, and the owner-words paraphrase rule whose record line comes from [owner dialog](references/owner-dialog.md). It stays outside the delivery read: `human-friendly-output.md` names it by path only, and delivery workers take their forms from the PR template and the comment generator.
 
-The templates open in plain words. An Issue starts with «Коротко», two or three sentences on what changes and why; current behavior, desired behavior and reproduction steps belong only to bug and performance Issues, other Issues omit them rather than marking them «Не относится», and «Что не входит» is required in every Issue. Section order is not part of the Issue contract: the issue-context resolver and criteria capture find sections by heading. PRD and Tech Spec open with «Кратко» without codes; requirement and decision lines open with `- R<n>.` and `- U<n>.` so the dispatch snapshot can extract them (an Issue's coverage names the `AE` examples its requirements rely on), a requirement stays within three sentences and a decision within five, and sources go to «Откуда:» lines and «Связи». The Research document leads with the main result and findings and ends its «Для Discovery» part with one advice line `**Совет: …**`; the `research-draft` check accepts the advice only there or, in older documents, in «Кратко», and still refuses a ready or hold draft without it; Discovery reads the advice from the same two places.
+The templates open in plain words. An Issue starts with «Коротко», two or three sentences on what changes and why; current behavior, desired behavior and reproduction steps belong only to bug and performance Issues, other Issues omit them rather than marking them «Не относится», and «Что не входит» is required in every Issue. Section order is not part of the Issue contract: the issue-context resolver and criteria capture find sections by heading. PRD and Tech Spec open with «Кратко» without codes; requirement and decision lines open with `- R<n>.` and `- U<n>.` so the dispatch snapshot can extract them (an Issue's coverage names the `AE` examples its requirements rely on), a requirement stays within three sentences and a decision within five, and sources go to «Откуда:» lines and «Связи». The Research document leads with the main result and findings and ends its «Для Discovery» part with one advice line `**Совет: …**`; the `research-draft` check accepts the advice only there or, in older documents, in «Кратко», and emits advisory warnings (exit 0) for length, phrasing, formatting, or missing advice, failing with exit 1 only on a missing/invalid/foreign `mono-research` block or read error; Discovery reads the advice from the same two places.
 
 Runtime scripts live in [scripts/](scripts/): `gate.mjs` checks evidence; `delivery-state.mjs` publishes reports and waits for review rounds (`wait-round`); `review-rounds.mjs` keeps the round ledger; `orchestrator/rounds.mjs` tracks the 2-round countercheck and package review cap when invoked; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `orchestrator/spawn.mjs`, `resume.mjs` and `consume-gate-ack.mjs` use the shared launch implementation (inheriting normal host session settings without Mono-added sandbox, tool, MCP, approval-mode, model-allowlist, or pre-launch login overrides); `watch-workers.mjs` monitors registered work; `linear-sync.mjs` keeps Linear statuses, updates and dates current automatically; `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help` and pinned dispatch inputs. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
 
