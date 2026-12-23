@@ -19,6 +19,7 @@ import { ROUND_LIMIT, RECHECK_ROUND, helperTiming } from './timing.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
+const knownDangerCase = value => value !== 'unknown' && DANGER_CASES.includes(value) ? value : null;
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const requireValue = (ok, message) => { if (!ok) throw new Error(message); };
@@ -34,7 +35,7 @@ const heaviest = (...weights) => weights.filter(weight => WEIGHTS.includes(weigh
 const gateWeightOf = finding => heaviest(finding.gateWeight, finding.weight ?? 'P1');
 const serious = finding => ['P0', 'P1'].includes(gateWeightOf(finding));
 const savedDanger = finding => (Object.hasOwn(finding, 'dangerMaximum') ? finding.dangerMaximum : finding.danger) === true
-  || (finding.dangerCase !== 'unknown' && DANGER_CASES.includes(finding.dangerCase));
+  || knownDangerCase(finding.dangerCase) !== null;
 // Size bounds: one role answer, and what a failed attempt may keep in the record.
 export const MAX_ANSWER_BYTES = 2 * 1024 * 1024;
 const MAX_KEPT_BYTES = 8188;
@@ -1216,7 +1217,8 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       else {
         const danger = maximumDanger(savedDanger(record.findings[index]), savedDanger(remark));
         record.findings[index] = { ...record.findings[index], title: remark.title, line: remark.line, trigger: remark.trigger, evidence: remark.evidence,
-          status: 'confirmed', outcome: 'confirmed', lastCheckedHead: remark.head,
+          status: 'confirmed', outcome: 'confirmed',
+          lastCheckedHead: record.findings[index].lastCheckedHead === head ? head : remark.lastCheckedHead,
           // An urgent remark counts as P1 whatever the finding weighed before.
           weight: heaviest(record.findings[index].weight, remark.weight), gateWeight: heaviest(gateWeightOf(record.findings[index]), remark.weight),
           dangerMaximum: danger, danger };
@@ -1648,7 +1650,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       const carriedSeparate = finding.section === 'separate-issue' && !reported.has(finding.key) && saved?.section === 'separate-issue';
       const gone = !reported.has(finding.key) && !carriedSeparate;
       const reopen = !gone && serious(finding) && finding.reviewerOrigin !== 'preexisting';
-      const dangerCase = finding.class !== 'unknown' && DANGER_CASES.includes(finding.class) ? finding.class : null;
+      const dangerCase = knownDangerCase(finding.class);
       return { key: finding.key, outcome: gone ? 'rejected' : 'confirmed', weight: finding.weight ?? 'P1',
         danger: dangerCase ? true : finding.reviewerDanger === true, dangerCase,
         dangerReason: 'Проверяющий не вызывался: опасность по отметке ревьюера.', mergeKey: finding.key,
@@ -1667,8 +1669,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       const dangerMaximum = finding.recheckNew ? false : maximumDanger(finding.dangerMaximum, verdict.danger);
       const danger = dangerMaximum;
       const retained = !finding.recheckNew && (danger || unreviewedFiles.has(finding.file) || finding.class === 'pr-remark') && verdict.outcome === 'rejected' && !agreedFix;
-      const knownCase = value => value && value !== 'unknown' && DANGER_CASES.includes(value) ? value : null;
-      const dangerCase = danger ? knownCase(verdict.dangerCase) ?? knownCase(saved?.dangerCase) ?? knownCase(finding.class) ?? verdict.dangerCase ?? 'unknown' : null;
+      const dangerCase = danger ? knownDangerCase(verdict.dangerCase) ?? knownDangerCase(saved?.dangerCase) ?? knownDangerCase(finding.class) ?? verdict.dangerCase ?? 'unknown' : null;
       return { ...verdict,
         outOfContract: !finding.recheckNew && !ownScope(finding) && (!!saved?.outOfContract || verdict.outOfContract),
         riskRaised: !finding.recheckNew && (!!saved?.riskRaised || verdict.riskRaised),
