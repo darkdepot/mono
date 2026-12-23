@@ -3327,7 +3327,7 @@ It also runs the [skills host probe regression](evals/scenarios/probe/README.md)
 recorded window replies from both hosts and the Claude text-before-window defect/control.
 Run it alone with `node --test scripts/skills-probe.test.mjs`. These local samples
 do not certify host isolation, Linear writes, Design or client screenshots.
-Host drivers and the trace checker are documented in [skill QA](references/qa-skills.md).
+Host drivers and the trace checker are documented in [skill QA](skills/qa/references/qa-skills.md).
 The Codex startup read retry audits the entire failed turn and its completion before resuming.
 Run a scenario with `node scripts/skills-run.mjs <request.json>` or check its native
 trace with `node scripts/skills-trace.mjs <request.json>`. The active catalog uses
@@ -3409,7 +3409,7 @@ main/scout activity remain blocking. Approval scenarios may declare a bounded
 `clarifications` policy for pre-approval product questions (strictly blocked from
 matching approval/start offers or granting write consent, and hashed into
 `rubricInput` so the rubric distinguishes genuinely needed questions from
-unnecessary re-asking). See [skill QA](references/qa-skills.md).
+unnecessary re-asking). See [skill QA](skills/qa/references/qa-skills.md).
 The [scenario catalog](evals/scenarios/README.md) holds six Mono stages and 19
 scenarios, with per-host question roles and probe-derived seeds. Scenario replies are fixed before the run. Fresh seed routes are
 checked before the stage starts. Select a committed
@@ -3573,7 +3573,7 @@ MCP names in that data are not record calls. Actual unbound monotest calls stay
 unverified, and native McpToolCall records are always retained.
 The suite reports scenario/host, duration and unique monotest task count. Missing
 native evidence stays unverified. The unchanged landing gate requires passed;
-MONO-279's exact expectation/source binding is included. See [record proof inputs](references/qa-skills.md#свежий-дамп-и-сверка-записей).
+MONO-279's exact expectation/source binding is included. See [record proof inputs](skills/qa/references/qa-skills.md#свежий-дамп-и-сверка-записей).
 
 Record checks apply to every supplied native trace, including scouts and dump
 children. Owner-conversation expectations apply to the main trace; additional
