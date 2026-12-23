@@ -611,6 +611,72 @@ test('MONO-1126: record checks only brief machine block and binding without pros
   assert.ok(fs.existsSync(path.join(root, 'comment.md')));
 }));
 
+test('MONO-1126 r1-1: verify passes with latest record id when A -> B -> A repeat has new decision text', () => sandbox(root => {
+  const s = setup(root, 'claude-code');
+  const draftB = s.draft.replace('## Что\n', '## Что\nДругая формулировка.\n');
+  const recB = cli(['record', '--draft', write(root, 'draft-b.md', draftB), '--out', path.join(root, 'out-b'),
+    '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl, ...briefInputs(root)]);
+  assert.equal(recB.status, 0, recB.stdout + recB.stderr);
+  const commentA1 = s.comment;
+  const commentB = fs.readFileSync(path.join(root, 'out-b/comment.md'), 'utf8');
+  const commentA2 = s.comment.replace('Решение владельца: согласен с описанием идеи.', 'Решение владельца: вернулись к первому варианту.');
+  write(root, 'comment.md', commentA2);
+  const base = s.pages[0].comments[0];
+  const single = {
+    comments: [
+      { ...base, id: 'c-a2', createdAt: '2026-10-19T12:00:00.000Z', updatedAt: '2026-10-19T12:00:00.000Z', body: commentA2 },
+      { ...base, id: 'c-b', createdAt: '2026-10-18T12:00:00.000Z', updatedAt: '2026-10-18T12:00:00.000Z', body: commentB },
+      { ...base, id: 'c-a1', createdAt: '2026-10-17T12:00:00.000Z', updatedAt: '2026-10-17T12:00:00.000Z', body: commentA1 },
+    ],
+    hasNextPage: false,
+  };
+  write(root, 'dump/comments-1.json', single);
+  for (const n of [2, 3]) for (const suffix of ['.json', '.request.json']) fs.unlinkSync(path.join(root, `dump/comments-${n}${suffix}`));
+  assert.equal(verify(s.verify, 'pass').recordId, 'c-a2');
+}));
+
+test('MONO-1126 r1-2: verify fails with no-record when new A failed to save and newer B sits above old A', () => sandbox(root => {
+  const s = setup(root, 'claude-code');
+  const draftB = s.draft.replace('## Что\n', '## Что\nДругая формулировка.\n');
+  const recB = cli(['record', '--draft', write(root, 'draft-b.md', draftB), '--out', path.join(root, 'out-b'),
+    '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl, ...briefInputs(root)]);
+  assert.equal(recB.status, 0, recB.stdout + recB.stderr);
+  const commentB = fs.readFileSync(path.join(root, 'out-b/comment.md'), 'utf8');
+  const base = s.pages[0].comments[0];
+  const single = {
+    comments: [
+      { ...base, id: 'c-b', createdAt: '2026-10-18T12:00:00.000Z', updatedAt: '2026-10-18T12:00:00.000Z', body: commentB },
+      { ...base, id: 'c-a1', createdAt: '2026-10-17T12:00:00.000Z', updatedAt: '2026-10-17T12:00:00.000Z', body: s.comment },
+    ],
+    hasNextPage: false,
+  };
+  write(root, 'dump/comments-1.json', single);
+  for (const n of [2, 3]) for (const suffix of ['.json', '.request.json']) fs.unlinkSync(path.join(root, `dump/comments-${n}${suffix}`));
+  verify(s.verify, 'no-record');
+}));
+
+test('MONO-1126 r1-3: verify compares Markdown link destination of brief URL and rejects spoofed label', () => sandbox(root => {
+  const s = setup(root, 'claude-code');
+  const otherUrl = briefUrl + '-spoofed';
+  for (const valid of [
+    s.comment.replace(`Бриф: ${briefUrl}`, `Бриф: <${briefUrl}>`),
+    s.comment.replace(`Бриф: ${briefUrl}`, `Бриф: [${briefUrl}](${briefUrl})`),
+    s.comment.replace(`Бриф: ${briefUrl}`, `Бриф: [${briefUrl}](<${briefUrl}>)`),
+  ]) {
+    s.pages[0].comments[0].body = valid;
+    write(root, 'dump/comments-1.json', s.pages[0]);
+    verify(s.verify, 'pass');
+  }
+  for (const spoofed of [
+    s.comment.replace(`Бриф: ${briefUrl}`, `Бриф: [${briefUrl}](${otherUrl})`),
+    s.comment.replace(`Бриф: ${briefUrl}`, `Бриф: [${briefUrl}](<${otherUrl}>)`),
+  ]) {
+    s.pages[0].comments[0].body = spoofed;
+    write(root, 'dump/comments-1.json', s.pages[0]);
+    verify(s.verify, 'no-record');
+  }
+}));
+
 test('MONO-931: a returning project accepts archives, nested examples and a multiline final binding', () => sandbox(root => {
   const stored = archive + '\n\n```mono-brief\n{\n\t"project" : "' + projectId + '"\n}\n```\n \n';
   const inputs = briefInputs(root, storedBrief, stored);

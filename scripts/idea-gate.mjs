@@ -995,7 +995,10 @@ export function readCommentDump(root, { elidedBodies = false, entityType = null,
 function briefUrlOf(body) {
   const line = blocks(body, true).filter(block => !block.fenced).map(block => block.text)
     .find(entry => /^Бриф:\s*\S+/.test(entry.trim()));
-  return line?.match(/https:\/\/[^\s<>()\]`]+/u)?.[0] ?? null;
+  if (!line) return null;
+  const value = line.trim().slice('Бриф:'.length).trim();
+  const link = value.match(/^\[[^\]]*\]\((?:<(https:\/\/[^\s<>()`]+)>|(https:\/\/[^\s<>()`]+))\)$|^<(https:\/\/[^\s<>()`]+)>$|^https:\/\/[^\s<>()`]+$/u);
+  return link ? (link[1] ?? link[2] ?? link[3] ?? link[0]) : null;
 }
 
 function verifyDump(options, config) {
@@ -1006,24 +1009,28 @@ function verifyDump(options, config) {
   if (!proj || proj.trashed || !uuid(proj.uuid)) fail('read-failed');
   if (proj.uuid !== projectId) return verdict('other-project', projectId);
   const { project, records, headings } = readDump(options['--dump'], raw, config, { elidedBodies: true });
-  const comments = records.comments;
   const expected = fs.readFileSync(options['--expect'], 'utf8');
   const expectedRecord = approvedRecord({ id: 'expected', createdAt: '', body: expected }, projectId, headings);
   if (!expectedRecord) return verdict('bad-record', projectId);
   const expectedBrief = briefUrlOf(expected);
-  const matches = comments.filter(comment => {
+  const sorted = [...records.comments].sort((a, b) => date(b.createdAt) - date(a.createdAt));
+  let latest = null;
+  for (const comment of sorted) {
+    if (!comment.body.includes('mono-idea:') && !comment.body.includes('mono-idea-snapshot')) continue;
     try {
       const rec = approvedRecord(comment, projectId, headings);
-      return rec && rec.fingerprint === expectedRecord.fingerprint && rec.consent === expectedRecord.consent &&
-        briefUrlOf(comment.body) === expectedBrief;
-    } catch { return false; }
-  });
-  if (!matches.length) return verdict('no-record', projectId);
-  if (matches.length !== 1) fail('read-failed');
+      if (rec) { latest = { comment, rec }; break; }
+    } catch {
+      return verdict('no-record', projectId);
+    }
+  }
+  if (!latest || latest.rec.fingerprint !== expectedRecord.fingerprint ||
+      latest.rec.consent !== expectedRecord.consent || briefUrlOf(latest.comment.body) !== expectedBrief)
+    return verdict('no-record', projectId);
   const references = readReferenceFiles(options['--reference-read']);
-  // Match only the validated machine block (fingerprint, consent, snapshot) and brief URL,
+  // Match only the latest validated machine block (fingerprint, consent, snapshot) and brief URL,
   // ignoring Linear Markdown reformatting of human prose outside fences.
-  return checkIdea({ mode: 'fresh', project, records: { complete: true, comments: matches },
+  return checkIdea({ mode: 'fresh', project, records: { complete: true, comments: [latest.comment] },
     headings, since: config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE, references });
 }
 
