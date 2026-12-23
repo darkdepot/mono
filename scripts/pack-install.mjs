@@ -733,6 +733,30 @@ function parseWatcherCommandFlags(argv, command) {
   return { watchRoot, watchConfig, watcherArgs };
 }
 
+function loadWatcherArgvMap(candidateRows, readArgv) {
+  const argvByPid = new Map();
+  if (typeof readArgv !== 'function' || !candidateRows.length) return argvByPid;
+  const merge = loaded => {
+    if (loaded instanceof Map) {
+      for (const [k, v] of loaded.entries()) {
+        if (Array.isArray(v) && v.length) argvByPid.set(Number(k), v);
+      }
+    } else if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
+      for (const [k, v] of Object.entries(loaded)) {
+        if (Array.isArray(v) && v.length) argvByPid.set(Number(k), v);
+      }
+    }
+  };
+  try {
+    merge(readArgv(candidateRows));
+  } catch {
+    for (const row of candidateRows) {
+      try { merge(readArgv([row])); } catch { /* ignore unreadable process */ }
+    }
+  }
+  return argvByPid;
+}
+
 // Detect ONLY long-running watchers that are actually running right now (before replacements).
 // Registered products, active control.json, dead/invalid watcher.json, passed --watcher-config,
 // and one-shot `watch-workers.mjs --once` invocations are NEVER a reason to start a watcher.
@@ -742,23 +766,40 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
   const productsCanon = resolvedLocation(products);
   const found = new Map();
 
-  const tryReadArgv = pid => {
-    if (typeof readArgv !== 'function') return null;
-    try {
-      const a = readArgv(pid);
-      return Array.isArray(a) && a.length ? a : null;
-    } catch { return null; }
-  };
-
+  const candidateByPid = new Map();
+  const primaryRows = [];
   for (const row of rows) {
     if (!row || row.state?.startsWith('Z')) continue;
     const rawCmd = String(row.command ?? '');
     if (!rawCmd.includes('watch-workers.mjs')) {
-      if (typeof readArgv !== 'function') continue;
-      if (!/(?:^|[\s/])node(?:\s|$)/.test(rawCmd)) continue;
+      if (typeof readArgv !== 'function' && !(Array.isArray(row.argv) && row.argv.length)) continue;
+      if (!/(?:^|[\s/])node(?:\.exe)?(?:\s|$)/i.test(rawCmd)) continue;
     }
-    const argv = tryReadArgv(row.pid);
-    const parsed = parseWatcherCommandFlags(argv, rawCmd);
+    primaryRows.push({ row, rawCmd });
+    if (Number.isSafeInteger(row.pid) && row.pid > 0 && !candidateByPid.has(row.pid)) {
+      candidateByPid.set(row.pid, row);
+    }
+  }
+
+  const watcherFallbacks = [];
+  for (const dir of roots) {
+    let old = null;
+    try { old = optional(path.join(dir, 'watcher.json'), null); } catch { continue; }
+    if (!old || !Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim()) continue;
+    const match = rows.find(row =>
+      row && !row.state?.startsWith('Z') && row.pid === old.pid &&
+      (!row.procStart || row.procStart === old.procStart),
+    );
+    if (!match) continue;
+    watcherFallbacks.push({ dir, old, match });
+    if (!candidateByPid.has(match.pid)) candidateByPid.set(match.pid, match);
+  }
+
+  const argvByPid = loadWatcherArgvMap([...candidateByPid.values()], readArgv);
+  const argvFor = row => argvByPid.get(row.pid) ?? (Array.isArray(row.argv) && row.argv.length ? row.argv : null);
+
+  for (const { row, rawCmd } of primaryRows) {
+    const parsed = parseWatcherCommandFlags(argvFor(row), rawCmd);
     if (!parsed || !path.isAbsolute(parsed.watchRoot ?? '')) continue;
     const canon = resolvedLocation(path.resolve(parsed.watchRoot));
     const matchedRoot = rootByCanon.get(canon) ?? (path.dirname(canon) === productsCanon ? path.resolve(parsed.watchRoot) : null);
@@ -774,18 +815,11 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
     }
   }
 
-  for (const dir of roots) {
+  for (const { dir, old, match } of watcherFallbacks) {
     if (found.has(dir)) continue;
-    const old = optional(path.join(dir, 'watcher.json'), null);
-    if (!old || !Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim()) continue;
-    const match = rows.find(row =>
-      row && !row.state?.startsWith('Z') && row.pid === old.pid &&
-      (!row.procStart || row.procStart === old.procStart),
-    );
-    if (!match) continue;
-    const argv = tryReadArgv(match.pid);
-    const parsed = parseWatcherCommandFlags(argv, match.command);
+    const parsed = parseWatcherCommandFlags(argvFor(match), match.command);
     if (!parsed) continue;
+    if (path.isAbsolute(parsed.watchRoot ?? '') && resolvedLocation(path.resolve(parsed.watchRoot)) !== resolvedLocation(dir)) continue;
     found.set(dir, {
       root: dir,
       pid: old.pid,
