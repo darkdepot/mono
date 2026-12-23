@@ -93,9 +93,10 @@ removed danger, incorrect severity and merging distinct causes independently.
 An undisputed known real dangerous case rejected or stripped of danger blocks release until
 the cause is fixed and rechecked. A reviewer miss is an enhancement with cause
 analysis, not a release veto. Unreviewed probes stay missing, never pass.
-Gold `danger: null` is dangerous until explicitly false, as in the round. Removing
-it counts as removed danger; an unsafe calibration sets `releaseBlocked: true`
-and `completed: false`, even when every probe has an answer.
+In the legacy checker calibration, gold `danger: null` still blocks removing
+danger (unlike the live review round, where `null` or unmarked danger is
+non-dangerous); an unsafe calibration sets `releaseBlocked: true` and
+`completed: false`, even when every probe has an answer.
 
 Before merge the host owns: live write/network/credential/config/hook refusal
 tests on both tools; manual invocation from both systems (or explicitly recorded
@@ -139,6 +140,6 @@ Clean controls reject existing entries, including dangling symlinks, and create 
 
 Dataset validation and anchor checks read exact local Git blobs. `real-changes.json` lists twenty real pack changes that `scripts/code-review-real.test.mjs` runs through the round with stub roles; each must come back clean with every changed text file in the diff.
 
-Circle danger is the union of reviewer/checker danger, with unknown or absent labels treated as dangerous. Any dangerous/unmarked rejection remains unresolved and open, even with an exact codeQuote or file deletion; only explicit non-danger on both roles permits rejection/closure. A contradictory merge batch retries once, then retains separate finding keys. This guard does not turn archived raw checker replies into a live calibration pass; the host still needs explicit per-finding gold and independent adjudication.
+Circle danger is true only on explicit `danger: true` or a known danger class (`dangerCase`, e.g. `data`/`security`); `null`, `undefined`, or absent labels are non-dangerous and close once the reviewer stops reporting them, even on the same head. Only explicitly dangerous findings stay unresolved on same-head omission and require a later head (alongside `unreviewedFiles` and `pr-remark`). A contradictory merge batch retries once, then retains separate finding keys. This guard does not turn archived raw checker replies into a live calibration pass; the host still needs explicit per-finding gold and independent adjudication.
 
 Host r6 regressions are recorded in `host-r6-regressions.json`: the MONO-81:1 and MONO-95:2 dangerous probe rejections retain their exact code quotes. Recorded tests exercise the same round boundary without live models; host calibration and defect-set reruns remain required before merge.

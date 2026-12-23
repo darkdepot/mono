@@ -23,7 +23,7 @@ const text = value => typeof value === 'string' && value.trim().length > 0;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const requireValue = (ok, message) => { if (!ok) throw new Error(message); };
 const reproText = value => text(value) && !/^(?:none|n\/a|na|нет|-+)$/i.test(value.trim());
-const maximumDanger = (...values) => values.includes(true) ? true : values.some(value => value !== false) ? null : false;
+const maximumDanger = (...values) => values.includes(true);
 // Hard limit, no exceptions: ROUND_LIMIT (2) strict rounds + 1 recheck-only pass (RECHECK_ROUND = 3).
 export { ROUND_LIMIT, RECHECK_ROUND };
 export const isOwnerOrCiRemark = finding => finding?.class === 'pr-remark' && ['owner', 'ci'].includes(finding.source);
@@ -33,7 +33,8 @@ const heaviest = (...weights) => weights.filter(weight => WEIGHTS.includes(weigh
 // an unweighted report counting as P1; the checker never lowers it. A serious finding is P0/P1 by that weight.
 const gateWeightOf = finding => heaviest(finding.gateWeight, finding.weight ?? 'P1');
 const serious = finding => ['P0', 'P1'].includes(gateWeightOf(finding));
-const savedDanger = finding => Object.hasOwn(finding, 'dangerMaximum') ? finding.dangerMaximum : finding.danger ?? null;
+const savedDanger = finding => (Object.hasOwn(finding, 'dangerMaximum') ? finding.dangerMaximum : finding.danger) === true
+  || (finding.dangerCase !== 'unknown' && DANGER_CASES.includes(finding.dangerCase));
 // Size bounds: one role answer, and what a failed attempt may keep in the record.
 export const MAX_ANSWER_BYTES = 2 * 1024 * 1024;
 const MAX_KEPT_BYTES = 8188;
@@ -287,9 +288,9 @@ export function prRemarkFindings(remarks = []) {
       trigger: `reported on the pull request (${remark.source})`, evidence: remark.body };
     const key = findingKey(finding);
     requireValue(!keys.has(key), 'repeated PR remark'); keys.add(key);
-    // A P0/P1 label counts as dangerous until the checker removes it; it never closes without a verified fix.
+    // PR remarks stay retained until a later head via class === 'pr-remark'; urgency alone is not proven danger.
     return { ...finding, key, source: remark.source, origin: 'introduced', status: 'confirmed', outcome: 'confirmed', weight: remark.urgent ? 'P1' : 'P2',
-      danger: remark.urgent ? null : false, dangerMaximum: remark.urgent ? null : false, firstSeenHead: remark.head, lastCheckedHead: remark.head, afterFirstRound: false };
+      danger: false, dangerMaximum: false, firstSeenHead: remark.head, lastCheckedHead: remark.head, afterFirstRound: false };
   });
 }
 function validateFinding(finding, { requireWhyNeeded = false } = {}) {
@@ -303,7 +304,7 @@ function validateFinding(finding, { requireWhyNeeded = false } = {}) {
   requireValue(!path.isAbsolute(finding.file) && !finding.file.split('/').includes('..') && Number.isSafeInteger(finding.line) && finding.line > 0, 'invalid finding location');
   // MONO-512: the reviewer's own origin mark (default task) decides only where no checker runs.
   const { origin, ...rest } = finding;
-  return { ...rest, ...(origin ? { reviewerOrigin: origin } : {}), danger: finding.danger ?? null, key: findingKey(finding) };
+  return { ...rest, class: finding.class.trim(), ...(origin ? { reviewerOrigin: origin } : {}), danger: finding.danger === true, key: findingKey(finding) };
 }
 function validateSimplification(item) {
   exact(item, ['file', 'line', 'title', 'suggestion']);
@@ -350,8 +351,8 @@ export function parseChecker(value, findings, { separateContradictoryMerges = fa
     requireValue(expected.has(verdict.id) && !seen.has(verdict.id), 'unknown or repeated checker id'); seen.add(verdict.id);
     requireValue(['confirmed', 'rejected', 'unresolved'].includes(verdict.outcome) && /^P[0-3]$/.test(verdict.weight), 'invalid checker outcome/weight');
     requireValue([true, false, null].includes(verdict.danger) && (verdict.dangerCase === null || DANGER_CASES.includes(verdict.dangerCase)), 'invalid danger');
-    requireValue(verdict.danger === false ? verdict.dangerCase === null && text(verdict.dangerReason)
-      : verdict.dangerCase !== null && text(verdict.dangerReason), 'danger needs a concrete basis; uncertainty is dangerous');
+    requireValue(verdict.danger === true ? verdict.dangerCase !== null && text(verdict.dangerReason)
+      : (verdict.danger === false ? verdict.dangerCase === null : true) && text(verdict.dangerReason), 'danger needs a concrete basis');
     requireValue(['introduced', 'contract', 'pre-existing'].includes(verdict.origin) && text(verdict.mergeKey) && text(verdict.reason), 'checker provenance missing');
     requireValue(['outOfContract', 'riskRaised', 'closed', 'newEvidence'].every(key => typeof verdict[key] === 'boolean'), 'invalid checker flags');
     requireValue(!verdict.closed || verdict.outcome === 'rejected', 'closure requires a rejected current defect');
@@ -1212,11 +1213,14 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       const index = record.findings.findIndex(finding => finding.key === remark.key);
       // A remark raised again reopens its finding; the stronger danger of the two is kept.
       if (index < 0) record.findings.push(remark);
-      else record.findings[index] = { ...record.findings[index], title: remark.title, line: remark.line, trigger: remark.trigger, evidence: remark.evidence,
-        status: 'confirmed', outcome: 'confirmed', lastCheckedHead: remark.head,
-        // An urgent remark counts as P1 whatever the finding weighed before.
-        weight: heaviest(record.findings[index].weight, remark.weight), gateWeight: heaviest(gateWeightOf(record.findings[index]), remark.weight),
-        dangerMaximum: maximumDanger(savedDanger(record.findings[index]), savedDanger(remark)), danger: maximumDanger(savedDanger(record.findings[index]), savedDanger(remark)) !== false };
+      else {
+        const danger = maximumDanger(savedDanger(record.findings[index]), savedDanger(remark));
+        record.findings[index] = { ...record.findings[index], title: remark.title, line: remark.line, trigger: remark.trigger, evidence: remark.evidence,
+          status: 'confirmed', outcome: 'confirmed', lastCheckedHead: remark.head,
+          // An urgent remark counts as P1 whatever the finding weighed before.
+          weight: heaviest(record.findings[index].weight, remark.weight), gateWeight: heaviest(gateWeightOf(record.findings[index]), remark.weight),
+          dangerMaximum: danger, danger };
+      }
     }
     requireValue(setupGit(['rev-parse', 'HEAD']).trim() === head && !setupGit(['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'review requires the clean pinned HEAD');
     requireValue(setupGit(['merge-base', base, head]).trim() === base, 'base must be an ancestor of the reviewed head');
@@ -1474,7 +1478,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
     };
     const open = recheckOnly
       ? record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status))
-      : record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status) || savedDanger(finding) !== false || finding.outOfContract || finding.riskRaised || rejudge.has(finding.key));
+      : record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status) || savedDanger(finding) || finding.outOfContract || finding.riskRaised || rejudge.has(finding.key));
     // Recheck rounds verify only prior blockers, never rechecking non-blocking «В отдельную задачу» items.
     const openBlockers = open.filter(finding => finding.section !== 'separate-issue');
     const openBlockerKeys = new Set(openBlockers.map(finding => finding.key));
@@ -1490,7 +1494,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
     const isSeparateIssueSafe = item =>
       !['data', 'security'].includes(item.class) &&
       item.class !== 'pr-remark' &&
-      item.danger === false &&
+      item.danger !== true &&
       ['P2', 'P3'].includes(item.weight ?? 'P1') &&
       !openBlockerKeys.has(item.key);
     const demoteRecheckNew = item => ({ ...item, section: 'separate-issue', recheckNew: true, danger: false, whyNeeded: item.whyNeeded || item.title });
@@ -1604,14 +1608,14 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
       const evidence = [finding, openPrior, openSaved].map(item => item?.evidence).find(reproText) ?? finding.evidence;
       const allSeparate = isRecheckNew || (present.every(item => item.section === 'separate-issue') &&
-        dangerMaximum === false &&
+        !dangerMaximum &&
         !['data', 'security'].includes(finding.class) &&
         finding.class !== 'pr-remark' &&
         ['P2', 'P3'].includes(gateWeight));
       const whyNeeded = allSeparate ? present.map(item => item.whyNeeded).find(text) : undefined;
       const { section: _dropSection, whyNeeded: _dropWhy, recheckNew: _dropRecheck, ...cleanFinding } = finding;
-      byKey.set(finding.key, { ...cleanFinding, ...(allSeparate ? { section: 'separate-issue', ...(whyNeeded ? { whyNeeded } : {}) } : {}), ...(isRecheckNew ? { recheckNew: true } : {}), evidence, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: isRecheckNew ? false : Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger ?? null,
-        dangerMaximum, danger: dangerMaximum !== false });
+      byKey.set(finding.key, { ...cleanFinding, ...(allSeparate ? { section: 'separate-issue', ...(whyNeeded ? { whyNeeded } : {}) } : {}), ...(isRecheckNew ? { recheckNew: true } : {}), evidence, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: isRecheckNew ? false : (Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger) === true,
+        dangerMaximum, danger: dangerMaximum });
     }
     const findings = [...byKey.values()];
     const evidencePolicy = gitReadPolicy(worktree);
@@ -1644,9 +1648,9 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       const carriedSeparate = finding.section === 'separate-issue' && !reported.has(finding.key) && saved?.section === 'separate-issue';
       const gone = !reported.has(finding.key) && !carriedSeparate;
       const reopen = !gone && serious(finding) && finding.reviewerOrigin !== 'preexisting';
-      const dangerCase = DANGER_CASES.includes(finding.class) ? finding.class : null;
+      const dangerCase = finding.class !== 'unknown' && DANGER_CASES.includes(finding.class) ? finding.class : null;
       return { key: finding.key, outcome: gone ? 'rejected' : 'confirmed', weight: finding.weight ?? 'P1',
-        danger: dangerCase ? true : finding.reviewerDanger ?? null, dangerCase,
+        danger: dangerCase ? true : finding.reviewerDanger === true, dangerCase,
         dangerReason: 'Проверяющий не вызывался: опасность по отметке ревьюера.', mergeKey: finding.key,
         origin: finding.reviewerOrigin === 'preexisting' ? 'pre-existing' : finding.reviewerOrigin === 'task' ? 'introduced' : saved?.origin ?? 'introduced',
         outOfContract: false, riskRaised: false, closed: gone, newEvidence: reopen, codeQuote: '', unchecked: true,
@@ -1661,7 +1665,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       const agreedFix = verdict.outcome === 'rejected' && verdict.closed === true && !!saved && saved.lastCheckedHead !== head &&
         !reported.has(verdict.key) && !unreviewedFiles.has(finding.file);
       const dangerMaximum = finding.recheckNew ? false : maximumDanger(finding.dangerMaximum, verdict.danger);
-      const danger = dangerMaximum !== false;
+      const danger = dangerMaximum;
       const retained = !finding.recheckNew && (danger || unreviewedFiles.has(finding.file) || finding.class === 'pr-remark') && verdict.outcome === 'rejected' && !agreedFix;
       const knownCase = value => value && value !== 'unknown' && DANGER_CASES.includes(value) ? value : null;
       const dangerCase = danger ? knownCase(verdict.dangerCase) ?? knownCase(saved?.dangerCase) ?? knownCase(finding.class) ?? verdict.dangerCase ?? 'unknown' : null;
@@ -1670,11 +1674,11 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
         riskRaised: !finding.recheckNew && (!!saved?.riskRaised || verdict.riskRaised),
         ...(deletionEvidence ? { deletionEvidence } : {}),
         checkerDanger: verdict.danger, dangerMaximum, danger,
-        origin: !verdict.unchecked && saved && savedDanger(saved) !== false ? saved.origin : verdict.origin,
+        origin: !verdict.unchecked && saved && savedDanger(saved) ? saved.origin : verdict.origin,
         gateWeight: heaviest(finding.gateWeight, verdict.weight), needsChecker: !verdict.unchecked,
         dangerCase,
-        dangerReason: danger && verdict.danger === false ? 'Сохранена ранее отмеченная или неясная опасность. ' + verdict.dangerReason : verdict.dangerReason,
-        ...(retained ? { outcome: 'unresolved', closed: false, rejectionUnproven: true, reason: (danger ? 'Отклонение опасной или неразмеченной находки оспаривается; находка остаётся открытой. ' : 'Содержимое файла не проверено; находка остаётся открытой. ') + verdict.reason } : {}) };
+        dangerReason: danger && verdict.danger !== true ? 'Сохранена ранее отмеченная опасность. ' + verdict.dangerReason : verdict.dangerReason,
+        ...(retained ? { outcome: 'unresolved', closed: false, rejectionUnproven: true, reason: (danger ? 'Отклонение опасной находки оспаривается; находка остаётся открытой. ' : 'Содержимое файла не проверено; находка остаётся открытой. ') + verdict.reason } : {}) };
     });
     requireValue(treeIdentity(worktree) === identity, 'HEAD/tree changed during review; result discarded');
     for (const verdict of checked) {
@@ -1686,7 +1690,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
         afterFirstRound = [...changed.matchAll(/^@@ .*\+(\d+)(?:,(\d+))? @@/gm)].some(match => finding.line >= Number(match[1]) && finding.line < Number(match[1]) + Number(match[2] ?? 1));
       }
       merged.set(verdict.key, { ...finding, ...verdict, unchecked: verdict.unchecked === true, status: verdict.closed ? 'closed' : verdict.outcome,
-        danger: verdict.danger !== false, afterFirstRound, firstSeenHead: old?.firstSeenHead ?? head, lastCheckedHead: head });
+        danger: verdict.danger === true, afterFirstRound, firstSeenHead: old?.firstSeenHead ?? head, lastCheckedHead: head });
     }
     const current = [...merged.values()].map(finding => ownScope(finding) && finding.outOfContract ? { ...finding, outOfContract: false } : finding);
     const active = current.filter(finding => !['closed', 'rejected'].includes(finding.status));

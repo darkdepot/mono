@@ -2712,19 +2712,12 @@ boundary for the host and manual command. Input includes the task contract and
 optional `stageRecord`; output has schemaVersion, base, contractDigest, rounds,
 findings, failures, the current round and the code-computed outcome. Callers own
 persistence. Technical failure returns no round and is retried once.
-Changed-file coverage gets one focused pass. Risky/1000-line first rounds add an
-ordinary second pass, combined by stable class/file/code-anchor key. The reviewer
+Changed-file coverage gets one focused pass. Each review round runs a single
+reviewer pass combined by stable class/file/code-anchor key. The reviewer
 weighs each finding P0-P3 and marks its origin (task or preexisting; without a checker a
-preexisting one is a successor, never blocking); rare/exotic edge cases and non-blocking "later" items in `separateIssues` («В отдельную задачу», with `whyNeeded`, `danger: false`, P2/P3) and `simplifications` («Можно проще») never block, round 2 sends only prior blockers in `openFindings` while preserving carried `separateIssues` as `must-file` successors, and round 3 (`recheck-only`, hard cap) cannot open new blockers (any new finding is demoted to a non-blocking `separate-issue` successor for the single Triage issue, and round 4+ is refused with 0 LLM calls); the checker runs for P0/P1 (unweighted counts as P1)
-of a risky task and urgent managed on-demand bot remarks on either path, and sees each such open finding (over 16, split into batches), original base content, current files and prior decisions;
-only its evidence closes or reopens a checked key. Checker wire IDs are F1..Fn; code maps
-them back to stable keys. Each failed answer is kept in the record, capped at 8 KiB. The checker assigns P0-P3, R7 danger/case,
-origin relative to task base, merge key and scope/risk flags. Code adds whether
+preexisting one is a successor, never blocking); rare/exotic edge cases and non-blocking "later" items in `separateIssues` («В отдельную задачу», with `whyNeeded`, non-dangerous `danger !== true`, P2/P3) and `simplifications` («Можно проще») never block, round 2 sends only prior blockers in `openFindings` while preserving carried `separateIssues` as `must-file` successors, and round 3 (`recheck-only`, hard cap) cannot open new blockers (any new finding is demoted to a non-blocking `separate-issue` successor for the single Triage issue, and round 4+ is refused with 0 LLM calls). Each failed answer is kept in the record, capped at 8 KiB. Code adds whether
 the location changed after round one (±2 context lines), costs and failures.
-Danger retains the maximum over all observations of a stable key (true > unknown > false), before any reopening shortcut; unknown/unmarked danger stays dangerous. The record keeps this tri-state maximum alongside its fail-safe boolean danger. A fresh unresolved verdict is retained even without newEvidence; an old safe rejection cannot discard a later dangerous or unknown verdict. A previously dangerous key retains its danger and original origin even after closure and reopening. A rejected finding stays unresolved and open if either role marks danger true or leaves it unknown, regardless of an exact codeQuote or Git-verified deletion. Only both-explicit-false findings can close through rejection. Contradictory merge verdicts get one batch retry, then keep separate keys. Visible damage, recognizable placeholders or downstream fail-closed
-checks do not excuse false gate refusals, altered evidence or missing readiness.
-Unknown danger stays dangerous. Pre-existing non-dangerous defects are reported;
-confirmed ones stay report-only on the last round; open unresolved findings block.
+Only explicit `danger: true` or a known danger class (`dangerCase`, e.g. `data`/`security`) makes a finding dangerous; `null`, `undefined`, or absent danger is non-dangerous. Once marked explicitly `true`, a key retains `dangerMaximum: true` across rounds and closes only on a later head (including an empty commit carrying a reasoned refusal) once the reviewer stops reporting it. A non-dangerous or unmarked finding closes as soon as the reviewer stops reporting it, even on the same head (`unreviewedFiles` and `pr-remark` retention remain unchanged). Legacy checker code (`parseChecker`, `checker.md`, calibration) stays intact for recorded probes: contradictory merge verdicts get one batch retry, then keep separate keys, and visible damage, recognizable placeholders or downstream fail-closed checks do not excuse false gate refusals, altered evidence or missing readiness. Pre-existing non-dangerous defects are reported; confirmed ones stay report-only on the last round; open unresolved findings block.
 Scope/risk flags are structural: each stable key retains their logical OR over all rounds, computed before reopening shortcuts. Rejection, closure and new checker evidence cannot clear them.
 
 Roles see the diff, task contract, project rules and pinned files as they are,
@@ -2756,10 +2749,10 @@ Role stdout/stderr accumulate bounded raw Buffers (16 MiB/1 MiB) and decode once
 
 Outcome vocabulary is `clean`, `clean-with-successors`, `not-converged`,
 `not-reviewed`. The round itself reports successorKeys as `not-converged`; the
-collection gate decides which leftovers pass as successor candidates. A checked
-dangerous finding closes only by an agreed fix on a later head: the checker
-verifies it gone and the reviewer no longer reports it. No model selects a
-stage outcome.
+collection gate decides which leftovers pass as successor candidates. An
+explicitly dangerous finding closes only on a later head once the reviewer no
+longer reports it; a non-dangerous or unmarked finding closes once the reviewer
+stops reporting it, even on the same head. No model selects a stage outcome.
 
 Roles [code-review](references/model-policy.md#roles) and
 [code-review-checker](references/model-policy.md#roles) resolve separately with
@@ -3175,7 +3168,7 @@ It also runs the recorded code-review round and evaluation fixtures:
 These prove parsing, coverage, launch boundaries and result calculation; host
 isolation and live model quality remain host checks, as described in the
 [review dataset](evals/code-review/README.md).
-Checker calibration treats unclear gold danger as dangerous; removing it blocks release and leaves calibration incomplete.
+Legacy checker calibration (`scoreCheckerProbes`) still treats unclear gold danger as dangerous until explicitly removed; in the live review round, `null` or unmarked danger is non-dangerous.
 
 Design approval regressions cover legacy `paper=`, new `canvas`/`tool`, mixed or
 incomplete fields and a damaged latest record through the shared reader and the

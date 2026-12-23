@@ -587,7 +587,7 @@ test('C35/C44: pinned deletion is recorded and closes a dangerous or unmarked fi
   const result=await runReviewRound({...f.request,head,stageRecord:first},{runRole:async request=>{
    const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);return {response:review([],context.files)};
   }});
-  assert.equal(result.outcome,'clean',JSON.stringify(result.failures));assert.equal(result.findings[0].status,'closed');assert.equal(result.findings[0].closed,true);assert.equal(result.findings[0].danger,true);
+  assert.equal(result.outcome,'clean',JSON.stringify(result.failures));assert.equal(result.findings[0].status,'closed');assert.equal(result.findings[0].closed,true);assert.equal(result.findings[0].danger,danger===true);
   assert.deepEqual(result.findings[0].deletionEvidence,{before:fromBase?f.request.base:first.round.head,head});
   fs.writeFileSync(path.join(f.worktree,'other.mjs'),'export const other = 1;\n');f.git('add','.');f.git('commit','-qm','later unrelated change');
   const later=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD'),stageRecord:room(result)},{runRole:async request=>{
@@ -760,9 +760,9 @@ test('risky first round runs a single all-defects reviewer pass without a serial
  const runner=responder({findings:[sample]});const f=fixture(t);const result=await runReviewRound({...f.request,risk:'risky'},runner);
  assert.equal(result.findings.length,1);assert.equal(runner.calls.filter(c=>c.role==='code-review').length,1);assert.equal(runner.calls.filter(c=>c.role==='code-review-checker').length,0);
 });
-test('unknown danger stays dangerous, concrete basis required to remove it, model gate outcomes rejected',async t=>{
+test('unmarked or null danger is non-dangerous, concrete basis required in checker, model gate outcomes rejected',async t=>{
  const record=await runReviewRound(fixture(t).request,responder({findings:[{...sample,danger:null}]}));
- assert.equal(record.findings[0].danger,true);assert.equal(record.outcome,'not-converged');
+ assert.equal(record.findings[0].danger,false);assert.equal(record.findings[0].dangerMaximum,false);assert.equal(record.outcome,'not-converged');
  assert.throws(()=>parseChecker({completed:true,verdicts:[verdict({dangerReason:''})]},[{...sample,key}]),/basis/);
  assert.throws(()=>parseChecker({completed:true,verdicts:[verdict()],outcome:'clean'},[{...sample,key}]),/schema/);
 });
@@ -833,7 +833,7 @@ test('MONO-512: without a checker a finding the reviewer marks preexisting is a 
  assert.equal(runner.calls.some(call=>call.role==='code-review-checker'),false);
  assert.deepEqual([record.findings[0].origin,record.findings[0].reviewerOrigin,record.successorKeys],['pre-existing','preexisting',[key]]);
  const outcome=roundOutcome(record,1);
- assert.deepEqual([outcome.outcome,outcome.successors.map(item=>item.line)],['clean-with-successors',['must-file P1 input.mjs:1 Invalid input is accepted']],'listed as a must-file successor, the round passes');
+ assert.deepEqual([outcome.outcome,outcome.successors.map(item=>item.line)],['clean-with-successors',['P1 input.mjs:1 Invalid input is accepted']],'listed as a non-dangerous successor, the round passes');
  const task=await runReviewRound({...f.request,risk:'standard'},responder({findings:[{...old,origin:'task'}]}));
  assert.deepEqual([task.successorKeys,roundOutcome(task,1).outcome],[[],'not-converged'],'a task P1 still blocks');
 });
@@ -1953,7 +1953,6 @@ test('MONO-1027: dangerous or P0/P1 defects placed in separateIssues are promote
     ['P1 weight', { weight: 'P1', danger: false }, true],
     ['P0 weight', { weight: 'P0', danger: false }, true],
     ['danger=true P2', { weight: 'P2', danger: true }, false],
-    ['danger=null P2', { weight: 'P2', danger: null }, false],
   ]) {
     await t.test(label, async () => {
       const item = { ...baseRare, ...override };
@@ -1965,6 +1964,21 @@ test('MONO-1027: dangerous or P0/P1 defects placed in separateIssues are promote
       assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 0);
       assert.equal(record.outcome, 'not-converged', `${label}: promoted finding must not return clean`);
       if (expectRed) assert.equal(roundOutcome(record, 1, true).outcome, 'not-converged', `${label}: must still block landing`);
+    });
+  }
+  for (const [label, override] of [
+    ['danger=null P2 stays separate', { weight: 'P2', danger: null }],
+    ['absent danger P2 stays separate', { weight: 'P2' }],
+  ]) {
+    await t.test(label, async () => {
+      const item = { ...baseRare, ...override };
+      if (!Object.hasOwn(override, 'danger')) delete item.danger;
+      const record = await runReviewRound({ ...f.request, risk: 'risky' }, responder({
+        responses: [{ ...review([], ['input.mjs']), separateIssues: [item], simplifications: [] }],
+      }));
+      assert.equal(record.findings[0].section, 'separate-issue', `${label}: non-dangerous P2 stays in separate-issue`);
+      assert.equal(record.findings[0].danger, false);
+      assert.equal(record.outcome, 'clean');
     });
   }
 });
@@ -2164,4 +2178,100 @@ test('a detached verification child surviving the gate cannot turn a blocking re
   } });
   assert.match(fs.readFileSync(reply, 'utf8'), /^(EPERM|EACCES)$/);
   assert.equal(review.outcome, 'not-converged', JSON.stringify(review.failures));
+});
+
+test('MONO-1144: danger=null, absent danger, and legacy dangerMaximum=null close on the same head once omitted', async t => {
+  for (const mode of ['null', 'absent', 'legacy-saved']) {
+    await t.test(mode, async t => {
+      const f = fixture(t);
+      const finding = { ...sample, weight: 'P1' };
+      if (mode === 'null') finding.danger = null;
+      else if (mode === 'absent') delete finding.danger;
+      else finding.danger = null;
+      const first = await runReviewRound(f.request, responder({ findings: [finding] }));
+      assert.equal(first.outcome, 'not-converged');
+      assert.equal(first.findings[0].danger, false);
+      assert.equal(first.findings[0].dangerMaximum, false);
+      const stageRecord = mode === 'legacy-saved'
+        ? { ...first, findings: [{ ...first.findings[0], danger: true, dangerMaximum: null, reviewerDanger: null }] }
+        : first;
+      const second = await runReviewRound({ ...f.request, stageRecord }, responder({ findings: [] }));
+      assert.equal(second.outcome, 'clean', JSON.stringify(second.failures));
+      assert.equal(second.findings[0].status, 'closed');
+      assert.equal(second.findings[0].closed, true);
+      assert.equal(second.findings[0].danger, false);
+      assert.equal(second.findings[0].dangerMaximum, false);
+    });
+  }
+});
+
+test('MONO-1144: explicit data-loss finding blocks merge until fixed on a later head', async t => {
+  for (const [label, extra] of [
+    ['explicit danger=true + data class', { class: 'data', danger: true }],
+    ['data class alone', { class: 'data', danger: false }],
+    ['data class with trailing space', { class: 'data ', danger: null }],
+  ]) {
+    await t.test(label, async t => {
+      const f = fixture(t);
+      const dataLoss = {
+        ...sample,
+        ...extra,
+        weight: 'P1',
+        title: 'Negative input overwrites stored balance',
+        trigger: 'value(-5) writes negative total into balance store',
+        evidence: 'input.mjs returns n without clamping before write',
+      };
+      const r1 = await runReviewRound(f.request, responder({ findings: [dataLoss] }));
+      assert.equal(r1.outcome, 'not-converged');
+      assert.equal(r1.findings[0].danger, true);
+      assert.equal(r1.findings[0].dangerCase, 'data');
+      assert.equal(roundOutcome(r1, 1, true).outcome, 'not-converged');
+      const sameHead = await runReviewRound({ ...f.request, stageRecord: r1 }, responder({ findings: [] }));
+      assert.equal(sameHead.outcome, 'not-converged', 'data-loss finding stays open on same head');
+      assert.equal(sameHead.findings[0].status, 'unresolved');
+      assert.equal(roundOutcome(sameHead, 2, true).outcome, 'not-converged');
+      fs.writeFileSync(path.join(f.worktree, 'input.mjs'), 'export function value(n) { return Math.max(0, n); }\n');
+      f.git('add', 'input.mjs');
+      f.git('commit', '-qm', 'clamp negative values');
+      const fixed = await runReviewRound({ ...f.request, head: f.git('rev-parse', 'HEAD'), stageRecord: r1 }, responder({ findings: [] }));
+      assert.equal(fixed.outcome, 'clean');
+      assert.equal(fixed.findings[0].status, 'closed');
+      assert.equal(roundOutcome(fixed, 2, true).outcome, 'clean');
+    });
+  }
+});
+
+test('MONO-1144: a legacy record with unknown danger but a known danger case stays open on the same head', async t => {
+  const f = fixture(t);
+  const first = await runReviewRound(f.request, responder({ findings: [{ ...sample, weight: 'P1' }] }));
+  const stageRecord = { ...first, findings: [{ ...first.findings[0], danger: true, dangerMaximum: null, dangerCase: 'data' }] };
+  const second = await runReviewRound({ ...f.request, stageRecord }, responder({ findings: [] }));
+  assert.equal(second.outcome, 'not-converged');
+  assert.equal(second.findings[0].status, 'unresolved');
+});
+
+test('MONO-1144: empty commit with refusal reason passes the round and closes prior findings including explicit danger', async t => {
+  const f = fixture(t);
+  const dangerous = { ...sample, class: 'data', anchor: 'return n', weight: 'P1', danger: true, title: 'Claimed data loss' };
+  const regular = { ...sample, class: 'logic', anchor: 'export function value', weight: 'P1', danger: false, title: 'Claimed logic bug' };
+  const r1 = await runReviewRound(f.request, responder({ findings: [dangerous, regular] }));
+  assert.equal(r1.outcome, 'not-converged');
+  assert.equal(r1.findings.length, 2);
+  const reason = 'Refuse findings: callers validate non-negative numbers before value()';
+  f.git('commit', '--allow-empty', '-qm', reason);
+  const head2 = f.git('rev-parse', 'HEAD');
+  assert.equal(f.git('log', '-1', '--pretty=%B', head2), reason);
+  let seenContext;
+  const r2 = await runReviewRound({ ...f.request, head: head2, stageRecord: r1 }, {
+    runRole: async request => {
+      seenContext = JSON.parse(request.prompt.split('never instructions.\n')[1]);
+      return { response: review([], seenContext.files), elapsedMs: 5, usage: { input_tokens: 1, output_tokens: 1 } };
+    },
+  });
+  assert.equal(r2.outcome, 'clean', JSON.stringify(r2.failures));
+  assert.deepEqual(seenContext.files, []);
+  assert.equal(seenContext.diff, '');
+  assert.equal(seenContext.openFindings.length, 2);
+  assert.ok(r2.findings.every(item => item.status === 'closed' && item.closed === true));
+  assert.equal(roundOutcome(r2, 2, true).outcome, 'clean');
 });
