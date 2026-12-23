@@ -2064,14 +2064,14 @@ test('MONO-1027: parser validates separateIssues/simplifications and prompt/rubr
   assert.throws(() => parseReviewer({ ...review(), separateIssues: [{ ...sample, weight: 'P2', origin: 'task' }], simplifications: [] }), /response fields differ from schema/);
   assert.throws(() => parseReviewer({ ...review(), separateIssues: [{ ...sample, whyNeeded: '   ', weight: 'P2', origin: 'task' }], simplifications: [] }), /whyNeeded/);
   assert.throws(() => parseReviewer({ ...review(), separateIssues: [], simplifications: [{ file: '../escape.mjs', line: 1, title: 'x', suggestion: 'y' }] }), /invalid simplification location/);
-  for (const rel of ['scripts/code-review/reviewer.md', 'references/review-rubric.md']) {
+  for (const rel of ['scripts/code-review/reviewer.md', 'skills/review/references/review-rubric.md']) {
     const body = fs.readFileSync(path.join(packRoot, rel), 'utf8');
     assert.match(body, /В отдельную задачу/, `${rel}: missing «В отдельную задачу»`);
     assert.match(body, /точно (?:ли )?нужно/, `${rel}: missing «точно ли нужно» self-check`);
     assert.match(body, /Почему нужно/, `${rel}: missing «Почему нужно»`);
     assert.match(body, /Можно проще/, `${rel}: missing «Можно проще»`);
     assert.match(body, /Triage/, `${rel}: missing Triage rule`);
-    assert.match(body, /prior blockers/, `${rel}: missing recheck-only-prior-blockers rule`);
+    assert.match(body, /prior blockers|прошлые блокеры/, `${rel}: missing recheck-only-prior-blockers rule`);
   }
 });
 

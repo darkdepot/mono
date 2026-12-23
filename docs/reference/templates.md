@@ -2,7 +2,7 @@
 title: Шаблоны
 section: Справка
 order: 19
-summary: В папке templates/ собраны <!-- count:templates -->15<!-- /count --> файлов, включая служебные скрипты и <!-- count:template-docs -->14<!-- /count --> текстовых шаблонов для документов, заданий и отчётов.
+summary: В папке templates/ собраны <!-- count:templates -->11<!-- /count --> файлов, включая служебные скрипты и <!-- count:template-docs -->10<!-- /count --> текстовых шаблонов для документов, заданий и отчётов.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -20,14 +20,12 @@ sources:
 
 ## Проверки и выпуск
 
+Шаблоны отчётов `review` и `ship` лежат внутри `skills/review/templates/` и `skills/ship/templates/`.
+
 | Файл | Назначение |
 | --- | --- |
-| [`review-output.md`](../../templates/review-output.md) | Замечания по качеству и рискам |
-| [`check-output.md`](../../templates/check-output.md) | Вывод о готовности к следующему шагу |
 | [`qa-output.md`](../../templates/qa-output.md) | Ожидания, результаты и доказательства |
 | [`pr-body.md`](../../templates/pr-body.md) | Описание изменений в PR |
-| [`ship-status-ux.md`](../../templates/ship-status-ux.md) | Как сообщать о ходе проверок PR |
-| [`ship-output.md`](../../templates/ship-output.md) | Итог работы с PR перед выкладкой |
 
 ## Агенты и отчёты
 
