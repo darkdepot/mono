@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
+import { atomicJson, canonical, readJson, samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
 import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount, verificationTemp } from "./decision-storage.mjs";
 
 // /usr/bin/git's Xcode wrapper uses this cache even when a test changes HOME and TMPDIR.
@@ -351,4 +352,399 @@ export function probeHostVerificationSandbox({ command, args }, { cwd, env }) {
   if (!probe.error && probe.status === 0) return;
   const detail = probe.error?.message ?? (probe.stderr.trim() || `exit ${probe.status ?? probe.signal}`);
   throw new Error(`${path.basename(command)} could not apply the verification sandbox: ${detail}`, { cause: probe.error });
+}
+
+let cachedBootId;
+export function resetSandboxBootIdCache() {
+  cachedBootId = undefined;
+}
+
+export function sandboxBootId(platform = process.platform) {
+  const useCache = platform === process.platform;
+  if (useCache && cachedBootId !== undefined) return cachedBootId;
+  let value = null;
+  try {
+    if (platform === "darwin") {
+      const raw = execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+      const match = /sec\s*=\s*(\d+)/.exec(raw);
+      if (match) value = `darwin:${match[1]}`;
+    } else if (platform === "linux") {
+      const id = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      if (id) value = `linux:${id}`;
+    }
+  } catch {
+    value = null;
+  }
+  if (useCache) cachedBootId = value;
+  return value;
+}
+
+export function sandboxProbeCacheFile(env = process.env) {
+  if (env?.MONO_SANDBOX_PROBE_CACHE) return env.MONO_SANDBOX_PROBE_CACHE;
+  const stateRoot = env?.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), ".mono-agent-workflow");
+  return path.join(stateRoot, "sandbox-probe.json");
+}
+
+function bootProbeKey({ bootId, profileKind, fingerprint }) {
+  return crypto.createHash("sha256").update(canonical({
+    bootId,
+    platform: process.platform,
+    uid: process.getuid?.() ?? null,
+    profileKind,
+    fingerprint,
+  })).digest("hex");
+}
+
+export function isBootProbeCached(profileKind, fingerprint, { env = process.env, cacheFile = sandboxProbeCacheFile(env), bootId = sandboxBootId() } = {}) {
+  if (!bootId || !cacheFile) return false;
+  try {
+    const doc = readJson(cacheFile);
+    if (doc?.version !== 1 || doc.bootId !== bootId || !doc.entries || typeof doc.entries !== "object") return false;
+    const key = bootProbeKey({ bootId, profileKind, fingerprint });
+    return doc.entries[key]?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+export function recordBootProbeSuccess(profileKind, fingerprint, { env = process.env, cacheFile = sandboxProbeCacheFile(env), bootId = sandboxBootId() } = {}) {
+  if (!bootId || !cacheFile) return;
+  try {
+    let prev = null;
+    try { prev = readJson(cacheFile); } catch {}
+    const entries = prev?.version === 1 && prev.bootId === bootId && prev.entries && typeof prev.entries === "object"
+      ? { ...prev.entries }
+      : {};
+    const key = bootProbeKey({ bootId, profileKind, fingerprint });
+    entries[key] = { ok: true, profileKind, probedAt: new Date().toISOString() };
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true, mode: 0o700 });
+    atomicJson(cacheFile, { version: 1, bootId, entries });
+  } catch {
+    // Best-effort cache write; read-only environments still run cleanly.
+  }
+}
+
+function sandboxProfileTemplate(sandbox, { checkout, tempRoot } = {}) {
+  const pairs = [];
+  for (const [label, dir] of [["<checkout>", checkout], ["<tempRoot>", tempRoot]]) {
+    if (!dir) continue;
+    let resolved = dir;
+    try { resolved = fs.realpathSync(dir); } catch {}
+    pairs.push([JSON.stringify(resolved), JSON.stringify(label)]);
+    pairs.push([resolved, label]);
+  }
+  pairs.sort((a, b) => b[0].length - a[0].length);
+  const normalize = value => {
+    let out = String(value);
+    for (const [target, label] of pairs) out = out.replaceAll(target, label);
+    return out;
+  };
+  return { command: sandbox.command, args: sandbox.args.map(normalize) };
+}
+
+export function probeHostVerificationSandboxOnce(sandbox, {
+  cwd,
+  env = process.env,
+  checkout,
+  tempRoot,
+  profileKind = "default",
+  cacheFile = sandboxProbeCacheFile(process.env),
+  bootId = sandboxBootId(),
+  forceProbe = false,
+} = {}) {
+  const fingerprint = sandboxProfileTemplate(sandbox, { checkout, tempRoot });
+  if (!forceProbe && isBootProbeCached(profileKind, fingerprint, { cacheFile, bootId })) {
+    return { probed: false, cached: true, bootId };
+  }
+  probeHostVerificationSandbox(sandbox, { cwd, env });
+  recordBootProbeSuccess(profileKind, fingerprint, { cacheFile, bootId });
+  return { probed: true, cached: false, bootId };
+}
+
+const WARM_ID_FILE = ".mono-warm-id";
+export function warmVerificationRoot(evidenceRoot) {
+  return path.join(fs.realpathSync(evidenceRoot), "verification", "warm");
+}
+
+function warmRepoKey(objectsDir) {
+  return crypto.createHash("sha256").update(fs.realpathSync(objectsDir)).digest("hex").slice(0, 16);
+}
+
+function makeWritableRecursive(target) {
+  try {
+    const stat = fs.lstatSync(target);
+    if (stat.isSymbolicLink()) return;
+    if (stat.isDirectory()) {
+      try { fs.chmodSync(target, 0o700); } catch {}
+      for (const name of fs.readdirSync(target)) makeWritableRecursive(path.join(target, name));
+    } else {
+      try { fs.chmodSync(target, 0o600); } catch {}
+    }
+  } catch {}
+}
+
+function removeEntrySafe(target) {
+  try { fs.rmSync(target, { recursive: true, force: true }); }
+  catch (error) {
+    if (!["EACCES", "EPERM"].includes(error?.code)) throw error;
+    makeWritableRecursive(target);
+    fs.rmSync(target, { recursive: true, force: true });
+  }
+}
+
+function emptyDirectorySafe(directory) {
+  for (const name of fs.readdirSync(directory)) {
+    removeEntrySafe(path.join(directory, name));
+  }
+}
+
+export function acquireWarmVerificationSlot(evidenceRoot, objectsDir, mode, { collectionId, marker, pinsFile } = {}) {
+  fs.mkdirSync(path.join(evidenceRoot, "verification"), { recursive: true, mode: 0o700 });
+  const poolDir = path.join(warmVerificationRoot(evidenceRoot), `${mode}-${warmRepoKey(objectsDir)}`);
+  fs.mkdirSync(poolDir, { recursive: true, mode: 0o700 });
+  for (let slotIndex = 1; ; slotIndex += 1) {
+    const slotDir = path.join(poolDir, `slot-${slotIndex}`);
+    fs.mkdirSync(slotDir, { recursive: true, mode: 0o700 });
+    const lockPath = path.join(slotDir, "slot.lock");
+    const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_RDWR, 0o600);
+    if (!tryDescriptorLock(fd, { exclusive: true, label: "warm verification slot" })) {
+      fs.closeSync(fd);
+      continue;
+    }
+    const inUseFile = path.join(slotDir, "in-use.json");
+    let quarantined = false;
+    if (fs.existsSync(inUseFile)) {
+      try {
+        const prior = readJson(inUseFile);
+        if (prior?.marker && fs.existsSync(prior.marker)) quarantined = true;
+      } catch {
+        quarantined = true;
+      }
+    }
+    if (quarantined) {
+      fs.closeSync(fd);
+      continue;
+    }
+    atomicJson(inUseFile, { collectionId, marker, pinsFile, slotIndex, acquiredAt: new Date().toISOString() });
+    let released = false;
+    return {
+      slotDir,
+      slotIndex,
+      inUseFile,
+      release(keepInUse = false) {
+        if (released) return;
+        released = true;
+        if (!keepInUse) {
+          try { fs.rmSync(inUseFile, { force: true }); } catch {}
+        }
+        try { fs.closeSync(fd); } catch {}
+      },
+    };
+  }
+}
+
+export function releaseWarmCheckoutClaim(evidenceRoot, collectionId) {
+  if (!evidenceRoot || !collectionId) return;
+  let warmDir;
+  try { warmDir = warmVerificationRoot(evidenceRoot); } catch { return; }
+  if (!fs.existsSync(warmDir)) return;
+  for (const pool of fs.readdirSync(warmDir)) {
+    const poolDir = path.join(warmDir, pool);
+    if (!fs.lstatSync(poolDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const slot of fs.readdirSync(poolDir)) {
+      const inUseFile = path.join(poolDir, slot, "in-use.json");
+      if (!fs.existsSync(inUseFile)) continue;
+      try {
+        if (readJson(inUseFile)?.collectionId === collectionId) fs.rmSync(inUseFile, { force: true });
+      } catch {}
+    }
+  }
+}
+
+export function cleanWarmTempDir(mount) {
+  const tempRoot = path.join(mount, "t");
+  const stat = fs.lstatSync(tempRoot, { throwIfNoEntry: false });
+  if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+  fs.mkdirSync(tempRoot, { recursive: true, mode: 0o700 });
+  emptyDirectorySafe(tempRoot);
+  fs.mkdirSync(path.join(tempRoot, ".ti"), { mode: 0o700 });
+  const tiLink = path.join(mount, ".TemporaryItems");
+  let linkTarget = null;
+  try {
+    if (fs.lstatSync(tiLink).isSymbolicLink()) linkTarget = fs.readlinkSync(tiLink);
+  } catch {}
+  if (linkTarget !== "t/.ti") {
+    fs.rmSync(tiLink, { recursive: true, force: true });
+    fs.symlinkSync("t/.ti", tiLink);
+  }
+  return tempRoot;
+}
+
+export function ensureWarmVerificationVolume(slotDir, grants, { minFreeBytes = MIN_VOLUME_FREE_BYTES } = {}) {
+  const base = path.join(slotDir, "volume");
+  const image = base + ".sparseimage";
+  const record = base + ".mount";
+  const idFile = base + ".id";
+  const blocked = ["/private/tmp", ...grants];
+
+  const isValidWarmMount = (mount, expectedId) => {
+    if (!expectedId || !privateMount(mount) || !fs.existsSync(mount)) return false;
+    if (fs.realpathSync(mount) !== mount) return false;
+    if (fs.statSync(mount).dev === fs.statSync(path.dirname(mount)).dev) return false;
+    if (fs.statSync(mount).dev === fs.statSync(darwinUserTemp()).dev) return false;
+    const marker = path.join(mount, WARM_ID_FILE);
+    const markerStat = fs.lstatSync(marker, { throwIfNoEntry: false });
+    if (!markerStat?.isFile() || markerStat.isSymbolicLink()) return false;
+    if (fs.readFileSync(marker, "utf8").trim() !== expectedId) return false;
+    const checkoutDir = path.join(mount, "checkout");
+    const checkoutStat = fs.lstatSync(checkoutDir, { throwIfNoEntry: false });
+    return Boolean(checkoutStat?.isDirectory() && !checkoutStat.isSymbolicLink());
+  };
+
+  // 1. Warm fast path: volume is already mounted and owned by this slot (0 hdiutil calls).
+  if (fs.existsSync(record) && fs.existsSync(idFile)) {
+    const mount = fs.readFileSync(record, "utf8").trim();
+    const expectedId = fs.readFileSync(idFile, "utf8").trim();
+    if (privateMount(mount)) {
+      protectedLocation(mount, "private host verification volume", blocked);
+      if (isValidWarmMount(mount, expectedId)) {
+        const tempRoot = cleanWarmTempDir(mount);
+        return { checkout: path.join(mount, "checkout"), tempRoot, mount, reused: true, attached: false };
+      }
+    }
+  }
+
+  // 2. Warm reattach path (e.g. after reboot): reuse existing sparseimage without hdiutil create.
+  if (fs.existsSync(image) && fs.existsSync(idFile)) {
+    const expectedId = fs.readFileSync(idFile, "utf8").trim();
+    let mount = fs.existsSync(record) ? fs.readFileSync(record, "utf8").trim() : "";
+    let reattached = false;
+    try {
+      if (mount && privateMount(mount)) {
+        protectedLocation(mount, "private host verification volume", blocked);
+        if (!fs.existsSync(mount)) fs.mkdirSync(mount, { mode: 0o700 });
+        if (fs.realpathSync(mount) !== mount) mount = "";
+      } else {
+        mount = "";
+      }
+      if (!mount) {
+        mount = createVerificationMount(grants);
+        fs.writeFileSync(record, mount, { mode: 0o600 });
+      }
+      inDiskQueue(() => {
+        if (attachedImage(image).length) detachImage(image, mount);
+        disk("attach", "-nobrowse", "-noautoopen", "-mountpoint", mount, image);
+      });
+      if (isValidWarmMount(mount, expectedId)) {
+        if (fs.statSync(mount).uid === process.getuid()) fs.chmodSync(mount, 0o700);
+        const tempRoot = cleanWarmTempDir(mount);
+        reattached = true;
+        return { checkout: path.join(mount, "checkout"), tempRoot, mount, reused: true, attached: true };
+      }
+    } catch (error) {
+      if (/overlapping grants|without symlinks|DARWIN_USER_TEMP_DIR/.test(error?.message ?? "")) throw error;
+    }
+    if (!reattached) {
+      // Self-heal a corrupted or unattachable image before falling through to cold create.
+      try { if (fs.existsSync(record)) releaseVerificationVolume(base); } catch {}
+      fs.rmSync(image, { force: true });
+      fs.rmSync(idFile, { force: true });
+    }
+  }
+
+  // 3. Cold create path (first run on this slot): create and mount once, then keep warm.
+  if (fs.existsSync(record)) releaseVerificationVolume(base);
+  fs.rmSync(image, { force: true });
+  fs.rmSync(idFile, { force: true });
+  const mount = createVerificationMount(grants);
+  const { checkout, tempRoot } = mountVerificationVolume(base, mount, { minFreeBytes });
+  const warmId = crypto.randomBytes(16).toString("hex");
+  fs.writeFileSync(idFile, warmId, { mode: 0o600 });
+  fs.writeFileSync(path.join(mount, WARM_ID_FILE), warmId, { mode: 0o600 });
+  return { checkout, tempRoot, mount, reused: false, attached: true };
+}
+
+export function releaseWarmVerificationVolumes(evidenceRoot) {
+  if (process.platform !== "darwin" || !evidenceRoot) return;
+  let warmDir;
+  try { warmDir = warmVerificationRoot(evidenceRoot); } catch { return; }
+  if (!fs.existsSync(warmDir)) return;
+  for (const pool of fs.readdirSync(warmDir)) {
+    if (!pool.startsWith("apfs-")) continue;
+    const poolDir = path.join(warmDir, pool);
+    if (!fs.lstatSync(poolDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const slot of fs.readdirSync(poolDir)) {
+      const slotDir = path.join(poolDir, slot);
+      if (!fs.lstatSync(slotDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+      const base = path.join(slotDir, "volume");
+      if (!fs.existsSync(base + ".mount") && !fs.existsSync(base + ".sparseimage")) continue;
+      const lockPath = path.join(slotDir, "slot.lock");
+      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_RDWR, 0o600);
+      try {
+        if (!tryDescriptorLock(fd, { exclusive: true, label: "release warm verification volume" })) continue;
+        if (fs.existsSync(base + ".mount")) releaseVerificationVolume(base);
+        fs.rmSync(base + ".sparseimage", { force: true });
+        fs.rmSync(base + ".id", { force: true });
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+}
+
+function sanitizeWarmGitDir(gitDir, objects) {
+  const stat = fs.lstatSync(gitDir, { throwIfNoEntry: false });
+  if (!stat?.isDirectory() || stat.isSymbolicLink()) return false;
+  for (const name of ["index.lock", "HEAD.lock", "shallow.lock", "packed-refs.lock", "config.lock"]) {
+    fs.rmSync(path.join(gitDir, name), { force: true });
+  }
+  for (const rel of ["hooks", "info/exclude", "info/attributes", "modules"]) {
+    removeEntrySafe(path.join(gitDir, rel));
+  }
+  const infoDir = path.join(gitDir, "objects", "info");
+  const infoStat = fs.lstatSync(infoDir, { throwIfNoEntry: false });
+  if (infoStat && (!infoStat.isDirectory() || infoStat.isSymbolicLink())) return false;
+  fs.mkdirSync(infoDir, { recursive: true, mode: 0o700 });
+  const alternates = path.join(infoDir, "alternates");
+  removeEntrySafe(alternates);
+  fs.writeFileSync(alternates, objects + "\n", { mode: 0o600 });
+  const config = path.join(gitDir, "config");
+  removeEntrySafe(config);
+  fs.writeFileSync(config, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n", { mode: 0o600 });
+  return true;
+}
+
+export function prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs, gitEnv }) {
+  const runGit = (...args) => execFileSync("git", [...gitArgs, ...args], {
+    cwd: checkout,
+    env: gitEnv,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  const isCleanHead = () => runGit("rev-parse", "HEAD") === head &&
+    runGit("status", "--porcelain", "--untracked-files=all") === "";
+
+  const gitDir = path.join(checkout, ".git");
+  if (fs.lstatSync(gitDir, { throwIfNoEntry: false })) {
+    try {
+      if (sanitizeWarmGitDir(gitDir, objects)) {
+        runGit("clean", "-ffd", "--quiet");
+        runGit("-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", "--detach", head);
+        runGit("clean", "-ffd", "--quiet");
+        if (isCleanHead()) return { reused: true };
+      }
+    } catch {
+      // Self-heal a damaged warm checkout by falling through to a clean init.
+    }
+  }
+
+  fs.mkdirSync(checkout, { recursive: true, mode: 0o700 });
+  emptyDirectorySafe(checkout);
+  execFileSync("git", [...gitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: gitEnv, stdio: "ignore" });
+  fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n", { mode: 0o600 });
+  runGit("-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
+  if (!isCleanHead()) throw new Error("the checkout is not the clean head");
+  return { reused: false };
 }

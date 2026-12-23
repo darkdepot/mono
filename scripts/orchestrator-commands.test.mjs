@@ -1146,24 +1146,37 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     write(path.join(laneRoot, "dispatch/MONO-998-a2/pins.json"), { packageKind: "issue-only" });
     assert.match(run(process.execPath, [spawnScript, "--request", unpinned]).stderr, /issue-only start requires its dispatch pins/u);
     fs.rmSync(path.join(laneRoot, "dispatch/MONO-998-a2"), { recursive: true, force: true });
-    await t.test("MONO-489: publishing new pins waits for a live attempt's host marker", async () => {
+    await t.test("MONO-1102: publishing new pins succeeds while a live attempt holds a host marker and leaves live marker intact", async () => {
       const { openHostRun, settleHostRun } = await import("./review-rounds.mjs");
+      const livePins = path.join(laneRoot, "dispatch", "MONO-998-a1", "pins.json");
+      const liveEvidence = readJson(livePins).evidenceRoot;
+      const liveId = `preflight-collect:${"a".repeat(40)}:1`;
+      const laneRegistryFile = path.join(laneRoot, "workers.json"), originalLaneRegistry = readJson(laneRegistryFile);
+      atomicJson(laneRegistryFile, { ...originalLaneRegistry, "MONO-998": { attempt: 1 } });
+      const liveMarker = openHostRun(liveEvidence, liveId, livePins);
+      let concurrentPid;
+      try {
+        const dir = path.join(scratch, "lane-snapshot-MONO-995"), body = laneBody.replaceAll("MONO-998", "MONO-995");
+        const scope = createHash("sha256").update(body.trimEnd()).digest("hex");
+        write(path.join(dir, "issue-MONO-995.md"), body);
+        write(path.join(dir, "approval.md"), "Approved issue-only fixture.");
+        write(path.join(dir, "issue-only.json"), { ...lane, fingerprint: scope });
+        const fresh = ownerComments(laneComments("MONO-995"), [{ ...approved, body: approved.body.replace("Владелец: ответил «да»", "Решение владельца: согласен запустить сейчас.").replace(fingerprint, scope) }]);
+        const concurrentOptions = laneOptions.slice(0, -2).map(value => value === "MONO-998" ? "MONO-995" : value === laneSnapshot ? dir : value);
+        const dispatched = JSON.parse(pass(run(process.execPath, [command, ...concurrentOptions, "--owner-comments", fresh])));
+        concurrentPid = processes.track(dispatched.pid);
+        assert.equal(readJson(laneRegistryFile)["MONO-995"]?.attempt, 1, "dispatch succeeds while another live attempt runs host verification");
+        assert.equal(fs.existsSync(liveMarker), true, "live attempt host marker stays untouched");
+      } finally {
+        if (concurrentPid) await processes.stop(concurrentPid);
+        settleHostRun(liveEvidence, liveId, livePins);
+        atomicJson(laneRegistryFile, originalLaneRegistry);
+      }
+      // Leave a retired attempt's host marker in root so the next dispatch verifies retired-marker settlement.
       const priorPins = path.join(root, "dispatch", "MONO-998-a1", "pins.json");
       const priorEvidence = path.join(scratch, "prior-evidence");
-      const id = `preflight-collect:${"a".repeat(40)}:1`;
       atomicJson(priorPins, { evidenceRoot: priorEvidence });
-      const registryFile = path.join(root, "workers.json"), originalRegistry = readJson(registryFile);
-      const nextPins = path.join(root, "dispatch/MONO-999-a1/pins.json"), originalPins = fs.readFileSync(nextPins);
-      atomicJson(registryFile, { ...originalRegistry, "MONO-998": { attempt: 1 } });
-      const marker = openHostRun(priorEvidence, id, priorPins);
-      try {
-        const refusal = run(process.execPath, [command, ...options]);
-        assert.match(refusal.stderr, /идёт проверка на машине другой попытки, запусти позже/u);
-        assert.deepEqual(fs.readFileSync(nextPins), originalPins);
-        assert.equal(fs.existsSync(marker), true);
-        settleHostRun(priorEvidence, id, priorPins);
-        openHostRun(priorEvidence, id, priorPins);
-      } finally { atomicJson(registryFile, originalRegistry); }
+      openHostRun(priorEvidence, liveId, priorPins);
     });
     const launched = JSON.parse(pass(run(process.execPath, [command, ...options, "--gates", legacyGates]))); livePid = processes.track(launched.pid);
     assert.equal(fs.existsSync(path.join(scratch, "prior-evidence/verification", `preflight-collect-${"a".repeat(40)}-1.running`)), false,
@@ -1382,7 +1395,7 @@ test("plugin collector executes the task folder gate with a separate helper root
   }, true);
 });
 
-for (const sharedId of [false, true]) test(`MONO-489: an open host verification leaves another collector waiting (shared ID: ${sharedId})`, async () => {
+for (const sharedId of [false, true]) test(`MONO-1102: an open host verification on another attempt does not freeze a peer collector (shared ID: ${sharedId})`, async () => {
   await collectorAttentionFixture(async f => {
     const { openHostRun, settleHostRun } = await import("./review-rounds.mjs");
     const { root, issue, attempt } = f.options;
@@ -1395,18 +1408,17 @@ for (const sharedId of [false, true]) test(`MONO-489: an open host verification 
     const foreign = await f.signedHistory({ ...f.request(1), collectionId: id, pins: { file: foreignPins, digest: "a".repeat(64) } });
     const kept = fs.readFileSync(foreign.receipt);
     const marker = openHostRun(f.evidenceRoot, id, foreignPins);
-    atomicJson(f.roundFile, f.round(1));
-    await f.poll();
-    assert.equal(readLedger(root, issue, attempt)[0].result, null);
-    assert.match(f.lines().join("\n"), /host verification .*waiting/);
-    assert.equal(fs.existsSync(path.join(f.evidenceRoot, `${f.head}.json`)), false, "receipt reconciliation waits too");
-    assert.equal(fs.existsSync(marker), true);
-    settleHostRun(f.evidenceRoot, id, foreignPins);
-    await f.poll();
-    const { result } = readLedger(root, issue, attempt)[0];
-    assert.equal(result.status, "done");
-    assert.equal(result.receiptDigest, own.receiptDigest);
-    assert.deepEqual(fs.readFileSync(foreign.receipt), kept);
+    try {
+      atomicJson(f.roundFile, f.round(1));
+      await f.poll();
+      const { result } = readLedger(root, issue, attempt)[0];
+      assert.equal(result.status, "done");
+      assert.equal(result.receiptDigest, own.receiptDigest);
+      assert.equal(fs.existsSync(marker), true, "foreign attempt host marker stays untouched");
+      assert.deepEqual(fs.readFileSync(foreign.receipt), kept);
+    } finally {
+      settleHostRun(f.evidenceRoot, id, foreignPins);
+    }
   });
 });
 
@@ -1501,7 +1513,7 @@ process.exitCode = 1;
   }, false, { hostVerification: true });
 });
 
-test("MONO-489: host-verified collectors wait for an active collection and proceed after its owner exits", async () => {
+test("MONO-1102: host-verified peer collector proceeds concurrently during another attempt's active collection", async () => {
   await collectorAttentionFixture(async f => {
     const { beginCollection, openHostRun, settleHostRun } = await import("./review-rounds.mjs");
     const { root, issue, attempt } = f.options;
@@ -1510,27 +1522,19 @@ test("MONO-489: host-verified collectors wait for an active collection and proce
     const peer = { file: foreignPins, digest: "a".repeat(64) }, id = f.request(2).collectionId;
     const active = beginCollection(peer, id, true);
     try {
-      assert.throws(() => openHostRun(f.evidenceRoot, f.request(1).collectionId, f.pinsFile), { code: "EHOSTRUN" });
-      assert.equal(fs.existsSync(path.join(f.evidenceRoot, "verification")), false);
       await f.signedHistory(f.request(1));
       atomicJson(f.roundFile, f.round(1));
       await f.poll();
-      assert.equal(readLedger(root, issue, attempt)[0].result, null);
-      assert.match(f.lines().at(-1), /waiting for MONO-998-a1 to finish/);
-      // The reservation remains while the previous owner is alive, and an owner that died
-      // before it registered a gate releases the root on the next collector pass.
+      assert.equal(readLedger(root, issue, attempt)[0].result.status, "done", "peer collector must not freeze on another attempt's active collection");
       const record = path.join(root, "consumed/MONO-998-a1/collection-running.json");
-      const data = readJson(record);
-      atomicJson(record, { ...data, owner: { ...data.owner, procStart: "past-collector-incarnation" } });
-      await f.poll();
-      assert.equal(readLedger(root, issue, attempt)[0].result.status, "done");
+      assert.equal(fs.existsSync(record), true, "other attempt's own reservation stays intact");
       openHostRun(f.evidenceRoot, id, foreignPins);
       settleHostRun(f.evidenceRoot, id, foreignPins);
     } finally { active.end(false); }
   }, false, { hostVerification: true });
 });
 
-test("MONO-489: simultaneous host-pinned collectors each reconcile their receipt in turn", async () => {
+test("MONO-1102: simultaneous host-pinned collectors proceed concurrently without blocking each other", async () => {
   await collectorAttentionFixture(async f => {
     const { collectOnce } = await import("./orchestrator/collector.mjs");
     const { root, attempt } = f.options, peerIssue = "MONO-998";
@@ -1564,14 +1568,13 @@ console.log('gate preflight: pass: fixture reconciliation');
     try {
       for (let i = 0; i < 200 && !fs.existsSync(reached); i++) await new Promise(resolve => setTimeout(resolve, 20));
       assert.equal(fs.readFileSync(reached, "utf8"), "gate\n");
+      // Peer collector completes immediately while first attempt's gate is still running.
       await collectPeer();
-      assert.equal(readLedger(root, peerIssue, attempt)[0].result, null);
-      assert.equal(fs.readFileSync(reached, "utf8"), "gate\n");
+      assert.equal(readLedger(root, peerIssue, attempt)[0].result.status, "done");
     } finally {
       fs.writeFileSync(release, "");
       await first;
     }
-    await collectPeer();
     for (const issue of [f.options.issue, peerIssue]) {
       const { result } = readLedger(root, issue, attempt)[0];
       assert.equal(result.status, "done", JSON.stringify(result));

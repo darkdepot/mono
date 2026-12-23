@@ -1560,33 +1560,19 @@ pre-request full verification and sends `workerVerification` only after a
 collector fallback refusal records `consumed/<KEY>-a<N>/ci-fallback/<head>.json`
 for that exact head (via a new round request on the same head); without a
 `ciVerification` pin, receipts omit `source` and keep their prior verdicts.
-When `ciVerification` is pinned, `collector.mjs` waits before `beginCollection`
-for the pinned check name on the exact requested SHA (via the shared check-runs
-reader from `landing-guard.mjs`) and the live PR head, keeping the collection
-unregistered and host slots free; first-observation deadlines live in
-`<evidenceRoot>/ci-wait/<head>.json` and are not extended across restarts, and
-the collector log records `ci wait start <sha>` and `ci wait end <sha> <outcome>`.
-A moved PR head refuses the stale request and starts a fresh deadline for the new
-head; `success` writes host-owned `ci-verified/<head>.json` and enters review
-without host verification (`source: "ci"`); any other terminal conclusion except
-`skipped` and `neutral` (including `cancelled`) refuses as red without spending a
-round; `skipped`, `neutral`, 10 minutes without the check appearing
-(`never-appeared`), ceiling expiry (`waitSec`, 60 minutes on Mono), or 2 minutes
-of check-runs API silence while GitHub Git remains reachable enters fallback (host verification
-with its usual exclusivity/recovery and a final red-CI recheck before accepting a
-local pass, or worker fallback via `ci-fallback/<head>.json` and refusal until a
-new request carries `workerVerification`; when neither source is available the
-round stops with a reason). Whole-GitHub outage falls through to `git fetch`.
-For Mono attempts with a `ciVerification` pin (`isMonoCiReview`), `collector.mjs`
-and `gate.mjs` skip the sequential pre-collection wait and host-run reservation
-altogether: `gate.mjs` launches the selected review immediately in parallel with
-`watchPinnedCiCheck` on the latest GitHub check-run for the requested head
-(`source: "ci"`, checking exact `head^{tree}` on `push` runs and accepting
-`pull_request` merge commits whose parents are `head` and a base-branch commit
-while never trusting a stale cached `ci-verified` over a newer red re-run),
-fails fast by aborting the reviewer if CI concludes non-green without spending a
-round, never falls back to full host verification before review, and keeps
-waiting when CI responses are absent or temporarily unavailable.
+When `ciVerification` is pinned, `collector.mjs` and `gate.mjs` skip any
+sequential pre-collection CI wait or host-run reservation for every repository:
+`gate.mjs` starts the selected review immediately in parallel with
+`watchPinnedCiCheck` (3-second poll interval, `CI_EVENT_POLL_MS`) on the latest
+GitHub check-run for the requested head (`source: "ci"`), logging `ci wait start <sha>`
+and `ci wait end <sha> <outcome>` to the collector log for `measure.mjs`.
+For Mono `scripts/verify.mjs` (`validate`), it verifies exact `head^{tree}` on
+`push` runs and accepts `pull_request` merge commits whose parents are `head` and
+a base-branch commit; for other repositories it verifies matching `head_sha` and
+workflow run metadata without requiring Mono's `verify.mjs` log line. It never
+trusts a stale cached `ci-verified` over a newer red re-run, fails fast by
+aborting the reviewer on red, mismatched or stale-head CI without spending a
+round, and keeps waiting when CI responses are absent or temporarily unavailable.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
@@ -1611,21 +1597,30 @@ sources to the writable directories.
 
 Products that build Swift or Xcode artifacts on macOS opt into user temp isolation
 via `orchestration.delivery.hostVerificationDarwinUserTemp: true` on BASE (pinned
-at dispatch and carried on release checks). In that mode, the gate mounts a fresh
-sparse APFS image with `/usr/bin/hdiutil` under a random `.mvXXXXXX` mount in the
-root-owned sticky directory `/Users/Shared`, serialized per user by a descriptor
-lock on `~/.mono-agent-workflow/verification-disk-queue` (15-minute wait) after
-verifying free space (`MIN_VOLUME_FREE_BYTES`), and links `.TemporaryItems` to
-`t/.ti` inside the writable temp subtree. Dispatch, launch and resume reject worker
+at dispatch and carried on release checks). In that mode, the gate mounts a
+sparse APFS image with `/usr/bin/hdiutil` under a `.mvXXXXXX` mount in the
+root-owned sticky directory `/Users/Shared` (serialized per user by a descriptor
+lock on `~/.mono-agent-workflow/verification-disk-queue` with a 15-minute wait
+after verifying free space `MIN_VOLUME_FREE_BYTES`, and linking `.TemporaryItems`
+to `t/.ti` inside the writable temp subtree), then keeps that per-slot APFS image
+and Git checkout warm under `<evidenceRoot>/verification/warm/` between runs so
+subsequent rounds reuse the mounted volume and `.gitignore`d build caches without
+fresh `git init` or fresh DMG creation, wiping `t/` and sanitizing `.git` before
+each run. Host verification runs in parallel with model review (aborting review
+fast on host failure without spending a round), and unrelated attempts in the
+same product dispatch and collect concurrently without product-wide
+`hostRunsInProgress` freezes. Dispatch, launch and resume still reject worker
 write grants overlapping any `.mvXXXXXX` mount, its descendants or its ancestors,
 including `/System/Volumes/Data` spellings. Before launch, the gate reads
 `/usr/bin/getconf DARWIN_USER_TEMP_DIR`, requires a directory owned by the current
 user at `/private/var/folders/<id>/<id>/T` disjoint from every protected root,
-source repository, Git directory and evidence root, and allows writes there while
-confining hard links to the checkout and private `t` subtree on the APFS volume.
-Normal cleanup and interrupted-run recovery detach the matching image by resolved
-image path (with 30×2s retries on busy devices) before deleting it. The system
-`/bin/ps` is trusted to run outside Seatbelt.
+source repository, Git directory and evidence root, allows writes there while
+confining hard links to the checkout and private `t` subtree on the APFS volume,
+and caches successful sandbox probes once per OS boot (`sandbox-probe.json`)
+instead of probing twice per run. Explicit cleanup (`releaseWarmVerificationVolumes`)
+and interrupted-run recovery detach the matching image by resolved image path
+(with 30×2s retries on busy devices) before deleting it. The system `/bin/ps` is
+trusted to run outside Seatbelt.
 
 Treat the user temporary directory as untrusted even after verification exits.
 Review scratch, owner checks and the Codex second voice use

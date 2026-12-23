@@ -532,37 +532,29 @@ receipt with `verification.exitCode: null`: the worker runs the full product
 verification and sends `workerVerification {head, exitCode}`; the receipt passes
 only with exit 0 on its head. Receipts of older attempts keep their sandbox verification.
 Host verification (pinned `hostVerification` from BASE
-`orchestration.delivery.hostVerification`): the collection itself runs the pinned
-verification in a clean checkout of the committed head in the host OS write sandbox before the round,
+`orchestration.delivery.hostVerification`): the collection runs the pinned
+verification in parallel with the review round using a warm Seatbelt/bwrap
+sandbox checkout (reusing per-slot Git checkouts and opt-in macOS APFS volumes
+without fresh `git init`/DMG and probing once per boot),
 in its own process group (stopped whole when the command exits) with a private
 temporary directory and a `.running` marker, and records
-`verification {host: true, exitCode, log, tail}`; a red head spends no round and
-runs no reviewer, a change to the head, worktree or this attempt's receipts
+`verification {host: true, exitCode, log, tail}`; a red head aborts review fast
+and spends no round, a change to the head, worktree or this attempt's receipts
 during the run fails consistency (receipts restored or quarantined), recovery
-after a gate that died mid-run quarantines that collection's receipts, and the
+after a gate that died mid-run quarantines that collection's receipts, unrelated
+attempts in the same product never freeze on `hostRunsInProgress`, and the
 fast path accepts a fixed head on this run. No orchestrator step: the worker requests without
 `workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). For Mono on macOS, green merge validation tied to the exact PR head plus focused Mac tests
 covers ordinary rounds when the pinned verification files are unchanged.
 Missing evidence or changes to those files require the full command. A release
-requires a full host pass once per head and base in the attempt. When an attempt
-pins `ciVerification` (`orchestration.delivery.ciVerification`), `collector.mjs`
-waits before `beginCollection` for the pinned check on the exact head (persisted
-under `<evidenceRoot>/ci-wait/<head>.json`, logged as `ci wait start <sha>` /
-`ci wait end <sha> <outcome>`, keeping host slots free): `success` skips host
-verification with `verification.source: "ci"`; terminal non-`skipped`/`neutral`
-failures (including `cancelled`) refuse without spending a round; a moved PR head
-refuses the stale request; `skipped`, `neutral`, 10 min without the check
-appearing (`never-appeared`), ceiling expiry (`waitSec`, 60 min on Mono), or
-2 min of check-runs API silence (while Git remains reachable) takes host
-fallback (with red-CI recheck overriding local pass) or worker fallback via
-`ci-fallback/<head>.json` refusal and a follow-up `workerVerification` request.
-For Mono with `ciVerification`, `collector.mjs` and `gate.mjs` start the selected
-review immediately in parallel with `watchPinnedCiCheck` on the latest GitHub run
-for the requested head without reserving a host-run or falling back to full host
-verification before review: green CI (`push` matching `head^{tree}` or
-`pull_request` verifying `head` merged with a base-branch commit) records
-`source: "ci"`, any red/mismatched terminal check aborts review and refuses without
-spending a round, and absent/missing CI responses keep waiting.
+requires a full host pass once per head and base in the attempt. For every
+repository with `ciVerification` (`orchestration.delivery.ciVerification`),
+`collector.mjs` and `gate.mjs` start the selected review immediately in parallel
+with `watchPinnedCiCheck` (3s poll, logging `ci wait start <sha>` / `ci wait end <sha> <outcome>`)
+on the latest GitHub run for the requested head without a serial pre-collection
+wait or host-run reservation: green CI records `source: "ci"`, any red/mismatched/stale
+check aborts review and refuses without spending a round, and absent/missing CI
+responses keep waiting.
 At draft exit under a `ciVerification` pin, `ship-pr.mjs ready` waits up to 60
 minutes while required checks (pinned check plus Ship required checks) are
 queued or running, stops after 10 minutes with a distinct `never appeared`

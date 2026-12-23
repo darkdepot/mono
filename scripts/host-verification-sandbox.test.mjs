@@ -12,9 +12,12 @@ import {
   createVerificationMount,
   mountVerificationVolume,
   releaseVerificationVolume,
+  releaseWarmVerificationVolumes,
   createHostVerificationTemp,
   darwinUserTemp,
   hostVerificationSandbox,
+  probeHostVerificationSandboxOnce,
+  resetSandboxBootIdCache,
 } from "./host-verification-sandbox.mjs";
 import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import { guardVerificationRoot, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
@@ -1054,3 +1057,238 @@ for (const ownVolume of [true, false]) for (const outcome of ["success", "early 
     finally { if (!ownVolume) removeHostCheckout(evidence, id); }
   });
 }
+
+test("MONO-1102: warm host verification reuses git checkout without fresh git init, keeps .gitignore caches, resets files, and hardens .git", async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  if (!usableHostVerificationSandbox(t, checkout, tempRoot)) return;
+  const repo = path.join(root, "repo"), evidence = path.join(root, "evidence");
+  const pins = path.join(root, "dispatch", "MONO-1102-a1", "pins.json");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ root, evidenceRoot: evidence }));
+  const catalog = registerFixtureCatalog(path.dirname(root), { t });
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+  git("init", "-q");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".build/\n");
+  fs.writeFileSync(path.join(repo, "app.txt"), "v1\n");
+  git("add", "."); git(...author, "commit", "-qm", "v1");
+  const head1 = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(repo, "app.txt"), "v2\n");
+  git("add", "."); git(...author, "commit", "-qm", "v2");
+  const head2 = git("rev-parse", "HEAD");
+
+  let gitInits = 0;
+  const originalExec = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin === "git" && Array.isArray(args) && args.includes("init")) gitInits += 1;
+    return originalExec(bin, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const id1 = `preflight-collect:${head1}:1`;
+    const r1 = await runHostVerification({
+      command: process.execPath,
+      args: ["-e", `
+        const fs = require("node:fs"), path = require("node:path");
+        fs.mkdirSync(".build", { recursive: true });
+        fs.writeFileSync(".build/cached.o", "warm-artifact");
+        fs.writeFileSync("junk.tmp", "untracked");
+        fs.writeFileSync("app.txt", "dirty-tracked");
+        fs.mkdirSync(".git/hooks", { recursive: true });
+        fs.writeFileSync(".git/hooks/post-checkout", "#!/bin/sh\\nexit 99\\n", { mode: 0o700 });
+        fs.appendFileSync(".git/config", "\\n[filter \\"evil\\"]\\n\\tsmudge = exit 99\\n");
+        console.log(JSON.stringify({ cwd: process.cwd(), app: "v1" }));
+      `],
+    }, repo, head1, evidence, id1, pins);
+    settleHostRun(evidence, id1, pins);
+    assert.equal(r1.exitCode, 0, fs.readFileSync(r1.log, "utf8"));
+    const info1 = JSON.parse(fs.readFileSync(r1.log, "utf8").trim());
+    assert.equal(gitInits, 1, "first cold run initializes checkout once");
+
+    const id2 = `preflight-collect:${head2}:1`;
+    const r2 = await runHostVerification({
+      command: process.execPath,
+      args: ["-e", `
+        const fs = require("node:fs");
+        console.log(JSON.stringify({
+          cwd: process.cwd(),
+          app: fs.readFileSync("app.txt", "utf8").trim(),
+          cached: fs.existsSync(".build/cached.o") ? fs.readFileSync(".build/cached.o", "utf8") : null,
+          junk: fs.existsSync("junk.tmp"),
+          hook: fs.existsSync(".git/hooks/post-checkout"),
+          configHasEvil: fs.readFileSync(".git/config", "utf8").includes("evil"),
+        }));
+      `],
+    }, repo, head2, evidence, id2, pins);
+    settleHostRun(evidence, id2, pins);
+    assert.equal(r2.exitCode, 0, fs.readFileSync(r2.log, "utf8"));
+    const info2 = JSON.parse(fs.readFileSync(r2.log, "utf8").trim());
+    assert.equal(gitInits, 1, "second warm run must not call git init again");
+    assert.equal(info2.cwd, info1.cwd, "second run reuses exact warm checkout path");
+    assert.equal(info2.app, "v2", "tracked file updated cleanly to head2");
+    assert.equal(info2.cached, "warm-artifact", ".gitignore build cache preserved across runs");
+    assert.equal(info2.junk, false, "untracked non-ignored file removed");
+    assert.equal(info2.hook, false, "tampered .git/hooks removed before checkout");
+    assert.equal(info2.configHasEvil, false, "tampered .git/config reset before checkout");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    catalog.unregister();
+  }
+});
+
+test("MONO-1102: sandbox probe runs once per boot (never twice per run), caches per bootId, and never caches failures", async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  const sandbox = hostVerificationSandbox(checkout, tempRoot);
+  const cacheFile = path.join(root, "boot-probe-cache.json");
+  let probeCalls = 0;
+  let shouldFail = true;
+  const originalSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+    if (command === sandbox.command && Array.isArray(args) && args.slice(-3).join(" ") === "/bin/sh -c :") {
+      probeCalls += 1;
+      if (shouldFail) return { status: 1, stderr: "sandbox_apply: mock failure" };
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    return originalSpawn(command, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    resetSandboxBootIdCache();
+    assert.throws(
+      () => probeHostVerificationSandboxOnce(sandbox, { cwd: checkout, env: process.env, checkout, tempRoot, profileKind: "test-profile", cacheFile, bootId: "boot-A" }),
+      /mock failure/,
+    );
+    assert.equal(probeCalls, 1);
+    assert.equal(fs.existsSync(cacheFile), false, "failed probe must never be cached");
+
+    shouldFail = false;
+    const first = probeHostVerificationSandboxOnce(sandbox, { cwd: checkout, env: process.env, checkout, tempRoot, profileKind: "test-profile", cacheFile, bootId: "boot-A" });
+    assert.deepEqual(first, { probed: true, cached: false, bootId: "boot-A" });
+    assert.equal(probeCalls, 2);
+
+    // Same boot, different checkout/tempRoot paths -> cache hit (0 probes).
+    const otherCheckout = path.join(root, "other-co"), otherTemp = path.join(root, "other-tmp");
+    fs.mkdirSync(otherCheckout); fs.mkdirSync(otherTemp);
+    const otherSandbox = hostVerificationSandbox(otherCheckout, otherTemp);
+    const second = probeHostVerificationSandboxOnce(otherSandbox, { cwd: otherCheckout, env: process.env, checkout: otherCheckout, tempRoot: otherTemp, profileKind: "test-profile", cacheFile, bootId: "boot-A" });
+    assert.deepEqual(second, { probed: false, cached: true, bootId: "boot-A" });
+    assert.equal(probeCalls, 2, "second run on same boot must not re-probe");
+
+    // New bootId -> re-probes once.
+    const rebooted = probeHostVerificationSandboxOnce(otherSandbox, { cwd: otherCheckout, env: process.env, checkout: otherCheckout, tempRoot: otherTemp, profileKind: "test-profile", cacheFile, bootId: "boot-B" });
+    assert.deepEqual(rebooted, { probed: true, cached: false, bootId: "boot-B" });
+    assert.equal(probeCalls, 3);
+  } finally {
+    resetSandboxBootIdCache();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("MONO-1102: warm macOS APFS volume reuses mounted sparseimage with zero hdiutil calls, single per-boot probe, and full Seatbelt isolation", { skip: process.platform !== "darwin" }, async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  if (!usableHostVerificationSandbox(t, checkout, tempRoot, undefined, { darwinUserTemp: true })) return;
+  const repo = path.join(root, "repo"), evidence = path.join(root, "evidence");
+  const pins = path.join(root, "dispatch", "MONO-1102-apfs-a1", "pins.json");
+  const hostSentinel = path.join(root, "host-sentinel.txt");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(hostSentinel, "untouched");
+  fs.writeFileSync(pins, JSON.stringify({ root, evidenceRoot: evidence, hostVerificationDarwinUserTemp: true }));
+  const catalog = registerFixtureCatalog(path.dirname(root), { t });
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+  git("init", "-q");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".build/\n");
+  fs.writeFileSync(path.join(repo, "Sources.swift"), "let v = 1\n");
+  git("add", "."); git(...author, "commit", "-qm", "v1");
+  const head1 = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(repo, "Sources.swift"), "let v = 2\n");
+  git("add", "."); git(...author, "commit", "-qm", "v2");
+  const head2 = git("rev-parse", "HEAD");
+
+  const probeCache = path.join(root, "probe-cache.json");
+  const savedProbeCache = process.env.MONO_SANDBOX_PROBE_CACHE;
+  process.env.MONO_SANDBOX_PROBE_CACHE = probeCache;
+  let hdiutilOps = [];
+  let gitInits = 0;
+  let probeCalls = 0;
+  const originalExec = childProcess.execFileSync;
+  const originalSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin === "/usr/bin/hdiutil") hdiutilOps.push(args[0]);
+    if (bin === "git" && Array.isArray(args) && args.includes("init")) gitInits += 1;
+    return originalExec(bin, args, options);
+  });
+  t.mock.method(childProcess, "spawnSync", (bin, args, options) => {
+    if (bin === "/usr/bin/sandbox-exec" && Array.isArray(args) && args.slice(-3).join(" ") === "/bin/sh -c :") probeCalls += 1;
+    return originalSpawn(bin, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const id1 = `preflight-collect:${head1}:1`;
+    const r1 = await runHostVerification({
+      command: process.execPath,
+      args: ["-e", `
+        const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path");
+        const [sentinel] = process.argv.slice(1);
+        assert.throws(() => fs.writeFileSync(sentinel, "escaped"), { code: /^(EPERM|EACCES)$/ });
+        assert.throws(() => fs.writeFileSync(path.join(path.dirname(process.cwd()), "root-escape"), "no"), { code: /^(EPERM|EACCES)$/ });
+        fs.mkdirSync(".build", { recursive: true });
+        fs.writeFileSync(".build/swift-warm.o", "compiled-v1");
+        fs.writeFileSync(path.join(process.env.TMPDIR, "stale-temp"), "run1");
+        console.log(JSON.stringify({ cwd: process.cwd(), tmp: process.env.TMPDIR, src: fs.readFileSync("Sources.swift", "utf8").trim() }));
+      `, hostSentinel],
+    }, repo, head1, evidence, id1, pins);
+    settleHostRun(evidence, id1, pins);
+    assert.equal(r1.exitCode, 0, fs.readFileSync(r1.log, "utf8"));
+    const info1 = JSON.parse(fs.readFileSync(r1.log, "utf8").trim());
+    assert.ok(info1.cwd.startsWith("/Users/Shared/.mv"), info1.cwd);
+    assert.equal(probeCalls, 1, "first run must probe Seatbelt once, not twice");
+    assert.equal(gitInits, 1, "first run initializes git checkout once");
+    assert.deepEqual(hdiutilOps, ["create", "attach"], "first run creates and attaches warm APFS volume once without detaching");
+
+    hdiutilOps = [];
+    const id2 = `preflight-collect:${head2}:1`;
+    const r2 = await runHostVerification({
+      command: process.execPath,
+      args: ["-e", `
+        const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path");
+        const [sentinel] = process.argv.slice(1);
+        assert.throws(() => fs.writeFileSync(sentinel, "escaped"), { code: /^(EPERM|EACCES)$/ });
+        assert.throws(() => fs.writeFileSync(path.join(path.dirname(process.cwd()), "root-escape"), "no"), { code: /^(EPERM|EACCES)$/ });
+        console.log(JSON.stringify({
+          cwd: process.cwd(),
+          tmp: process.env.TMPDIR,
+          src: fs.readFileSync("Sources.swift", "utf8").trim(),
+          warmCache: fs.existsSync(".build/swift-warm.o") ? fs.readFileSync(".build/swift-warm.o", "utf8") : null,
+          staleTemp: fs.existsSync(path.join(process.env.TMPDIR, "stale-temp")),
+        }));
+      `, hostSentinel],
+    }, repo, head2, evidence, id2, pins);
+    settleHostRun(evidence, id2, pins);
+    assert.equal(r2.exitCode, 0, fs.readFileSync(r2.log, "utf8"));
+    const info2 = JSON.parse(fs.readFileSync(r2.log, "utf8").trim());
+    assert.deepEqual(hdiutilOps, [], "warm run 2 must execute zero hdiutil create/attach/detach calls");
+    assert.equal(gitInits, 1, "warm run 2 must execute zero git init calls");
+    assert.equal(probeCalls, 1, "warm run 2 must execute zero Seatbelt probes on the same boot");
+    assert.equal(info2.cwd, info1.cwd, "warm run 2 reuses the exact mounted APFS checkout");
+    assert.equal(info2.tmp, info1.tmp, "warm run 2 reuses the exact mounted APFS temp dir");
+    assert.equal(info2.src, "let v = 2", "warm run 2 checked out head2");
+    assert.equal(info2.warmCache, "compiled-v1", "Swift .build cache survives across warm APFS runs");
+    assert.equal(info2.staleTemp, false, "temp dir cleaned between runs");
+    assert.equal(fs.readFileSync(hostSentinel, "utf8"), "untouched");
+
+    releaseWarmVerificationVolumes(evidence);
+    assert.equal(fs.existsSync(path.dirname(info1.cwd)), false, "releaseWarmVerificationVolumes detaches and removes the mount point");
+  } finally {
+    if (savedProbeCache === undefined) delete process.env.MONO_SANDBOX_PROBE_CACHE;
+    else process.env.MONO_SANDBOX_PROBE_CACHE = savedProbeCache;
+    releaseWarmVerificationVolumes(evidence);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    catalog.unregister();
+  }
+});

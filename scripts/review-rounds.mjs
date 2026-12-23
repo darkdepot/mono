@@ -1,7 +1,7 @@
 // Review rounds: the worker writes a round request file into its mailbox; the
 // collector, started at attempt launch, admits it into a host-owned ledger and
 // records one terminal result bound to that request (collectionId and digest).
-import { releaseVerificationVolume } from "./host-verification-sandbox.mjs";
+import { releaseVerificationVolume, releaseWarmCheckoutClaim } from "./host-verification-sandbox.mjs";
 import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -14,17 +14,6 @@ import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDet
 import { withTaskMutexes } from "./qa-mutex.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
-const MONO_CI_REPO = "darkdepot/mono";
-// MONO-1078: Mono attempts with ciVerification watch GitHub validate in parallel with review
-// and never reserve a host-run or fall back to full host verification before review.
-export function isMonoCiReview(pins) {
-  return Boolean(
-    pins?.ciVerification &&
-    pins.shipRepo === MONO_CI_REPO &&
-    pins.verification?.command === "node" &&
-    canonical(pins.verification?.args) === canonical(["scripts/verify.mjs"]),
-  );
-}
 export const roundRequestName = (issue, attempt) => `${issue}-round-a${attempt}.json`;
 export const roundsDirectory = (root, issue, attempt) => path.join(root, "consumed", `${issue}-a${attempt}`, "rounds");
 export const collectorLock = (root, issue, attempt) => path.join(root, "reports", `${issue}-collector-a${attempt}.lock`);
@@ -85,6 +74,7 @@ export function receiptHasOpenHostRun(evidenceRoot, receipt) {
 // the worker's working copy). Derived like the marker, so recovery never removes a path read from a file.
 export const hostRunCheckout = (evidenceRoot, collectionId) => hostRunMarker(evidenceRoot, collectionId).replace(/\.running$/, ".checkout");
 export function removeHostCheckout(evidenceRoot, collectionId) {
+  releaseWarmCheckoutClaim(evidenceRoot, collectionId);
   const checkout = hostRunCheckout(evidenceRoot, collectionId);
   releaseVerificationVolume(checkout);
   fs.rmSync(checkout, { recursive: true, force: true });
@@ -741,26 +731,9 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
         ? { priorGates: previous.priorGates }
         : {}),
     };
-    let markers;
-    try {
-      settleRetiredHostRunsSync(root);
-      markers = hostRunsInProgress(root);
-    } catch (error) {
-      if (error.code === "EHOSTRUN") throw new RoundWaiting(error.message);
-      throw error;
+    if (previous && collectionIsRunning(previous) && !reclaimOwn) {
+      throw new RoundWaiting(`collection ${previous.collectionId} waiting for ${path.basename(path.dirname(previous.pins.file))} to finish`);
     }
-    const foreign = markers.find(marker => {
-      try {
-        const state = readRunRecord(marker);
-        return state?.pinsFile !== pinsFile && conflictsWith(pinsFile, scopedHead, state?.pinsFile, state?.scopedHead);
-      } catch { return true; }
-    });
-    if (foreign) throw new RoundWaiting(`host verification ${path.basename(foreign, ".running")} waiting for another attempt to settle`);
-    const active = runningCollection(root, other => {
-      if (other.pins.file === pinsFile) return !reclaimOwn;
-      return (effectiveHost || other.hostVerification) && conflictsWith(pinsFile, scopedHead, other.pins.file, other.scopedHead);
-    });
-    if (active) throw new RoundWaiting(`collection ${active.collectionId} waiting for ${path.basename(path.dirname(active.pins.file))} to finish`);
     atomicJson(file, run);
     const gateDead = identity => { try { return lockTreeDead(identity); } catch { return false; } };
     return {

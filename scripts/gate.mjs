@@ -16,8 +16,19 @@ import { shipReportFromPr } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { decisionRoots, evidenceStorage, outsideUserTemp, productCatalogsFile, protectedInput, protectedLocation, recordProductCatalog, validateVerificationGrants, workerGrants } from './decision-storage.mjs';
-import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, writeCiVerified, clearCiVerified, isMonoCiReview, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import {
+  acquireWarmVerificationSlot,
+  cleanWarmTempDir,
+  createHostVerificationTemp,
+  ensureWarmVerificationVolume,
+  hostVerificationSandbox,
+  isBootProbeCached,
+  prepareWarmVerificationCheckout,
+  probeHostVerificationSandboxOnce,
+  recordBootProbeSuccess,
+  sandboxProbeCacheFile,
+} from './host-verification-sandbox.mjs';
+import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -580,7 +591,7 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
   }));
   // The draft opens at first collection. Give GitHub time to register the
   // push, without tying up a machine slot while its matrix is running.
-  for (let poll = 0; poll <= 40; poll++) {
+  for (let poll = 0; poll <= 200; poll++) {
     if (signal?.aborted) return null;
     let runs;
     try { runs = (await fetch("api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`))?.workflow_runs; }
@@ -594,12 +605,12 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
       return { id: run.id, head, base, conclusion: run.conclusion };
     }
     if (!run && poll >= 2) return null;
-    if (poll < 40) await wait(15_000);
+    if (poll < 200) await wait(CI_EVENT_POLL_MS);
   }
   return { refusal: `validate still pending on ${head}; request again when CI completes` };
 }
 
-export const CI_EVENT_POLL_MS = 15_000;
+export const CI_EVENT_POLL_MS = 3_000;
 export const CI_EVENT_DEFAULT_WAIT_SEC = 60 * 60;
 const VERIFIED_COMMIT_LOG_RE = /Verification passed \(\d+ checks on \d+ machines(, scope docs-only)?, commit ([a-f0-9]{40})\)\./;
 
@@ -744,6 +755,7 @@ async function isCommitOnBaseBranchAsync({ repoSlug, repo, baseParent, baseRef, 
 // - `pull_request`: either exact `head` commit+tree, or a 2-parent merge commit whose parents
 //   are `head` and a commit on the base branch (matching GitHub's `refs/pull/N/merge`).
 async function verifyCheckRunTree({
+  pins = null,
   repoSlug,
   repo,
   head,
@@ -758,13 +770,19 @@ async function verifyCheckRunTree({
   readCommitTree,
   isBaseAncestor,
 }) {
-  if (selected?.app?.slug && checkName === "validate" && selected.app.slug !== "github-actions") {
+  const isMonoVerifyScript = pins?.verification?.command === "node" &&
+    canonical(pins?.verification?.args) === canonical(["scripts/verify.mjs"]);
+  const requireMonoWorkflow = isMonoVerifyScript && checkName === "validate";
+  if (requireMonoWorkflow && selected?.app?.slug && selected.app.slug !== "github-actions") {
     return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} came from untrusted app ${selected.app.slug}` };
   }
   const url = String(selected?.details_url ?? selected?.html_url ?? "");
   const runMatch = /\/actions\/runs\/(\d+)/.exec(url);
   if (!runMatch) {
-    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} lacks workflow run proof for tree ${expectedTree.slice(0, 12)}` };
+    if (requireMonoWorkflow) {
+      return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} lacks workflow run proof for tree ${expectedTree.slice(0, 12)}` };
+    }
+    return { ok: true, verifiedCommit: head, verifiedTree: expectedTree, event: null };
   }
   const wfRunId = runMatch[1];
   const jobMatch = /\/job\/(\d+)/.exec(url);
@@ -792,7 +810,7 @@ async function verifyCheckRunTree({
   if (wfRun.conclusion && wfRun.conclusion !== "success") {
     return { ok: false, mismatch: true, reason: `CI check ${checkName} on ${head} workflow run ${wfRunId} concluded ${wfRun.conclusion}` };
   }
-  if (checkName === "validate" && wfRun.path && wfRun.path !== VALIDATION_FILES[0]) {
+  if (requireMonoWorkflow && wfRun.path && wfRun.path !== VALIDATION_FILES[0]) {
     return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} ran untrusted workflow ${wfRun.path}` };
   }
 
@@ -806,6 +824,15 @@ async function verifyCheckRunTree({
       return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified tree ${String(pushTree).slice(0, 12)}, expected ${expectedTree.slice(0, 12)} for ${head.slice(0, 8)}` };
     }
     return { ok: true, verifiedCommit: head, verifiedTree: pushTree, event: "push" };
+  }
+
+  const expectsVerifyLog = Boolean(readJobLogs) || (requireMonoWorkflow && (!wfRun.path || wfRun.path === VALIDATION_FILES[0]));
+  if (!expectsVerifyLog) {
+    if (wfRun.event === "pull_request" && Array.isArray(wfRun.pull_requests) && wfRun.pull_requests.length > 0 &&
+        !wfRun.pull_requests.some(pr => pr?.head?.sha === head)) {
+      return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} pull_request metadata does not match head ${head.slice(0, 8)}` };
+    }
+    return { ok: true, verifiedCommit: head, verifiedTree: expectedTree, event: wfRun.event ?? null };
   }
 
   let logs;
@@ -1009,7 +1036,7 @@ export async function watchPinnedCiCheck({
           const treeCheck = verifyCheckTree
             ? await verifyCheckTree({ repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected, signal })
             : await verifyCheckRunTree({
-              repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected,
+              pins, repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected,
               signal, readWorkflowRun, readJobLogs, readCommit, readCommitTree, isBaseAncestor,
             });
           if (treeCheck?.ok) {
@@ -1067,9 +1094,11 @@ export async function runHostVerification(verification, repo, head, evidenceRoot
   return withHostSlot({ ...hostRunPool(), label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
 async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono, darwinUserTemp }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
-  const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), staging = hostRunCheckout(evidenceRoot, collectionId);
-  let checkout = staging;
-  let releaseAttempted = false;
+  const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log");
+  let checkout = null;
+  let warmSlot = null;
+  let warmMount = null;
+  let keepWarmClaim = false;
   // MONO-482 review: a conflicting open run refuses this one before anything runs.
   let opened;
   try { openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: state => { opened = state; onMarker?.(state); } }); }
@@ -1087,17 +1116,11 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
   try {
     let sandbox, env;
     let preparing = "clean checkout of the head";
+    const probeCacheFile = sandboxProbeCacheFile(process.env);
     // The marker exists before the checkout, so a gate that dies here leaves it to collector recovery.
     try {
       removeHostCheckout(evidenceRoot, collectionId);
       const objects = path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"), "objects");
-      const prepare = () => {
-        fs.mkdirSync(checkout, { recursive: true });
-        execFileSync("git", [...safeGitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: safeGitEnv(), stdio: "ignore" });
-        fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n");
-        git(checkout, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
-        requireThat(git(checkout, "rev-parse", "HEAD") === head && git(checkout, "status", "--porcelain", "--untracked-files=all") === "", "the checkout is not the clean head");
-      };
       const pins = pinsFile && fs.lstatSync(pinsFile, { throwIfNoEntry: false }) ? readJson(pinsFile) : null;
       if (!fs.lstatSync(productCatalogsFile(), { throwIfNoEntry: false })) {
         const bootstrapCatalog = pins?.root
@@ -1109,34 +1132,34 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       const allowDarwinUserTemp = process.platform === "darwin" && (darwinUserTemp === true || pins?.hostVerificationDarwinUserTemp === true);
       env = verificationEnvironment();
       for (const key of GIT_ROUTING) delete env[key];
+      const gitEnv = safeGitEnv();
+      warmSlot = acquireWarmVerificationSlot(evidenceRoot, objects, allowDarwinUserTemp ? "apfs" : "dir", { collectionId, marker, pinsFile });
       if (allowDarwinUserTemp) {
-        fs.mkdirSync(staging, { recursive: true });
-        preparing = "private host verification temporary directory";
-        tempRoot = fs.mkdtempSync(path.join(staging, "probe-"));
-        Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
-        preparing = "host verification sandbox";
+        preparing = "isolated macOS checkout and private temporary directory";
         decisionRoots(grants);
-        protectedLocation(tempRoot, 'private host verification volume', grants);
         const protectedRoots = [
           repo, git(repo, "rev-parse", "--absolute-git-dir"), path.dirname(objects),
           ...opened.headDirectories, ...opened.historyDirectories, evidenceRoot, pinsFile,
           pins?.root, pins?.root && path.join(pins.root, "workers.json"),
           pins?.packRoot, pins?.skillsRoot, path.resolve(scriptDir, ".."),
         ].filter(Boolean);
-        const profile = () => hostVerificationSandbox(checkout, tempRoot, process.platform, protectedRoots, { darwinUserTemp: true });
-        sandbox = profile();
-        probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
-        preparing = "isolated macOS checkout and private temporary directory";
-        fs.rmdirSync(tempRoot);
-        tempRoot = createVerificationMount(grants);
-        ({ checkout, tempRoot } = mountVerificationVolume(staging, tempRoot));
+        ({ checkout, tempRoot, mount: warmMount } = ensureWarmVerificationVolume(warmSlot.slotDir, grants));
         Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
-        sandbox = profile();
-        probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+        preparing = "host verification sandbox";
+        sandbox = hostVerificationSandbox(checkout, tempRoot, process.platform, protectedRoots, { darwinUserTemp: true });
+        probeHostVerificationSandboxOnce(sandbox, {
+          cwd: checkout,
+          env,
+          checkout,
+          tempRoot,
+          profileKind: "darwin-user-temp",
+          cacheFile: probeCacheFile,
+        });
         preparing = "clean checkout of the head";
-        prepare();
+        prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs: safeGitArgs, gitEnv });
       } else {
-        prepare();
+        checkout = path.join(warmSlot.slotDir, "checkout");
+        prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs: safeGitArgs, gitEnv });
         preparing = "private host verification temporary directory";
         tempRoot = createHostVerificationTemp();
         Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
@@ -1144,7 +1167,14 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         decisionRoots(grants);
         protectedLocation(tempRoot, "private host verification temporary directory", grants);
         sandbox = hostVerificationSandbox(checkout, tempRoot);
-        probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+        probeHostVerificationSandboxOnce(sandbox, {
+          cwd: checkout,
+          env,
+          checkout,
+          tempRoot,
+          profileKind: process.platform === "darwin" ? "darwin-tight" : `${process.platform}-sandbox`,
+          cacheFile: probeCacheFile,
+        });
       }
       if (macOnly || (mono && process.platform === "darwin")) {
         delete env.MONO_TEST_SHARD;
@@ -1153,22 +1183,31 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       }
       if (mono && process.platform === "darwin") {
         // Seatbelt cannot be nested. Only the installed pack's trusted test
-        // runs here. All code from the head still runs inside Seatbelt.
-        preparing = "installed macOS sandbox test";
-        const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
-        await new Promise((resolve, reject) => {
-          const probe = spawn(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${SANDBOX_TEST}`, path.join(scriptDir, "host-verification-sandbox.test.mjs")],
-            { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 180_000 });
-          probe.once("error", reject);
-          probe.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `signal ${signal}` : `exit ${code}`)));
-        });
-        requireMacTests(fs.readFileSync(log, "utf8"), [SANDBOX_TEST]);
+        // runs here (once per boot for the installed sandbox files). All code
+        // from the head still runs inside Seatbelt.
+        const sandboxSelfHash = crypto.createHash("sha256")
+          .update(fs.readFileSync(path.join(scriptDir, "host-verification-sandbox.mjs")))
+          .update(fs.readFileSync(path.join(scriptDir, "host-verification-sandbox.test.mjs")))
+          .digest("hex");
+        const skipSelfTest = process.env.MONO_REQUIRE_HOST_SANDBOX !== "1" &&
+          isBootProbeCached("darwin-mono-sandbox-test", sandboxSelfHash, { cacheFile: probeCacheFile });
+        if (!skipSelfTest) {
+          preparing = "installed macOS sandbox test";
+          const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
+          await new Promise((resolve, reject) => {
+            const probe = spawn(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${SANDBOX_TEST}`, path.join(scriptDir, "host-verification-sandbox.test.mjs")],
+              { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 180_000 });
+            probe.once("error", reject);
+            probe.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `signal ${signal}` : `exit ${code}`)));
+          });
+          requireMacTests(fs.readFileSync(log, "utf8"), [SANDBOX_TEST]);
+          recordBootProbeSuccess("darwin-mono-sandbox-test", sandboxSelfHash, { cacheFile: probeCacheFile });
+        }
       }
     } catch (cause) {
       const error = `${preparing} failed: ${cause.message}`;
       fs.writeSync(fd, error + "\n");
       if (!cause?.volumeCleanupFailed) {
-        releaseAttempted = true;
         removeHostCheckout(evidenceRoot, collectionId);
       }
       return { command, args, host: true, head, exitCode: 1, error, durationMs: Date.now() - startedAt, log, tail: error };
@@ -1199,6 +1238,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     fs.closeSync(fd);
     // Descendants left by the command could still write evidence: the whole group ends before the evidence check.
     const descendants = group ? await stopHostGroup(group, procStart, { procStartEpoch, leaderExited: exited }) : null;
+    keepWarmClaim = Boolean(descendants);
     slot.setStop(null);
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }
@@ -1214,11 +1254,15 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
   } finally {
     try { fs.closeSync(fd); } catch {}
     if (tempRoot) await reapHostTempProcesses(tempRoot, { startedAt }).catch(() => {});
-    if (checkout !== staging) {
-      if (!releaseAttempted) releaseVerificationVolume(staging);
-    } else if (tempRoot && !fs.existsSync(staging + '.mount')) {
+    if (warmMount) {
+      // Keep the warm APFS volume mounted; only wipe its temporary directory when safe.
+      if (!keepWarmClaim) {
+        try { cleanWarmTempDir(warmMount); } catch {}
+      }
+    } else if (tempRoot) {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
+    warmSlot?.release(keepWarmClaim);
   }
 }
 export const VERIFICATION_SOURCES = ["host", "ci", "worker"];
@@ -1663,9 +1707,8 @@ export async function verifyPreflight(request, live = null, allowPending = false
   requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
   const pins = checkCollectionRequest(request, { checkHistory: false });
   if (request.collect !== true) return verifyPreflightBound(request, pins, live, allowPending, io);
-  const ciVerified = pins?.ciVerification ? readCiVerified(request.head, pins.ciVerification.check, request.pins) : null;
-  const monoCiParallel = isMonoCiReview(pins);
-  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true && !ciVerified && !monoCiParallel, { gate: true });
+  const ciParallel = Boolean(pins?.ciVerification) && !(pins.hostVerification === true && Boolean(readCiFallback(request.head, request.pins)));
+  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true && !ciParallel, { gate: true });
   try {
     if (running && ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file))
       throw new RoundWaiting("the collector must recover this collection's interrupted host verification before a gate can resume it");
@@ -1725,10 +1768,9 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   const hasUrgentBot = Boolean(pins && needsGreptileDecision(pins) && request.prRemarks?.some(item => item.source === 'bot' && item.urgent));
   const hostVerify = pins?.hostVerification === true;
   const ciPinned = Boolean(pins?.ciVerification);
-  const monoCiParallel = isMonoCiReview(pins);
   const closedRefusal = prior => prior?.spent >= RECHECK_ROUND
     ? `review round limit reached (${ROUND_LIMIT} strict rounds + 1 recheck); no further review rounds allowed`
-    : `review round spent (1 of 1 on this task attempt); ${monoCiParallel ? CI_FAST_FIX : hostVerify ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}`;
+    : `review round spent (1 of 1 on this task attempt); ${ciPinned ? CI_FAST_FIX : hostVerify ? HOST_FAST_FIX : FAST_FIX}`;
   const evidenceRoot = preflightEvidenceRoot(request);
   validateEvidenceGrants(request.packRoot ?? request.skillsRoot, request.workerWritableRoots, 'packRoot');
   validateEvidenceGrants(request.skillsRoot, request.workerWritableRoots, 'installed skillsRoot');
@@ -1952,22 +1994,16 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
     });
     remarkReuse();
-    // MONO-1078: Mono ciVerification always checks the latest CI run on GitHub rather than trusting a cached ci-verified file.
-    const ciVerified = ciPinned && !monoCiParallel ? readCiVerified(head, pins.ciVerification.check, request.pins) : null;
-    let verification = ciVerified
-      ? {
-          command: request.verification.command,
-          args: request.verification.args,
-          source: "ci",
-          exitCode: 0,
-          ci: { check: ciVerified.check, head: ciVerified.head, runId: ciVerified.runId },
-        }
-      : {
-          command: request.verification.command,
-          args: request.verification.args,
-          ...(ciPinned ? { source: hostVerify ? "host" : "worker" } : {}),
-          exitCode: null,
-        };
+    // MONO-1102: every ciVerification repo checks the latest live CI run in parallel with review,
+    // except explicit workerVerification requests (validated against head-bound ci-fallback) or host fallback.
+    const ciWorkerRequest = ciPinned && !hostVerify && workerCheck !== undefined;
+    const ciHostFallback = ciPinned && hostVerify && Boolean(readCiFallback(head, request.pins));
+    let verification = {
+      command: request.verification.command,
+      args: request.verification.args,
+      ...(ciPinned ? { source: ciWorkerRequest ? "worker" : ciHostFallback ? "host" : "ci" } : {}),
+      exitCode: null,
+    };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of
     // this head. Waiting and mismatches are refusals: no round, no reviewer, no host run, never a not-reviewed.
     const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.attemptSpent, head });
@@ -2037,14 +2073,15 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     const reviewContextDigest = () => canonical({ contractDigest, spent: prior.spent, notReviewed: prior.notReviewed,
       record: prior.record ?? null, taskChanges: taskChangeRecords ?? [], cleanHead: postCleanOf(prior, attemptReceipts).cleanHead });
     let parallelReview = null, parallelReviewDigest = null;
-    // MONO-1078: for Mono with ciVerification, start the selected review immediately in parallel with
-    // the latest GitHub validate check on this exact commit and tree, without reserving a host-run or
-    // running full host verification before review. Fail fast if CI concludes red/mismatched/stale.
-    if (monoCiParallel && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    // MONO-1102: for every ciVerification repo, start review immediately in parallel with
+    // the latest GitHub CI check on this exact commit without reserving a host-run or waiting
+    // serially before collection. Fail fast if CI concludes red/mismatched/stale.
+    if (ciPinned && !ciWorkerRequest && !ciHostFallback && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const ciAbort = new AbortController();
       const reviewAbort = new AbortController();
       const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
       parallelReviewDigest = startReview ? reviewContextDigest() : null;
+      process.stderr.write(`${new Date().toISOString()} ci wait start ${head}\n`);
       const ciPromise = (io.watchPinnedCiCheck ?? watchPinnedCiCheck)({
         pins,
         repo,
@@ -2072,12 +2109,19 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       try {
         ci = await ciPromise;
       } catch (error) {
+        process.stderr.write(`${new Date().toISOString()} ci wait end ${head} error\n`);
         reviewAbort.abort();
         if (reviewPromise && !io.runReviewRound) await reviewPromise.catch(() => {});
         throw error;
       } finally {
         ciAbort.abort();
       }
+      const ciOutcome = ci.status === "green"
+        ? "success"
+        : ci.status === "stale" ? "head-changed"
+        : ci.status === "red" ? `red-${ci.conclusion ?? "failure"}`
+        : ci.status;
+      process.stderr.write(`${new Date().toISOString()} ci wait end ${head} ${ciOutcome}\n`);
       if (ci.status === "green") {
         if (reviewPromise) {
           const [reviewRes] = await Promise.allSettled([reviewPromise]);
@@ -2111,22 +2155,27 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         };
       }
     }
-    // Skipped when CI verification already proved this exact head (U7/U8) or where the answer is blocked anyway.
-    else if (hostVerify && !ciVerified && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    // Host verification runs in parallel with review (warm Seatbelt checkout/volume) rather than serially before it.
+    else if (hostVerify && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const mono = standardMono(pins);
       const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base, pins);
-      if (passed) verification = { ...passed.verification, ...(ciPinned ? { source: "host" } : {}), reusedFrom: passed.runId };
+      if (passed) verification = { ...passed.verification, reusedFrom: passed.runId };
       else if (canUseReviewCI(pins, repo, head, base)) {
         // CI wait, focused macOS tests and model review each depend only on the pushed head: run them concurrently.
         const ciAbort = new AbortController();
+        const reviewAbort = new AbortController();
         const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
         parallelReviewDigest = startReview ? reviewContextDigest() : null;
         const ciPromise = reviewCI(pins, repo, head, base, { signal: ciAbort.signal });
         const macPromise = runAndSettleHost({ ...request.verification, macOnly: true, mono }).then(result => {
-          if (result.busy !== undefined || !consistency.passed || result.exitCode !== 0) ciAbort.abort();
+          if (result.busy !== undefined || !consistency.passed || result.exitCode !== 0) {
+            ciAbort.abort();
+            reviewAbort.abort();
+          }
           return result;
-        }, error => { ciAbort.abort(); throw error; });
-        const reviewPromise = startReview ? executeReview(prior.record, prior) : null;
+        }, error => { ciAbort.abort(); reviewAbort.abort(); throw error; });
+        const reviewPromise = startReview ? executeReview(prior.record, prior, { signal: reviewAbort.signal }) : null;
+        reviewPromise?.catch(() => {});
         const [ciRes, macRes, reviewRes] = await Promise.allSettled([ciPromise, macPromise, reviewPromise]);
         ciAbort.abort();
         if (macRes.status === 'rejected') throw macRes.reason;
@@ -2143,7 +2192,30 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         }
         else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
       }
-      else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
+      else {
+        const reviewAbort = new AbortController();
+        const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
+        parallelReviewDigest = startReview ? reviewContextDigest() : null;
+        const reviewPromise = startReview ? executeReview(prior.record, prior, { signal: reviewAbort.signal }) : null;
+        reviewPromise?.catch(() => {});
+        try {
+          verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
+        } catch (error) {
+          reviewAbort.abort();
+          if (reviewPromise && !io.runReviewRound) await reviewPromise.catch(() => {});
+          throw error;
+        }
+        const hostOk = verification.busy === undefined && consistency.passed && verification.exitCode === 0;
+        if (reviewPromise) {
+          if (hostOk) {
+            const [reviewRes] = await Promise.allSettled([reviewPromise]);
+            parallelReview = reviewRes;
+          } else {
+            reviewAbort.abort();
+            if (!io.runReviewRound) await reviewPromise.catch(() => {});
+          }
+        }
+      }
       if (ciPinned && verification.source === undefined) verification = { ...verification, source: "host" };
     }
     // Re-validated fresh after any host run, right before the round: a run that changed the approved design (or the
