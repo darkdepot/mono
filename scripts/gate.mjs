@@ -28,7 +28,7 @@ import {
   recordBootProbeSuccess,
   sandboxProbeCacheFile,
 } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, pinsHistoryFloorNs, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -1678,7 +1678,7 @@ export function issuePasses(root, issue, used) {
     list.push(pinsFile);
   }
   for (const [evidenceRoot, pinsFiles] of pinsByEvidenceRoot) {
-    for (const { receipt } of receiptHistoryEntries(evidenceRoot)) {
+    for (const { receipt } of receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(pinsFiles) })) {
       if (!pinsFiles.some(pinsFile => sameAttempt(receipt.pins?.file, pinsFile))) continue;
       const review = receipt.review;
       // A reused round repeats a pass; refused and not-reviewed collections are none.
@@ -1765,9 +1765,27 @@ const receiptWork = review => review.workCauses ?? [reasonCause(review.reason)].
 // The history folder is outside every worker grant; a receipt whose host verification did not finish is skipped,
 // and a host run that plants or edits one fails consistency (review-rounds.mjs evidenceSnapshot).
 const attemptKey = pinsFile => /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a([1-9][0-9]*)$/.exec(path.basename(path.dirname(pinsFile ?? '')));
-export function sourceReceipts(evidenceRoot, pinsFile, current) {
-  const own = attemptKey(pinsFile), history = path.join(evidenceRoot, "history");
-  if (!own) return [];
+function earlierAttemptPinsFiles(pinsFile) {
+  const own = attemptKey(pinsFile);
+  if (!own || Number(own[2]) <= 1) return [];
+  const dispatchDir = path.dirname(path.dirname(pinsFile));
+  const earlier = [];
+  for (let attempt = 1; attempt < Number(own[2]); attempt++) {
+    const candidate = path.join(dispatchDir, `${own[1]}-a${attempt}`, "pins.json");
+    try {
+      if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isFile()) earlier.push(candidate);
+    } catch (error) {
+      if (["EACCES", "EPERM"].includes(error.code)) throw error;
+    }
+  }
+  return earlier;
+}
+export function sourceReceipts(evidenceRoot, pinsFile, current, scannedEntries = null) {
+  const own = attemptKey(pinsFile);
+  if (!own || Number(own[2]) <= 1) return [];
+  const earlierPins = earlierAttemptPinsFiles(pinsFile);
+  if (!earlierPins.length) return [];
+  const dispatchDir = path.dirname(path.dirname(pinsFile));
   const pinsOf = new Map();
   const sameBranch = file => {
     if (!pinsOf.has(file)) {
@@ -1782,19 +1800,17 @@ export function sourceReceipts(evidenceRoot, pinsFile, current) {
     }
     return pinsOf.get(file);
   };
-  return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
-    try {
-      regularEvidence(path.join(history, name));
-      const receipt = readJson(path.join(history, name)).receipt, file = receipt?.pins?.file, key = attemptKey(file);
-      const earlier = key && path.dirname(path.dirname(file)) === path.dirname(path.dirname(pinsFile)) && key[1] === own[1] && Number(key[2]) < Number(own[2]);
-      return earlier && receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true && receipt.risk === current.risk &&
-        (receipt.critical ?? null) === (current.critical ?? null) && !receiptHasOpenHostRun(evidenceRoot, receipt) &&
-        sameBranch(file) ? [receipt] : [];
-    } catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; return []; }
+  const entries = scannedEntries ?? receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(earlierPins), rejectHardLinks: false });
+  return entries.flatMap(({ receipt }) => {
+    const file = receipt?.pins?.file, key = attemptKey(file);
+    const earlier = key && path.dirname(path.dirname(file)) === dispatchDir && key[1] === own[1] && Number(key[2]) < Number(own[2]);
+    return earlier && receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true && receipt.risk === current.risk &&
+      (receipt.critical ?? null) === (current.critical ?? null) && !receiptHasOpenHostRun(evidenceRoot, receipt) &&
+      sameBranch(file) ? [receipt] : [];
   }).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
 }
 function receiptHistory(evidenceRoot, pinsFile) {
-  return receiptHistoryEntries(evidenceRoot).flatMap(({ receipt }) =>
+  return receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(pinsFile) }).flatMap(({ receipt }) =>
     sameAttempt(receipt.pins?.file, pinsFile) ? [receipt] : []);
 }
 
@@ -1883,14 +1899,12 @@ export function reviewContext(request, pins, liveTip = null) {
   const base = git(repo, "merge-base", head, reviewBaseTip(repo, request.baseRef, liveTip));
   return { head, base, ...attemptContext(request, pins, head, base) };
 }
-// The attempt's contract (with its task changes) and round history (with review retries): every
-// decision taken from a control file beside the pins. A collection with a host run reads it again once its run opened.
-function attemptContext(request, pins, head, base) {
+function attemptContract(request, pins) {
   let contract = null, contractDigest = null;
-  if (!pins || !request.pins) return { contract, contractDigest, history: null, receipts: [] };
+  if (!pins || !request.pins) return { contract, contractDigest, taskChangeRecords: [] };
   const pinnedIssue = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1];
   const file = path.join(pins.fullSnapshot?.directory ?? path.join(path.dirname(request.pins.file), "snapshot"), `issue-${pinnedIssue}.md`);
-  if (!pinnedIssue || !fs.lstatSync(file, { throwIfNoEntry: false })) return { contract, contractDigest, history: null, receipts: [] };
+  if (!pinnedIssue || !fs.lstatSync(file, { throwIfNoEntry: false })) return { contract, contractDigest, taskChangeRecords: [] };
   contract = fs.readFileSync(protectedInput(file, "review snapshot", [
     ...(request.workerWritableRoots ?? []), ...workerGrants(request.root),
   ]), "utf8");
@@ -1900,11 +1914,23 @@ function attemptContext(request, pins, head, base) {
   for (const change of taskChangeRecords)
     contract += `\n\n## Изменение задачи ${change.number} (${change.url})\n${change.text}`;
   contractDigest = digest(contract);
+  return { contract, contractDigest, taskChangeRecords };
+}
+// The attempt's contract (with its task changes) and round history (with review retries): every
+// decision taken from a control file beside the pins. A collection with a host run reads it again once its run opened.
+function attemptContext(request, pins, head, base) {
+  const { contract, contractDigest, taskChangeRecords } = attemptContract(request, pins);
+  if (contract === null) return { contract, contractDigest, history: null, receipts: [] };
   // Review retries live beside the launch pins too, outside every worker grant; they never enter the contract.
-  const receipts = receiptHistory(request.evidenceRoot, request.pins.file), now = new Date().toISOString();
+  const earlierPins = earlierAttemptPinsFiles(request.pins.file);
+  const scanned = receiptHistoryEntries(request.evidenceRoot, { sinceNs: pinsHistoryFloorNs([request.pins.file, ...earlierPins]) });
+  const receipts = scanned.flatMap(({ receipt }) => sameAttempt(receipt.pins?.file, request.pins.file) ? [receipt] : []);
+  const now = new Date().toISOString();
   const repo = fs.realpathSync(request.worktree);
   const ancestor = (a, b) => { try { return a === b || git(repo, "merge-base", a, b) === a; } catch { return false; } };
-  const sources = sourceReceipts(request.evidenceRoot, request.pins.file, { worktree: pins.worktree, branch: pins.branch, risk: request.risk, critical: request.critical });
+  const sources = earlierPins.length
+    ? sourceReceipts(request.evidenceRoot, request.pins.file, { worktree: pins.worktree, branch: pins.branch, risk: request.risk, critical: request.critical }, scanned)
+    : [];
   const history = reviewHistory(receipts, { pins: request.pins, head, base, contractDigest, retries: reviewRetries(path.dirname(request.pins.file)), now, sources, ancestor });
   return { contract, contractDigest, history, taskChangeRecords, receipts };
 }
@@ -2648,7 +2674,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     // A task change arriving while the review ran invalidates the reviewed contract before the receipt is written.
     if (contractDigest && review.outcome !== 'refused' && review.outcome !== 'not-reviewed') {
       let latestDigest;
-      try { latestDigest = attemptContext(request, pins, head, base).contractDigest; }
+      try { latestDigest = attemptContract(request, pins).contractDigest; }
       catch (error) {
         consistency.passed = false; consistency.error ??= error.message;
         review = refuse(`collection consistency failed: ${consistency.error}`);
