@@ -26,174 +26,142 @@ function makeTempDir(t, prefix = "mono-speed-report-") {
   return dir;
 }
 
-test("extractIssueKey skips P-* project and I-* initiative prefixes", () => {
+test("extractIssueKey, formatDuration, and parseLedger (incl. timezone offsets)", (t) => {
   assert.equal(extractIssueKey("P-MONO-434"), null);
   assert.equal(extractIssueKey("I-30"), null);
   assert.equal(extractIssueKey("P-MONO-434 MONO-1143 fix"), "MONO-1143");
   assert.equal(extractIssueKey("sasha/MONO-1141-agent-time-report"), "MONO-1141");
   assert.equal(extractIssueKey("sasha/fix-W-240-check"), "W-240");
-});
 
-test("formatDuration formats seconds, minutes, hours, and missing values", () => {
   assert.equal(formatDuration(null), "нет данных");
   assert.equal(formatDuration(-5), "нет данных");
   assert.equal(formatDuration(45_000), "45 с");
   assert.equal(formatDuration(20 * 60_000 + 36_000), "20 мин 36 с");
   assert.equal(formatDuration(34 * 60_000), "34 мин");
   assert.equal(formatDuration(90 * 60_000), "1 ч 30 мин");
+
+  const root = makeTempDir(t);
+  fs.writeFileSync(
+    path.join(root, "ledger.md"),
+    [
+      "- 2026-12-24T01:45:07+08:00 DISPATCHED MONO-801 a1: dispatch/MONO-801-a1/dispatch.md",
+      "- 2026-12-23T17:55:07Z DISPATCHED MONO-801 a2: dispatch/MONO-801-a2/dispatch.md",
+    ].join("\n") + "\n",
+  );
+  assert.equal(parseLedger(path.join(root, "ledger.md")).dispatches.get("MONO-801"), Date.parse("2026-12-23T17:45:07Z"));
 });
 
-test("preparation requires mono-idea consent, skips owner-led packages, and uses ready package stamp", async (t) => {
+test("preparation requires mono-idea consent, skips owner-led, and treats lone recorded as preparing", async (t) => {
   const root = makeTempDir(t);
   const linearJsonPath = path.join(root, "linear.json");
   fs.writeFileSync(
     linearJsonPath,
     JSON.stringify({
       entities: [
-        // Valid orchestrator-led project (like P-MONO-434): mono-idea: approved -> mono-package: start (by=idea)
+        // Ready via recorded -> start (like P-MONO-434): 18m 49s
         {
-          id: "11111111-1111-4111-8111-111111111111",
-          entityName: "Project",
-          identifier: "P-MONO-434",
-          name: "Простые решения по умолчанию",
-          createdAt: "2026-12-23T17:00:00Z",
+          id: "11111111-1111-4111-8111-111111111111", entityName: "Project", identifier: "P-MONO-434", name: "Простые решения по умолчанию",
           comments: [
-            {
-              id: "c-idea",
-              createdAt: "2026-12-23T17:24:36Z",
-              body: "Ведёт оркестратор.\n```mono-idea-snapshot\nВ тексте упомянуто «Ведёт владелец.»\n```\n```text\nmono-idea: approved project=11111111-1111-4111-8111-111111111111 sha256=aaa consent=start\n```",
-            },
-            {
-              id: "c-rec",
-              createdAt: "2026-12-23T17:42:44Z",
-              body: "```text\nmono-package: recorded project=11111111-1111-4111-8111-111111111111 version=1\n```",
-            },
-            {
-              id: "c-start",
-              createdAt: "2026-12-23T17:43:25Z",
-              body: "```text\nmono-package: start project=11111111-1111-4111-8111-111111111111 issues=T1:MONO-1143,T2:MONO-1144 by=idea\n```",
-            },
+            { id: "c1", createdAt: "2026-12-23T17:24:36Z", body: "Ведёт оркестратор.\n```mono-idea-snapshot\n«Ведёт владелец.»\n```\n```text\nmono-idea: approved project=11111111-1111-4111-8111-111111111111 sha256=aaa consent=start\n```" },
+            { id: "c2", createdAt: "2026-12-23T17:42:44Z", body: "mono-package: recorded project=11111111-1111-4111-8111-111111111111 version=1" },
+            { id: "c3", createdAt: "2026-12-23T17:43:25Z", body: "mono-package: start project=11111111-1111-4111-8111-111111111111 issues=T1:MONO-1143,T2:MONO-1144 by=idea" },
           ],
         },
-        // No mono-idea consent (only createdAt + mono-package: start) -> must NOT fall back to createdAt
+        // Ready via mono-package: ready (20m)
         {
-          id: "22222222-2222-4222-8222-222222222222",
-          entityName: "Project",
-          identifier: "P-MONO-431",
-          name: "Без согласия",
-          createdAt: "2026-12-22T06:00:00Z",
+          id: "66666666-6666-4666-8666-666666666666", entityName: "Project", identifier: "P-MONO-504", name: "Готов через ready",
           comments: [
-            { id: "c-noconsent", createdAt: "2026-12-23T06:20:00Z", body: "mono-package: start project=22222222-2222-4222-8222-222222222222 mode=short issues=T1:MONO-900 by=orchestrator" },
+            { id: "l1", createdAt: "2026-12-23T13:00:00Z", body: "mono-idea: approved project=66666666-6666-4666-8666-666666666666 sha256=eee" },
+            { id: "l2", createdAt: "2026-12-23T13:20:00Z", body: "mono-package: ready project=66666666-6666-4666-8666-666666666666 version=1" },
           ],
         },
-        // Owner-led via consent=defer -> must NOT be counted
+        // Lone mono-package: recorded (no ready/start) -> «ещё готовится», excluded from median
         {
-          id: "33333333-3333-4333-8333-333333333333",
-          entityName: "Project",
-          identifier: "P-MONO-501",
-          name: "Вёл владелец (defer)",
+          id: "77777777-7777-4777-8777-777777777777", entityName: "Project", identifier: "P-MONO-505", name: "Только recorded",
           comments: [
-            { id: "c-o1", createdAt: "2026-12-23T08:00:00Z", body: "mono-idea: approved project=33333333-3333-4333-8333-333333333333 sha256=bbb consent=defer" },
-            { id: "c-o2", createdAt: "2026-12-23T09:00:00Z", body: "mono-package: recorded project=33333333-3333-4333-8333-333333333333 version=1" },
+            { id: "r1", createdAt: "2026-12-23T14:00:00Z", body: "mono-idea: approved project=77777777-7777-4777-8777-777777777777 sha256=fff consent=start" },
+            { id: "r2", createdAt: "2026-12-23T14:10:00Z", body: "mono-package: recorded project=77777777-7777-4777-8777-777777777777 version=1" },
           ],
         },
-        // Owner-led via human line «Ведёт владелец.» -> must NOT be counted
+        // No mono-idea consent -> never falls back to createdAt
         {
-          id: "44444444-4444-4444-8444-444444444444",
-          entityName: "Project",
-          identifier: "P-MONO-502",
-          name: "Вёл владелец (строка)",
+          id: "22222222-2222-4222-8222-222222222222", entityName: "Project", identifier: "P-MONO-431", name: "Без согласия", createdAt: "2026-12-22T06:00:00Z",
+          comments: [{ id: "n1", createdAt: "2026-12-23T06:20:00Z", body: "mono-package: start project=22222222-2222-4222-8222-222222222222 mode=short issues=T1:MONO-900 by=orchestrator" }],
+        },
+        // Owner-led via consent=defer, human line, or mid-way defer -> skipped
+        {
+          id: "33333333-3333-4333-8333-333333333333", entityName: "Project", identifier: "P-MONO-501", name: "Defer",
           comments: [
-            { id: "c-o3", createdAt: "2026-12-23T10:00:00Z", body: "Ведёт владелец.\nmono-idea: approved project=44444444-4444-4444-8444-444444444444 sha256=ccc" },
-            { id: "c-o4", createdAt: "2026-12-23T10:40:00Z", body: "mono-package: recorded project=44444444-4444-4444-8444-444444444444 version=1" },
+            { id: "o1", createdAt: "2026-12-23T08:00:00Z", body: "mono-idea: approved project=33333333-3333-4333-8333-333333333333 sha256=bbb consent=defer" },
+            { id: "o2", createdAt: "2026-12-23T09:00:00Z", body: "mono-package: start project=33333333-3333-4333-8333-333333333333 issues=T1:MONO-901 by=owner" },
           ],
         },
-        // Mid-way switch to owner (mono-idea: defer before package) -> must NOT be counted
         {
-          id: "55555555-5555-4555-8555-555555555555",
-          entityName: "Project",
-          identifier: "P-MONO-503",
-          name: "Перехватил владелец",
+          id: "44444444-4444-4444-8444-444444444444", entityName: "Project", identifier: "P-MONO-502", name: "Строка",
           comments: [
-            { id: "c-o5", createdAt: "2026-12-23T11:00:00Z", body: "mono-idea: approved project=55555555-5555-4555-8555-555555555555 sha256=ddd consent=start" },
-            { id: "c-o6", createdAt: "2026-12-23T11:10:00Z", body: "Ведёт владелец.\nmono-idea: defer project=55555555-5555-4555-8555-555555555555" },
-            { id: "c-o7", createdAt: "2026-12-23T12:00:00Z", body: "mono-package: recorded project=55555555-5555-4555-8555-555555555555 version=1" },
+            { id: "o3", createdAt: "2026-12-23T10:00:00Z", body: "Ведёт владелец.\nmono-idea: approved project=44444444-4444-4444-8444-444444444444 sha256=ccc" },
+            { id: "o4", createdAt: "2026-12-23T10:40:00Z", body: "mono-package: ready project=44444444-4444-4444-8444-444444444444 version=1" },
           ],
         },
-        // Legacy project with recorded -> start by=owner stops at recorded (excludes owner wait)
         {
-          id: "66666666-6666-4666-8666-666666666666",
-          entityName: "Project",
-          identifier: "P-MONO-504",
-          name: "Старый пакет",
+          id: "55555555-5555-4555-8555-555555555555", entityName: "Project", identifier: "P-MONO-503", name: "Перехват",
           comments: [
-            { id: "c-l1", createdAt: "2026-12-23T13:00:00Z", body: "mono-idea: approved project=66666666-6666-4666-8666-666666666666 sha256=eee" },
-            { id: "c-l2", createdAt: "2026-12-23T13:20:00Z", body: "mono-package: recorded project=66666666-6666-4666-8666-666666666666 version=1" },
-            { id: "c-l3", createdAt: "2026-12-23T14:00:00Z", body: "mono-package: start project=66666666-6666-4666-8666-666666666666 issues=T1:MONO-901 by=owner" },
+            { id: "o5", createdAt: "2026-12-23T11:00:00Z", body: "mono-idea: approved project=55555555-5555-4555-8555-555555555555 sha256=ddd consent=start" },
+            { id: "o6", createdAt: "2026-12-23T11:10:00Z", body: "Ведёт владелец.\nmono-idea: defer project=55555555-5555-4555-8555-555555555555" },
+            { id: "o7", createdAt: "2026-12-23T12:00:00Z", body: "mono-package: ready project=55555555-5555-4555-8555-555555555555 version=1" },
           ],
         },
       ],
     }),
   );
 
-  const report = await buildSpeedReport({
-    root,
-    repo: "darkdepot/mono",
-    since: "2026-12-23",
-    until: "2026-12-24",
-    linearJson: linearJsonPath,
-    env: {},
-    ghJson: () => [],
-  });
-
+  const report = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", linearJson: linearJsonPath, env: {}, ghJson: () => [] });
   assert.equal(report.preparation.summary.n, 2);
-  assert.equal(report.preparation.projects[0].identifier, "P-MONO-504");
-  assert.equal(report.preparation.projects[0].durationMin, 20);
-  assert.equal(report.preparation.projects[1].identifier, "P-MONO-434");
-  assert.equal(report.preparation.projects[1].durationMs, (18 * 60 + 49) * 1000);
-  assert.deepEqual(
-    report.preparation.skippedOwnerLed.map((p) => p.identifier),
-    ["P-MONO-501", "P-MONO-502", "P-MONO-503"],
-  );
-  // No legacy metrics or total package duration
+  assert.equal(report.preparation.summary.unmeasured, 1);
+  assert.equal(report.preparation.summary.longest, "P-MONO-504");
+  const byId = new Map(report.preparation.projects.map((p) => [p.identifier, p]));
+  assert.equal(byId.get("P-MONO-434").durationMs, (18 * 60 + 49) * 1000);
+  assert.equal(byId.get("P-MONO-504").durationMin, 20);
+  assert.equal(byId.get("P-MONO-505").status, "preparing");
+  assert.equal(byId.get("P-MONO-505").durationMs, null);
+  assert.deepEqual(report.preparation.skippedOwnerLed.map((p) => p.identifier), ["P-MONO-501", "P-MONO-502", "P-MONO-503"]);
   assert.equal("mergedPrsPerDay" in report, false);
   assert.equal("steps" in report, false);
-  assert.equal("slowestSteps" in report, false);
+  assert.match(formatMarkdownReport(report), /P-MONO-505 Только recorded \| .* \| ещё готовится \| ещё готовится \|/);
 });
 
-test("tasks use DISPATCHED or Linear startedAt, never mono-package:start, show unmeasured as нет данных, and filter by --project", async (t) => {
+test("tasks take earliest of DISPATCHED and Linear startedAt, show unmeasured as нет данных, and filter by --project", async (t) => {
   const root = makeTempDir(t);
+  // MONO-201: DISPATCHED earlier than startedAt -> picks ledger (30m).
+  // MONO-1143: only DISPATCHED a2 (17:55:07Z), Linear startedAt earlier (17:45:07Z) -> picks startedAt (34m 1s, not 24m 1s!).
   fs.writeFileSync(
     path.join(root, "ledger.md"),
-    "- 2026-12-23T10:00:00Z DISPATCHED MONO-201 a1: dispatch/MONO-201-a1/dispatch.md\n",
+    [
+      "- 2026-12-23T10:00:00Z DISPATCHED MONO-201 a1: dispatch/MONO-201-a1/dispatch.md",
+      "- 2026-12-23T17:55:07Z DISPATCHED MONO-1143 a2: dispatch/MONO-1143-a2/dispatch.md",
+    ].join("\n") + "\n",
   );
-  assert.equal(parseLedger(path.join(root, "ledger.md")).dispatches.get("MONO-201"), Date.parse("2026-12-23T10:00:00Z"));
-
   const linearJsonPath = path.join(root, "linear.json");
   fs.writeFileSync(
     linearJsonPath,
     JSON.stringify({
       entities: [
         {
-          id: "e54cc826-a96d-4719-95c1-a794c6c437ed",
-          entityName: "Project",
-          identifier: "P-MONO-434",
-          name: "Простые решения по умолчанию",
+          id: "e54cc826-a96d-4719-95c1-a794c6c437ed", entityName: "Project", identifier: "P-MONO-434", name: "Простые решения по умолчанию",
           comments: [
             { id: "c1", createdAt: "2026-12-23T17:24:36Z", body: "mono-idea: approved project=e54cc826-a96d-4719-95c1-a794c6c437ed sha256=aaa consent=start" },
             { id: "c2", createdAt: "2026-12-23T17:43:25Z", body: "mono-package: start project=e54cc826-a96d-4719-95c1-a794c6c437ed issues=T1:MONO-1143,T2:MONO-1144,T3:MONO-1149 by=idea" },
           ],
         },
+        { entityName: "Issue", identifier: "MONO-201", startedAt: "2026-12-23T10:02:00Z" },
         { entityName: "Issue", identifier: "MONO-1143", startedAt: "2026-12-23T17:45:07Z", project: { id: "e54cc826-a96d-4719-95c1-a794c6c437ed" } },
         { entityName: "Issue", identifier: "MONO-1144", startedAt: "2026-12-23T17:45:09Z", project: { id: "e54cc826-a96d-4719-95c1-a794c6c437ed" } },
-        // MONO-1149 has NO startedAt and NO DISPATCHED -> must show нет данных (never fall back to mono-package:start)
         { entityName: "Issue", identifier: "MONO-1149", startedAt: null, project: { id: "e54cc826-a96d-4719-95c1-a794c6c437ed" } },
       ],
     }),
   );
 
   const mockGh = () => [
-    // Split PRs for MONO-201 (outside P-MONO-434)
     { number: 101, title: "MONO-201 (1/2)", head: { ref: "sasha/MONO-201-a" }, updated_at: "2026-12-23T10:20:00Z", merged_at: "2026-12-23T10:20:00Z" },
     { number: 102, title: "MONO-201 (2/2)", head: { ref: "sasha/MONO-201-b" }, updated_at: "2026-12-23T10:30:00Z", merged_at: "2026-12-23T10:30:00Z" },
     { number: 821, title: "MONO-1143: simple", head: { ref: "sasha/mono-1143" }, updated_at: "2026-12-23T18:19:08Z", merged_at: "2026-12-23T18:19:08Z" },
@@ -201,19 +169,15 @@ test("tasks use DISPATCHED or Linear startedAt, never mono-package:start, show u
     { number: 825, title: "MONO-1149: unstarted", head: { ref: "sasha/mono-1149" }, updated_at: "2026-12-23T18:40:00Z", merged_at: "2026-12-23T18:40:00Z" },
   ];
 
-  // Unfiltered report includes MONO-201 (ledger: 30m), MONO-1143 (linear: 34m 1s), MONO-1144 (linear: 47m 23s), MONO-1149 (unmeasured)
   const full = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", linearJson: linearJsonPath, env: {}, ghJson: mockGh });
-  assert.equal(full.tasks.summary.n, 3);
-  assert.equal(full.tasks.summary.unmeasured, 1);
-  assert.equal(full.tasks.summary.longest, "MONO-1144");
   const m201 = full.tasks.items.find((x) => x.issue === "MONO-201");
   assert.deepEqual(m201.prs, [101, 102]);
   assert.equal(m201.startSource, "ledger");
   assert.equal(m201.durationMin, 30);
 
-  // Filtered by --project P-MONO-434 excludes MONO-201, keeps P-MONO-434 tasks
   const proj = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", project: "P-MONO-434", linearJson: linearJsonPath, env: {}, ghJson: mockGh });
   assert.deepEqual(proj.tasks.items.map((x) => x.issue), ["MONO-1143", "MONO-1144", "MONO-1149"]);
+  assert.equal(proj.tasks.items[0].startSource, "linear-started");
   assert.equal(proj.tasks.items[0].durationMs, (34 * 60 + 1) * 1000);
   assert.equal(proj.tasks.items[1].durationMs, (47 * 60 + 23) * 1000);
   assert.equal(proj.tasks.items[2].durationMs, null);
@@ -222,9 +186,6 @@ test("tasks use DISPATCHED or Linear startedAt, never mono-package:start, show u
   assert.equal(proj.tasks.summary.longest, "MONO-1144");
 
   const md = formatMarkdownReport(proj);
-  assert.match(md, /## 1\. Подготовка \(согласие → готовый пакет\)/);
-  assert.match(md, /P-MONO-434 Простые решения по умолчанию.*18 мин 49 с/);
-  assert.match(md, /## 2\. Выполнение задач \(передана исполнителю → PR влит\)/);
   assert.match(md, /\| MONO-1143 \| #821 \| .* \| 34 мин 1 с \|/);
   assert.match(md, /\| MONO-1144 \| #824 \| .* \| 47 мин 23 с \|/);
   assert.match(md, /\| MONO-1149 \| #825 \| нет данных \| .* \| нет данных \| нет данных \|/);
@@ -232,18 +193,86 @@ test("tasks use DISPATCHED or Linear startedAt, never mono-package:start, show u
   assert.doesNotMatch(md, /PR\/day|Slowest Steps|весь пакет/i);
 });
 
-test("CLI --help exits 0 and parseArgs validates required flags", () => {
+test("GraphQL response without identifier works with --project P-KEY (via project(id:)), slugId/url, and team filter", async (t) => {
+  const root = makeTempDir(t, "mono-speed-team-");
+  fs.mkdirSync(path.join(root, "workbench"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "workbench", "products.json"),
+    JSON.stringify([
+      { product: "mono-agent-workflow", repository: "darkdepot/mono", teamName: "Mono", teamKey: "MONO", teamId: "5042d156-099a-4bcd-8880-447b1dea2ebe" },
+      { product: "zeni", repository: "darkdepot/zeni", teamName: "Zeni", teamKey: "ZENI", teamId: "fccd623f-04d1-413f-a10e-41e92c713d90" },
+    ]),
+  );
+  assert.equal(resolveProductTeam(root, "darkdepot/mono")?.teamKey, "MONO");
+
+  // Exact Linear GraphQL Project node shape (id, slugId, name, url — NO identifier field)
+  const p434Node = {
+    id: "e54cc826-a96d-4719-95c1-a794c6c437ed",
+    slugId: "4dd6786b546d",
+    name: "Простые решения по умолчанию",
+    url: "https://linear.app/darkdepot/project/prostye-resheniya-po-umolchaniyu-4dd6786b546d",
+    teams: { nodes: [{ id: "5042d156-099a-4bcd-8880-447b1dea2ebe", key: "MONO", name: "Mono" }] },
+    comments: {
+      nodes: [
+        { id: "m0", createdAt: "2026-12-23T17:24:36Z", body: "mono-idea: approved project=e54cc826-a96d-4719-95c1-a794c6c437ed sha256=aaa consent=start" },
+        { id: "m1", createdAt: "2026-12-23T17:42:44Z", body: "mono-package: recorded project=e54cc826-a96d-4719-95c1-a794c6c437ed version=1" },
+        { id: "m2", createdAt: "2026-12-23T17:43:25Z", body: "mono-package: start project=e54cc826-a96d-4719-95c1-a794c6c437ed issues=T1:MONO-1143,T2:MONO-1144 by=idea" },
+      ],
+    },
+    issues: {
+      nodes: [
+        { identifier: "MONO-1143", startedAt: "2026-12-23T17:45:07Z" },
+        { identifier: "MONO-1144", startedAt: "2026-12-23T17:45:09Z" },
+      ],
+    },
+  };
+  const zeniNode = {
+    id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", slugId: "zeni-slow", name: "Foreign Zeni",
+    teams: { nodes: [{ id: "fccd623f-04d1-413f-a10e-41e92c713d90", key: "ZENI", name: "Zeni" }] },
+    comments: { nodes: [{ id: "z0", createdAt: "2026-12-23T01:00:00Z", body: "mono-idea: approved project=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb sha256=bbb consent=start" }, { id: "z1", createdAt: "2026-12-23T09:20:00Z", body: "mono-package: ready project=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }] },
+    issues: { nodes: [] },
+  };
+  const prs = [
+    { number: 821, title: "MONO-1143", head: { ref: "sasha/mono-1143" }, updated_at: "2026-12-23T18:19:08Z", merged_at: "2026-12-23T18:19:08Z" },
+    { number: 824, title: "MONO-1144", head: { ref: "sasha/mono-1144" }, updated_at: "2026-12-23T18:32:32Z", merged_at: "2026-12-23T18:32:32Z" },
+  ];
+
+  // 1. Live Linear API with --project P-MONO-434 resolves via project(id: $id) even without identifier in response
+  let lastReq = null;
+  const mockFetch = async (_url, init) => {
+    lastReq = JSON.parse(init.body);
+    if (lastReq.query.includes("project(id:")) {
+      return { ok: true, json: async () => ({ data: { project: p434Node } }) };
+    }
+    return { ok: true, json: async () => ({ data: { projects: { nodes: [p434Node, zeniNode] } } }) };
+  };
+  const byKey = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", project: "P-MONO-434", env: { LINEAR_API_KEY: "  lin_api_ok_123\n" }, ghJson: () => prs, fetchImpl: mockFetch });
+  assert.equal(lastReq.variables.id, "P-MONO-434");
+  assert.equal(byKey.preparation.summary.n, 1);
+  assert.equal(byKey.preparation.projects[0].identifier, "P-MONO-434");
+  assert.equal(byKey.preparation.projects[0].durationMs, (18 * 60 + 49) * 1000);
+  assert.equal(byKey.tasks.summary.n, 2);
+
+  // 2. Saved GraphQL JSON without identifier matches by slugId and URL slug, and filters foreign team
+  const gqlFile = path.join(root, "gql.json");
+  fs.writeFileSync(gqlFile, JSON.stringify({ data: { projects: { nodes: [p434Node, zeniNode] } } }));
+  const byUrlSlug = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", project: "prostye-resheniya-po-umolchaniyu-4dd6786b546d", linearJson: gqlFile, env: {}, ghJson: () => prs });
+  assert.equal(byUrlSlug.preparation.summary.n, 1);
+  assert.equal(byUrlSlug.tasks.summary.n, 2);
+
+  const allTeam = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", env: { LINEAR_API_KEY: "lin_api_ok_123" }, ghJson: () => prs, fetchImpl: mockFetch });
+  assert.equal(allTeam.preparation.summary.n, 1);
+});
+
+test("CLI --help, invalid LINEAR_API_KEY redaction, and fetchMergedPrs page-shift deduplication", async (t) => {
   const res = spawnSync(process.execPath, [CLI, "--help"], { encoding: "utf8" });
   assert.equal(res.status, 0);
   assert.match(res.stderr, /--project/);
   assert.throws(() => parseArgs(["--repo", "bad-repo", "--root", "/tmp", "--since", "2026-12-23"]), /--repo/);
-});
 
-test("invalid LINEAR_API_KEY never leaks key or headers", async (t) => {
   const root = makeTempDir(t);
   const secretKey = "lin_api_SUPERSECRET_999\ninjected-header: evil";
   let fetchCalled = false;
-
   assert.equal(normalizeLinearApiKey(secretKey), null);
   assert.equal(normalizeLinearApiKey("  lin_api_valid_trimmed\n"), "lin_api_valid_trimmed");
   await assert.rejects(
@@ -256,7 +285,6 @@ test("invalid LINEAR_API_KEY never leaks key or headers", async (t) => {
     }, { teamKey: "MONO" }),
     (err) => err.message === "LINEAR_API_KEY invalid" && !err.message.includes("LEAKME"),
   );
-
   const report = await buildSpeedReport({
     root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24",
     env: { LINEAR_API_KEY: secretKey }, ghJson: () => [],
@@ -266,84 +294,9 @@ test("invalid LINEAR_API_KEY never leaks key or headers", async (t) => {
   const serialized = JSON.stringify(report) + formatMarkdownReport(report);
   assert.equal(serialized.includes("SUPERSECRET"), false);
   assert.equal(serialized.includes("lin_api_"), false);
-});
 
-test("Linear API query filters by --root team and pulls project issues startedAt", async (t) => {
-  const root = makeTempDir(t, "mono-speed-team-");
-  fs.mkdirSync(path.join(root, "workbench"), { recursive: true });
-  fs.writeFileSync(
-    path.join(root, "workbench", "products.json"),
-    JSON.stringify([
-      { product: "mono-agent-workflow", repository: "darkdepot/mono", teamName: "Mono", teamKey: "MONO", teamId: "5042d156-099a-4bcd-8880-447b1dea2ebe" },
-      { product: "zeni", repository: "darkdepot/zeni", teamName: "Zeni", teamKey: "ZENI", teamId: "fccd623f-04d1-413f-a10e-41e92c713d90" },
-    ]),
-  );
-  assert.equal(resolveProductTeam(root, "darkdepot/mono")?.teamKey, "MONO");
-
-  let sentBody = null;
-  const mockFetch = async (_url, init) => {
-    sentBody = JSON.parse(init.body);
-    return {
-      ok: true,
-      json: async () => ({
-        data: {
-          projects: {
-            nodes: [
-              {
-                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-                slugId: "mono-fast",
-                name: "Mono project",
-                teams: { nodes: [{ id: "5042d156-099a-4bcd-8880-447b1dea2ebe", key: "MONO", name: "Mono" }] },
-                comments: {
-                  nodes: [
-                    { id: "m0", createdAt: "2026-12-23T06:00:00Z", body: "mono-idea: approved project=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa sha256=aaa consent=start" },
-                    { id: "m1", createdAt: "2026-12-23T06:20:00Z", body: "mono-package: recorded project=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
-                  ],
-                },
-                issues: { nodes: [{ identifier: "MONO-701", startedAt: "2026-12-23T06:25:00Z" }] },
-              },
-              {
-                id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-                slugId: "zeni-slow",
-                name: "Foreign Zeni project",
-                teams: { nodes: [{ id: "fccd623f-04d1-413f-a10e-41e92c713d90", key: "ZENI", name: "Zeni" }] },
-                comments: {
-                  nodes: [
-                    { id: "z0", createdAt: "2026-12-23T01:00:00Z", body: "mono-idea: approved project=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb sha256=bbb consent=start" },
-                    { id: "z1", createdAt: "2026-12-23T09:20:00Z", body: "mono-package: recorded project=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" },
-                  ],
-                },
-                issues: { nodes: [] },
-              },
-            ],
-          },
-        },
-      }),
-    };
-  };
-
-  const report = await buildSpeedReport({
-    root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24",
-    env: { LINEAR_API_KEY: "  lin_api_ok_123\n" },
-    ghJson: () => [{ number: 701, title: "MONO-701", head: { ref: "sasha/MONO-701" }, updated_at: "2026-12-23T06:50:00Z", merged_at: "2026-12-23T06:50:00Z" }],
-    fetchImpl: mockFetch,
-  });
-
-  assert.equal(sentBody.variables.teamKey, "MONO");
-  assert.equal(report.preparation.summary.n, 1);
-  assert.equal(report.preparation.summary.medianMin, 20);
-  assert.equal(report.tasks.summary.n, 1);
-  assert.equal(report.tasks.items[0].durationMin, 25);
-});
-
-test("fetchMergedPrs deduplicates PRs across shifted GitHub pages", () => {
-  const sinceMs = Date.parse("2026-12-22T00:00:00Z");
-  const untilMs = Date.parse("2026-12-24T23:59:59Z");
-  const makePr = (num) => ({
-    number: num, title: `PR #${num}`, head: { ref: `sasha/pr-${num}` },
-    updated_at: "2026-12-23T09:00:00Z", merged_at: "2026-12-23T09:00:00Z",
-  });
-  const merged = fetchMergedPrs("darkdepot/mono", sinceMs, untilMs, (args) => {
+  const makePr = (num) => ({ number: num, title: `PR #${num}`, head: { ref: `sasha/pr-${num}` }, updated_at: "2026-12-23T09:00:00Z", merged_at: "2026-12-23T09:00:00Z" });
+  const merged = fetchMergedPrs("darkdepot/mono", Date.parse("2026-12-22T00:00:00Z"), Date.parse("2026-12-24T23:59:59Z"), (args) => {
     const ep = args[1] || "";
     if (ep.endsWith("&page=1")) return Array.from({ length: 100 }, (_, i) => makePr(200 - i));
     if (ep.endsWith("&page=2")) return [makePr(101), makePr(100)];

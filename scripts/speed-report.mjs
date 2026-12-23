@@ -13,24 +13,17 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_TIMEOUT_MS = 120_000;
 const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const PROJECT_KEY_RE = /^P-[A-Z][A-Z0-9]*-[1-9][0-9]*$/i;
 const PROJECT_OR_INIT_PREFIX_RE = /\b(?:P-[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*|I-[1-9][0-9]*)\b/gi;
 const ISSUE_KEY_RE = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*)(?![A-Za-z0-9])/;
-const LEDGER_LINE_RE = /^[-*]?\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z)\s+(.*)$/;
+const LEDGER_LINE_RE = /^[-*]?\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))\s+(.*)$/i;
 const DISPATCHED_RE = /\bDISPATCHED\s+([A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*)\b/i;
+const PROJECT_GQL_FIELDS = "id slugId name url teams(first: 20) { nodes { id key name } } comments(first: 100) { nodes { id createdAt body } } issues(first: 100) { nodes { identifier title startedAt } }";
 
 export const OWNER_GOALS = Object.freeze({ preparationMin: 30, taskMin: 30 });
 
 function usage(exitCode = 2) {
-  console.error("Usage: node scripts/speed-report.mjs --root <state-dir> --repo <owner/repo> --since <YYYY-MM-DD|ISO>");
-  console.error("Options:");
-  console.error("  --root <dir>          Orchestrator state directory (ledger.md, dispatch/, dispatch-src/, workbench/)");
-  console.error("  --repo <owner/repo>   GitHub repository slug (e.g. darkdepot/mono)");
-  console.error("  --since <date|ISO>    UTC start bound inclusive (e.g. 2026-12-23)");
-  console.error("  --until <date|ISO>    UTC end bound inclusive (default: now)");
-  console.error("  --project <id|key>    Optional project filter (P-KEY, UUID, slugId, or exact name)");
-  console.error("  --linear-json <file>  Optional Linear projects/issues JSON (GraphQL, {projects,issues}, or RetrieveEntities)");
-  console.error("  --json                Emit machine-readable JSON instead of Markdown");
-  console.error("  --help, -h            Show this help and exit");
+  console.error("Usage: node scripts/speed-report.mjs --root <dir> --repo <owner/repo> --since <YYYY-MM-DD|ISO> [--until <date|ISO>] [--project <P-KEY|UUID|slugId|name>] [--linear-json <file>] [--json]");
   process.exit(exitCode);
 }
 
@@ -38,13 +31,16 @@ export function parseUtcBound(value, isEnd = false) {
   if (typeof value !== "string" || !value.trim()) throw new Error(`missing UTC ${isEnd ? "--until" : "--since"} bound`);
   const raw = value.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-    const ms = Date.parse(`${raw}T${isEnd ? "23:59:59.999" : "00:00:00.000"}Z`);
+    const iso = `${raw}T${isEnd ? "23:59:59.999" : "00:00:00.000"}Z`;
+    const ms = Date.parse(iso);
     if (!Number.isFinite(ms) || !new Date(ms).toISOString().startsWith(`${raw}T`)) {
       throw new Error(`invalid UTC date: ${value}`);
     }
     return { iso: new Date(ms).toISOString(), ms };
   }
-  if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) throw new Error(`timestamp must include timezone (Z or offset): ${value}`);
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) {
+    throw new Error(`timestamp must include timezone (Z or offset): ${value}`);
+  }
   const ms = Date.parse(raw);
   if (!Number.isFinite(ms)) throw new Error(`invalid UTC timestamp: ${value}`);
   return { iso: new Date(ms).toISOString(), ms };
@@ -58,15 +54,26 @@ export function parseArgs(argv) {
       if (i + 1 >= argv.length) throw new Error(`${arg} requires a value`);
       return argv[++i];
     };
-    if (arg === "--help" || arg === "-h") return { help: true };
-    if (arg === "--root") options.root = path.resolve(next());
-    else if (arg === "--repo") options.repo = next().trim();
-    else if (arg === "--since") options.since = next().trim();
-    else if (arg === "--until") options.until = next().trim();
-    else if (arg === "--project") options.project = next().trim();
-    else if (arg === "--linear-json") options.linearJson = path.resolve(next());
-    else if (arg === "--json") options.json = true;
-    else throw new Error(`unknown argument: ${arg}`);
+    if (arg === "--help" || arg === "-h") {
+      options.help = true;
+      return options;
+    } else if (arg === "--root") {
+      options.root = path.resolve(next());
+    } else if (arg === "--repo") {
+      options.repo = next().trim();
+    } else if (arg === "--since") {
+      options.since = next().trim();
+    } else if (arg === "--until") {
+      options.until = next().trim();
+    } else if (arg === "--project") {
+      options.project = next().trim();
+    } else if (arg === "--linear-json") {
+      options.linearJson = path.resolve(next());
+    } else if (arg === "--json") {
+      options.json = true;
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
   }
   if (!options.root && !options.linearJson) throw new Error("--root is required");
   if (!options.repo || !REPO_RE.test(options.repo)) throw new Error("--repo must be <owner/repo>");
@@ -120,9 +127,17 @@ export function extractIssueKey(text) {
   return m ? m[1].toUpperCase() : null;
 }
 
-const readJsonSafe = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
-const isDirectory = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
-const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+function readJsonSafe(file) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+}
+
+function isDirectory(p) {
+  try { return fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
+function isFile(p) {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+}
 
 export function parseLedger(ledgerPath) {
   const dispatches = new Map();
@@ -215,7 +230,8 @@ export function scanOrchestratorRoot(rootDir) {
 export function normalizeLinearApiKey(apiKey) {
   if (typeof apiKey !== "string") return null;
   const trimmed = apiKey.trim();
-  return trimmed && /^(?:Bearer )?[\x21-\x7e]+$/.test(trimmed) ? trimmed : null;
+  if (!trimmed) return null;
+  return /^(?:Bearer )?[\x21-\x7e]+$/.test(trimmed) ? trimmed : null;
 }
 
 function formatSafeLinearError(err, ...secrets) {
@@ -226,8 +242,16 @@ function formatSafeLinearError(err, ...secrets) {
   const sanitized = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
   for (const secret of secrets) {
     if (typeof secret !== "string") continue;
-    for (const piece of [secret, secret.trim(), secret.trim().replace(/^Bearer\s+/i, ""), ...secret.split(/[\r\n]+/).map((s) => s.trim())]) {
-      if (piece && piece.length >= 3 && sanitized.includes(piece)) return "LINEAR_API_KEY invalid";
+    const pieces = [
+      secret,
+      secret.trim(),
+      secret.trim().replace(/^Bearer\s+/i, ""),
+      ...secret.split(/[\r\n]+/).map((line) => line.trim()),
+    ];
+    for (const piece of pieces) {
+      if (piece && piece.length >= 3 && sanitized.includes(piece)) {
+        return "LINEAR_API_KEY invalid";
+      }
     }
   }
   return sanitized || "Linear API request failed";
@@ -239,17 +263,21 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
   const productName = path.basename(absRoot);
   const repoLower = typeof repo === "string" && repo.trim() ? repo.trim().toLowerCase() : null;
 
-  const pick = (items, allowRepoFallback) => {
+  const pickBinding = (items, allowRepoFallback) => {
     if (!Array.isArray(items)) return null;
-    const list = items.map((x) => (x?.binding ? x.binding : x)).filter((x) => x && typeof x === "object");
+    const list = items
+      .map((x) => (x && typeof x === "object" && x.binding ? x.binding : x))
+      .filter((x) => x && typeof x === "object");
     if (repoLower) {
-      const exact = list.find((e) => e.product === productName && String(e.repository || "").toLowerCase() === repoLower);
+      const exact = list.find(
+        (e) => e.product === productName && typeof e.repository === "string" && e.repository.toLowerCase() === repoLower,
+      );
       if (exact) return exact;
     }
     const byProduct = list.find((e) => e.product === productName);
     if (byProduct) return byProduct;
     if (allowRepoFallback && repoLower) {
-      const repoMatches = list.filter((e) => String(e.repository || "").toLowerCase() === repoLower);
+      const repoMatches = list.filter((e) => typeof e.repository === "string" && e.repository.toLowerCase() === repoLower);
       if (repoMatches.length === 1) return repoMatches[0];
     }
     return null;
@@ -262,7 +290,8 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
     const rawName = entry.teamName || entry.linearTeam;
     const teamName = typeof rawName === "string" && rawName.trim() ? rawName.trim() : null;
     const projectIds = Array.isArray(entry.targets?.projectIds) && entry.targets.projectIds.length
-      ? entry.targets.projectIds.map((id) => String(id).toLowerCase()) : null;
+      ? entry.targets.projectIds.map((id) => String(id).toLowerCase())
+      : null;
     if (!teamKey && !teamId && !teamName && !projectIds) return null;
     return { product: entry.product || productName, teamKey, teamId, teamName, projectIds, source };
   };
@@ -272,25 +301,41 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
     [path.join("workbench", "ready.json"), (d) => d?.products],
     [path.join("workbench", "owners.json"), (d) => d],
   ]) {
-    const scope = toScope(pick(unwrap(readJsonSafe(path.join(absRoot, rel))), true), rel);
+    const data = readJsonSafe(path.join(absRoot, rel));
+    const scope = toScope(pickBinding(unwrap(data), true), rel);
     if (scope) return scope;
   }
+
   for (const rel of ["config.json", "orchestrator.json", "mono-workflow.config.json", path.join(".agents", "mono-workflow.config.json")]) {
     const scope = toScope(readJsonSafe(path.join(absRoot, rel)), rel);
     if (scope) return scope;
   }
+
   const siblingWb = path.join(path.dirname(absRoot), "mono-agent-workflow", "workbench");
   if (isDirectory(siblingWb)) {
-    for (const [name, unwrap] of [["products.json", (d) => d], ["ready.json", (d) => d?.products], ["owners.json", (d) => d]]) {
+    for (const [name, unwrap] of [
+      ["products.json", (d) => d],
+      ["ready.json", (d) => d?.products],
+      ["owners.json", (d) => d],
+    ]) {
       const file = path.join(siblingWb, name);
-      const scope = toScope(pick(unwrap(readJsonSafe(file)), false), file);
+      const data = readJsonSafe(file);
+      const scope = toScope(pickBinding(unwrap(data), false), file);
       if (scope) return scope;
     }
   }
-  if (dispatches?.size) {
-    const prefixes = new Set([...dispatches.keys()].map((k) => /^([A-Z][A-Z0-9]{0,9})-[1-9][0-9]*$/.exec(k)?.[1]).filter(Boolean));
-    if (prefixes.size === 1) return { product: productName, teamKey: [...prefixes][0], teamId: null, teamName: null, projectIds: null, source: "dispatches" };
+
+  if (dispatches && dispatches.size > 0) {
+    const prefixes = new Set();
+    for (const key of dispatches.keys()) {
+      const m = /^([A-Z][A-Z0-9]{0,9})-[1-9][0-9]*$/.exec(key);
+      if (m) prefixes.add(m[1]);
+    }
+    if (prefixes.size === 1) {
+      return { product: productName, teamKey: [...prefixes][0], teamId: null, teamName: null, projectIds: null, source: "dispatches" };
+    }
   }
+
   return null;
 }
 
@@ -315,7 +360,8 @@ export function normalizeLinearData(raw) {
     ? raw.filter((x) => x?.entityName !== "Issue" && x?.type !== "Issue")
     : Array.isArray(raw?.projects) ? raw.projects
       : Array.isArray(raw?.data?.projects?.nodes) ? raw.data.projects.nodes
-        : entities.filter((e) => e?.entityName === "Project" || e?.type === "Project" || (!e?.entityName && !e?.type && (e?.comments || e?.slugId)));
+        : raw?.data?.project && typeof raw.data.project === "object" ? [raw.data.project]
+          : entities.filter((e) => e?.entityName === "Project" || e?.type === "Project" || (!e?.entityName && !e?.type && (e?.comments || e?.slugId)));
 
   const issues = [];
   const projects = [];
@@ -343,7 +389,9 @@ export function normalizeLinearData(raw) {
     projects.push({
       id,
       identifier: p.identifier || p.slugId || id.slice(0, 8),
+      hasIdentifier: Boolean(p.identifier),
       slugId: p.slugId || null,
+      url: p.url || null,
       name: p.name || "",
       teams,
       comments,
@@ -366,30 +414,42 @@ export function normalizeLinearData(raw) {
 
 export function filterLinearProjectsByTeam(projects, teamScope) {
   if (!teamScope) return projects;
-  const targetIds = teamScope.projectIds?.length ? new Set(teamScope.projectIds.map((id) => String(id).toLowerCase())) : null;
-  const targetKey = teamScope.teamKey?.toUpperCase() || null;
-  const targetId = teamScope.teamId?.toLowerCase() || null;
-  const targetName = teamScope.teamName?.toLowerCase() || null;
+  const targetProjectIds = Array.isArray(teamScope.projectIds) && teamScope.projectIds.length
+    ? new Set(teamScope.projectIds.map((id) => String(id).toLowerCase()))
+    : null;
+  const targetKey = teamScope.teamKey ? String(teamScope.teamKey).toUpperCase() : null;
+  const targetId = teamScope.teamId ? String(teamScope.teamId).toLowerCase() : null;
+  const targetName = teamScope.teamName ? String(teamScope.teamName).toLowerCase() : null;
   return projects.filter((p) => {
-    if (targetIds && !targetIds.has(String(p.id || "").toLowerCase())) return false;
-    if (p.teams?.length) {
+    if (targetProjectIds && !targetProjectIds.has(String(p.id || "").toLowerCase())) return false;
+    if (Array.isArray(p.teams) && p.teams.length > 0) {
       return p.teams.some((t) => (
-        (targetKey && t.key?.toUpperCase() === targetKey)
-        || (targetId && t.id?.toLowerCase() === targetId)
-        || (targetName && t.name?.toLowerCase() === targetName)
+        (targetKey && t.key && t.key.toUpperCase() === targetKey)
+        || (targetId && t.id && t.id.toLowerCase() === targetId)
+        || (targetName && t.name && t.name.toLowerCase() === targetName)
       ));
     }
-    const m = /^P-([A-Z][A-Z0-9]*)-[1-9][0-9]*$/i.exec(String(p.identifier || "").trim());
-    return m && targetKey ? m[1].toUpperCase() === targetKey : true;
+    if (targetKey && typeof p.identifier === "string") {
+      const m = /^P-([A-Z][A-Z0-9]*)-[1-9][0-9]*$/i.exec(p.identifier.trim());
+      if (m) return m[1].toUpperCase() === targetKey;
+    }
+    return true;
   });
 }
 
-async function linearGraphql({ query, variables = {}, apiKey, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+async function linearGraphql({
+  query,
+  variables = {},
+  apiKey,
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  apiUrl = LINEAR_GRAPHQL_URL,
+}) {
   const cleanKey = normalizeLinearApiKey(apiKey);
   if (!cleanKey) throw new Error("LINEAR_API_KEY invalid");
   let resp;
   try {
-    resp = await fetchImpl(LINEAR_GRAPHQL_URL, {
+    resp = await fetchImpl(apiUrl, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: cleanKey },
       body: JSON.stringify({ query, variables }),
@@ -406,41 +466,40 @@ async function linearGraphql({ query, variables = {}, apiKey, fetchImpl = fetch,
   return payload;
 }
 
-export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch, teamScope = null) {
+export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch, teamScope = null, projectSelector = null) {
   const cleanKey = normalizeLinearApiKey(apiKey);
   if (!cleanKey) throw new Error("LINEAR_API_KEY invalid");
   const scope = typeof teamScope === "string" ? { teamKey: teamScope.trim().toUpperCase() } : teamScope;
+  if (!scope?.teamKey && !scope?.teamId && !scope?.teamName) throw new Error("Linear team filter required for --root");
+
+  const trimmedSel = typeof projectSelector === "string" ? projectSelector.trim() : "";
+  if (trimmedSel && PROJECT_KEY_RE.test(trimmedSel)) {
+    const query = `query SpeedReportProject($id: String!) { project(id: $id) { ${PROJECT_GQL_FIELDS} } }`;
+    const payload = await linearGraphql({ query, variables: { id: trimmedSel.toUpperCase() }, apiKey, fetchImpl });
+    const projects = normalizeLinearData(payload).projects.map((p) => (
+      p.hasIdentifier ? p : { ...p, identifier: trimmedSel.toUpperCase(), hasIdentifier: true }
+    ));
+    return filterLinearProjectsByTeam(projects, scope);
+  }
+
   const variables = { since: sinceIso };
   let varDecl = "";
   let teamFilter = "";
-  if (scope?.teamKey) {
+  if (scope.teamKey) {
     varDecl = ", $teamKey: String!";
     teamFilter = ", accessibleTeams: { some: { key: { eq: $teamKey } } }";
     variables.teamKey = scope.teamKey;
-  } else if (scope?.teamId) {
+  } else if (scope.teamId) {
     varDecl = ", $teamId: ID!";
     teamFilter = ", accessibleTeams: { some: { id: { eq: $teamId } } }";
     variables.teamId = scope.teamId;
-  } else if (scope?.teamName) {
+  } else {
     varDecl = ", $teamName: String!";
     teamFilter = ", accessibleTeams: { some: { name: { eqIgnoreCase: $teamName } } }";
     variables.teamName = scope.teamName;
-  } else {
-    throw new Error("Linear team filter required for --root");
   }
 
-  const query = `
-    query SpeedReportProjects($since: DateTimeOrDuration!${varDecl}) {
-      projects(first: 100, filter: { updatedAt: { gte: $since }${teamFilter} }) {
-        nodes {
-          id slugId name
-          teams(first: 20) { nodes { id key name } }
-          comments(first: 100) { nodes { id createdAt body } }
-          issues(first: 100) { nodes { identifier title startedAt } }
-        }
-      }
-    }
-  `;
+  const query = `query SpeedReportProjects($since: DateTimeOrDuration!${varDecl}) { projects(first: 100, filter: { updatedAt: { gte: $since }${teamFilter} }) { nodes { ${PROJECT_GQL_FIELDS} } } }`;
   const payload = await linearGraphql({ query, variables, apiKey, fetchImpl });
   return filterLinearProjectsByTeam(normalizeLinearData(payload).projects, scope);
 }
@@ -479,9 +538,9 @@ function parseProjectComment(body) {
     hasConsentDefer: Boolean(ideaLine && /\bconsent=defer\b/i.test(ideaLine)),
     isIdeaDefer: /^\s*mono-idea:\s*defer\b/im.test(text),
     isOwnerLedLine,
-    isPkgRecorded: /^\s*mono-package:\s*(?:recorded|ready)\b/im.test(text),
+    isPkgRecorded: /^\s*mono-package:\s*recorded\b/im.test(text),
+    isPkgReady: /^\s*mono-package:\s*ready\b/im.test(text),
     isPkgStart: Boolean(pkgStartLine),
-    isByIdea: Boolean(pkgStartLine && /\bby=idea\b/i.test(pkgStartLine)),
     issueKeys,
   };
 }
@@ -489,7 +548,8 @@ function parseProjectComment(body) {
 function matchesProjectSelector(proj, selector) {
   if (!selector) return true;
   const target = selector.trim().toLowerCase();
-  return [proj.id, proj.identifier, proj.slugId, proj.name]
+  const urlSlug = proj.url ? String(proj.url).replace(/\/+$/, "").split("/").pop() : null;
+  return [proj.id, proj.identifier, proj.slugId, proj.url, urlSlug, proj.name]
     .filter(Boolean)
     .some((v) => String(v).trim().toLowerCase() === target);
 }
@@ -499,7 +559,7 @@ export function collectPreparation({ localProjectComments, linearProjects = [], 
   const ensure = (id) => {
     const key = id.toLowerCase();
     if (!merged.has(key)) {
-      merged.set(key, { id: key, identifier: key.slice(0, 8), slugId: null, name: "", comments: new Map(), issueKeys: new Set() });
+      merged.set(key, { id: key, identifier: key.slice(0, 8), slugId: null, url: null, name: "", comments: new Map(), issueKeys: new Set() });
     }
     return merged.get(key);
   };
@@ -511,6 +571,7 @@ export function collectPreparation({ localProjectComments, linearProjects = [], 
     const rec = ensure(p.id);
     if (p.identifier) rec.identifier = p.identifier;
     if (p.slugId) rec.slugId = p.slugId;
+    if (p.url) rec.url = p.url;
     if (p.name) rec.name = p.name;
     for (const c of p.comments || []) {
       const k = c.id || `${c.createdAt}:${c.body.slice(0, 48)}`;
@@ -538,7 +599,7 @@ export function collectPreparation({ localProjectComments, linearProjects = [], 
     let activeIdeaMs = null;
     let ownerLed = false;
     let currentCycle = null;
-    let sawSecondRecorded = false;
+    let pendingRecordedMs = null;
     let recordedOwnerSkip = false;
 
     for (const c of comments) {
@@ -549,14 +610,14 @@ export function collectPreparation({ localProjectComments, linearProjects = [], 
         activeIdeaMs = c.ms;
         ownerLed = parsed.hasConsentDefer || parsed.isOwnerLedLine;
         currentCycle = null;
-        sawSecondRecorded = false;
+        pendingRecordedMs = null;
         recordedOwnerSkip = false;
         continue;
       }
       if (activeIdeaMs === null) continue;
       if (!currentCycle && (parsed.isIdeaDefer || parsed.isOwnerLedLine)) ownerLed = true;
 
-      if (parsed.isPkgRecorded || parsed.isPkgStart) {
+      if (parsed.isPkgRecorded || parsed.isPkgReady || parsed.isPkgStart) {
         if (c.ms < activeIdeaMs) continue;
         if (ownerLed) {
           if (!recordedOwnerSkip && c.ms >= sinceMs && c.ms <= untilMs) {
@@ -565,31 +626,44 @@ export function collectPreparation({ localProjectComments, linearProjects = [], 
           }
           continue;
         }
-        if (!currentCycle) {
+        if (currentCycle) continue;
+        if (parsed.isPkgReady || parsed.isPkgStart) {
           const durationMs = c.ms - activeIdeaMs;
           currentCycle = {
             projectId: proj.id,
             identifier: proj.identifier,
             name: proj.name,
+            status: "ready",
             ideaApprovedAt: new Date(activeIdeaMs).toISOString(),
             packageReadyAt: new Date(c.ms).toISOString(),
-            endSource: parsed.isPkgRecorded ? "mono-package:recorded" : "mono-package:start",
+            endSource: parsed.isPkgReady ? "mono-package:ready" : "mono-package:start",
             startMs: activeIdeaMs,
             endMs: c.ms,
             durationMs,
             durationMin: round1(durationMs / 60_000),
           };
+          pendingRecordedMs = null;
           cycles.push(currentCycle);
-        } else if (parsed.isPkgRecorded) {
-          sawSecondRecorded = true;
-        } else if (parsed.isPkgStart && !sawSecondRecorded && currentCycle.endSource === "mono-package:recorded" && parsed.isByIdea) {
-          currentCycle.packageReadyAt = new Date(c.ms).toISOString();
-          currentCycle.endSource = "mono-package:start";
-          currentCycle.endMs = c.ms;
-          currentCycle.durationMs = c.ms - currentCycle.startMs;
-          currentCycle.durationMin = round1(currentCycle.durationMs / 60_000);
+        } else if (pendingRecordedMs === null) {
+          pendingRecordedMs = c.ms;
         }
       }
+    }
+
+    if (!currentCycle && !ownerLed && pendingRecordedMs !== null) {
+      cycles.push({
+        projectId: proj.id,
+        identifier: proj.identifier,
+        name: proj.name,
+        status: "preparing",
+        ideaApprovedAt: new Date(activeIdeaMs).toISOString(),
+        packageReadyAt: null,
+        endSource: "mono-package:recorded",
+        startMs: activeIdeaMs,
+        endMs: pendingRecordedMs,
+        durationMs: null,
+        durationMin: null,
+      });
     }
   }
 
@@ -603,7 +677,11 @@ export function collectPreparation({ localProjectComments, linearProjects = [], 
 
 export function defaultGhJson(args, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const out = execFileSync("gh", args, {
-    env, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"],
+    env,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 64 << 20,
+    stdio: ["ignore", "pipe", "pipe"],
   });
   return JSON.parse(out);
 }
@@ -611,15 +689,19 @@ export function defaultGhJson(args, { env = process.env, timeoutMs = DEFAULT_TIM
 export function fetchMergedPrs(repo, sinceMs, untilMs, ghJson = defaultGhJson) {
   const byNumber = new Map();
   for (let page = 1; page <= 50; page += 1) {
-    const batch = ghJson(["api", `repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=${page}`]);
+    const batch = ghJson([
+      "api",
+      `repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=${page}`,
+    ]);
     if (!Array.isArray(batch) || !batch.length) break;
     let oldestUpdated = Infinity;
     for (const pr of batch) {
       const updatedMs = Date.parse(pr.updated_at || "");
       if (Number.isFinite(updatedMs) && updatedMs < oldestUpdated) oldestUpdated = updatedMs;
       const mergedMs = Date.parse(pr.merged_at || "");
+      if (!Number.isFinite(mergedMs)) continue;
       const num = Number(pr.number);
-      if (!Number.isFinite(mergedMs) || !Number.isFinite(num)) continue;
+      if (!Number.isFinite(num)) continue;
       if (mergedMs >= sinceMs && mergedMs <= untilMs && !byNumber.has(num)) {
         byNumber.set(num, {
           number: num,
@@ -632,7 +714,9 @@ export function fetchMergedPrs(repo, sinceMs, untilMs, ghJson = defaultGhJson) {
     }
     if (batch.length < 100 || oldestUpdated < sinceMs) break;
   }
-  return [...byNumber.values()].sort((a, b) => a.mergedMs - b.mergedMs || a.number - b.number);
+  const merged = [...byNumber.values()];
+  merged.sort((a, b) => a.mergedMs - b.mergedMs || a.number - b.number);
+  return merged;
 }
 
 export async function buildSpeedReport({
@@ -672,7 +756,7 @@ export async function buildSpeedReport({
     else if (!teamScope) notes.push("Linear API skipped (no team/product found in --root config); used local snapshots only.");
     else {
       try {
-        linearProjects = await fetchLinearProjectsApi(sinceBound.iso, cleanKey, fetchImpl, teamScope);
+        linearProjects = await fetchLinearProjectsApi(sinceBound.iso, cleanKey, fetchImpl, teamScope, project);
         linearIssues = linearProjects.flatMap((p) => p.issues || []);
       } catch (err) {
         notes.push(`Linear API skipped (${formatSafeLinearError(err, env.LINEAR_API_KEY, cleanKey)}); used local snapshots only.`);
@@ -691,7 +775,10 @@ export async function buildSpeedReport({
     projectSelector: project,
   });
   if (project && prep.matchedProjectCount === 0) {
-    notes.push(`Проект «${project}» не найден в доступных данных Linear и локальных снимках.`);
+    const noIdHint = PROJECT_KEY_RE.test(project) && linearProjects.length > 0 && linearProjects.every((p) => !p.hasIdentifier)
+      ? " (в загруженных данных нет поля identifier; передай UUID, slugId, название или используй Linear API / экспорт MCP)"
+      : "";
+    notes.push(`Проект «${project}» не найден в доступных данных Linear и локальных снимках${noIdHint}.`);
   }
 
   const linearStartedByIssue = new Map();
@@ -718,15 +805,12 @@ export async function buildSpeedReport({
     const finalPr = sortedPrs.at(-1);
     const dispatchMs = local.dispatches.get(issue) ?? null;
     const linearStartMs = linearStartedByIssue.get(issue) ?? null;
-    let startMs = null;
-    let startSource = null;
-    if (dispatchMs !== null && dispatchMs <= finalPr.mergedMs) {
-      startMs = dispatchMs;
-      startSource = "ledger";
-    } else if (linearStartMs !== null && linearStartMs <= finalPr.mergedMs) {
-      startMs = linearStartMs;
-      startSource = "linear-started";
-    }
+    const candidates = [];
+    if (dispatchMs !== null && dispatchMs <= finalPr.mergedMs) candidates.push({ ms: dispatchMs, source: "ledger" });
+    if (linearStartMs !== null && linearStartMs <= finalPr.mergedMs) candidates.push({ ms: linearStartMs, source: "linear-started" });
+    candidates.sort((a, b) => a.ms - b.ms);
+    const startMs = candidates[0]?.ms ?? null;
+    const startSource = candidates[0]?.source ?? null;
     const durationMs = startMs !== null ? finalPr.mergedMs - startMs : null;
     tasks.push({
       issue,
@@ -775,11 +859,18 @@ export function formatMarkdownReport(report) {
     lines.push("|---|---|---|---:|");
     for (const p of report.preparation.projects) {
       const label = p.name ? `${p.identifier} ${p.name}` : p.identifier;
-      lines.push(`| ${label} | ${fmtUtc(p.ideaApprovedAt)} | ${fmtUtc(p.packageReadyAt)} | ${formatDuration(p.durationMs)} |`);
+      const readyCell = p.status === "preparing" ? "ещё готовится" : fmtUtc(p.packageReadyAt);
+      const durCell = p.status === "preparing" ? "ещё готовится" : formatDuration(p.durationMs);
+      lines.push(`| ${label} | ${fmtUtc(p.ideaApprovedAt)} | ${readyCell} | ${durCell} |`);
     }
     lines.push("");
     const ps = report.preparation.summary;
-    lines.push(`Итого: медиана ${formatDuration(ps.medianMs)}, самая долгая ${formatDuration(ps.maxMs)} (${ps.longest}, n=${ps.n}, цель ≤ ${OWNER_GOALS.preparationMin} мин).`);
+    if (ps.n > 0) {
+      const extra = ps.unmeasured > 0 ? `, ещё готовится: ${ps.unmeasured}` : "";
+      lines.push(`Итого: медиана ${formatDuration(ps.medianMs)}, самая долгая ${formatDuration(ps.maxMs)} (${ps.longest}, n=${ps.n}${extra}, цель ≤ ${OWNER_GOALS.preparationMin} мин).`);
+    } else {
+      lines.push(`Итого: нет готовых пакетов (ещё готовится: ${ps.unmeasured}, цель ≤ ${OWNER_GOALS.preparationMin} мин).`);
+    }
   } else {
     lines.push(`Нет замеров подготовки (цель ≤ ${OWNER_GOALS.preparationMin} мин).`);
   }
