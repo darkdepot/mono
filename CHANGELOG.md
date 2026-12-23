@@ -6,6 +6,11 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.79.1] - 2026-12-23
+
+<!-- fragment: MONO-1113 sha256:f07ce47faf80325049dbffdb23489769afa69afdf7a291498b43565566b73c19 -->
+- Ревью Mono и запуск ролей на Codex больше не считают провалом предупреждения Codex (события `item.type: "error"` с `severity: "warning"`, например «Under-development features enabled» и сбой обновления маркетплейса): общая проверка `codexTurnFailed` в `scripts/runtime.mjs` для `scripts/code-review.mjs` и `scripts/agent-launch.mjs`; ошибка без пометки предупреждения, `turn.failed`, верхнеуровневое `error`, отсутствие финального ответа или `turn.completed` и ненулевой код выхода по-прежнему проваливают ход (MONO-1113).
+
 ## [0.79.0] - 2026-12-23
 
 <!-- fragment: MONO-1105 sha256:6153b0f69a1a10aaf7af46ff9b41d35462f758620020009888340d4b05c77f99 -->
