@@ -31,7 +31,7 @@
 6. **Без проекта (`issue-only`)**: вместо файлов проекта положи `issue-<KEY>.md`, `approval.md` и `issue-only.json`. Прямо перед запуском перечитай комментарии задачи из Linear в новый файл в `~/.mono-agent-workflow/decisions`, передай в `--owner-comments` и удали после команды (при повторе перечитай заново). Скрипт повторно проверяет `Решение владельца:` и отпечаток через `resolve-issue-context.mjs --verify-owner`.
 7. **Мелкие починки и релизы**: для починки из QA дополнительно передай свежие комментарии исходной задачи через `--source-comments`; для `--release true` скрипт сам проверит `orchestration.releases.permission`, коммиты `origin/main` и утверждения задач.
 
-`profile=short` (для `tiny`/`standard`, `critical: null`, `afk: true`, `openDecisions: 0`) вырезает нужные пункты по U12; `deep`/`risky` и `--full-snapshot` сохраняют документы целиком.
+`profile=short` (для `critical: null`, `afk: true`, `openDecisions: 0`, включая `deep`/`risky`) вырезает нужные пункты по U12 вместе с «Что не входит», допущениями, открытыми вопросами PRD и контрактами/откатом Tech Spec; при любой неоднозначности, неизвестном ID или отсутствии ссылок мягко откатывается в полный текст без отказа старта; `--full-snapshot` сохраняет документы целиком.
 
 ## Прямой старт и старый handshake
 

@@ -685,6 +685,48 @@ test("extract-empty-and-closed-headings: section titles normalize while every he
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
+test("snapshot-soft-fallback-and-common-sections: required PRD/Spec sections stay and ambiguities fall back to full without throwing", () => {
+  const prd = [
+    "## Кратко", "Кратко о фиче.",
+    "## Требования", "- R1. Главный сценарий.", "- R2. Побочный сценарий.",
+    "## Примеры приемки", "- AE1. Покрывает R1. Проверка главного.",
+    "## Что не входит", "- Сторонний экспорт.",
+    "## Допущения", "- Схема стабильна.",
+    "## Открытые вопросы", "Нет.",
+  ].join("\n");
+  const spec = [
+    "## Кратко", "Решение.",
+    "## Общие решения", "- U1. Покрывает R1, AE1. Контракт U1.", "- U2. Чужая единица.",
+    "## Контракты", "- Формат JSON v2.",
+    "## Откат", "- Откатить флаг `feature_v2`.",
+  ].join("\n");
+  const extracted = extractSnapshot(issueFor("U1"), prd, spec, { softFallback: true });
+  assert.equal(extracted.full, false);
+  assert.deepEqual(new Set(extracted.ids), new Set(["U1", "R1", "AE1"]));
+  for (const mustHave of ["## Что не входит", "Сторонний экспорт", "## Допущения", "## Открытые вопросы", "- R1.", "- AE1."])
+    assert.ok(extracted.prd.includes(mustHave), `prd extract missing ${mustHave}`);
+  assert.equal(extracted.prd.includes("- R2."), false);
+  for (const mustHave of ["## Контракты", "Формат JSON v2", "## Откат", "feature_v2", "- U1."])
+    assert.ok(extracted.spec.includes(mustHave), `spec extract missing ${mustHave}`);
+  assert.equal(extracted.spec.includes("- U2."), false);
+
+  // Any ambiguity, unknown ID, or missing/empty coverage falls back to full text without throwing.
+  for (const [label, badIssue, badPrd] of [
+    ["unknown-id", issueFor("U1, U11"), prd],
+    ["empty-coverage", issueFor("без кодов"), prd],
+    ["missing-coverage", "# Задача\n# Что сделать\nТекст\n", prd],
+    ["duplicate-def", issueFor("U1"), `${prd}\n- R1. Дубль.\n`],
+    ["unclosed-fence", issueFor("U1"), `${prd}\n\`\`\`\nнезакрытый блок\n`],
+    ["duplicate-common", issueFor("U1"), `${prd}\n## Допущения\nПовтор.\n`],
+  ]) {
+    const fb = extractSnapshot(badIssue, badPrd, spec, { softFallback: true });
+    assert.equal(fb.full, true, `${label} must fall back to full`);
+    assert.equal(fb.prd, badPrd, `${label} must retain full PRD`);
+    assert.equal(fb.spec, spec, `${label} must retain full Tech Spec`);
+    assert.match(fb.note ?? "", /full snapshot retained/u, `${label} must record fallback note`);
+  }
+});
+
 test("dispatch-placeholder-scope: inserted Issue fields stay literal and template holes refuse", () => {
   assert.equal(renderDispatch("Issue: {{issue_body}}", { issue_body: "Use {{field_name}} and {{}} literally." }),
     "Issue: Use {{field_name}} and {{}} literally.");
@@ -1022,10 +1064,53 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
         });
       } finally { write(path.join(snapshot, "issue-MONO-999.md"), body); }
     });
+    await t.test("dispatch-deep-risky-short-and-soft-fallback: deep/risky extract by default and fall back to full without refusal", () => {
+      const preparedSnapshot = path.join(root, "dispatch/MONO-999-a1/snapshot");
+      try {
+        for (const risk of ["deep", "risky"]) {
+          write(path.join(snapshot, "issue-MONO-999.md"), body.replace("Риск: standard", `Риск: ${risk}`));
+          const response = run(process.execPath, [command, ...options]);
+          assert.match(response.stderr, /dirty/u, `${risk} must reach start gate, not fail extraction`);
+          const pins = readJson(path.join(root, "dispatch/MONO-999-a1/pins.json"));
+          assert.equal(pins.risk, risk);
+          assert.equal(pins.profile, "short", `${risk} AFK with openDecisions=0 uses short extract`);
+          const prdExtract = fs.readFileSync(path.join(preparedSnapshot, "prd-extract.md"), "utf8");
+          const specExtract = fs.readFileSync(path.join(preparedSnapshot, "spec-extract.md"), "utf8");
+          assert.match(prdExtract, /## Открытые вопросы/u);
+          assert.match(prdExtract, /## Что не входит в MVP/u);
+          assert.match(specExtract, /## Контракты и границы/u);
+          assert.match(specExtract, /## Релиз и откат/u);
+        }
+        // Unknown ID or missing coverage on risky falls back to full without refusing dispatch.
+        for (const [label, mutated] of [
+          ["unknown-id", body.replace("Риск: standard", "Риск: risky").replace("R4, U5", "R99")],
+          ["missing-coverage", body.replace("Риск: standard", "Риск: risky").replace("# Покрытие PRD/Spec\nR4, U5\n", "")],
+        ]) {
+          write(path.join(snapshot, "issue-MONO-999.md"), mutated);
+          const response = run(process.execPath, [command, ...options]);
+          assert.match(response.stderr, /dirty/u, `${label} must fall back to full instead of refusing`);
+          assert.equal(readJson(path.join(root, "dispatch/MONO-999-a1/pins.json")).profile, "full", label);
+          assert.equal(fs.existsSync(path.join(preparedSnapshot, "prd.md")), true, label);
+          assert.equal(fs.existsSync(path.join(preparedSnapshot, "prd-extract.md")), false, label);
+          assert.match(fs.readFileSync(path.join(root, "dispatch/MONO-999-a1/dispatch.md"), "utf8"), /full snapshot retained/u, label);
+        }
+        // Short package without PRD/Spec keeps profile=short and never writes empty extract files.
+        const shortPkg = path.join(scratch, "refused-short-pkg-profile");
+        fs.cpSync(snapshot, shortPkg, { recursive: true });
+        fs.unlinkSync(path.join(shortPkg, "prd.md"));
+        fs.unlinkSync(path.join(shortPkg, "tech-spec.md"));
+        write(path.join(shortPkg, "issue-MONO-999.md"), body.replace("Риск: standard", "Риск: risky"));
+        ideaDispatchFixture(shortPkg, "MONO-999", input => {
+          input.context.blockedBy = [];
+          input.body = `Старт короткого пакета.\n\n>>> **Для агента**\n\`\`\`text\nmono-package: start project=${ideaProjectId} mode=short issues=T1:MONO-999 by=idea idea=idea-1\napproval_status=approved\n\`\`\`\n>>>`;
+        });
+        const shortOpts = [...options]; shortOpts[shortOpts.indexOf("--snapshot") + 1] = shortPkg;
+        assert.match(run(process.execPath, [command, ...shortOpts]).stderr, /dirty/u);
+        assert.equal(readJson(path.join(root, "dispatch/MONO-999-a1/pins.json")).profile, "short");
+        assert.equal(fs.existsSync(path.join(preparedSnapshot, "prd-extract.md")), false);
+      } finally { write(path.join(snapshot, "issue-MONO-999.md"), body); }
+    });
     fs.unlinkSync(path.join(worktree, "dirty"));
-    write(path.join(snapshot, "issue-MONO-999.md"), body.replace("R4, U5", "R99"));
-    assert.match(run(process.execPath, [command, ...options]).stderr, /unknown.*R99/u); assert.equal(fs.existsSync(path.join(root, "attempts.json")), false);
-    write(path.join(snapshot, "issue-MONO-999.md"), body);
     const laneRoot = path.join(scratch, "lane-orchestrator"), laneSnapshot = path.join(scratch, "lane-snapshot");
     fs.mkdirSync(path.join(laneRoot, "reports"), { recursive: true });
     writeWatcherFixture(laneRoot, env); atomicJson(path.join(laneRoot, "control.json"), { state: "active", halt: false }); atomicJson(path.join(laneRoot, "workers.json"), {});

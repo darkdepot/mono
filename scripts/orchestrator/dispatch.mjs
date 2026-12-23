@@ -200,12 +200,14 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     ? Number(rawOpenDecisions)
     : (prdFile !== null ? countOpenPrdQuestions(prdFile) : 0);
   if (!Number.isInteger(openDecisions) || openDecisions < 0) throw new Error("--open-decisions must explicitly count unresolved decisions");
-  let profile = args.profile ?? (args["full-snapshot"] || !["tiny", "standard"].includes(risk) || critical || !afk || openDecisions ? "full" : "short");
+  let profile = args.profile ?? (args["full-snapshot"] || critical || !afk || openDecisions ? "full" : "short");
   const handshake = args.handshake ?? "direct";
   if (!["direct", "wait", "resume"].includes(handshake) || !["short", "full"].includes(profile)) throw new Error("invalid handshake/profile");
-  if (profile === "short" && (!["tiny", "standard"].includes(risk) || critical !== null || !afk || openDecisions !== 0)) throw new Error("short requires tiny/standard, critical null, afk true, openDecisions 0");
+  if (profile === "short" && (!RISK_KEYS.slice(0, 4).includes(risk) || critical !== null || !afk || openDecisions !== 0)) throw new Error("short requires valid risk, critical null, afk true, openDecisions 0");
   const canExtract = !issueOnly && profile === "short" && !args["full-snapshot"] && prdFile !== null && specFile !== null;
-  const extracts = canExtract ? extractSnapshot(body, prd, spec) : { full: profile === "full" || (isShortPackage && (prdFile === null || specFile === null)), prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : isShortPackage ? "Short package snapshot: Issue, short decision and approval." : "Full snapshot requested." };
+  const extracts = canExtract
+    ? extractSnapshot(body, prd, spec, { softFallback: true })
+    : { full: profile === "full", prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : isShortPackage ? "Short package snapshot: Issue, short decision and approval." : "Full snapshot requested." };
   if (args["full-snapshot"] || extracts.full) profile = "full";
   const moves = args.moves ? control("moves") : (settings.lifecycle_moves ?? []);
   if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves must be an array");
@@ -317,7 +319,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       try {
         designSnapshot = copyDesignSnapshot(args.snapshot, preparedSnapshot, issue, body, args.config, ideaResult.projectId);
         chainSnapshot = copyChainSnapshot(args.snapshot, preparedSnapshot, issue, approval, worktree, base);
-        for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) {
+        for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(!canExtract || profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) {
           if (isShortPackage && !fs.existsSync(path.join(args.snapshot, name))) continue;
           fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
         }
@@ -333,7 +335,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         const savedResult = dispatchIdea(preparedSnapshot, config, issue, lane);
         if (savedResult.digest !== ideaResult.digest) throw new Error('idea snapshot changed during dispatch');
         fs.writeFileSync(path.join(preparedSnapshot, `issue-${issue}.md`), body);
-        if (!issueOnly && profile === "short") { fs.writeFileSync(path.join(preparedSnapshot, "prd-extract.md"), extracts.prd); fs.writeFileSync(path.join(preparedSnapshot, "spec-extract.md"), extracts.spec); }
+        if (canExtract && profile === "short") { fs.writeFileSync(path.join(preparedSnapshot, "prd-extract.md"), extracts.prd); fs.writeFileSync(path.join(preparedSnapshot, "spec-extract.md"), extracts.spec); }
         // A refused attempt reuses its directory. Replace its complete composition
         // only after capturing inputs, which may themselves be the prior snapshot.
         fs.rmSync(snapshot, { recursive: true, force: true }); fs.renameSync(preparedSnapshot, snapshot);

@@ -167,48 +167,53 @@ function coverage(text) {
 }
 
 const COMMON = {
-  prd: ["Кратко", "Что не входит в MVP", "Допущения"],
-  spec: ["Кратко", "Архитектура", "Контракты и границы", "Риски и защита", "Что может сломаться и как защищаемся", "Валидация", "Релиз и откат"],
+  prd: ["Кратко", "Что не входит в MVP", "Что не входит", "Допущения", "Допущения и открытые вопросы", "Открытые вопросы"],
+  spec: ["Кратко", "Архитектура", "Контракты и границы", "Контракты", "Ключевые контракты", "Риски и защита", "Что может сломаться и как защищаемся", "Валидация", "Релиз и откат", "Откат", "Откат и совместимость"],
 };
 
-export function extractSnapshot(issue, prd, spec) {
-  const documents = { issue: parseDocument(issue), prd: parseDocument(prd), spec: parseDocument(spec) };
-  const entries = [...definitions(documents.prd, "prd"), ...definitions(documents.spec, "spec")];
-  const index = new Map();
-  for (const entry of entries) index.set(entry.id, [...(index.get(entry.id) ?? []), entry]);
-  const issueCoverage = findSection(documents.issue, "Покрытие PRD/Spec", true);
-  const pending = references(visibleText(documents.issue, issueCoverage));
-  if (!pending.length) throw new Error("coverage has no identifiers; supply a full snapshot explicitly");
-  const selected = new Set();
-  while (pending.length) {
-    const id = pending.shift();
-    if (selected.has(id)) continue;
-    const matches = index.get(id);
-    if (!matches) throw new Error(`unknown snapshot identifier: ${id}`);
-    selected.add(id);
-    for (const match of matches) pending.push(...coverage(visibleText(documents[match.document], match.node, match.end)));
-  }
-  // Unknown IDs in every reachable definition have already refused above,
-  // including all alternatives of duplicates. Refusal takes priority over fallback.
-  const duplicates = [...index].filter(([, values]) => values.length > 1).map(([id]) => id);
-  const notes = [];
-  if (duplicates.length) notes.push(`Duplicate definitions (${duplicates.join(", ")})`);
-  if (Object.values(documents).some(document => document.unclosedFence)) notes.push("Unclosed fence");
-  if (notes.length) return { full: true, note: `${notes.join("; ")}; full snapshot retained.`, prd, spec, ids: [...selected] };
-  const result = { full: false, note: null, ids: [...selected] };
-  for (const name of ["prd", "spec"]) {
-    const document = documents[name];
-    const intervals = COMMON[name].map(title => findSection(document, title)).filter(Boolean)
-      .map(node => ({ start: node.start, end: node.end }));
-    intervals.push(...entries.filter(entry => entry.document === name && selected.has(entry.id)));
-    intervals.sort((a, b) => a.start - b.start || b.end - a.end);
-    const merged = [];
-    for (const interval of intervals) {
-      const previous = merged.at(-1);
-      if (previous && interval.start < previous.end) previous.end = Math.max(previous.end, interval.end);
-      else merged.push({ start: interval.start, end: interval.end });
+export function extractSnapshot(issue, prd, spec, { softFallback = false } = {}) {
+  try {
+    const documents = { issue: parseDocument(issue), prd: parseDocument(prd), spec: parseDocument(spec) };
+    const entries = [...definitions(documents.prd, "prd"), ...definitions(documents.spec, "spec")];
+    const index = new Map();
+    for (const entry of entries) index.set(entry.id, [...(index.get(entry.id) ?? []), entry]);
+    const issueCoverage = findSection(documents.issue, "Покрытие PRD/Spec", true);
+    const pending = references(visibleText(documents.issue, issueCoverage));
+    if (!pending.length) throw new Error("coverage has no identifiers; supply a full snapshot explicitly");
+    const selected = new Set();
+    while (pending.length) {
+      const id = pending.shift();
+      if (selected.has(id)) continue;
+      const matches = index.get(id);
+      if (!matches) throw new Error(`unknown snapshot identifier: ${id}`);
+      selected.add(id);
+      for (const match of matches) pending.push(...coverage(visibleText(documents[match.document], match.node, match.end)));
     }
-    result[name] = merged.map(interval => sourceText(document, interval.start, interval.end)).join("\n\n") + "\n";
+    // Unknown IDs in every reachable definition have already refused above,
+    // including all alternatives of duplicates. Refusal takes priority over fallback.
+    const duplicates = [...index].filter(([, values]) => values.length > 1).map(([id]) => id);
+    const notes = [];
+    if (duplicates.length) notes.push(`Duplicate definitions (${duplicates.join(", ")})`);
+    if (Object.values(documents).some(document => document.unclosedFence)) notes.push("Unclosed fence");
+    if (notes.length) return { full: true, note: `${notes.join("; ")}; full snapshot retained.`, prd, spec, ids: [...selected] };
+    const result = { full: false, note: null, ids: [...selected] };
+    for (const name of ["prd", "spec"]) {
+      const document = documents[name];
+      const intervals = COMMON[name].map(title => findSection(document, title)).filter(Boolean)
+        .map(node => ({ start: node.start, end: node.end }));
+      intervals.push(...entries.filter(entry => entry.document === name && selected.has(entry.id)));
+      intervals.sort((a, b) => a.start - b.start || b.end - a.end);
+      const merged = [];
+      for (const interval of intervals) {
+        const previous = merged.at(-1);
+        if (previous && interval.start < previous.end) previous.end = Math.max(previous.end, interval.end);
+        else merged.push({ start: interval.start, end: interval.end });
+      }
+      result[name] = merged.map(interval => sourceText(document, interval.start, interval.end)).join("\n\n") + "\n";
+    }
+    return result;
+  } catch (error) {
+    if (!softFallback) throw error;
+    return { full: true, note: `${error.message}; full snapshot retained.`, prd, spec, ids: [] };
   }
-  return result;
 }

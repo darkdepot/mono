@@ -10,7 +10,7 @@
 - Скилл доставки: mono:delivery
 - Попытка: {{attempt}}
 - handshake: {{handshake}} (по умолчанию direct; опционально legacy wait|resume)
-- profile: {{profile}} (по умолчанию full; short: tiny/standard, critical null, afk true, openDecisions 0)
+- profile: {{profile}} (по умолчанию full; short: critical null, afk true, openDecisions 0, включая deep/risky с мягким откатом в full)
 - pins: {{pins_file}} / {{pins_digest}} (неизменны; передавай `--pins {{pins_file}}` в `ship-pr.mjs check`)
 - Gate request: {{gate_request}} (lock/pins/worktree/branch/base)
 - Pack root: {{pack_root}}

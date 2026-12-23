@@ -1510,11 +1510,18 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
       role: 'worker-default', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
       workerWritableRoots: [repo, path.join(repo, '.git'), path.join(state, 'reports')], lifecycle_moves: [],
       handshake: 'wait', profile: 'short', risk: 'standard', critical: null, afk: true, openDecisions: 0, pins };
-    for (const change of [{ risk: 'deep' }, { risk: 'risky' }, { critical: 'release blocker' }, { critical: undefined }, { afk: false },
+    for (const change of [{ risk: 'unknown' }, { critical: 'release blocker' }, { critical: undefined }, { afk: false },
       { afk: undefined }, { openDecisions: 1 }, { openDecisions: undefined }, { handshake: 'unknown' }, { profile: 'unknown' },
       { pins: { ...pins, digest: '0'.repeat(64) } }]) {
       await assert.rejects(spawnWorker({ ...request, ...change }), /short|handshake|profile|pins/);
       assert.deepEqual(json(path.join(state, 'workers.json')), {}, 'refusal never registers an attempt');
+    }
+    for (const risk of ['deep', 'risky']) {
+      ({ pid } = await spawnWorker({ ...request, risk }));
+      assert.equal(json(path.join(state, 'workers.json'))[request.issue].profile, 'short');
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+      pid = null;
+      write(path.join(state, 'workers.json'), {});
     }
     ({ pid } = await spawnWorker(request));
     const entry = json(path.join(state, 'workers.json'))[request.issue];
