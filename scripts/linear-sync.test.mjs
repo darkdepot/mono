@@ -196,7 +196,7 @@ test("immutable per-file records use content-hash IDs without timestamps, dedupl
   assert.notEqual(relAll.id, relProj.id);
   assert.deepEqual(relAll.record.projects, ["P-1", "P-2"]);
   assert.match(formatRecordInstruction(relAll.record), /skills\/deploy\/references\/pack\.md/);
-  assert.match(formatRecordInstruction(relAll.record), /только перечисляет версию и ссылки без повторов/);
+  assert.match(formatRecordInstruction(relAll.record), /сгруппируй задачи по проектам.*один апдейт на проект.*Completed/);
 
   const rec1 = enqueueReconcile({ root, repos: ["acme/app"], nowMs: NOW_MS, env });
   const rec2 = enqueueReconcile({ root, repos: ["acme/app"], nowMs: NOW_MS + 86_400_000, env });
