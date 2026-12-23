@@ -252,8 +252,6 @@ export function hostKind(_role, budget = processBudget()) {
   const cwd = fs.realpathSync('.');
   const inWorker = inside(workerDir, cwd);
   const hasSessionEnv = Boolean(
-    process.env.LINEAR_LOCAL_CODING_WORKER ||
-    process.env.LINEAR_LOCAL_CODING_WORKER_ID ||
     process.env.MONO_WORKBENCH_CLIENT ||
     process.env.CLAUDE_SESSION_ID ||
     process.env.ANTIGRAVITY_AGENT ||

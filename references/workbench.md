@@ -28,21 +28,23 @@ target='{"project":"P-Q-23","projectId":"<UUID>"}'
 node "$pack/scripts/workbench.mjs" before --target "$target" --role "$stage_id"
 node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$stage_id" \
   --config "$config" --definition "$definition" --name "$name" --session-started "$started" \
-  --session "$session" --target "$target" --read "$read_id"
+  --session "$session" --target "$target"
 ```
 
+- `$read_id` (необязательный `--read "$read_id"` в `before`, `check`, `dispatch`, `launch-claude`): ID вызова `RetrieveEntities` родителя в Linear; если не передать его в `before`, команда вернёт `read: null`, и флаг `--read` можно опустить.
 - Для создания проекта (`idea`): `target='{"create":true}'` (с `initiativeId` при привязке инициативы). Для новой самостоятельной задачи (`--role issue`, проверка `--role stage-handoff`): `target='{"create":true,"projectId":null}'`. Для зарегистрированной самостоятельной задачи: `{"issue":"Q-1","issueId":"<UUID>","projectId":null}`.
 - Для `design` используется одна роль `design`; выбранный инструмент (Paper, Wonder, Figma) передавай в тексте задания.
 - Вложи строку `order` из вывода `before` в задание субагенту; продолжай того же помощника через `SendMessage` с тем же поручением.
-- Разведчики плагина (`mono:linear-scout`, `mono:code-scout`, `mono:web-scout` из поля `helpers`) запускаются напрямую без отдельного `--definition` и без двухходового ритуала `READY` (подробнее в [scout-launch.md](scout-launch.md)).
+- Разведчики плагина (`mono:linear-scout`, `mono:code-scout`, `mono:web-scout` из поля `helpers`) запускаются напрямую без отдельного `--definition` и без ритуала `READY`/`--caller` (см. [scout-launch.md](scout-launch.md)).
 - После возврата этапа или помощника при необходимости проверь завершение через `node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" --session "$session" --target "$target"`.
 
 ### Worker and QA assignments
 
+- **Цель для исполнителей и QA:** в `target` обязательно добавь `issue` и `issueId`, например `target='{"project":"P-Q-23","projectId":"<UUID>","issue":"Q-1","issueId":"<UUID>"}'` (для самостоятельной задачи без проекта: `projectId: null`). Без `issue`/`issueId` `qa.mjs launch-claude` вернёт «другая цель ожиданий QA».
 - **Общая команда Linear:** перед работой с существующим проектом или самостоятельной задачей убедись, что их UUID зарегистрированы в `targets` (`products.json`). После создания новой самостоятельной задачи через `mono:issue` передай ключ и UUID оператору для регистрации в `targets.standaloneIssueIds` до диспатча.
-- **Диспатч и исполнители (`orchestrator/dispatch.mjs`):** передавай `issue` и `issueId` в `target` (`--target "$target"`), для самостоятельных задач — `--owner-comments` (`{issueId, issueKey, comments}`) во временный файл в `~/.mono-agent-workflow/decisions` (права `0700`, без симлинков, удалить после использования). Запускай команды с точными `config` и `root` из `product`.
+- **Диспатч и исполнители (`orchestrator/dispatch.mjs`):** передавай `target` с `issue` и `issueId` (`--target "$target"`), для самостоятельных задач — `--owner-comments` (`{issueId, issueKey, comments}`) во временный файл в `~/.mono-agent-workflow/decisions` (права `0700`, без симлинков, удалить после использования). Запускай команды с точными `config` и `root` из `product`.
 - **QA (`orchestrator/qa.mjs`):**
   - В `state-write` и в файле ожиданий QA копируй объект `workbench` из `product` и указывай `issue`, `issueId`, `projectId` (или `null`), `head`, `scope` и физический `evidenceRoot` (`<root>/qa/<issue>/<head>`).
-  - Открывай проход в Claude Workbench через `qa.mjs launch-claude` (см. [qa-claude-launch.md](qa-claude-launch.md)) с теми же `--session`, `--target` и `--read`. Всем последующим `progress` и `publish --part report` передавай `--launch-id <launch.id>`.
+  - Открывай проход в Claude Workbench через `qa.mjs launch-claude` (см. [qa-claude-launch.md](qa-claude-launch.md)) с тем же `--session`, `--target` (с `issue` и `issueId`) и при наличии `--read`. Всем последующим `progress` и `publish --part report` передавай `--launch-id <launch.id>`.
   - В начале задания QA передавай маркер запуска, затем `mono-qa scope: <launch.scope> <launch.head>`, затем строку `order`.
   - Комментарии Linear читай страницами с `offset: 0` и небольшим `limit` (например `5`); при сохранении ответа в файл начни с `offset: 0` и меньшим `limit`. После ответа тестировщика родитель сам перечитывает задачу (комментарии и вложения) через `RetrieveEntities` и подтверждает публикацию через `confirm-publication`.

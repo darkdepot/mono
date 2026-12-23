@@ -163,8 +163,6 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     let guide = linearGuide;
     if (mode === 'work') {
       guide += '\nВ Workbench запускай разведчиков по references/workbench.md. Передай цель из полученного поручения без изменений.';
-      guide += '\nЕсли нужен разведчик, после сверки цели верни READY и дождись продолжения от оркестратора. ' +
-        'В нём получишь свой ID для --caller. Снова сверь цель, затем выполни проверку разведчика с этим ID. Не угадывай его.';
       if (stage === 'handoff') guide += '\n' + handoffReview;
       if (stage === 'discovery') guide += '\nМеняй проект через UpdateProject только при решении закрыть его по правилам Discovery.';
       if (create) guide += '\n' + beforeCreation +
