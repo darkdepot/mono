@@ -2936,10 +2936,14 @@ Record for each product and profile the old and new names from the session listi
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
 Keep the previous complete bundle available for rollback. `publishWorkbench`
-does not write or prune role files in `~/.claude*/agents`: all Mono roles live
-inside the plugin cache under `agents/*.md`, and any legacy role files left on
-disk stay untouched for in-flight older sessions. Normal installs strip
-`mono-e2e-*` entries from `workbench/products.json` and report existing Mono
+does not write role files in `~/.claude*/agents`: all Mono roles live inside
+the plugin cache under `agents/*.md`. After a successful install (never on
+rollback or file-based downgrades), `archiveLegacyAgentFiles` moves unchanged
+`mono-*-wb-*.md` files whose SHA-256 matches `workbench/agent-files.json` into
+`~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/` without deleting
+anything, leaves modified, foreign, or `workers.json`-referenced files untouched,
+and reports counts in `agentFilesArchived`. Normal installs strip
+`mono-e2e-*` entries from `workbench/products.json` and report remaining Mono
 role file counts per profile in `agentRoles`. A rollback to a pack without
 Workbench support must revoke readiness and preserve personal edits.
 ### Workbench session checks

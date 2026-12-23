@@ -2048,6 +2048,51 @@ test('Workbench refuses a conflicting definition or symlink in Depot, rolls back
   assert.deepEqual(fs.readdirSync(path.dirname(personal)), ['my-helper.md']);
   assert.deepEqual(fs.readdirSync(path.dirname(legacyWb)).sort(), ['mono-mono-agent-workflow-wb-aaaaaaaaaaaaaaaaaaaa-qa.md', 'mono-mono-qa.md']);
   assert.equal(okRes.agentRoles.find(r => r.profile === 'claude-depot')?.monoRoleFiles, 2);
+  assert.deepEqual(okRes.agentFilesArchived, { archiveDir: null, archivedCount: 0, keptCount: 3 });
+});
+
+test('MONO-1121: pack-install archives verified mono-*-wb-*.md on install, skips rollback and repeats cleanly', async t => {
+  const f = workbenchFixture(t);
+  const agents = path.join(f.profiles[0], 'agents');
+  fs.mkdirSync(agents, { recursive: true });
+  const oldFile = path.join(agents, 'mono-mono-agent-workflow-wb-11111111111111111111-idea.md');
+  const personal = path.join(agents, 'owner-notes.md');
+  fs.writeFileSync(oldFile, 'old\n');
+  fs.writeFileSync(personal, 'mine\n');
+  atomicJson(path.join(f.root, 'workbench/agent-files.json'), {
+    schema: 1, files: { [oldFile]: createHash('sha256').update('old\n').digest('hex') },
+  });
+  const rb = await f.run({ onAfterSwitch: () => { throw new Error('abort'); } });
+  assert.equal(rb.outcome, 'rolled-back');
+  assert.ok(fs.existsSync(oldFile));
+  const okRes = await f.run({ now: new Date('2026-12-24T05:00:00Z') });
+  assert.equal(okRes.outcome, 'installed');
+  assert.deepEqual(okRes.agentFilesArchived, {
+    archiveDir: path.join(f.home, '.mono-agent-workflow/archive/agent-files/2026-12-24'), archivedCount: 1, keptCount: 1,
+  });
+  assert.equal(okRes.agentRoles.find(r => r.profile === 'claude')?.monoRoleFiles, 0);
+  assert.equal(fs.readFileSync(path.join(okRes.agentFilesArchived.archiveDir, 'claude', path.basename(oldFile)), 'utf8'), 'old\n');
+  assert.equal((await f.run({ now: new Date('2026-12-24T05:00:00Z') })).agentFilesArchived.archivedCount, 0);
+});
+
+test('MONO-1121: pack-install leaves legacy role files in place when install ends stopped after publication', async t => {
+  const f = workbenchFixture(t);
+  const agents = path.join(f.profiles[0], 'agents');
+  fs.mkdirSync(agents, { recursive: true });
+  const oldFile = path.join(agents, 'mono-mono-agent-workflow-wb-11111111111111111111-idea.md');
+  fs.writeFileSync(oldFile, 'old\n');
+  atomicJson(path.join(f.root, 'workbench/agent-files.json'), {
+    schema: 1, files: { [oldFile]: createHash('sha256').update('old\n').digest('hex') },
+  });
+  const stopped = await f.run({
+    now: new Date('2026-12-24T05:00:00Z'),
+    onBeforeBanStep: ({ step }) => {
+      if (step === 'write-readyAt') fs.rmSync(path.join(f.root, 'workbench/publication.json'), { force: true });
+    },
+  });
+  assert.equal(stopped.outcome, 'stopped');
+  assert.ok(fs.existsSync(oldFile), 'legacy role file must remain in place when install stops before finalizing publication');
+  assert.equal(stopped.agentFilesArchived, undefined);
 });
 
 function interruptUpgrade(f, files, prior, version) {

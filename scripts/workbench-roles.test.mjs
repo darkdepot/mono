@@ -12,6 +12,7 @@ import { extractSnapshot, section } from './orchestrator/snapshot.mjs';
 import { acceptanceCriteria } from './delivery-criteria.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, PLUGIN_ROLES, PLUGIN_SCOUTS, selectWorkbenchRole } from './workbench-roles.mjs';
+import { agentFilesLedgerPath, archiveLegacyAgentFiles } from './workbench-install.mjs';
 import { agentsDir, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff'];
@@ -435,4 +436,44 @@ test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-i
     const criteria = acceptanceCriteria(issueBody);
     assert.deepEqual(criteria, [`${task.goal} проверено тестом без повторного пересказа этапов.`]);
   }
+});
+
+test('MONO-1121: archiveLegacyAgentFiles moves matched mono-*-wb-*.md, keeps modified/foreign/workers-referenced files, and repeats cleanly', t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-archive-roles-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const otherRoot = path.join(home, '.mono-agent-workflow/orchestrator/zeni');
+  const claude = path.join(home, '.claude');
+  const agents = path.join(claude, 'agents');
+  for (const d of [agents, path.join(root, 'workbench'), otherRoot]) fs.mkdirSync(d, { recursive: true });
+  const sha256 = s => createHash('sha256').update(s).digest('hex');
+  const put = (name, body) => { const f = path.join(agents, name); fs.writeFileSync(f, body); return [f, sha256(body)]; };
+
+  const [fMatch, sMatch] = put('mono-mono-agent-workflow-wb-11111111111111111111-idea.md', 'old role\n');
+  const [fMod] = put('mono-mono-agent-workflow-wb-11111111111111111111-research.md', 'edited by owner\n');
+  const [fBusy, sBusy] = put('mono-zeni-wb-22222222222222222222-handoff.md', 'busy role\n');
+  const [fForeign] = put('my-custom-agent.md', 'personal\n');
+  const [fNonWb] = put('mono-callcatch-builder.md', 'pre-ledger\n');
+
+  fs.writeFileSync(agentFilesLedgerPath(root), JSON.stringify({
+    schema: 1,
+    files: { [fMatch]: sMatch, [fMod]: sha256('original\n'), [fBusy]: sBusy },
+  }));
+  fs.writeFileSync(path.join(otherRoot, 'workers.json'), JSON.stringify({ 'ZENI-1': { agent: path.basename(fBusy) } }));
+
+  const location = { home, root, profiles: [{ name: 'claude', dir: claude, agents }] };
+  const ready = { version: '0.85.0', packRoots: { claude: '/p' }, products: [] };
+  const now = new Date('2026-12-24T01:00:00Z');
+
+  const first = archiveLegacyAgentFiles({ location, ready, productRoots: [root, otherRoot], now });
+  assert.equal(first.archivedCount, 1);
+  assert.equal(first.keptCount, 4);
+  assert.equal(fs.existsSync(fMatch), false);
+  assert.equal(fs.readFileSync(path.join(first.archiveDir, 'claude', path.basename(fMatch)), 'utf8'), 'old role\n');
+  assert.ok(fs.existsSync(fMod) && fs.existsSync(fBusy) && fs.existsSync(fForeign) && fs.existsSync(fNonWb));
+
+  const repeat = archiveLegacyAgentFiles({ location, ready, productRoots: [root, otherRoot], now });
+  assert.equal(repeat.archivedCount, 0);
+  assert.equal(repeat.keptCount, 4);
+  assert.equal(repeat.archiveDir, null);
 });
