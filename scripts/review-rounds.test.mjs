@@ -1501,7 +1501,7 @@ test("pending task-changes.json settlement guards against tampering while accept
   await assert.rejects(markTaskChange(f.mark), /pending task change startup has not settled yet/);
 });
 
-test("MONO-659: beginCollection reclaims its own orphaned live-gate record instead of deadlocking while still blocking peers, live owners, and other collectionIds", async t => {
+test("MONO-659 / MONO-1102: beginCollection reclaims its own orphaned live-gate record without deadlocking while allowing unrelated peer attempts concurrently", async t => {
   const { processStart } = await import("./runtime.mjs");
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-659-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1556,10 +1556,11 @@ test("MONO-659: beginCollection reclaims its own orphaned live-gate record inste
   assert.equal(duringRecovery.gate.processGroup, pgid);
   assert.equal(duringRecovery.hostVerification, true);
 
-  // 3. While owned by a live collector, even the same attempt+collectionId cannot double-enter.
+  // 3. While owned by a live collector, even the same attempt+collectionId cannot double-enter,
+  // while an unrelated peer attempt is never frozen by this attempt's host verification (MONO-1102).
   assert.throws(() => beginCollection(pinsA, cid1, true), /waiting/);
-  // Conflicting peer on the same head stays blocked.
-  assert.throws(() => beginCollection(pinsB, cid1, true), /waiting/);
+  const peerConcurrent = beginCollection(pinsB, cid1, true);
+  peerConcurrent.end(false);
 
   // 4. Even end(false) preserves owner:null while the gate group is still alive so peers stay protected.
   reclaimed.end(false);
@@ -1567,10 +1568,12 @@ test("MONO-659: beginCollection reclaims its own orphaned live-gate record inste
   assert.equal(stillHeld.owner, null);
   assert.equal(stillHeld.gate.processGroup, pgid);
 
-  // 5. A different collectionId of the same attempt, a standalone gate call, and a conflicting peer stay blocked.
+  // 5. A different collectionId of the same attempt and a standalone gate call stay blocked;
+  // an unrelated peer attempt proceeds concurrently without product-wide freeze.
   assert.throws(() => beginCollection(pinsA, cid2, true), /waiting/);
   assert.throws(() => beginCollection(pinsA, cid1, true, { gate: true }), /waiting/);
-  assert.throws(() => beginCollection(pinsB, cid1, true), /waiting/);
+  const peerDuringOrphan = beginCollection(pinsB, cid1, true);
+  peerDuringOrphan.end(false);
 
   // 5b. A malformed record with missing owner (not explicit null) fails closed; a proven-dead owner still reclaims.
   const { owner: _omitted, ...missingOwner } = stillHeld;
@@ -1592,7 +1595,9 @@ test("MONO-659: beginCollection reclaims its own orphaned live-gate record inste
   const afterReconcile = JSON.parse(fs.readFileSync(runFileA, "utf8"));
   assert.equal(afterReconcile.owner, null);
   assert.equal(afterReconcile.gate.processGroup, pgid, "live prior gate group must survive registerGate + end(false)");
-  assert.throws(() => beginCollection(pinsB, cid1, true), /waiting/, "conflicting peer must stay blocked while prior gate group is still live");
+  assert.throws(() => beginCollection(pinsA, cid2, true), /waiting/, "same attempt stays blocked while prior gate group is still live");
+  const peerDuringReconcile = beginCollection(pinsB, cid1, true);
+  peerDuringReconcile.end(false);
 
   // 6. Once the surviving descendant group stops, reclaiming and ending removes collection-running.json cleanly.
   const finalRecovery = beginCollection(pinsA, cid1, true);

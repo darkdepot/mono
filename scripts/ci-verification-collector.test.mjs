@@ -8,32 +8,24 @@ import test, { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs
 import { digest, resolveModelRoutes, REVIEW_PRODUCER } from "./runtime.mjs";
 import { installReviewClis } from "./test-fixtures/review-clis.mjs";
 import { effectivePins, sha256File } from "./orchestrator/command-state.mjs";
+import * as reviewRoundsModule from "./review-rounds.mjs";
 import {
   admitRound,
-  hostRunMarker,
   hostRunsInProgress,
-  inFlight,
-  isMonoCiReview,
-  openHostRun,
-  readCiFallback,
   readCiVerified,
   readLedger,
   recordResult,
-  RoundWaiting,
+  writeCiFallback,
   writeCiVerified,
 } from "./review-rounds.mjs";
 import {
   evaluateNamedCheckRuns,
   readCommitCheckRuns,
 } from "./orchestrator/landing-guard.mjs";
+import * as collectorModule from "./orchestrator/collector.mjs";
+import { collectOnce } from "./orchestrator/collector.mjs";
 import {
-  CI_API_SILENCE_MS,
-  CI_APPEAR_WAIT_MS,
-  CI_MAX_WAIT_SEC,
-  collectOnce,
-  waitCiBeforeCollection,
-} from "./orchestrator/collector.mjs";
-import {
+  CI_EVENT_POLL_MS,
   judgeHeadVerification,
   validatePreflight,
   verifyPreflight,
@@ -114,6 +106,7 @@ function makeCollectorEnv(t, {
   fs.writeFileSync(path.join(snapshotDir, `issue-${issue}.md`), contractText);
   const contractDigest = digest(contractText);
 
+  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: PACK_ROOT, skillsRoot });
   const pinsFile = path.join(dispatchDir, "pins.json");
   const pins = {
     product: "ci-wait-fixture",
@@ -129,6 +122,7 @@ function makeCollectorEnv(t, {
     verification,
     risk,
     critical: null,
+    modelRoutes,
     shipRepo: REPO_SLUG,
     workerWritableRoots: [repo],
     ...(hostVerification ? { hostVerification: true } : {}),
@@ -169,6 +163,7 @@ function makeCollectorEnv(t, {
     verification,
     risk,
     critical: null,
+    modelRoutes,
     workerWritableRoots: [repo],
     pins: binding,
     collect,
@@ -229,6 +224,7 @@ function makeCollectorEnv(t, {
     pins: effectivePins(entry),
     binding,
     options,
+    modelRoutes,
     readLog,
     makeRequest,
     seedPriorRound,
@@ -284,392 +280,134 @@ test("shared check-runs reader filters exact head_sha, paginates, and selects la
   );
 });
 
-test("MONO-885 U7/U8: green CI on exact head skips host verification, keeps slot free while waiting, preserves deadline across restarts, and logs measure.mjs lines", async t => {
-  const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN, verification: FAIL_CMD });
-  const h1 = env.commit("a.txt", "first\n");
-  env.seedPriorRound(h1, { outcome: "not-converged" });
-  const head = env.commit("a.txt", "fixed\n");
+test("MONO-1102: CI and review overlap for every non-Mono ciVerification repo, poll every 3s, and removed Mono-only hardcode & serial waitCiBeforeCollection", async t => {
+  assert.equal(CI_EVENT_POLL_MS, 3_000, "CI poll interval must be 3s");
+  assert.equal("isMonoCiReview" in reviewRoundsModule, false, "darkdepot/mono hardcode isMonoCiReview must be removed");
+  assert.equal("waitCiBeforeCollection" in collectorModule, false, "serial waitCiBeforeCollection must be removed");
 
-  const req = env.makeRequest(head, { n: 1 });
-  const admission = admitRound(env.root, "MONO-885", 1, req);
+  const env = makeCollectorEnv(t, {
+    issue: "APP-42",
+    hostVerification: true,
+    ciVerification: { check: "ci-tests", waitSec: 900 },
+    verification: FAIL_CMD,
+  });
+  const h1 = env.commit("src.txt", "non-mono feature\n");
+  const req1 = env.makeRequest(h1, { n: 1 });
+  const adm1 = admitRound(env.root, "APP-42", 1, req1);
+  const collectionRunFile = path.join(env.root, "consumed", "APP-42-a1", "collection-running.json");
 
-  let clock = Date.parse("2026-12-21T01:00:00.000Z");
-  let checksResponse = [makeRun({ id: 500, name: "validate", head: h1, conclusion: "success" })];
+  let hostCalls = 0;
+  const forbidHost = async () => {
+    hostCalls += 1;
+    throw new Error("host verification must not run when ciVerification overlaps with review");
+  };
+  const cleanReviewRecord = { outcome: "clean", findings: [], failures: [], unreviewedFiles: [], costs: [] };
 
-  // Poll 1: green CI exists ONLY on older head h1 -> must wait, not register collection or occupy host slot.
-  await assert.rejects(
-    () => waitCiBeforeCollection(env.options, env.entry, admission, env.pins, {
-      now: () => clock,
-      readPrHead: () => head,
-      readChecks: () => checksResponse.filter(r => r.head_sha === head),
-      checkGitRemote: () => {},
-    }),
-    RoundWaiting,
-  );
-  assert.deepEqual(hostRunsInProgress(env.root), [], "host slot must stay free while waiting for CI");
-  const waitFile = path.join(env.evidenceRoot, "ci-wait", `${head}.json`);
-  assert.equal(fs.existsSync(waitFile), true, "first-observation deadline persisted in evidenceRoot");
-  const savedAfterPoll1 = JSON.parse(fs.readFileSync(waitFile, "utf8"));
-  assert.equal(savedAfterPoll1.firstObservedAt, "2026-12-21T01:00:00.000Z");
-  assert.equal(savedAfterPoll1.deadlineAt, "2026-12-21T01:15:00.000Z");
+  let releaseCi;
+  const ciGate = new Promise(resolve => { releaseCi = resolve; });
+  let ciResolved = false;
+  let reviewStartedWhileCiOpen = false;
+  let hostReservedDuringReview = null;
+  const sleepDurations = [];
+  let ciPollCount = 0;
+  let clock = Date.parse("2026-12-22T10:00:00.000Z");
 
-  // Poll 2 after simulated collector restart 5 minutes later: deadline must NOT be extended; start logged once.
-  clock += 5 * 60_000;
-  checksResponse = [makeRun({ id: 777, name: "validate", head, status: "in_progress", conclusion: null })];
-  await assert.rejects(
-    () => waitCiBeforeCollection(env.options, env.entry, admission, env.pins, {
-      now: () => clock,
-      readPrHead: () => head,
-      readChecks: () => checksResponse,
-      checkGitRemote: () => {},
-    }),
-    RoundWaiting,
-  );
-  const savedAfterRestart = JSON.parse(fs.readFileSync(waitFile, "utf8"));
-  assert.equal(savedAfterRestart.firstObservedAt, savedAfterPoll1.firstObservedAt);
-  assert.equal(savedAfterRestart.deadlineAt, savedAfterPoll1.deadlineAt);
-
-  // Poll 3: green CI on exact head -> writes ci-verified and logs ci wait end.
-  clock += 60_000;
-  checksResponse = [makeRun({ id: 777, name: "validate", head, status: "completed", conclusion: "success" })];
-  const decision = await waitCiBeforeCollection(env.options, env.entry, admission, env.pins, {
+  const res1 = await verifyPreflight({ ...req1, collect: true }, null, false, {
+    runHostVerification: forbidHost,
     now: () => clock,
-    readPrHead: () => head,
-    readChecks: () => checksResponse,
-    checkGitRemote: () => {},
-  });
-  assert.deepEqual(decision, { action: "ci-verified", runId: 777 });
-  const verifiedRecord = readCiVerified(head, "validate", env.binding);
-  assert.equal(verifiedRecord?.runId, 777);
-
-  // Collector log lines match measure.mjs regexes exactly.
-  const logLines = env.readLog().trim().split("\n");
-  const starts = logLines.filter(line => MEASURE_CI_START.test(line));
-  const ends = logLines.filter(line => MEASURE_CI_END.test(line));
-  assert.equal(starts.length, 1, "ci wait start logged once per collection");
-  assert.equal(ends.length, 1);
-  assert.equal(MEASURE_CI_START.exec(starts[0])[1], head);
-  assert.deepEqual(MEASURE_CI_END.exec(ends[0]).slice(1, 3), [head, "success"]);
-
-  // Real gate collection with FAIL_CMD (exit 42 if host ran) skips host verification and records source='ci'.
-  const result = await verifyPreflight({ ...req, collect: true });
-  assert.match(result.reason, /review clean/);
-  const receipt = JSON.parse(fs.readFileSync(result.receipt.path, "utf8")).receipt;
-  assert.equal(receipt.verification.source, "ci");
-  assert.deepEqual(receipt.verification.ci, { check: "validate", head, runId: 777 });
-  assert.equal(receipt.verification.host, undefined, "host verification must not have run");
-  assert.equal(receipt.review.ciVerified, true);
-  assert.match(validatePreflight(receipt, head, env.base, { pins: env.pins, binding: env.binding, expectedVerification: FAIL_CMD }), /review clean/);
-});
-
-test("MONO-885 U8: head change starts fresh deadline for new head; red failure and cancelled refuse without spending round or fallback", async t => {
-  const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN });
-  const head1 = env.commit("a.txt", "one\n");
-  const head2 = env.commit("a.txt", "two\n");
-  const head3 = env.commit("a.txt", "three\n");
-
-  let clock = Date.parse("2026-12-21T02:00:00.000Z");
-
-  // 1. Head moved while waiting -> refuses stale request; new head gets fresh deadline.
-  const req1 = env.makeRequest(head1, { n: 1 });
-  const adm1 = admitRound(env.root, "MONO-885", 1, req1);
-  await assert.rejects(
-    () => waitCiBeforeCollection(env.options, env.entry, adm1, env.pins, {
-      now: () => clock,
-      readPrHead: () => head1,
-      readChecks: () => [],
-      checkGitRemote: () => {},
+    sleep: async ms => { sleepDurations.push(ms); clock += ms; },
+    readPrHead: () => h1,
+    readCiChecks: async () => {
+      ciPollCount += 1;
+      if (ciPollCount === 1) {
+        await ciGate;
+        return [makeRun({ id: 4201, name: "ci-tests", head: h1, status: "in_progress", conclusion: null })];
+      }
+      return [{
+        ...makeRun({ id: 4201, name: "ci-tests", head: h1, status: "completed", conclusion: "success" }),
+        app: { slug: "github-actions" },
+        details_url: `https://github.com/${REPO_SLUG}/actions/runs/94201/job/4201`,
+      }];
+    },
+    readWorkflowRun: () => ({
+      id: 94201,
+      event: "pull_request",
+      path: ".github/workflows/ci.yml",
+      head_sha: h1,
+      head_repository: { full_name: REPO_SLUG },
+      pull_requests: [{ number: 42, head: { sha: h1 }, base: { ref: "review-base", sha: env.base } }],
+      status: "completed",
+      conclusion: "success",
     }),
-    RoundWaiting,
-  );
-  clock += 10 * 60_000;
-  await collectOnce(env.options, {
-    now: () => clock,
-    readPrHead: () => head2,
-    readChecks: () => [],
-    checkGitRemote: () => {},
+    runReviewRound: async () => {
+      reviewStartedWhileCiOpen = !ciResolved;
+      hostReservedDuringReview = JSON.parse(fs.readFileSync(collectionRunFile, "utf8")).hostVerification;
+      ciResolved = true;
+      releaseCi();
+      return cleanReviewRecord;
+    },
   });
-  const afterMove = readLedger(env.root, "MONO-885", 1);
-  assert.equal(afterMove.at(-1).result.status, "refused");
-  assert.match(afterMove.at(-1).result.reason, /PR head moved/);
-  assert.equal(inFlight(afterMove).length, 0);
+  recordResult(env.root, "APP-42", 1, adm1, { status: "done" });
 
-  // New head2 starts a fresh deadline at clock (02:10 -> 02:25), not head1's 02:00 deadline.
-  const req2 = env.makeRequest(head2, { n: 1 });
-  const adm2 = admitRound(env.root, "MONO-885", 1, req2);
+  assert.equal(hostCalls, 0);
+  assert.equal(reviewStartedWhileCiOpen, true, "non-Mono repo review must start while CI is still open");
+  assert.equal(hostReservedDuringReview, false, "non-Mono ciVerification must not reserve hostVerification");
+  assert.deepEqual(sleepDurations, [3_000], "default CI watch poll must use 3s interval");
+  assert.match(res1.reason, /review clean \(round 1 of 1\) and CI \(ci-tests #4201\) verification verified on head/);
+  const rec1 = JSON.parse(fs.readFileSync(res1.receipt.path, "utf8")).receipt;
+  assert.equal(rec1.verification.source, "ci");
+  assert.equal(rec1.verification.host, undefined);
+  assert.deepEqual(rec1.verification.ci, { check: "ci-tests", head: h1, runId: 4201 });
+  assert.equal(validatePreflight(rec1, h1, env.base, { pins: env.pins, binding: env.binding, expectedVerification: FAIL_CMD }).includes("review clean"), true);
+
+  // External / non-Actions check-run (no /actions/runs/ URL) on a non-Mono repo also succeeds when head_sha matches.
+  const extEnv = makeCollectorEnv(t, {
+    issue: "APP-43",
+    hostVerification: true,
+    ciVerification: { check: "ci-tests", waitSec: 900 },
+    verification: FAIL_CMD,
+  });
+  const h2 = extEnv.commit("src2.txt", "third-party CI\n");
+  const req2 = extEnv.makeRequest(h2, { n: 1 });
+  const adm2 = admitRound(extEnv.root, "APP-43", 1, req2);
+  const res2 = await verifyPreflight({ ...req2, collect: true }, null, false, {
+    runHostVerification: forbidHost,
+    readPrHead: () => h2,
+    readCiChecks: () => [makeRun({ id: 4202, name: "ci-tests", head: h2, status: "completed", conclusion: "success" })],
+    runReviewRound: async () => cleanReviewRecord,
+  });
+  recordResult(extEnv.root, "APP-43", 1, adm2, { status: "done" });
+  const rec2 = JSON.parse(fs.readFileSync(res2.receipt.path, "utf8")).receipt;
+  assert.equal(rec2.verification.source, "ci");
+  assert.deepEqual(rec2.verification.ci, { check: "ci-tests", head: h2, runId: 4202 });
+
+  // Moved PR head refuses stale request and aborts parallel review without spending a round.
+  const staleEnv = makeCollectorEnv(t, {
+    issue: "APP-44",
+    hostVerification: true,
+    ciVerification: { check: "ci-tests", waitSec: 900 },
+    verification: FAIL_CMD,
+  });
+  const h3 = staleEnv.commit("src3.txt", "stale head\n");
+  const movedPrHead = "4".repeat(40);
+  const req3 = staleEnv.makeRequest(h3, { n: 1 });
+  const adm3 = admitRound(staleEnv.root, "APP-44", 1, req3);
+  let staleReviewAborted = false;
   await assert.rejects(
-    () => waitCiBeforeCollection(env.options, env.entry, adm2, env.pins, {
-      now: () => clock,
-      readPrHead: () => head2,
-      readChecks: () => [],
-      checkGitRemote: () => {},
-    }),
-    RoundWaiting,
-  );
-  const head2Wait = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, "ci-wait", `${head2}.json`), "utf8"));
-  assert.equal(head2Wait.firstObservedAt, "2026-12-21T02:10:00.000Z");
-  assert.equal(head2Wait.deadlineAt, "2026-12-21T02:25:00.000Z");
-
-  // 2. Red CI (failure) refuses without spending a round and without fallback.
-  await collectOnce(env.options, {
-    now: () => clock + 30_000,
-    readPrHead: () => head2,
-    readChecks: () => [makeRun({ id: 801, name: "validate", head: head2, conclusion: "failure" })],
-    checkGitRemote: () => {},
-  });
-  const afterRed = readLedger(env.root, "MONO-885", 1);
-  assert.equal(afterRed.at(-1).result.status, "refused");
-  assert.match(afterRed.at(-1).result.reason, /concluded failure/);
-  assert.equal(readCiFallback(head2, env.binding), null);
-  assert.equal(readCiVerified(head2, "validate", env.binding), null);
-  assert.equal(fs.existsSync(path.join(env.evidenceRoot, "ci-wait", `${head2}.json`)), false, "red refusal clears wait record for a future manual rerun");
-
-  // 3. Cancelled CI is also treated as a red head (no fallback, no round spent).
-  const req3 = env.makeRequest(head3, { n: 1 });
-  admitRound(env.root, "MONO-885", 1, req3);
-  await collectOnce(env.options, {
-    now: () => clock + 60_000,
-    readPrHead: () => head3,
-    readChecks: () => [makeRun({ id: 802, name: "validate", head: head3, conclusion: "cancelled" })],
-    checkGitRemote: () => {},
-  });
-  const afterCancelled = readLedger(env.root, "MONO-885", 1);
-  assert.equal(afterCancelled.at(-1).result.status, "refused");
-  assert.match(afterCancelled.at(-1).result.reason, /concluded cancelled/);
-  assert.equal(readCiFallback(head3, env.binding), null);
-  assert.match(env.readLog(), new RegExp(`ci wait end ${head1} head-changed`));
-  assert.match(env.readLog(), new RegExp(`ci wait end ${head2} red-failure`));
-  assert.match(env.readLog(), new RegExp(`ci wait end ${head3} red-cancelled`));
-});
-
-test("MONO-885 U8: skipped, neutral, deadline expiry (no restart extension), 2-min API silence trigger host fallback; whole GitHub outage routes to git fetch", async t => {
-  const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN });
-  const hSkipped = env.commit("f1.txt", "1\n");
-  const hNeutral = env.commit("f2.txt", "2\n");
-  const hDeadline = env.commit("f3.txt", "3\n");
-  const hApiSilent = env.commit("f4.txt", "4\n");
-  const hOutage = env.commit("f5.txt", "5\n");
-
-  const t0 = Date.parse("2026-12-21T03:00:00.000Z");
-
-  // skipped -> host-fallback
-  const admSkipped = { collectionId: `preflight-collect:${hSkipped}:1`, request: env.makeRequest(hSkipped) };
-  const resSkipped = await waitCiBeforeCollection(env.options, env.entry, admSkipped, env.pins, {
-    now: () => t0,
-    readPrHead: () => hSkipped,
-    readChecks: () => [makeRun({ id: 901, name: "validate", head: hSkipped, conclusion: "skipped" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(resSkipped.action, "host-fallback");
-
-  // neutral -> host-fallback
-  const admNeutral = { collectionId: `preflight-collect:${hNeutral}:1`, request: env.makeRequest(hNeutral) };
-  const resNeutral = await waitCiBeforeCollection(env.options, env.entry, admNeutral, env.pins, {
-    now: () => t0,
-    readPrHead: () => hNeutral,
-    readChecks: () => [makeRun({ id: 902, name: "validate", head: hNeutral, conclusion: "neutral" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(resNeutral.action, "host-fallback");
-
-  // deadline expiry: observed at t0, still pending at t0 + 899s (after restart), expires at t0 + 900s
-  const admDeadline = { collectionId: `preflight-collect:${hDeadline}:1`, request: env.makeRequest(hDeadline) };
-  let clock = t0;
-  for (const offset of [0, 899_000]) {
-    clock = t0 + offset;
-    await assert.rejects(
-      () => waitCiBeforeCollection(env.options, env.entry, admDeadline, env.pins, {
-        now: () => clock,
-        readPrHead: () => hDeadline,
-        readChecks: () => [makeRun({ id: 903, name: "validate", head: hDeadline, status: "in_progress", conclusion: null })],
-        checkGitRemote: () => {},
+    () => verifyPreflight({ ...req3, collect: true }, null, false, {
+      runHostVerification: forbidHost,
+      readPrHead: () => movedPrHead,
+      readCiChecks: () => [],
+      runReviewRound: async (_input, { signal }) => new Promise(resolve => {
+        signal?.addEventListener("abort", () => { staleReviewAborted = true; }, { once: true });
+        setTimeout(() => resolve(cleanReviewRecord), 30_000).unref?.();
       }),
-      RoundWaiting,
-    );
-  }
-  clock = t0 + 900_000;
-  const resDeadline = await waitCiBeforeCollection(env.options, env.entry, admDeadline, env.pins, {
-    now: () => clock,
-    readPrHead: () => hDeadline,
-    readChecks: () => [makeRun({ id: 903, name: "validate", head: hDeadline, status: "in_progress", conclusion: null })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(resDeadline.action, "host-fallback");
-
-  // check-runs API silent for 2 minutes while GitHub Git remains reachable -> fallback at >= CI_API_SILENCE_MS
-  const admApi = { collectionId: `preflight-collect:${hApiSilent}:1`, request: env.makeRequest(hApiSilent) };
-  for (const offset of [0, CI_API_SILENCE_MS - 1_000]) {
-    await assert.rejects(
-      () => waitCiBeforeCollection(env.options, env.entry, admApi, env.pins, {
-        now: () => t0 + offset,
-        readPrHead: () => hApiSilent,
-        readChecks: () => { throw new Error("HTTP 502 Bad Gateway"); },
-        checkGitRemote: () => {},
-      }),
-      RoundWaiting,
-    );
-  }
-  const resApi = await waitCiBeforeCollection(env.options, env.entry, admApi, env.pins, {
-    now: () => t0 + CI_API_SILENCE_MS,
-    readPrHead: () => hApiSilent,
-    readChecks: () => { throw new Error("HTTP 502 Bad Gateway"); },
-    checkGitRemote: () => {},
-  });
-  assert.equal(resApi.action, "host-fallback");
-
-  // Whole GitHub unreachable (API fails AND git remote fails) -> github-unreachable (falls through to git fetch)
-  const admOutage = { collectionId: `preflight-collect:${hOutage}:1`, request: env.makeRequest(hOutage) };
-  const resOutage = await waitCiBeforeCollection(env.options, env.entry, admOutage, env.pins, {
-    now: () => t0,
-    readPrHead: () => { throw new Error("dial tcp: no such host"); },
-    readChecks: () => { throw new Error("dial tcp: no such host"); },
-    checkGitRemote: () => { throw new Error("fatal: unable to access"); },
-  });
-  assert.equal(resOutage.action, "github-unreachable");
-
-  const logText = env.readLog();
-  assert.match(logText, new RegExp(`ci wait end ${hSkipped} fallback-host-skipped`));
-  assert.match(logText, new RegExp(`ci wait end ${hNeutral} fallback-host-neutral`));
-  assert.match(logText, new RegExp(`ci wait end ${hDeadline} fallback-host-deadline`));
-  assert.match(logText, new RegExp(`ci wait end ${hApiSilent} fallback-host-api-silent`));
-  assert.match(logText, new RegExp(`ci wait end ${hOutage} github-unreachable`));
-});
-
-test("MONO-885 U10 & R3: worker fallback without hostVerification records fallback and accepts follow-up request; both sources unavailable refuses with reason", async t => {
-  // Part A: without hostVerification -> refusal + ci-fallback record -> retry without workerVerification refuses (R3) -> retry with workerVerification accepted.
-  const workerEnv = makeCollectorEnv(t, { hostVerification: false, ciVerification: CI_PIN });
-  const head = workerEnv.commit("w.txt", "worker\n");
-  const t0 = Date.parse("2026-12-21T04:00:00.000Z");
-
-  const req1 = workerEnv.makeRequest(head, { n: 1 });
-  const adm1 = admitRound(workerEnv.root, "MONO-885", 1, req1);
-  const first = await waitCiBeforeCollection(workerEnv.options, workerEnv.entry, adm1, workerEnv.pins, {
-    now: () => t0,
-    readPrHead: () => head,
-    readChecks: () => [makeRun({ id: 910, name: "validate", head, conclusion: "skipped" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(first.action, "refuse");
-  assert.match(first.reason, /workerVerification/);
-  assert.ok(readCiFallback(head, workerEnv.binding), "collector records host-owned ci-fallback for exact head");
-
-  // Second request on same head still WITHOUT workerVerification -> stops with reason (R3: neither source available).
-  const req2NoWorker = workerEnv.makeRequest(head, { n: 2 });
-  const adm2NoWorker = { collectionId: req2NoWorker.collectionId, request: req2NoWorker };
-  const secondMissing = await waitCiBeforeCollection(workerEnv.options, workerEnv.entry, adm2NoWorker, workerEnv.pins, {
-    now: () => t0 + 10_000,
-    readPrHead: () => head,
-    readChecks: () => [makeRun({ id: 910, name: "validate", head, conclusion: "skipped" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(secondMissing.action, "refuse");
-  assert.match(secondMissing.reason, /host verification is disabled and workerVerification is missing/);
-
-  // Second request on same head WITH workerVerification -> accepted immediately without re-waiting waitSec.
-  const req2WithWorker = workerEnv.makeRequest(head, { n: 3, workerVerification: { head, exitCode: 0 } });
-  const adm2WithWorker = { collectionId: req2WithWorker.collectionId, request: req2WithWorker };
-  const secondReady = await waitCiBeforeCollection(workerEnv.options, workerEnv.entry, adm2WithWorker, workerEnv.pins, {
-    now: () => t0 + 20_000,
-    readPrHead: () => head,
-    readChecks: () => [makeRun({ id: 910, name: "validate", head, conclusion: "skipped" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(secondReady.action, "worker-fallback-ready");
-
-  // Even on worker fallback retry, red CI on the same head still refuses.
-  const secondRedCi = await waitCiBeforeCollection(workerEnv.options, workerEnv.entry, adm2WithWorker, workerEnv.pins, {
-    now: () => t0 + 30_000,
-    readPrHead: () => head,
-    readChecks: () => [makeRun({ id: 911, name: "validate", head, conclusion: "failure" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(secondRedCi.action, "refuse");
-  assert.match(secondRedCi.reason, /concluded failure/);
-
-  // Part B: with hostVerification=true and host unavailable -> stops with reason (R3).
-  const hostEnv = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN });
-  const hHost = hostEnv.commit("h.txt", "host\n");
-  const admHost = { collectionId: `preflight-collect:${hHost}:1`, request: hostEnv.makeRequest(hHost) };
-  const noHost = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admHost, hostEnv.pins, {
-    now: () => t0,
-    readPrHead: () => hHost,
-    readChecks: () => [makeRun({ id: 912, name: "validate", head: hHost, conclusion: "skipped" })],
-    checkGitRemote: () => {},
-    hostAvailable: () => false,
-  });
-  assert.equal(noHost.action, "refuse");
-  assert.match(noHost.reason, /host verification unavailable and worker verification is not allowed/);
-});
-
-// Runs the configured command in a clean detached checkout while opening the
-// real host-run marker, so U8 keeps proving red-CI override even when verify.mjs
-// executes inside a macOS Seatbelt sandbox (where nested sandbox-exec is denied).
-async function localRunHost(expected, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
-  openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), "mono-ci-host-co-"));
-  const log = hostRunMarker(evidenceRoot, collectionId).replace(/\.running$/, ".log");
-  const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
-  try {
-    execFileSync("git", ["clone", "-q", repo, checkout], { env: gitEnv, stdio: "ignore" });
-    execFileSync("git", ["checkout", "-q", "--detach", head], { cwd: checkout, env: gitEnv, stdio: "ignore" });
-    const res = spawnSync(expected.command, expected.args, { cwd: checkout, encoding: "utf8" });
-    const output = `${res.stdout ?? ""}${res.stderr ?? ""}`;
-    fs.writeFileSync(log, output);
-    return { command: expected.command, args: expected.args, host: true, head, exitCode: res.status ?? 1, log, tail: output.slice(-4000) };
-  } finally {
-    fs.rmSync(checkout, { recursive: true, force: true });
-  }
-}
-
-test("MONO-885 U8: red CI during host verification fallback overrides local host pass in gate.mjs", async t => {
-  const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN, verification: PASS_CMD });
-  const h1 = env.commit("a.txt", "round1\n");
-  env.seedPriorRound(h1, { outcome: "not-converged" });
-  const head = env.commit("a.txt", "round2\n");
-
-  // 1. Host passes (exit 0), but CI concluded failure on this head -> refused, no round spent.
-  const reqRed = env.makeRequest(head, { n: 1 });
-  const admRed = admitRound(env.root, "MONO-885", 1, reqRed);
-  await assert.rejects(
-    () => verifyPreflight({ ...reqRed, collect: true }, null, false, {
-      readCiChecks: () => [makeRun({ id: 920, name: "validate", head, conclusion: "failure" })],
-      runHostVerification: localRunHost,
     }),
-    /red CI overrides local host pass/,
+    new RegExp(`PR head moved to ${movedPrHead}`),
   );
-  recordResult(env.root, "MONO-885", 1, admRed, { status: "done" });
-  const redReceipt = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${head}.json`), "utf8")).receipt;
-  assert.equal(redReceipt.verification.source, "host");
-  assert.equal(redReceipt.verification.exitCode, 0);
-  assert.equal(redReceipt.review.outcome, "refused");
-  assert.equal(redReceipt.review.spent, false);
-
-  // 2. Host passes (exit 0) and CI concluded cancelled -> also overrides local host pass.
-  const reqCancelled = env.makeRequest(head, { n: 2 });
-  const admCancelled = admitRound(env.root, "MONO-885", 1, reqCancelled);
-  await assert.rejects(
-    () => verifyPreflight({ ...reqCancelled, collect: true }, null, false, {
-      readCiChecks: () => [makeRun({ id: 921, name: "validate", head, conclusion: "cancelled" })],
-      runHostVerification: localRunHost,
-    }),
-    /concluded cancelled.*red CI overrides local host pass/,
-  );
-  recordResult(env.root, "MONO-885", 1, admCancelled, { status: "done" });
-
-  // 3. Host passes (exit 0) while CI is still pending (or API unavailable) -> host pass accepted with source='host'.
-  const reqOk = env.makeRequest(head, { n: 3 });
-  const admOk = admitRound(env.root, "MONO-885", 1, reqOk);
-  const okResult = await verifyPreflight({ ...reqOk, collect: true }, null, false, {
-    readCiChecks: () => [makeRun({ id: 922, name: "validate", head, status: "in_progress", conclusion: null })],
-    runHostVerification: localRunHost,
-  });
-  recordResult(env.root, "MONO-885", 1, admOk, { status: "done" });
-  assert.match(okResult.reason, /review clean/);
-  const okReceipt = JSON.parse(fs.readFileSync(okResult.receipt.path, "utf8")).receipt;
-  assert.equal(okReceipt.verification.source, "host");
-  assert.equal(okReceipt.verification.host, true);
-  assert.equal(okReceipt.verification.exitCode, 0);
-  assert.match(validatePreflight(okReceipt, head, env.base, { pins: env.pins, binding: env.binding, expectedVerification: PASS_CMD }), /review clean/);
+  recordResult(staleEnv.root, "APP-44", 1, adm3, { status: "done" });
+  assert.equal(staleReviewAborted, true);
+  assert.deepEqual(hostRunsInProgress(staleEnv.root), []);
 });
 
 test("MONO-1085 / MONO-885 U9: ship-pr.mjs ready evaluates latest HEAD checks once without a second polling loop", async () => {
@@ -764,203 +502,129 @@ test("MONO-1085 / MONO-885 U9: ship-pr.mjs ready evaluates latest HEAD checks on
   assert.equal(greptileIgnored.ok, true);
 });
 
-test("MONO-885 round-1 regressions: collector restart recovery imports readCiVerified and deadline re-checks PR head", async t => {
-  // Regression 1: collector restarts after gate started (startedFile exists, no receipt yet) with ci-verified recorded.
-  const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN, verification: FAIL_CMD });
-  const h1 = env.commit("r1.txt", "first\n");
-  env.seedPriorRound(h1, { outcome: "not-converged" });
-  const head = env.commit("r1.txt", "fixed\n");
+test("MONO-1102 e2e: non-Mono ciVerification repo overlaps gh check-runs with review CLI and emits measure.mjs ci wait start/end lines", async t => {
+  const env = makeCollectorEnv(t, {
+    issue: "APP-1102",
+    hostVerification: true,
+    ciVerification: { check: "ci-tests", waitSec: 3600 },
+    verification: FAIL_CMD,
+  });
+  const bin = path.join(env.scratch, "bin");
+  fs.mkdirSync(bin);
+  installReviewClis(bin, { packRoot: PACK_ROOT, model: env.modelRoutes.roles["code-review"].model });
+
+  const traceFile = path.join(env.scratch, "trace.jsonl");
+  const reviewStartedFile = path.join(env.scratch, "review-started");
+  const reviewExe = env.modelRoutes.roles["code-review"].engine === "codex" ? "codex" : "claude";
+  const realReview = path.join(bin, `${reviewExe}.real`);
+  fs.renameSync(path.join(bin, reviewExe), realReview);
+  fs.writeFileSync(path.join(bin, reviewExe), `#!${process.execPath}
+const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+const isReview = process.argv.includes('exec') || process.argv.includes('-p');
+const start = Date.now();
+if (isReview) fs.writeFileSync(${JSON.stringify(reviewStartedFile)}, String(start));
+const r = spawnSync(${JSON.stringify(realReview)}, process.argv.slice(2), { stdio: 'inherit' });
+if (isReview) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+const end = Date.now();
+if (isReview) fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({ who: 'review', start, end }) + '\\n');
+process.exit(r.status ?? 1);
+`, { mode: 0o700 });
+
+  const head = env.commit("feature.txt", "non-mono parallel ci e2e\n");
+  fs.writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'pr' && args[1] === 'list') {
+  console.log(JSON.stringify([{ number: 88, headRefOid: ${JSON.stringify(head)}, isCrossRepository: false }]));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1] || '').includes('/check-runs')) {
+  const start = Date.now();
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && !fs.existsSync(${JSON.stringify(reviewStartedFile)})) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  const sawReview = fs.existsSync(${JSON.stringify(reviewStartedFile)});
+  if (sawReview) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+  const end = Date.now();
+  fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({ who: 'ci', start, end, sawReview }) + '\\n');
+  console.log(JSON.stringify({
+    total_count: 1,
+    check_runs: [{
+      id: 8801,
+      name: 'ci-tests',
+      head_sha: ${JSON.stringify(head)},
+      status: 'completed',
+      conclusion: 'success',
+      completed_at: '2026-12-22T09:10:00Z',
+      app: { slug: 'github-actions' },
+      details_url: 'https://github.com/${REPO_SLUG}/actions/runs/98801/job/8801',
+    }],
+  }));
+  process.exit(0);
+}
+if (args[0] === 'api' && args[1] === 'repos/${REPO_SLUG}/actions/runs/98801') {
+  console.log(JSON.stringify({
+    id: 98801,
+    event: 'pull_request',
+    path: '.github/workflows/ci.yml',
+    head_sha: ${JSON.stringify(head)},
+    head_repository: { full_name: '${REPO_SLUG}' },
+    pull_requests: [{ number: 88, head: { sha: ${JSON.stringify(head)} }, base: { ref: 'review-base', sha: ${JSON.stringify(env.base)} } }],
+    status: 'completed',
+    conclusion: 'success',
+  }));
+  process.exit(0);
+}
+console.error('unexpected gh call: ' + args.join(' '));
+process.exit(1);
+`, { mode: 0o700 });
+
+  const savedEnv = {
+    PATH: process.env.PATH,
+    MONO_HOST_SLOTS_DIR: process.env.MONO_HOST_SLOTS_DIR,
+    MONO_CLAUDE_LOGIN_CHECK: process.env.MONO_CLAUDE_LOGIN_CHECK,
+    MONO_LOGIN_PROBE_BIN: process.env.MONO_LOGIN_PROBE_BIN,
+  };
+  process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+  process.env.MONO_HOST_SLOTS_DIR = path.join(env.scratch, "slots");
+  process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
+  process.env.MONO_LOGIN_PROBE_BIN = path.join(process.cwd(), "scripts/test-fixtures/fake-login-probe.mjs");
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
   const req = env.makeRequest(head, { n: 1 });
-  const adm = admitRound(env.root, "MONO-885", 1, req);
-  writeCiVerified(head, { check: "validate", runId: 999 }, env.binding);
-  const startedFile = path.join(env.root, "consumed", "MONO-885-a1", "collections", `${req.collectionId}.json`);
-  atomicJson(startedFile, {
-    collectionId: req.collectionId,
-    requestDigest: adm.requestDigest,
-    startedAt: "2026-12-21T00:00:00.000Z",
-    launches: 1,
-  });
+  admitRound(env.root, "APP-1102", 1, req);
   await collectOnce(env.options);
-  const ledgerAfterRestart = readLedger(env.root, "MONO-885", 1);
-  assert.equal(ledgerAfterRestart.at(-1).result.status, "done", `expected done after restart recovery, got ${JSON.stringify(ledgerAfterRestart.at(-1).result)}`);
-  const recoveredReceipt = JSON.parse(fs.readFileSync(ledgerAfterRestart.at(-1).result.receipt, "utf8")).receipt;
-  assert.equal(recoveredReceipt.verification.source, "ci");
-  assert.equal(recoveredReceipt.verification.host, undefined);
 
-  // Regression 2: PR head moves during the final check-runs read right at the CI deadline -> refuse as head-changed, no host fallback.
-  const head2 = env.commit("r2.txt", "newer\n");
-  const reqStale = env.makeRequest(head, { n: 2 });
-  const admStale = { collectionId: reqStale.collectionId, request: reqStale };
-  const t0 = Date.parse("2026-12-21T07:00:00.000Z");
-  let prHeadReads = 0;
-  await assert.rejects(
-    () => waitCiBeforeCollection(env.options, env.entry, admStale, env.pins, {
-      now: () => t0,
-      readPrHead: () => head,
-      readChecks: () => [makeRun({ id: 950, name: "validate", head, status: "in_progress", conclusion: null })],
-      checkGitRemote: () => {},
-    }),
-    RoundWaiting,
-  );
-  const atDeadline = await waitCiBeforeCollection(env.options, env.entry, admStale, env.pins, {
-    now: () => t0 + 900_000,
-    readPrHead: () => (++prHeadReads === 1 ? head : head2),
-    readChecks: () => [makeRun({ id: 950, name: "validate", head, status: "in_progress", conclusion: null })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(atDeadline.action, "refuse");
-  assert.match(atDeadline.reason, /PR head moved/);
-  assert.equal(prHeadReads, 2);
-  assert.match(env.readLog(), new RegExp(`ci wait end ${head} head-changed`));
-});
+  const ledger = readLedger(env.root, "APP-1102", 1);
+  assert.equal(ledger.at(-1).result.status, "done", `expected done, got ${JSON.stringify(ledger.at(-1).result)}`);
+  const receipt = JSON.parse(fs.readFileSync(ledger.at(-1).result.receipt, "utf8")).receipt;
+  assert.equal(receipt.verification.source, "ci");
+  assert.equal(receipt.verification.host, undefined, "FAIL_CMD must not have run on host");
+  assert.deepEqual(receipt.verification.ci, { check: "ci-tests", head, runId: 8801 });
+  assert.equal(receipt.review.outcome, "clean");
+  assert.deepEqual(hostRunsInProgress(env.root), []);
 
-test("MONO-1037: collector waits 25m while CI is queued/running, stops immediately on red, reports distinct never-appeared refusal, and enforces 60m ceiling", async t => {
-  assert.equal(CI_MAX_WAIT_SEC, 3600);
-  assert.equal(CI_APPEAR_WAIT_MS, 10 * 60_000);
-  const monoCfg = JSON.parse(fs.readFileSync(new URL("../.agents/mono-workflow.config.json", import.meta.url), "utf8"));
-  assert.equal(monoCfg.orchestration.delivery.ciVerification.waitSec, 3600);
+  const events = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const ciEv = events.find(e => e.who === "ci");
+  const revEv = events.find(e => e.who === "review");
+  assert.ok(ciEv && revEv, `expected both ci and review trace entries, got ${JSON.stringify(events)}`);
+  assert.equal(ciEv.sawReview, true, "CI poll observed concurrent reviewer start on non-Mono repo");
+  assert.ok(Math.max(ciEv.start, revEv.start) < Math.min(ciEv.end, revEv.end),
+    `CI (${ciEv.start}-${ciEv.end}) and review (${revEv.start}-${revEv.end}) must overlap concurrently`);
 
-  const ciPin60m = { check: "validate", waitSec: 3600 };
-  const hostEnv = makeCollectorEnv(t, { issue: "MONO-1037", hostVerification: true, ciVerification: ciPin60m });
-  const workerEnv = makeCollectorEnv(t, { issue: "MONO-1037", hostVerification: false, ciVerification: ciPin60m });
-  const t0 = Date.parse("2026-12-21T13:00:00.000Z");
-
-  // 1. CI absent at 0m, queued at 2m, in_progress at 15m and 24m, then green at 25m -> succeeds.
-  const hLong = hostEnv.commit("long.txt", "1\n");
-  const admLong = { collectionId: `preflight-collect:${hLong}:1`, request: hostEnv.makeRequest(hLong) };
-  for (const [offsetMin, runs] of [
-    [0, []],
-    [2, [makeRun({ id: 1001, name: "validate", head: hLong, status: "queued", conclusion: null })]],
-    [15, [makeRun({ id: 1001, name: "validate", head: hLong, status: "in_progress", conclusion: null })]],
-    [24, [makeRun({ id: 1001, name: "validate", head: hLong, status: "in_progress", conclusion: null })]],
-  ]) {
-    await assert.rejects(
-      () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admLong, hostEnv.pins, {
-        now: () => t0 + offsetMin * 60_000,
-        readPrHead: () => hLong,
-        readChecks: () => runs,
-        checkGitRemote: () => {},
-      }),
-      RoundWaiting,
-      `expected RoundWaiting at ${offsetMin}m`,
-    );
-  }
-  const longGreen = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admLong, hostEnv.pins, {
-    now: () => t0 + 25 * 60_000,
-    readPrHead: () => hLong,
-    readChecks: () => [makeRun({ id: 1001, name: "validate", head: hLong, conclusion: "success" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(longGreen.action, "ci-verified");
-  assert.equal(longGreen.runId, 1001);
-
-  // 2. Red CI refuses immediately on the first poll without waiting.
-  const hRed = hostEnv.commit("red.txt", "2\n");
-  const admRed = { collectionId: `preflight-collect:${hRed}:1`, request: hostEnv.makeRequest(hRed) };
-  const redRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admRed, hostEnv.pins, {
-    now: () => t0,
-    readPrHead: () => hRed,
-    readChecks: () => [makeRun({ id: 1002, name: "validate", head: hRed, conclusion: "failure" })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(redRes.action, "refuse");
-  assert.match(redRes.reason, /concluded failure/);
-
-  // 3a. Checks never appeared (hostVerification=true) -> distinct never-appeared fallback at 10m (preserved across restart), not 60m ceiling.
-  const hAbsentHost = hostEnv.commit("absent-host.txt", "3\n");
-  const admAbsentHost = { collectionId: `preflight-collect:${hAbsentHost}:1`, request: hostEnv.makeRequest(hAbsentHost) };
-  for (const offsetSec of [0, 300, 599]) {
-    await assert.rejects(
-      () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admAbsentHost, hostEnv.pins, {
-        now: () => t0 + offsetSec * 1000,
-        readPrHead: () => hAbsentHost,
-        readChecks: () => [],
-        checkGitRemote: () => {},
-      }),
-      RoundWaiting,
-    );
-  }
-  const absentHostRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admAbsentHost, hostEnv.pins, {
-    now: () => t0 + 600_000,
-    readPrHead: () => hAbsentHost,
-    readChecks: () => [],
-    checkGitRemote: () => {},
-  });
-  assert.equal(absentHostRes.action, "host-fallback");
-  assert.match(absentHostRes.reason, /never appeared.*after 600s/);
-
-  // 3b. Checks never appeared (hostVerification=false) -> distinct never-appeared refusal at 10m.
-  const hAbsentWorker = workerEnv.commit("absent-worker.txt", "4\n");
-  const admAbsentWorker = { collectionId: `preflight-collect:${hAbsentWorker}:1`, request: workerEnv.makeRequest(hAbsentWorker) };
-  await assert.rejects(
-    () => waitCiBeforeCollection(workerEnv.options, workerEnv.entry, admAbsentWorker, workerEnv.pins, {
-      now: () => t0,
-      readPrHead: () => hAbsentWorker,
-      readChecks: () => [],
-      checkGitRemote: () => {},
-    }),
-    RoundWaiting,
-  );
-  const absentWorkerRes = await waitCiBeforeCollection(workerEnv.options, workerEnv.entry, admAbsentWorker, workerEnv.pins, {
-    now: () => t0 + 600_000,
-    readPrHead: () => hAbsentWorker,
-    readChecks: () => [],
-    checkGitRemote: () => {},
-  });
-  assert.equal(absentWorkerRes.action, "refuse");
-  assert.match(absentWorkerRes.reason, /never appeared.*after 600s/);
-
-  // 3c. No open PR found -> distinct never-appeared outcome at 10m instead of waiting 60m.
-  const hNoPr = hostEnv.commit("no-pr.txt", "5\n");
-  const admNoPr = { collectionId: `preflight-collect:${hNoPr}:1`, request: hostEnv.makeRequest(hNoPr) };
-  await assert.rejects(
-    () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admNoPr, hostEnv.pins, {
-      now: () => t0,
-      readPrHead: () => null,
-      readChecks: () => [],
-      checkGitRemote: () => {},
-    }),
-    RoundWaiting,
-  );
-  const noPrRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admNoPr, hostEnv.pins, {
-    now: () => t0 + 600_000,
-    readPrHead: () => null,
-    readChecks: () => [],
-    checkGitRemote: () => {},
-  });
-  assert.equal(noPrRes.action, "host-fallback");
-  assert.match(noPrRes.reason, /no open PR found.*never appeared after 600s/);
-
-  // 4. 60-minute safety ceiling triggers cleanly while check stays in_progress (and is not extended across polls/restarts).
-  const hCeiling = hostEnv.commit("ceiling.txt", "6\n");
-  const admCeiling = { collectionId: `preflight-collect:${hCeiling}:1`, request: hostEnv.makeRequest(hCeiling) };
-  for (const offsetSec of [0, 1500, 3599]) {
-    await assert.rejects(
-      () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admCeiling, hostEnv.pins, {
-        now: () => t0 + offsetSec * 1000,
-        readPrHead: () => hCeiling,
-        readChecks: () => [makeRun({ id: 1003, name: "validate", head: hCeiling, status: "in_progress", conclusion: null })],
-        checkGitRemote: () => {},
-      }),
-      RoundWaiting,
-    );
-  }
-  const ceilingRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admCeiling, hostEnv.pins, {
-    now: () => t0 + 3600_000,
-    readPrHead: () => hCeiling,
-    readChecks: () => [makeRun({ id: 1003, name: "validate", head: hCeiling, status: "in_progress", conclusion: null })],
-    checkGitRemote: () => {},
-  });
-  assert.equal(ceilingRes.action, "host-fallback");
-  assert.match(ceilingRes.reason, /still pending at 3600s ceiling/);
-
-  const hostLog = hostEnv.readLog();
-  assert.match(hostLog, new RegExp(`ci wait end ${hLong} success`));
-  assert.match(hostLog, new RegExp(`ci wait end ${hRed} red-failure`));
-  assert.match(hostLog, new RegExp(`ci wait end ${hAbsentHost} fallback-host-never-appeared`));
-  assert.match(hostLog, new RegExp(`ci wait end ${hNoPr} fallback-host-never-appeared`));
-  assert.match(hostLog, new RegExp(`ci wait end ${hCeiling} fallback-host-deadline`));
-  assert.match(workerEnv.readLog(), new RegExp(`ci wait end ${hAbsentWorker} fallback-worker-never-appeared`));
+  const logLines = env.readLog().trim().split("\n");
+  const starts = logLines.filter(line => MEASURE_CI_START.test(line));
+  const ends = logLines.filter(line => MEASURE_CI_END.test(line));
+  assert.equal(starts.length, 1, "parallel CI watch logs ci wait start");
+  assert.equal(ends.length, 1, "parallel CI watch logs ci wait end");
+  assert.equal(MEASURE_CI_START.exec(starts[0])[1], head);
+  assert.deepEqual(MEASURE_CI_END.exec(ends[0]).slice(1, 3), [head, "success"]);
 });
 
 function makeMonoParallelEnv(t, { issue = "MONO-1078", waitSec = 3600, hostVerification = true } = {}) {
@@ -1082,7 +746,6 @@ function makeMonoParallelEnv(t, { issue = "MONO-1078", waitSec = 3600, hostVerif
 
 test("MONO-1078: Mono ciVerification runs review in parallel with latest verified validate (PR merge commit or exact push tree), fails fast on red CI, rejects foreign merge/non-base/push mismatches & stale cache, and waits on missing responses", async t => {
   const env = makeMonoParallelEnv(t);
-  assert.equal(isMonoCiReview(env.pins), true);
 
   let hostCalls = 0;
   const forbidHost = async () => {
@@ -1377,7 +1040,7 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest verifie
   recordResult(missingEnv.root, "MONO-1089", 1, admMissing, { status: "done" });
   assert.equal(hostCalls, 0, "missing CI responses must not fall back to host verification");
   assert.equal(reviewCount, 1, "completed parallel review must be reused once CI recovers");
-  assert.equal(pollCount, 4);
+  assert.equal(pollCount, 5, "4 polls until green plus 1 fresh post-review check-runs re-read");
   assert.equal(missingEvents.some(e => e.type === "waiting" && e.state === "unavailable"), true);
   assert.equal(missingEvents.some(e => e.type === "waiting" && e.state === "absent"), true);
   assert.equal(missingEvents.some(e => e.type === "pending"), true);
@@ -1534,4 +1197,221 @@ process.exit(1);
   assert.equal(ciEv.sawReview, true, "CI poll observed concurrent reviewer start before returning");
   assert.ok(Math.max(ciEv.start, revEv.start) < Math.min(ciEv.end, revEv.end),
     `CI (${ciEv.start}-${ciEv.end}) and review (${revEv.start}-${revEv.end}) must overlap concurrently`);
+});
+
+test("MONO-1102 Astra #2: post-review check-runs re-read catches failing/pending rerun #102 on the same SHA after green #101 and updates to newer green #102", async t => {
+  const cleanReviewRecord = { outcome: "clean", findings: [], failures: [], unreviewedFiles: [] };
+  const forbidHost = async () => { throw new Error("host verification must not run under ciVerification"); };
+
+  const makeCheckRun = ({ id, name = "ci-tests", head, status = "completed", conclusion = "success", completed_at = "2026-12-23T01:00:00Z", wfRunId = 90000 + id }) => ({
+    id,
+    name,
+    head_sha: head,
+    status,
+    conclusion,
+    completed_at: status === "completed" ? completed_at : null,
+    app: { slug: "github-actions" },
+    details_url: `https://github.com/${REPO_SLUG}/actions/runs/${wfRunId}/job/${id}`,
+  });
+
+  // 1. Run #101 finishes green while review is still running; rerun #102 on the SAME SHA fails
+  //    before review finishes. Gate must re-read check runs after review and refuse without spending a round.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1121",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: FAIL_CMD,
+    });
+    const head = env.commit("race-fail.txt", "v1\n");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "APP-1121", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let rerunFailed = false;
+    let checkReads = 0;
+
+    await assert.rejects(
+      () => verifyPreflight({ ...req, collect: true }, null, false, {
+        runHostVerification: forbidHost,
+        readPrHead: () => head,
+        readCiChecks: async () => {
+          checkReads += 1;
+          if (!rerunFailed) {
+            // Return green #101 during initial parallel watch, then simulate rerun #102 failing while review runs.
+            rerunFailed = true;
+            setImmediate(() => releaseReview());
+            return [
+              makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+              makeCheckRun({ id: 501, name: "lint", head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+            ];
+          }
+          return [
+            makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+            makeCheckRun({ id: 102, head, conclusion: "failure", completed_at: "2026-12-23T01:02:00Z" }),
+            makeCheckRun({ id: 501, name: "lint", head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+          ];
+        },
+        readWorkflowRun: (_slug, wfId) => ({
+          id: wfId,
+          event: "pull_request",
+          path: ".github/workflows/ci.yml",
+          head_sha: head,
+          head_repository: { full_name: REPO_SLUG },
+          pull_requests: [{ number: 42, head: { sha: head }, base: { ref: "review-base", sha: env.base } }],
+          status: "completed",
+          conclusion: "success",
+        }),
+        runReviewRound: async () => {
+          await reviewGate;
+          return cleanReviewRecord;
+        },
+      }),
+      new RegExp(`CI check ci-tests on ${head} concluded failure \\(run #102\\) while review ran`),
+    );
+    recordResult(env.root, "APP-1121", 1, adm, { status: "done" });
+    assert.equal(checkReads, 2, "must re-read check runs after review completes");
+    const receipt = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${head}.json`), "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "refused");
+    assert.equal(receipt.review.spent, false, "late failing rerun must spend no review round");
+    assert.equal(receipt.verification.exitCode, null, "refused receipt must not record stale exitCode 0");
+    assert.equal(receipt.verification.ci, undefined, "refused receipt must not store stale #101 success");
+    assert.equal(readCiVerified(head, "ci-tests", env.binding), null, "stale ci-verified #101 must be cleared");
+  }
+
+  // 2. Run #101 is green while review runs, then rerun #102 starts (in_progress) on the same SHA
+  //    before review finishes. Gate must refuse rather than accepting superseded #101.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1122",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: FAIL_CMD,
+    });
+    const head = env.commit("race-pending.txt", "v1\n");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "APP-1122", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let rerunStarted = false;
+
+    await assert.rejects(
+      () => verifyPreflight({ ...req, collect: true }, null, false, {
+        runHostVerification: forbidHost,
+        readPrHead: () => head,
+        readCiChecks: async () => {
+          if (!rerunStarted) {
+            rerunStarted = true;
+            setImmediate(() => releaseReview());
+            return [makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" })];
+          }
+          return [
+            makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+            makeCheckRun({ id: 102, head, status: "in_progress", conclusion: null }),
+          ];
+        },
+        readWorkflowRun: (_slug, wfId) => ({
+          id: wfId,
+          event: "pull_request",
+          path: ".github/workflows/ci.yml",
+          head_sha: head,
+          head_repository: { full_name: REPO_SLUG },
+          pull_requests: [{ number: 42, head: { sha: head }, base: { ref: "review-base", sha: env.base } }],
+          status: "completed",
+          conclusion: "success",
+        }),
+        runReviewRound: async () => {
+          await reviewGate;
+          return cleanReviewRecord;
+        },
+      }),
+      new RegExp(`CI check ci-tests on ${head} has a newer run in progress after review completed`),
+    );
+    recordResult(env.root, "APP-1122", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${head}.json`), "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "refused");
+    assert.equal(receipt.review.spent, false);
+    assert.equal(readCiVerified(head, "ci-tests", env.binding), null);
+  }
+
+  // 3. Run #101 is green while review runs, then rerun #102 also finishes green on the same SHA.
+  //    Gate accepts and records the latest verified runId #102.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1123",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: FAIL_CMD,
+    });
+    const head = env.commit("race-green.txt", "v1\n");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "APP-1123", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let rerunDone = false;
+
+    const result = await verifyPreflight({ ...req, collect: true }, null, false, {
+      runHostVerification: forbidHost,
+      readPrHead: () => head,
+      readCiChecks: async () => {
+        if (!rerunDone) {
+          rerunDone = true;
+          setImmediate(() => releaseReview());
+          return [makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" })];
+        }
+        return [
+          makeCheckRun({ id: 101, head, conclusion: "success", completed_at: "2026-12-23T01:00:00Z" }),
+          makeCheckRun({ id: 102, head, conclusion: "success", completed_at: "2026-12-23T01:02:00Z" }),
+        ];
+      },
+      readWorkflowRun: (_slug, wfId) => ({
+        id: wfId,
+        event: "pull_request",
+        path: ".github/workflows/ci.yml",
+        head_sha: head,
+        head_repository: { full_name: REPO_SLUG },
+        pull_requests: [{ number: 42, head: { sha: head }, base: { ref: "review-base", sha: env.base } }],
+        status: "completed",
+        conclusion: "success",
+      }),
+      runReviewRound: async () => {
+        await reviewGate;
+        return cleanReviewRecord;
+      },
+    });
+    recordResult(env.root, "APP-1123", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(result.receipt.path, "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "clean");
+    assert.deepEqual(receipt.verification.ci, { check: "ci-tests", head, runId: 102 });
+    assert.equal(readCiVerified(head, "ci-tests", env.binding)?.runId, 102);
+  }
+
+  // 4. Worker fallback mode (source: "worker"): async post-review re-read catches failing rerun #102
+  //    that superseded earlier skipped/green #101 while review ran.
+  {
+    const env = makeCollectorEnv(t, {
+      issue: "APP-1124",
+      hostVerification: false,
+      ciVerification: { check: "ci-tests", waitSec: 3600 },
+      verification: PASS_CMD,
+    });
+    const head = env.commit("race-worker.txt", "v1\n");
+    writeCiFallback(head, "CI skipped", env.binding);
+    const req = env.makeRequest(head, { n: 1, workerVerification: { head, exitCode: 0 } });
+    const adm = admitRound(env.root, "APP-1124", 1, req);
+    await assert.rejects(
+      () => verifyPreflight({ ...req, collect: true }, null, false, {
+        readCiChecks: async () => [
+          makeCheckRun({ id: 101, head, conclusion: "skipped", completed_at: "2026-12-23T01:00:00Z" }),
+          makeCheckRun({ id: 102, head, conclusion: "failure", completed_at: "2026-12-23T01:02:00Z" }),
+        ],
+        runReviewRound: async () => cleanReviewRecord,
+      }),
+      new RegExp(`CI check ci-tests on ${head} concluded failure during worker verification`),
+    );
+    recordResult(env.root, "APP-1124", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${head}.json`), "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "refused");
+    assert.equal(receipt.review.spent, false);
+  }
 });

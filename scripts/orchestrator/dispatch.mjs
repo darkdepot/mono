@@ -16,7 +16,7 @@ import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
 import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
-import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
+import { settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, parsePackageStart } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
@@ -303,8 +303,6 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       if (workbench) pins.workbench = { ...workbench, body: digest(body) };
       if (!pins.hostVerification && screenCheckPinned(withQaChoices(baseConfig, baseChoices), designSnapshot)) pins.screenCheck = true;
       settleRetiredHostRunsSync(args.root);
-      if (hostRunsInProgress(args.root).length)
-        throw new Error("идёт проверка на машине другой попытки, запусти позже");
       if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
       atomicJson(pinsFile, pins);
       const pinsDigest = sha256File(pinsFile);

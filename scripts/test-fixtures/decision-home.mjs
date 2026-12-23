@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { copyPluginFixture } from '../plugin-fixture.mjs';
-import { createHostVerificationTemp } from '../host-verification-sandbox.mjs';
+import { createHostVerificationTemp, releaseWarmVerificationVolumes } from '../host-verification-sandbox.mjs';
 import { atomicJson, canonical, readJson, samePhysicalPath, withLockSync } from '../runtime.mjs';
 import { productCatalogsFile, readProductCatalogs, recordProductCatalog, verificationMount, verificationTemp } from '../decision-storage.mjs';
 
@@ -35,6 +35,7 @@ export function guardVerificationRoot(directory) {
   pending.add(directory);
   return () => {
     const evidence = path.join(directory, 'evidence', 'verification');
+    releaseWarmVerificationVolumes(path.join(directory, 'evidence'));
     if (fs.existsSync(evidence) && fs.readdirSync(evidence).some(name => /\.(mount|sparseimage)$/.test(name)))
       throw new Error('volume cleanup incomplete: ' + evidence);
     fs.rmSync(directory, { recursive: true, force: true });
