@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
@@ -582,7 +582,7 @@ function verifyCodexExecution(result, route, log, env = process.env) {
     reject(route.role, route, 'не подтверждена свежая сессия Codex');
   }
   if (!events.some(event => event.type === 'turn.completed') ||
-      events.some(event => ['error', 'turn.failed'].includes(event.type) || event.item?.type === 'error')) {
+      codexTurnFailed(events)) {
     reject(route.role, route, 'Codex не завершил ход');
   }
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');

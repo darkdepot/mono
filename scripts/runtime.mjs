@@ -1415,6 +1415,13 @@ const typeCause = type => type === "overloaded_error" ? "capacity" : type === "r
 export function stderrInfraCause(stderr) {
   return infraCause(String(stderr ?? "").split("\n").filter(line => !/\btool\b/i.test(line)).join("\n"));
 }
+// A Codex exec --json stream that failed its turn: a top-level error, a failed turn, or an error item
+// that is not a warning. Codex reports startup notices (unstable features, marketplace refresh) as
+// error items with severity "warning"; they do not fail the turn.
+export function codexTurnFailed(events) {
+  return events.some(event => event?.type === "error" || event?.type === "turn.failed" ||
+    (event?.item?.type === "error" && event.item.severity !== "warning"));
+}
 // The failure a CLI's JSONL event stream (Codex exec --json, Claude stream-json) ended on: only its last CLI event counts
 // (an error, a failed turn, a retry or an error result) after the latest worker instance; anything later means it was not the end.
 export function streamFailureCause(stdout) {
