@@ -555,7 +555,12 @@ export async function spawnWorker(request, preparation = {}) {
       }
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
-      fs.mkdirSync(path.join(request.root, "reports", "linear-outbox"), { recursive: true });
+      fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
+      try {
+        fs.mkdirSync(path.join(request.root, "reports", "linear-outbox"), { recursive: true });
+      } catch (error) {
+        console.error(`linear-sync: warning: outbox dir(${request.issue}) failed: ${error?.message ?? error}`);
+      }
       const roots = precheckedGrants &&
         resolvedLocation(request.root) === precheckedGrants.resolvedRoot &&
         localGrantStamp(request.root, { extraFiles: stampFiles }) === precheckedGrants.stamp &&

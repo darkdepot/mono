@@ -784,8 +784,9 @@ export async function tryAutoMergeAttempt(options, io = {}) {
           mergeSha: merged.merge,
         }, nowMs);
       }
-      try {
-        if (io.issueMerged) {
+      // Single merge = single outbox record: runDeploy('merge') writes issue-merged; only honor explicit test hooks here.
+      if (io.issueMerged) {
+        try {
           await io.issueMerged({
             issueKey: issue,
             root,
@@ -796,20 +797,9 @@ export async function tryAutoMergeAttempt(options, io = {}) {
             mergeSha: merged.merge,
             nowMs,
           });
-        } else {
-          enqueueIssueMerged({
-            issueKey: issue,
-            root,
-            repo: request.repo,
-            pr: binding.pr,
-            mergeSha: merged.merge,
-            deployState: merged.state,
-            projectUpdateAllowed: false,
-            nowMs,
-          });
+        } catch (error) {
+          console.error(`linear-sync: warning: issueMerged(${issue}) failed: ${error?.message ?? error}`);
         }
-      } catch (error) {
-        console.error(`linear-sync: warning: issueMerged(${issue}) failed: ${error?.message ?? error}`);
       }
       if (merged.closed === true) {
         saveState({ status: 'closed', merge: merged.merge, outcome: merged.outcome ?? null });
@@ -1020,8 +1010,8 @@ export async function autoMergePr(
         ?? extractIssueKey(prData?.head?.ref)
         ?? extractIssueKey(prData?.title);
       if (mergedIssueKey) {
-        const outboxRoot = resolveOutboxRoot({ root, preflight, preflightFile });
         try {
+          const outboxRoot = resolveOutboxRoot({ root, preflight, preflightFile });
           if (io.issueMerged) {
             await io.issueMerged({
               issueKey: mergedIssueKey,

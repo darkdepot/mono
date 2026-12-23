@@ -19,6 +19,7 @@ import {
   enqueueReleaseUpdate,
   formatPendingOutput,
   formatRecordInstruction,
+  groupPendingRecords,
   isNotifyDue,
   isReconcileDue,
   isRemindDue,
@@ -32,10 +33,16 @@ import {
   writeLinearSyncState,
 } from "./linear-sync.mjs";
 import * as speedReportModule from "./speed-report.mjs";
-import { autoMergePr } from "./orchestrator/auto-merge.mjs";
-import { syncPackReleaseToLinear } from "./pack-release.mjs";
+import { autoMergePr, tryAutoMergeAttempt } from "./orchestrator/auto-merge.mjs";
+import { hasOpenReleaseDeploy, syncPackReleaseToLinear } from "./pack-release.mjs";
+import { runDeploy } from "./deploy.mjs";
 import { readEvents } from "./orchestrator/wait.mjs";
-import { atomicJson, verificationEnvironment } from "./runtime.mjs";
+import { REVIEW_PRODUCER, atomicJson, digest, verificationEnvironment } from "./runtime.mjs";
+import { startDeployCli } from "./test-fixtures/cli-worker.mjs";
+import { copyPluginFixture } from "./plugin-fixture.mjs";
+import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
+import { fixtureGitEnv } from "./fixtures/workbench.mjs";
+import { recordProductCatalog } from "./decision-storage.mjs";
 
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const linearSyncScript = path.join(checkout, "scripts", "linear-sync.mjs");
@@ -113,7 +120,7 @@ async function waitFor(predicate, timeoutMs = 15_000) {
 
 // ---- 1. Architecture, zero network/API-key, cleaned speed-report exports ------------------
 
-test("linear-sync.mjs is compact (<400 lines), uses per-file outbox, zero network/key/global fallback, and speed-report cleaned", () => {
+test("linear-sync.mjs is compact (<=400 lines), uses immutable per-file outbox, zero network/key/global fallback, and speed-report cleaned", () => {
   const src = fs.readFileSync(linearSyncScript, "utf8");
   const lineCount = src.split("\n").length;
   assert.ok(lineCount <= 400, `expected linear-sync.mjs <= 400 lines, got ${lineCount}`);
@@ -124,6 +131,7 @@ test("linear-sync.mjs is compact (<400 lines), uses per-file outbox, zero networ
   assert.doesNotMatch(src, /\bspawn\s*\(/);
   assert.doesNotMatch(src, /node:http/);
   assert.doesNotMatch(src, /\.mono-agent-workflow/);
+  assert.doesNotMatch(src, /replaceIfPending/);
 
   assert.equal("LINEAR_GRAPHQL_URL" in speedReportModule, false);
   assert.equal("formatSafeLinearError" in speedReportModule, false);
@@ -133,22 +141,25 @@ test("linear-sync.mjs is compact (<400 lines), uses per-file outbox, zero networ
   assert.equal(typeof speedReportModule.fetchLinearProjectsApi, "function");
 });
 
-// ---- 2. One file per record in reports/linear-outbox/, IDs & second attempt after ack -----
+// ---- 2. Immutable per-file records, content-hash IDs (without time), second attempt -------
 
-test("per-file records store all local metadata, deduplicate while pending, and allow second attempt/PR after ack", (t) => {
+test("immutable per-file records use content-hash IDs without timestamps, deduplicate identical pending content, never overwrite, and allow second attempt after ack", (t) => {
   const root = makeVerifyDir(t);
   const env = envWithoutLinearKey();
 
   const s1 = enqueueIssueStarted({ issueKey: "acme-1", attempt: 1, root, sizeForecast: "m", projectId: "proj-1", repo: "acme/app", nowMs: NOW_MS, env });
   assert.equal(s1.queued, true);
-  assert.equal(s1.id, "issue-started--ACME-1--a1");
+  assert.match(s1.id, /^issue-started--ACME-1--[a-f0-9]{8}$/);
   assert.equal(s1.record.dueDate, "2026-12-25");
   assert.equal(fs.existsSync(outboxRecordFile(root, s1.id)), true);
+  const firstDiskBody = fs.readFileSync(outboxRecordFile(root, s1.id), "utf8");
 
-  // Repeat same attempt while pending -> deduplicated.
-  const s1Dup = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 1, root, sizeForecast: "M", nowMs: NOW_MS + 1000, env });
+  // Repeat identical content at a later timestamp while pending -> deduplicated and file is immutable!
+  const s1Dup = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 1, root, sizeForecast: "M", projectId: "proj-1", repo: "acme/app", nowMs: NOW_MS + 10_000, env });
   assert.equal(s1Dup.duplicate, true);
+  assert.equal(s1Dup.id, s1.id);
   assert.equal(readPendingOutbox(root).length, 1);
+  assert.equal(fs.readFileSync(outboxRecordFile(root, s1.id), "utf8"), firstDiskBody, "existing outbox file must never be overwritten");
 
   // Ack deletes the file cleanly.
   const ack1 = ackOutbox({ root, ids: [s1.id], env });
@@ -156,60 +167,275 @@ test("per-file records store all local metadata, deduplicate while pending, and 
   assert.equal(ack1.remainingPending, 0);
   assert.equal(fs.existsSync(outboxRecordFile(root, s1.id)), false);
 
-  // Second attempt after ack creates a fresh record (blocker 3).
-  const s2 = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 2, root, sizeForecast: "L", nowMs: NOW_MS + 2000, env });
+  // Second attempt after ack creates a fresh record with a distinct hash.
+  const s2 = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 2, root, sizeForecast: "L", nowMs: NOW_MS + 20_000, env });
   assert.equal(s2.queued, true);
-  assert.equal(s2.id, "issue-started--ACME-1--a2");
+  assert.match(s2.id, /^issue-started--ACME-1--[a-f0-9]{8}$/);
+  assert.notEqual(s2.id, s1.id);
   assert.equal(s2.record.attempt, 2);
 
-  // Repeat of same ID after ack is also permitted (orchestrator checks Linear before writing).
-  const s1Again = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 1, root, nowMs: NOW_MS + 3000, env });
+  // Repeat of same content after ack is permitted (orchestrator checks Linear before writing).
+  const s1Again = enqueueIssueStarted({ issueKey: "ACME-1", attempt: 1, root, sizeForecast: "M", projectId: "proj-1", repo: "acme/app", nowMs: NOW_MS + 30_000, env });
   assert.equal(s1Again.queued, true);
+  assert.equal(s1Again.id, s1.id);
 
-  // PR distinguishes review & merged; attempt distinguishes canceled; version (+ optional project) distinguishes release; date distinguishes reconcile.
-  const r1 = enqueueIssueInReview({ issueKey: "ACME-1", pr: 42, root, repo: "acme/app", summary: "Очередь — без ключа", nowMs: NOW_MS, env });
-  const r2 = enqueueIssueInReview({ issueKey: "ACME-1", pr: 43, root, repo: "acme/app", nowMs: NOW_MS, env });
-  assert.equal(r1.id, "issue-in-review--ACME-1--pr42");
-  assert.equal(r2.id, "issue-in-review--ACME-1--pr43");
+  // Distinct PR / summary / attempt / project / date all produce distinct content-hash IDs.
+  const r1 = enqueueIssueInReview({ issueKey: "ACME-1", attempt: 1, pr: 42, root, repo: "acme/app", summary: "Очередь — без ключа", nowMs: NOW_MS, env });
+  const r2 = enqueueIssueInReview({ issueKey: "ACME-1", attempt: 1, pr: 43, root, repo: "acme/app", nowMs: NOW_MS, env });
+  assert.notEqual(r1.id, r2.id);
   assert.equal(r1.record.summary, "Очередь: без ключа");
-
-  const m1 = enqueueIssueMerged({ issueKey: "ACME-1", pr: 42, root, repo: "acme/app", mergeSha: "a".repeat(40), deployState: "waiting-validation", projectUpdateAllowed: false, nowMs: NOW_MS, env });
-  assert.equal(m1.id, "issue-merged--ACME-1--pr42");
-  assert.match(formatRecordInstruction(m1.record), /пока не публикуй/);
-  assert.match(formatRecordInstruction(m1.record), /skills\/deploy\/references\/project-update\.md/);
-
-  // Confirmed deploy outcome upgrades pending issue-merged atomically with replaceIfPending.
-  const m1Up = enqueueIssueMerged({ issueKey: "ACME-1", pr: 42, root, repo: "acme/app", deployState: "выкатили и проверили", projectUpdateAllowed: true, replaceIfPending: true, nowMs: NOW_MS + 5000, env });
-  assert.equal(m1Up.queued, true);
-  const loadedM1 = readPendingOutbox(root).find((x) => x.id === m1.id);
-  assert.equal(loadedM1.projectUpdateAllowed, true);
-  assert.match(formatRecordInstruction(loadedM1), /не завершай тематический проект/);
-  assert.match(formatRecordInstruction(loadedM1), /где все задачи отменены/);
 
   const c1 = enqueueIssueCanceled({ issueKey: "ACME-2", attempt: 1, reason: "Не актуально — закрыли иначе", root, nowMs: NOW_MS, env });
   const c2 = enqueueIssueCanceled({ issueKey: "ACME-2", attempt: 2, reason: "Второй раз", root, nowMs: NOW_MS, env });
-  assert.equal(c1.id, "issue-canceled--ACME-2--a1");
-  assert.equal(c2.id, "issue-canceled--ACME-2--a2");
+  assert.notEqual(c1.id, c2.id);
+  assert.match(c1.id, /^issue-canceled--ACME-2--[a-f0-9]{8}$/);
 
   const relAll = enqueueReleaseUpdate({ version: "v0.81.0", issues: ["ACME-1", "ACME-2"], projects: ["P-1", "P-2"], root, nowMs: NOW_MS, env });
   const relProj = enqueueReleaseUpdate({ version: "0.81.0", issues: ["ACME-1"], projectId: "proj-core", root, nowMs: NOW_MS, env });
-  assert.equal(relAll.id, "release-update--0.81.0");
+  assert.match(relAll.id, /^release-update--0\.81\.0--[a-f0-9]{8}$/);
+  assert.notEqual(relAll.id, relProj.id);
   assert.deepEqual(relAll.record.projects, ["P-1", "P-2"]);
-  assert.equal(relProj.id, "release-update--0.81.0--proj-core");
   assert.match(formatRecordInstruction(relAll.record), /skills\/deploy\/references\/pack\.md/);
   assert.match(formatRecordInstruction(relAll.record), /только перечисляет версию и ссылки без повторов/);
 
   const rec1 = enqueueReconcile({ root, repos: ["acme/app"], nowMs: NOW_MS, env });
   const rec2 = enqueueReconcile({ root, repos: ["acme/app"], nowMs: NOW_MS + 86_400_000, env });
-  assert.equal(rec1.id, "reconcile--2026-12-23");
-  assert.equal(rec2.id, "reconcile--2026-12-24");
+  assert.match(rec1.id, /^reconcile--2026-12-23--[a-f0-9]{8}$/);
+  assert.match(rec2.id, /^reconcile--2026-12-24--[a-f0-9]{8}$/);
+  assert.notEqual(rec1.id, rec2.id);
 
-  // Deadlines & overdue rules in start and reconcile instructions (point 8).
+  // Deadlines & overdue rules in start and reconcile instructions.
   assert.match(formatRecordInstruction(s2.record), /targetDate.*короткой причиной в апдейте/);
   assert.match(formatRecordInstruction(rec1.record), /просроченных проектов.*короткой причиной в апдейте/);
 });
 
-// ---- 3. End-to-end with worker permissions (only reports/ writable) -----------------------
+// ---- 3. Round 2 #2 & #4: deploy merge + confirmed outcome + Ship binding PR + old ack -----
+
+test("Round 2 #2 & #4: runDeploy resolves PR from Ship binding without request.pr, and old ack after confirmed outcome never erases confirmed outcome", async (t) => {
+  const cli = await startDeployCli();
+  t.after(async () => { await cli.close(); });
+
+  const root = makeVerifyDir(t, "ls-deploy-");
+  const H = "a".repeat(40), M = "b".repeat(40), OLD = "e".repeat(40);
+  const T = NOW_MS;
+  const vercelFixture = (name) => JSON.parse(fs.readFileSync(new URL(`./fixtures/vercel/${name}.json`, import.meta.url), "utf8")).response;
+  const web = { kind: "vercel", paths: ["src/**"], domain: "probe.vercel.app", team: "team_probe", check: "node health.mjs" };
+  const cert = `mono-ship green certificate\nShip: green\nIssue(s): MONO-423\nHead SHA: ${H}\nPR: https://github.com/test/product/pull/1`;
+
+  const file = path.join(root, "fake.json");
+  const config = path.join(root, "config.json");
+  cli.register(file);
+  const baseline = { ...vercelFixture("06-domain-read-before-rollback"), id: "old", url: "old.vercel.app", projectId: "prj_probe", meta: { githubCommitSha: OLD }, gitSource: { sha: OLD } };
+  const fresh = { ...vercelFixture("11-new-deploy-ready-staged"), id: "new", url: "new.vercel.app", projectId: "prj_probe", readySubstate: "PROMOTED", createdAt: T, meta: { githubCommitSha: M }, gitSource: { sha: M } };
+  const project = { ...vercelFixture("05-project-before-rollback"), id: "prj_probe", name: "probe", link: { repoId: 123, productionBranch: "main" }, latestDeployments: [], targets: { production: baseline } };
+  fs.writeFileSync(file, JSON.stringify({
+    clock: T, head: H, merge: M, merged: false, files: [{ filename: "src/a.js", patch: "+hello" }],
+    comments: [{ user: { login: "owner" }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }],
+    reviewComments: [], reviews: [],
+    checks: [{ __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { commit: { oid: H } } }],
+    threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M,
+    comparisons: {}, commitConfigs: { [M]: {}, [OLD]: {} }, calls: [], health: 0,
+  }));
+  fs.writeFileSync(config, JSON.stringify({ projectName: "Проба", deploy: { targets: [web] } }));
+  for (const name of ["gh", "vercel"]) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
+  fs.writeFileSync(path.join(root, "health.mjs"), "process.exit(0);\n");
+
+  const savedEnv = { PATH: process.env.PATH, MONO_DEPLOY_FIXTURE: process.env.MONO_DEPLOY_FIXTURE };
+  process.env.PATH = root + path.delimiter + savedEnv.PATH;
+  process.env.MONO_DEPLOY_FIXTURE = file;
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  });
+
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  const mutate = (fn) => { const s = read(); fn(s); fs.writeFileSync(file, JSON.stringify(s)); };
+  // Notice: request has certificate ONLY (NO request.pr), matching requestFromAttempt (deploy.mjs:1742)!
+  const request = { root, worktree: root, config, repo: "test/product", issue: "MONO-423", head: H, certificate: cert };
+  const call = (cmd, extra = {}) => runDeploy(cmd, { ...request, target: 0, ...extra }, {
+    now: () => read().clock,
+    sleep: async (ms) => mutate((s) => { s.clock += ms; }),
+  });
+
+  // 1. Merge writes immutable issue-merged with pr=1 resolved from Ship binding and projectUpdateAllowed=false.
+  const merged = await call("merge");
+  assert.equal(merged.state, "merged");
+  const afterMerge = readPendingOutbox(root);
+  assert.equal(afterMerge.length, 1);
+  const mergeRec = afterMerge[0];
+  assert.equal(mergeRec.event, "issue-merged");
+  assert.equal(mergeRec.pr, 1, "PR number must be resolved from Ship binding when request.pr is absent");
+  assert.equal(mergeRec.projectUpdateAllowed, false);
+  assert.match(formatRecordInstruction(mergeRec), /пока не публикуй/);
+
+  // 2. Agent reads `pending` (sees mergeRec.id). Meanwhile deploy prove + checks + outcome finish!
+  mutate((s) => { s.clock += 5_000; s.domain = s.deployments.new; s.project.latestDeployments = [s.deployments.new]; });
+  assert.equal((await call("prove")).state, "proven");
+  await call("check", { kind: "quick", result: "green", id: "new", surface: "browser", attempt: 1, url: "https://new.vercel.app" });
+  await call("check", { kind: "scenario", result: "green", id: "new", surface: "browser", attempt: 1, url: "https://new.vercel.app" });
+  mutate((s) => { s.clock += 5_000; });
+  const closed = await call("outcome");
+  assert.equal(closed.state, "closed");
+  assert.equal(closed.projectUpdateAllowed, true);
+
+  // 3. Confirmed outcome created a SECOND immutable file; pending groups both with confirmed outcome active!
+  const beforeOldAck = readPendingOutbox(root);
+  assert.equal(beforeOldAck.length, 2);
+  const outcomeRec = beforeOldAck.find((r) => r.id !== mergeRec.id);
+  assert.ok(outcomeRec, "confirmed outcome must create a distinct immutable file");
+  assert.equal(outcomeRec.pr, 1);
+  assert.equal(outcomeRec.mergeSha, M);
+  assert.equal(outcomeRec.projectUpdateAllowed, true);
+  const groups = groupPendingRecords(beforeOldAck);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].active.id, outcomeRec.id);
+  assert.deepEqual(groups[0].ids, [mergeRec.id, outcomeRec.id]);
+
+  // 4. Stale `ack --id <mergeRec.id>` deletes ONLY the old merge record; confirmed outcome survives!
+  const env = envWithoutLinearKey();
+  const staleAck = ackOutbox({ root, ids: [mergeRec.id], env });
+  assert.deepEqual(staleAck.acked, [mergeRec.id]);
+  assert.equal(staleAck.remainingPending, 1);
+  const remaining = readPendingOutbox(root);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].id, outcomeRec.id);
+  assert.equal(remaining[0].projectUpdateAllowed, true);
+  assert.match(formatRecordInstruction(remaining[0]), /не завершай тематический проект/);
+  assert.match(formatRecordInstruction(remaining[0]), /где все задачи отменены/);
+});
+
+// ---- 4. Round 2 #3: start a1 -> review PR -> start a2 -> review PR without ack ------------
+
+test("Round 2 #3: start a1 -> review PR -> start a2 -> review PR without ack keeps 4 immutable records and pending picks review a2 as active with all group ids for one ack", (t) => {
+  const root = makeVerifyDir(t, "ls-retry-review-");
+  const env = envWithoutLinearKey();
+
+  const s1 = enqueueIssueStarted({ issueKey: "ACME-10", attempt: 1, root, repo: "acme/app", nowMs: NOW_MS, env });
+  const r1 = enqueueIssueInReview({ issueKey: "ACME-10", attempt: 1, pr: 42, root, repo: "acme/app", nowMs: NOW_MS + 1000, env });
+  const s2 = enqueueIssueStarted({ issueKey: "ACME-10", attempt: 2, root, repo: "acme/app", nowMs: NOW_MS + 2000, env });
+  const r2 = enqueueIssueInReview({ issueKey: "ACME-10", attempt: 2, pr: 42, root, repo: "acme/app", nowMs: NOW_MS + 3000, env });
+
+  assert.equal(s1.queued, true);
+  assert.equal(r1.queued, true);
+  assert.equal(s2.queued, true);
+  assert.equal(r2.queued, true);
+  assert.notEqual(r1.id, r2.id, "attempt number must differentiate review PR events across attempts");
+  assert.equal(r1.record.attempt, 1);
+  assert.equal(r2.record.attempt, 2);
+
+  const pending = readPendingOutbox(root);
+  assert.equal(pending.length, 4);
+  assert.equal(pending.at(-1).id, r2.id, "latest event must be review a2");
+
+  const cliText = spawnSync(process.execPath, [linearSyncScript, "pending", "--root", root], { env, encoding: "utf8" });
+  assert.equal(cliText.status, 0, cliText.stderr);
+  assert.match(cliText.stdout, new RegExp(`ACME-10 \\(записей: 4, действует последнее событие \\[${r2.id}\\]\\)`));
+  assert.match(cliText.stdout, new RegExp(`Действует: \\[${r2.id}\\].*ревью ACME-10.*попытка 2.*PR #42`));
+  assert.match(cliText.stdout, new RegExp(`Ack группы:.*--id ${s1.id} --id ${r1.id} --id ${s2.id} --id ${r2.id}`));
+  assert.doesNotMatch(cliText.stdout, /[—–]/);
+
+  const cliJson = spawnSync(process.execPath, [linearSyncScript, "pending", "--root", root, "--json"], { env, encoding: "utf8" });
+  assert.equal(cliJson.status, 0, cliJson.stderr);
+  const parsed = JSON.parse(cliJson.stdout);
+  assert.equal(parsed.count, 4);
+  assert.equal(parsed.groups.length, 1);
+  assert.equal(parsed.groups[0].issue, "ACME-10");
+  assert.equal(parsed.groups[0].activeId, r2.id);
+  assert.deepEqual(parsed.groups[0].ids, [s1.id, r1.id, s2.id, r2.id]);
+
+  // Same-millisecond tie-break also puts review a2 last!
+  const sameMsRoot = makeVerifyDir(t, "ls-same-ms-");
+  const t1 = enqueueIssueStarted({ issueKey: "ACME-11", attempt: 1, root: sameMsRoot, nowMs: NOW_MS, env });
+  const t2 = enqueueIssueInReview({ issueKey: "ACME-11", attempt: 1, pr: 42, root: sameMsRoot, nowMs: NOW_MS, env });
+  const t3 = enqueueIssueStarted({ issueKey: "ACME-11", attempt: 2, root: sameMsRoot, nowMs: NOW_MS, env });
+  const t4 = enqueueIssueInReview({ issueKey: "ACME-11", attempt: 2, pr: 42, root: sameMsRoot, nowMs: NOW_MS, env });
+  const sameGroups = groupPendingRecords(readPendingOutbox(sameMsRoot));
+  assert.equal(sameGroups[0].active.id, t4.id);
+  assert.deepEqual(sameGroups[0].ids, [t1.id, t2.id, t3.id, t4.id]);
+
+  // Single ack with all 4 IDs clears the entire group.
+  const acked = ackOutbox({ root, ids: [s1.id, r1.id, s2.id, r2.id], env });
+  assert.equal(acked.remainingPending, 0);
+});
+
+// ---- 5. Round 2 #1 (blocker): launch outbox dir failure warns only and never blocks -------
+
+test("Round 2 #1 (blocker): launch outbox dir creation failure warns only and never blocks worker spawn", (t) => {
+  const scratch = makeVerifyDir(t, "ls-launch-warn-");
+  const home = path.join(scratch, "home");
+  const root = path.join(scratch, "root");
+  const pack = path.join(scratch, "pack");
+  const repo = path.join(scratch, "repo");
+  const bin = path.join(scratch, "bin");
+  const snapshot = path.join(scratch, "snapshot");
+  const evidence = path.join(scratch, "evidence");
+  const issue = "MONO-998";
+  const config = path.join(repo, ".agents/mono-workflow.config.json");
+  for (const d of [home, repo, bin, path.join(root, "reports")]) fs.mkdirSync(d, { recursive: true });
+  // Block <root>/reports/linear-outbox with a regular file so fs.mkdirSync fails!
+  fs.writeFileSync(path.join(root, "reports", "linear-outbox"), "blocked-not-a-directory");
+
+  copyPluginFixture(pack);
+  recordProductCatalog(scratch, { home, env: {} });
+  const put = (f, text) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
+  put(path.join(bin, "codex"), `#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ls-launch"}));setInterval(()=>{},1000);\n`);
+  fs.chmodSync(path.join(bin, "codex"), 0o700);
+  put(path.join(bin, "ps"), "#!/bin/sh\necho fixture-start\n");
+  fs.chmodSync(path.join(bin, "ps"), 0o700);
+
+  const policy = JSON.parse(fs.readFileSync(path.join(checkout, ".agents/mono-workflow.config.json"), "utf8"));
+  policy.orchestration.transport = "codex-cli";
+  policy.models = { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } };
+  policy.ideaGate = { since: "2026-10-17" };
+  policy.orchestration.dispatch = { product: "ls-launch-fixture", evidenceRoot: evidence, openDecisions: 0, lifecycle_moves: [], verification: { command: "node", args: ["scripts/verify.mjs"] } };
+  atomicJson(config, policy);
+  put(path.join(repo, ".gitignore"), ".worktrees/\n.orchestrator/\n");
+
+  const env = envWithoutLinearKey({
+    ...fixtureGitEnv,
+    HOME: home,
+    PATH: `${bin}:${process.env.PATH}`,
+    MONO_CODEX_PROBE_BIN: new URL("./test-fixtures/fake-codex-linear.mjs", import.meta.url).pathname,
+    MONO_LOGIN_PROBE_BIN: new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname,
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  });
+  const git = (args) => assert.equal(spawnSync("git", args, { cwd: repo, env, encoding: "utf8" }).status, 0);
+  git(["init", "-b", "main"]);
+  git(["add", "."]);
+  git(["commit", "-m", "base"]);
+  const origin = path.join(scratch, "origin.git");
+  assert.equal(spawnSync("git", ["init", "--bare", origin], { env, encoding: "utf8" }).status, 0);
+  git(["remote", "add", "origin", origin]);
+  git(["push", "origin", "main"]);
+
+  atomicJson(path.join(root, "control.json"), { state: "active" });
+  atomicJson(path.join(root, "workers.json"), {});
+  put(path.join(snapshot, `issue-${issue}.md`), "# Fixture\n# Что сделать\nWork.\n# Готовность агента\nAFK\n# Как проверить\nTest.\n# Ключевые контракты\nSafe.\nРиск: risky\n");
+  for (const name of ["approval", "project-brief", "prd", "tech-spec"]) put(path.join(snapshot, `${name}.md`), "Approved\n");
+  ideaDispatchFixture(snapshot, issue);
+  const writable = path.join(scratch, "writable.json");
+  atomicJson(writable, []);
+
+  t.after(() => {
+    try {
+      const workers = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"));
+      if (workers?.[issue]?.pid) process.kill(workers[issue].pid, "SIGKILL");
+    } catch {}
+  });
+
+  const disp = spawnSync(
+    process.execPath,
+    [path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root, "--config", config, "--snapshot", snapshot, "--skills-root", pack, "--worker-writable-roots", writable],
+    { cwd: repo, env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+  );
+  assert.equal(disp.status, 0, `dispatch must succeed despite blocked linear-outbox: ${disp.stderr}\n${disp.stdout}`);
+  assert.match(disp.stderr, /linear-sync: warning: outbox dir\(MONO-998\) failed/);
+  assert.match(disp.stderr, /linear-sync: warning: outbox write failed/);
+  const workers = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"));
+  assert.equal(workers[issue]?.attempt, 1);
+});
+
+// ---- 6. End-to-end with worker permissions (only reports/ writable) -----------------------
 
 test("end-to-end with worker permissions: only reports/ is writable; watcher and retire ignore reports/linear-outbox/", (t) => {
   const scratch = makeVerifyDir(t, "ls-worker-perms-");
@@ -225,49 +451,58 @@ test("end-to-end with worker permissions: only reports/ is writable; watcher and
   });
 
   const env = envWithoutLinearKey();
-  // Lock down <root> to read-only (0o500), keeping ONLY <root>/reports/ and its outbox writable (0o700), matching launch.mjs:193-199!
   fs.chmodSync(root, 0o500);
   t.after(() => { try { fs.chmodSync(root, 0o700); } catch {} });
 
-  const queued = enqueueIssueInReview({ issueKey: "ACME-30", pr: 30, root, repo: "acme/app", nowMs: NOW_MS, env });
+  const queued = enqueueIssueInReview({ issueKey: "ACME-30", attempt: 1, pr: 30, root, repo: "acme/app", nowMs: NOW_MS, env });
   assert.equal(queued.ok, true, queued.warning);
   assert.equal(queued.queued, true);
-  assert.equal(fs.existsSync(outboxRecordFile(root, "issue-in-review--ACME-30--pr30")), true);
+  assert.equal(fs.existsSync(outboxRecordFile(root, queued.id)), true);
 
-  // watch-workers --once must NOT treat linear-outbox files as worker reports or phases.
   const watchOnce = spawnSync(process.execPath, [watchScript, "--root", root, "--once"], { env, encoding: "utf8" });
   assert.equal(watchOnce.status, 0, watchOnce.stderr);
   assert.doesNotMatch(watchOnce.stdout, /EVENT:(report|phase|phase-rejected)/);
 
-  // Restore root permissions for orchestrator-owned retire --mode retry -> must NOT move or delete outbox files!
   fs.chmodSync(root, 0o700);
   const ret = spawnSync(process.execPath, [retireScript, "--root", root, "--issue", "ACME-30", "--attempt", "1", "--mode", "retry"], { env, encoding: "utf8" });
   assert.equal(ret.status, 0, ret.stdout + ret.stderr);
-  assert.equal(fs.existsSync(outboxRecordFile(root, "issue-in-review--ACME-30--pr30")), true, "retire must not touch pending outbox records");
+  assert.equal(fs.existsSync(outboxRecordFile(root, queued.id)), true, "retire must not touch pending outbox records");
 });
 
-// ---- 4. Corrupted file skipped with warning; unreadable outbox dir errors in pending ------
+// ---- 7. Round 2 #6: Corrupted JSON & invalid field types skipped; unreadable dir errors ---
 
-test("corrupted outbox file is skipped with warning while valid records remain visible, and unreadable dir errors in pending", (t) => {
+test("Round 2 #6: corrupted JSON and invalid field types are skipped with warning while valid records remain visible, and unreadable dir errors in pending", (t) => {
   const root = makeVerifyDir(t, "ls-corrupt-");
   const env = envWithoutLinearKey();
   const dir = outboxDir(root);
   fs.mkdirSync(dir, { recursive: true });
 
-  enqueueIssueStarted({ issueKey: "ACME-5", attempt: 1, root, sizeForecast: "S", nowMs: NOW_MS, env });
+  const valid = enqueueIssueStarted({ issueKey: "ACME-5", attempt: 1, root, sizeForecast: "S", nowMs: NOW_MS, env });
   fs.writeFileSync(path.join(dir, "broken.json"), "{not-valid-json");
   fs.writeFileSync(path.join(dir, "missing-fields.json"), JSON.stringify({ hello: "world" }));
+  fs.writeFileSync(path.join(dir, "bad-sha-type.json"), JSON.stringify({ id: "issue-merged--ACME-5--11111111", event: "issue-merged", issue: "ACME-5", mergeSha: 12345678 }));
+  fs.writeFileSync(path.join(dir, "bad-issues-type.json"), JSON.stringify({ id: "release-update--1.0.0--22222222", event: "release-update", version: "1.0.0", issues: "ACME-5" }));
+  fs.writeFileSync(path.join(dir, "bad-projects-type.json"), JSON.stringify({ id: "release-update--1.0.0--33333333", event: "release-update", version: "1.0.0", projects: [1, 2] }));
+  fs.writeFileSync(path.join(dir, "bad-pr-type.json"), JSON.stringify({ id: "issue-in-review--ACME-5--44444444", event: "issue-in-review", issue: "ACME-5", pr: "42" }));
+  fs.writeFileSync(path.join(dir, "bad-at-type.json"), JSON.stringify({ id: "issue-started--ACME-5--55555555", event: "issue-started", issue: "ACME-5", at: { bad: true } }));
+  fs.writeFileSync(path.join(dir, "bad-bool-type.json"), JSON.stringify({ id: "issue-merged--ACME-5--66666666", event: "issue-merged", issue: "ACME-5", projectUpdateAllowed: "yes" }));
+  fs.writeFileSync(path.join(dir, "missing-issue.json"), JSON.stringify({ id: "issue-started--ACME-5--77777777", event: "issue-started" }));
   fs.writeFileSync(path.join(dir, ".tmp-in-flight.json"), "{partial");
 
   const runCli = (args) => spawnSync(process.execPath, [linearSyncScript, ...args], { env, encoding: "utf8" });
   const pendingRes = runCli(["pending", "--root", root]);
   assert.equal(pendingRes.status, 0, pendingRes.stderr);
   assert.match(pendingRes.stdout, /linear-sync: 1 pending/);
-  assert.match(pendingRes.stdout, /issue-started--ACME-5--a1/);
+  assert.match(pendingRes.stdout, new RegExp(valid.id));
   assert.doesNotMatch(pendingRes.stdout, /[—–]/);
-  assert.match(pendingRes.stderr, /skipping corrupted outbox file broken\.json/);
-  assert.match(pendingRes.stderr, /skipping corrupted outbox file missing-fields\.json/);
+  for (const name of ["broken.json", "missing-fields.json", "bad-sha-type.json", "bad-issues-type.json", "bad-projects-type.json", "bad-pr-type.json", "bad-at-type.json", "bad-bool-type.json", "missing-issue.json"]) {
+    assert.match(pendingRes.stderr, new RegExp(`skipping corrupted outbox file ${name.replace(".", "\\.")}`));
+  }
   assert.doesNotMatch(pendingRes.stderr, /\.tmp-in-flight\.json/);
+
+  const jsonRes = runCli(["pending", "--root", root, "--json"]);
+  assert.equal(jsonRes.status, 0, jsonRes.stderr);
+  assert.equal(JSON.parse(jsonRes.stdout).count, 1);
 
   // Unreadable / non-directory outbox must fail loudly in `pending`, NOT print "0 pending"!
   const badRoot = makeVerifyDir(t, "ls-bad-dir-");
@@ -278,16 +513,15 @@ test("corrupted outbox file is skipped with warning while valid records remain v
   assert.doesNotMatch(badPending.stdout, /0 pending/);
   assert.match(badPending.stderr, /outbox unreadable/);
 
-  // Write failure on the same bad dir warns only and never throws!
   const warnings = [];
   const failedWrite = enqueueIssueStarted({ issueKey: "ACME-50", attempt: 1, root: badRoot, warn: (m) => warnings.push(m), env });
   assert.equal(failedWrite.ok, false);
   assert.equal(warnings.length, 1);
 });
 
-// ---- 5. Root from --preflight / pins + unknown root prints one ready inline instruction ---
+// ---- 8. Round 2 #4: single merge = single record + --preflight root + inline fallback -----
 
-test("autoMergePr resolves root from --preflight / pins without --root, and unknown root prints inline instruction without $HOME fallback", async (t) => {
+test("Round 2 #4: tryAutoMergeAttempt delegates issue-merged to runDeploy without duplicating, autoMergePr resolves root from --preflight, and unknown root prints inline", async (t) => {
   const scratch = makeVerifyDir(t, "ls-preflight-");
   const root = path.join(scratch, "orch-root");
   const attemptDir = path.join(root, "dispatch", "ACME-88-a1");
@@ -295,12 +529,14 @@ test("autoMergePr resolves root from --preflight / pins without --root, and unkn
   fs.mkdirSync(outboxDir(root), { recursive: true });
 
   const head = "e".repeat(40);
+  const mergeSha = "f".repeat(40);
   const pinsFile = path.join(attemptDir, "pins.json");
   atomicJson(pinsFile, { root, issue: "ACME-88", attempt: 1 });
   const preflightFile = path.join(scratch, "preflight.json");
   atomicJson(preflightFile, { issue: "ACME-88", head, pins: { file: pinsFile } });
 
-  const io = {
+  // A. Direct PR merge via autoMergePr writes exactly 1 issue-merged record resolving root from --preflight.
+  const res = await autoMergePr({ repo: "acme/app", pr: 88, head, root: null, preflightFile, judgment: { head } }, {
     verifyPreflight: async () => ({ receipt: { head } }),
     readShipSnapshot: async () => ({
       state: "OPEN", isDraft: false, viewer: "owner", head,
@@ -311,27 +547,82 @@ test("autoMergePr resolves root from --preflight / pins without --root, and unkn
     }),
     gh: () => "",
     ghJson: () => ({
-      merge_commit_sha: "f".repeat(40),
+      merge_commit_sha: mergeSha,
       html_url: "https://github.com/acme/app/pull/88",
       head: { ref: "sasha/ACME-88-feature" },
       title: "ACME-88: Ship feature",
     }),
-  };
-
-  // Pass preflightFile WITHOUT root!
-  const res = await autoMergePr({ repo: "acme/app", pr: 88, head, root: null, preflightFile, judgment: { head } }, io);
+  });
   assert.equal(res.merged, true);
   const pending = readPendingOutbox(root);
   assert.equal(pending.length, 1);
-  assert.equal(pending[0].id, "issue-merged--ACME-88--pr88");
+  assert.match(pending[0].id, /^issue-merged--ACME-88--[a-f0-9]{8}$/);
   assert.equal(pending[0].pr, 88);
 
-  // Unknown root: resolveOutboxRoot returns null (no ~/.mono-agent-workflow/linear-sync fallback) and prints one ready instruction line!
+  // B. tryAutoMergeAttempt delegates merge to runDeploy: auto-merge itself must NOT write a second issue-merged record!
+  const amScratch = makeVerifyDir(t, "ls-am-single-");
+  const amHome = path.join(amScratch, "home");
+  const amRoot = path.join(amScratch, "root");
+  const amRepo = path.join(amScratch, "repo");
+  const amEvidence = path.join(amScratch, "evidence");
+  const cfgPath = path.join(amRepo, ".agents", "mono-workflow.config.json");
+  fs.mkdirSync(amHome, { recursive: true });
+  fs.mkdirSync(path.join(amRoot, "reports", "linear-outbox"), { recursive: true });
+  fs.mkdirSync(amEvidence, { recursive: true });
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  recordProductCatalog(amScratch, { home: amHome, env: {} });
+  atomicJson(cfgPath, { projectName: "Test", deploy: { targets: [{ kind: "pack" }] }, orchestration: { delivery: { autoMerge: true } }, qa: { beforeMerge: false } });
+  const issue = "ACME-89";
+  const amGitEnv = envWithoutLinearKey({ GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@example.com" });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: amRepo, env: amGitEnv });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/app.git"], { cwd: amRepo, env: amGitEnv });
+  const identity = { packVersion: "0.80.0", sourceCommit: "1".repeat(40), surfaceRevision: 6 };
+  const spawnedIso = new Date(NOW_MS - 120_000).toISOString();
+  const codeIso = new Date(NOW_MS - 60_000).toISOString();
+  const shipIso = new Date(NOW_MS - 10_000).toISOString();
+  const passingReceipt = { producer: REVIEW_PRODUCER, head, base: "3".repeat(40), review: { outcome: "clean", round: 1 }, consistency: { passed: true, error: null }, verification: { source: "ci", exitCode: 0 } };
+  atomicJson(path.join(amEvidence, `${head}.json`), { receipt: passingReceipt, checksum: digest(passingReceipt) });
+  atomicJson(path.join(amRoot, "workers.json"), {
+    [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree: amRepo, config: cfgPath, evidenceRoot: amEvidence, spawned_at: spawnedIso, ...identity },
+  });
+  const phaseBase = { issue, attempt: 1, stage: "mono-deliver", kind: "phase", ...identity };
+  atomicJson(path.join(amRoot, "reports", `${issue}-phase-code.json`), {
+    ...phaseBase, phase: "code", sequence: 1, status: "done", head, publishedAt: codeIso,
+    capsule: { phase: "code", head, decisions: [], writable_roots: [amRepo] },
+  });
+  atomicJson(path.join(amRoot, "reports", `${issue}-phase-ship.json`), {
+    ...phaseBase, phase: "ship", sequence: 2, status: "green", head, publishedAt: shipIso,
+    capsule: { phase: "ship", head, decisions: [], writable_roots: [amRepo] },
+    pr: 89, prReport: { repo: "acme/app", number: 89, head, checks: { passed: 1, total: 1 }, mergeState: "CLEAN" },
+  });
+  const savedHome = process.env.HOME;
+  process.env.HOME = amHome;
+  let amRes;
+  try {
+    amRes = await tryAutoMergeAttempt({ root: amRoot, issue, attempt: 1 }, {
+      now: () => NOW_MS,
+      recordGreenShip: () => {},
+      runDeploy: async (cmd) => {
+        if (cmd === "merge") {
+          // Simulates runDeploy writing the single merge record.
+          enqueueIssueMerged({ issueKey: issue, root: amRoot, repo: "acme/app", pr: 89, mergeSha, deployState: "merged", projectUpdateAllowed: false, nowMs: NOW_MS });
+          return { state: "merged", closed: true, merge: mergeSha, outcome: "влито, ждёт выпуска" };
+        }
+        throw new Error(`unexpected ${cmd}`);
+      },
+    });
+  } finally {
+    process.env.HOME = savedHome;
+  }
+  assert.equal(amRes.action, "merged", JSON.stringify(amRes));
+  assert.equal(readPendingOutbox(amRoot).length, 1, "single merge must produce exactly one outbox record");
+
+  // C. Unknown root prints one ready instruction line without $HOME fallback.
   const env = envWithoutLinearKey();
   assert.equal(resolveOutboxRoot({ root: null, env }), null);
   const inlineLines = [];
   const inlineRes = enqueueIssueInReview({
-    issueKey: "ACME-99", pr: 99, root: null, repo: "acme/app",
+    issueKey: "ACME-99", attempt: 1, pr: 99, root: null, repo: "acme/app",
     env, printInline: (line) => inlineLines.push(line),
   });
   assert.equal(inlineRes.ok, true);
@@ -341,9 +632,9 @@ test("autoMergePr resolves root from --preflight / pins without --root, and unkn
   assert.match(inlineLines[0], /ревью ACME-99.*PR #99/);
 });
 
-// ---- 6. Wired callers: retire --mode cancel and pack-release ------------------------------
+// ---- 9. Wired callers: retire --mode cancel and Round 2 #5 pack-release -------------------
 
-test("wired callers: retire --mode cancel uses attempt ID, ignores old attempt, and survives unwritable outbox", (t) => {
+test("wired callers: retire --mode cancel uses content-hash ID with attempt, ignores old attempt, and survives unwritable outbox", (t) => {
   const scratch = makeVerifyDir(t, "ls-retire-");
   const root = path.join(scratch, "root");
   const wt = path.join(scratch, "wt");
@@ -370,10 +661,10 @@ test("wired callers: retire --mode cancel uses attempt ID, ignores old attempt, 
   assert.equal(runRetire(root, "ACME-72", 2, "Отменили фичу").status, 0);
   const pending = readPendingOutbox(root);
   assert.equal(pending.length, 1);
-  assert.equal(pending[0].id, "issue-canceled--ACME-72--a2");
+  assert.match(pending[0].id, /^issue-canceled--ACME-72--[a-f0-9]{8}$/);
+  assert.equal(pending[0].attempt, 2);
   assert.equal(pending[0].reason, "Отменили фичу");
 
-  // Unwritable outbox must NOT break retire!
   const badRoot = path.join(scratch, "bad-root");
   fs.mkdirSync(path.join(badRoot, "logs"), { recursive: true });
   fs.mkdirSync(path.join(badRoot, "reports"), { recursive: true });
@@ -387,7 +678,7 @@ test("wired callers: retire --mode cancel uses attempt ID, ignores old attempt, 
   assert.match(badRun.stderr, /linear-sync: warning:/);
 });
 
-test("wired callers: syncPackReleaseToLinear creates one record per version with issues and optional projects", async (t) => {
+test("Round 2 #5: one release = one record (pack-release skips when open release deploy exists so confirmed outcome writes it, and writes when no open deploy exists)", async (t) => {
   const scratch = makeVerifyDir(t, "ls-release-");
   const root = path.join(scratch, "root");
   const repoDir = path.join(scratch, "repo");
@@ -395,22 +686,39 @@ test("wired callers: syncPackReleaseToLinear creates one record per version with
   fs.mkdirSync(repoDir, { recursive: true });
 
   const env = envWithoutLinearKey({ GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@example.com" });
-  const git = (args) => execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8" });
+  const git = (args) => execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8" }).trim();
   git(["init", "-q"]);
+  fs.writeFileSync(path.join(repoDir, "VERSION"), "2.4.0\n");
   fs.writeFileSync(path.join(repoDir, "CHANGELOG.md"), "# Changelog\n\n## [2.4.0] - 2026-12-23\n\n- Первая (ACME-11)\n- Вторая (ACME-12)\n");
-  git(["add", "CHANGELOG.md"]);
+  git(["add", "VERSION", "CHANGELOG.md"]);
   git(["commit", "-q", "-m", "Release 2.4.0"]);
+  const sha = git(["rev-parse", "HEAD"]);
 
-  assert.equal((await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", githubRepo: "acme/app", pushed: false, env })).skipped, true);
-  const pushed = await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", githubRepo: "acme/app", projects: ["Mono"], pushed: true, env });
+  // 1. Not pushed -> skipped.
+  assert.equal((await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", pushed: false, env })).skipped, true);
+
+  // 2. Open release deploy run in <root>/landing/deploy/ -> publish skips so confirmed deploy outcome is the sole writer!
+  const openRunFile = path.join(root, "landing", "deploy", `${"c".repeat(40)}.json`);
+  atomicJson(openRunFile, { head: "c".repeat(40), repo: "acme/app", issue: "ACME-100", merge: sha, release: true, targets: [{ recipe: { kind: "pack" } }] });
+  assert.equal(hasOpenReleaseDeploy({ root, repo: repoDir, commit: sha, githubRepo: "acme/app", env }), true);
+  const duringDeploy = await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", pushed: true, env });
+  assert.equal(duringDeploy.skipped, true);
+  assert.equal(duringDeploy.reason, "deploy-in-progress");
+  assert.equal(readPendingOutbox(root).length, 0);
+
+  // 3. No open release deploy (closed or absent) -> publish writes exactly 1 release-update record and deduplicates repeats!
+  fs.rmSync(openRunFile);
+  assert.equal(hasOpenReleaseDeploy({ root, repo: repoDir, commit: sha, githubRepo: "acme/app", env }), false);
+  const pushed = await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", projects: ["Mono"], pushed: true, env });
   assert.equal(pushed.queued, true);
-  assert.equal(pushed.id, "release-update--2.4.0");
+  assert.match(pushed.id, /^release-update--2\.4\.0--[a-f0-9]{8}$/);
   assert.deepEqual(pushed.record.issues, ["ACME-11", "ACME-12"]);
   assert.deepEqual(pushed.record.projects, ["Mono"]);
-  assert.equal((await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", githubRepo: "acme/app", pushed: true, env })).duplicate, true);
+  assert.equal((await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", projects: ["Mono"], pushed: true, env })).duplicate, true);
+  assert.equal(readPendingOutbox(root).length, 1);
 });
 
-// ---- 7. Watcher: immediate emit, missed event + hourly awake reminder, 10m batch, 24h rec -
+// ---- 10. Watcher: immediate emit, missed event + hourly awake reminder, 10m batch, 24h rec
 
 test("watch-workers emits immediately on pending records, reminds once per awake hour if missed, and stops after ack", async (t) => {
   const root = makeWatcherRoot(t, "ls-watch-remind-");
@@ -427,8 +735,8 @@ test("watch-workers emits immediately on pending records, reminds once per awake
   );
   const env = envWithoutLinearKey({ MONO_POWER_LOG_FILE: powerLogFile });
 
-  enqueueIssueStarted({ issueKey: "ACME-101", attempt: 1, root, nowMs: NOW_MS, env });
-  enqueueIssueInReview({ issueKey: "ACME-101", pr: 5, root, nowMs: NOW_MS, env });
+  const s1 = enqueueIssueStarted({ issueKey: "ACME-101", attempt: 1, root, nowMs: NOW_MS, env });
+  const r1 = enqueueIssueInReview({ issueKey: "ACME-101", attempt: 1, pr: 5, root, nowMs: NOW_MS, env });
 
   const child = spawn(
     process.execPath,
@@ -449,21 +757,17 @@ test("watch-workers emits immediately on pending records, reminds once per awake
   child.stderr.on("data", (c) => { stderr += c; });
   t.after(() => { try { child.kill("SIGTERM"); } catch {} });
 
-  // T0: emits 2 pending immediately.
   assert.equal(await waitFor(() => /EVENT:linear-sync 2 pending/.test(stdout)), true, stderr);
   assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1);
 
-  // Wall T0 + 70m with 30m sleep = 40 awake min (< 60m) -> no reminder yet.
   clock.setNow(NOW_MS + 70 * 60_000);
   await new Promise((r) => setTimeout(r, 1300));
   assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1, "must not remind before 60 awake minutes");
 
-  // Wall T0 + 91m with 30m sleep = 61 awake min (>= 60m) -> reminds once!
   clock.setNow(NOW_MS + 91 * 60_000);
   assert.equal(await waitFor(() => (stdout.match(/EVENT:linear-sync 2 pending/g) ?? []).length === 2), true, `expected hourly reminder; stdout=${stdout} stderr=${stderr}`);
 
-  // Ack both records -> files deleted -> advancing another 65 awake min emits nothing!
-  ackOutbox({ root, ids: ["issue-started--ACME-101--a1", "issue-in-review--ACME-101--pr5"], env });
+  ackOutbox({ root, ids: [s1.id, r1.id], env });
   clock.setNow(NOW_MS + 160 * 60_000);
   await new Promise((r) => setTimeout(r, 1300));
   assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 2, "no reminder once outbox is empty");
@@ -511,9 +815,8 @@ test("watch-workers batches new records under 10-awake-minute throttle and enque
 
   assert.equal(await waitFor(() => /EVENT:linear-sync 1 pending/.test(stdout)), true, stderr);
 
-  // Add 2 new records during 10-awake-min cooldown; at wall +15m (5 awake min) still throttled; at +21m (11 awake min) batched!
   clock.setNow(NOW_MS + 2 * 60_000);
-  enqueueIssueInReview({ issueKey: "ACME-201", pr: 9, root, nowMs: NOW_MS + 2 * 60_000, env });
+  enqueueIssueInReview({ issueKey: "ACME-201", attempt: 1, pr: 9, root, nowMs: NOW_MS + 2 * 60_000, env });
   enqueueIssueMerged({ issueKey: "ACME-201", pr: 9, root, nowMs: NOW_MS + 2 * 60_000, env });
   clock.setNow(NOW_MS + 15 * 60_000);
   await new Promise((r) => setTimeout(r, 1300));
@@ -522,7 +825,6 @@ test("watch-workers batches new records under 10-awake-minute throttle and enque
   clock.setNow(NOW_MS + 21 * 60_000);
   assert.equal(await waitFor(() => /EVENT:linear-sync 3 pending/.test(stdout)), true, stderr);
 
-  // Advance to 24h + 15m wall (24h + 5m awake past anchor) -> daily reconcile enqueued and notified!
   clock.setNow(NOW_MS + 86_400_000 + 15 * 60_000);
   assert.equal(await waitFor(() => /EVENT:linear-sync 4 pending/.test(stdout)), true, `expected reconcile + 4 pending; stdout=${stdout} stderr=${stderr}`);
   assert.ok(readPendingOutbox(root).some((r) => r.event === "reconcile" && r.repos?.includes("acme/app")));
@@ -546,6 +848,7 @@ test("isNotifyDue, isRemindDue, and isReconcileDue compute awake intervals accur
   assert.equal(isReconcileDue({ reconcileAnchorAt: NOW_ISO }, NOW_MS + 86_400_000, 86_400, () => sleep), false);
   assert.equal(isReconcileDue({ reconcileAnchorAt: NOW_ISO }, NOW_MS + 86_400_000 + 600_000, 86_400, () => sleep), true);
 
-  const formatted = formatPendingOutput([{ id: "issue-started--ACME-1--a1", at: NOW_ISO, date: "23.12.2026", event: "issue-started", issue: "ACME-1" }], "/tmp/root");
-  assert.match(formatted, /issue-started--ACME-1--a1/);
+  const id = stableEventId({ event: "issue-started", issue: "ACME-1", attempt: 1 });
+  const formatted = formatPendingOutput([{ id, at: NOW_ISO, date: "23.12.2026", event: "issue-started", issue: "ACME-1" }], "/var/root");
+  assert.match(formatted, new RegExp(id));
 });

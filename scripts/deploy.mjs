@@ -1614,8 +1614,23 @@ export async function runDeploy(command, request, clock = {}) {
     return run.landing;
   });
   const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
+  const resolveSyncPr = () => {
+    if (Number.isInteger(request.pr) && request.pr > 0) return request.pr;
+    try {
+      const savedPr = fs.existsSync(runFile) ? readJson(runFile)?.pr : null;
+      if (Number.isInteger(savedPr) && savedPr > 0) return savedPr;
+    } catch {}
+    try {
+      if (request.certificate !== undefined || request.prReport !== undefined) {
+        const b = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
+        if (Number.isInteger(b?.pr) && b.pr > 0) return b.pr;
+      }
+    } catch {}
+    return null;
+  };
   if (command === 'merge' && ['merged', 'waiting-validation'].includes(state?.state)) {
     try {
+      const prNum = resolveSyncPr();
       if (clock.issueMerged) {
         await clock.issueMerged({
           issueKey: request.issue,
@@ -1623,6 +1638,7 @@ export async function runDeploy(command, request, clock = {}) {
           config,
           configPath: request.config,
           repo: request.repo,
+          pr: prNum,
           mergeSha: state.merge ?? null,
           nowMs: now(),
         });
@@ -1631,7 +1647,7 @@ export async function runDeploy(command, request, clock = {}) {
           issueKey: request.issue,
           root: request.root,
           repo: request.repo,
-          pr: request.pr ?? null,
+          pr: prNum,
           mergeSha: state.merge ?? null,
           deployState: state.state,
           projectUpdateAllowed: false,
@@ -1646,10 +1662,11 @@ export async function runDeploy(command, request, clock = {}) {
     const updateAllowed = state.projectUpdateAllowed === true;
     if (!failedOrRolledBack) {
       try {
+        const prNum = resolveSyncPr();
+        const savedRun = fs.existsSync(runFile) ? readJson(runFile) : null;
         let releaseVersion = null;
         let releaseProofSha = null;
-        if (state.outcome === 'выкатили и проверили' && fs.existsSync(runFile)) {
-          const savedRun = readJson(runFile);
+        if (state.outcome === 'выкатили и проверили' && savedRun) {
           const packTarget = (savedRun?.targets ?? []).find(t => t?.recipe?.kind === 'pack' && t?.proof?.places?.length);
           const placeVersion = packTarget?.proof?.places?.find(p => p?.verified && p?.expected)?.expected ?? null;
           if (placeVersion) {
@@ -1686,6 +1703,8 @@ export async function runDeploy(command, request, clock = {}) {
             config,
             configPath: request.config,
             repo: request.repo,
+            pr: prNum,
+            mergeSha: savedRun?.merge ?? null,
             projectUpdateAllowed: updateAllowed,
             nowMs: now(),
           });
@@ -1694,10 +1713,10 @@ export async function runDeploy(command, request, clock = {}) {
             issueKey: request.issue,
             root: request.root,
             repo: request.repo,
-            pr: request.pr ?? null,
+            pr: prNum,
+            mergeSha: savedRun?.merge ?? null,
             deployState: state.outcome ?? null,
             projectUpdateAllowed: updateAllowed,
-            replaceIfPending: updateAllowed,
             summary: state.outcome ?? null,
             nowMs: now(),
           });

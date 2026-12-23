@@ -591,6 +591,12 @@ async function main(argv) {
     return;
   }
   if (command === 'ready') {
+    const resolveReadyAttempt = ({ attempt = null, request = null, pins = null } = {}) => {
+      const direct = Number(attempt ?? request?.attempt ?? pins?.attempt);
+      if (Number.isInteger(direct) && direct > 0) return direct;
+      const m = request?.pins?.file ? /-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file))) : null;
+      return m ? Number(m[1]) : null;
+    };
     const resolveReadyIssueKey = ({ issue = null, request = null, pr = null, snapshot = null } = {}) => {
       const fromPins = request?.pins?.file
         ? path.basename(path.dirname(request.pins.file)).replace(/-a[1-9]\d*$/, '')
@@ -666,6 +672,7 @@ async function main(argv) {
         try {
           enqueueIssueInReview({
             issueKey: attemptIssue,
+            attempt: resolveReadyAttempt({ attempt: args.attempt, request, pins: attemptPins }),
             root: readyRoot,
             preflight: request,
             pins: attemptPins,
@@ -708,6 +715,7 @@ async function main(argv) {
       try {
         enqueueIssueInReview({
           issueKey: readyIssue,
+          attempt: resolveReadyAttempt({ attempt: args.attempt }),
           root: args.root ? path.resolve(args.root) : null,
           repo: args.repo,
           pr: Number(args.pr),
