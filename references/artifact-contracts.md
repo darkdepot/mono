@@ -93,6 +93,15 @@ approval records (`mono-idea: approved` without `consent=start`, `mono-forward: 
 `by=owner`, `by=orchestrator`) continue without re-asking under unified rules A-D. Project
 and PRD bounded contract fingerprints change with these rules.
 
+MONO-1124 (PR 2) explicitly changes PC-001, TS-004 and TS-018: Tech Evaluation is
+skipped by default (`next=handoff` with a one-line reason) and runs
+(`next=tech-evaluation`) only on an open technical choice, irreversible change, or
+explicit request (both after Discovery and after Design, never by PRD size alone),
+and PRD-edit re-entry in Design/Tech Evaluation cheaply re-records unchanged
+screens or page without a new round, show, or full re-read. Project and Tech Spec
+bounded contract fingerprints change with these rules; PRD and Issue contracts do
+not change.
+
 | Contract source | Rule ID | Named consumers |
 | --- | --- | --- |
 | `references/contracts/project.md#PC-001` | `PC-001` | `mono:initiative`, `mono:idea`, `mono:research`, `mono:handoff`, `mono:review`, `scripts/lint-mono-artifacts.mjs` |

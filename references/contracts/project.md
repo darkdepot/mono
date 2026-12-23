@@ -28,8 +28,14 @@ strictly before `researchGate.since` (config, otherwise
 record, a Project on the old path (`skills/review/SKILL.md`, mode `discovery`,
 Old path) routes to `mono:handoff`, any other to `mono:discovery`. A PRD record
 routes by `design=needed|not-needed` and `next=design|tech-evaluation|handoff`,
-with the design reason below it. Needed goes to Design; its record then routes
-by PRD size/need. Not-needed routes directly. A PRD record without `design=` is
+with the design reason (and Tech Evaluation skip reason when `next=handoff`)
+below it. Needed goes to Design; after Design and for `design=not-needed`, Tech
+Evaluation is skipped by default (`next=handoff` with a one-line reason) and
+routed (`next=tech-evaluation`) only on an open technical choice, irreversible
+change, or explicit request (never by PRD size alone). After a PRD edit on the
+same route, Design or Tech Evaluation checks whether screens or page lines
+change; if unchanged, it writes a fresh record with the same images or page
+without a new round, show, or full re-read. A PRD record without `design=` is
 the Design old path, not a stop or a date: keep its recorded route until
 updated. No `next=` is the Tech Evaluation old path; Handoff consumes any valid
 `mono-tech` record. Verify recorded routes by reading them back in Linear
