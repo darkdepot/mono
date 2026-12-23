@@ -21,13 +21,13 @@
 | `deadline` (`stallSec`, `ackWaitSec`) | Проверь PID + `procStart` и свежесть лога/отчёта. Завершён: разбери итог и перезапусти или запиши решение; жив и работает: продли (`wait.mjs extend`). |
 | `wait-done` | Проверь код выхода и отчёт; при сетевом обрыве опроса CI/помощника проверь реальное состояние (напр. CI в GitHub) и продолжи. |
 | `wake` | Сон Mac штатный (в сроки не идёт). Восстанови упавшие попытки из списка через `resume.mjs` или `dispatch.mjs`. |
-| `late-remark` | Новое/обновлённое замечание бота на влитом PR за 14 дней (`late-remarks.json`). Заведи и перечитай задачу, подтверди `late-pr-remarks.mjs ack --root <root> --remark <id> --version <ver> --issue <KEY>`, обнови `lastSeq` в `ledger.md`. |
+| `late-remark` | Новое/обновлённое замечание бота на влитом PR за 14 дней (`late-remarks.json`). Заведи и перечитай задачу, подтверди `late-pr-remarks.mjs ack --root <root> --remark <id> --version <ver> --issue <KEY>` (новые правки замечания остаются в `pending`), обнови `lastSeq` в `ledger.md`. |
 | `linear-sync` | Записи в `<root>/reports/linear-outbox/` (первая пачка сразу, не чаще 10 мин, повтор раз в час бодрствования): вызови `linear-sync.mjs pending --root <root>`, примени в Linear через MCP (проверив отсутствие дубля апдейта) и подтверди `linear-sync.mjs ack --root <root> --id <id...>`. Апдейты и закрытие по `skills/deploy/references/project-update.md`, `skills/deploy/references/pack.md` и `templates/project-update.md`: не возвращай закрытые задачи, статус ревью бери из `started`, не завершай `Backlog`/`Paused`/`Canceled`, тематические и полностью отменённые проекты. |
-| `dead`, `failed`, `spawn-fail` | Проверь `worker-deaths.json`, продолжай `resume.mjs` по расписанию (1, 5, 15, далее каждые 15 мин). При повторе той же причины без прогресса выбери выход (`resume.mjs`, `retire.mjs` + `dispatch.mjs --approach-changed` или `retire.mjs`) и запиши «Решил сам:». |
+| `dead`, `failed`, `spawn-fail` | Проверь `worker-deaths.json`, продолжай `resume.mjs` по расписанию (1, 5, 15, далее каждые 15 мин). При повторе той же причины без коммита, отчёта или записи в Linear выбери выход (`resume.mjs`, `retire.mjs` + `dispatch.mjs --approach-changed` или `retire.mjs`) и запиши «Решил сам:». |
 | `completed-without-report` | Ход завершён без отчёта: прочитай последнюю фазу и продолжи ту же сессию через `resume.mjs` с требованием отчёта. |
 | `long-command` | Предупреждение после 60 мин бодрствования без прогресса (сторож живых не убивает). Проверь прогресс; при зависании `stop.mjs` и восстанови. |
 | `report`, `phase`, `parked`, `green` | Сверь привязку к попытке и `verification_items`. Для `parked` перечитай комментарий в Linear (за погибшего напиши сам в том же ходе) и реши или эскалируй. Для `green` проверь независимый Ship и иди к QA/выкладке. |
-| `gate-ack` | Только для старого пути `--gates`: проверь `consumed/` и `last_resume` в `workers.json`, чтобы не повторять закрытое. Иначе `accept.mjs ack --root <root> --issue <KEY> --attempt <N>`: при `blocked` остановись с причиной; при `applied` выполни переходы из `ack-plan.json`, собери обратное чтение с `planDigest` (для `handshake=resume` сначала `resume.mjs`), закрой `accept.mjs ack ... --readback <файл>`. |
+| `gate-ack` | Только для старого пути `--gates`: при повторе проверь `consumed/` и `last_resume`. Закрытый ACK пропусти. Если продолжение для этого ACK уже зарегистрировано, не повторяй переходы Linear и `resume.mjs`, закрой ACK по сохранённому плану с `--readback`. Для нового вызови `accept.mjs ack --root <root> --issue <KEY> --attempt <N>`: при `blocked` остановись с причиной; при `applied` выполни переходы из `ack-plan.json`, собери обратное чтение с `planDigest` (для `handshake=resume` сначала `resume.mjs`), закрой `accept.mjs ack ... --readback <файл>`. |
 | `screen-check`, `live-run` | Проведи хостовую сверку экранов или живой прогон и запиши результат через `qa.mjs`. |
 | `login-expiring`, `login-expired` | Сообщи владельцу, какой движок и профиль требуют входа. |
 | `idle` | При простое >5 мин без активных задач запиши интервал и причину в `ledger.md`. |
@@ -53,8 +53,8 @@
 ### Живой прогон
 
 Если основной сценарий проверяет только оркестратор, ставь `dispatch.mjs --live-run`. По `EVENT:live-run` прогони сценарий на указанной голове, опубликуй и перечитай «Живой прогон: ...» и запиши исход:
-`node '<корень>/scripts/orchestrator/qa.mjs' live-run --pins '<dispatch/KEY-aN/pins.json>' --head '<SHA>' --outcome passed|failed --report '<comment URL>' [--reason '<текст>'] [--replace]`.
-При провале исполнитель чинит в той же попытке; при сбое среды повтори на той же голове.
+`node '<корень>/scripts/orchestrator/qa.mjs' live-run --pins '<dispatch/KEY-aN/pins.json>' --head '<SHA>' --outcome passed|failed --report '<comment URL>' [--reason '<текст>'] [--replace]` (`--reason` обязателен при `failed` и `--replace`).
+При провале исполнитель чинит в той же попытке; при сбое среды повтори на той же голове (если запись на этой голове уже есть, передай `--replace` и `--reason`).
 
 ### Решения по Greptile
 
@@ -76,11 +76,11 @@
 1. Сохрани пункты: `qa.mjs screen-items --pins <pins> --head <SHA> --items <file>`.
 2. Запиши итог в `consumed/KEY-aN/screen-check/<head>.json`: `qa.mjs screen-check --pins <pins> --head <SHA> --findings <file> --report <link>` (без дизайн-снимка: `--outcome passed|mismatches`).
 3. Расхождения (`holds`/`blocked`) оформи одним комментарием «Изменение задачи» и передай его ссылку в `--report`; при `passed` комментарий не пишется; при `continue`/`transient` круг ждёт.
-4. После двух неудачных кругов по одному экрану выбери исход (правка кода, обновление макета или допустимое отличие; при смене продукта или в проекте владельца спроси владельца) и запиши: `qa.mjs screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <URL>]`.
+4. После двух неудачных кругов по одному экрану выбери исход (правка кода, обновление макета или допустимое отличие; при смене продукта или в проекте владельца спроси владельца). При выборе правки кода верни расхождение исполнителю. Только принятие отличия или обновление макета запиши через `qa.mjs screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <URL>]`; для `update-design` обязательно передай `--link <URL>`.
 
 ## Независимый QA до слияния
 
-Рецепт берётся из `qa` в `<конфиг>` (+ `.agents/mono-workflow.choices.json`) или из `<!-- mono-qa product: NAME -->` в `<корень>/references/qa-recipes.md`. По умолчанию `qa.beforeMerge: true`; `false` («тестировщик по запросу») и отсутствие рецепта возвращают `not-connected` (при отсутствии рецепта слияние идёт с пометкой «тестировщик ещё не настроен», затем оркестратор собирает рецепт по `<корень>/references/qa-recipes.md#recipe-setup-by-the-agent`).
+Рецепт берётся из `qa` в `<конфиг>` (+ `.agents/mono-workflow.choices.json`) или из `<!-- mono-qa product: NAME -->` в `<корень>/references/qa-recipes.md`. По умолчанию `qa.beforeMerge: true`. При `qa.beforeMerge: false` слияние не ждёт QA, рецепт не составляй, запускай QA по запросу и один раз перед выпуском (в закрытии «тестировщик по запросу»). При включённой проверке без рецепта слияние идёт с пометкой «тестировщик ещё не настроен», затем собери рецепт по `<корень>/references/qa-recipes.md#recipe-setup-by-the-agent`. Оба случая возвращают `not-connected`.
 
 Запускай `mono:qa` с ролью `qa` вне копии исполнителя (`<корень>/references/qa-claude-launch.md` или `<корень>/references/qa-gpt-launch.md`). По умолчанию (`qa.earlyStart: true`) старт идёт сразу после подтверждённого отчёта кода и пуша PR параллельно ревью (`false` ждёт зелёный Ship). Слияние требует зелёный Ship и зелёный QA на одном `head` (при `not-connected` достаточно зелёного Ship).
 
@@ -89,7 +89,7 @@
 
 ### Хостовые входы QA
 
-Только хост обновляет `<root>/qa/state.json`: прочитай `revision` (0 при отсутствии файла) до чтения Linear и GitHub, собери свежее постраничное состояние задач и их голов/`merged_at` и запиши через `qa.mjs state-write --root <root> --file <state.json> --expect <revision>` (при exit 2 перечитай `revision` и повтори). Ожидания и отчёты (`task-expected.json`, `task-report.json`, `project-expected.json`, `project-report.json`) сохраняй только через `qa.mjs publish` (при `qa.skills` сначала `scripts/skills-select.mjs`). Ожидания фиксируются до прохода.
+Только хост обновляет `<root>/qa/state.json`: прочитай `revision` (0 при отсутствии файла) до чтения Linear и GitHub, собери свежее постраничное состояние задач и их голов/`merged_at` и запиши через `qa.mjs state-write --root <root> --file <state.json> --expect <revision>`. При конфликте (exit 2) перечитай `revision`, заново собери состояние из Linear и GitHub и запиши снова. Ожидания и отчёты (`task-expected.json`, `task-report.json`, `project-expected.json`, `project-report.json`) сохраняй только через `qa.mjs publish` (при `qa.skills` сначала `scripts/skills-select.mjs`). Ожидания фиксируются до прохода.
 
 ### Публикация QA
 
@@ -105,7 +105,7 @@
 
 Для доводки (метка `Доводка`, проверка `polish-gate.mjs kind`) список замечаний собирает `qa.mjs polish-remarks`:
 - Нужен PR: для нового размерного пакета не правь тело задачи и пакет; оцени доработку, поставь `estimate` в Linear (`scripts/linear-estimates.mjs`), запиши прогноз в комментарий и передай `--size-forecast <XS|S|M|L|XL>` в `dispatch.mjs`.
-- Правок кода нет: прогони `task` и `project` QA в `main-final` на свежем SHA `main` и закрой через `qa.mjs close-polish --root <root> --config <config> --issue <KEY> --head <SHA> --repo <owner/name>` (для нового пакета без PR очисти `estimate` и запиши «без прогноза, без PR»). Закрытие без проверенного мобильного релиза сохраняет строку «мобильный выпуск решает владелец».
+- Правок кода нет: прогони `task` и `project` QA в `main-final` на свежем SHA `main` и закрой через `qa.mjs close-polish --root <root> --config <config> --issue <KEY> --head <SHA> --repo <owner/name>` (exit 2 — ожидание, exit 1 — задача остаётся открытой; для нового пакета без PR очисти `estimate` и запиши «без прогноза, без PR»). Закрытие без проверенного мобильного релиза сохраняет строку «мобильный выпуск решает владелец».
 
 ## Очередь на симулятор
 
