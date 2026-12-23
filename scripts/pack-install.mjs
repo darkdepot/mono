@@ -21,7 +21,7 @@ import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
-import { claudeReadyDigest, readRegularFile, setPublicationCodexDeferred } from './workbench-publication.mjs';
+import { claudeReadyDigest, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, isOperationProcessDead, nextRollbackPublicationNumber, preserveRollbackOrigin, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, stageAdapterCopy, updateOperation } from './workbench-operation.mjs';
 import {
   agentLogPath,
@@ -3781,8 +3781,67 @@ export async function installAntigravity(input, overrides = {}) {
   }
 }
 
+// Removes legacy global `# mono-workbench-u3:` PreToolUse entries left by older Mono installs
+// from Claude profile settings.json files, keeping a backup copy before each edit.
+export function cleanupLegacyClaudeU3Hooks({ home = os.homedir(), profileDirs = [], exclude = () => false } = {}) {
+  const candidates = [];
+  const seen = new Set();
+  const addDir = dir => {
+    if (!dir || typeof dir !== 'string') return;
+    const resolved = path.resolve(dir);
+    if (exclude(resolved)) return;
+    const key = resolvedLocation(resolved);
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(resolved);
+  };
+  for (const dir of profileDirs) addDir(dir);
+  if (home && fs.existsSync(home)) {
+    try {
+      for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+        if (entry.name !== '.claude' && !entry.name.startsWith('.claude-')) continue;
+        if (!entry.isDirectory()) continue;
+        addDir(path.join(home, entry.name));
+      }
+    } catch { /* missing or unreadable home is never fatal */ }
+  }
+  const cleaned = [];
+  const errors = [];
+  for (const dir of candidates) {
+    const settingsFile = path.join(dir, 'settings.json');
+    try {
+      const res = removeLegacyU3Hooks(settingsFile, { tag: null, backup: true });
+      if (res.error) errors.push({ file: settingsFile, error: res.error });
+      else if (res.changed) cleaned.push(res);
+    } catch (error) {
+      errors.push({ file: settingsFile, error: error.message });
+    }
+  }
+  return { cleaned, errors };
+}
+
 export async function installPack(input, overrides = {}) {
   const outcomeResult = await installMultiPlace(input, overrides);
+  if (!input?.checkAdmission && outcomeResult.outcome === 'installed') {
+    const home = input?.home ?? input?.env?.HOME ?? os.homedir();
+    const removedSet = new Set(
+      [...(outcomeResult.removedPlaces ?? []), ...(input?.removePlaces ?? [])]
+        .filter(Boolean)
+        .map(dir => resolvedLocation(path.resolve(dir))),
+    );
+    const claudeDirs = [
+      ...(outcomeResult.places ?? []).filter(p => p.kind === 'claude').map(p => p.place),
+      ...(input?.profiles ?? []),
+      ...(input?.env?.CLAUDE_CONFIG_DIR ? [input.env.CLAUDE_CONFIG_DIR] : []),
+    ];
+    const u3Cleanup = cleanupLegacyClaudeU3Hooks({
+      home,
+      profileDirs: claudeDirs,
+      exclude: dir => removedSet.has(resolvedLocation(path.resolve(dir))),
+    });
+    if (u3Cleanup.cleaned.length) outcomeResult.removedLegacyU3Hooks = u3Cleanup.cleaned;
+    if (u3Cleanup.errors.length) outcomeResult.removedLegacyU3HookErrors = u3Cleanup.errors;
+  }
   if (input?.antigravity && !input?.checkAdmission) {
     if (outcomeResult.outcome === 'installed') {
       let agy;

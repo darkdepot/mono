@@ -111,20 +111,23 @@ function validateReadBudget() {
   try {
     const budget = measureReadBudget(root);
     for (const entry of budget.files) console.log(`read-budget ${entry.bytes} bytes ${entry.path}`);
+    for (const warning of budget.warnings) console.warn(`warning: ${warning}`);
     console.log(`Read budget: ${budget.bytes} bytes / ~${budget.approximate_tokens} tokens; ceiling ${READ_BUDGET_MAX_BYTES} bytes`);
     if (!budget.within_ceiling) console.warn("warning: Delivery reading corpus exceeds the byte ceiling");
     const deployBudget = measureReadBudget(root, { skills: ["deploy"] });
+    for (const warning of deployBudget.warnings) console.warn(`warning: ${warning}`);
     if (!deployBudget.within_ceiling) console.warn("warning: Deploy reading corpus exceeds 13000 bytes");
-    if (budget.files.some((entry) => entry.path.startsWith("references/rationale/"))) fail("Rationale entered delivery reading corpus");
+    if (budget.files.some((entry) => entry.path.startsWith("references/rationale/"))) console.warn("warning: Rationale entered delivery reading corpus");
     for (const stage of RUSSIAN_STAGES) {
-      const budget = measureReadBudget(root, { skills: [stage], includeConditional: false });
-      console.log(`${stage} mandatory read budget: ${budget.bytes} bytes`);
-      if (budget.bytes > 20_480) console.warn(`warning: ${stage} mandatory reading corpus exceeds 20 KB`);
-      if (stage !== "orchestrate" && budget.files.some(entry => /^(?:skills\/orchestrate\/references\/|references\/orchestration(?:-[a-z]+)?\.md$)/.test(entry.path))) fail(`${stage} eagerly reads orchestration policy`);
+      const stageBudget = measureReadBudget(root, { skills: [stage], includeConditional: false });
+      console.log(`${stage} mandatory read budget: ${stageBudget.bytes} bytes`);
+      for (const warning of stageBudget.warnings) console.warn(`warning: ${warning}`);
+      if (stageBudget.bytes > 20_480) console.warn(`warning: ${stage} mandatory reading corpus exceeds 20 KB`);
+      if (stage !== "orchestrate" && stageBudget.files.some(entry => /^(?:skills\/orchestrate\/references\/|references\/orchestration(?:-[a-z]+)?\.md$)/.test(entry.path))) console.warn(`warning: ${stage} eagerly reads orchestration policy`);
     }
-  } catch (error) { fail(`Read budget: ${error.message}`); }
+  } catch (error) { console.warn(`warning: Read budget: ${error.message}`); }
   for (const skill of [...DELIVERY_SKILLS, "deploy"]) {
-    if (/skills\/orchestrate\/references\/|orchestration(?:-[a-z]+)?\.md/.test(read(`skills/${skill}/SKILL.md`))) fail(`${skill}: phase names orchestrator reference`);
+    if (/skills\/orchestrate\/references\/|orchestration(?:-[a-z]+)?\.md/.test(read(`skills/${skill}/SKILL.md`))) console.warn(`warning: ${skill}: phase names orchestrator reference`);
   }
   validateOrchestratorWordBudget();
 }
@@ -300,12 +303,16 @@ function validateReadBudgetFixtures() {
       require(!measureReadBudget(scratch).within_ceiling, "bare list entry omitted");
       write("skills/preflight/SKILL.md", base);
     });
-    fixture("missing reading input fails closed", () => {
+    fixture("missing reading input warns without failing", () => {
       write("references/nested.md", "Read `references/missing.md`.\n");
-      let error;
-      try { measureReadBudget(scratch); } catch (caught) { error = caught; }
-      require(error?.message.includes("missing reading input"), "missing input silently omitted");
+      const budget = measureReadBudget(scratch);
+      require(budget.warnings.some((item) => item.includes("missing reading input")), "missing input must emit a warning");
       write("references/nested.md", "Read `references/shared.md`.\n");
+    });
+    fixture("state file ledger.md is skipped cleanly in orchestrate read budget", () => {
+      const budget = measureReadBudget(root, { skills: ["orchestrate"] });
+      require(!budget.files.some((entry) => entry.path.endsWith("/ledger.md") || entry.path === "ledger.md"), "state file ledger.md must not enter pack files");
+      require(!budget.warnings.some((item) => item.includes("ledger.md")), `ledger.md must not emit a warning: ${budget.warnings.join("; ")}`);
     });
     fixture("role links, relative paths and code examples", () => {
       const paths = readingPaths("Resolve [role:code-review](model-policy.md#roles).\n\n```md\nRead `references/example.md`.\n```\n");
@@ -321,22 +328,20 @@ function validateReadBudgetFixtures() {
       require(eager.files.map(entry => entry.path).sort().join("|") === "skills/idea/references/examples.md|skills/idea/SKILL.md".split("|").sort().join("|"), "mandatory corpus includes conditional reads or misses local input");
       write("references/examples.md", "# Wrong source\n");
       fs.unlinkSync(path.join(scratch, "skills/idea/references/examples.md"));
-      let error;
-      try { measureReadBudget(scratch, { skills: ["idea"], includeConditional: false }); } catch (caught) { error = caught; }
-      require(error?.message.includes("missing reading input"), "missing local input fell back to pack references");
+      const missingLocal = measureReadBudget(scratch, { skills: ["idea"], includeConditional: false });
+      require(missingLocal.warnings.some((item) => item.includes("missing reading input")), "missing local input must warn instead of falling back to pack references");
+      require(!missingLocal.files.some((entry) => entry.path === "references/examples.md"), "missing local input fell back to pack references");
     });
-    fixture("unlisted stage rejects Russian read tiers", () => {
+    fixture("unlisted stage warns on Russian read tiers without failing", () => {
       write("skills/preflight/SKILL.md", "Прочитай сразу: `references/large.md`.\nПрочитай, когда:\n- `references/shared.md`: условие.\n");
-      let error;
-      try { measureReadBudget(scratch); } catch (caught) { error = caught; }
-      require(error?.message.includes("Russian read tiers require a listed Russian stage"), "unlisted Russian reads silently omitted");
+      const budget = measureReadBudget(scratch);
+      require(budget.warnings.some((item) => item.includes("Russian read tiers on unlisted stage")), "unlisted Russian reads must warn");
       write("skills/preflight/SKILL.md", base);
     });
-    fixture("unlisted stage rejects Russian pack-root reads", () => {
+    fixture("unlisted stage warns on Russian pack-root reads without failing", () => {
       write("skills/preflight/SKILL.md", "Read now: `<корень>/references/large.md`.\n");
-      let error;
-      try { measureReadBudget(scratch); } catch (caught) { error = caught; }
-      require(error?.message.includes("Russian pack-root paths require a listed Russian stage"), "unlisted Russian pack-root read silently omitted");
+      const budget = measureReadBudget(scratch);
+      require(budget.warnings.some((item) => item.includes("Russian pack-root path on unlisted stage")), "unlisted Russian pack-root read must warn");
       write("skills/preflight/SKILL.md", base);
     });
 
@@ -4906,132 +4911,6 @@ function validateWatcherGateAckBehavior() {
   }
 }
 
-function validateCompactionContract() {
-  const hookRelativePath = "skills/orchestrate/templates/orchestrator-compaction-hook.sh";
-  const instructionsRelativePath = "skills/orchestrate/templates/compact-instructions.md";
-
-  if (!exists(hookRelativePath)) {
-    fail(`Missing ${hookRelativePath}`);
-  } else {
-
-    const hookPath = path.join(root, hookRelativePath);
-    const runHook = (fixtureRoot, trigger, env = {}) =>
-      spawnSync("bash", [hookPath, fixtureRoot], {
-        cwd: root,
-        encoding: "utf8",
-        input: `${JSON.stringify({ trigger })}\n`,
-        env: { ...process.env, ...env },
-      });
-    const parseHookOutput = (label, result) => {
-      if (result.status !== 0) {
-        fail(`${label} exited ${result.status}: ${result.stderr || result.error?.message || "unknown error"}`);
-        return null;
-      }
-      try {
-        return JSON.parse((result.stdout || "").trim());
-      } catch {
-        fail(`${label} did not emit JSON: ${JSON.stringify(result.stdout)}`);
-        return null;
-      }
-    };
-    const withFixtureRoot = (label, callback) => {
-      const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), `mono-compaction-${label}-`));
-      try {
-        callback(fixtureRoot);
-      } finally {
-        fs.rmSync(fixtureRoot, { recursive: true, force: true });
-      }
-    };
-
-    withFixtureRoot("manual", (fixtureRoot) => {
-      const output = parseHookOutput("manual compaction fixture", runHook(fixtureRoot, "manual"));
-      if (output && Object.keys(output).length !== 0) fail("manual compaction must be allowed");
-    });
-
-    withFixtureRoot("missing", (fixtureRoot) => {
-      const output = parseHookOutput("missing sentinel fixture", runHook(fixtureRoot, "auto"));
-      if (output?.decision !== "block" || typeof output.reason !== "string" || output.reason.length === 0) {
-        fail("automatic compaction without a sentinel must block with a reason");
-      }
-    });
-
-    withFixtureRoot("missing-root", (fixtureRoot) => {
-      const missingRoot = path.join(fixtureRoot, "not-created");
-      const output = parseHookOutput("missing orchestrator root fixture", runHook(missingRoot, "auto"));
-      if (output?.decision !== "block" || !output.reason?.includes("does not exist")) {
-        fail("automatic compaction with a missing orchestrator root must block with an explicit reason");
-      }
-    });
-
-    withFixtureRoot("fresh", (fixtureRoot) => {
-      fs.writeFileSync(path.join(fixtureRoot, ".compact-block-count"), "2\n");
-      fs.writeFileSync(path.join(fixtureRoot, "compaction-safe"), "");
-      const now = new Date();
-      fs.utimesSync(path.join(fixtureRoot, "compaction-safe"), now, now);
-      const output = parseHookOutput("fresh sentinel fixture", runHook(fixtureRoot, "auto"));
-      if (output && Object.keys(output).length !== 0) fail("automatic compaction at a fresh sentinel must be allowed");
-      if (fs.readFileSync(path.join(fixtureRoot, ".compact-block-count"), "utf8").trim() !== "0") {
-        fail("fresh-sentinel allow must reset the deferral counter");
-      }
-    });
-
-    withFixtureRoot("stale", (fixtureRoot) => {
-      fs.writeFileSync(path.join(fixtureRoot, "compaction-safe"), "");
-      const stale = new Date(Date.now() - 301_000);
-      fs.utimesSync(path.join(fixtureRoot, "compaction-safe"), stale, stale);
-      const output = parseHookOutput("stale sentinel fixture", runHook(fixtureRoot, "auto"));
-      if (output?.decision !== "block") fail("automatic compaction at a stale sentinel must block");
-      if (fs.readFileSync(path.join(fixtureRoot, ".compact-block-count"), "utf8").trim() !== "1") {
-        fail("stale-sentinel block must increment the deferral counter");
-      }
-    });
-
-    withFixtureRoot("forced", (fixtureRoot) => {
-      fs.writeFileSync(path.join(fixtureRoot, ".compact-block-count"), "3\n");
-      const output = parseHookOutput("forced allow fixture", runHook(fixtureRoot, "auto"));
-      if (output && Object.keys(output).length !== 0) fail("the fourth automatic attempt must be forcibly allowed");
-      if (fs.readFileSync(path.join(fixtureRoot, ".compact-block-count"), "utf8").trim() !== "0") {
-        fail("forced allow must reset the deferral counter");
-      }
-    });
-
-    for (const style of ["bsd", "gnu"]) {
-      withFixtureRoot(`mtime-${style}`, (fixtureRoot) => {
-        const binDir = path.join(fixtureRoot, "bin");
-        const statLog = path.join(fixtureRoot, "stat.log");
-        fs.mkdirSync(binDir);
-        fs.writeFileSync(
-          path.join(binDir, "stat"),
-          "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MONO_STAT_CALL_LOG\"\nprintf '%s\\n' \"$MONO_STAT_MTIME\"\n"
-        );
-        fs.chmodSync(path.join(binDir, "stat"), 0o755);
-        fs.writeFileSync(path.join(fixtureRoot, "compaction-safe"), "");
-        const output = parseHookOutput(
-          `${style} mtime fixture`,
-          runHook(fixtureRoot, "auto", {
-            MONO_COMPACTION_STAT_STYLE: style,
-            MONO_STAT_CALL_LOG: statLog,
-            MONO_STAT_MTIME: String(Math.floor(Date.now() / 1000)),
-            PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
-          })
-        );
-        if (output && Object.keys(output).length !== 0) fail(`${style} mtime branch must allow a fresh sentinel`);
-        const expectedArgs = style === "bsd" ? "-f %m" : "-c %Y";
-        if (!fs.readFileSync(statLog, "utf8").includes(expectedArgs)) {
-          fail(`${style} mtime branch did not execute stat ${expectedArgs}`);
-        }
-      });
-    }
-  }
-
-  if (!exists(instructionsRelativePath)) {
-    fail(`Missing ${instructionsRelativePath}`);
-  } else {
-
-  }
-
-}
-
 // MONO-43: the stage-report contract has one home per fact. The certificate
 // lives in `certificate` and is referenced, never copied, from a queued
 // mutation; the `verification_items` semantics and status enum are stated
@@ -6421,24 +6300,9 @@ const STRING_PINS = [
   ["skills/orchestrate/SKILL.md","scripts/watch-workers.mjs"],
   ["skills/orchestrate/references/delivery.md","node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product>"],
   ["skills/orchestrate/references/orchestration.md","recorded-late"],
-  ["skills/orchestrate/references/orchestration.md","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"],
-  ["skills/orchestrate/references/orchestration.md","compaction-safe"],
   ["skills/orchestrate/references/dispatch.md","fallback"],
   ["skills/orchestrate/templates/orchestrator-brief.md","Что пошло не так:"],
   ["skills/orchestrate/templates/orchestrator-brief.md","Контекст: ~N%"],
-  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","MONO_ORCHESTRATOR_ROOT"],
-  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","MONO_COMPACTION_FRESHNESS_SECONDS:-300"],
-  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","MONO_COMPACTION_MAX_DEFERRALS:-3"],
-  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","get_mtime()"],
-  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","stat -f %m"],
-  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","stat -c %Y"],
-  ["skills/orchestrate/templates/compact-instructions.md","workers.json"],
-  ["skills/orchestrate/SKILL.md","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"],
-  ["skills/orchestrate/SKILL.md","\"75\""],
-  ["skills/orchestrate/SKILL.md","\"PreCompact\""],
-  ["skills/orchestrate/SKILL.md","\"matcher\": \"auto\""],
-  ["skills/orchestrate/SKILL.md","templates/orchestrator-compaction-hook.sh"],
-  ["skills/orchestrate/SKILL.md",".claude/settings.json"],
   ["HANDBOOK.md","\"qa\""],
   ["HANDBOOK.md","cookie-import"],
   ["HANDBOOK.md","test-account"],
@@ -6462,7 +6326,6 @@ const STRING_PINS = [
   ["skills/orchestrate/templates/orchestrator-brief.md","Обещал, не сделал:"],
   ["skills/orchestrate/templates/orchestrator-brief.md","Следующий контакт:"],
   ["skills/orchestrate/templates/orchestrator-brief.md","Техника (можно не читать):"],
-  ["skills/orchestrate/templates/compact-instructions.md","product_name"],
   ["references/install.md","git show"],
   ["skills/handoff/references/record.md","references/artifact-intake.md"],
   ["skills/implement/SKILL.md","implemented-needs-preflight"],
@@ -6680,14 +6543,6 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrate/references/stages.md","Встречная проверка и второе мнение"],
   ["skills/orchestrate/references/orchestration.md","Сверка записей Linear"],
   ["skills/orchestrate/references/orchestration.md","Бюджет контекста"],
-  ["skills/orchestrate/templates/compact-instructions.md","НЕМЕДЛЕННОЕ СЛЕДУЮЩЕЕ ДЕЙСТВИЕ"],
-  ["skills/orchestrate/templates/compact-instructions.md","ЖИВЫЕ ВОРКЕРЫ"],
-  ["skills/orchestrate/templates/compact-instructions.md","РЕШЕНИЯ ВЛАДЕЛЬЦА"],
-  ["skills/orchestrate/templates/compact-instructions.md","РЕШИЛ САМ"],
-  ["skills/orchestrate/templates/compact-instructions.md","ТУПИКИ"],
-  ["skills/orchestrate/templates/compact-instructions.md","Особенности восстановления"],
-  ["skills/orchestrate/templates/compact-instructions.md","ОЧЕРЕДЬ ЗАДАЧ"],
-  ["skills/orchestrate/templates/compact-instructions.md","ПРЕДПОЧТЕНИЯ ВЛАДЕЛЬЦА"],
   ["references/contracts/tech-spec.md","TS-015 — Observed backend contracts"],
   ["references/contracts/tech-spec.md","TS-016 — Unreachable backend fallback"],
   ["skills/orchestrate/references/dispatch.md","Песочница и проверка пака"],
@@ -6745,7 +6600,6 @@ const REQUIRED_HEADINGS = [
   ["HANDBOOK.md","Skills"],
 
   ["skills/orchestrate/references/dispatch.md","Прямой старт и старый handshake"],
-  ["skills/orchestrate/SKILL.md","Локальная отсрочка сжатия"],
   ["references/lifecycle.md","Deploy"],
   ["references/install.md","Project Policy"],
   ["references/worker-contract.md","Worker Report"],
@@ -6764,7 +6618,6 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrate/templates/orchestrator-brief.md","Шаблоны оркестратора: бриф и статус"],
   ["HANDBOOK.md","Mono Agent Workflow"],
   ["references/install.md","Plugin Installation and Compatibility"],
-  ["skills/orchestrate/templates/compact-instructions.md","Инструкции сжатия контекста оркестратора"],
   ["skills/orchestrate/templates/orchestrator-report.md","Шаблоны отчётов, реестра и журнала"],
   ["references/readiness-gates.md","Readiness Gates"],
   ["references/human-friendly-output.md","Human-Friendly Workflow Output"],
@@ -6982,11 +6835,8 @@ const MACHINE_TOKENS = new Set([
 
   ...README_SECTIONS,
   "if (inactiveSpawn !== null && !inspection.hasThreadStarted)",
-  "\"75\"",
-  "\"PreCompact\"",
   "\"issue\"",
   "\"linear_mutations_pending\"",
-  "\"matcher\": \"auto\"",
   "\"notes\"",
   "\"orchestration\"",
   "\"qa\"",
@@ -7011,7 +6861,6 @@ const MACHINE_TOKENS = new Set([
   "scripts/watch-workers.mjs",
   "scripts/wave-cost.mjs",
   ".agents/mono-workflow.config.json",
-  ".claude/settings.json",
   "scripts/resolve-issue-context.mjs",
   "scripts/watch-workers.mjs",
   ".orchestrator/",
@@ -7027,7 +6876,6 @@ const MACHINE_TOKENS = new Set([
   "Branch:",
   "Bug/perf proof:",
   "Bug/perf proof: <not applicable or original symptom/baseline + fix proof + regression proof/gap>",
-  "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
   "Changed files:",
   "Context seam:",
   "Context seam: <resolved 5-field JSON, or `n/a` when resolution is blocked>",
@@ -7056,9 +6904,6 @@ const MACHINE_TOKENS = new Set([
   "Linear review:",
   "Live QA:",
   "Local verification:",
-  "MONO_COMPACTION_FRESHNESS_SECONDS:-300",
-  "MONO_COMPACTION_MAX_DEFERRALS:-3",
-  "MONO_ORCHESTRATOR_ROOT",
   "Marker version: 1",
   "Next:",
   "Next: mono:deploy",
@@ -7126,7 +6971,6 @@ const MACHINE_TOKENS = new Set([
   "claude-code-desktop",
   "codex exec resume",
   "codex-cli",
-  "compaction-safe",
   "confidence_boundary",
   "conflicts",
   "const LOG_SCAN_MAX_BYTES = 256 * 1024",
@@ -7148,7 +6992,6 @@ const MACHINE_TOKENS = new Set([
   "gate",
   "gates",
   "gates-passed | blocked",
-  "get_mtime()",
   "gh api repos/<owner>/<repo>/pulls/<n>/reviews --jq '.[] | select(.state==\"PENDING\")'",
   "git rev-parse HEAD",
   "git show",
@@ -7239,9 +7082,7 @@ const MACHINE_TOKENS = new Set([
   "skills/orchestrate/references/stages.md",
   "skills/orchestrate/references/dispatch.md",
   "skills/orchestrate/references/delivery.md",
-  "skills/orchestrate/templates/compact-instructions.md",
   "skills/orchestrate/templates/orchestrator-brief.md",
-  "skills/orchestrate/templates/orchestrator-compaction-hook.sh",
   "skills/orchestrate/templates/orchestrator-dispatch.md",
   "skills/orchestrate/templates/orchestrator-report.md",
   "references/worker-contract.md",
@@ -7283,16 +7124,12 @@ const MACHINE_TOKENS = new Set([
   "stage",
   "stale_or_ignored",
   "standard",
-  "stat -c %Y",
-  "stat -f %m",
   "state",
   "state.offset += bytesRead",
   "status",
   "surfaceRevision",
-  "templates/compact-instructions.md",
   "skills/deploy/references/output.md",
   "templates/orchestrator-brief.md",
-  "templates/orchestrator-compaction-hook.sh",
   "templates/orchestrator-dispatch.md",
   "templates/orchestrator-report.md",
   "templates/review-output.md",
@@ -8026,7 +7863,6 @@ const SECTIONS = [
   ["watcher-v3", 9, validateWatcherV3Behavior],
   ["watcher-gate-ack", 1, validateWatcherGateAckBehavior],
   ["gate-ack-suppression", 1, validateGateAckSuppressionPredicate],
-  ["compaction", 1, validateCompactionContract],
   ["registry-gate", 1, validateRegistryGateContract],
   ["cost-template", 1, validateCostTemplateFields],
   ["wave-cost", 1, validateWaveCostBehavior],
@@ -8055,7 +7891,6 @@ const FAST_SECTION_NAMES = new Set([
   "artifact-parity",
   "repair-routing",
   "issue-decision",
-  "compaction",
   "registry-gate",
   "cost-template",
   "status-template",

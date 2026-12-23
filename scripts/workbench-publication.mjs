@@ -425,37 +425,17 @@ function syncProbeAfterManifestEdit({ root, monoRoot, home, profile, configDir, 
       }
     } catch { /* corrupt probe pub handled on read */ }
   }
-  // 2. Refresh temporary probe U3 hook in profile's settings.json if already installed for this label.
+  // 2. Refresh U12 delivery ban in profile's settings.json when addressed sessions exist.
   const sf = path.join(configDir, 'settings.json');
-  const tag = 'probe:' + label;
   const rawSettings = readRegularFile(sf);
   if (rawSettings !== null) {
     try {
-      const doc = JSON.parse(rawSettings);
-      const existing = Array.isArray(doc?.hooks?.PreToolUse)
-        ? doc.hooks.PreToolUse.find(item => isTaggedU3Entry(item, tag))
-        : null;
-      const boundary = boundaryScriptPath(realRoot);
-      if (existing || stat(boundary)?.isFile()) {
-        const addressed = manifestInfo.manifest.sessions
-          .filter(s => s.profile === profile)
-          .map(s => s.claudeId);
-        const entry = buildU3HookEntry({
-          tag,
-          sessionIds: addressed,
-          root: realRoot,
-          monoRoot,
-          profile,
-          configDir,
-          mode: 'probe',
-          boundaryScript: stat(boundary)?.isFile() ? boundary : boundaryScriptPath(monoRoot),
-          nodeBin,
-          jqBin,
-        });
-        upsertSettingsHook(sf, tag, entry);
-        if (addressed.length) {
-          upsertU12DeliveryBanHook(sf, addressed, { jqBin });
-        }
+      JSON.parse(rawSettings);
+      const addressed = manifestInfo.manifest.sessions
+        .filter(s => s.profile === profile)
+        .map(s => s.claudeId);
+      if (addressed.length) {
+        upsertU12DeliveryBanHook(sf, addressed, { jqBin });
       }
     } catch { /* unreadable settings handled elsewhere */ }
   }
@@ -2146,54 +2126,17 @@ export function checkLiveClaudeVersions(profiles, { knownSessionIds = null, chec
 
 const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 
-export function buildU3HookEntry({
-  tag,
-  sessionIds = [],
-  root,
-  monoRoot,
-  profile,
-  configDir,
-  mode = 'work',
-  boundaryScript,
-  nodeBin = process.execPath,
-  jqBin = JQ_DEFAULT_BIN,
-}) {
-  if (typeof tag !== 'string' || !/^[\w:.-]+$/u.test(tag)) {
-    throw new Error('Workbench: неверная метка записи U3');
-  }
-  const cleanIds = [...new Set(sessionIds)].filter(validId).sort();
-  const caseArms = cleanIds.length
-    ? `${cleanIds.map(shellQuote).join('|')}) ;;`
-    : '';
-  const scriptLines = [
-    `${U3_MARKER_PREFIX}${tag}`,
-    'input=$(cat) || exit 2',
-    '[ -n "$input" ] || exit 2',
-    `sid=$(printf '%s' "$input" | ${shellQuote(jqBin)} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 2`,
-    ...(cleanIds.length
-      ? ['case "$sid" in', `  ${caseArms}`, '  *) exit 0 ;;', 'esac']
-      : ['exit 0']),
-    `printf '%s' "$input" | ${shellQuote(nodeBin)} ${shellQuote(boundaryScript)} --root ${shellQuote(root)} --mono-root ${shellQuote(monoRoot)} --profile ${shellQuote(profile)} --config-dir ${shellQuote(configDir)} --mode ${shellQuote(mode)} --expected-sid "$sid" || exit 2`,
-  ];
-  // Strictly non-background: NEVER set async or asyncRewake (onFailure: "block" requires foreground).
-  return {
-    matcher: '.*',
-    hooks: [
-      {
-        type: 'command',
-        command: `/bin/sh -c ${shellQuote(scriptLines.join('\n'))}`,
-        timeout: BOUNDARY_HOOK_TIMEOUT_SEC,
-        onFailure: 'block',
-      },
-    ],
-  };
-}
-
-export function isTaggedU3Entry(entry, tag = null) {
-  const cmd = entry?.hooks?.[0]?.command;
+function isU3HookCommand(hook, tag = null) {
+  const cmd = hook?.command;
   if (typeof cmd !== 'string') return false;
   if (tag !== null) return cmd.includes(`${U3_MARKER_PREFIX}${tag}\n`) || cmd.includes(`${U3_MARKER_PREFIX}${tag}'`);
   return cmd.includes(U3_MARKER_PREFIX);
+}
+
+export function isTaggedU3Entry(entry, tag = null) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (Array.isArray(entry.hooks)) return entry.hooks.some(hook => isU3HookCommand(hook, tag));
+  return isU3HookCommand(entry, tag);
 }
 
 // --- U12 Separate delivery-ban PreToolUse entry on mcp__ ---
@@ -2323,41 +2266,73 @@ export function removeU12DeliveryBanHook(settingsFile, monoRoot, { removeEmptyFi
   return { removed: true, pendingIds: [] };
 }
 
-// Preserves every foreign key and hook entry untouched; atomic write + read-back check.
-export function upsertSettingsHook(settingsFile, tag, entry) {
-  const existed = Boolean(stat(settingsFile));
-  const raw = existed ? readRegularFile(settingsFile) : null;
-  const doc = raw !== null ? JSON.parse(raw) : {};
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
-    throw new Error('Workbench: неверный формат settings.json: ' + settingsFile);
+function writeSettingsBackup(settingsFile, rawBytes, mode) {
+  const candidates = [
+    `${settingsFile}.pre-u3-cleanup.bak`,
+    `${settingsFile}.pre-u3-cleanup.${Date.now()}-${crypto.randomUUID().slice(0, 8)}.bak`,
+  ];
+  for (const target of candidates) {
+    try {
+      const fd = fs.openSync(target, 'wx', mode);
+      try {
+        fs.writeFileSync(fd, rawBytes);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      syncDir(path.dirname(target));
+      return target;
+    } catch (error) {
+      if (error?.code === 'EEXIST') continue;
+      throw error;
+    }
   }
-  const hadHooks = Object.hasOwn(doc, 'hooks');
-  const hadPreToolUse = Boolean(hadHooks && doc.hooks && Object.hasOwn(doc.hooks, 'PreToolUse'));
-  const existingList = Array.isArray(doc.hooks?.PreToolUse) ? doc.hooks.PreToolUse : [];
-  const filtered = existingList.filter(item => !isTaggedU3Entry(item, tag));
-  const nextDoc = {
-    ...doc,
-    hooks: {
-      ...(doc.hooks && typeof doc.hooks === 'object' && !Array.isArray(doc.hooks) ? doc.hooks : {}),
-      PreToolUse: [...filtered, entry],
-    },
-  };
-  atomicJson(settingsFile, nextDoc);
-  const readBack = JSON.parse(readRegularFile(settingsFile));
-  if (canonical(readBack) !== canonical(nextDoc)) {
-    throw new Error('Workbench: не подтверждена запись настроек ' + settingsFile);
-  }
-  return { existed, hadHooks, hadPreToolUse, hadEntry: existingList.some(item => isTaggedU3Entry(item, tag)) };
+  throw new Error('Workbench: не удалось создать резервную копию ' + settingsFile);
 }
 
-export function removeSettingsHook(settingsFile, tag, { removeEmptyFile = false, preserveHooks = false, preservePreToolUse = false } = {}) {
-  const raw = readRegularFile(settingsFile);
-  if (raw === null) return false;
-  const doc = JSON.parse(raw);
+// Removes legacy `# mono-workbench-u3:` PreToolUse entries while keeping every foreign hook
+// and setting untouched. Creates a byte-exact backup before modifying the file; missing files
+// or hooks are a clean no-op.
+export function removeLegacyU3Hooks(settingsFile, {
+  tag = null,
+  backup = true,
+  removeEmptyFile = false,
+  preserveHooks = false,
+  preservePreToolUse = false,
+} = {}) {
+  const info = stat(settingsFile);
+  if (!info || !info.isFile()) return { file: settingsFile, changed: false, removed: 0, backup: null };
+  const raw = fs.readFileSync(settingsFile, 'utf8');
+  let doc;
+  try { doc = JSON.parse(raw); }
+  catch (error) {
+    return { file: settingsFile, changed: false, removed: 0, backup: null, error: `неверный JSON: ${error.message}` };
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return { file: settingsFile, changed: false, removed: 0, backup: null };
+  }
   const list = Array.isArray(doc?.hooks?.PreToolUse) ? doc.hooks.PreToolUse : null;
-  if (!list) return false;
-  const filtered = list.filter(item => !isTaggedU3Entry(item, tag));
-  if (filtered.length === list.length) return false;
+  if (!list) return { file: settingsFile, changed: false, removed: 0, backup: null };
+  let removed = 0;
+  const filtered = [];
+  for (const item of list) {
+    if (item && typeof item === 'object' && Array.isArray(item.hooks)) {
+      const keptHooks = item.hooks.filter(hook => !isU3HookCommand(hook, tag));
+      if (keptHooks.length === item.hooks.length) {
+        filtered.push(item);
+      } else {
+        removed += item.hooks.length - keptHooks.length;
+        if (keptHooks.length > 0) filtered.push({ ...item, hooks: keptHooks });
+      }
+    } else if (isU3HookCommand(item, tag)) {
+      removed += 1;
+    } else {
+      filtered.push(item);
+    }
+  }
+  if (removed === 0) return { file: settingsFile, changed: false, removed: 0, backup: null };
+  const mode = (info.mode & 0o777) || 0o600;
+  const backupFile = backup ? writeSettingsBackup(settingsFile, raw, mode) : null;
   const nextDoc = structuredClone(doc);
   if (filtered.length > 0 || preservePreToolUse) {
     nextDoc.hooks.PreToolUse = filtered;
@@ -2368,14 +2343,18 @@ export function removeSettingsHook(settingsFile, tag, { removeEmptyFile = false,
   if (removeEmptyFile && !Object.keys(nextDoc).length) {
     fs.unlinkSync(settingsFile);
     syncDir(path.dirname(settingsFile));
-    return true;
+    return { file: settingsFile, changed: true, removed, backup: backupFile };
   }
-  atomicJson(settingsFile, nextDoc);
-  const readBack = JSON.parse(readRegularFile(settingsFile));
+  atomicJson(settingsFile, nextDoc, mode);
+  const readBack = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
   if (canonical(readBack) !== canonical(nextDoc)) {
     throw new Error('Workbench: не подтверждено снятие записи настроек ' + settingsFile);
   }
-  return true;
+  return { file: settingsFile, changed: true, removed, backup: backupFile };
+}
+
+export function removeSettingsHook(settingsFile, tag = null, { backup = false, removeEmptyFile = false, preserveHooks = false, preservePreToolUse = false } = {}) {
+  return removeLegacyU3Hooks(settingsFile, { tag, backup, removeEmptyFile, preserveHooks, preservePreToolUse }).changed;
 }
 
 const BOUNDARY_FILES = [

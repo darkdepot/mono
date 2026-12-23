@@ -5707,3 +5707,95 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
   assert.equal(buildGitFetchEnv('https://github.com/darkdepot/mono.git', {}).GIT_CONFIG_COUNT, undefined);
   assert.equal(buildGitFetchEnv('file:///tmp/local-repo', { GH_TOKEN: rtToken }).GIT_CONFIG_COUNT, undefined);
 });
+
+test('MONO-1122: install removes legacy mono-workbench-u3 hooks with backup, keeps foreign hooks/settings, handles missing files, and is idempotent on repeat', async t => {
+  const f = workbenchFixture(t);
+  addRelease(f, '1.3.0');
+  const [claudeProfile, depotProfile] = f.profiles;
+  const foreignOnlyProfile = path.join(f.home, '.claude-foreign');
+  const emptyProfile = path.join(f.home, '.claude-no-settings');
+  fs.mkdirSync(foreignOnlyProfile, { recursive: true });
+  fs.mkdirSync(emptyProfile, { recursive: true });
+
+  const legacyU3Command = "/bin/sh -c '# mono-workbench-u3:work\ninput=$(cat) || exit 2\nexit 0'";
+  const legacyProbeCommand = "/bin/sh -c '# mono-workbench-u3:probe:old\nexit 0'";
+  const foreignPreHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo keep-foreign-pre', timeout: 5 }] };
+  const foreignStopHook = { hooks: [{ type: 'command', command: 'echo keep-foreign-stop', timeout: 5 }] };
+
+  // Seed ~/.claude/settings.json with foreign Stop + foreign PreToolUse + legacy Mono U3 + custom settings.
+  const claudeSettingsFile = path.join(claudeProfile, 'settings.json');
+  const claudeBeforeDoc = {
+    ...read(claudeSettingsFile),
+    language: 'russian',
+    hooks: {
+      Stop: [foreignStopHook],
+      PreToolUse: [
+        foreignPreHook,
+        { matcher: '.*', hooks: [{ type: 'command', command: legacyU3Command, timeout: 15, onFailure: 'block' }] },
+      ],
+    },
+  };
+  atomicJson(claudeSettingsFile, claudeBeforeDoc);
+
+  // Seed ~/.claude-depot/settings.json with foreign Stop + ONLY legacy Mono U3 hooks (plus one mixed matcher).
+  const depotSettingsFile = path.join(depotProfile, 'settings.json');
+  const depotBeforeDoc = {
+    ...read(depotSettingsFile),
+    theme: 'auto',
+    hooks: {
+      Stop: [foreignStopHook],
+      PreToolUse: [
+        { matcher: '.*', hooks: [{ type: 'command', command: legacyU3Command, timeout: 15, onFailure: 'block' }] },
+        { matcher: 'Read', hooks: [{ type: 'command', command: 'echo keep-mixed-read' }, { type: 'command', command: legacyProbeCommand }] },
+      ],
+    },
+  };
+  atomicJson(depotSettingsFile, depotBeforeDoc);
+
+  // Seed a sibling ~/.claude-foreign/settings.json with ONLY foreign hooks (no Mono U3 hook).
+  const foreignSettingsFile = path.join(foreignOnlyProfile, 'settings.json');
+  const foreignDoc = { customFlag: true, hooks: { PreToolUse: [foreignPreHook] } };
+  atomicJson(foreignSettingsFile, foreignDoc);
+  const foreignRawBefore = fs.readFileSync(foreignSettingsFile, 'utf8');
+
+  // First install: removes ONLY Mono U3 entries, creates backups before editing, keeps foreign hooks/settings.
+  const first = await f.run({ tag: 'v1.2.0', codexOutsideWorkbench: true, skipFresh: true });
+  assert.equal(first.code, 0, JSON.stringify(first));
+  assert.equal(first.outcome, 'installed');
+  assert.equal(first.removedLegacyU3Hooks?.length, 2, JSON.stringify(first.removedLegacyU3Hooks));
+
+  const claudeAfter = read(claudeSettingsFile);
+  assert.equal(claudeAfter.language, 'russian');
+  assert.deepEqual(claudeAfter.hooks.Stop, [foreignStopHook]);
+  assert.deepEqual(claudeAfter.hooks.PreToolUse, [foreignPreHook]);
+  const claudeBackup = path.join(claudeProfile, 'settings.json.pre-u3-cleanup.bak');
+  assert.equal(fs.existsSync(claudeBackup), true);
+  assert.equal(fs.readFileSync(claudeBackup, 'utf8').includes('# mono-workbench-u3:work'), true);
+
+  const depotAfter = read(depotSettingsFile);
+  assert.equal(depotAfter.theme, 'auto');
+  assert.deepEqual(depotAfter.hooks.Stop, [foreignStopHook]);
+  assert.deepEqual(depotAfter.hooks.PreToolUse, [{ matcher: 'Read', hooks: [{ type: 'command', command: 'echo keep-mixed-read' }] }]);
+  const depotBackup = path.join(depotProfile, 'settings.json.pre-u3-cleanup.bak');
+  assert.equal(fs.existsSync(depotBackup), true);
+  assert.equal(fs.readFileSync(depotBackup, 'utf8').includes('# mono-workbench-u3:work'), true);
+
+  // Sibling profile without Mono hook was not touched and got no backup; missing settings.json caused no error.
+  assert.equal(fs.readFileSync(foreignSettingsFile, 'utf8'), foreignRawBefore);
+  assert.equal(fs.existsSync(path.join(foreignOnlyProfile, 'settings.json.pre-u3-cleanup.bak')), false);
+  assert.equal(fs.existsSync(path.join(emptyProfile, 'settings.json')), false);
+
+  // Second install (repeat run): nothing changes in settings hooks and no new backups are created.
+  const claudeBackupsBefore = fs.readdirSync(claudeProfile).filter(n => n.includes('pre-u3-cleanup')).sort();
+  const depotBackupsBefore = fs.readdirSync(depotProfile).filter(n => n.includes('pre-u3-cleanup')).sort();
+  const claudeAfterFirst = read(claudeSettingsFile);
+  const depotAfterFirst = read(depotSettingsFile);
+  const second = await f.run({ tag: 'v1.3.0', codexOutsideWorkbench: true, skipFresh: true });
+  assert.equal(second.code, 0, JSON.stringify(second));
+  assert.equal(second.outcome, 'installed');
+  assert.equal(second.removedLegacyU3Hooks, undefined);
+  assert.deepEqual(read(claudeSettingsFile).hooks, claudeAfterFirst.hooks);
+  assert.deepEqual(read(depotSettingsFile).hooks, depotAfterFirst.hooks);
+  assert.deepEqual(fs.readdirSync(claudeProfile).filter(n => n.includes('pre-u3-cleanup')).sort(), claudeBackupsBefore);
+  assert.deepEqual(fs.readdirSync(depotProfile).filter(n => n.includes('pre-u3-cleanup')).sort(), depotBackupsBefore);
+});

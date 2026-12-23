@@ -32,14 +32,13 @@ description: >-
 - `templates/orchestrator-brief.md`: перед статусом, итогом волны или брифом решения.
 - `templates/orchestrator-dispatch.md`: при сборке задания исполнителю.
 - `templates/orchestrator-report.md`: при чтении отчёта исполнителя, реестра `workers.json`, `control.json` или `ledger.md`.
-- `templates/compact-instructions.md`: при настройке или выполнении сжатия контекста.
 - `<корень>/references/writing.md`: перед публикацией текста для людей в Linear или GitHub.
 - `<корень>/references/lifecycle.md`: перед сменой статусов Linear.
 - `<корень>/references/readiness-gates.md`: при выборе класса риска или ворот готовности.
 - `<корень>/references/questioning.md`: при эскалации решения владельцу.
 - `<корень>/templates/project-update.md`: перед публикацией или правкой апдейта проекта в Linear.
 
-Условная справка обязательна, как только выполняется её условие; после сжатия контекста перечитывай её снова.
+Условная справка обязательна, как только выполняется её условие.
 
 ## Вход и границы
 
@@ -65,37 +64,12 @@ description: >-
 5. `decide-or-escalate`: технические и разрешённые обратимые вопросы решай сам с «Решил сам:» и отвечай исполнителю; пункты владельца выноси брифом (`templates/orchestrator-brief.md`), не тормозя остальные задачи. При дрейфе объёма останавливай исполнителя и веди через `scope-drift-needs-handoff` в `mono:handoff`.
 6. `deploy-and-closeout`: по умолчанию запускай `mono:qa` параллельно ревью после подтверждённого отчёта о коде (`qa.earlyStart`, отключается `false`; для Claude QA см. `<корень>/references/qa-claude-launch.md`). Когда зелёный Ship и зелёный `mono:qa` совпадают на одном `head` (или QA вернул `not-connected`: отключён или рецепт не настроен), запускай `mono:deploy` в этой сессии продукта (`references/delivery.md`), снимай исполнителя через `scripts/orchestrator/retire.mjs` и сообщай итог.
 
-## Общие правила и сжатие
+## Общие правила
 
 - Упавшего или зависшего исполнителя продолжай по Linear и последнему отчёту, не начиная задачу с нуля.
 - Пакетные PR вне Ship оформляй по `<корень>/templates/pr-body.md`, прогоняй один раз через `scripts/prose-check.mjs --kind pr` и публикуй через `scripts/ship-pr.mjs body`.
 - Текст для владельца на языке конфига (по умолчанию русский) в словах продукта; техника только в «Техника (можно не читать):». Журнал и почтовый ящик на английском (с «Решил сам:» и исходными строками «Среда:»). Секреты запрещены.
 - Апдейты проектов строго по `<корень>/templates/project-update.md` (один проект, один итог). Перед текстом для людей прогоняй `scripts/prose-check.mjs` один раз (`<корень>/references/writing.md`).
-
-### Локальная отсрочка сжатия
-
-Скопируй `templates/orchestrator-compaction-hook.sh` вне репозитория продукта в `<orchestrator-root>/hooks/defer-auto-compaction.sh`, используй `templates/compact-instructions.md` для сводки, а локальный `.claude/settings.json` добавь в `.git/info/exclude` (не коммить и не копируй файлы Mono в репозиторий продукта):
-
-```json
-{
-  "env": {
-    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "75"
-  },
-  "hooks": {
-    "PreCompact": [
-      {
-        "matcher": "auto",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash <orchestrator-root>/hooks/defer-auto-compaction.sh <orchestrator-root>"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
 
 ## Статус, цена и итоги сессии
 

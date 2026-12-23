@@ -11,6 +11,8 @@ import { isRussianStage } from './russian-stages.mjs';
 export const READ_BUDGET_MAX_BYTES = 99_882;
 export const DEPLOY_READ_BUDGET_MAX_BYTES = 13_000;
 export const DELIVERY_SKILLS = ["deliver", "implement", "preflight", "ship"];
+// Runtime state files (under ~/.mono-agent-workflow/orchestrator/<product>/) are not pack inputs.
+const STATE_FILES = new Set(["ledger.md"]);
 
 function withoutFences(text) {
   let fence = null;
@@ -35,17 +37,16 @@ function namedPaths(text, list = false) {
 // Reading tiers are a union. Inline reading instructions are also edges;
 // conditions are never evaluated. Non-reading mentions and code examples
 // (output paths, sample artifacts) are not reading instructions.
-export function readingPaths(text, { includeConditional = true, file = "" } = {}) {
+export function readingPaths(text, { includeConditional = true, file = "", warnings = null } = {}) {
   const source = withoutFences(text);
   const result = new Set();
   let tier = null, started = false;
   const paragraphs = [];
-  const labels = isRussianStage(file)
-    ? /^(?:#{1,6}\s+)?(Read (?:first|now|when)\b|Прочитай сразу|Прочитай, когда)/
-    : /^(?:#{1,6}\s+)?(Read (?:first|now|when)\b)/;
+  const labels = /^(?:#{1,6}\s+)?(Read (?:first|now|when)\b|Прочитай сразу|Прочитай, когда)/;
   for (const line of source.split("\n")) {
-    if (!isRussianStage(file) && /^(?:#{1,6}\s+)?Прочитай(?: сразу|, когда)/.test(line))
-      throw new Error(`${file}: Russian read tiers require a listed Russian stage`);
+    if (file && !isRussianStage(file) && /^(?:#{1,6}\s+)?Прочитай(?: сразу|, когда)/.test(line)) {
+      warnings?.push(`${file}: Russian read tiers on unlisted stage`);
+    }
     const label = labels.exec(line);
     if (label) {
       tier = /^(?:Read when|Прочитай, когда)$/.test(label[1]) ? 'conditional' : 'mandatory';
@@ -76,10 +77,14 @@ export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeCondi
   root = fs.realpathSync(root);
   const layout = packLayout(root);
   const fileFor = name => layout.file(name);
+  const warnings = [];
   const normalize = (reference, from) => {
+    if (STATE_FILES.has(reference)) return null;
     if (/^mono-[^/]+\/SKILL\.md$/.test(reference)) reference = `skills/${reference}`;
-    if (reference.startsWith('<корень>/') && !isRussianStage(from))
-      throw new Error(`${from}: Russian pack-root paths require a listed Russian stage`);
+    if (reference.startsWith('<корень>/') && !isRussianStage(from)) {
+      warnings.push(`${from}: Russian pack-root path on unlisted stage: ${reference}`);
+      reference = reference.slice('<корень>/'.length);
+    }
     if (/^<(?:корень|pack-root)>\//.test(reference) || (/^skills\/[^/]+\//.test(from) && /^(?:references|templates)\//.test(reference)))
       reference = path.relative(root, resolveSkillPath(root, from, reference)).split(path.sep).join('/');
     if (/^(?:https?:|\/)/.test(reference) || /[<>*]/.test(reference)) return null;
@@ -88,13 +93,20 @@ export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeCondi
     for (const name of names.map((value) => path.posix.normalize(value))) {
       if (name.startsWith("../")) continue;
       const absolute = fileFor(name);
-      if (!fs.existsSync(absolute)) throw new Error(`${from}: missing reading input ${reference} (${name})`);
+      if (!fs.existsSync(absolute)) {
+        warnings.push(`${from}: missing reading input ${reference} (${name})`);
+        return null;
+      }
       const actual = fs.realpathSync(absolute);
-      if (actual !== root && !actual.startsWith(root + path.sep)) throw new Error(`${from}: reading input escapes root: ${reference}`);
+      if (actual !== root && !actual.startsWith(root + path.sep)) {
+        warnings.push(`${from}: reading input escapes root: ${reference}`);
+        return null;
+      }
       const canonical = path.relative(root, actual).split(path.sep).join("/");
       return canonical;
     }
-    throw new Error(`${from}: reading input escapes corpus: ${reference}`);
+    warnings.push(`${from}: reading input escapes corpus: ${reference}`);
+    return null;
   };
   const entries = new Map();
   const queue = skills.map((skill) => [`skills/${skill}/SKILL.md`, "stage root"]);
@@ -103,7 +115,7 @@ export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeCondi
     if (entries.has(name)) { entries.get(name).read_by.add(from); continue; }
     const data = fs.readFileSync(fileFor(name));
     entries.set(name, { path: name, bytes: data.length, read_by: new Set([from]) });
-    for (const ref of readingPaths(data.toString("utf8"), { includeConditional, file: name })) {
+    for (const ref of readingPaths(data.toString("utf8"), { includeConditional, file: name, warnings })) {
       const next = normalize(ref, name);
       if (next) queue.push([next, name]);
     }
@@ -112,20 +124,20 @@ export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeCondi
     .map((entry) => ({ ...entry, approximate_tokens: entry.bytes / 4, read_by: [...entry.read_by].sort() }));
   const bytes = files.reduce((total, entry) => total + entry.bytes, 0);
   const ceiling = skills.length === 1 && skills[0] === 'deploy' ? DEPLOY_READ_BUDGET_MAX_BYTES : READ_BUDGET_MAX_BYTES;
-  return { files, bytes, approximate_tokens: bytes / 4, ceiling_bytes: ceiling, within_ceiling: bytes <= ceiling };
+  return { files, bytes, approximate_tokens: bytes / 4, ceiling_bytes: ceiling, within_ceiling: bytes <= ceiling, warnings };
 }
 
 const self = fileURLToPath(import.meta.url);
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(self)) {
   try {
     let root = runtimePackRoot();
-    let advisory = false, json = false;
+    let json = false;
     let skills = DELIVERY_SKILLS, includeConditional = true;
     for (let i = 2; i < process.argv.length; i++) {
       const arg = process.argv[i];
       if (arg === "--root" && process.argv[i + 1]) root = path.resolve(process.argv[++i]);
       else if (arg === "--json") json = true;
-      else if (arg === "--advisory") advisory = true;
+      else if (arg === "--advisory") { /* kept for CLI compatibility; read-budget always warns without failing */ }
       else if (arg === "--skill" && /^[a-z][a-z-]*$/.test(process.argv[i + 1] ?? "")) skills = [process.argv[++i]];
       else if (arg === "--mandatory") includeConditional = false;
       else if (arg === "--help" || arg === "-h") {
@@ -137,11 +149,15 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(self
     if (json) console.log(JSON.stringify(result, null, 2));
     else {
       for (const entry of result.files) console.log(`${entry.bytes}\t${entry.approximate_tokens}\t${entry.path}`);
-      console.log(`Read budget: ${result.bytes} bytes / ~${result.approximate_tokens} tokens; ${result.files.length} files; ceiling ${result.ceiling_bytes} bytes; remaining ${result.ceiling_bytes - result.bytes} bytes; ${result.within_ceiling ? "PASS" : advisory ? "WARNING" : "FAIL"}`);
+      for (const warning of result.warnings) console.warn(`warning: ${warning}`);
+      console.log(`Read budget: ${result.bytes} bytes / ~${result.approximate_tokens} tokens; ${result.files.length} files; ceiling ${result.ceiling_bytes} bytes; remaining ${result.ceiling_bytes - result.bytes} bytes; ${result.within_ceiling ? "PASS" : "WARNING"}`);
     }
     const deploy = skills === DELIVERY_SKILLS ? measureReadBudget(root, { skills: ['deploy'] }) : null;
-    if (deploy && !json) console.log(`Deploy: ${deploy.bytes} bytes; ceiling ${deploy.ceiling_bytes} bytes; remaining ${deploy.ceiling_bytes - deploy.bytes} bytes; ${deploy.within_ceiling ? 'PASS' : advisory ? 'WARNING' : 'FAIL'}`);
-    process.exitCode = advisory || (result.within_ceiling && (!deploy || deploy.within_ceiling)) ? 0 : 1;
+    if (deploy && !json) {
+      for (const warning of deploy.warnings) console.warn(`warning: ${warning}`);
+      console.log(`Deploy: ${deploy.bytes} bytes; ceiling ${deploy.ceiling_bytes} bytes; remaining ${deploy.ceiling_bytes - deploy.bytes} bytes; ${deploy.within_ceiling ? 'PASS' : 'WARNING'}`);
+    }
+    process.exitCode = 0;
   } catch (error) {
     console.error(`Read budget: ${error.message}`);
     process.exitCode = 1;

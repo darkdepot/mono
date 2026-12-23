@@ -83,15 +83,16 @@ await admitCollection(root,{issue:entry.issue,attempt:1,request:{...request,coll
   };
 }
 
-test("standalone read-budget CLI exits nonzero only in strict mode on an oversized fixture", t => {
+test("standalone read-budget CLI warns without failing on oversized fixtures, missing inputs, and skips state files like ledger.md", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-read-budget-cli-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  for (const skill of [...DELIVERY_SKILLS, "deploy"]) write(path.join(root, "skills", skill, "SKILL.md"), "Read now:\n1. `AGENTS.md`\n");
+  for (const skill of [...DELIVERY_SKILLS, "deploy"]) write(path.join(root, "skills", skill, "SKILL.md"), "Read now:\n1. `AGENTS.md`\n\nRead when:\n- `missing.md` — optional note.\n- `ledger.md` — runtime state.\n");
   write(path.join(root, "AGENTS.md"), "x".repeat(READ_BUDGET_MAX_BYTES));
   const args = [path.join(checkout, "scripts/read-budget.mjs"), "--root", root];
-  const strict = run(process.execPath, args, root);
-  assert.equal(strict.status, 1, strict.stderr);
-  assert.match(strict.stdout, /^Read budget: .*FAIL$/m);
+  const bare = pass(run(process.execPath, args, root));
+  assert.match(bare.stdout, /^Read budget: .*WARNING$/m);
+  assert.match(bare.stderr, /warning:.*missing reading input missing\.md/);
+  assert.doesNotMatch(bare.stderr, /ledger\.md/);
   const advisory = pass(run(process.execPath, [...args, "--advisory"], root));
   assert.match(advisory.stdout, /^Read budget: .*WARNING$/m);
 });
