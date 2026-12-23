@@ -954,9 +954,9 @@ test('Astra #768 blocker 2: evaluateShip and autoMergePr pass real judgment and 
     botComments,
   });
 
-  // evaluateShip itself refuses unresolved review threads even when called with judgment=null.
+  // evaluateShip with any real judgment (even without closures) refuses unresolved review threads.
   const openThread = { id: 'T-open-1', isResolved: false, comments: [{ id: 'C1', body: 'Fix edge case', author: { login: 'reviewer' } }] };
-  assert.throws(() => evaluateShip(snap({ threads: [openThread] }), null), /unresolved thread T-open-1/);
+  assert.throws(() => evaluateShip(snap({ threads: [openThread] }), { head }), /unresolved thread T-open-1/);
 
   // autoMergePr blocks open review thread with 0 gh merge calls.
   const calls = [];

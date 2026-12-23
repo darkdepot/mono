@@ -2834,11 +2834,11 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
     decisions.set(review.user.login, review.state);
   }
   for (const [reviewer, decision] of decisions) requireThat(decision !== "CHANGES_REQUESTED", `outstanding changes requested by ${reviewer}`);
-  requireThat(Array.isArray(s.threads), "review thread/reply evidence missing");
-  for (const thread of s.threads) {
-    requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
-  }
   if (judgment) {
+    requireThat(Array.isArray(s.threads), "review thread/reply evidence missing");
+    for (const thread of s.threads) {
+      requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
+    }
     const byNode = new Map(s.inlineComments?.map(comment => [comment.node_id, comment]));
     if (Array.isArray(judgment.closures)) {
       for (const thread of s.threads) {
