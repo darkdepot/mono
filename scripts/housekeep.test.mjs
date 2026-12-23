@@ -1129,3 +1129,88 @@ test("CLI --dry-run --json exits 0 with structured totals and enforces 7-day thr
   assert.ok(parsed.totals.bytes >= 5);
   assert.equal(fs.existsSync(copyDir), true);
 });
+
+test("hostcheck* variants (hostcheck-mini): cleans old subdirs and root .log/.sh/.txt files, keeps fresh, cwd-active, dirty, and non-matching files", t => {
+  const tmp = makeTempDir(t);
+  const stateRoot = path.join(tmp, ".mono-agent-workflow");
+  const whisprRoot = path.join(stateRoot, "orchestrator", "whispr");
+  const hcMini = path.join(whisprRoot, "hostcheck-mini");
+  const hcFoo = path.join(whisprRoot, "hostcheck-foo");
+  const nowMs = Date.UTC(2026, 11, 23, 12, 0, 0);
+  const tenDaysAgo = nowMs - 10 * 24 * 3600 * 1000;
+  const twoDaysAgo = nowMs - 2 * 24 * 3600 * 1000;
+
+  // Old subdirectories in hostcheck-mini -> must be removed.
+  const oldHct = path.join(hcMini, "hct.9XyZ");
+  writeFile(path.join(oldHct, "spm-cache", "pack.bin"), "H".repeat(2000), tenDaysAgo);
+  setMtimeRecursive(oldHct, tenDaysAgo);
+
+  const oldHcCopy = path.join(hcMini, "hc-w258-966f8ba");
+  makeCleanGitRepo(oldHcCopy, tenDaysAgo);
+  const oldW278 = path.join(hcMini, "w278-run1");
+  makeCleanGitRepo(oldW278, tenDaysAgo);
+  const oldSaved = path.join(hcMini, "saved-baseline");
+  makeCleanGitRepo(oldSaved, tenDaysAgo);
+  const oldTestMain = path.join(hcMini, "test-main-01");
+  makeCleanGitRepo(oldTestMain, tenDaysAgo);
+
+  // Old root *.log, *.sh, *.txt files in hostcheck-mini and hostcheck-foo -> must be removed.
+  const oldLog = path.join(hcMini, "run.log");
+  const oldSh = path.join(hcMini, "probe.sh");
+  const oldTxt = path.join(hcMini, "notes.txt");
+  const oldFooLog = path.join(hcFoo, "check.log");
+  writeFile(oldLog, "old log output\n", tenDaysAgo);
+  writeFile(oldSh, "#!/bin/sh\necho hi\n", tenDaysAgo);
+  writeFile(oldTxt, "old notes\n", tenDaysAgo);
+  writeFile(oldFooLog, "old foo log\n", tenDaysAgo);
+
+  // Non-matching root file (>7d) -> must remain untouched.
+  const keepMd = path.join(hcMini, "WINDOW-PROTOCOL.md");
+  writeFile(keepMd, "# Keep\n", tenDaysAgo);
+
+  // Fresh (<7d) subdirectories and root files -> must remain untouched.
+  const freshHct = path.join(hcMini, "hct.fresh");
+  writeFile(path.join(freshHct, "spm-cache", "pack.bin"), "F".repeat(500), twoDaysAgo);
+  setMtimeRecursive(freshHct, twoDaysAgo);
+
+  const freshCopy = path.join(hcMini, "hc-fresh-copy");
+  makeCleanGitRepo(freshCopy, twoDaysAgo);
+
+  const freshLog = path.join(hcMini, "recent.log");
+  const freshSh = path.join(hcMini, "recent.sh");
+  const freshTxt = path.join(hcMini, "recent.txt");
+  writeFile(freshLog, "fresh log\n", twoDaysAgo);
+  writeFile(freshSh, "#!/bin/sh\n", twoDaysAgo);
+  writeFile(freshTxt, "fresh txt\n", twoDaysAgo);
+
+  // Old (>7d) subdir with cwd of a live process -> must remain untouched.
+  const liveCwdDir = path.join(hcMini, "hc-live-cwd");
+  makeCleanGitRepo(liveCwdDir, tenDaysAgo);
+
+  // Old (>7d) subdir with uncommitted git changes -> must remain untouched.
+  const dirtyDir = path.join(hcMini, "hc-dirty-copy");
+  makeCleanGitRepo(dirtyDir, tenDaysAgo);
+  writeFile(path.join(dirtyDir, "uncommitted.txt"), "dirty\n", tenDaysAgo);
+  setMtimeRecursive(dirtyDir, tenDaysAgo);
+
+  // Secret scan skips hostcheck* subdirs by prefix inside logs/.
+  const fakeGhToken = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  const skippedSecret = path.join(whisprRoot, "logs", "hostcheck-mini", "ignored.log");
+  writeFile(skippedSecret, fakeGhToken, tenDaysAgo);
+
+  const live = runLiveHousekeep({
+    stateRoot,
+    nowMs,
+    readProcesses: () => [],
+    readProcessCwds: () => [liveCwdDir],
+  });
+  assert.equal(live.errors.length, 0);
+  assert.deepEqual(live.secretPlainFiles, []);
+
+  for (const gone of [oldHct, oldHcCopy, oldW278, oldSaved, oldTestMain, oldLog, oldSh, oldTxt, oldFooLog]) {
+    assert.equal(fs.existsSync(gone), false, `must be removed: ${gone}`);
+  }
+  for (const kept of [keepMd, freshHct, freshCopy, freshLog, freshSh, freshTxt, liveCwdDir, dirtyDir]) {
+    assert.equal(fs.existsSync(kept), true, `must remain: ${kept}`);
+  }
+});
