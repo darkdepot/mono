@@ -954,12 +954,12 @@ test('MONO-558: the record starts with the human sentence and owner lines, the m
   const fence = comment.match(/^(`{3,})mono-idea-snapshot$/m)[1];
   assert.equal(comment, 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n' + owner.trimEnd() +
     `\n\n${fence}mono-idea-snapshot\n${ideaDraft}\n${fence}\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n` +
-    `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fingerprint}\n\`\`\`\n>>>`);
+    `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fingerprint} consent=start\n\`\`\`\n>>>`);
   const project = { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Idea', language: 'ru', body: fs.readFileSync(path.join(out, 'body.md'), 'utf8') };
   const records = body => ({ complete: true, comments: [{ id: 'record', createdAt: '2026-10-17T01:00:00Z', body }] });
   assert.equal(checkIdea({ mode: 'fresh', project, records: records(comment) }).code, 'pass');
-  // The older order (machine line first, brief and owner line after the snapshot) stays valid.
-  const old = legacy(comment, `\n\nБриф: ${briefUrl}\nРешение владельца: согласен с описанием.`);
+  // The older order (machine line first, brief and owner line after the snapshot, without consent=start) stays valid.
+  const old = legacy(comment.replace(' consent=start', ''), `\n\nБриф: ${briefUrl}\nРешение владельца: согласен с описанием.`);
   assert.ok(old.startsWith('```text\nmono-idea: approved '));
   assert.equal(checkIdea({ mode: 'fresh', project, records: records(old) }).code, 'pass');
   // A second machine line, even in the human zone, still fails closed.
@@ -1055,10 +1055,13 @@ test('MONO-983: verify and check --mode fresh --dump accept --reference-read for
   checkDump(root, 'reference-read-failed', ['--reference-read', ref1, '--reference-read', ref1]);
   checkDump(root, 'reference-read-failed', ['--reference-read'], null);
 
-  // --reference-read is rejected on non-dump or non-fresh check modes.
+  // --dump still requires --mode fresh; --snapshot accepts valid --reference-read and rejects malformed ones.
   checkDump(root, 'read-failed', ['--mode', 'approved', '--reference-read', ref1], null);
-  const snap = cli(['check', '--mode', 'fresh', '--snapshot', path.join(import.meta.dirname, 'fixtures/idea-gate/project'),
+  const snapOk = cli(['check', '--mode', 'fresh', '--snapshot', path.join(import.meta.dirname, 'fixtures/idea-gate/project'),
     '--config', path.join(import.meta.dirname, 'fixtures/idea-gate/project/config.json'), '--reference-read', ref1]);
-  assert.equal(snap.status, 1);
-  assert.match(snap.stdout.trim(), /^idea-gate: fail: read-failed project=/);
+  assert.equal(snapOk.status, 0, snapOk.stdout + snapOk.stderr);
+  const snapBad = cli(['check', '--mode', 'fresh', '--snapshot', path.join(import.meta.dirname, 'fixtures/idea-gate/project'),
+    '--config', path.join(import.meta.dirname, 'fixtures/idea-gate/project/config.json'), '--reference-read', badFiles[0]]);
+  assert.equal(snapBad.status, 1);
+  assert.match(snapBad.stdout.trim(), /^idea-gate: fail: reference-read-failed project=/);
 }));

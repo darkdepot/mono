@@ -84,6 +84,15 @@ MONO-1133 refreshes the skill names referenced in all four bounded contracts
 `mono:implement` -> `mono:implementation`) without changing normative obligations;
 all four contract fingerprints update accordingly.
 
+MONO-1124 (PR 1) explicitly changes PC-001, PC-013, PC-014, PC-015, PC-016, PC-019 and
+PR-021: one owner consent on Idea (`mono-idea: approved ... consent=start`) authorizes
+the Project through Research, Discovery, needed Design and Tech Evaluation, Handoff,
+Ready and work start (`by=idea`) without separate stage/start consents or forward-consent
+machinery; only owner-list choices ask the owner without blocking unrelated work. Legacy
+approval records (`mono-idea: approved` without `consent=start`, `mono-forward: granted`,
+`by=owner`, `by=orchestrator`) continue without re-asking under unified rules A-D. Project
+and PRD bounded contract fingerprints change with these rules.
+
 | Contract source | Rule ID | Named consumers |
 | --- | --- | --- |
 | `references/contracts/project.md#PC-001` | `PC-001` | `mono:initiative`, `mono:idea`, `mono:research`, `mono:handoff`, `mono:review`, `scripts/lint-mono-artifacts.mjs` |

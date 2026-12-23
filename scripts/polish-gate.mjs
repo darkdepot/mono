@@ -189,10 +189,12 @@ function completeStart(comment, fields, record) {
   const complete = typeof fields.project === 'string' && fields.project.trim().length > 0 && fields.sha256 === record.hash
     && record.headerSha === fields.sha256
     && UUID.test(fields.research ?? '')
-    && ['owner', 'orchestrator'].includes(fields.by) && approvals.length === 1 && approvals[0] === 'approval_status=approved'
+    && ['owner', 'orchestrator', 'idea'].includes(fields.by)
+    && (fields.by !== 'idea' || /^[A-Za-z0-9-]+$/.test(fields.idea ?? ''))
+    && approvals.length === 1 && approvals[0] === 'approval_status=approved'
     && pairs.every(pair => pair.length === 2 && /^T\d+$/.test(pair[0]) && KEY.test(pair[1]))
     && new Set(tasks).size === tasks.length && new Set(keys).size === keys.length
-    && tasks.length === record.tasks.length && record.tasks.every(task => tasks.includes(task.id));
+    && tasks.length > 0 && tasks.every(id => record.tasks.some(task => task.id === id));
   return complete ? new Map(pairs) : null;
 }
 const startsOf = comments => comments.map(comment => ({ comment, fields: header(comment.body, 'mono-package: start') }))

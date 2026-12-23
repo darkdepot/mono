@@ -108,9 +108,9 @@ into the Tech Spec.
 Ask only about product, workflow, scope, or risk choices that cannot be inferred
 from Project, discovery, or repository context.
 
-## PR-021 — Review acceptance record
+## PR-021 — PRD version record
 
-Record PRD yes in a Project comment bound to the shown document version.
+Record the PRD version and route in a Project comment (`mono-prd: approved ... by=idea`, or `by=owner`/`by=orchestrator` when explicitly decided) bound to the document version, under the Project's Idea consent without asking a separate PRD approval.
 
 ## PR-022 — No Issue creation
 

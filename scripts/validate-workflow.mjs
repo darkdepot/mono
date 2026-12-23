@@ -822,7 +822,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/project.md",
       ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "0490b1f77eaa0ef7fa824120dd4aea99edaf5cba5a892fea2dffc1d2891cc022",
+      contractFingerprint: "67b587df264c1a53f2f239f9533faacbf2fed70dacbc361714012ed7c7432edf",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -835,7 +835,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/prd.md",
       ledgerSourcePath: "references/contracts/prd.md",
       templatePath: "templates/prd.md",
-      contractFingerprint: "8228e6818b5059fdbdc2a34d0630d6c9a76952a131f55444906b476aaca85ead",
+      contractFingerprint: "a55a2a41399f89f1e83ddbc39bbdf5ca2daf98fc1b4611bbae2320f7a37ae234",
       contractConsumers: [
         "skills/discovery/SKILL.md",
         "skills/handoff/SKILL.md",
@@ -5989,13 +5989,14 @@ const STRING_PINS = [
   ["skills/handoff/references/record.md", "mono-package: recorded"],
   ["skills/handoff/references/record.md", "mono-package: start"],
   ["skills/handoff/references/record.md", "by=orchestrator"],
-  // MONO-485: forward-consent record markers; the stand fixtures guard their behavior.
-  ["references/owner-dialog.md", "mono-forward: granted"],
-  ["references/owner-dialog.md", "mono-forward: revoked"],
-  ["references/owner-dialog.md", "Согласие наперёд:"],
-  ["skills/handoff/references/record.md", "Согласие наперёд:"],
-  ["skills/review/references/inputs-delivery.md", "Согласие наперёд:"],
-  ["references/contracts/project.md", "mono-forward: granted scope=start"],
+  // MONO-1124: one-consent markers on Idea and downstream stages (replaces retired MONO-485 forward-consent pins).
+  ["references/owner-dialog.md", "consent=start"],
+  ["references/owner-dialog.md", "by=idea"],
+  ["skills/idea/references/record.md", "consent=start"],
+  ["skills/handoff/references/record.md", "by=idea"],
+  ["skills/review/references/inputs-delivery.md", "by=idea"],
+  ["references/contracts/project.md", "consent=start"],
+  ["references/contracts/project.md", "by=idea"],
   // MONO-259: entity-format consumers share a path; prose remains unpinned.
   ...["skills/handoff/references/record.md", "templates/issue.md", "references/lifecycle.md",
     "references/review-rubric.md", "references/artifact-quality.md", "references/artifact-rules.md",
@@ -6648,8 +6649,8 @@ const MACHINE_TOKENS = new Set([
   "design", "mono-design: approved", "design=",
   // MONO-610: canvas labels and the composition field; the scenario checks their use.
   "«Утверждено»", "«Архив»", "`Components`", "`Archive`", "`unavailable_states`",
-  // MONO-485: forward-consent markers.
-  "mono-forward: granted", "mono-forward: revoked", "Согласие наперёд:", "mono-forward: granted scope=start",
+  // MONO-1124: one-consent markers (replaces retired MONO-485 forward-consent pins; legacy check pin kept for MONO-1133).
+  "consent=start", "by=idea", "Согласие наперёд:",
   "tech",
   "mono-tech: approved",
   "next=",

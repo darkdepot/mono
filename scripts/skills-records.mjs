@@ -558,10 +558,10 @@ function before(left,line,right,call){
 const sha256=value=>createHash('sha256').update(value).digest('hex');
 function versionApproval(write){
  const body=writeBody(write),schemas=[
-  ['mono-prd: approved',['project','document','updatedAt','by'],['next','design']],
+  ['mono-prd: approved',['project','document','updatedAt','by'],['next','design','idea']],
   ['mono-design: approved'],
-  ['mono-tech: approved',['project','prd','prd-updatedAt','spec','spec-sha256','page-sha256','by'],['design']],
-  ['mono-package: start',['project','record','sha256','issues','by'],['research']]
+  ['mono-tech: approved',['project','prd','prd-updatedAt','spec','spec-sha256','page-sha256','by'],['design','idea']],
+  ['mono-package: start',['project','record','sha256','issues','by'],['research','mode','idea']]
  ];
  const records=schemas.flatMap(([kind,required,optional])=>{
   const comments=[{...write.value,body}];
@@ -927,14 +927,14 @@ function forwardSource(source){
 // approval is valid only on the route without Design (design=not-needed).
 function grantAnchor(body){
  const read=(marker,required,optional)=>{try{return latestApproval([{body,createdAt:'1970-01-01T00:00:00Z'}],marker,required,optional);}catch{return null;}};
- const prd=read('mono-prd: approved',['project','document','updatedAt','by'],['next','design']);
+ const prd=read('mono-prd: approved',['project','document','updatedAt','by'],['next','design','idea']);
  if(prd){
   if(prd.fields.design!=='not-needed')throw new Error('consent at PRD approval needs design=not-needed');
   return {prd:prd.fields.document,updatedAt:prd.fields.updatedAt,design:'none'};
  }
- const design=read('mono-design: approved',['project','prd','prd-updatedAt','images','next','by'],['paper','canvas','tool']);
+ const design=read('mono-design: approved',['project','prd','prd-updatedAt','images','next','by'],['paper','canvas','tool','idea']);
  if(design)return {prd:design.fields.prd,updatedAt:design.fields['prd-updatedAt'],design:'self'};
- const tech=read('mono-tech: approved',['project','prd','prd-updatedAt','spec','spec-sha256','page-sha256','by'],['design']);
+ const tech=read('mono-tech: approved',['project','prd','prd-updatedAt','spec','spec-sha256','page-sha256','by'],['design','idea']);
  if(tech)return {prd:tech.fields.prd,updatedAt:tech.fields['prd-updatedAt'],design:tech.fields.design??'none'};
  throw new Error('forward consent outside a PRD, Design or Tech approval');
 }

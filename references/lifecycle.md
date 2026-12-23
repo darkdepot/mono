@@ -4,7 +4,7 @@
 
 For a clear idea, one orchestrator session may prepare a short task package directly (short decision plus execution Issues with goal, dependencies, expected outcome and criteria) without running separate Idea → Research → Discovery → Tech → Handoff stages or mandatory separate `mono:review` before start. Open dedicated stage skills only when a real gap in facts, product choice, UI mockup or complex architecture exists. Delivery runs Implementation → review round (inside `mono:delivery`) → Ship → QA (when configured) → Deploy.
 
-Project statuses: `Idea` until work/discovery starts; `Ready` once the package/Issues are ready (a workspace without `Ready` keeps `Discovery`); `mono:implementation` moves it to `Delivery`; `mono:deploy` completes it after the last shipment. Close sets `Canceled`; defer keeps the status. Ordinary Projects and «веди до Handoff» need owner start (`by=owner`); delegated Projects allow orchestrator start (`by=orchestrator`) with a reason (Second Voice countercheck is opt-in). The owner's explicit stop always holds. Stage sessions and the orchestrator follow `references/owner-dialog.md` and `skills/orchestrator/references/stages.md`.
+Project statuses: `Idea` until work/discovery starts; `Ready` once the package/Issues are ready (a workspace without `Ready` keeps `Discovery`); `mono:implementation` moves it to `Delivery`; `mono:deploy` completes it after the last shipment. Close sets `Canceled`; defer keeps the status. One owner consent on Idea (`mono-idea: approved ... consent=start`, or a legacy Idea record) authorizes preparation through work start (`by=idea`, plus legacy `by=owner`/`by=orchestrator` with reason) without separate stage/start consents; only owner-list questions ask the owner without blocking unrelated work. The owner's explicit stop always holds. Stage sessions and the orchestrator follow `references/owner-dialog.md` and `skills/orchestrator/references/stages.md`.
 
 ## Initiative
 
@@ -29,29 +29,32 @@ body/Brief exception is in PC-005/PC-013; stage writing and recovery live in
 ## Idea
 
 `mono:idea` (`skills/idea/SKILL.md`): turns a raw idea into an Idea Project with an
-owner-approved, read-back `mono-idea` record and Brief, or routes one-PR
-projectless work to `mono:issue`. Optional check: `mono:review idea`.
+owner-approved, read-back `mono-idea` (`consent=start`) record and Brief, then
+moves directly to Research without a second start question (or routes one-PR
+projectless work to `mono:issue`). Optional check: `mono:review idea`.
 
 ## Research
 
-`mono:research` (`skills/research/SKILL.md`): after an authorized start, moves the
-Project to Discovery and writes one «Исследование» document. Next:
-`mono:discovery`, or `mono:handoff` for a Project on the old path
-(`skills/review/SKILL.md`, mode `discovery`).
+`mono:research` (`skills/research/SKILL.md`): moves an approved Idea Project to
+Discovery directly under Idea consent and writes one «Исследование» document.
+Proceeds directly to `mono:discovery` (or `mono:handoff` on the old path)
+without asking a start question, unless Research sets `outcome=hold`.
 
 ## Discovery
 
-`mono:discovery` (`skills/discovery/SKILL.md`): finds the solution with the owner
-and writes the PRD with one `mono-prd: approved` record that decides `design=`
-and the route, or closes/defers the Project. The old path is decided by records, never
-dates; product `discoveryGate.since` no longer changes routing. Optional diagnostic:
-`skills/review/SKILL.md`, mode `discovery`.
+`mono:discovery` (`skills/discovery/SKILL.md`): turns the approved idea and
+Research into a PRD with one `mono-prd: approved` (`by=idea`) route record
+without a separate PRD consent, asking the owner only on uninferable
+product/business/legal forks (or closes/defers the Project). The old path is
+decided by records, never dates; product `discoveryGate.since` no longer changes
+routing. Optional diagnostic: `skills/review/SKILL.md`, mode `discovery`.
 
 ## Design
 
 `mono:design` (`skills/design/SKILL.md`): mockups for a PRD with
-`design=needed next=design`, then one `mono-design: approved` record routing
-ordinary/large work to Tech Evaluation and tiny work to Handoff. Optional check: `mono:review design`.
+`design=needed next=design`, then one `mono-design: approved` (`by=idea`)
+record routing onward. Only first-product exemplars, new taste rules and
+uninferable product choices ask the owner. Optional check: `mono:review design`.
 
 ### Record chain
 
@@ -84,7 +87,7 @@ consent rules live in `references/brief.md`.
 
 ## Tech Evaluation
 
-`mono:tech-evaluation` (`skills/tech-evaluation/SKILL.md`): when complex/risky architecture needs an explicit choice (`next=tech-evaluation` or owner request), chooses one technical solution, gets the page approved and writes the Tech Spec and its `mono-tech: approved` record (`mono-tech-page`). Optional check: `mono:review tech`.
+`mono:tech-evaluation` (`skills/tech-evaluation/SKILL.md`): when complex/risky architecture needs an explicit choice (`next=tech-evaluation` or explicit request), chooses one technical solution and writes the Tech Spec and `mono-tech: approved` (`mono-tech-page`, `by=idea`) directly under Idea consent without separate page approval (asking the owner only on owner-list choices). Optional check: `mono:review tech`.
 
 ## Задачи этапов
 
@@ -121,11 +124,12 @@ Research проверяет вход до любых записей и при о
 
 ## Handoff
 
-`mono:handoff` (`skills/handoff/SKILL.md`): reconciles the approved inputs, slices
-execution Issues, writes one package record, sets Ready and brings the owner one
-summary for the start. It writes no PRD or Tech Spec, changes no code and never moves
-the Project to Delivery. A legacy package (approved by the earlier Handoff, no
-package record) keeps its Tech Spec, approval and repair rules.
+`mono:handoff` (`skills/handoff/SKILL.md`): reconciles the inputs, slices
+execution Issues, writes one package record, sets Ready and writes the start
+record (`by=idea`, or `by=owner`/`by=orchestrator`) directly under Idea consent
+without asking a separate start question (asking only on open owner-list items).
+It writes no PRD or Tech Spec, changes no code and never moves the Project to
+Delivery. A legacy package keeps its Tech Spec, approval and repair rules.
 
 Optional diagnostics: `mono:review handoff` on request only.
 
@@ -237,7 +241,7 @@ Required:
 - Delivery workers write and read back their own Issue reports, comments and
   statuses. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …», and confirms QA publications (each tester publishes its own saved report, certificate and main recording; the orchestrator reads back and runs `confirm-publication`).
   When optional pre-delivery stage agents run, they write and read back their own records.
-- Honor the owner's explicit stop at any point. Unclear scope/Idea, new taste rules and first-product exemplars stay with the owner. Delegated Projects allow autonomous decisions and work start with a reason; ordinary Projects and «веди до Handoff» leave work start with the owner (`by=owner`).
+- Honor the owner's explicit stop at any point. Idea approval, uninferable product/business/legal forks, new taste rules, first-product exemplars and `AGENTS.md` hard lines stay with the owner (without blocking unrelated work). After Idea consent (`mono-idea: approved ... consent=start`, or legacy approval records), preparation and work start proceed directly (`by=idea` or `by=orchestrator` with reason).
 - Second Voice / countercheck and `mono:review` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; after round 2 the stage lead decides and records reason/disagreement); record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
 - In Workbench never store chats or link conversation files.
 - Deploy approval follows configured policy.
