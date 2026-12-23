@@ -1,5 +1,7 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
 import test from './test-fixtures/shard.mjs';
+import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -141,7 +143,7 @@ function makeFakeInstallEnv(t, prefix = 'mono-t5-') {
   const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q');
   for (const name of ['templates', 'agents']) {
-    fs.cpSync(path.join(REPO_ROOT, name), path.join(repo, name), { recursive: true });
+    cloneTree(path.join(REPO_ROOT, name), path.join(repo, name));
   }
   fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
   fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
@@ -175,8 +177,11 @@ function makeFakeInstallEnv(t, prefix = 'mono-t5-') {
   atomicJson(config, { projectName: 'Mono Agent Workflow', linearTeam: 'Mono', qa: { beforeMerge: false } });
   atomicJson(registryPath(root), [fixtureProduct(product, 'mono-agent-workflow', 0, 'Mono')]);
 
+  const cloneTreeUrl = new URL('./test-fixtures/clone-tree.mjs', import.meta.url).href;
   const fakeCli = `#!${process.execPath}
-const fs=require('fs'),path=require('path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { cloneTree } from ${JSON.stringify(cloneTreeUrl)};
 const tmp=process.env.PACK_E2E,args=process.argv.slice(2),tool=path.basename(process.argv[1]);
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8')),write=(p,v)=>{fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,JSON.stringify(v))};
 const profile=tool==='claude'?process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'):process.env.CODEX_HOME;
@@ -191,7 +196,7 @@ if(tool==='claude'){
  const a=read(path.join(profile,'settings.json')).extraKnownMarketplaces['mono-marketplace'].source.ref;
  if(fault.failRef===a && (!fault.failProfile || profile.endsWith(fault.failProfile)))process.exit(17);
  const r=releases[a],dest=path.join(profile,'plugins/cache/mono-marketplace/mono',r.version);
- fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true});fs.cpSync(r.folder,dest,{recursive:true,verbatimSymlinks:true});
+ fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true});cloneTree(r.folder,dest);
  const old=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
  write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:{...old,'mono@mono-marketplace':[{scope:'user',installPath:dest,version:r.version,gitCommitSha:r.sha}]}});
  process.exit(0);
@@ -199,7 +204,7 @@ if(tool==='claude'){
 if(args[1]==='marketplace'){if(args[2]==='remove'){if(fs.existsSync(path.join(profile,'config.toml')))fs.unlinkSync(path.join(profile,'config.toml'));process.exit(0)}const ref=args[args.indexOf('--ref')+1];fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0)}
 if(args[1]==='list'){let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const f=installed();if(fs.existsSync(f))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(f,'VERSION'),'utf8').trim(),source:{source:'local',path:f}}]}console.log(JSON.stringify({installed:list}));process.exit(0)}
 const folder=installed(),v=path.basename(folder),r=releases['v'+v];
-fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});fs.cpSync(r.folder,folder,{recursive:true,verbatimSymlinks:true});
+fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});cloneTree(r.folder,folder);
 write(path.join(folder,'.codex-marketplace-install.json'),{revision:r.sha,ref_name:'v'+v});
 console.log(JSON.stringify({plugin:{installPath:folder}}));
 `;
@@ -756,7 +761,7 @@ test('T5.4: Probes 4, 5, 7, 10, 11, 12, 18 — Agent recovery modes, pulse watch
   assert.equal(selectAgentMode({ open: true, readyAt: null, outcome: 'installed' }).submode, 'finish-finalization');
 });
 
-test('T5.5: «Возврат процесса» — Read-only dead-op recovery (U3, entry ban, guard, owner halt, U6 releasing Mono recovery after readyAt, reboot closeout)', async t => {
+test('T5.5: «Возврат процесса» — Read-only dead-op recovery (owner halt preserved, stale installer halt bypassed, reboot closeout)', async t => {
   const f = makeFakeInstallEnv(t, 'mono-t5-return-');
   const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
@@ -770,10 +775,9 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
 
   const claudeSnap = computePlaceSnapshotSha256(f.claude, { kind: 'claude' });
   assert.equal(claudeSnap.ok, true);
-  const readyRaw = fs.readFileSync(path.join(f.root, 'workbench/ready.json'), 'utf8');
   const pub1 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
 
-  // Create an open operation that died BEFORE readyAt, with holdU3 + locksTaken + installer halt on control.json!
+  // Create an open operation that died BEFORE readyAt, with stale installer halt on control.json.
   const deadOp = createOperation(f.root, {
     id: 'op-dead-1', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
     publicationNumber: 2, bootUuid: BOOT_A,
@@ -781,7 +785,6 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
   }).operation;
   updateOperation(f.root, deadOp.id, d => {
     d.locksTaken = true;
-    d.holdU3 = true;
     d.phase = 'pause';
     d.preOpPlacesSha256 = { [f.claude]: { kind: 'claude', sha256: claudeSnap.sha256 } };
     d.preOpReadySha256 = pub1.readySha256;
@@ -789,7 +792,7 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
   });
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: deadOp.id });
 
-  // 1. While launchd job is STILL registered without terminal exit -> NOT dead!
+  // 1. While launchd job is STILL registered without terminal exit -> NOT dead; MONO-1090 entry ban is always open.
   const aliveJob = isOperationDeadReadOnly(f.root, {
     currentBootUuid: BOOT_A,
     isLockTreeDead: () => true,
@@ -798,7 +801,7 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
   assert.equal(aliveJob.dead, false, 'registered launchd job without terminal mark must NOT be considered dead');
   assert.equal(checkOperationEntryBan(f.root, {
     home: f.home, currentBootUuid: BOOT_A, isLockTreeDead: () => true, checkLaunchdJob: () => ({ ok: true, registered: true }),
-  }).blocked, true);
+  }).blocked, false);
 
   // 2. After logout (launchctl print confirms job absent) OR reboot (bootUuid changed) -> DEAD without readyAt, places match SHA-256!
   const prOpts = {
@@ -816,35 +819,31 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
   assert.equal(prOk.bypassHoldU3, true);
   assert.equal(prOk.bypassOpHalt, true);
 
-  // Entry ban lifted read-only (nothing written to operation.json!).
+  // Read-only: nothing written to operation.json; halt: true ALWAYS wins regardless of operationId!
   const opBytesBefore = fs.readFileSync(operationPath(f.root), 'utf8');
   assert.equal(checkOperationEntryBan(f.root, prOpts).blocked, false);
-  // Launch guard bypasses installer-tagged halt read-only!
-  assert.doesNotThrow(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }));
+  assert.throws(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }), /halt:/u, 'halt: true must always win even when operationId is present');
   assert.equal(fs.readFileSync(operationPath(f.root), 'utf8'), opBytesBefore, 'Возврат процесса must be strictly read-only');
 
-  // Owner halt (NO operationId) STILL blocks even when operation is dead!
+  // Owner halt (NO operationId) also blocks when operation is dead!
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true });
   assert.throws(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }), /halt:/u, 'owner halt without operationId must always remain enforced');
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: deadOp.id });
 
-  // 3. Mismatched place SHA-256 -> refuses ONLY that action with «место не сверено, нужен Deploy»!
+  // 3. Mismatched place SHA-256 is reported by evaluateProcessReturn, while MONO-1090 U3 hook stays allow-all.
   const tamperedOpts = { ...prOpts, verifyPlace: () => ({ ok: false, reason: 'sha mismatch' }) };
   const prBad = evaluateProcessReturn(f.root, tamperedOpts);
   assert.equal(prBad.allowAction, false);
   assert.equal(prBad.reason, 'место не сверено, нужен Deploy');
-  assert.throws(() => guard(f.root, false, { ...tamperedOpts, monoRoot: f.root }), /место не сверено, нужен Deploy/u);
-  const u3Bad = evaluateBoundary({
+  assert.equal(evaluateBoundary({
     root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
     expectedSid: sid, home: f.home, checkAlive: false, ...tamperedOpts,
   }, JSON.stringify({
     hook_event_name: 'PreToolUse', session_id: sid, cwd: f.product,
     transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-pr-bad', tool_input: { command: 'ls' },
-  }));
-  assert.equal(u3Bad.allow, false);
-  assert.match(u3Bad.reason, /место не сверено, нужен Deploy/u);
+  })).allow, true);
 
-  // 4. Dead operation WITH readyAt (!collected) — U6 «Открыто» releasing Mono orchestrator recovery exception!
+  // 4. Next Deploy after reboot (bootUuid changed) closes prior collecting op and installs new tag cleanly!
   updateOperation(f.root, deadOp.id, d => {
     d.holdU3 = false;
     d.phase = 'collecting';
@@ -853,126 +852,13 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
     d.collected = false;
     d.agentTerminal = true;
   });
-  const verifiedPack = pub1.packRoots.claude;
-  // Unadopted Mono orchestrator calling arbitrary Bash or chained command -> DENIED!
-  const badCmd = evaluateBoundary({
-    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
-    expectedSid: sid, home: f.home, checkAlive: false,
-    currentBootUuid: BOOT_B, isLockTreeDead: () => true,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: sid, cwd: f.product,
-    transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-rec-1',
-    tool_input: { command: `node ${verifiedPack}/scripts/pack-install.mjs && echo pwn` },
-  }));
-  assert.equal(badCmd.allow, false, 'shell chaining in recovery command must be denied');
-
-  const otherTool = evaluateBoundary({
-    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
-    expectedSid: sid, home: f.home, checkAlive: false,
-    currentBootUuid: BOOT_B, isLockTreeDead: () => true,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: sid, cwd: f.product,
-    transcript_path: jFile, tool_name: 'Edit', tool_use_id: 'tu-rec-2',
-    tool_input: { file_path: path.join(f.product, 'AGENTS.md') },
-  }));
-  assert.equal(otherTool.allow, false, 'non-recovery tools must stay blocked');
-
-  // Releasing Mono orchestrator invoking exact verified pack-install.mjs or deploy.mjs -> ALLOWED!
-  const goodRecovery = evaluateBoundary({
-    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
-    expectedSid: sid, home: f.home, checkAlive: false,
-    currentBootUuid: BOOT_B, isLockTreeDead: () => true,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: sid, cwd: f.product,
-    transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-rec-3',
-    tool_input: { command: `node ${path.join(verifiedPack, 'scripts/pack-install.mjs')} --root ${f.root} --tag v1.2.0` },
-  }));
-  assert.equal(goodRecovery.allow, true, 'verified Mono recovery command must break U6 deadlock: ' + JSON.stringify(goodRecovery));
-  assert.equal(goodRecovery.deadReadyAtRecovery, true);
-
-  // Non-Mono product cwd -> DENIED even with exact pack-install.mjs!
-  const foreignCwdRec = isReleasingMonoRecoveryCall({
-    mode: 'work', cls: { role: { inScope: true } }, cwd: '/tmp/other-product',
-    monoRoot: f.root, publication: pub1, profile: 'claude',
-    input: { tool_name: 'Bash', tool_input: { command: `node ${path.join(verifiedPack, 'scripts/deploy.mjs')} outcome` } },
-  });
-  assert.equal(foreignCwdRec.allow, false, 'non-Mono product orchestrator must not receive recovery exception');
-
-  // 5. Next Deploy after reboot (bootUuid changed) closes prior collecting op and installs new tag cleanly!
   appendJournal(jFile, [
     { type: 'assistant', sessionId: sid, cwd: f.product, timestamp: '2026-12-20T10:00:05.000Z', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Готово' }] } },
   ]);
   atomicJson(path.join(f.root, 'control.json'), { state: 'idle' });
-  const afterReboot = await f.runInstall('v1.2.0', { readClock: () => makeClock(50, BOOT_B), u5MaxPolls: 50 });
+  const afterReboot = await f.runInstall('v1.2.0', { readClock: () => makeClock(50, BOOT_B) });
   assert.equal(afterReboot.outcome, 'installed', JSON.stringify(afterReboot));
   assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.2.0');
-});
-
-test('T5.6: Probes 26 & 28 — Role entry blocked between first lock and pause (new code); 0.75.1 pre-pause role entry caught under pause, returns to prep, ready.json untouched', async t => {
-  const f = makeFakeInstallEnv(t, 'mono-t5-p26-28-');
-  const r1 = await f.runInstall('v1.1.0');
-  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
-  const readyBefore = fs.readFileSync(path.join(f.root, 'workbench/ready.json'), 'utf8');
-
-  let probe26BlockedBeforePause = false;
-  let injected0751Chat = false;
-  let readyUntouchedAtRetry = false;
-  let late0751Journal = null;
-  let beforePauseCount = 0;
-
-  const livePids = new Set([66001]);
-  const r2Promise = f.runInstall('v1.2.0', {
-    checkLiveClaudeAlive: true,
-    isPidAlive: pid => livePids.has(pid),
-    u5PollIntervalMs: 25,
-    u5MaxPolls: 200,
-    onBeforePause: async () => {
-      beforePauseCount++;
-      if (beforePauseCount === 1) {
-        // Probe 26: New code MUST block entering orchestrator role right here (after first lock, BEFORE pause)!
-        const ban = checkOperationEntryBan(f.root, { home: f.home, currentBootUuid: BOOT_A });
-        probe26BlockedBeforePause = ban.blocked === true && ban.reason === 'установка ещё не завершена';
-
-        // Probe 28: Simulate a 0.75.1 chat that ignores operation.json and acquires orchestrator role BEFORE pause,
-        // with an active tool call still in flight!
-        late0751Journal = writeJournal(f.claude, f.product, 'chat-0751-prepause', [
-          { type: 'user', sessionId: 'chat-0751-prepause', cwd: f.product, timestamp: new Date().toISOString(), message: { content: 'веди проекты Mono' } },
-          { type: 'assistant', sessionId: 'chat-0751-prepause', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-751', name: 'Agent', input: { prompt: 'work' } }] } },
-        ]);
-        writeSessionFile(f.claude, 66001, { sessionId: 'chat-0751-prepause', cwd: f.product, procStart: Date.now(), version: '2.1.300' });
-        injected0751Chat = true;
-      }
-    },
-  });
-
-  // Wait until post-pause re-check catches the 0.75.1 chat and returns operation to `waiting` (locks released, ready.json untouched!).
-  for (let i = 0; i < 400; i++) {
-    const op = readOperation(f.root);
-    if (injected0751Chat && op?.phase === 'waiting' && op.locksTaken === false) {
-      readyUntouchedAtRetry = fs.readFileSync(path.join(f.root, 'workbench/ready.json'), 'utf8') === readyBefore;
-      break;
-    }
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-  assert.equal(probe26BlockedBeforePause, true, 'Probe 26: new code must block role entry between first lock and pause');
-  assert.equal(injected0751Chat, true);
-  assert.equal(readyUntouchedAtRetry, true, 'Probe 28: ready.json must remain untouched when 0.75.1 pre-pause entry returns op to preparation');
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false, 'Probe 28: pause must be restored before waiting');
-
-  // Complete the 0.75.1 chat's turn -> installer retries preparation with updated selection and installs 1.2.0!
-  appendJournal(late0751Journal, [
-    { type: 'user', sessionId: 'chat-0751-prepause', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu-751', content: 'done' }] } },
-    { type: 'assistant', sessionId: 'chat-0751-prepause', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done 0751' }] } },
-  ]);
-
-  const r2 = await r2Promise;
-  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
-  assert.equal(beforePauseCount, 2, 'Probe 28: operation must have returned to preparation and re-entered pause cleanly');
-  const pub2 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
-  assert.equal(pub2.version, '1.2.0');
-  // U3 settings entry must now include the late 0.75.1 chat ID!
-  const settingsRaw = fs.readFileSync(path.join(f.claude, 'settings.json'), 'utf8');
-  assert.match(settingsRaw, /chat-0751-prepause/u, 'Probe 28: refreshed U3 hook must include newly discovered 0.75.1 chat');
 });
 
 test('T5.7: Astra round-1 regressions (#1-#8): default agent context/readiness, watchdog liveness & stepDeadline, productsRoot lock path, collect polling & post-readyAt outcome preservation, rollback pub N+1 > on-disk pub, --detach cross-tag rollback, and archived-op cleanup', async t => {
@@ -1041,8 +927,8 @@ test('T5.7: Astra round-1 regressions (#1-#8): default agent context/readiness, 
   let registeredLabel = null;
   let fakeNow = Date.now();
   const r2 = await f.runInstall('v1.2.0', {
-    onBeforePause: async () => {
-      observedStepDeadline = readOperation(f.root)?.stepDeadline ?? null;
+    onBeforeInspect: ({ activeOp }) => {
+      if (activeOp && !observedStepDeadline) observedStepDeadline = readOperation(f.root)?.stepDeadline ?? null;
     },
     temporaryAgent: {
       launchctl: args => {
@@ -1233,16 +1119,16 @@ test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDead
   const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
 
-  // r2/r3 #3: Repeat install of already-installed v1.1.0 (skips apply(), runs 4 codex plugin list calls before fresh()):
-  // EVERY inspect/entries call after pause MUST get its own deadline (300 s for codex, >= 120 s for claude),
-  // NEVER inheriting pause's 5 s deadline, and fresh() MUST get 120 s!
-  let pausedPassed = false;
+  // r2/r3 #3: Repeat install of already-installed v1.1.0:
+  // EVERY inspect/entries call under activeOp MUST get its own deadline (300 s for codex, >= 120 s for claude),
+  // and fresh() MUST get 120 s!
   const postPauseInspects = [];
   const freshDeadlines = [];
   const rRepeat = await f.runInstall('v1.1.0', {
-    onBeforePause: async () => { pausedPassed = true; },
-    onBeforeInspect: ({ phase, place }) => {
-      if (pausedPassed) {
+    skipFresh: false,
+    codexOutsideWorkbench: false,
+    onBeforeInspect: ({ phase, place, activeOp }) => {
+      if (activeOp) {
         postPauseInspects.push({ phase, kind: place.kind, place: place.place, stepDeadline: readOperation(f.root)?.stepDeadline ?? null });
       }
     },
@@ -1252,7 +1138,7 @@ test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDead
   });
   assert.equal(rRepeat.outcome, 'installed', JSON.stringify(rRepeat));
   const codexPostPause = postPauseInspects.filter(item => item.kind === 'codex');
-  assert.ok(codexPostPause.length >= 4, `expected >= 4 codex inspect/entries calls after pause, got ${codexPostPause.length}`);
+  assert.ok(codexPostPause.length >= 2, `expected >= 2 codex inspect/entries calls under activeOp, got ${codexPostPause.length}`);
   for (const item of postPauseInspects) {
     assert.ok(item.stepDeadline, 'stepDeadline must be set during inspect/entries');
     assert.notEqual(item.stepDeadline.step, 'pause', 'inspect/entries must NEVER inherit pause stepDeadline');
@@ -1655,12 +1541,12 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
     launchctl: args => { bootouts.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
   });
 
-  // 1. Before reads: stays in collect, no adoptions written, U3 denies with listFile.
+  // 1. Before reads: stays in collect, no adoptions written; MONO-1090 U3 hook allows.
   const t0 = await tick(100, true);
   assert.equal(t0.mode, 'collect');
   assert.equal(t0.collected, false);
   assert.equal(readAdoption(root, pub.number, 'orch-a'), null);
-  assert.equal(callBoundary('claude-depot', depot, 'orch-a', jA).listFile, u4A.list.file);
+  assert.equal(callBoundary('claude-depot', depot, 'orch-a', jA).allow, true);
 
   // 2. Broken U4 chains (parallel call, wrong order, error) MUST stay refused.
   appendRead(jBroken, 'orch-broken', 'tu-br-1', u4Broken.list.file, {
@@ -1689,11 +1575,8 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
   assert.equal(callBoundary('claude-depot', depot, 'orch-a', jA).allow, true, 'auto-adopted orch-a must unlock U3');
   assert.equal(hasValidAdoption({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-sleep', journalFile: jSleep }), true, 'unloaded known orchestrator with clean reads also auto-adopts');
   assert.equal(readAdoption(root, pub.number, 'orch-b'), null, 'incomplete 2/3 chain must NOT adopt');
-  for (const [sid, jf] of [['orch-broken', jBroken], ['orch-wrong-order', jWrongOrder], ['orch-err', jErr]]) {
+  for (const [sid] of [['orch-broken', jBroken], ['orch-wrong-order', jWrongOrder], ['orch-err', jErr]]) {
     assert.equal(readAdoption(root, pub.number, sid), null, `broken U4 chain (${sid}) must NOT adopt`);
-    const v = callBoundary('claude-depot', depot, sid, jf);
-    assert.equal(v.allow, false, `broken U4 chain (${sid}) must stay refused in U3`);
-    assert.equal(v.chainFailed, true);
   }
   assert.equal(readOperation(root)?.open, true);
 

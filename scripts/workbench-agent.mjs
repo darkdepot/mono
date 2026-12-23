@@ -1373,6 +1373,99 @@ export function cleanupLeftoverAgents(root, { uid = process.getuid?.() ?? 0, lau
   return { cleaned, remaining };
 }
 
+function isInsideUserLaunchAgents(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const normalized = path.resolve(filePath);
+  return normalized.includes(`${path.sep}Library${path.sep}LaunchAgents${path.sep}`) ||
+    normalized.endsWith(`${path.sep}Library${path.sep}LaunchAgents`);
+}
+
+function readRecordedInstallerAgent({ root = null, requestId = null, operationId = null, recorded = null } = {}) {
+  if (recorded && typeof recorded === 'object' && recorded.label && recorded.plistPath) {
+    return { label: String(recorded.label).trim(), plistPath: path.resolve(String(recorded.plistPath).trim()) };
+  }
+  if (!root) return null;
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  if (requestId) {
+    const reqDir = path.join(realRoot, 'workbench/updates/requests', requestId);
+    const stFile = path.join(reqDir, 'status.json');
+    if (stat(stFile)?.isFile()) {
+      try {
+        const st = readJson(stFile);
+        if (st?.label && st?.plistPath && path.resolve(st.plistPath).startsWith(path.resolve(reqDir) + path.sep)) {
+          return { label: String(st.label).trim(), plistPath: path.resolve(st.plistPath) };
+        }
+      } catch { /* ignore unreadable status */ }
+    }
+  }
+  if (operationId) {
+    const op = (() => {
+      try { return readOperationById(realRoot, operationId) ?? readOperation(realRoot); }
+      catch { return null; }
+    })();
+    if (op?.id === operationId && op.agent?.label && op.agent?.plistPath) {
+      const wbDir = path.resolve(path.join(realRoot, 'workbench'));
+      const resolvedPlist = path.resolve(op.agent.plistPath);
+      if (resolvedPlist.startsWith(wbDir + path.sep)) {
+        return { label: String(op.agent.label).trim(), plistPath: resolvedPlist };
+      }
+    }
+  }
+  return null;
+}
+
+// Boot out and remove ONLY an agent that Mono's installer itself bootstrapped and recorded
+// for this run (exact recorded label + plistPath). Never uses plist heuristics and never
+// touches anything in ~/Library/LaunchAgents.
+export function cleanupSelfOneShotLaunchAgent({
+  env = process.env,
+  root = null,
+  requestId = null,
+  operationId = null,
+  label = null,
+  recorded = null,
+  uid = process.getuid?.() ?? 0,
+  launchctl = defaultLaunchctl,
+  maxAttempts = AGENT_MAX_BOOTOUT_ATTEMPTS,
+} = {}) {
+  const target = readRecordedInstallerAgent({ root, requestId, operationId, recorded });
+  if (!target || !target.label || !target.plistPath) {
+    return { cleaned: false, skipped: true, reason: 'no installer-recorded launchd agent for this run' };
+  }
+  if (isInsideUserLaunchAgents(target.plistPath)) {
+    return { cleaned: false, skipped: true, label: target.label, plistPath: target.plistPath, reason: 'refusing to touch ~/Library/LaunchAgents' };
+  }
+  const runningLabel = (label ?? env?.MONO_INSTALL_LAUNCHD_LABEL ?? env?.XPC_SERVICE_NAME ?? '').trim();
+  if (runningLabel && runningLabel !== '0' && runningLabel !== target.label) {
+    return { cleaned: false, skipped: true, label: target.label, plistPath: target.plistPath, reason: 'current launchd label does not match recorded agent' };
+  }
+  let removedPlist = false;
+  if (stat(target.plistPath)?.isFile()) {
+    try {
+      fs.unlinkSync(target.plistPath);
+      syncDir(path.dirname(target.plistPath));
+      removedPlist = true;
+    } catch { /* best effort */ }
+  }
+  let bootout;
+  if (root) {
+    bootout = bootoutLaunchdLabel(root, { label: target.label, opId: requestId ?? operationId ?? target.label, uid, launchctl, maxAttempts });
+  } else {
+    let ok = false;
+    let attempts = 0;
+    let lastError = null;
+    for (let i = 1; i <= maxAttempts; i++) {
+      attempts = i;
+      const res = launchctl(['bootout', `gui/${uid}/${target.label}`]);
+      const notFound = /Could not find service|No such process/i.test(`${res?.stdout ?? ''}\n${res?.stderr ?? ''}`);
+      if (res?.ok || notFound) { ok = true; break; }
+      lastError = res?.stderr || `launchctl bootout exit ${res?.status}`;
+    }
+    bootout = { cleaned: ok, bootoutFailed: !ok, attempts, ...(lastError ? { reason: lastError } : {}) };
+  }
+  return { cleaned: removedPlist || bootout.cleaned, removedPlist, label: target.label, plistPath: target.plistPath, bootout };
+}
+
 // --- Core Agent Mode Dispatcher (`close`, `rollback`, `collect`; never accepts a new tag) ---
 
 export function selectAgentMode(op) {

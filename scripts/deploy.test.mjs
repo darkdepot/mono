@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -968,33 +969,29 @@ test('MONO-650 Vercel rollback stays available and first promote rechecks the re
   assert.equal(f.read().domain.id, 'old');
 });
 
-for (const completeAtInstall of [true, false]) {
-  test(`MONO-650 Deploy ${completeAtInstall ? 'accepts an unchanged install pair' : 'requires publication after a late certificate'}`, async t => {
-    const deploy = fixture(t, [web], { legacyQa: false });
-    const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD, kind: 'no-behavior' });
-    const config = readJson(deploy.config); config.qa = f.config.qa; atomicJson(deploy.config, config);
-    const reportFile = path.join(f.dir, 'task-report.json');
-    const report = fixtureReport(f);
-    atomicJson(reportFile, completeAtInstall ? report : { verdict: 'passed' });
-    const installed = spawnSync(process.execPath, [path.resolve('scripts/qa-setup.mjs'), 'installed', '--root', f.root, '--config', deploy.config], { encoding: 'utf8' });
-    assert.equal(installed.status, 0, installed.stderr);
-    const prepare = () => prepareQa(f);
-    if (!completeAtInstall) {
-      atomicJson(reportFile, report);
-      assert.throws(prepare, /не опубликовано/);
-      assert.match((await deploy.call('merge')).reason, /не опубликовано/);
-      const { openQaPass, publishPassFile } = await import('./qa-progress.mjs');
-      const { confirmQaPublication, formatQaPublication } = await import('./qa-publication.mjs');
-      const retry = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
-      publishPassFile({ ...f, part: 'report', value: fixtureReport(f, retry) });
-      const bodyFile = path.join(f.root, 'comment-readback.md');
-      fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: retry.launch.id }));
-      confirmQaPublication({ ...f, launchId: retry.launch.id, commentId: 'comment-id', bodyFile });
-    }
-    assert.equal(prepare().state, 'passed');
-    assert.equal((await deploy.call('merge')).state, 'merged');
-  });
-}
+test('MONO-650 Deploy requires publication after a late certificate', async t => {
+  const deploy = fixture(t, [web], { legacyQa: false });
+  const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD, kind: 'no-behavior' });
+  const config = readJson(deploy.config); config.qa = f.config.qa; atomicJson(deploy.config, config);
+  const reportFile = path.join(f.dir, 'task-report.json');
+  const report = fixtureReport(f);
+  atomicJson(reportFile, { verdict: 'passed' });
+  const installed = spawnSync(process.execPath, [path.resolve('scripts/qa-setup.mjs'), 'installed', '--root', f.root, '--config', deploy.config], { encoding: 'utf8' });
+  assert.equal(installed.status, 0, installed.stderr);
+  const prepare = () => prepareQa(f);
+  atomicJson(reportFile, report);
+  assert.throws(prepare, /не опубликовано/);
+  assert.match((await deploy.call('merge')).reason, /не опубликовано/);
+  const { openQaPass, publishPassFile } = await import('./qa-progress.mjs');
+  const { confirmQaPublication, formatQaPublication } = await import('./qa-publication.mjs');
+  const retry = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
+  publishPassFile({ ...f, part: 'report', value: fixtureReport(f, retry) });
+  const bodyFile = path.join(f.root, 'comment-readback.md');
+  fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: retry.launch.id }));
+  confirmQaPublication({ ...f, launchId: retry.launch.id, commentId: 'comment-id', bodyFile });
+  assert.equal(prepare().state, 'passed');
+  assert.equal((await deploy.call('merge')).state, 'merged');
+});
 
 test('MONO-520 QA refusal returns blocked without a run file; gate.json and the outcome carry the four lists', async t => {
   const f = fixture(t), gate = qaGate(f, 'MONO-423', H);

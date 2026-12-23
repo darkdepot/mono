@@ -1072,96 +1072,14 @@ export function findPackDirectoryHolders({
   return [...new Map(holders.map(h => [canonical(h), h])).values()];
 }
 
-// --- M1: Direct model launcher refusal (`launchesClosed`) ---
-
-function collectOpPackRoots(op) {
-  const list = [];
-  if (Array.isArray(op?.replacedPackRoots)) list.push(...op.replacedPackRoots);
-  if (op?.packRoots && typeof op.packRoots === 'object') list.push(...Object.values(op.packRoots));
-  if (op?.rollbackIntent?.priorPackRoots && typeof op.rollbackIntent.priorPackRoots === 'object') {
-    list.push(...Object.values(op.rollbackIntent.priorPackRoots));
-  }
-  if (op?.preOpPlacesSha256 && typeof op.preOpPlacesSha256 === 'object') {
-    list.push(...Object.keys(op.preOpPlacesSha256));
-  }
-  return normalizeFolderTargets(list);
+// MONO-1090: Removed M1 `launchesClosed` direct-launcher ban during updates;
+// running sessions stay on their bound release and new launches proceed without waiting.
+export function checkDirectLaunchAllowed() {
+  return { allowed: true, reason: null };
 }
 
-function packRootMatchesOperation(packRoot, op) {
-  const opRoots = collectOpPackRoots(op);
-  if (!opRoots.length) return true; // fail-closed when launchesClosed is set without explicit place list
-  if (typeof packRoot !== 'string' || !packRoot.trim()) return true;
-  const callerForms = normalizeFolderTargets([packRoot]);
-  for (const cf of callerForms) {
-    for (const target of opRoots) {
-      if (cf === target || cf.startsWith(target + path.sep) || target.startsWith(cf + path.sep)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-export function checkDirectLaunchAllowed({
-  packRoot = path.resolve(import.meta.dirname, '..'),
-  root = process.env.MONO_WORKBENCH_STATE_ROOT || null,
-  home = process.env.HOME || os.homedir(),
-  currentBootUuid: bootUuidOverride = undefined,
-  isLockTreeDead = undefined,
-  checkLaunchdJob = undefined,
-  verifyPlace = undefined,
-} = {}) {
-  const wbRoot = root ? path.resolve(root) : monoStateRoot(home);
-  const opFile = operationPath(wbRoot);
-  const st = stat(opFile);
-  if (!st) return { allowed: true, reason: null };
-  // File exists but is not a readable regular JSON object -> fail closed!
-  if (!st.isFile() || st.isSymbolicLink()) {
-    return { allowed: false, reason: 'установка ещё не завершена' };
-  }
-  let op;
-  try {
-    op = JSON.parse(fs.readFileSync(opFile, 'utf8'));
-  } catch {
-    return { allowed: false, reason: 'установка ещё не завершена' };
-  }
-  if (!op || typeof op !== 'object' || Array.isArray(op)) {
-    return { allowed: false, reason: 'установка ещё не завершена' };
-  }
-  if (op.open !== true) return { allowed: true, reason: null };
-  // While waiting for busy U5 chats before locks, launchesClosed is false -> launches stay allowed.
-  if (op.launchesClosed !== true) return { allowed: true, reason: null };
-  // After outcome is recorded (and bans have not been restored on post-outcome mismatch), launches are open.
-  if ((op.outcome === 'installed' || op.outcome === 'rolled-back') && op.bansRestored !== true) {
-    return { allowed: true, reason: null };
-  }
-  // Unrelated packRoot outside the operation's places is not blocked.
-  if (!packRootMatchesOperation(packRoot, op)) {
-    return { allowed: true, reason: null };
-  }
-  // Honor T5 «Возврат процесса» (read-only dead-operation recovery before readyAt):
-  const pr = evaluateProcessReturn(wbRoot, {
-    home,
-    ...(bootUuidOverride !== undefined ? { currentBootUuid: bootUuidOverride } : {}),
-    ...(isLockTreeDead !== undefined ? { isLockTreeDead } : {}),
-    ...(checkLaunchdJob !== undefined ? { checkLaunchdJob } : {}),
-    ...(verifyPlace !== undefined ? { verifyPlace } : {}),
-  });
-  if (pr.applies && !pr.hasReadyAt) {
-    if (pr.allowAction) return { allowed: true, processReturn: true, reason: null };
-    return { allowed: false, reason: 'установка ещё не завершена: место не сверено, нужен Deploy' };
-  }
-  return { allowed: false, reason: 'установка ещё не завершена', operationId: op.id };
-}
-
-export function assertDirectLaunchAllowed(options = {}) {
-  const res = checkDirectLaunchAllowed(options);
-  if (!res.allowed) {
-    const err = new Error(res.reason || 'установка ещё не завершена');
-    err.code = 'EINSTALLCLOSED';
-    throw err;
-  }
-  return res;
+export function assertDirectLaunchAllowed() {
+  return { allowed: true, reason: null };
 }
 
 // --- Final Verification Under Locks, Atomic Decision, Ordered Ban Release & Recovery ---
@@ -1348,8 +1266,9 @@ export function verifyBeforeDecision({
     progressSha256 = sha(progRaw);
   }
 
-  // 1e. Verify Mono halt (unless already released in post-decision resume).
-  if (controlFile && !releasedBans?.monoControl) {
+  // 1e. Verify Mono halt ONLY when the caller explicitly set an installer halt on control.json.
+  // MONO-1090: installers do not set halt on control.json; owner halt is left untouched.
+  if (controlFile && expectedControl && !releasedBans?.monoControl) {
     const ctrlRaw = readRegularFile(controlFile);
     if (ctrlRaw === null) {
       return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'отсутствует control.json Mono' };
@@ -1359,10 +1278,10 @@ export function verifyBeforeDecision({
     catch {
       return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'не читается control.json Mono' };
     }
-    if (ctrl.halt !== true) {
+    if (expectedControl.halt === true && ctrl.halt !== true) {
       return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'снят halt в control.json Mono до исхода' };
     }
-    if (expectedControl && canonical(ctrl) !== canonical(expectedControl)) {
+    if (canonical(ctrl) !== canonical(expectedControl)) {
       return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'control.json Mono изменился до исхода' };
     }
   }
@@ -1790,11 +1709,11 @@ export async function finishPostDecisionFinalization({
 
   const savedControl = op.previousControl?.[root] ?? null;
   const controlFile = path.join(root, 'control.json');
-  const anyBanReleased = Boolean(releasedBans.monoControl) || Object.values(releasedBans.locks ?? {}).some(Boolean);
+  const installerSetHalt = decision?.bans?.monoControl?.setByInstaller === true;
+  const anyBanReleased = (installerSetHalt && Boolean(releasedBans.monoControl)) || Object.values(releasedBans.locks ?? {}).some(Boolean);
 
-  // Re-verify files & records (and remaining standing bans) against recorded decision!
-  // Note: after decision, do NOT block on holders when all files match (released products may be running normally);
-  // holders are ONLY re-checked if a mismatch occurred after partial releases!
+  // Re-verify files & records (and any legacy standing bans) against recorded decision!
+  // Note: MONO-1090 installers set no halt or product locks; only legacy pre-MONO-1090 operations carry them.
   const expectedProgressFile = progressFile ?? (op.tag ? path.join(root, 'landing/install', `${op.tag}.progress.json`) : null);
   const verifyRes = verifyBeforeDecision({
     root,
@@ -1806,12 +1725,13 @@ export async function finishPostDecisionFinalization({
     expectedReadySha256: decision?.verifiedReadySha256 ?? null,
     hasPublication: Boolean(decision?.publicationSha256 || stat(publicationPath(root))),
     progressFile: expectedProgressFile,
-    controlFile: savedControl ? controlFile : null,
+    controlFile: installerSetHalt && savedControl ? controlFile : null,
+    expectedControl: installerSetHalt && savedControl ? { ...savedControl, halt: true, operationId: opId } : null,
     expectedLocks: decisionLocks,
     releasedBans,
     installLock,
     expectedInstallLockId,
-    checkHolders: null, // normal work may already be running on verified places after partial releases
+    checkHolders: null,
     verifyPlace,
   });
 
@@ -1857,22 +1777,24 @@ export async function finishPostDecisionFinalization({
     };
   }
 
-  // Release ONLY remaining unreleased bans in strict order.
-  const relRes = await releaseBansInOrder({
-    root,
-    opId,
-    expectedPubNumber,
-    expectedAttempt,
-    installLock,
-    expectedInstallLockId,
-    controlFile,
-    savedControl,
-    locksToRelease: decisionLocks,
-    onBeforeStep,
-    onAfterStep,
-  });
-  if (!relRes.ok) {
-    return { ...relRes, ok: false };
+  // Release ONLY legacy standing bans if present (MONO-1090 operations have neither halt nor product locks).
+  if (installerSetHalt || decisionLocks.length > 0) {
+    const relRes = await releaseBansInOrder({
+      root,
+      opId,
+      expectedPubNumber,
+      expectedAttempt,
+      installLock,
+      expectedInstallLockId,
+      controlFile: installerSetHalt ? controlFile : null,
+      savedControl: installerSetHalt ? savedControl : null,
+      locksToRelease: decisionLocks,
+      onBeforeStep,
+      onAfterStep,
+    });
+    if (!relRes.ok) {
+      return { ...relRes, ok: false };
+    }
   }
 
   // Clear pauseActive on progress journal before markPublicationReady (still keeping outcome empty until after readyAt!).
@@ -1932,9 +1854,16 @@ export async function finishPostDecisionFinalization({
     if (Array.isArray(op.places) && op.places.length && (!Array.isArray(prog.places) || !prog.places.length)) {
       prog.places = op.places;
     }
+    const readyFile = path.join(root, 'workbench/ready.json');
+    if (prog.workbench && !prog.workbench.active && stat(readyFile)) {
+      try {
+        prog.workbench.active = readJson(readyFile);
+        delete prog.workbench.target;
+      } catch { /* preserve progress if ready unreadable */ }
+    }
     atomicJson(expectedProgressFile, prog);
     const progBack = readJson(expectedProgressFile);
-    if (progBack.outcome !== op.outcome) {
+    if (progBack.outcome !== op.outcome || (prog.workbench?.active && !progBack.workbench?.active)) {
       return { ok: false, reason: 'не подтверждено обратное чтение outcome журнала тега' };
     }
     if (typeof onAfterStep === 'function') await onAfterStep({ step: 'write-progress-outcome' });

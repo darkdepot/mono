@@ -28,21 +28,8 @@ function releasePin(request) {
   return release ?? false;
 }
 
-// T7 (П5): When a Workbench publication marks shared files incompatible with the prior Codex version
-// and Codex upgrade was deferred (П4 = «да»), refuse Codex worker launch until Codex is upgraded via Deploy.
-export function checkCodexCompatibility({ root, monoRoot = null, home = os.homedir(), transport = null, packVersion = null } = {}) {
-  if (transport !== "codex-cli") return { allowed: true };
-  const resolvedMonoRoot = monoRoot ?? (root ? path.join(path.dirname(path.resolve(root)), "mono-agent-workflow") : null);
-  if (!resolvedMonoRoot) return { allowed: true };
-  let pub = null;
-  try { pub = readPublication(resolvedMonoRoot, { home, mode: "work", allowLegacyPub0: true }); }
-  catch { return { allowed: true }; }
-  if (!pub || pub.legacyPub0 || pub.codexIncompatibleWithPrior !== true) return { allowed: true };
-  const mismatchByVersion = Boolean(packVersion && pub.version && packVersion !== pub.version);
-  if (pub.codexDeferred === true || mismatchByVersion) {
-    const reason = `Codex отложен: общие файлы публикации ${pub.version} несовместимы с прежней версией Codex${packVersion ? ` (${packVersion})` : ""}; обновите Codex через Deploy`;
-    throw Object.assign(new Error(reason), { code: "ECODEXINCOMPAT" });
-  }
+// MONO-1090: Removed П5 Codex incompatibility block — tasks bind their own release side-by-side.
+export function checkCodexCompatibility() {
   return { allowed: true };
 }
 
@@ -110,21 +97,9 @@ export function guard(root, resume = false, options = {}) {
   if (!fs.existsSync(controlFile)) return;
   const control = readJson(controlFile);
   if (control.halt !== undefined && typeof control.halt !== "boolean") throw new Error("control.halt must be boolean");
+  // halt: true always wins, regardless of any leftover operationId from an older installer.
   if (control.halt === true) {
-    // «Возврат процесса» (T5): installer-tagged halt (control.operationId) is bypassed read-only
-    // ONLY when the operation is proven dead without readyAt AND places match active publication.
-    // Owner halt (no operationId) ALWAYS remains enforced.
-    if (control.operationId) {
-      const monoRoot = options.monoRoot ?? path.join(path.dirname(root), "mono-agent-workflow");
-      const pr = evaluateProcessReturn(monoRoot, { ...options, expectedOperationId: control.operationId });
-      if (pr.applies && pr.dead && !pr.hasReadyAt) {
-        if (!pr.allowAction) throw new Error(pr.reason ?? "место не сверено, нужен Deploy");
-      } else {
-        throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
-      }
-    } else {
-      throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
-    }
+    throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
   }
 }
 export async function checkWorkerRequest(request, role, budget) {

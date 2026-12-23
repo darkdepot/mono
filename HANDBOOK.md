@@ -1957,11 +1957,20 @@ user-domain `launchd` (`gui/<uid>`, temporary `0600` plist inside
 without `-k`, `KeepAlive.SuccessfulExit=false`, never `~/Library/LaunchAgents`,
 no Terminal windows, no 20 s sleeps, no shared Codex warmup, no separate
 `--check-admission` pass). It reuses `pack-install.mjs` serialization and crash
-recovery without adding new locks or waiting on acks, validates `--commit` for
-both `--repo` and `--source`, coalesces duplicate requests, guards `active.json`
-with a monotonic sequence, and keeps Codex separated by default (П4) so running
-ChatGPT stays open with its old cache intact. Also accessible via
-`pack-install.mjs --background`. Verified by `scripts/pack-update.test.mjs`.
+recovery without adding new locks or waiting on acks, allocates monotonic
+sequences under the shared pointer lock, treats `EOPOPEN` as waiting/retry and
+drains queued requests after any direct or detached install, validates
+`--commit` for both `--repo` and `--source`, publishes installed releases into
+`~/.mono-agent-workflow/releases/current.json` (restoring or removing
+`current.json` on rollback), restarts only long-running watchers already running
+before the install with their original argv (ignoring `--once`), cleans up only
+agents recorded by the installer for the current run (never touching
+`~/Library/LaunchAgents`), and installs Codex immediately through the
+side-by-side release store (`current.json` + stable `mono-entry`, zero `codex`
+CLI calls) on both background and direct updates once the store is active
+(keeping deferral only as a fallback for the legacy plugin-cache path when the
+store is unavailable). Also accessible via `pack-install.mjs --background`.
+Verified by `scripts/pack-update.test.mjs` and `scripts/mono-1090.test.mjs`.
 
 `scripts/pack-releases.mjs` manages side-by-side immutable Mono releases under
 `~/.mono-agent-workflow/releases/<commit>/` with a single relative-path
@@ -3036,53 +3045,29 @@ releasing Mono orchestrator only the verified ready `pack-install.mjs`/`deploy.m
 plus post-pause selection re-check for 0.75.1 first transitions. Verified by
 `scripts/workbench-agent.test.mjs`.
 
-### Pre-outcome launch bans, holders (M2/M3) and direct launcher refusal (M1) (T6)
+### Non-blocking updates, integrity verification and crash recovery (MONO-1090)
 
-`scripts/workbench-holders.mjs`, `scripts/pack-install.mjs`, and `scripts/workbench-agent.mjs`
-keep every product's `dispatch.lock` and `launch.lock` (plus Mono `control.json` `halt`)
-standing from first lock until the atomic decision (`installed` or `rolled-back`) is written
-in `operation.json`. Right before the decision, `verifyBeforeDecision` checks files/records
-SHA-256 and every product lock by exact `lockId` first (lost/foreign lock rechecks holders,
-re-locks, and restarts), then checks holders last: existing workers/sessions, M3 in-flight
-review rounds (`consumed/<KEY>-aN/collection-running.json` and `collections/*.json`,
-skipping retired/closed attempts and requiring a live PID whose start time or recorded command matches,
-scoped by pinned `packRoot`), and M2 pack-directory
-`node`/`claude`/`codex` processes (by cwd, relative paths, symlinks, `-e`, and `--mcp-config`,
-with strict PID+start exemptions only for installer/child, temporary agent, product watcher
-`watch-workers.mjs`, and idle `collector.mjs` from `consumed/`, plus descendant/group model
-anti-hiding checks). Found holders are never killed: forward final-check holders record
-`«ждёт держателя»` (sanitized list without raw argv; agent does not roll back) and restart
-final verification after departure; rollback holders record `rollback-incomplete` keeping bans.
-After the atomic decision, `releaseBansInOrder` checks operation/publication/attempt/lock
-generation before every step and releases Mono `halt` first (never clobbering owner edits),
-then per-product `launch.lock` -> `dispatch.lock` (never touching foreign locks taken after
-release), then writes `readyAt` and `progress.outcome`. Post-decision crash/mismatch recovery
-in `finishPostDecisionFinalization` keeps standing bans, restores released bans first on
-mismatch (or records `pause-restore-failed` / `«паузу вернуть не удалось»`), and replaces dead
-operation locks atomically in place under `.reclaim`. Direct non-sandbox launchers
-(`agent-launch.mjs`, `orchestrator/qa.mjs`, `qa-gpt-launch.mjs`, `code-review.mjs --request`,
-`code-review-eval.mjs`; excluding sandboxed `ship-pr.mjs check`) enforce M1 `launchesClosed`.
-Verified by `scripts/workbench-holders.test.mjs`.
-
-### Unified readiness, Live Codex (П4) and Deploy operation states (T7)
-
-Forward and rollback follow the same readiness order in `scripts/pack-install.mjs`: place
-reconciliation (recording `returned` / `still-new` / `mixed` states on rollback), login check
-before fresh-session verification (reconciling mixed places first without login and stopping with
-`«нужен вход»` before any fresh call), mandatory fresh-session verification on every place
-including retained profiles, pointer switch last on rollback, final under-lock verification,
-atomic decision, ordered ban release, `readyAt`, and `progress.outcome`. Crash resume after the
-decision finishes finalization with zero replacement commands; `finally` and repeat runs never
-clear pause or product locks on an incomplete rollback. With П4 (`--codex-outside-workbench`),
-Codex stays outside Workbench updates/rollbacks, watchers launch from the verified Claude Mono
-tree (`watcherPackRoot`), `verifyWorkbenchRelease`/`checkReady` accept deferred Codex, Codex
-upgrades only after `collected === true` with zero live Codex processes (otherwise `«Codex отложен»`),
-and `checkCodexCompatibility` in `scripts/orchestrator/launch.mjs` enforces П5 incompatibility.
-`scripts/deploy.mjs` reads `operation.json` / archived operation records by `operationId` to return
-`waiting` (open pre-`readyAt`), `collecting` (open post-`readyAt`), closed `collected` -> existing
-release checks («выкатили и проверили»), closed `rolled-back` -> «откатили» (even when `packResult`
-reports `installed`), or `stopped` (closed `not-installed` / missing record). Verified by
-`scripts/workbench-deploy-readiness.test.mjs`.
+`scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/workbench.mjs`,
+`scripts/workbench-install.mjs`, `scripts/workbench-holders.mjs`, `scripts/workbench-operation.mjs`,
+`scripts/orchestrator/launch.mjs`, `scripts/qa-setup.mjs`, and `scripts/deploy.mjs` publish updates
+without stopping active work:
+- **No adoption ceremony or entry locks:** U3 `PreToolUse` hook injection, U4 adoption checks,
+  U5 open-chat waiting, U11 post-switch selection checks, history scans, `П5` Codex launch blocks,
+  and unfinished-journal Workbench entry locks are removed. Running sessions stay on their own
+  bound release; newer installs supersede leftover `landing/install/v<old>.progress.json` files
+  instead of refusing.
+- **Installer serialization only:** `pack-install.mjs` holds only `pack-install.lock`. It never
+  acquires global product `dispatch.lock`/`launch.lock`, never writes installer `halt` to
+  `control.json` (explicit owner `halt` remains enforced in `orchestrator/launch.mjs`), never
+  polls/blocks on process holders or direct launchers (`launchesClosed`), never stops/restarts
+  watchers en masse, never removes `mono-bench-*` directories, and never scans/locks QA task
+  directories on first install (`recordLegacyQaPublications` is a no-op).
+- **Atomic verification, rollback and auto-drain:** Release integrity (`verifyTree`, `--commit`,
+  place/pointer SHA-256 in `verifyBeforeDecision`), atomic pointer switch, crash-recovery
+  finalization (`finishPostDecisionFinalization`), and rollback remain intact. `scripts/deploy.mjs`
+  accepts ready/installed operations without waiting on open chats (`collecting`), and
+  `scripts/pack-update.mjs` keeps a newer update request queued (`waiting`, no bootout) when a live
+  operation is running and drains it automatically once the running operation finishes.
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
@@ -3131,7 +3116,7 @@ and plugin versions for each scope before any replacement, even on repeats
 of a tag. The restored pointer requires matching caches and roles. Otherwise
 the journal remains open for a full retry.
 
-#### Publications, U3 boundary, U4 adoption and U27 session classification
+#### Publications and U27 session classification
 
 For releases carrying `scripts/workbench-publication.mjs`, the installer writes
 a single `workbench/publication.json` per root (`work` or each labeled isolated
@@ -3139,26 +3124,10 @@ probe root under `~/.mono-agent-workflow/workbench-probes/<label>`) covering
 all verified profiles under one incrementing publication number. A pre-existing
 0.75.x installation without `publication.json` is recognized and verified as
 publication `0` by its `ready.json` and release checksums. Readiness (`ready: true`
-and `readyAt`) is recorded only after `installed`, lifted pause, closed install
-and profile verification; until then no U4 rules list exists and reads grant no
-adoption.
-
-Before pausing, the installer verifies `/usr/bin/jq`, checks the U27 test registry
-(failing before switch if corrupt while live probe roots exist), verifies that
-live orchestrator Claude processes report `version >= 2.1.295` in
-`sessions/<pid>.json`, installs the permanent out-of-pack boundary script under
-`<monoRoot>/hooks/workbench-boundary.mjs`, and upserts a non-background U3
-`PreToolUse` entry (`onFailure: "block"`, `timeout: 15`, inline `/bin/sh` using
-`/usr/bin/jq` on top-level `.session_id`) preserving all foreign `settings.json`
-entries. Listed transitioning orchestrators are refused everything except the
-ordered read-only U4 chain (rules list, each rule file whole within the single-Read
-size cap, and the publication's unique 128-bit-marked role record) until the
-installer verifies the transcript (in either `file.content` or line-numbered text,
-surviving auto-compaction) and writes the adoption record. Verified adoption
-replaces file-time checks in `workbench-install.mjs` (U10 version selection),
-`workbench.mjs` and `agent-launch.mjs`, while fresh chats (journal and
-registration strictly after `readyAt`), ordinary chats without orchestrator role
-(U8), CLI and Codex remain unaffected.
+and `readyAt`) is recorded after `installed` and profile verification; U3 hook
+injection, U4 adoption checks, U5 turn waiting, and U11 selection checks are
+removed (MONO-1090), so active sessions continue without interruption while
+new sessions pick up the active publication.
 
 Session membership (U27) is resolved fresh on every decision by Claude ID across
 the digest-checked test registry (`workbench/test-registry.json`), completion

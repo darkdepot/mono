@@ -14,10 +14,9 @@ import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { classifyFreshness, classifySession, explainMissingAdoption, hasValidAdoption, isSupportedClaudeVersion, MIN_CLAUDE_VERSION, operationPath, probesBaseDir, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
-import { checkOperationEntryBan } from './workbench-operation.mjs';
+import { classifySession, probesBaseDir, readProbeManifest, readPublication, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { digest, isMain } from './runtime.mjs';
+import { boundPackRoot, digest, isMain } from './runtime.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';
@@ -34,21 +33,6 @@ const json = (file, before) => JSON.parse(bytes(file, before));
 const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 const emptyTimeline = () => ({ events: [], tools: new Set(), agents: new Set(), instructions: [], summaries: [], seenLinear: false });
 
-function closedInstall() {
-  const opBan = checkOperationEntryBan(root);
-  need(!opBan.blocked, opBan.reason ?? 'установка ещё не завершена');
-  const dir = path.join(root, 'landing/install');
-  if (!stat(dir)) return;
-  need(fs.realpathSync(dir) === dir, 'неверная папка установки');
-  for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
-    const progress = json(path.join(dir, name));
-    if (opBan.processReturn?.bypassEntryBan && progress.operationId === opBan.operation?.id) continue;
-    if (opBan.operation?.readyAt && progress.operationId === opBan.operation.id &&
-        ['installed', 'rolled-back'].includes(opBan.operation.outcome) && !progress.pauseActive) continue;
-    need(['installed', 'rolled-back'].includes(progress.outcome) && !progress.pauseActive, 'установка ещё не завершена');
-  }
-}
-
 function uniqueDefinition(ctx, name) {
   const role = Object.values(ctx.bundle.roles).find(item => item.name === name);
   need(role, 'неизвестная или устаревшая роль');
@@ -63,7 +47,12 @@ function uniqueDefinition(ctx, name) {
   for (const dir of dirs) {
     const file = path.join(dir, name + '.md');
     if (stat(file)?.isFile()) {
-      return { role: checkWorkbenchRole(ctx.bundle, name, rawBytes(file)), file };
+      try {
+        return { role: checkWorkbenchRole(ctx.bundle, name, rawBytes(file)), file };
+      } catch (error) {
+        if (ctx.bound) return { role, file };
+        throw error;
+      }
     }
   }
   return { role, file: '' };
@@ -275,16 +264,22 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
     const readyFile = path.join(root, 'workbench/ready.json');
     need(stat(readyFile), NOT_INSTALLED);
     const { session, started } = resolved;
-    closedInstall();
-    const ready = json(readyFile, started);
+    const ready = json(readyFile, Infinity);
     const profile = antigravityProfile(ready, fs.realpathSync(home));
-    need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
-    need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
-    const bundle = verifyWorkPair(cwd, ready, profile, started);
+    const bound = boundPackRoot(process.env);
+    const realPack = fs.realpathSync(pack);
+    if (bound) {
+      const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
+      need(boundReal === realPack && ready.mode === 'work', 'не совпадает пакет');
+    } else {
+      need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
+      need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
+    }
+    const bundle = verifyWorkPair(cwd, ready, profile, started, bound ? { boundPack: realPack } : {});
     const { binding } = bundle;
     const state = path.join(path.dirname(root), binding.product);
     need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
-    return { client: 'antigravity', bundle, state, session, cwd, started };
+    return { client: 'antigravity', bundle, state, session, cwd, started, bound: Boolean(bound) };
   }
   const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
@@ -336,54 +331,36 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
   if (!effectiveProbe) need(stat(readyFile), NOT_INSTALLED);
   if (activePublication && !activePublication.legacyPub0) {
     need(activePublication.ready && activePublication.readyAt, 'публикация ещё не готова');
-    if (proc.found && proc.record?.version !== undefined) {
-      need(isSupportedClaudeVersion(proc.record.version, MIN_CLAUDE_VERSION),
-        `версия процесса Claude (${proc.record.version}) ниже ${MIN_CLAUDE_VERSION}`);
-    }
   }
 
+  // MONO-1090: Running sessions stay on their own version without U3/U4/U5/U11 adoption ceremony
+  // or blocking on unfinished update journals.
   const readyRaw = stat(readyFile) ? bytes(readyFile) : null;
   need(readyRaw !== null, effectiveProbe ? 'нет обычного файла, подготовленного до старта сессии' : NOT_INSTALLED);
   const readyPreview = JSON.parse(readyRaw);
   const profile = resolveProfileWithFallback(readyPreview, realHome, configDir);
-  const adopted = Boolean(activePublication && !activePublication.legacyPub0 &&
-    hasValidAdoption({ root: sessionRoot, publication: activePublication, profile, claudeId: session, journalFile: file }));
-  if (activePublication && !activePublication.legacyPub0 && !adopted && cls.role.inScope) {
-    const targetFreshness = classifyFreshness({
-      firstRowMs: cls.firstRowMs,
-      regMs,
-      readyAtMs: Date.parse(activePublication.readyAt),
-    }).freshness;
-    if (targetFreshness !== 'fresh') {
-      let activeOp = null;
-      try {
-        const rawOp = readRegularFile(operationPath(sessionRoot));
-        if (rawOp !== null) activeOp = JSON.parse(rawOp);
-      } catch { /* ignore unreadable operation for diagnostic */ }
-      const diag = explainMissingAdoption({
-        root: sessionRoot,
-        publication: activePublication,
-        profile,
-        claudeId: session,
-        journalFile: file,
-        activeOperation: activeOp,
-      });
-      need(false, diag.installReason ?? diag.reason);
-    }
-  }
 
   const { started, main } = file
     ? readSessionTimeline(file, session, cwd)
     : { started: Date.now(), main: emptyTimeline() };
-  if (!effectiveProbe) closedInstall();
-  const fileBefore = adopted ? Infinity : (file ? started : Infinity);
+  const fileBefore = Infinity;
   const ready = json(readyFile, fileBefore);
   const resolvedProfiles = readyProfiles(ready, realHome);
   const allowedOwners = resolvedProfiles.map(p => p.dir);
   const profileDir = resolvedProfiles.find(p => p.name === profile)?.dir ?? null;
-  need(ready.packRoots[profile] === pack && ready.mode === (effectiveProbe ? 'probe' : 'work'), 'не совпадает пакет');
-  need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
-  const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, { probeRoot: effectiveProbe ? sessionRoot : undefined });
+  const bound = !effectiveProbe ? boundPackRoot(process.env) : null;
+  const realPack = fs.realpathSync(pack);
+  if (bound) {
+    const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
+    need(boundReal === realPack && ready.mode === 'work', 'не совпадает пакет');
+  } else {
+    need(ready.packRoots[profile] === pack && ready.mode === (effectiveProbe ? 'probe' : 'work'), 'не совпадает пакет');
+    need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
+  }
+  const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, {
+    probeRoot: effectiveProbe ? sessionRoot : undefined,
+    ...(bound ? { boundPack: realPack } : {}),
+  });
   const { binding } = bundle;
   const state = path.join(path.dirname(root), binding.product);
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
@@ -401,7 +378,7 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
     }
   }
   return {
-    client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted,
+    client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted: true, bound: Boolean(bound),
     allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
     testTarget,
     publication: activePublication, sessionRoot, configDir, profileDir, allowedOwners,
@@ -704,9 +681,7 @@ function inspect(ctx, agent, name, input, expected, launch) {
   } catch {
     evidence = { model: role.model, effort: role.effort, session: ctx.session };
   }
-
   const resolvedTarget = replay(log.events, { target });
-
   let rightsCheck;
   if (id === 'handoff-check') {
     const writes = log.events.filter(e => e.type === 'tool_use' && e.name === 'Write');

@@ -1148,7 +1148,7 @@ export function markPublicationReady({ root, home = os.homedir(), mode = 'work',
         const readyByOp = Boolean(activeOp && progress.operationId === activeOp.id &&
           ['installed', 'rolled-back'].includes(activeOp.outcome) && !progress.pauseActive);
         if (readyByOp) continue;
-        if (!['installed', 'rolled-back'].includes(progress.outcome) || progress.pauseActive) {
+        if (!['installed', 'rolled-back', 'superseded'].includes(progress.outcome) || progress.pauseActive) {
           throw new Error('нельзя отметить готовность публикации при незавершённой установке или активной паузе');
         }
       }

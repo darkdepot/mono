@@ -1,5 +1,6 @@
 import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
+import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -12,6 +13,7 @@ import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbenc
 import {
   buildUpdateEnv,
   buildUpdatePlist,
+  drainPendingBackgroundUpdates,
   enqueueBackgroundUpdate,
   formatUpdateSummary,
   inspectCodexLocalState,
@@ -26,6 +28,8 @@ import {
   updateRequestPath,
   updateStatusPath,
 } from './pack-update.mjs';
+import { installPack } from './pack-install.mjs';
+import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { agentLeftoversPath } from './workbench-agent.mjs';
 import { checkOperationEntryBan, createOperation, readOperation, updateOperation } from './workbench-operation.mjs';
 import { readPublication } from './workbench-publication.mjs';
@@ -62,7 +66,7 @@ function makeWorkspace(t, prefix = 'mono-pack-update-') {
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { env: fixtureGitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q', '-b', 'main'); git('config', 'user.email', 'test@example.com'); git('config', 'user.name', 'Test');
   git('remote', 'add', 'origin', 'https://github.com/darkdepot/mono.git');
-  for (const d of ['templates', 'agents']) fs.cpSync(path.join(REPO_ROOT, d), path.join(repo, d), { recursive: true });
+  for (const d of ['templates', 'agents']) cloneTree(path.join(REPO_ROOT, d), path.join(repo, d));
   fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
     recursive: true, verbatimSymlinks: true,
     filter: s => !s.split(path.sep).some(p => ['fixtures', 'test-fixtures'].includes(p)) && !s.endsWith('.test.mjs'),
@@ -86,14 +90,19 @@ function makeWorkspace(t, prefix = 'mono-pack-update-') {
 
   // Seed Codex cache at v1.1.0 so deferral checks verify the old cache stays intact.
   const codexCache11 = path.join(codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
-  fs.cpSync(v11.dir, codexCache11, { recursive: true });
+  fs.mkdirSync(path.dirname(codexCache11), { recursive: true });
+  cloneTree(v11.dir, codexCache11);
   atomicJson(path.join(codexCache11, '.codex-marketplace-install.json'), { revision: v11.sha });
   fs.writeFileSync(path.join(codex, 'config.toml'), '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n');
 
+  const cloneTreeUrl = new URL('./test-fixtures/clone-tree.mjs', import.meta.url).href;
   const cliLog = path.join(tmp, 'cli-calls.jsonl');
   const writeBin = (name, body) => fs.writeFileSync(path.join(binDir, name), body, { mode: 0o755 });
   writeBin('claude', `#!${process.execPath}
-const fs=require('fs'),path=require('path'),a=process.argv.slice(2),cfg=process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude');
+import fs from 'node:fs';
+import path from 'node:path';
+import { cloneTree } from ${JSON.stringify(cloneTreeUrl)};
+const a=process.argv.slice(2),cfg=process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude');
 fs.appendFileSync(${JSON.stringify(cliLog)},JSON.stringify({tool:'claude',args:a})+'\\n');
 const r=f=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f,'utf8')):{};
 if(a.includes('auth'))process.exit((console.log('{"loggedIn":true}'),0));
@@ -103,7 +112,7 @@ if(a[0]==='plugin'&&(a[1]==='install'||a[1]==='update')){
   const ver=(r(path.join(cfg,'settings.json'))?.extraKnownMarketplaces?.['mono-marketplace']?.source?.ref||'v1.1.0').replace(/^v/,'');
   const dst=path.join(cfg,'plugins/cache/mono-marketplace/mono',ver);
   fs.rmSync(dst,{recursive:true,force:true});fs.mkdirSync(path.dirname(dst),{recursive:true});
-  fs.cpSync(path.join(${JSON.stringify(releasesDir)},ver),dst,{recursive:true});
+  cloneTree(path.join(${JSON.stringify(releasesDir)},ver),dst);
   const reg=r(path.join(cfg,'plugins/installed_plugins.json'));reg.plugins=reg.plugins||{};
   reg.plugins['mono@mono-marketplace']=[{version:ver,gitCommitSha:${JSON.stringify(shaMap)}[ver],installPath:dst,scope:'user'}];
   fs.writeFileSync(path.join(cfg,'plugins/installed_plugins.json'),JSON.stringify(reg,null,2));process.exit(0);
@@ -233,12 +242,12 @@ test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly 
   });
   assert.equal(crashed.status, 137, crashed.stderr);
 
-  // Confirm post-crash broken state: halt:true, entry locked, op open without readyAt!
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true);
+  // Confirm post-crash state: op open without readyAt, while MONO-1090 leaves control.json unhalted and Workbench entry unlocked!
+  assert.notEqual(readJson(path.join(f.root, 'control.json')).halt, true);
   assert.equal(readOperation(f.root)?.readyAt, null);
-  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(201) }).blocked, true);
+  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(201) }).blocked, false);
 
-  // 4. Recovery restart of the same update request finishes finalization: working v1.2.0, halt cleared, entry unlocked!
+  // 4. Recovery restart of the same update request finishes finalization: working v1.2.0, control untouched, entry open!
   const recovered = await runBackgroundUpdate({ root: f.root, requestId: r12.requestId, home: f.home, env: f.env }, {
     ...commonOverrides, readClock: () => makeClock(202),
   });
@@ -265,7 +274,10 @@ test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT def
   fs.mkdirSync(sessDir, { recursive: true });
   const sid = '11111111-2222-4333-8444-555555555555';
   fs.writeFileSync(path.join(sessDir, `${sid}.jsonl`), JSON.stringify({ type: 'assistant', sessionId: sid, message: { stop_reason: 'end_turn' } }) + '\n');
-  const chatGptProcs = () => [{ pid: 44444, ppid: 1, group: 44444, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' }];
+  const chatGptProcs = () => [
+    { pid: 44444, ppid: 1, group: 44444, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' },
+    { pid: 44445, ppid: 1, group: 44445, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/test/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
+  ];
 
   const enq12 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: mockLaunchctl });
   f.clearCliCalls();
@@ -277,24 +289,40 @@ test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT def
   assert.equal(run12.code, 0, JSON.stringify(run12));
   assert.equal(run12.state, 'active', 'must finish active without waiting on acks');
   assert.equal(readOperation(f.root), null, 'operation must be closed so next update never hits EOPOPEN');
-  assert.equal(run12.status.codexDeferred, true);
-  assert.equal(run12.status.codexActualVersion, '1.1.0');
+  // MONO-1090: With side-by-side release store, Codex installs immediately via current.json + mono-entry
+  // even while ChatGPT and Linear codex app-server are running, with 0 codex CLI calls and intact legacy cache!
+  assert.equal(run12.status.codexDeferred, false);
+  assert.equal(run12.status.codexStatus, 'updated');
+  assert.equal(run12.status.codexActualVersion, '1.2.0');
   assert.equal(run12.status.codexCacheIntact, true);
-  assert.match(run12.summary, /Mono обновлён до 1\.2\.0.*Codex отложен.*1\.1\.0/);
-  assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex'), [], 'zero codex CLI calls while ChatGPT runs');
-  assert.equal(inspectCodexLocalState(f.codex).activeVersion, '1.1.0');
+  assert.equal(run12.summary, 'Mono обновлён до 1.2.0');
+  assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true, 'stable mono-entry installed');
+  assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex'), [], 'zero codex CLI calls while ChatGPT/codex app-server run');
+  assert.equal(inspectCodexLocalState(f.codex).activeVersion, '1.1.0', 'legacy plugin cache stays untouched for running sessions');
   assert.equal(fs.existsSync(updatePlistPath(f.root, enq12.requestId)), false);
   assert.ok(launchCalls.some(a => a[0] === 'bootout' && a[1] === `gui/501/${enq12.label}`));
 
-  // Next update (v1.3.0) proceeds immediately without EOPOPEN!
-  const enq13 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v13.tag, commit: f.v13.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  // Legacy fallback (only when release store is unavailable): still defers cleanly while ChatGPT runs.
+  const enqLegacy = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v13.tag, commit: f.v13.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const runLegacy = await runBackgroundUpdate({ root: f.root, requestId: enqLegacy.requestId, home: f.home, env: f.env }, {
+    readClock: () => makeClock(140),
+    installInputExtra: { jqBin: f.jqBin, disableReleaseStore: true },
+    installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  });
+  assert.equal(runLegacy.code, 0, JSON.stringify(runLegacy));
+  assert.equal(runLegacy.status.codexDeferred, true);
+  assert.match(runLegacy.summary, /Mono обновлён до 1\.3\.0.*Codex отложен.*1\.1\.0/);
+
+  // Next update (v1.3.0 with release store) proceeds immediately without EOPOPEN!
+  const enq13 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
   const run13 = await runBackgroundUpdate({ root: f.root, requestId: enq13.requestId, home: f.home, env: f.env }, {
     readClock: () => makeClock(150), installInputExtra: { jqBin: f.jqBin },
     installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
   });
   assert.equal(run13.code, 0, JSON.stringify(run13));
   assert.equal(run13.state, 'active');
-  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.3.0');
+  assert.equal(run13.status.codexDeferred, false);
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.2.0');
 
   // A second request MUST NEVER close another request's still-running operation between readyAt and progress.outcome!
   const liveOp = createOperation(f.root, {
@@ -372,4 +400,293 @@ test('MONO-1088: --commit validated for --source and --repo, monotonic sequence,
   assert.throws(() => normalizeUpdateRequest({ tag: 'v1.0.0', commit: 'short', root: f.root }, { home: f.home }), /SHA/);
   assert.equal(formatUpdateSummary({ state: 'active', version: '0.76.0', codexDeferred: false }), 'Mono обновлён до 0.76.0');
   assert.ok(updateLabelFor(f.root, 'upd-1').startsWith('com.darkdepot.mono.update.'));
+});
+
+test('MONO-1090: newer request B arriving while live operation A runs stays queued (no bootout) and installs automatically once A finishes', async t => {
+  const f = makeWorkspace(t, 'mono-1090-drain-');
+  const launchCalls = [];
+  const mockLaunchctl = args => { launchCalls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; };
+
+  // Part 1: Request B (v1.2.0) arrives while live operation A (v1.1.0) is in progress.
+  // B gets state='waiting' without being booted out, and once A finishes, B is installed automatically!
+  const reqA = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: mockLaunchctl });
+  let releaseA;
+  let aStarted;
+  const aStartedPromise = new Promise(resolve => { aStarted = resolve; });
+  const aGate = new Promise(resolve => { releaseA = resolve; });
+  const installedTags = [];
+
+  const runAPromise = runBackgroundUpdate({ root: f.root, requestId: reqA.requestId, home: f.home, env: f.env }, {
+    uid: 501,
+    launchctl: mockLaunchctl,
+    readClock: () => makeClock(100),
+    installPack: async input => {
+      installedTags.push(input.tag);
+      if (input.tag === f.v11.tag) {
+        // Simulate live active operation belonging to A (own PID is alive!).
+        createOperation(f.root, {
+          tag: f.v11.tag, version: '1.1.0', sha: f.v11.sha, mode: 'work',
+          productsRoot: path.dirname(f.root), profiles: ['.claude'], bootUuid: BOOT_A,
+          installer: { pid: process.pid, procStart: 'T1', processGroup: process.pid },
+          currentBootUuid: BOOT_A, home: f.home,
+        });
+        aStarted();
+        await aGate;
+        // Close A's operation cleanly before returning installed.
+        const op = readOperation(f.root);
+        if (op) {
+          fs.unlinkSync(path.join(f.root, 'workbench/operation.json'));
+        }
+        return { code: 0, outcome: 'installed', sha: f.v11.sha, places: [{ kind: 'claude', place: f.claude, expected: '1.1.0', actual: '1.1.0', verified: true, folders: [] }] };
+      }
+      return { code: 0, outcome: 'installed', sha: input.commit ?? f.v12.sha, places: [{ kind: 'claude', place: f.claude, expected: input.tag.slice(1), actual: input.tag.slice(1), verified: true, folders: [] }] };
+    },
+  });
+
+  await aStartedPromise;
+  // Enqueue B while A is live and run B's publisher concurrently: B must NOT close A and must NOT bootout itself!
+  const reqB = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: mockLaunchctl });
+  launchCalls.length = 0;
+  const runBWhileA = await runBackgroundUpdate({ root: f.root, requestId: reqB.requestId, home: f.home, env: f.env }, {
+    uid: 501,
+    launchctl: mockLaunchctl,
+    readClock: () => makeClock(101),
+    installPack: async () => { throw new Error('B must wait for live A, not run concurrently'); },
+  });
+  assert.equal(runBWhileA.state, 'waiting');
+  assert.equal(launchCalls.some(c => c[0] === 'bootout' && String(c[1]).endsWith(reqB.label)), false, 'waiting request B must NEVER be booted out');
+  assert.ok(readOperation(f.root), 'B must NOT close live operation A');
+
+  // Now release A: A finishes v1.1.0 and AUTOMATICALLY drains & installs B (v1.2.0) with zero owner action!
+  releaseA();
+  const resA = await runAPromise;
+  assert.equal(resA.code, 0, JSON.stringify(resA));
+  assert.deepEqual(installedTags, [f.v11.tag, f.v12.tag], 'A finishes and automatically installs queued waiting request B');
+  assert.equal(readBackgroundUpdateStatus(f.root, reqA.requestId).state, 'active');
+  assert.equal(readBackgroundUpdateStatus(f.root, reqB.requestId).state, 'active');
+  assert.equal(readJson(updateActivePath(f.root)).requestId, reqB.requestId);
+  assert.equal(readJson(updateActivePath(f.root)).version, '1.2.0');
+
+  // Part 2: When both B2 (v1.2.0) and newer C (v1.3.0) queue up during a live operation (v1.1.0),
+  // B2 is superseded and C is installed automatically when the live operation finishes.
+  const f2 = makeWorkspace(t, 'mono-1090-drain2-');
+  const reqD = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v11.tag, commit: f2.v11.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  const drainedTags = [];
+  let releaseD, dStarted;
+  const dStartedPromise = new Promise(resolve => { dStarted = resolve; });
+  const dGate = new Promise(resolve => { releaseD = resolve; });
+  const runDPromise = runBackgroundUpdate({ root: f2.root, requestId: reqD.requestId, home: f2.home, env: f2.env }, {
+    readClock: () => makeClock(200),
+    installPack: async input => {
+      drainedTags.push(input.tag);
+      if (drainedTags.length === 1) {
+        dStarted();
+        await dGate;
+      }
+      return { code: 0, outcome: 'installed', sha: input.commit ?? f2.v13.sha, places: [{ kind: 'claude', place: f2.claude, expected: input.tag.slice(1), actual: input.tag.slice(1), verified: true, folders: [] }] };
+    },
+  });
+  await dStartedPromise;
+  const reqMid = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v12.tag, commit: f2.v12.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  const reqNewest = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v13.tag, commit: f2.v13.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  assert.notEqual(reqMid.requestId, reqD.requestId);
+  assert.notEqual(reqNewest.requestId, reqMid.requestId);
+  releaseD();
+  await runDPromise;
+  assert.deepEqual(drainedTags, [f2.v11.tag, f2.v13.tag]);
+  assert.equal(readBackgroundUpdateStatus(f2.root, reqMid.requestId).state, 'superseded');
+  assert.equal(readBackgroundUpdateStatus(f2.root, reqNewest.requestId).state, 'active');
+  assert.equal(readJson(updateActivePath(f2.root)).requestId, reqNewest.requestId);
+  assert.equal(readJson(updateActivePath(f2.root)).version, '1.3.0');
+});
+
+test('MONO-1090 Astra #4: direct installPack drains detached waiting request B, and resubmitting a waiting request runs it', async t => {
+  // Part A: Request B (--detached) arrives during a DIRECT installPack of v1.1.0, hits state='waiting' and exits;
+  // when direct installPack A finishes, it automatically drains the queue and installs B (v1.2.0)!
+  const f = makeWorkspace(t, 'mono-1090-direct-drain-');
+  const chatGptProcs = () => [{ pid: 44444, ppid: 1, group: 44444, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' }];
+  let reqB = null;
+  let bWaitRes = null;
+
+  const directRes = await installPack({
+    root: f.root, productsRoot: path.dirname(f.root), repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true,
+    jqBin: f.jqBin, readClock: () => makeClock(100),
+    onAfterSwitch: async () => {
+      // While direct install A holds a live open operation, enqueue B with --detached and run B's publisher:
+      // B sees A's live operation, enters `waiting`, and exits without bootout.
+      reqB = enqueueBackgroundUpdate({
+        root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha,
+        home: f.home, env: f.env, detached: true,
+      }, { launchMode: 'none' });
+      bWaitRes = await runBackgroundUpdate({ root: f.root, requestId: reqB.requestId, home: f.home, env: f.env }, {
+        readClock: () => makeClock(101),
+        installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+      });
+    },
+    _drainOverrides: {
+      readClock: () => makeClock(102),
+      installInputExtra: { jqBin: f.jqBin },
+      installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+    },
+  }, { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false });
+
+  assert.equal(directRes.code, 0, JSON.stringify(directRes));
+  assert.equal(directRes.outcome, 'installed');
+  assert.ok(reqB, 'B was enqueued during direct install A');
+  assert.equal(bWaitRes.state, 'waiting', 'B entered waiting while direct install A held live operation');
+  assert.ok(Array.isArray(directRes.drainedUpdates) && directRes.drainedUpdates.some(d => d.requestId === reqB.requestId && d.state === 'active'),
+    'direct install A must automatically drain waiting request B: ' + JSON.stringify(directRes.drainedUpdates));
+  assert.equal(readBackgroundUpdateStatus(f.root, reqB.requestId).state, 'active');
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.2.0');
+  assert.equal(readCurrentRelease(defaultReleasesRoot(f.home)).version, '1.2.0');
+
+  // Part B: Resubmitting a `waiting` request whose detached publisher already exited MUST transition it to `queued` and launch it!
+  const f2 = makeWorkspace(t, 'mono-1090-resubmit-wait-');
+  const liveOp = createOperation(f2.root, {
+    tag: f2.v11.tag, version: '1.1.0', sha: f2.v11.sha, bootUuid: BOOT_A, home: f2.home,
+    installer: { pid: process.pid, procStart: null, processGroup: process.pid },
+  }).operation;
+  const firstB = enqueueBackgroundUpdate({
+    root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v12.tag, commit: f2.v12.sha,
+    home: f2.home, env: f2.env, detached: true,
+  }, { launchMode: 'none' });
+  const waitB = await runBackgroundUpdate({ root: f2.root, requestId: firstB.requestId, home: f2.home, env: f2.env }, {
+    bootUuid: BOOT_A, isPidAlive: () => true,
+  });
+  assert.equal(waitB.state, 'waiting');
+  // Simulate the detached publisher exiting (dead PID in status.json) and operation A closing.
+  const stPath = updateStatusPath(f2.root, firstB.requestId);
+  atomicJson(stPath, { ...readJson(stPath), publisher: { pid: 999998, procStart: 'DEAD', processGroup: 999998, bootUuid: BOOT_A } });
+  fs.unlinkSync(path.join(f2.root, 'workbench/operation.json'));
+  assert.ok(liveOp.id);
+
+  let relaunched = false;
+  const resub = enqueueBackgroundUpdate({
+    root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v12.tag, commit: f2.v12.sha,
+    home: f2.home, env: f2.env, detached: true,
+  }, {
+    launchMode: 'none',
+    bootUuid: BOOT_A,
+    isLockTreeDead: () => true,
+  });
+  assert.equal(resub.requestId, firstB.requestId);
+  assert.equal(resub.started, true, 'resubmitting a waiting request with dead detached publisher MUST start it');
+  assert.equal(resub.continued, true);
+  assert.equal(readJson(stPath).state, 'queued');
+  const ranResub = await runBackgroundUpdate({ root: f2.root, requestId: resub.requestId, home: f2.home, env: f2.env }, {
+    installPack: async () => { relaunched = true; return { code: 0, outcome: 'installed', sha: f2.v12.sha, places: [] }; },
+  });
+  assert.equal(relaunched, true);
+  assert.equal(ranResub.state, 'active');
+});
+
+test('MONO-1090 Astra #5: concurrent enqueueBackgroundUpdate allocates unique monotonic sequences under pointer lock and never supersedes newer B', async t => {
+  const f = makeWorkspace(t, 'mono-1090-seq-lock-');
+  const workerCode = tag => `
+    import { enqueueBackgroundUpdate } from ${JSON.stringify(PACK_UPDATE_SCRIPT)};
+    const res = enqueueBackgroundUpdate(
+      { root: ${JSON.stringify(f.root)}, repo: ${JSON.stringify(f.repo)}, config: ${JSON.stringify(f.config)}, tag: ${JSON.stringify(tag)}, home: ${JSON.stringify(f.home)}, env: process.env },
+      { launchMode: 'none', onBeforeIndexWrite: () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40); } }
+    );
+    console.log(JSON.stringify(res));
+  `;
+  const runChild = tag => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', workerCode(tag)], {
+      env: f.env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', c => { stdout += c; });
+    child.stderr.on('data', c => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code !== 0) reject(new Error(`child exit ${code}: ${stderr}`));
+      else resolve(JSON.parse(stdout.trim()));
+    });
+  });
+
+  // Launch 3 concurrent enqueues simultaneously (with artificial 40 ms hold inside the locked critical section):
+  // pointer lock MUST serialize them so all 3 receive strictly distinct sequences [1, 2, 3]!
+  const results = await Promise.all([runChild(f.v11.tag), runChild(f.v12.tag), runChild(f.v13.tag)]);
+  const seqs = results.map(r => r.sequence).sort((a, b) => a - b);
+  assert.deepEqual(seqs, [1, 2, 3], 'concurrent enqueues must allocate strictly unique monotonic sequences: ' + JSON.stringify(results));
+
+  // Running the oldest (seq=1) finishes and drains the newest (seq=3) rather than falsely marking seq=3 superseded!
+  const first = results.find(r => r.sequence === 1);
+  const newest = results.find(r => r.sequence === 3);
+  const installed = [];
+  const resFirst = await runBackgroundUpdate({ root: f.root, requestId: first.requestId, home: f.home, env: f.env }, {
+    installPack: async input => {
+      installed.push(input.tag);
+      return { code: 0, outcome: 'installed', sha: input.commit ?? f.v13.sha, places: [] };
+    },
+  });
+  assert.equal(resFirst.code, 0);
+  assert.deepEqual(installed, [first.tag, newest.tag]);
+  assert.equal(readBackgroundUpdateStatus(f.root, newest.requestId).state, 'active', 'newer concurrent request must NEVER be marked superseded');
+  assert.equal(readJson(updateActivePath(f.root)).requestId, newest.requestId);
+});
+
+test('MONO-1090 Astra #6: EOPOPEN race during installPack puts B into waiting (never failed) and drains cleanly when A finishes', async t => {
+  // Case 1: B passes initial readOperation check (no op yet), A opens its live op right before B calls installPack,
+  // B receives EOPOPEN -> B enters state='waiting' (NEVER 'failed', NEVER booted out), and A's drain installs B!
+  const f = makeWorkspace(t, 'mono-1090-eopopen-');
+  const launchCalls = [];
+  const mockLaunchctl = args => { launchCalls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; };
+
+  const reqA = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const reqB = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: mockLaunchctl });
+  launchCalls.length = 0;
+
+  let opA = null;
+  const resB = await runBackgroundUpdate({ root: f.root, requestId: reqB.requestId, home: f.home, env: f.env }, {
+    uid: 501,
+    launchctl: mockLaunchctl,
+    bootUuid: BOOT_A,
+    isPidAlive: () => true,
+    installPack: async () => {
+      // Deterministic TOCTOU injection: A opens operation AFTER B checked readOperation and BEFORE B's createOperation!
+      opA = createOperation(f.root, {
+        tag: f.v11.tag, version: '1.1.0', sha: f.v11.sha, bootUuid: BOOT_A, home: f.home,
+        installer: { pid: process.pid, procStart: null, processGroup: process.pid },
+      }).operation;
+      return { code: 1, outcome: 'stopped', errorCode: 'EOPOPEN', openOperationId: opA.id, reason: `уже открыта операция ${opA.id}` };
+    },
+  });
+  assert.equal(resB.code, 0, JSON.stringify(resB));
+  assert.equal(resB.state, 'waiting', 'EOPOPEN must transition B to waiting, NEVER failed');
+  assert.equal(resB.alreadyRunning, true);
+  assert.equal(readBackgroundUpdateStatus(f.root, reqB.requestId).state, 'waiting');
+  assert.equal(readJson(updateStatusPath(f.root, reqB.requestId)).finishedAt, null);
+  assert.equal(launchCalls.some(a => a[0] === 'bootout' && String(a[1]).endsWith(reqB.label)), false, 'B must NOT bootout on EOPOPEN waiting');
+
+  // Now A finishes and closes its operation -> drain installs waiting request B cleanly!
+  fs.unlinkSync(path.join(f.root, 'workbench/operation.json'));
+  const drained = await drainPendingBackgroundUpdates(f.root, {
+    home: f.home, env: f.env, finishedRequest: readJson(updateRequestPath(f.root, reqA.requestId)),
+    uid: 501, launchctl: mockLaunchctl,
+    installPack: async input => ({ code: 0, outcome: 'installed', sha: input.commit ?? f.v12.sha, places: [] }),
+  });
+  assert.equal(drained.length, 1);
+  assert.equal(drained[0].requestId, reqB.requestId);
+  assert.equal(drained[0].state, 'active');
+  assert.equal(readBackgroundUpdateStatus(f.root, reqB.requestId).state, 'active');
+
+  // Case 2 (Dekker immediate retry): B gets EOPOPEN, and by the time B writes `waiting` and re-reads operation.json,
+  // A has ALREADY closed its operation -> B retries immediately without stranding!
+  const f2 = makeWorkspace(t, 'mono-1090-eopopen-dekker-');
+  const reqC = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v12.tag, commit: f2.v12.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  let attempts = 0;
+  const resC = await runBackgroundUpdate({ root: f2.root, requestId: reqC.requestId, home: f2.home, env: f2.env }, {
+    installPack: async () => {
+      attempts++;
+      if (attempts === 1) {
+        return { code: 1, outcome: 'stopped', errorCode: 'EOPOPEN', openOperationId: 'op-just-closed', reason: 'уже открыта операция op-just-closed' };
+      }
+      return { code: 0, outcome: 'installed', sha: f2.v12.sha, places: [] };
+    },
+  });
+  assert.equal(attempts, 2, 'Dekker re-read must detect closed op and retry immediately');
+  assert.equal(resC.code, 0);
+  assert.equal(resC.state, 'active');
 });

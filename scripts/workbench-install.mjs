@@ -5,7 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir, withLock } from './runtime.mjs';
+import { atomicJson, boundPackRoot, canonical, durableDirectory, isMain, readJson, syncDir, withLock } from './runtime.mjs';
+import { RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, codexProof, codexRef, codexEntries, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
@@ -13,8 +14,8 @@ import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench
 import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { atomicJson as atomicPubJson, claudeReadyDigest, classifyFreshness, classifySession, defaultTransitionRules, explainMissingAdoption, hasValidAdoption, isSupportedClaudeVersion, locateSessionJournal, markPublicationReady, MIN_CLAUDE_VERSION, monoStateRoot, operationPath, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
-import { checkOperationEntryBan, publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
+import { atomicJson as atomicPubJson, claudeReadyDigest, classifySession, defaultTransitionRules, locateSessionJournal, markPublicationReady, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
+import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -58,27 +59,6 @@ function contents(file) {
   if (!info) return null;
   requireState(info.isFile() && info.nlink === 1 && fs.realpathSync(file) === file, 'не обычный файл ' + file);
   return fs.readFileSync(file, 'utf8');
-}
-
-function closedInstall(state, { allowProcessReturn = true } = {}) {
-  // U11 new entry gate: block entering orchestrator role from first lock until readyAt.
-  const opBan = checkOperationEntryBan(state, { allowProcessReturn });
-  requireState(!opBan.blocked, opBan.reason ?? 'установка ещё не завершена');
-  const dir = path.join(state, 'landing/install');
-  directory(dir);
-  for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
-    const progress = JSON.parse(contents(path.join(dir, name)));
-    // «Возврат процесса» (T5): dead operation without readyAt with verified places lifts entry ban read-only.
-    if (opBan.processReturn?.bypassEntryBan && progress.operationId === opBan.operation?.id) {
-      continue;
-    }
-    if (opBan.operation?.readyAt && progress.operationId === opBan.operation.id &&
-        ['installed', 'rolled-back'].includes(opBan.operation.outcome) && !progress.pauseActive) {
-      continue;
-    }
-    requireState(['installed', 'rolled-back'].includes(progress.outcome) && !progress.pauseActive,
-      'установка ещё не завершена');
-  }
 }
 
 function checkWorkbenchProfiles(ready, home, sha, places, selected, active) {
@@ -668,7 +648,6 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
   return await withLock(lockFile, () => {
     const before = contents(readyFile);
     if (before === null) return null;
-    closedInstall(root);
     const ready = JSON.parse(before);
     if (ready?.mode !== 'work' || ready.version !== expected.version) return null;
     requireState(ready.packRoots && typeof ready.packRoots === 'object' && !Array.isArray(ready.packRoots),
@@ -795,6 +774,7 @@ export function publishWorkbench(location, journal, persist, places, expected, p
     verify(true);
     requireState(contents(location.file) === nextBytes, 'не совпадает указатель');
     journal.active = ready;
+    persist();
     return ready;
   };
 }
@@ -1039,7 +1019,6 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   const { file, home, root, productRoot } = location;
   const before = contents(file);
   if (before === null) throw new Error(NOT_INSTALLED);
-  closedInstall(root, { allowProcessReturn: !release });
   const ready = JSON.parse(before);
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
     !(ready.revokedRights?.length) &&
@@ -1079,7 +1058,6 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     const released = progress.workbench.release;
     const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
     verifyAntigravityPack(home, ready, expectedSha, expected, sessionBefore);
-    closedInstall(root);
     requireState(contents(file) === before, 'сменился комплект');
     return { ready, selected, publication: pub };
   }
@@ -1092,12 +1070,19 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
     requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
       `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
-    if (release) {
+    if (codex.mode === 'side-by-side') {
+      const storeCheck = verifyReleaseDir(codex.folders[0], { expectedCommit: expectedSha, fullHash: Boolean(release) });
+      requireState(storeCheck.ok, `не подтверждён side-by-side выпуск Codex в ${codex.folders[0]}: ${storeCheck.reason}`);
+      if (codex.entryDir) {
+        requireState(Boolean(stat(path.join(codex.entryDir, 'SKILL.md'))?.isFile()), `отсутствует точка входа Codex в ${codex.entryDir}`);
+      }
+    } else if (release) {
       const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
       requireState(codex.place === active,
         `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
       // A remembered home can still contain the old cache after it switches source.
       for (const place of progress.places.filter(p => p.kind === 'codex')) {
+        if (place.mode === 'side-by-side') continue;
         let found = 'неизвестна';
         try {
           const entries = codexEntries(place, process.env, { marketplace: 'mono-marketplace' }).filter(row => row.pluginId === 'mono@mono-marketplace');
@@ -1120,6 +1105,13 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     if (codexOutside && codexDeferred && place.kind === 'codex') continue;
     if (!release && !dirs.includes(place.place)) continue;
     requireState(place.verified && place.actual === version && place.folders.length > 0, 'изменился состав установки');
+    if (place.kind === 'codex' && place.mode === 'side-by-side') {
+      for (const folder of place.folders) {
+        const storeCheck = verifyReleaseDir(folder, { expectedCommit: expectedSha, fullHash: Boolean(release) });
+        requireState(storeCheck.ok, `Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}. ${storeCheck.reason}`);
+      }
+      continue;
+    }
     for (const folder of place.folders) {
       try {
         directory(folder);
@@ -1154,9 +1146,24 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     requireState(out === verifiedPack, 'подтверждённый путь активной публикации не совпал');
     return { ready, bundles: null, publication: pub };
   } else bundles = checkBundles(location, ready, selected[0], cwd);
-  closedInstall(root, { allowProcessReturn: !release });
   requireState(contents(file) === before, 'сменился комплект');
   return { ready, bundles, publication: pub };
+}
+
+function readVerifiedBoundPack(explicitBound = null, env = process.env) {
+  const candidate = explicitBound ?? boundPackRoot(env);
+  if (!candidate) return null;
+  const info = stat(candidate);
+  requireState(Boolean(info?.isDirectory() && !info.isSymbolicLink()), 'неверный привязанный пакет ' + candidate);
+  const realDir = fs.realpathSync(candidate);
+  const verFile = path.join(realDir, 'VERSION');
+  const verRaw = contents(verFile);
+  requireState(Boolean(verRaw && verRaw.trim()), 'отсутствует VERSION в привязанном пакете ' + realDir);
+  if (stat(path.join(realDir, RELEASE_MANIFEST_FILE))) {
+    const check = verifyReleaseDir(realDir, { fullHash: false });
+    requireState(check.ok, 'повреждён привязанный пакет: ' + check.reason);
+  }
+  return { packRoot: realDir, version: verRaw.trim() };
 }
 
 // Called by the session reader on every work path, including completion.
@@ -1235,16 +1242,6 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
     const pub = readPublication(root, { home, mode: 'probe', allowLegacyPub0: false });
     requireState(Boolean(pub && pub.ready && pub.readySha256 === claudeReadyDigest(saved)), 'публикация корня проб ещё не готова или повреждена');
     const selected = sessionProfile(pointer, home, sessionDirectory(home));
-    if (claudeSid) {
-      const probeFreshness = classifyFreshness({
-        firstRowMs: sessionCls?.firstRowMs ?? NaN,
-        regMs: sessionRegMs,
-        readyAtMs: Date.parse(pub.readyAt),
-      }).freshness;
-      if (probeFreshness !== 'fresh' && !hasValidAdoption({ root, publication: pub, profile: selected, claudeId: claudeSid, journalFile: sessionJournalFile })) {
-        throw new Error('требуется принятие публикации ' + pub.number + ' корня проб');
-      }
-    }
     const targetPack = pointer.packRoots?.[selected];
     requireState(Boolean(targetPack) && targetPack === pub.packRoots?.[selected], 'не найден проверенный пакет профиля ' + selected);
     requireState(Boolean(stat(targetPack)?.isDirectory()), 'отсутствует папка пакета ' + targetPack);
@@ -1260,6 +1257,38 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   const saved = expected ? undefined : contents(file);
   if (saved === null) throw new Error(NOT_INSTALLED);
   const pointer = expected ?? JSON.parse(saved);
+  // MONO-1090 / side-by-side: respect MONO_BOUND_PACK_ROOT for continuing sessions even after
+  // ready.json moves to a newer version (never redirect a bound session to the newer pack root).
+  const bound = readVerifiedBoundPack(options.boundPack ?? null, process.env);
+  if (bound) {
+    requireState(pointer?.mode === 'work', 'не подтверждена рабочая установка');
+    const selectedProduct = selectProduct(pointer, cwd);
+    if (!expected && !profile) {
+      return bound.packRoot;
+    }
+    const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
+    requireState(bound.packRoot === currentPack, 'не совпадает привязанный пакет');
+    if (profile === ANTIGRAVITY_PROFILE) {
+      return {
+        product: selectedProduct.binding.product,
+        productRoot: selectedProduct.binding.productRoot,
+        binding: selectedProduct.binding,
+        mode: pointer.mode,
+        profile: ANTIGRAVITY_PROFILE,
+        version: bound.version,
+      };
+    }
+    const connectors = pointer.connectors?.[profile] ?? {};
+    return buildWorkbenchRoles({
+      productRoot: selectedProduct.binding.productRoot,
+      binding: selectedProduct.binding,
+      profile,
+      mode: pointer.mode,
+      hookRoot: path.join(root, 'hooks'),
+      connectors,
+      revokedRights: [],
+    });
+  }
   const { productRoot = null } = pointer;
   let selected = profile;
   if (!selected) {
@@ -1277,44 +1306,17 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
     { home, root, file, productRoot }, null, cwd, { antigravity: isAgy, before, allowVersionSelection }
   );
   requireState(!expected || canonical(ready) === canonical(expected), 'сменился комплект');
-  // When called from a different pack version (U10 version selection) by a known
-  // transitioning Claude session, require either fresh start or verified U4 adoption.
+  // MONO-1090: No U4 adoption refusal or MIN_CLAUDE_VERSION gate during version selection;
+  // isolated probe sessions still stay separated.
   if (allowVersionSelection && !isAgy && claudeSid && publication && !publication.legacyPub0) {
     const configDir = sessionDirectory(home);
     const proc = readSessionProcessRecord(configDir, claudeSid, { checkAlive: false });
-    if (proc.found && proc.record?.version !== undefined && !isSupportedClaudeVersion(proc.record.version, MIN_CLAUDE_VERSION)) {
-      throw new Error(`версия процесса Claude (${proc.record.version}) ниже ${MIN_CLAUDE_VERSION}`);
-    }
     const journalFile = locateSessionJournal(configDir, claudeSid, cwd);
     const regMs = proc.record?.procStart ? (typeof proc.record.procStart === 'number'
       ? (proc.record.procStart > 1e12 ? proc.record.procStart : proc.record.procStart * 1000)
       : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
     const cls = classifySession({ home, claudeId: claudeSid, profile: selected, journalFile, regMs, workPublication: publication });
     if (cls.membership === 'isolated') throw new Error(cls.isolatedReason);
-    // Always evaluate freshness against the resolved work publication's readyAt
-    // (never reuse probe readyAt for a U25 acceptance session moving to work release).
-    const targetFreshness = classifyFreshness({
-      firstRowMs: cls.firstRowMs,
-      regMs,
-      readyAtMs: Date.parse(publication.readyAt),
-    }).freshness;
-    if (cls.role.inScope && targetFreshness !== 'fresh' &&
-        !hasValidAdoption({ root, publication, profile: selected, claudeId: claudeSid, journalFile })) {
-      let activeOp = null;
-      try {
-        const rawOp = readRegularFile(operationPath(root));
-        if (rawOp !== null) activeOp = JSON.parse(rawOp);
-      } catch { /* ignore unreadable operation for diagnostic */ }
-      const diag = explainMissingAdoption({
-        root,
-        publication,
-        profile: selected,
-        claudeId: claudeSid,
-        journalFile,
-        activeOperation: activeOp,
-      });
-      throw new Error(diag.installReason ?? diag.reason);
-    }
   }
   if (isAgy && profile) {
     return { product: product.binding.product, productRoot: product.binding.productRoot,

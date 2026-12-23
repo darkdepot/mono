@@ -435,7 +435,7 @@ process.exit(12);`;
 
   // Rollback on v1.1.0 fresh-session failure preserves product-catalogs.json intact.
   atomicJson(path.join(tmp, 'fault.json'), { skill: true });
-  const rolledBack = await installPack({ ...baseOptions, tag: 'v1.1.0' }, host);
+  const rolledBack = await installPack({ ...baseOptions, tag: 'v1.1.0', skipFresh: false }, host);
   assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason);
   assert.deepEqual(readProductCatalogs([], { home }).catalogs, [
     path.join(customState, 'orchestrator'),

@@ -449,30 +449,25 @@ export function createOperation(root, {
           operation: resumedOp,
         };
       }
-      // Operation awaiting collection (readyAt written, not yet collected):
-      // on a Mac reboot (boot UUID changed), next Deploy closes prior collection and proceeds with its own tag.
+      // MONO-1090: Adoption collection is removed — any legacy open operation left in
+      // `collecting` (readyAt already written) is archived and closed immediately so the
+      // next update proceeds without EOPOPEN.
       if (existing.phase === 'collecting' && !existing.collected) {
-        if (currentBootUuid && existing.bootUuid && currentBootUuid !== existing.bootUuid) {
-          const closed = {
-            ...existing,
-            phase: 'closed',
-            open: false,
-            collected: true,
-            holdU3: false,
-            locksTaken: false,
-            reason: 'сбор закрыт по смене загрузки Mac',
-            updatedAt: new Date().toISOString(),
-          };
-          archiveClosedOperation(realRoot, closed);
-          fs.unlinkSync(operationPath(realRoot));
-          syncDir(path.dirname(operationPath(realRoot)));
-          continue;
-        }
-        const err = new Error(`открыта операция ${existing.id} (фаза ${existing.phase}${existing.outcome ? ', исход ' + existing.outcome : ''})`);
-        err.code = 'EOPOPEN';
-        err.operationId = existing.id;
-        err.operation = existing;
-        throw err;
+        const closed = {
+          ...existing,
+          phase: 'closed',
+          open: false,
+          collected: true,
+          holdU3: false,
+          locksTaken: false,
+          launchesClosed: false,
+          reason: existing.reason ?? 'сбор закрыт (принятие U4 удалено)',
+          updatedAt: new Date().toISOString(),
+        };
+        archiveClosedOperation(realRoot, closed);
+        fs.unlinkSync(operationPath(realRoot));
+        syncDir(path.dirname(operationPath(realRoot)));
+        continue;
       }
       if (dead && !existing.startedReplacement && !existing.rollbackIntent) {
         const closed = {
@@ -672,36 +667,10 @@ export function resolveCrashRecoveryAction({
 
 // U11 new entry gate: blocks entering orchestrator role from first lock until readyAt,
 // closing both windows where legacy closedInstall(.progress.json) stayed open.
-// Under «Возврат процесса» (T5), a proven-dead operation without readyAt whose active
-// places match the active publication by SHA-256 lifts the entry ban read-only.
-export function checkOperationEntryBan(stateRoot, options = {}) {
-  const file = operationPath(stateRoot);
-  if (!stat(file)) return { blocked: false, reason: null, operation: null };
-  let op;
-  try { op = readOperation(stateRoot); }
-  catch {
-    return { blocked: true, reason: 'установка ещё не завершена', operation: null };
-  }
-  if (!op) return { blocked: false, reason: null, operation: null };
-  if (op.open === true && op.locksTaken === true && !op.readyAt) {
-    if (options.allowProcessReturn === false) {
-      return { blocked: true, reason: 'установка ещё не завершена', operation: op };
-    }
-    const pr = evaluateProcessReturn(stateRoot, options);
-    if (pr.applies && pr.dead && !pr.hasReadyAt) {
-      if (pr.allowAction) {
-        return { blocked: false, reason: null, operation: op, processReturn: pr };
-      }
-      return {
-        blocked: true,
-        reason: 'установка ещё не завершена: ' + (pr.reason ?? 'место не сверено, нужен Deploy'),
-        operation: op,
-        processReturn: pr,
-      };
-    }
-    return { blocked: true, reason: 'установка ещё не завершена', operation: op };
-  }
-  return { blocked: false, reason: null, operation: op };
+// MONO-1090: Unfinished update journals and open operations never lock Workbench role entry;
+// running sessions stay on their bound release while updates publish side-by-side.
+export function checkOperationEntryBan() {
+  return { blocked: false, reason: null, operation: null };
 }
 
 // --- U5 Operation Boundary & Single Helper Acceptance ---
