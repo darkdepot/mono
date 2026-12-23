@@ -2206,10 +2206,10 @@ An own URL behind a login wall (for example Cloudflare Access) is recorded as
 unavailable with `blockedBy: "auth"`; then green script domain quick and recorded
 domain scenario on the proven version give «выкатили и проверили» with a note,
 without them the result stays unverified, and red domain stops without outcome.
-Only browser red twice on new/green on saved old permits rollback. Repair STAGED
+Rollback runs on browser red twice on new/green on saved old, or without a browser when the production domain quick check fails twice in a row (a single red check never rolls back; if the rolled-back domain stays red, stop honestly without bouncing between builds). Repair STAGED
 is checked at its own URL, explicitly promoted, then checked on production before
 archiving rollback. One red after return cancels return, no repeat, Stop until
-morning. No browser: Stop/open run/no outcome; do not mint bypass secrets.
+morning. Without a browser, `return` and unrolled-back closeout still keep an open Stop; do not mint bypass secrets.
 
 Five outcomes worst first: rolled back; deployment failed/production old; deployed
 unverified; merged awaiting release; deployed verified. No targets means no outcome;
