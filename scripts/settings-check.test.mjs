@@ -1076,4 +1076,18 @@ process.stdout.write(JSON.stringify({ installed: filtered }) + '\\n');
   assert.equal(rewriteOffer(timedOut)?.waiting, true);
   assert.ok(timedOut.warnings.some(line => /список плагинов Codex .* не ответил вовремя/.test(line)), timedOut.warnings.join('\n'));
   assert.deepEqual(readCalls(), ['plugin list --marketplace mono-marketplace --json']);
+
+  // 6. When mono@mono-dev is visible only via CLI (no config/cache trace), settingsCheck stays 1 call
+  // while settingsApply queries mono-dev, responds WAIT, and leaves the config file untouched.
+  fs.rmSync(log, { force: true });
+  const beforeBytes = f.bytes();
+  const cliOnlyEnv = { ...env, CODEX_DEV_PACK: f.oldPack };
+  const shown = await settingsCheck({ ...f.options, env: cliOnlyEnv, host });
+  assert.equal(rewriteOffer(shown)?.waiting, false);
+  assert.deepEqual(readCalls(), ['plugin list --marketplace mono-marketplace --json']);
+  await assert.rejects(
+    settingsApply({ ...f.options, env: cliOnlyEnv, host, consent: shown.consent, rewrite: true }),
+    error => error.code === 'WAIT' && /mono@mono-dev/.test(error.message),
+  );
+  assert.equal(f.bytes(), beforeBytes);
 });

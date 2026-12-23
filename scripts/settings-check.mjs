@@ -121,7 +121,7 @@ const sameSettingsInput = input =>
 // Collect host reader inventory once so multiple compatibility rules (fullSet, greptile, stage roles)
 // evaluate the same snapshot without repeating Codex/Antigravity/process probes.
 function collectReadersInventory({ repo, config, home = os.homedir(), env = process.env, root = null, host = {},
-  codexTimeoutMs = CODEX_LIST_TIMEOUT_MS, codexRetries = 1, codexSlowMs = 0 } = {}) {
+  codexTimeoutMs = CODEX_LIST_TIMEOUT_MS, codexRetries = 1, codexSlowMs = 0, checkAbsentDev = true } = {}) {
   const h = { processes: processTable, cwdOf, installed, profiles: claudeProfiles, copies: pluginCopies, attemptState, ...host };
   const earlyWaits = [], installItems = [], processWaits = [], warnings = [], unfinishedAttempts = [], sessions = [];
   const pushUnique = (list, text) => { if (!list.includes(text)) list.push(text); };
@@ -215,7 +215,7 @@ function collectReadersInventory({ repo, config, home = os.homedir(), env = proc
   let copies = [];
   try {
     copies = useDefaultCodex
-      ? pluginCopies(claudePlaces, codexPlaces, env, { codexCache, checkAbsentDev: false, timeoutMs: codexTimeoutMs, retries: codexRetries })
+      ? pluginCopies(claudePlaces, codexPlaces, env, { codexCache, checkAbsentDev, timeoutMs: codexTimeoutMs, retries: codexRetries })
       : h.copies(claudePlaces, codexPlaces, env);
   } catch (error) {
     if (isTimeoutError(error)) pushUnique(warnings, 'список копий плагина Codex не ответил вовремя; проверка продолжена без списка копий Codex');
@@ -608,6 +608,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     codexTimeoutMs: host?.codexTimeoutMs ?? CHECK_CODEX_LIST_TIMEOUT_MS,
     codexRetries: 0,
     codexSlowMs: host?.codexSlowMs ?? CHECK_CODEX_SLOW_MS,
+    checkAbsentDev: false,
   });
   let readers = null;
   const confirm = () => readers ??= evaluateReaders(getInventory());
