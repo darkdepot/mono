@@ -597,9 +597,12 @@ export async function retire(options, runtimeOptions = {}) {
     // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
     if (fs.existsSync(files.receipt)) {
       const receipt = readJson(files.receipt);
+      if (!retiredReason && receipt?.reason) retiredReason = receipt.reason;
       const alreadyDone = entry?.attempt !== attempt && Boolean(plan?.completedAt);
       didRetire = !alreadyDone;
-      shouldCancelLinear = !alreadyDone && options.mode === "cancel" && receipt?.mode === "cancel" && isCurrentUnfinishedAttempt;
+      // For the current attempt, re-running --mode cancel always triggers idempotent background issueCanceled,
+      // even when the local plan/receipt is already completed (so a prior transient Linear failure can be retried).
+      shouldCancelLinear = options.mode === "cancel" && receipt?.mode === "cancel" && isCurrentUnfinishedAttempt;
       return finalize(options, receipt, runtimeOptions);
     }
     if (plan && !plan.completedAt) {
@@ -638,7 +641,7 @@ export async function retire(options, runtimeOptions = {}) {
   if (didRetire && runtimeOptions.housekeep !== false) {
     try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
   }
-  if (didRetire && shouldCancelLinear) {
+  if (shouldCancelLinear) {
     try {
       if (runtimeOptions.issueCanceled) {
         await runtimeOptions.issueCanceled({

@@ -27,6 +27,8 @@ import { resolveConfigGithubRepo, readLateRemarksJournal, reposFromJournal } fro
 
 export const DEFAULT_RECONCILE_INTERVAL_SEC = 86_400; // 24 awake hours
 export const DEFAULT_RECONCILE_RETRY_SEC = 3_600; // 1 hour backoff after failed reconcile
+export const DEFAULT_RECONCILE_JITTER_MS = 120_000; // 0-120s random delay before reconcile pass
+export const STALE_JOURNAL_KEY_MS = 10 * 60 * 1000; // 10 minutes before dead-PID unposted key is stale
 export const STALE_IN_PROGRESS_HOURS = 24;
 export const PROJECT_UPDATE_QUIET_HOURS = 24;
 export const MERGED_PR_LOOKBACK_DAYS = 14;
@@ -43,6 +45,7 @@ const SELF_PATH = fileURLToPath(import.meta.url);
 const ISSUE_KEY_EXACT_RE = /^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]*$/i;
 const ISSUE_KEY_PARTS_RE = /^([A-Z][A-Z0-9]{0,9})-([1-9][0-9]*)$/i;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const OPEN_ISSUE_TYPES = new Set(["backlog", "unstarted", "started"]);
 const CLOSED_ISSUE_TYPES = new Set(["completed", "canceled", "duplicate"]);
 const CLOSED_PROJECT_TYPES = new Set(["completed", "canceled"]);
 const NON_COMPLETABLE_PROJECT_TYPES = new Set(["completed", "canceled", "backlog", "paused"]);
@@ -339,6 +342,9 @@ function claimPostedKey(key, metadata = {}, opts = {}) {
       const payload = JSON.stringify({
         key,
         pid: process.pid,
+        procStart: processStart(process.pid),
+        procStartEpoch: processStartEpoch(process.pid),
+        bootUuid: currentBootUuid(),
         claimedAt: new Date(opts.nowMs ?? Date.now()).toISOString(),
         ...metadata,
       });
@@ -356,6 +362,46 @@ function claimPostedKey(key, metadata = {}, opts = {}) {
 function releasePostedKey(claim) {
   if (!claim?.file) return;
   try { fs.unlinkSync(claim.file); } catch {}
+}
+
+// Acquires O_EXCL journal claim, reclaims stale keys (>10 min, dead PID, absent in Linear),
+// and always re-reads Linear right before the create mutation to narrow cross-machine windows.
+async function acquirePostedClaim(key, metadata, opts, checkRemoteExists) {
+  const nowMs = opts.nowMs ?? Date.now();
+  const staleMs = Number.isFinite(opts.staleJournalMs) && opts.staleJournalMs >= 0
+    ? opts.staleJournalMs
+    : STALE_JOURNAL_KEY_MS;
+  const checkLive = opts.isLiveWorker ?? isLiveWorkerEntry;
+
+  let claim = claimPostedKey(key, metadata, opts);
+  if (!claim.claimed && claim.file) {
+    const existing = readJsonSafe(claim.file);
+    let statMtime = 0;
+    try { statMtime = fs.statSync(claim.file).mtimeMs; } catch {}
+    const claimedMs = Date.parse(existing?.claimedAt ?? "") || statMtime || 0;
+    const isOld = claimedMs > 0 && (nowMs - claimedMs) > staleMs;
+    const pidDead = !existing || !checkLive(existing);
+    if (isOld && pidDead) {
+      const presentInLinear = await checkRemoteExists();
+      if (!presentInLinear) {
+        try { fs.unlinkSync(claim.file); } catch {}
+        claim = claimPostedKey(key, metadata, opts);
+      }
+    }
+  }
+  if (!claim.claimed) {
+    return { proceed: false, reason: "already-posted-journal", claim: null };
+  }
+  try {
+    const presentInLinear = await checkRemoteExists();
+    if (presentInLinear) {
+      return { proceed: false, reason: "already-posted", claim: null };
+    }
+  } catch (err) {
+    releasePostedKey(claim);
+    throw err;
+  }
+  return { proceed: true, reason: null, claim };
 }
 
 // ---- Product / repo / client resolution ---------------------------------------------------
@@ -574,7 +620,29 @@ function projectStatusType(project) {
   return String(project?.status?.type ?? project?.state ?? "").toLowerCase();
 }
 
+// Single shared completion guard used identically by issueMerged and reconcile:
+// never auto-completes Backlog, Paused, Canceled, Completed, or empty projects.
+export function canAutoCompleteProject(project, projectIssues) {
+  if (!project) return false;
+  if (NON_COMPLETABLE_PROJECT_TYPES.has(projectStatusType(project))) return false;
+  if (!Array.isArray(projectIssues) || projectIssues.length === 0) return false;
+  return projectIssues.every((item) => CLOSED_ISSUE_TYPES.has(item?.state?.type));
+}
+
 // ---- Low-complexity paginated GraphQL queries & mutations (well under 10 000 complexity) --
+
+const ISSUE_STATE_QUERY = `
+  query LinearSyncIssueState($id: String!) {
+    issue(id: $id) {
+      id
+      state {
+        id
+        name
+        type
+      }
+    }
+  }
+`;
 
 const ISSUE_QUERY = `
   query LinearSyncIssue($id: String!) {
@@ -1165,7 +1233,10 @@ export async function issueStarted(issueKeyOrOpts, maybeOpts = {}) {
     const issueInput = {};
     const pendingIssueUpdates = {};
     const curType = issue.state?.type;
-    if (!["started", "completed", "canceled", "duplicate"].includes(curType)) {
+    if (CLOSED_ISSUE_TYPES.has(curType)) {
+      return { ok: true, skipped: true, reason: "already-closed", issueKey: issue.identifier };
+    }
+    if (curType !== "started") {
       const targetState = pickIssueState(issue.team?.states?.nodes, "in_progress");
       if (targetState && targetState.id !== issue.state?.id) {
         issueInput.stateId = targetState.id;
@@ -1173,15 +1244,26 @@ export async function issueStarted(issueKeyOrOpts, maybeOpts = {}) {
       }
     }
     let effectiveIssueDueDate = issue.dueDate || null;
-    if (!effectiveIssueDueDate && !CLOSED_ISSUE_TYPES.has(curType)) {
+    if (!effectiveIssueDueDate) {
       const days = opts.dueDate ? null : estimateDays({ estimate: issue.estimate, sizeForecast: opts.sizeForecast });
       effectiveIssueDueDate = opts.dueDate ? formatDateIso(opts.dueDate) : addDaysIso(todayIso, days);
       issueInput.dueDate = effectiveIssueDueDate;
       pendingIssueUpdates.issueDueDate = effectiveIssueDueDate;
     }
     if (Object.keys(issueInput).length > 0) {
-      await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: issueInput });
-      Object.assign(updated, pendingIssueUpdates);
+      // Re-read current state right before writing so a completed/canceled issue is never pulled back.
+      const freshState = (await client.request(ISSUE_STATE_QUERY, { id: issue.id }))?.issue?.state ?? issue.state;
+      if (CLOSED_ISSUE_TYPES.has(freshState?.type)) {
+        return { ok: true, skipped: true, reason: "already-closed", issueKey: issue.identifier };
+      }
+      if (freshState?.type === "started") {
+        delete issueInput.stateId;
+        delete pendingIssueUpdates.issueState;
+      }
+      if (Object.keys(issueInput).length > 0) {
+        await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: issueInput });
+        Object.assign(updated, pendingIssueUpdates);
+      }
     }
 
     const projectId = issue.project?.id ?? opts.projectId ?? null;
@@ -1250,7 +1332,7 @@ export async function issueInReview(issueKeyOrOpts, maybeOpts = {}) {
     const data = await client.request(ISSUE_QUERY, { id: issueKey });
     const issue = data?.issue;
     if (!issue) return { ok: true, skipped: true, reason: "issue-not-found" };
-    if (CLOSED_ISSUE_TYPES.has(issue.state?.type)) {
+    if (!OPEN_ISSUE_TYPES.has(issue.state?.type)) {
       return { ok: true, skipped: true, reason: "already-closed", issueKey: issue.identifier };
     }
     const reviewState = pickIssueState(issue.team?.states?.nodes, "in_review");
@@ -1258,6 +1340,14 @@ export async function issueInReview(issueKeyOrOpts, maybeOpts = {}) {
       return { ok: true, skipped: true, reason: "no-review-state", issueKey: issue.identifier };
     }
     if (issue.state?.id === reviewState.id) {
+      return { ok: true, skipped: true, reason: "already-in-review", issueKey: issue.identifier };
+    }
+    // Re-read current state right before writing: move ONLY if backlog/unstarted/started; never revert Done/Canceled.
+    const freshState = (await client.request(ISSUE_STATE_QUERY, { id: issue.id }))?.issue?.state ?? issue.state;
+    if (!OPEN_ISSUE_TYPES.has(freshState?.type)) {
+      return { ok: true, skipped: true, reason: "already-closed", issueKey: issue.identifier };
+    }
+    if (freshState?.id === reviewState.id) {
       return { ok: true, skipped: true, reason: "already-in-review", issueKey: issue.identifier };
     }
     await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: reviewState.id } });
@@ -1296,12 +1386,6 @@ export async function projectUpdate(summaryOrOpts, nextOrOpts = null, maybeOpts 
     const project = opts.project ?? (await client.request(PROJECT_QUERY, { id: projectId }))?.project;
     if (!project) return { ok: true, skipped: true, reason: "project-not-found" };
 
-    const existingUpdates = Array.isArray(opts.existingUpdates)
-      ? opts.existingUpdates
-      : await fetchAllProjectUpdates(client, project.id);
-    if (opts.issueKey && hasIssueUpdateAlready(existingUpdates, opts.issueKey)) {
-      return { ok: true, skipped: true, reason: "already-posted", projectId: project.id };
-    }
     const body = opts.body ?? formatProjectUpdateBody({
       title: opts.title ?? opts.summary ?? project.name,
       summary: opts.summary ?? opts.title ?? project.name,
@@ -1311,16 +1395,27 @@ export async function projectUpdate(summaryOrOpts, nextOrOpts = null, maybeOpts 
       completed: Boolean(opts.completed),
       stateOnly: Boolean(opts.stateOnly),
     });
-    if (existingUpdates.some((u) => String(u?.body ?? "").trim() === body.trim())) {
-      return { ok: true, skipped: true, reason: "duplicate-body", projectId: project.id };
-    }
+
+    const checkAlreadyPosted = async () => {
+      const freshUpdates = await fetchAllProjectUpdates(client, project.id);
+      if (opts.issueKey && hasIssueUpdateAlready(freshUpdates, opts.issueKey)) return true;
+      return freshUpdates.some((u) => String(u?.body ?? "").trim() === body.trim());
+    };
 
     const journalKey = opts.journalKey ?? (opts.issueKey ? journalKeyProjectIssueUpdate(project.id, opts.issueKey) : null);
     if (journalKey) {
-      claim = claimPostedKey(journalKey, { kind: "project-update", projectId: project.id, issueKey: opts.issueKey ?? null }, opts);
-      if (!claim.claimed) {
-        return { ok: true, skipped: true, reason: "already-posted-journal", projectId: project.id };
+      const acquired = await acquirePostedClaim(
+        journalKey,
+        { kind: "project-update", projectId: project.id, issueKey: opts.issueKey ?? null },
+        opts,
+        checkAlreadyPosted,
+      );
+      if (!acquired.proceed) {
+        return { ok: true, skipped: true, reason: acquired.reason, projectId: project.id };
       }
+      claim = acquired.claim;
+    } else if (await checkAlreadyPosted()) {
+      return { ok: true, skipped: true, reason: "already-posted", projectId: project.id };
     }
 
     const health = ["onTrack", "atRisk", "offTrack"].includes(opts.health) ? opts.health : "onTrack";
@@ -1369,8 +1464,12 @@ export async function projectCompleted(projectIdOrOpts, maybeOpts = {}) {
       return { ok: true, skipped: true, reason: "project-canceled", projectId: project.id };
     }
 
-    // Unless explicitly forced by a manual owner CLI call, verify full paginated project issues are all closed.
+    // Unless explicitly forced by a manual owner CLI call, verify project is completable and all paginated issues are closed.
     if (opts.manual !== true) {
+      const pType = projectStatusType(project);
+      if (pType !== "completed" && NON_COMPLETABLE_PROJECT_TYPES.has(pType)) {
+        return { ok: true, skipped: true, reason: "project-not-completable", projectId: project.id };
+      }
       const allIssues = Array.isArray(opts.projectIssues)
         ? opts.projectIssues
         : await fetchProjectIssues(client, project.id);
@@ -1383,6 +1482,41 @@ export async function projectCompleted(projectIdOrOpts, maybeOpts = {}) {
     }
 
     const updated = {};
+    let postedUpdate = false;
+    let body = null;
+
+    // 1. Publish final completion update FIRST (re-reading Linear right before create).
+    //    If publication fails, leave project status unchanged so the next reconcile retries cleanly.
+    const acquired = await acquirePostedClaim(
+      journalKeyProjectCompleted(project.id),
+      { kind: "project-completed", projectId: project.id },
+      opts,
+      async () => hasCompletionUpdateAlready(await fetchAllProjectUpdates(client, project.id)),
+    );
+    if (acquired.proceed) {
+      claim = acquired.claim;
+      const closing = opts.closingIssue ?? null;
+      const summary = opts.summary
+        ?? (closing
+          ? `Все задачи проекта выполнены. Последним вошло изменение: ${sanitizeProductText(closing.title)}.`
+          : `Все задачи проекта ${sanitizeProductText(project.name)} выполнены.`);
+      body = formatProjectUpdateBody({
+        title: opts.title ?? project.name,
+        summary,
+        issueKey: opts.issueKey ?? closing?.identifier ?? null,
+        issueUrl: opts.issueUrl ?? closing?.url ?? null,
+        completed: true,
+      });
+      await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
+        input: { projectId: project.id, body, health: "onTrack" },
+      });
+      // Final update is now posted in Linear; keep its journal key even if the status mutation below fails.
+      claim = null;
+      postedUpdate = true;
+      updated.finalUpdate = true;
+    }
+
+    // 2. Only after final update is published (or confirmed already posted), set status Completed.
     const projInput = {};
     const pendingProjUpdates = {};
     if (projectStatusType(project) !== "completed") {
@@ -1402,34 +1536,6 @@ export async function projectCompleted(projectIdOrOpts, maybeOpts = {}) {
       Object.assign(updated, pendingProjUpdates);
     }
 
-    const existingUpdates = Array.isArray(opts.existingUpdates)
-      ? opts.existingUpdates
-      : await fetchAllProjectUpdates(client, project.id);
-    let postedUpdate = false;
-    let body = null;
-    if (!hasCompletionUpdateAlready(existingUpdates)) {
-      const key = journalKeyProjectCompleted(project.id);
-      claim = claimPostedKey(key, { kind: "project-completed", projectId: project.id }, opts);
-      if (claim.claimed) {
-        const closing = opts.closingIssue ?? null;
-        const summary = opts.summary
-          ?? (closing
-            ? `Все задачи проекта выполнены. Последним вошло изменение: ${sanitizeProductText(closing.title)}.`
-            : `Все задачи проекта ${sanitizeProductText(project.name)} выполнены.`);
-        body = formatProjectUpdateBody({
-          title: opts.title ?? project.name,
-          summary,
-          issueKey: opts.issueKey ?? closing?.identifier ?? null,
-          issueUrl: opts.issueUrl ?? closing?.url ?? null,
-          completed: true,
-        });
-        await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
-          input: { projectId: project.id, body, health: "onTrack" },
-        });
-        postedUpdate = true;
-        updated.finalUpdate = true;
-      }
-    }
     return {
       ok: true,
       projectId: project.id,
@@ -1518,11 +1624,7 @@ export async function issueMerged(issueKeyOrOpts, maybeOpts = {}) {
         : item,
     );
     const openIssues = projectIssues.filter((item) => !CLOSED_ISSUE_TYPES.has(item?.state?.type));
-    const allClosed = isOwnProject
-      && issueConfirmedClosed
-      && projectStatusType(targetProject) !== "canceled"
-      && projectIssues.length > 0
-      && openIssues.length === 0;
+    const allClosed = isOwnProject && issueConfirmedClosed && canAutoCompleteProject(targetProject, projectIssues);
     const { headline, bodyBase } = deriveIssueSummary(issue, opts.summary);
 
     if (allClosed) {
@@ -1544,8 +1646,8 @@ export async function issueMerged(issueKeyOrOpts, maybeOpts = {}) {
       return { ok: true, issueKey: issue.identifier, projectId: targetProject.id, updated };
     }
 
-    // Recalculate project targetDate if missing or overdue while open tasks remain.
-    if (isOwnProject && !CLOSED_PROJECT_TYPES.has(projectStatusType(targetProject)) && projectIssues.length > 0) {
+    // Recalculate project targetDate if missing or overdue while open tasks remain on active projects.
+    if (isOwnProject && !NON_COMPLETABLE_PROJECT_TYPES.has(projectStatusType(targetProject)) && projectIssues.length > 0) {
       const computedTarget = computeProjectTargetDate(targetProject, {
         issues: openIssues.length ? openIssues : projectIssues,
         nowMs,
@@ -1630,20 +1732,25 @@ export async function issueCanceled(issueKeyOrOpts, reasonOrOpts = null, maybeOp
       }
     }
 
-    // Check all paginated comments as cross-machine backup dedup.
-    const comments = await fetchAllIssueComments(client, issue.id);
+    // Claim O_EXCL key (reclaiming stale >10m dead-PID keys) and re-read all paginated comments right before create.
     const normalizedReason = cleanReason.toLowerCase();
-    const alreadyCommented = comments.some((c) => {
-      const body = String(c?.body ?? "");
-      return body.includes(CANCEL_COMMENT_MARKER) || body.toLowerCase().includes(normalizedReason);
-    });
-    if (!alreadyCommented) {
-      claim = claimPostedKey(journalKeyIssueCanceled(issue.identifier), { kind: "issue-canceled", issueKey: issue.identifier }, opts);
-      if (claim.claimed) {
-        const body = `Задача снята (${formatDateRu(nowMs)}): ${cleanReason}.\n${CANCEL_COMMENT_MARKER}`;
-        await client.mutate("commentCreate", COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
-        updated.comment = true;
-      }
+    const acquired = await acquirePostedClaim(
+      journalKeyIssueCanceled(issue.identifier),
+      { kind: "issue-canceled", issueKey: issue.identifier },
+      opts,
+      async () => {
+        const comments = await fetchAllIssueComments(client, issue.id);
+        return comments.some((c) => {
+          const body = String(c?.body ?? "");
+          return body.includes(CANCEL_COMMENT_MARKER) || body.toLowerCase().includes(normalizedReason);
+        });
+      },
+    );
+    if (acquired.proceed) {
+      claim = acquired.claim;
+      const body = `Задача снята (${formatDateRu(nowMs)}): ${cleanReason}.\n${CANCEL_COMMENT_MARKER}`;
+      await client.mutate("commentCreate", COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
+      updated.comment = true;
     }
 
     return { ok: true, issueKey: issue.identifier, updated, skipped: Object.keys(updated).length === 0 };
@@ -1726,19 +1833,17 @@ export async function releaseUpdate(versionOrOpts, issuesOrOpts = null, maybeOpt
     const project = projData?.project;
     if (!project) return { ok: true, skipped: true, reason: "project-not-found", version: cleanVersion };
 
-    const existingUpdates = await fetchAllProjectUpdates(client, project.id);
-    if (hasReleaseUpdateAlready(existingUpdates, cleanVersion)) {
-      return { ok: true, skipped: true, reason: "already-posted", projectId: project.id, version: cleanVersion };
+    // Claim O_EXCL key (reclaiming stale >10m dead-PID keys) and re-read all paginated updates right before create.
+    const acquired = await acquirePostedClaim(
+      journalKeyReleaseUpdate(project.id, cleanVersion),
+      { kind: "release-update", projectId: project.id, version: cleanVersion },
+      opts,
+      async () => hasReleaseUpdateAlready(await fetchAllProjectUpdates(client, project.id), cleanVersion),
+    );
+    if (!acquired.proceed) {
+      return { ok: true, skipped: true, reason: acquired.reason, projectId: project.id, version: cleanVersion };
     }
-
-    claim = claimPostedKey(journalKeyReleaseUpdate(project.id, cleanVersion), {
-      kind: "release-update",
-      projectId: project.id,
-      version: cleanVersion,
-    }, opts);
-    if (!claim.claimed) {
-      return { ok: true, skipped: true, reason: "already-posted-journal", projectId: project.id, version: cleanVersion };
-    }
+    claim = acquired.claim;
 
     const body = formatReleaseUpdateBody({ version: cleanVersion, issues: enrichedIssues, dateMs: nowMs });
     const res = await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
@@ -2125,6 +2230,25 @@ export async function reconcile(opts = {}) {
     return finish({ ok: false });
   }
 
+  // Random 0-120s jitter before reconcile pass to stagger MacBook and Mac Mini.
+  const env = opts.env ?? process.env;
+  const envJitter = Number(env.MONO_LINEAR_RECONCILE_JITTER_MS);
+  const maxJitterMs = Number.isFinite(opts.jitterMs) && opts.jitterMs >= 0
+    ? opts.jitterMs
+    : (Number.isFinite(envJitter) && envJitter >= 0
+      ? envJitter
+      : (env.NODE_TEST_CONTEXT ? 0 : DEFAULT_RECONCILE_JITTER_MS));
+  if (maxJitterMs > 0) {
+    const rand = typeof opts.random === "function" ? opts.random() : Math.random();
+    const delayMs = Math.floor(Math.max(0, Math.min(1, rand)) * maxJitterMs);
+    if (delayMs > 0) {
+      const sleepFn = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+      await sleepFn(delayMs);
+    }
+  }
+
+  const activeClient = createLinearClient(opts, { defaultBudgetMs: DEFAULT_RECONCILE_BUDGET_MS });
+
   let lock = null;
   if (opts.root && opts.useLock !== false) {
     lock = acquireReconcileLock(opts.root, { nowMs });
@@ -2135,10 +2259,10 @@ export async function reconcile(opts = {}) {
 
   try {
     const [teamStates, teamIssues, teamProjects, projectStatuses] = await Promise.all([
-      fetchTeamWorkflowStates(client, scope),
-      fetchTeamIssues(client, scope),
-      fetchTeamProjects(client, scope),
-      fetchProjectStatuses(client),
+      fetchTeamWorkflowStates(activeClient, scope),
+      fetchTeamIssues(activeClient, scope),
+      fetchTeamProjects(activeClient, scope),
+      fetchProjectStatuses(activeClient),
     ]);
 
     const statesForIssue = (issue) =>
@@ -2179,7 +2303,7 @@ export async function reconcile(opts = {}) {
         const doneState = pickIssueState(statesForIssue(issue), "done");
         if (!doneState || doneState.id === issue.state?.id) continue;
         try {
-          await client.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: doneState.id } });
+          await activeClient.mutate("issueUpdate", ISSUE_UPDATE_MUTATION, { id: issue.id, input: { stateId: doneState.id } });
           issue.state = { id: doneState.id, name: doneState.name, type: "completed" };
           issue.completedAt = pr.mergedAt || nowIso;
           issue.updatedAt = nowIso;
@@ -2211,24 +2335,24 @@ export async function reconcile(opts = {}) {
       const periodKey = formatDateIso(episodeAnchor);
       let claim = null;
       try {
-        // Cross-machine backup check across ALL paginated comments.
-        const comments = await fetchAllIssueComments(client, issue.id);
-        const alreadyNoted = comments.some((c) => {
-          const body = String(c?.body ?? "");
-          const cMs = Date.parse(c?.createdAt || "") || 0;
-          return (body.includes(STALE_COMMENT_MARKER) || /без активной попытки/i.test(body)) && cMs >= Math.max(localAct, startedMs);
-        });
-        if (alreadyNoted) continue;
-
-        claim = claimPostedKey(journalKeyStaleComment(issue.identifier, periodKey), {
-          kind: "stale-comment",
-          issueKey: issue.identifier,
-          periodKey,
-        }, opts);
-        if (!claim.claimed) continue;
+        const acquired = await acquirePostedClaim(
+          journalKeyStaleComment(issue.identifier, periodKey),
+          { kind: "stale-comment", issueKey: issue.identifier, periodKey },
+          opts,
+          async () => {
+            const comments = await fetchAllIssueComments(activeClient, issue.id);
+            return comments.some((c) => {
+              const body = String(c?.body ?? "");
+              const cMs = Date.parse(c?.createdAt || "") || 0;
+              return (body.includes(STALE_COMMENT_MARKER) || /без активной попытки/i.test(body)) && cMs >= Math.max(localAct, startedMs);
+            });
+          },
+        );
+        if (!acquired.proceed) continue;
+        claim = acquired.claim;
 
         const body = `Задача в работе больше 24 часов без активной попытки (${formatDateRu(nowMs)}). Статус сохранён: проверь, нужно ли продолжить или снять задачу.\n${STALE_COMMENT_MARKER}`;
-        await client.mutate("commentCreate", COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
+        await activeClient.mutate("commentCreate", COMMENT_CREATE_MUTATION, { input: { issueId: issue.id, body } });
         counts.stale += 1;
         actions.push({ kind: "stale", issueKey: issue.identifier });
       } catch (err) {
@@ -2242,7 +2366,7 @@ export async function reconcile(opts = {}) {
     for (const project of teamProjects) {
       if (CLOSED_PROJECT_TYPES.has(projectStatusType(project))) continue;
       try {
-        const fetched = await fetchProjectIssues(client, project.id);
+        const fetched = await fetchProjectIssues(activeClient, project.id);
         const merged = fetched.map((item) => {
           const upper = item?.identifier?.toUpperCase();
           if (upper && movedIssuesInPass.has(upper)) {
@@ -2262,12 +2386,10 @@ export async function reconcile(opts = {}) {
     const completedProjectIds = new Set();
 
     // 3. Projects whose issues are all closed -> Completed with a final update
-    //    Never completes Backlog, Paused, Canceled, Completed, or empty projects.
+    //    Uses the same shared canAutoCompleteProject guard as issueMerged.
     for (const project of teamProjects) {
-      if (NON_COMPLETABLE_PROJECT_TYPES.has(projectStatusType(project))) continue;
       const pIssues = projectIssuesMap.get(project.id);
-      if (!pIssues || pIssues.length === 0) continue;
-      if (!pIssues.every((i) => CLOSED_ISSUE_TYPES.has(i?.state?.type))) continue;
+      if (!canAutoCompleteProject(project, pIssues)) continue;
       const res = await projectCompleted({
         ...opts,
         project,
@@ -2298,7 +2420,7 @@ export async function reconcile(opts = {}) {
         input.startDate = todayIso;
       }
       try {
-        await client.mutate("projectUpdate", PROJECT_UPDATE_MUTATION, { id: project.id, input });
+        await activeClient.mutate("projectUpdate", PROJECT_UPDATE_MUTATION, { id: project.id, input });
         project.targetDate = targetDate;
         counts.dates += 1;
         actions.push({ kind: "targetDate", projectId: project.id, targetDate });
@@ -2313,42 +2435,36 @@ export async function reconcile(opts = {}) {
       const pIssues = projectIssuesMap.get(project.id);
       if (!pIssues || pIssues.length === 0) continue;
 
-      let updates;
-      try {
-        updates = await fetchAllProjectUpdates(client, project.id);
-      } catch (err) {
-        warnings.push(emitWarning(opts, `reconcile: failed to read updates for project ${project.name}`, err, [client.apiKey, client.cleanKey]));
-        continue;
-      }
-      const lastUpdateMs = updates.reduce((max, u) => {
-        const ms = Date.parse(u?.createdAt || "") || 0;
-        return ms > max ? ms : max;
-      }, 0);
-      if (lastUpdateMs > 0 && nowMs - lastUpdateMs < quietMs) continue;
-      if (lastUpdateMs === 0) {
-        const earliestMoveMs = pIssues.reduce((min, i) => {
-          const ms = Date.parse(i?.startedAt || i?.completedAt || i?.updatedAt || "") || Infinity;
-          return ms < min ? ms : min;
-        }, Infinity);
-        const startRef = Date.parse(project.startDate ? `${project.startDate}T00:00:00Z` : "") || Infinity;
-        const createdRef = Date.parse(project.createdAt || "") || Infinity;
-        const projectAgeRef = Math.min(startRef, createdRef, earliestMoveMs);
-        if (Number.isFinite(projectAgeRef) && nowMs - projectAgeRef < quietMs) continue;
-      }
-      const hasMovedIssue = pIssues.some((i) => {
-        const type = i?.state?.type;
-        if (!["started", "completed", "canceled", "duplicate"].includes(type) && !i?.startedAt && !i?.completedAt) {
-          return false;
+      const evaluateProgressUpdate = (updates) => {
+        const lastUpdateMs = updates.reduce((max, u) => {
+          const ms = Date.parse(u?.createdAt || "") || 0;
+          return ms > max ? ms : max;
+        }, 0);
+        if (lastUpdateMs > 0 && nowMs - lastUpdateMs < quietMs) return false;
+        if (lastUpdateMs === 0) {
+          const earliestMoveMs = pIssues.reduce((min, i) => {
+            const ms = Date.parse(i?.startedAt || i?.completedAt || i?.updatedAt || "") || Infinity;
+            return ms < min ? ms : min;
+          }, Infinity);
+          const startRef = Date.parse(project.startDate ? `${project.startDate}T00:00:00Z` : "") || Infinity;
+          const createdRef = Date.parse(project.createdAt || "") || Infinity;
+          const projectAgeRef = Math.min(startRef, createdRef, earliestMoveMs);
+          if (Number.isFinite(projectAgeRef) && nowMs - projectAgeRef < quietMs) return false;
         }
-        const moveMs = Math.max(
-          Date.parse(i?.completedAt || "") || 0,
-          Date.parse(i?.startedAt || "") || 0,
-          Date.parse(i?.canceledAt || "") || 0,
-          Date.parse(i?.updatedAt || "") || 0,
-        );
-        return moveMs > lastUpdateMs;
-      });
-      if (!hasMovedIssue) continue;
+        return pIssues.some((i) => {
+          const type = i?.state?.type;
+          if (!["started", "completed", "canceled", "duplicate"].includes(type) && !i?.startedAt && !i?.completedAt) {
+            return false;
+          }
+          const moveMs = Math.max(
+            Date.parse(i?.completedAt || "") || 0,
+            Date.parse(i?.startedAt || "") || 0,
+            Date.parse(i?.canceledAt || "") || 0,
+            Date.parse(i?.updatedAt || "") || 0,
+          );
+          return moveMs > lastUpdateMs;
+        });
+      };
 
       const doneCount = pIssues.filter((i) => i?.state?.type === "completed").length;
       const inProgressCount = pIssues.filter((i) => i?.state?.type === "started").length;
@@ -2370,13 +2486,20 @@ export async function reconcile(opts = {}) {
 
       let claim = null;
       try {
-        claim = claimPostedKey(journalKeyProjectProgress(project.id, todayIso), {
-          kind: "project-progress",
-          projectId: project.id,
-          date: todayIso,
-        }, opts);
-        if (!claim.claimed) continue;
-        await client.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
+        // Re-read paginated updates right before create; if already quiet/updated on another machine, skip.
+        const initialUpdates = await fetchAllProjectUpdates(activeClient, project.id);
+        if (!evaluateProgressUpdate(initialUpdates)) continue;
+
+        const acquired = await acquirePostedClaim(
+          journalKeyProjectProgress(project.id, todayIso),
+          { kind: "project-progress", projectId: project.id, date: todayIso },
+          opts,
+          async () => !evaluateProgressUpdate(await fetchAllProjectUpdates(activeClient, project.id)),
+        );
+        if (!acquired.proceed) continue;
+        claim = acquired.claim;
+
+        await activeClient.mutate("projectUpdateCreate", PROJECT_UPDATE_CREATE_MUTATION, {
           input: { projectId: project.id, body, health: isOverdue ? "atRisk" : "onTrack" },
         });
         counts.updates += 1;
