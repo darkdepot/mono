@@ -42,7 +42,7 @@ verification covering the same helper's completed report.
 Owner QA checks the active session before testing and confirms its own publication.
 For a gated pack release, install rechecks the release task's publication
 from the tagged checkout before replacing any installed version.
-[QA publication](orchestration-delivery.md#qa-publication)
+[QA publication](../skills/orchestrate/references/delivery.md#публикация-qa)
 
 ## Reviewer and producer
 
@@ -59,7 +59,7 @@ Set engine or transport, effort and provider as needed. Omitted fields inherit.
 
 Legacy `worker-claude` and `second-voice-alt` supply Claude models for
 `worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
-Kimi and Pi. [Worker roles and transport order](orchestration-dispatch.md#worker-transports).
+Kimi and Pi. [Worker roles and transport order](../skills/orchestrate/references/dispatch.md#транспорты-и-модели-воркеров).
 
 Worker roles also accept `antigravity`/`agy-cli` (native Google; split `<id>`+effort fuses to `<id>-<effort>`).
 

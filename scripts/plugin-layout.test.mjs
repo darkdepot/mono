@@ -24,7 +24,8 @@ test('plugin layout shares the repository paths and reads VERSION identity', () 
     const layout = packLayout(root);
     assert.deepEqual(layout.identity(), { packVersion: '0.22.0', surfaceRevision: currentProtocol });
     assert.equal(layout.skill('deliver'), path.join(root, 'skills/deliver/SKILL.md'));
-    assert.equal(layout.template('orchestrator-dispatch.md'), path.join(root, 'templates/orchestrator-dispatch.md'));
+    assert.equal(layout.template('pr-body.md'), path.join(root, 'templates/pr-body.md'));
+    assert.equal(layout.file('skills/orchestrate/templates/orchestrator-dispatch.md'), path.join(root, 'skills/orchestrate/templates/orchestrator-dispatch.md'));
     assert.equal(layout.policyDirectory, path.join(root, 'references'));
     assert.equal(layout.script('gate.mjs'), path.join(root, 'scripts/gate.mjs'));
     assert.equal(identity(layout.identity()), true);

@@ -184,7 +184,7 @@ node scripts/settings-show.mjs --repo /path/to/product
 | Если нужно | Читайте |
 | --- | --- |
 | Понять каждый этап и что он записывает | [Жизненный цикл](references/lifecycle.md) |
-| Запустить оркестратора и исполнителей | [Оркестрация](references/orchestration.md), [договор исполнителя](references/worker-contract.md) |
+| Запустить оркестратора и исполнителей | [Оркестрация](skills/orchestrate/SKILL.md), [договор исполнителя](references/worker-contract.md) |
 | Установить, обновить или откатить | [Установка](references/install.md) |
 | Узнать, что доказывает каждая проверка | [Ворота готовности](references/readiness-gates.md) |
 | Выбрать модели для ролей | [Политика моделей](references/model-policy.md) |

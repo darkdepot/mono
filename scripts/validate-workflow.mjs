@@ -76,6 +76,37 @@ function fail(message) {
   failures.push(message);
 }
 
+const ORCHESTRATOR_MAIN_MAX_WORDS = 4000;
+const ORCHESTRATOR_TOTAL_MAX_WORDS = 10000;
+
+function countWords(text) {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+function validateOrchestratorWordBudget() {
+  const orchestrateDir = path.join(root, "skills", "orchestrate");
+  const walkMd = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return walkMd(full);
+    return entry.name.endsWith(".md") ? [path.relative(root, full).split(path.sep).join("/")] : [];
+  });
+  const files = walkMd(orchestrateDir).sort();
+  let mainWords = 0;
+  let totalWords = 0;
+  for (const file of files) {
+    const words = countWords(read(file));
+    totalWords += words;
+    if (file === "skills/orchestrate/SKILL.md") mainWords = words;
+  }
+  console.log(`Orchestrator word budget: SKILL.md ${mainWords}/${ORCHESTRATOR_MAIN_MAX_WORDS} words; total (${files.length} files) ${totalWords}/${ORCHESTRATOR_TOTAL_MAX_WORDS} words`);
+  if (mainWords > ORCHESTRATOR_MAIN_MAX_WORDS) {
+    console.warn(`warning: skills/orchestrate/SKILL.md exceeds ${ORCHESTRATOR_MAIN_MAX_WORDS} words (${mainWords})`);
+  }
+  if (totalWords > ORCHESTRATOR_TOTAL_MAX_WORDS) {
+    console.warn(`warning: skills/orchestrate/ total exceeds ${ORCHESTRATOR_TOTAL_MAX_WORDS} words (${totalWords})`);
+  }
+}
+
 function validateReadBudget() {
   try {
     const budget = measureReadBudget(root);
@@ -89,12 +120,13 @@ function validateReadBudget() {
       const budget = measureReadBudget(root, { skills: [stage], includeConditional: false });
       console.log(`${stage} mandatory read budget: ${budget.bytes} bytes`);
       if (budget.bytes > 20_480) console.warn(`warning: ${stage} mandatory reading corpus exceeds 20 KB`);
-      if (budget.files.some(entry => /^references\/orchestration(?:-[a-z]+)?\.md$/.test(entry.path))) fail(`${stage} eagerly reads orchestration policy`);
+      if (stage !== "orchestrate" && budget.files.some(entry => /^(?:skills\/orchestrate\/references\/|references\/orchestration(?:-[a-z]+)?\.md$)/.test(entry.path))) fail(`${stage} eagerly reads orchestration policy`);
     }
   } catch (error) { fail(`Read budget: ${error.message}`); }
   for (const skill of [...DELIVERY_SKILLS, "deploy"]) {
-    if (/orchestration(?:-[a-z]+)?\.md/.test(read(`skills/${skill}/SKILL.md`))) fail(`${skill}: phase names orchestrator reference`);
+    if (/skills\/orchestrate\/references\/|orchestration(?:-[a-z]+)?\.md/.test(read(`skills/${skill}/SKILL.md`))) fail(`${skill}: phase names orchestrator reference`);
   }
+  validateOrchestratorWordBudget();
 }
 
 function validateReadBudgetFixtures() {
@@ -452,7 +484,7 @@ function pluginAgentFaults(text, name, stageTemplate = false) {
 const STAGE_VOICE_FILES = [
   "skills/research/references/run.md", "skills/discovery/references/helpers.md",
   "skills/tech-evaluation/references/helpers.md", "skills/handoff/references/review.md",
-  "references/orchestration-stages.md",
+  "skills/orchestrate/references/stages.md",
 ];
 function stageTemplateFaults(text) {
   const faults = pluginAgentFaults(text, "mono-{{product}}-{{stage}}", true);
@@ -1446,7 +1478,7 @@ function validateIssueOwnerFixtures() {
   };
   const before = failures.length;
   // MONO-567: both readers and the dispatch reference name the same decision line prefix.
-  for (const file of ["scripts/resolve-issue-context.mjs", "scripts/orchestrator/command-state.mjs", "references/orchestration-dispatch.md"]) assertIncludes(file, "Решение владельца:");
+  for (const file of ["scripts/resolve-issue-context.mjs", "scripts/orchestrator/command-state.mjs", "skills/orchestrate/references/dispatch.md"]) assertIncludes(file, "Решение владельца:");
   try {
     const noLane = writeJson("no-lane", { schemaVersion: 1 });
     const pinned = writeJson("pinned", { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: owner } });
@@ -4875,8 +4907,8 @@ function validateWatcherGateAckBehavior() {
 }
 
 function validateCompactionContract() {
-  const hookRelativePath = "templates/orchestrator-compaction-hook.sh";
-  const instructionsRelativePath = "templates/compact-instructions.md";
+  const hookRelativePath = "skills/orchestrate/templates/orchestrator-compaction-hook.sh";
+  const instructionsRelativePath = "skills/orchestrate/templates/compact-instructions.md";
 
   if (!exists(hookRelativePath)) {
     fail(`Missing ${hookRelativePath}`);
@@ -5008,7 +5040,7 @@ function validateCompactionContract() {
 function costTemplateFieldFaults(surfaces) {
   const faults = [];
   const statusSlice = boundedSlice(
-    "templates/orchestrator-brief.md",
+    "skills/orchestrate/templates/orchestrator-brief.md",
     surfaces.brief,
     "Решений от тебя:",
     "\n```",
@@ -5022,7 +5054,7 @@ function costTemplateFieldFaults(surfaces) {
 
 function validateCostTemplateFields() {
   const surfaces = {
-    brief: read("templates/orchestrator-brief.md"),
+    brief: read("skills/orchestrate/templates/orchestrator-brief.md"),
   };
   const faults = costTemplateFieldFaults(surfaces);
   if (faults.length > 0) {
@@ -5480,8 +5512,8 @@ function validateRegistryGateContract() {
 function validateStatusTemplateFields() {
   // Existing template field labels are structure. Agent-facing wording and
   // the order in which an agent presents the blocks are reviewed as text.
-  const file = "templates/orchestrator-brief.md";
-  const section = modelSection(read(file), "Статус (Status Update)");
+  const file = "skills/orchestrate/templates/orchestrator-brief.md";
+  const section = modelSection(read(file), "Статус");
   const blocks = section === null ? [] : fencedBlocks(section);
   for (const field of ["Решений от тебя:", "Техника (можно не читать):", "Нужно от тебя (<N> решений):"]) {
     requireMachineToken(field);
@@ -5530,7 +5562,7 @@ function validateProjectUpdateSurface() {
   // "Read when" heading and the tier rule.
   const orchestrateSurface = "skills/orchestrate/SKILL.md";
   const orchestrateText = read(orchestrateSurface);
-  const tierRange = readTierBounds(orchestrateText);
+  const tierRange = readTierBounds(orchestrateText, orchestrateSurface);
   const tierTwoStart = tierRange?.start ?? -1;
   const tierTwoEnd = tierRange?.end ?? -1;
   if (tierTwoStart < 0 || tierTwoEnd <= tierTwoStart) {
@@ -5779,23 +5811,23 @@ function checkModelPolicy(base) {
   const reviewStep = namedWorkflowStep(preflight, "review round") ?? "";
   binding(preflightFile, reviewStep, REVIEW_ROUND_ROLES);
   binding("skills/orchestrate/SKILL.md", body("skills/orchestrate/SKILL.md"), ["orchestrator"]);
-  const orchestrationFile = "references/orchestration-stages.md";
-  const dispatchFile = "references/orchestration-dispatch.md";
+  const orchestrationFile = "skills/orchestrate/references/stages.md";
+  const dispatchFile = "skills/orchestrate/references/dispatch.md";
   const orchestration = body(orchestrationFile);
   const dispatchPolicy = body(dispatchFile);
   const voiceFile = "references/second-voice.md";
   binding(voiceFile, body(voiceFile), ["second-voice"]);
-  const workers = modelSection(dispatchPolicy, "Worker model selection");
+  const workers = modelSection(dispatchPolicy, "Выбор модели исполнителя");
   binding(dispatchFile + " spawn", workers, ["worker-default", "worker-complex"]);
-  binding(dispatchFile + " Claude transport", modelSection(dispatchPolicy, "Claude worker transports"), ["worker-claude", "worker-complex"]);
+  binding(dispatchFile + " Claude transport", modelSection(dispatchPolicy, "Транспорты Claude"), ["worker-claude", "worker-complex"]);
   // Worker and Second Voice efforts cannot be copied into their consumers.
-  for (const file of ["references/orchestration.md", orchestrationFile, dispatchFile, "references/orchestration-delivery.md", "skills/orchestrate/SKILL.md", "templates/orchestrator-brief.md", "templates/orchestrator-report.md"]) {
+  for (const file of ["skills/orchestrate/references/orchestration.md", orchestrationFile, dispatchFile, "skills/orchestrate/references/delivery.md", "skills/orchestrate/SKILL.md", "skills/orchestrate/templates/orchestrator-brief.md", "skills/orchestrate/templates/orchestrator-report.md"]) {
     const literalEffort = /(?:model_reasoning_effort\s*=\s*["']?|--effort\s+|(?:at|both sides at)\s+)(?:low|medium|high|xhigh)\b/i;
     if (literalEffort.test(body(file))) errors.push(`${file}: worker/Second Voice effort literal outside policy`);
   }
-  const registryFile = "templates/orchestrator-report.md";
+  const registryFile = "skills/orchestrate/templates/orchestrator-report.md";
   try {
-    const section = modelSection(body(registryFile), "Worker Registry");
+    const section = modelSection(body(registryFile), "Реестр исполнителей (workers.json)");
     const block = /```json\s*\n([\s\S]*?)```/.exec(section)?.[1];
     const sample = JSON.parse(block.replace("<repeat the dispatch pin, integer>", "1"))["<ISSUE-KEY>"];
     for (const [field, keys] of [["model_policy", ["role", "model", "effort"]], ["model_launch", ["case", "model_parameter", "effort_parameter", "effort_source", "actual_model", "evidence"]]]) {
@@ -5812,7 +5844,7 @@ function checkModelPolicy(base) {
   const statusLabel = "Модель оркестратора:";
   const statusValues = ["<модель запуска>", "не удалось определить"];
   for (const token of ["session-selected", statusLabel, ...statusValues]) requireMachineToken(token);
-  for (const file of [MODEL_POLICY_PATH, "skills/orchestrate/SKILL.md", "templates/orchestrator-brief.md"]) {
+  for (const file of [MODEL_POLICY_PATH, "skills/orchestrate/SKILL.md", "skills/orchestrate/templates/orchestrator-brief.md"]) {
     const status = body(file).split(statusLabel)[1]?.split(/[»\n]/)[0].trim().replace(/\.$/, "") || "";
     const values = status.split("|").map((value) => value.trim());
     if (values.length !== statusValues.length || values.some((value, index) => value !== statusValues[index])) errors.push(`${file}: invalid informational orchestrator status field`);
@@ -6034,7 +6066,7 @@ async function validateModelPolicyFixtures(mode = "all") {
       text => cell(text, "scout", 1, "sonnet")), "invalid model id for scout");
     negative("orchestrator concrete model rejected", () => change(MODEL_POLICY_PATH,
       (text) => cell(text, "orchestrator", 1, fabricated("claude", "orchestrator"))), "invalid model id for orchestrator");
-    for (const name of [MODEL_POLICY_PATH, "skills/orchestrate/SKILL.md", "templates/orchestrator-brief.md"]) {
+    for (const name of [MODEL_POLICY_PATH, "skills/orchestrate/SKILL.md", "skills/orchestrate/templates/orchestrator-brief.md"]) {
       negative(`orchestrator status ${name}`, () => change(name,
         (text) => text.replace("<модель запуска>", "<missing-model>")), "invalid informational orchestrator status field");
     }
@@ -6063,7 +6095,7 @@ async function validateModelPolicyFixtures(mode = "all") {
     } finally { fs.rmSync(file(probeNeighbor), { force: true }); }
     check();
     console.log("PASS model-policy executable neighbor stays checked");
-    for (const name of ["README.md", "references/execution-quality.md", "templates/orchestrator-brief.md", "scripts/verify.mjs",
+    for (const name of ["README.md", "references/execution-quality.md", "skills/orchestrate/templates/orchestrator-brief.md", "scripts/verify.mjs",
       "scripts/fixtures/claude-pr-replies/README.md", "scripts/claude-delivery.test.mjs"]) {
       negative(`active detector ${name}`, () => change(name, (text) => text + `\n${fabricated("claude", "stale")}\n`), `${name}: executable model id outside policy`);
     }
@@ -6075,10 +6107,10 @@ async function validateModelPolicyFixtures(mode = "all") {
     negative("AE4 route table outside the policy cell", () => change("references/readiness-gates.md",
       (text) => `${text}\n| \`tiny\` | [role:code-review](model-policy.md#roles) | \`high\` | Copied route. |\n`), "route rows outside the policy");
     negative("Second Voice wrong role", () => change("references/second-voice.md", (text) => text.replace(marker("second-voice"), marker("orchestrator"))), "references/second-voice.md: role binding must be second-voice");
-    negative("registry provenance fields", () => change("templates/orchestrator-report.md", (text) => text.replace(/"effort_parameter"\s*:/, '"lost_effort_parameter":')), "missing model_launch provenance fields");
-    negative("registry template model mismatch", () => change("templates/orchestrator-report.md", (text) => text.replace(/("model_parameter"\s*:)\s*"[^"]*"/, '$1 "runtime-alias"')), "codex-cli template provenance: codex launch pins differ");
-    negative("registry template uncontrolled effort", () => change("templates/orchestrator-report.md", (text) => text.replace(/("effort_source"\s*:)\s*"[^"]*"/, '$1 "explicit"')), "fallback template provenance: fallback must record alias and uncontrolled effort");
-    negative("registry template desktop parameter", () => change("templates/orchestrator-report.md", (text) => text.replace(/("effort_parameter"\s*:)\s*"[^"]*"/, '$1 "<resolved policy effort>"')), "claude-code-desktop template provenance: desktop parameters must stay unknown");
+    negative("registry provenance fields", () => change("skills/orchestrate/templates/orchestrator-report.md", (text) => text.replace(/"effort_parameter"\s*:/, '"lost_effort_parameter":')), "missing model_launch provenance fields");
+    negative("registry template model mismatch", () => change("skills/orchestrate/templates/orchestrator-report.md", (text) => text.replace(/("model_parameter"\s*:)\s*"[^"]*"/, '$1 "runtime-alias"')), "codex-cli template provenance: codex launch pins differ");
+    negative("registry template uncontrolled effort", () => change("skills/orchestrate/templates/orchestrator-report.md", (text) => text.replace(/("effort_source"\s*:)\s*"[^"]*"/, '$1 "explicit"')), "fallback template provenance: fallback must record alias and uncontrolled effort");
+    negative("registry template desktop parameter", () => change("skills/orchestrate/templates/orchestrator-report.md", (text) => text.replace(/("effort_parameter"\s*:)\s*"[^"]*"/, '$1 "<resolved policy effort>"')), "claude-code-desktop template provenance: desktop parameters must stay unknown");
 
     const nextVoiceModel = fabricated("gpt", "voice");
     const nextReviewModel = fabricated("claude", "review");
@@ -6123,9 +6155,9 @@ async function validateModelPolicyFixtures(mode = "all") {
 const STRING_PINS = [
   ["skills/qa/SKILL.md", "references/qa-skills.md"],
   ["skills/orchestrate/SKILL.md", "mono:qa"],
-  ["references/orchestration-delivery.md", "qa/state.json"],
-  ["references/orchestration-delivery.md", "heldIssues"],
-  ["references/orchestration-delivery.md", "finalIssue"],
+  ["skills/orchestrate/references/delivery.md", "qa/state.json"],
+  ["skills/orchestrate/references/delivery.md", "heldIssues"],
+  ["skills/orchestrate/references/delivery.md", "finalIssue"],
   ["references/qa-recipes.md", "<!-- mono-qa product: Mono Agent Workflow -->"],
   ["skills/qa/SKILL.md", "mono:qa"],
   ["skills/qa/SKILL.md", "mono-qa certificate"],
@@ -6134,7 +6166,7 @@ const STRING_PINS = [
   ["templates/qa-output.md", "taskCriteria"],
   ["templates/qa-output.md", "Среда:"],
   ["templates/stage-agent.md", "Среда:"],
-  ["templates/orchestrator-brief.md", "Среда за неделю:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md", "Среда за неделю:"],
   ["references/worker-contract.md", "environment_problems"],
   ["references/lifecycle.md", "mono-tech: approved"],
   ["references/lifecycle.md", "mono-tech-page"],
@@ -6183,65 +6215,65 @@ const STRING_PINS = [
   ["skills/handoff/SKILL.md", "доводка"],
   ["skills/handoff/references/record.md", "Доводка"],
   ["skills/check/references/before-work.md", "scripts/polish-gate.mjs"],
-  ["references/orchestration-delivery.md", "main-final"],
-  ["references/orchestration-delivery.md", "close-polish"],
-  ["references/orchestration-delivery.md", "мобильный выпуск решает владелец"],
+  ["skills/orchestrate/references/delivery.md", "main-final"],
+  ["skills/orchestrate/references/delivery.md", "close-polish"],
+  ["skills/orchestrate/references/delivery.md", "мобильный выпуск решает владелец"],
   ["skills/implement/references/start.md", "node <pack-root>/scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>"],
   // MONO-95: render placeholders replace angle-substitution prose.
-  ["templates/orchestrator-dispatch.md","{{approval}}"],
-  ["templates/orchestrator-dispatch.md","{{attempt}}"],
-  ["templates/orchestrator-dispatch.md","{{base}}"],
-  ["templates/orchestrator-dispatch.md","{{branch}}"],
-  ["templates/orchestrator-dispatch.md","{{round_request}}"],
-  ["templates/orchestrator-dispatch.md","{{wait_round}}"],
-  ["templates/orchestrator-dispatch.md","{{constraints}}"],
-  ["templates/orchestrator-dispatch.md","{{context_seam}}"],
-  ["templates/orchestrator-dispatch.md","{{decisions}}"],
-  ["templates/orchestrator-dispatch.md","{{delivery_skill}}"],
-  ["templates/orchestrator-dispatch.md","{{evidence_root}}"],
-  ["templates/orchestrator-dispatch.md","{{fallback}}"],
-  ["templates/orchestrator-dispatch.md","{{fingerprint}}"],
-  ["templates/orchestrator-dispatch.md","{{gate_ack}}"],
-  ["templates/orchestrator-dispatch.md","{{gate_request}}"],
-  ["templates/orchestrator-dispatch.md","{{gates}}"],
-  ["templates/orchestrator-dispatch.md","{{handshake}}"],
-  ["templates/orchestrator-dispatch.md","{{identity_command}}"],
-  ["templates/orchestrator-dispatch.md","{{issue_body}}"],
-  ["templates/orchestrator-dispatch.md","{{issue_only_config}}"],
-  ["templates/orchestrator-dispatch.md","{{issue}}"],
-  ["templates/orchestrator-dispatch.md","{{label}}"],
-  ["templates/orchestrator-dispatch.md","{{mailbox}}"],
-  ["templates/orchestrator-dispatch.md","{{marker}}"],
-  ["templates/orchestrator-dispatch.md","{{model_routes}}"],
-  ["templates/orchestrator-dispatch.md","{{moves}}"],
-  ["templates/orchestrator-dispatch.md","{{outcome}}"],
-  ["templates/orchestrator-dispatch.md","{{owner_approval}}"],
-  ["templates/orchestrator-dispatch.md","{{pack_version}}"],
-  ["templates/orchestrator-dispatch.md","{{pins_digest}}"],
-  ["templates/orchestrator-dispatch.md","{{pins_file}}"],
-  ["templates/orchestrator-dispatch.md","{{prd}}"],
-  ["templates/orchestrator-dispatch.md","{{preflight_pins}}"],
-  ["templates/orchestrator-dispatch.md","{{product}}"],
-  ["templates/orchestrator-dispatch.md","{{profile}}"],
-  ["templates/orchestrator-dispatch.md","{{project_brief}}"],
-  ["templates/orchestrator-dispatch.md","{{runtime_scripts}}"],
-  ["templates/orchestrator-dispatch.md","{{pack_root}}"],
-  ["templates/orchestrator-dispatch.md","{{snapshot_note}}"],
-  ["templates/orchestrator-dispatch.md","{{source_commit}}"],
-  ["templates/orchestrator-dispatch.md","{{spawn_request}}"],
-  ["templates/orchestrator-dispatch.md","{{spec}}"],
-  ["templates/orchestrator-dispatch.md","{{surface_revision}}"],
-  ["templates/orchestrator-dispatch.md","{{title}}"],
-  ["templates/orchestrator-dispatch.md","{{transport}}"],
-  ["templates/orchestrator-dispatch.md","{{verification_items}}"],
-  ["templates/orchestrator-dispatch.md","{{wait_or_resume}}"],
-  ["templates/orchestrator-dispatch.md","{{worktree}}"],
-  ["templates/orchestrator-dispatch.md","{{writable_roots}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{approval}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{attempt}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{base}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{branch}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{round_request}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{wait_round}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{constraints}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{context_seam}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{decisions}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{delivery_skill}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{evidence_root}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{fallback}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{fingerprint}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{gate_ack}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{gate_request}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{gates}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{handshake}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{identity_command}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{issue_body}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{issue_only_config}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{issue}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{label}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{mailbox}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{marker}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{model_routes}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{moves}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{outcome}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{owner_approval}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{pack_version}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{pins_digest}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{pins_file}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{prd}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{preflight_pins}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{product}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{profile}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{project_brief}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{runtime_scripts}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{pack_root}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{snapshot_note}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{source_commit}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{spawn_request}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{spec}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{surface_revision}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{title}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{transport}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{verification_items}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{wait_or_resume}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{worktree}}"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","{{writable_roots}}"],
 
   ["skills/ship/SKILL.md","templates/ship-status-ux.md"],
   ["templates/ship-output.md","Статус ревью:"],
   ["templates/ship-status-ux.md","Review timeline:"],
-  ["references/orchestration-dispatch.md","orchestration.workerAudience"],
+  ["skills/orchestrate/references/dispatch.md","orchestration.workerAudience"],
   ["skills/issue/SKILL.md","Тематический проект:"],
   ["templates/issue.md","Тематический проект:"],
   ["templates/project-update.md","Тематический проект:"],
@@ -6258,13 +6290,13 @@ const STRING_PINS = [
   ["templates/check-output.md","Следующий unblock:"],
   ["templates/check-output.md","Нарушение контракта:"],
   ["templates/check-output.md","Как починить:"],
-  ["templates/orchestrator-dispatch.md",".orchestrator/"],
-  ["templates/orchestrator-brief.md","Что решаем:"],
-  ["templates/orchestrator-brief.md","Почему сейчас:"],
-  ["templates/orchestrator-brief.md","Что уже доказано:"],
-  ["templates/orchestrator-brief.md","Рекомендация:"],
-  ["templates/orchestrator-brief.md","Решил сам:"],
-  ["templates/orchestrator-brief.md","Нужно от тебя:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md",".orchestrator/"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Что решаем:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Почему сейчас:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Что уже доказано:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Рекомендация:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Решил сам:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Нужно от тебя:"],
   ["references/worker-contract.md","\"issue\""],
   ["references/worker-contract.md","\"stage\""],
   ["references/worker-contract.md","\"status\""],
@@ -6276,20 +6308,20 @@ const STRING_PINS = [
   ["references/worker-contract.md","needs-decision"],
   ["references/worker-contract.md","needs-human"],
   ["references/worker-contract.md","drift-candidate"],
-  ["templates/orchestrator-report.md","workers.json"],
+  ["skills/orchestrate/templates/orchestrator-report.md","workers.json"],
   ["skills/handoff/SKILL.md","references/repair-machine.md"],
   ["skills/handoff/SKILL.md","mono:review artifact"],
   ["skills/review/SKILL.md","references/repair-machine.md"],
   ["skills/review/SKILL.md","- `artifact`"],
   ["skills/check/SKILL.md","references/repair-machine.md"],
   ["skills/check/SKILL.md","repair"],
-  ["templates/orchestrator-dispatch.md","packVersion"],
-  ["templates/orchestrator-dispatch.md","sourceCommit"],
-  ["templates/orchestrator-dispatch.md","surfaceRevision"],
-  ["templates/orchestrator-report.md","packVersion"],
-  ["templates/orchestrator-report.md","sourceCommit"],
-  ["templates/orchestrator-report.md","surfaceRevision"],
-  ["templates/orchestrator-report.md","control.json"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","packVersion"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","sourceCommit"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","surfaceRevision"],
+  ["skills/orchestrate/templates/orchestrator-report.md","packVersion"],
+  ["skills/orchestrate/templates/orchestrator-report.md","sourceCommit"],
+  ["skills/orchestrate/templates/orchestrator-report.md","surfaceRevision"],
+  ["skills/orchestrate/templates/orchestrator-report.md","control.json"],
   ["scripts/verify.mjs","verify-pack-state.mjs"],
   ["references/install.md","packVersion"],
   ["references/install.md","sourceCommit"],
@@ -6302,8 +6334,8 @@ const STRING_PINS = [
   ["skills/implement/SKILL.md","blocked"],
   ["skills/preflight/SKILL.md","blocked"],
   ["skills/ship/SKILL.md","blocked"],
-  ["references/orchestration.md","control.json"],
-  ["references/orchestration-dispatch.md","verify-pack-state.mjs identity"],
+  ["skills/orchestrate/references/orchestration.md","control.json"],
+  ["skills/orchestrate/references/dispatch.md","verify-pack-state.mjs identity"],
   ["skills/orchestrate/SKILL.md","control.json"],
   ["skills/orchestrate/SKILL.md","active"],
   ["skills/orchestrate/SKILL.md","idle"],
@@ -6330,14 +6362,14 @@ const STRING_PINS = [
   ["skills/implement/SKILL.md","lifecycle_state_entity=issue"],
   ["references/worker-contract.md","approval_status=approved-fresh"],
   ["references/issue-only-lane.md","Approval: superseded"],
-  ["templates/orchestrator-dispatch.md","PRD:"],
-  ["templates/orchestrator-dispatch.md","Tech Spec:"],
-  ["templates/orchestrator-dispatch.md","Issue-only marker:"],
-  ["templates/orchestrator-dispatch.md","Verified label:"],
-  ["templates/orchestrator-dispatch.md","Scope fingerprint:"],
-  ["templates/orchestrator-dispatch.md","Issue-only config:"],
-  ["templates/orchestrator-dispatch.md","Owner approval:"],
-  ["templates/orchestrator-dispatch.md","Context seam:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","PRD:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Tech Spec:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Issue-only marker:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Verified label:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Scope fingerprint:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Issue-only config:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Owner approval:"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Context seam:"],
   ["skills/issue/SKILL.md","scripts/resolve-issue-context.mjs"],
   ["skills/issue/SKILL.md","--emit-fingerprint"],
   ["skills/issue/references/decisions.md","--issue <issue-body> --emit-fingerprint"],
@@ -6345,7 +6377,7 @@ const STRING_PINS = [
   ["skills/issue/references/decisions.md","Находка:"],
   ["references/issue-only-lane.md","receipt.review.successors"],
   ["skills/check/references/delivery.md","--source-comments"],
-  ["references/orchestration-dispatch.md","--source-comments"],
+  ["skills/orchestrate/references/dispatch.md","--source-comments"],
   ["skills/issue/SKILL.md","--approval-verified"],
   ["skills/issue/SKILL.md","scripts/resolve-issue-context.mjs"],
   ["skills/issue/SKILL.md","issueOnlyLane.ownerPrincipal"],
@@ -6374,33 +6406,33 @@ const STRING_PINS = [
   ["references/review-rubric.md","needs-fixes"],
   ["references/review-rubric.md","blocked"],
   ["references/install.md",".agents/mono-workflow.config.json"],
-  ["references/orchestration-dispatch.md","claude-code-desktop"],
-  ["references/orchestration-dispatch.md","scope-drift-needs-handoff"],
-  ["references/orchestration-dispatch.md","codex-cli"],
-  ["references/orchestration-dispatch.md","--add-dir"],
-  ["references/orchestration.md","workers.json"],
-  ["references/orchestration-dispatch.md","git worktree add"],
+  ["skills/orchestrate/references/dispatch.md","claude-code-desktop"],
+  ["skills/orchestrate/references/delivery.md","scope-drift-needs-handoff"],
+  ["skills/orchestrate/references/dispatch.md","codex-cli"],
+  ["skills/orchestrate/references/dispatch.md","--add-dir"],
+  ["skills/orchestrate/references/orchestration.md","workers.json"],
+  ["skills/orchestrate/references/dispatch.md","git worktree add"],
   ["references/install.md","\"orchestration\""],
   ["scripts/verify.mjs","watch-workers.mjs"],
-  ["references/orchestration-dispatch.md","thread.started"],
-  ["references/orchestration-delivery.md","watch-workers.mjs"],
-  ["references/orchestration-delivery.md","EVENT:"],
+  ["skills/orchestrate/references/dispatch.md","thread.started"],
+  ["skills/orchestrate/references/delivery.md","watch-workers.mjs"],
+  ["skills/orchestrate/references/delivery.md","EVENT:"],
   ["skills/orchestrate/SKILL.md","watch-workers.mjs"],
   ["skills/orchestrate/SKILL.md","scripts/watch-workers.mjs"],
-  ["references/orchestration-delivery.md","node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product>"],
-  ["references/orchestration.md","recorded-late"],
-  ["references/orchestration.md","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"],
-  ["references/orchestration.md","compaction-safe"],
-  ["references/orchestration.md","fallback"],
-  ["templates/orchestrator-brief.md","Что пошло не так:"],
-  ["templates/orchestrator-brief.md","Контекст: ~N%"],
-  ["templates/orchestrator-compaction-hook.sh","MONO_ORCHESTRATOR_ROOT"],
-  ["templates/orchestrator-compaction-hook.sh","MONO_COMPACTION_FRESHNESS_SECONDS:-300"],
-  ["templates/orchestrator-compaction-hook.sh","MONO_COMPACTION_MAX_DEFERRALS:-3"],
-  ["templates/orchestrator-compaction-hook.sh","get_mtime()"],
-  ["templates/orchestrator-compaction-hook.sh","stat -f %m"],
-  ["templates/orchestrator-compaction-hook.sh","stat -c %Y"],
-  ["templates/compact-instructions.md","workers.json"],
+  ["skills/orchestrate/references/delivery.md","node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product>"],
+  ["skills/orchestrate/references/orchestration.md","recorded-late"],
+  ["skills/orchestrate/references/orchestration.md","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"],
+  ["skills/orchestrate/references/orchestration.md","compaction-safe"],
+  ["skills/orchestrate/references/dispatch.md","fallback"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Что пошло не так:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Контекст: ~N%"],
+  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","MONO_ORCHESTRATOR_ROOT"],
+  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","MONO_COMPACTION_FRESHNESS_SECONDS:-300"],
+  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","MONO_COMPACTION_MAX_DEFERRALS:-3"],
+  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","get_mtime()"],
+  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","stat -f %m"],
+  ["skills/orchestrate/templates/orchestrator-compaction-hook.sh","stat -c %Y"],
+  ["skills/orchestrate/templates/compact-instructions.md","workers.json"],
   ["skills/orchestrate/SKILL.md","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"],
   ["skills/orchestrate/SKILL.md","\"75\""],
   ["skills/orchestrate/SKILL.md","\"PreCompact\""],
@@ -6412,7 +6444,7 @@ const STRING_PINS = [
   ["HANDBOOK.md","test-account"],
   ["HANDBOOK.md","owner-session"],
   ["references/worker-contract.md","pass | deferred | not-run"],
-  ["templates/orchestrator-dispatch.md","references/orchestration-dispatch.md"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","skills/orchestrate/references/dispatch.md"],
   ["skills/implement/SKILL.md","references/worker-contract.md"],
   ["references/worker-contract.md","node '<pack-root>/scripts/verify-pack-state.mjs' identity"],
   ["references/worker-contract.md","--pack-root '<pack-root>'"],
@@ -6420,17 +6452,17 @@ const STRING_PINS = [
   ["references/worker-contract.md","--source-commit"],
   ["references/worker-contract.md","--surface-revision '<dispatch surfaceRevision>'"],
   ["references/ship-feedback-loop.md","gh api repos/<owner>/<repo>/pulls/<n>/reviews --jq '.[] | select(.state==\"PENDING\")'"],
-  ["templates/orchestrator-brief.md","Изменилось после твоего одобрения:"],
-  ["references/orchestration.md","Изменилось после твоего одобрения:"],
-  ["templates/orchestrator-brief.md","Решений от тебя:"],
-  ["templates/orchestrator-brief.md","Можешь потрогать:"],
-  ["templates/orchestrator-brief.md","В работе сейчас:"],
-  ["templates/orchestrator-brief.md","Дальше по очереди:"],
-  ["templates/orchestrator-brief.md","Чем рискуем:"],
-  ["templates/orchestrator-brief.md","Обещал — не сделал:"],
-  ["templates/orchestrator-brief.md","Следующий контакт:"],
-  ["templates/orchestrator-brief.md","Техника (можно не читать):"],
-  ["templates/compact-instructions.md","product_name"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Изменилось после твоего одобрения:"],
+  ["skills/orchestrate/references/orchestration.md","Изменилось после твоего одобрения:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Решений от тебя:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Можешь потрогать:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","В работе сейчас:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Дальше по очереди:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Чем рискуем:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Обещал, не сделал:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Следующий контакт:"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Техника (можно не читать):"],
+  ["skills/orchestrate/templates/compact-instructions.md","product_name"],
   ["references/install.md","git show"],
   ["skills/handoff/references/record.md","references/artifact-intake.md"],
   ["skills/implement/SKILL.md","implemented-needs-preflight"],
@@ -6447,7 +6479,7 @@ const STRING_PINS = [
   ["skills/orchestrate/SKILL.md","templates/orchestrator-dispatch.md"],
   ["skills/orchestrate/SKILL.md","templates/orchestrator-brief.md"],
   ["skills/orchestrate/SKILL.md","templates/orchestrator-report.md"],
-  ["skills/orchestrate/SKILL.md","Session verdicts:"],
+  ["skills/orchestrate/SKILL.md","Итоги сессии:"],
   ["skills/orchestrate/SKILL.md","codex-cli"],
   ["skills/orchestrate/SKILL.md","workers.json"],
   ["skills/orchestrate/SKILL.md","orchestration.transport"],
@@ -6473,8 +6505,8 @@ const STRING_PINS = [
   ["references/review-rubric.md","`advisory-ready`"],
   ["references/review-rubric.md","`needs-fixes`"],
   ["references/review-rubric.md","`blocked`"],
-  ["references/orchestration-delivery.md","EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
-  ["references/orchestration.md","`recorded-late`"],
+  ["skills/orchestrate/references/delivery.md","EVENT:<deadline|wait-done|wake|late-remark|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
+  ["skills/orchestrate/references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
   ["skills/design/references/drawing.md", "«Утверждено»"],
   ["skills/design/references/drawing.md", "«Архив»"],
@@ -6492,10 +6524,10 @@ const STRING_PINS = [
 const REQUIRED_HEADINGS = [
   ["references/qa-skills.md", "Драйверы"],
   ["references/qa-skills.md", "Рубрика разговора"],
-  ["references/orchestration-delivery.md", "Independent QA before merge"],
-  ["references/orchestration-delivery.md", "Current host inputs"],
-  ["references/orchestration-delivery.md", "Final project pass"],
-  ["references/orchestration-delivery.md", "Screen check before review"],
+  ["skills/orchestrate/references/delivery.md", "Независимый QA до слияния"],
+  ["skills/orchestrate/references/delivery.md", "Хостовые входы QA"],
+  ["skills/orchestrate/references/delivery.md", "Итоговый проход проекта и доводка"],
+  ["skills/orchestrate/references/delivery.md", "Сверка экранов до ревью"],
   ["skills/qa/SKILL.md", "Вход"],
   ["skills/qa/SKILL.md", "Ожидания до первого действия"],
   ["skills/qa/SKILL.md", "Копия и данные"],
@@ -6562,8 +6594,8 @@ const REQUIRED_HEADINGS = [
   ["references/repair-machine.md","Class 2 effect fixture: snapshot-sync"],
   ["references/repair-machine.md","Class 2 effect fixture: stale-preflight-cert"],
   ["references/repair-machine.md","Class 2 effect fixture: stale-worker-stop"],
-  ["references/orchestration-dispatch.md","Generated dispatch as audience adapter"],
-  ["references/orchestration-stages.md","Pre-write package review"],
+  ["skills/orchestrate/references/dispatch.md","Приоритет правил и адаптер аудитории"],
+  ["skills/orchestrate/references/stages.md","Ревью пакета до записи"],
   ["templates/prd.md","Акторы"],
   ["templates/prd.md","Текущий процесс"],
   ["templates/prd.md","Требования"],
@@ -6597,15 +6629,15 @@ const REQUIRED_HEADINGS = [
   ["templates/project-update.md","State update"],
   ["templates/project-update.md","Examples"],
   ["templates/project-update.md","Acceptance set"],
-  ["templates/orchestrator-dispatch.md","Assignment"],
-  ["templates/orchestrator-dispatch.md","Goal Contract"],
-  ["templates/orchestrator-dispatch.md","Engine"],
-  ["templates/orchestrator-dispatch.md","Context Snapshot"],
-  ["templates/orchestrator-dispatch.md","AFK Contract"],
-  ["templates/orchestrator-dispatch.md","Mailbox"],
-  ["templates/orchestrator-dispatch.md","Authorization"],
-  ["templates/orchestrator-report.md","Ledger Entry"],
-  ["templates/orchestrator-report.md","Worker Registry"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Задание"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Договор цели"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Среда запуска"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Снимок контекста"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Договор AFK"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Почтовый ящик"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Права и восстановление"],
+  ["skills/orchestrate/templates/orchestrator-report.md","Запись журнала (ledger.md)"],
+  ["skills/orchestrate/templates/orchestrator-report.md","Реестр исполнителей (workers.json)"],
   ["references/lifecycle.md","Artifact Repair"],
   ["references/issue-only-lane.md","Pre-code exit"],
   ["references/issue-only-lane.md","Post-`ready` exit"],
@@ -6634,52 +6666,49 @@ const REQUIRED_HEADINGS = [
   ["references/execution-quality.md","Agent Readiness"],
   ["references/execution-quality.md","Bug And Performance Proof"],
   ["references/execution-quality.md","Architecture Lens"],
-  ["references/orchestration.md","Roles"],
-  ["references/orchestration.md","Stage Ownership"],
-  ["references/orchestration.md","Decision Authority"],
-  ["references/orchestration-dispatch.md","Worker Transports"],
-  ["references/orchestration.md","Mailbox And Ledger"],
-  ["references/orchestration-delivery.md","Monitoring Protocol"],
-  ["references/orchestration.md","Decision Briefs"],
-  ["references/orchestration.md","Resume"],
+  ["skills/orchestrate/references/orchestration.md","Роли и владение этапами"],
+  ["skills/orchestrate/references/orchestration.md","Полномочия и решения"],
+  ["skills/orchestrate/references/dispatch.md","Транспорты и модели исполнителей"],
+  ["skills/orchestrate/references/orchestration.md","Почтовый ящик и журнал"],
+  ["skills/orchestrate/references/delivery.md","Ожидания со сроком и события сторожа"],
+  ["skills/orchestrate/references/orchestration.md","Брифы решений"],
+  ["skills/orchestrate/references/orchestration.md","Возобновление сессии"],
   ["references/questioning.md","Autonomy Defaults"],
   ["references/questioning.md","Orchestrated Mode"],
   ["references/lifecycle.md","Orchestration"],
-  ["references/orchestration-stages.md","Director Discovery"],
-  ["references/orchestration-stages.md","Second Voice"],
-  ["references/orchestration-delivery.md","Heartbeat"],
-  ["references/orchestration.md","Linear Write Verification"],
-  ["references/orchestration.md","Context Budget"],
-  ["templates/compact-instructions.md","НЕМЕДЛЕННОЕ СЛЕДУЮЩЕЕ ДЕЙСТВИЕ"],
-  ["templates/compact-instructions.md","ЖИВЫЕ ВОРКЕРЫ"],
-  ["templates/compact-instructions.md","РЕШЕНИЯ ВЛАДЕЛЬЦА"],
-  ["templates/compact-instructions.md","РЕШИЛ САМ"],
-  ["templates/compact-instructions.md","ТУПИКИ"],
-  ["templates/compact-instructions.md","ПРОТОКОЛЬНЫЕ ГОТЧИ"],
-  ["templates/compact-instructions.md","ОЧЕРЕДЬ ЗАДАЧ"],
-  ["templates/compact-instructions.md","ПРЕДПОЧТЕНИЯ ВЛАДЕЛЬЦА"],
+  ["skills/orchestrate/references/stages.md","Короткий пакет и отдельные этапы"],
+  ["skills/orchestrate/references/stages.md","Встречная проверка и второе мнение"],
+  ["skills/orchestrate/references/orchestration.md","Сверка записей Linear"],
+  ["skills/orchestrate/references/orchestration.md","Бюджет контекста"],
+  ["skills/orchestrate/templates/compact-instructions.md","НЕМЕДЛЕННОЕ СЛЕДУЮЩЕЕ ДЕЙСТВИЕ"],
+  ["skills/orchestrate/templates/compact-instructions.md","ЖИВЫЕ ВОРКЕРЫ"],
+  ["skills/orchestrate/templates/compact-instructions.md","РЕШЕНИЯ ВЛАДЕЛЬЦА"],
+  ["skills/orchestrate/templates/compact-instructions.md","РЕШИЛ САМ"],
+  ["skills/orchestrate/templates/compact-instructions.md","ТУПИКИ"],
+  ["skills/orchestrate/templates/compact-instructions.md","Особенности восстановления"],
+  ["skills/orchestrate/templates/compact-instructions.md","ОЧЕРЕДЬ ЗАДАЧ"],
+  ["skills/orchestrate/templates/compact-instructions.md","ПРЕДПОЧТЕНИЯ ВЛАДЕЛЬЦА"],
   ["references/contracts/tech-spec.md","TS-015 — Observed backend contracts"],
   ["references/contracts/tech-spec.md","TS-016 — Unreachable backend fallback"],
-  ["references/orchestration-dispatch.md","Orchestration Mode Precedence"],
-  ["references/orchestration-dispatch.md","Pack identity gate invocation"],
-  ["templates/orchestrator-dispatch.md","Gate Phase"],
-  ["references/orchestration.md","Cost Telemetry"],
-  ["templates/orchestrator-brief.md","Цена волны (Wave Cost Summary)"],
-  ["templates/orchestrator-brief.md","Целостность брифа (Brief Integrity)"],
-  ["templates/orchestrator-brief.md","Статус (Status Update)"],
-  ["templates/orchestrator-brief.md","Итог волны (Wave Report)"],
+  ["skills/orchestrate/references/dispatch.md","Песочница и проверка пака"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Фаза старта"],
+  ["skills/orchestrate/references/orchestration.md","Учёт цены"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Цена волны"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Целостность брифа"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Статус"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Итог волны"],
   ["references/human-friendly-output.md","Product Language For The Owner"],
   ["skills/check/SKILL.md","Mono Check"],
   ["skills/deploy/SKILL.md","Mono Deploy"],
   ["skills/handoff/SKILL.md","mono:handoff"],
   ["skills/issue/SKILL.md","mono:issue"],
-  ["skills/orchestrate/SKILL.md","Mono Orchestrate"],
+  ["skills/orchestrate/SKILL.md","mono:orchestrate"],
   ["skills/preflight/SKILL.md","Mono Preflight"],
   ["skills/review/SKILL.md","Mono Review"],
   ["skills/ship/SKILL.md","Mono Ship"],
   ["templates/ship-status-ux.md","Ship status UX (interactive mode)"],
   ["references/readiness-gates.md","Review Gate Policy"],
-  ["references/orchestration-stages.md","Unavailable route"],
+  ["skills/orchestrate/references/stages.md","Недоступный маршрут"],
   ["templates/prd.md","PRD Template"],
   ["templates/tech-spec.md","Tech Spec Template"],
   ["templates/issue.md","Issue Template"],
@@ -6688,7 +6717,7 @@ const REQUIRED_HEADINGS = [
   ["references/review-rubric.md","Checks"],
   ["AGENTS.md","Source Of Truth"],
 
-  ["references/orchestration-dispatch.md","Claude worker transports"],
+  ["skills/orchestrate/references/dispatch.md","Транспорты Claude"],
   ["references/issue-only-lane.md","Marker ≠ Route-Record"],
   ["references/issue-only-lane.md","The Context Contract (the seam)"],
   ["references/issue-only-lane.md","The Resolver"],
@@ -6710,18 +6739,17 @@ const REQUIRED_HEADINGS = [
   ["references/artifact-intake.md","Configured Artifact Roots"],
   ["references/readiness-gates.md","Risk Classification"],
 
-  ["references/orchestration-dispatch.md","Sandbox ladder"],
-  ["references/orchestration-dispatch.md","Worker model selection"],
+  ["skills/orchestrate/references/dispatch.md","Выбор модели исполнителя"],
   ["references/install.md","Project Config Contract"],
-  ["templates/orchestrator-brief.md","Эталоны первого продукта"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Эталоны первого продукта"],
   ["HANDBOOK.md","Skills"],
 
-  ["references/orchestration-dispatch.md","Direct Start and Optional Handshake"],
-  ["skills/orchestrate/SKILL.md","Local compaction wiring"],
+  ["skills/orchestrate/references/dispatch.md","Прямой старт и старый handshake"],
+  ["skills/orchestrate/SKILL.md","Локальная отсрочка сжатия"],
   ["references/lifecycle.md","Deploy"],
   ["references/install.md","Project Policy"],
   ["references/worker-contract.md","Worker Report"],
-  ["templates/orchestrator-dispatch.md","Worker Dispatch Prompt"],
+  ["skills/orchestrate/templates/orchestrator-dispatch.md","Шаблон задания исполнителю"],
   ["references/ship-feedback-loop.md","Review Bot Configuration Check"],
   ["references/ship-feedback-loop.md","Published Replies"],
   ["references/ship-feedback-loop.md","Green Exit"],
@@ -6730,18 +6758,18 @@ const REQUIRED_HEADINGS = [
   ["references/lifecycle.md","Linear Lifecycle"],
   ["AGENTS.md","AGENTS.md"],
   ["references/issue-only-lane.md","Issue-Only Lane Foundation"],
-  ["references/orchestration.md","Orchestration Policy"],
+  ["skills/orchestrate/references/orchestration.md","Политика оркестрации"],
   ["references/contracts/issue.md","Issue artifact contract"],
   ["references/questioning.md","Questioning Policy"],
-  ["templates/orchestrator-brief.md","Шаблоны оркестратора: бриф и статус"],
+  ["skills/orchestrate/templates/orchestrator-brief.md","Шаблоны оркестратора: бриф и статус"],
   ["HANDBOOK.md","Mono Agent Workflow"],
   ["references/install.md","Plugin Installation and Compatibility"],
-  ["templates/compact-instructions.md","Orchestrator Compaction Instructions"],
-  ["templates/orchestrator-report.md","Worker Report And Ledger Shapes"],
+  ["skills/orchestrate/templates/compact-instructions.md","Инструкции сжатия контекста оркестратора"],
+  ["skills/orchestrate/templates/orchestrator-report.md","Шаблоны отчётов, реестра и журнала"],
   ["references/readiness-gates.md","Readiness Gates"],
   ["references/human-friendly-output.md","Human-Friendly Workflow Output"],
   ["templates/project-update.md","Project Update Template"],
-  ["templates/orchestrator-report.md","Model provenance"],
+  ["skills/orchestrate/templates/orchestrator-report.md","Происхождение модели"],
   ["references/lifecycle.md","Delivery"],
   ["references/lifecycle.md","Ship"],
   ["HANDBOOK.md","Workflow"],
@@ -7051,7 +7079,7 @@ const MACHINE_TOKENS = new Set([
   "Scope fingerprint",
   "Scope fingerprint:",
   "Scope fingerprint: <fresh whole-body SHA-256, or `n/a (project-first)`>",
-  "Session verdicts:",
+  "Итоги сессии:",
   "Ship certificate:",
   "Ship certificate: <found/missing/stale>",
   "Tech Spec:",
@@ -7207,9 +7235,15 @@ const MACHINE_TOKENS = new Set([
   "references/issue-only-lane.md",
   "references/lifecycle.md",
   "references/orchestration.md",
-  "references/orchestration-stages.md",
-  "references/orchestration-dispatch.md",
-  "references/orchestration-delivery.md",
+  "skills/orchestrate/references/orchestration.md",
+  "skills/orchestrate/references/stages.md",
+  "skills/orchestrate/references/dispatch.md",
+  "skills/orchestrate/references/delivery.md",
+  "skills/orchestrate/templates/compact-instructions.md",
+  "skills/orchestrate/templates/orchestrator-brief.md",
+  "skills/orchestrate/templates/orchestrator-compaction-hook.sh",
+  "skills/orchestrate/templates/orchestrator-dispatch.md",
+  "skills/orchestrate/templates/orchestrator-report.md",
   "references/worker-contract.md",
   "references/questioning.md",
   "references/readiness-gates.md",
@@ -7295,7 +7329,7 @@ const MACHINE_TOKENS = new Set([
   "Нужно от тебя (<N> решений):",
   "Нужно от тебя:",
   "Нужно твоё решение:",
-  "Обещал — не сделал:",
+  "Обещал, не сделал:",
   "Почему сейчас:",
   "Предложенные исправления:",
   "Расхождения:",
@@ -7399,9 +7433,9 @@ function validateDocumentSkeleton() {
       fail(`${file}: changed section step skeleton ${section}`);
   }
   for (const [file, tokens] of [
-    ["templates/orchestrator-dispatch.md", ["handshake", "profile", "wait-round"]],
-    ["references/orchestration-dispatch.md", ["handshake", "profile", "procStart"]],
-    ["references/orchestration-delivery.md", ["procStart", "stallSec"]],
+    ["skills/orchestrate/templates/orchestrator-dispatch.md", ["handshake", "profile", "wait-round"]],
+    ["skills/orchestrate/references/dispatch.md", ["handshake", "profile", "procStart"]],
+    ["skills/orchestrate/references/delivery.md", ["procStart", "stallSec"]],
   ]) for (const token of tokens) assertIncludes(file, token);
   for (const [file, tokens] of [
     ["templates/issue.md", ["# Предприменение", "sha256 `", "```text"]],
@@ -7412,9 +7446,9 @@ function validateDocumentSkeleton() {
     if (!read(file).split("\n").some((line) => /^#{1,6}\s+/.test(line) && line.replace(/^#{1,6}\s+/, "").trim() === heading)) fail(`${file}: missing required heading ${heading}`);
   }
   // MONO-481: the screen check section names the pin and the host result it waits for.
-  const screenSection = documentSection(read("references/orchestration-delivery.md"), "Screen check before review");
+  const screenSection = documentSection(read("skills/orchestrate/references/delivery.md"), "Сверка экранов до ревью");
   for (const token of ["screenCheck", "screen-check/<head>.json"])
-    if (requireMachineToken(token) && !(screenSection ?? []).join("\n").includes(token)) fail(`references/orchestration-delivery.md: Screen check before review missing ${token}`);
+    if (requireMachineToken(token) && !(screenSection ?? []).join("\n").includes(token)) fail(`skills/orchestrate/references/delivery.md: Сверка экранов до ревью missing ${token}`);
   failures.push(...laneFieldFaults(read("references/issue-only-lane.md")));
   validateSettingsCheckEntries();
   console.log(`Prose-pin counter = ${rejectedStringPins}; machine-token list self-check ${rejectedStringPins ? "red" : "green"}.`);
@@ -7423,7 +7457,7 @@ function validateDocumentSkeleton() {
 // reference or (implement, inside the delivery read budget) the command itself; later releases keep the marker (U17).
 function validateSettingsCheckEntries() {
   for (const token of ["orchestration.tools", "orchestration.codex.mcpServers", "addTool", "missingMcpServers"])
-    assertIncludes("references/orchestration-dispatch.md", token);
+    assertIncludes("skills/orchestrate/references/dispatch.md", token);
   assertIncludes("references/settings-check.md", "scripts/settings-check.mjs");
   assertIncludes("scripts/settings-defaults.json", "\"fullSet\": true");
   const modes = packDefaults().greptileModes;
@@ -7457,7 +7491,7 @@ function validateLandingSurface() {
   assertIncludes("HANDBOOK.md", "collector-heartbeat.json");
   assertIncludes("HANDBOOK.md", "waitRoundTimeoutSec");
   for (const token of ["<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}"])
-    assertIncludes("templates/orchestrator-dispatch.md", token);
+    assertIncludes("skills/orchestrate/templates/orchestrator-dispatch.md", token);
   assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");
   assertIncludes("scripts/settings-defaults.json", "\"ciVerification\": null");
   for (const file of ["references/worker-contract.md", "skills/implement/SKILL.md", "skills/preflight/SKILL.md", "skills/ship/SKILL.md"]) {
@@ -7472,7 +7506,7 @@ function validateLandingSurface() {
   for (const token of ["landing", "serialPaths", "changelog", "fragmentDir", "target", "heading", "validation", "check", "timeoutSec", "install", "per-merge", "wave-drain", "release", "--release", "--no-renames", "landing.serialPaths", "serial path touched: <path>", "landing policy requires pinned dispatch"])
     assertIncludes("references/landing.md", token);
   for (const token of ["<!-- landing:start -->", "<!-- landing:end -->", "{{landing_paths}}", "{{landing_fragments}}", "{{landing_release}}"])
-    assertIncludes("templates/orchestrator-dispatch.md", token);
+    assertIncludes("skills/orchestrate/templates/orchestrator-dispatch.md", token);
   for (const [file, targets] of [["skills/handoff/SKILL.md", ["references/landing.md#scheduling"]], ["skills/orchestrate/SKILL.md", ["references/landing.md#scheduling"]]])
     for (const target of targets) {
       requireMachineToken(target);
@@ -7488,7 +7522,7 @@ function validateLandingSurface() {
     assertIncludes("references/landing.md", token);
   for (const token of ["landing-guard.mjs", "landing-drain.mjs", "requireQaPassed"])
     assertIncludes("scripts/deploy.mjs", token);
-  if (documentSection(read("references/orchestration-delivery.md"), "Deploy and closeout") === null) fail("orchestration: missing Deploy and closeout section");
+  if (documentSection(read("skills/orchestrate/references/delivery.md"), "Выкладка и закрытие") === null) fail("orchestration: missing Выкладка и закрытие section");
   if (documentSection(read("AGENTS.md"), "Change Discipline") === null) fail("AGENTS: missing Change Discipline section");
   assertIncludes("AGENTS.md", "changelog.d/<ISSUE-KEY>.md");
 }
@@ -7650,9 +7684,9 @@ function validateDocumentBoundaries() {
   }
   for (const file of ["skills/ship/SKILL.md", "templates/ship-output.md"]) if (read(file).includes("pr-created")) fail(`${file}: retired terminal status pr-created`);
   for (const file of ["skills/preflight/SKILL.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples/consumer-dogfood.md"]) if (read(file).includes("`tiny` ->")) fail(`${file}: duplicate canonical review route`);
-  const dispatch = read("templates/orchestrator-dispatch.md");
+  const dispatch = read("skills/orchestrate/templates/orchestrator-dispatch.md");
   if (dispatch.includes("pass | deferred | not-run")) fail("dispatch duplicates the report's verification status dictionary");
-  const report = read("templates/orchestrator-report.md") + read("references/worker-contract.md");
+  const report = read("skills/orchestrate/templates/orchestrator-report.md") + read("references/worker-contract.md");
   const records = fencedBlocks(report).filter((block) => block.trim().startsWith("{"));
   if (!records.length) fail("report must keep its JSON machine shapes");
   // surfaceRevision is numeric in both report and registry examples, not a
@@ -7707,7 +7741,7 @@ function validateAe6Fixtures(mode = "all") {
     for (const [name, heading] of [
       ["skills/implement/SKILL.md", "Как ты думаешь"],
       ["references/issue-only-lane.md", "Post-`ready` exit"],
-      ["references/orchestration.md", "Cost Telemetry"],
+      ["skills/orchestrate/references/orchestration.md", "Учёт цены"],
     ]) change(name, (text) => {
       const paragraph = documentSection(text, heading)?.join("\n").split(/\n\s*\n/)
         .map((block) => block.trim()).find((block) => /^\p{L}/u.test(block) &&

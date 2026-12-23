@@ -118,6 +118,35 @@ export function extractSizeForecast(issueText) {
   return unique.length === 1 ? unique[0] : null;
 }
 
+// Counts unresolved items in PRD's «Открытые вопросы» using the same parser/section rules as extractSnapshot.
+// Fails safe to 1 on an unclosed fence or duplicate section so open questions are never dropped by short extraction.
+export function countOpenPrdQuestions(prdText) {
+  if (typeof prdText !== "string" || !prdText.trim()) return 0;
+  const document = parseDocument(prdText);
+  if (document.unclosedFence) return 1;
+  let node;
+  try { node = findSection(document, "Открытые вопросы", false); } catch { return 1; }
+  if (!node) return 0;
+  const NONE = /^(?:нет|открытых вопросов нет|вопросов нет|все вопросы решены|none|n\/a|[-—–])\.?$/iu;
+  let count = 0;
+  let inItem = false;
+  for (const raw of visibleText(document, node).split("\n").slice(1)) {
+    const trimmed = raw.trim();
+    if (!trimmed) { inItem = false; continue; }
+    const itemMatch = /^(?:[-*]|\d+[.)])\s+(.+)$/u.exec(trimmed);
+    if (itemMatch) {
+      const text = itemMatch[1].trim();
+      if (text && !NONE.test(text)) count += 1;
+      inItem = true;
+      continue;
+    }
+    if (inItem && /^[ \t]+/.test(raw)) continue;
+    inItem = false;
+    if (!NONE.test(trimmed)) count += 1;
+  }
+  return count;
+}
+
 function definitions(document, name) {
   return [...walk(document.root)].filter(node => node.id).map(node => ({
     node, id: node.id, document: name, start: node.start, end: node.type === "heading" ? node.contentEnd : node.end,

@@ -1,0 +1,126 @@
+# Шаблон задания исполнителю
+
+<!-- generator:start -->
+Генератору: заполни плейсхолдеры по `skills/orchestrate/references/dispatch.md` (`orchestration.workerAudience`, по умолчанию `gpt-worker`), не смягчая правила скилла. Передавай обеим аудиториям точные факты, пути, хэши, критерии проверки и команду `verify-pack-state.mjs identity`. Для Codex прогони `orchestrator/spawn.mjs --pins {{spawn_request}}`; для Claude `runtime.mjs --role worker-claude --worktree {{worktree}} --base {{base}}`. Копируй `modelRoutes` из базового конфига без изменений. При `--preapply` добавь блок «Предприменённые изменения» с ревизией и таблицей путей/sha256.
+<!-- generator:end -->
+
+## Задание
+
+- Issue: {{issue}} ({{title}})
+- Скилл доставки: mono:deliver
+- Попытка: {{attempt}}
+- handshake: {{handshake}} (по умолчанию direct; опционально legacy wait|resume)
+- profile: {{profile}} (по умолчанию full; short: tiny/standard, critical null, afk true, openDecisions 0)
+- pins: {{pins_file}} / {{pins_digest}} (неизменны; передавай `--pins {{pins_file}}` в `ship-pr.mjs check`)
+- Gate request: {{gate_request}} (lock/pins/worktree/branch/base)
+- Pack root: {{pack_root}}
+- Runtime scripts: {{runtime_scripts}}
+- Product: {{product}}
+- evidenceRoot: {{evidence_root}} (вне корней записи исполнителя)
+- Model routes: {{model_routes}}
+- Preflight pins: {{preflight_pins}}
+- workerWritableRoots: {{writable_roots}} (внутри корня оркестратора только `reports/`; скопируй в `capsule.writable_roots`)
+- Сбор ревью: коллектор запускает `collect:true` вне песочницы; исполнитель только `collect:false`
+- Round request: {{round_request}}
+- Worktree/branch: {{worktree}} / {{branch}}
+- Сессия исполнителя: `{{issue}}: mono-deliver` | Карточка: `{{issue}}: доставка`
+- packVersion: `{{pack_version}}` | sourceCommit: `{{source_commit}}` | surfaceRevision: `{{surface_revision}}`
+
+<!-- landing:start -->
+## Посадка
+
+- Общие пути: {{landing_paths}}
+- Каталог записей: {{landing_fragments}}
+- Задача-релиз: {{landing_release}}
+
+<!-- landing:end -->
+
+<!-- host-verification:start -->
+## Проверка на хосте
+
+Закреплено `hostVerification: true`: коллектор проверяет закоммиченную голову на хосте до круга ревью (в Mono на macOS зелёный CI и точечные тесты покрывают обычные круги; релиз требует полной проверки). Не запускай полную проверку в песочнице и не паркуйся: прогони точечные тесты, отметь полную как `unverified` / `deferred` («проверка на хосте в круге ревью»), закоммить и запроси круг без `workerVerification`. При `verification failed on this head on the host` исправь по логу и запроси круг снова (при сбое среды повтори ту же голову со следующим номером сбора).
+
+<!-- host-verification:end -->
+<!-- ci-verification:start -->
+## Проверка через CI
+
+Закреплено `ciVerification` (`{{ci_verification_check}}`): коллектор ждёт зелёный CI на точной голове параллельно с ревью и пишет `verification.source` (`ci`, `host`, `worker`). Не запускай полную проверку и не передавай `workerVerification`: прогони точечные тесты, закоммить, запушь черновик PR и запроси круг. Без `hostVerification` запускай полную проверку и отправляй новый запрос с `workerVerification` только после отказа коллектора по fallback с указанием этой головы.
+
+<!-- ci-verification:end -->
+<!-- live-run:start -->
+Для этой задачи закреплён `liveRun`: запроси ревью сразу после отчёта о коде. Ship дождётся прогона оркестратора на текущей голове; при провале чини в той же попытке.
+<!-- live-run:end -->
+## Запрос сбора
+
+Подставь закоммиченный SHA вместо `HEAD` в `head` и `collectionId` и увеличивай номер сбора при повторе. В каталоге задания исполнителю открыты только `snapshot/design.json` и `snapshot/design/*.{png,json}`. Запускай `collect:false`; при exit 2 запиши `{"issue","attempt","request":<returned publishRequest>}` в файл запроса круга, один раз вызови `{{wait_round}}` напрямую на переднем плане (без обёрток, цепочек и опроса; Codex с пустым стандартным вводом и окном 30m, Claude чистым Bash, Antigravity ждёт уведомления), затем снова `collect:false`. Так же одиночно вызывай `ship-pr.mjs ready`.
+
+```json
+{{collection_request}}
+```
+
+## Договор цели
+
+- Результат: {{outcome}}
+- Критерии проверки: {{verification_items}}
+  Сохрани дословно и по порядку в `verification_items` по `references/worker-contract.md`.
+- Ограничения: {{constraints}}
+- Смена подхода: {{approach_change}}
+- При сбое проверки сообщай честно, без обхода.
+
+## Среда запуска
+
+- Транспорт: {{transport}} | Скилл доставки: {{delivery_skill}} (для `codex-cli` прочитай полностью)
+- Конфиг продукта: `.agents/mono-workflow.config.json`
+- Проверка пака: {{identity_command}} (одинарные кавычки, exit 0, `pack-state: identity verified`, не подменяй `SURFACE_REVISION`)
+- Песочница: штатные настройки хоста (запись {{writable_roots}}, сеть включена), границы фаз сохраняются
+- Отчёт: {{mailbox}}; запасной {{fallback}}
+
+<!-- claude-delivery:start -->
+### Особенности доставки в Claude Code
+
+Начинай сразу (если явно не заданы старые `gates` под `resume`; `wait` не поддерживается). Запускай `node '<pack-root>/scripts/delivery-state.mjs' wait-round --request '<round request>'` на переднем плане, без фона и опроса. Не добавляй `echo "exit=$?"`: код уже в результате. При `permission_denied` повтори один раз чистую команду; только второй отказ ведёт к остановке с отчётом. Выход из черновика разрешает только зелёный `collect:false`; укажи отличия доставки в сертификате. Финальный ответ без отчёта попытки не зелёный и не парковка. Не печатай секреты.
+<!-- claude-delivery:end -->
+
+```bash
+{{identity_command}}
+```
+
+## Снимок контекста
+
+Цепочка предшественников: {{chain_context}}
+Дизайн (прочитай PNG/JSON из снимка до UI-кода, не копируй в worktree): {{design_context}}
+Состав снимка: {{snapshot_note}}.
+
+Запись утверждения:
+{{approval}}
+
+- Бриф: {{project_brief}}
+- PRD: {{prd}}
+- Tech Spec: {{spec}}
+- Задача: {{issue_body}}
+- Issue-only marker: {{marker}}
+- Verified label: {{label}}
+- Scope fingerprint: {{fingerprint}}
+- Issue-only config: {{issue_only_config}}
+- Owner approval: {{owner_approval}}
+- Context seam: {{context_seam}}
+- Решения: {{decisions}}
+
+## Фаза старта
+
+Прямой старт: начинай сразу после проверки пака и `gate.mjs start --request {{gate_request}}`.
+- {{wait_or_resume}} | Переходы: {{moves}} | Gates: {{gates}} | Старый ack: {{gate_ack}} (запасной {{fallback}}/{{issue}}-gate-ack-a{{attempt}}.json)
+
+## Договор AFK
+
+Следуй `references/worker-contract.md`: одна задача, без передачи работы дальше другим агентам и без вопросов пользователю (`AskUserQuestion` / `request_user_input*`, блокеры в почтовый ящик), отчёт перед остановкой. Ты единственный писатель отчётов, комментариев и статусов своей задачи в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением. Оркестратор пишет только стартовые переходы старого handshake, «Изменение задачи», «Живой прогон: ...» и свои публикации QA.
+
+## Почтовый ящик
+
+- Итоговый отчёт: {{mailbox}}/{{issue}}-mono-deliver.json (запасной {{fallback}}/{{issue}}-mono-deliver.json), формат Worker Report в `references/worker-contract.md`.
+- Пиши при завершении, блокере или остановке (кроме пройденного ack). Никогда не коммить `.orchestrator/`.
+
+## Права и восстановление
+
+- Разрешено: эта задача, её записи в Linear MCP, push/PR в `mono:ship`. Запрещено: чужие задачи, слияние, выкладка, закрытие, состояние оркестратора.
+- При продолжении потока перечитай комментарий «Изменение задачи» по ссылке, повтори проверку пака и продолжи от последней капсулы. Записанный запрос круга сначала дождись; `request.collectionId=preflight-collect:HEAD:n` с ростом `n`. Смена риска или прав записи идёт новой попыткой на той же ветке.

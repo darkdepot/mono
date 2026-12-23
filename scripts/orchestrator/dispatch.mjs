@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commentsPath, decisionRoots, evidenceStorage, localGrantStamp, outsideUserTemp, protectedInput, protectedLocation, workerGrants } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
-import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
+import { extractSnapshot, section, extractSizeForecast, countOpenPrdQuestions } from "./snapshot.mjs";
 import { TSHIRT_SIZES } from "../change-size.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
@@ -32,6 +32,33 @@ const run = (script, args, options = {}) => {
   catch (error) { throw new Error([error.stdout, error.stderr, error.message].filter(Boolean).join("\n")); }
 };
 const read = (dir, name) => fs.readFileSync(path.join(dir, name), "utf8");
+
+function isValidVerification(verification) {
+  return typeof verification?.command === "string" && verification.command.trim().length > 0 &&
+    Array.isArray(verification.args) && verification.args.every(arg => typeof arg === "string");
+}
+
+function hasGitFile(repo, base, file) {
+  try {
+    execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "cat-file", "-e", `${base}:${file}`], { cwd: repo, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function defaultVerificationAtBase(repo, base, baseConfig) {
+  const configured = baseConfig?.orchestration?.dispatch?.verification;
+  if (configured !== undefined) return configured;
+  if (hasGitFile(repo, base, "scripts/verify.mjs")) return { command: "node", args: ["scripts/verify.mjs"] };
+  if (hasGitFile(repo, base, "package.json")) {
+    try {
+      const pkg = JSON.parse(git(repo, "show", `${base}:package.json`));
+      if (typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim()) return { command: "npm", args: ["test"] };
+    } catch {}
+  }
+  return null;
+}
 
 export function renderDispatch(template, values) {
   let source = template.replace(/<!-- generator:start -->[\s\S]*?<!-- generator:end -->\s*/u, "");
@@ -165,7 +192,10 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const critical = args.critical ?? settings.critical ?? null;
   if (!RISK_KEYS.slice(0, 4).includes(risk) || (critical !== null && (risk !== "risky" || !critical.trim()))) throw new Error("approved risk/critical required");
   const afk = /^\s*AFK\b/u.test(section(body, "Готовность агента", true).split("\n").slice(1).join("\n"));
-  const openDecisions = Number(args["open-decisions"] ?? settings.openDecisions);
+  const rawOpenDecisions = args["open-decisions"] ?? settings.openDecisions;
+  const openDecisions = rawOpenDecisions !== undefined
+    ? Number(rawOpenDecisions)
+    : (prdFile !== null ? countOpenPrdQuestions(prdFile) : 0);
   if (!Number.isInteger(openDecisions) || openDecisions < 0) throw new Error("--open-decisions must explicitly count unresolved decisions");
   let profile = args.profile ?? (args["full-snapshot"] || !["tiny", "standard"].includes(risk) || critical || !afk || openDecisions ? "full" : "short");
   const handshake = args.handshake ?? "direct";
@@ -178,8 +208,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves must be an array");
   const gates = args.gates ? control("gates") : [];
   if (!Array.isArray(gates) || new Set(gates).size !== gates.length || gates.some(gate => typeof gate !== "string" || !gate.trim())) throw new Error("invalid gates");
-  const verification = args.verification ? control("verification") : settings.verification;
-  if (typeof verification?.command !== "string" || !verification.command.trim() || !Array.isArray(verification.args) || verification.args.some(arg => typeof arg !== "string")) throw new Error("explicit verification command/args required");
+  let verification = args.verification ? control("verification") : settings.verification;
+  if (verification !== undefined && !isValidVerification(verification)) throw new Error("explicit verification command/args required");
   if (args.verification && settings.verification && canonical(verification) !== canonical(settings.verification)) {
     console.error(`Warning: --verification (${verification.command} ${verification.args.join(" ")}) differs from orchestration.dispatch.verification (${settings.verification.command} ${settings.verification.args.join(" ")}); release verification uses orchestration.dispatch.verification`);
   }
@@ -209,6 +239,12 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     throw new Error(`owner approval: standing release candidate changed after verification (approved ${ownerCheck.standingRelease.candidate}, current origin/main ${base}); the task does not start`);
   }
   const baseConfig = baseModelConfig(repo, base);
+  if (verification === undefined) {
+    verification = defaultVerificationAtBase(repo, base, baseConfig);
+    if (!isValidVerification(verification)) {
+      throw new Error("Не задана команда проверки: укажи --verification, настрой orchestration.dispatch.verification или добавь scripts/verify.mjs либо scripts.test в package.json на origin/main.");
+    }
+  }
   screenCheckPinned(baseConfig, null); // Refuse both switches on BASE before any worktree or snapshot work.
   const deliveryPins = dispatchDeliveryPins(baseConfig, packRoot);
   if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
@@ -334,14 +370,17 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval, marker: lane?.marker ?? "n/a (project-first)", label: lane?.label ?? "n/a (project-first)",
         fingerprint: issueOnly ? lane.fingerprint : "n/a (project-first)", issue_only_config: lane?.config ?? "n/a (project-first)", owner_approval: lane?.ownerApproval ?? "n/a (project-first)",
         context_seam: JSON.stringify(seam), decisions: approval, moves: JSON.stringify(moves), gates: JSON.stringify(gates), gate_ack: ack,
-        wait_or_resume: gates.length ? (handshake === "wait" ? `After writing ack run: ${waitCommand(ack)} (or fallback ${waitCommand(fallbackAck)}).` : "Stop after ack; resume carries read-back.") : "Direct start — no two-phase gate acknowledgement required.",
-        approach_change: approach ? approach.reason : "none (first approach or a retry after an environment or critical cause)",
-        snapshot_note: extracts.note ?? "Referenced definitions with transitive coverage and always-included common sections", spawn_request: spawnFile, base,
-        chain_context: chainSnapshot ? JSON.stringify(chainSnapshot, null, 2) : 'No Blocked by predecessor within this package.',
-        design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'No approved mockup for this task; apply textual taste rules from Issue context.' };
+        wait_or_resume: gates.length ? (handshake === "wait" ? `После записи ack выполни: ${waitCommand(ack)} (или запасной ${waitCommand(fallbackAck)}).` : "Остановись после ack; продолжение передаст обратное чтение.") : "Прямой старт: подтверждение двухфазных ворот не требуется.",
+        approach_change: approach ? approach.reason : "нет (первый подход или повтор после сбоя среды или критичной причины)",
+        snapshot_note: extracts.note === "Issue-only snapshot: Issue, approval, marker and label." ? "Снимок задачи без проекта: задача, утверждение, маркер и метка."
+          : extracts.note === "Short package snapshot: Issue, short decision and approval." ? "Снимок короткого пакета: задача, короткое решение и утверждение."
+          : extracts.note === "Full snapshot requested." ? "Запрошен полный снимок."
+          : (extracts.note ?? "Упомянутые определения с транзитивным покрытием и общие разделы"), spawn_request: spawnFile, base,
+        chain_context: chainSnapshot ? JSON.stringify(chainSnapshot, null, 2) : 'В этом пакете нет предшественников из Blocked by.',
+        design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'Утверждённого макета для этой задачи нет; опирайся на текстовые правила вкуса из контекста задачи.' };
       if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
         landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
-      const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
+      const template = fs.readFileSync(layout.file("skills/orchestrate/templates/orchestrator-dispatch.md"), "utf8");
       // Publish the retry request last. A prior spawn.json must never authorize
       // a partially rendered prompt, even when an attempt number is reused.
       let prompt = renderDispatch(template, values);
@@ -427,7 +466,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
 if (isMain(import.meta.url)) {
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake direct|wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL]\nExplicit facts: --open-decisions N --verification JSON [--moves JSON] [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. Starts directly without watcher pulse, control.state admission, or two-phase ACK; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake direct|wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse, control.state admission, or two-phase ACK; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

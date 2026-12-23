@@ -36,7 +36,7 @@ remark, a red CI check, or an owner remark opens another round; at the cap clean
 is final with no exceptions. Run a behavior change's main scenario before the
 first round. For pack skills and stages run by the orchestrator in the test
 Linear workspace, `dispatch.mjs --live-run` lets review start with the host run
-pending. [Ship waits for the result on its head](references/orchestration-delivery.md#live-run).
+pending. [Ship waits for the result on its head](skills/orchestrate/references/delivery.md#живой-прогон).
 A task change («Изменение задачи») keeps the strict path's count and gives the
 fast path one more round within the hard cap, even on an unchanged head. Round 1
 reads the whole change and blocks only on reachable breakage in normal operation
@@ -50,7 +50,7 @@ checks only whether round 2's blockers are fixed and demotes any new finding to
 a non-blocking Triage item. The checker rechecks P0/P1 findings of a `risky`
 task and urgent managed on-demand bot remarks on either path; open green CI
 findings drop. The collector uses subscription logins for the pinned review roles. A family match is marked
-«одна семья». A logged-out CLI whose role has to run gives `not-reviewed`. The Claude login refreshes itself: before each Claude role on the host, and every five minutes from the watcher while a worker is registered; a role that fails on an expired login names it («вход Claude истёк или не найден»), gets one refresh and one relaunch. Spawn and resume first check each pinned role's CLI login in the profile it runs with, a second Claude profile included, and refuse with `login-expired` and the profile to log in without spending the attempt; the watcher re-checks hourly. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag; two in a row on one head park `blocked`, and a pair is retried by resuming the worker with `reviewRetry` after the host or the cause is fixed, never with a task change; a `review` pair names the work's cause on its blocked line (a malformed or incomplete answer, incomplete coverage, a refused model fallback, unreadable or binary files, a CLI that could not start) and mentions the CLI login only when a login failed. See [review rounds](references/orchestration-delivery.md#review-rounds).
+«одна семья». A logged-out CLI whose role has to run gives `not-reviewed`. The Claude login refreshes itself: before each Claude role on the host, and every five minutes from the watcher while a worker is registered; a role that fails on an expired login names it («вход Claude истёк или не найден»), gets one refresh and one relaunch. Spawn and resume first check each pinned role's CLI login in the profile it runs with, a second Claude profile included, and refuse with `login-expired` and the profile to log in without spending the attempt; the watcher re-checks hourly. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag; two in a row on one head park `blocked`, and a pair is retried by resuming the worker with `reviewRetry` after the host or the cause is fixed, never with a task change; a `review` pair names the work's cause on its blocked line (a malformed or incomplete answer, incomplete coverage, a refused model fallback, unreadable or binary files, a CLI that could not start) and mentions the CLI login only when a login failed. See [review rounds](skills/orchestrate/references/delivery.md#круги-ревью-и-доработка).
 A large change (over about 200 KB of diff, or over the engine's input limit: Codex 1,000,000 bytes, Claude 800,000) is reviewed in small file groups of about 200 KB of diff, files of one directory together, a large file by its hunks (one indivisible hunk over 200 KB gets a group of its own up to the engine limit), with the same contract and open findings in every group plus a bounded map of the whole change (every changed file with its added and removed lines and the headers of its changed places; hunk headers are dropped first when the map is too large); the groups of one pass run two at a time, each call with its own single retry (the PR remark check also goes in groups, where one group's needs-fix decides). Live review role calls are not aborted by a fixed 600 s wall-clock limit; the runner notifies after 1800 s without progress and stops cleanly on host interruption. Answers of finished groups are kept in the host's evidence root (`review-groups/<head>.json`, outside every worker grant, bound to head, base, contract and launch pins and judged by the host-run evidence snapshot for the current head: any change, a symlink or a missing file discards the saved answers instead of restoring them, it is touched evidence for the attempt whose run it was). Reuse is off under host verification: when this attempt or any attempt of the orchestrator root has `hostVerification` pinned (checked under launch.lock at opening and again right before every read and write), nothing is saved or read and every collection reviews every group, because host verification runs worker code with host rights that could plant saved answers; isolating it is MONO-489. Otherwise, when a group fails twice the round is `not-reviewed` and spends nothing, and the next collection on the same head and contract runs only the missing groups; any change of head, contract, open findings or group plan reuses nothing. The round is spent only when every group of every pass is covered: each pass must cover every changed file from its own answers (an answer that leaves out files it was sent gets its pass one focused pass on them, then the round is `not-reviewed`), so an empty answer never rides on an earlier pass; from round 2 on (same contract) the checker reads the fixes since the last round and the change and files only around the open findings; the checker's evidence is otherwise cut to the findings' regions to fit; over 16 findings go to the checker in batches of at most 16 (whole files, one directory together, halved when over the input limit, two at a time, each with its own retry), a merge holds only inside one batch (a duplicate across a batch boundary counts twice) and one failed batch leaves the round `not-reviewed`; what cannot fit fails with its reason, as does a role failure, which keeps the engine's trimmed stderr.
 Every collection requires a pinned request and correlated admission; unpinned
 legacy requests cannot start collections. Receipts of the previous format are not accepted.
@@ -68,13 +68,13 @@ may retry `collectionRetries` times (default 1) with the same admission; failure
 receipts reconcile without another review. Receipts are unsigned: `evidenceRoot`
 outside every worker grant is the trust anchor. A hostile operator is out of scope:
 one user on one host.
-See [collection recovery](references/orchestration-delivery.md#delivery-write-barriers).
+See [collection recovery](skills/orchestrate/references/delivery.md#барьеры-записей-и-коллектор).
 
 ## Один владелец этапа и короткий пакет
 
 Для ясной идеи одна сессия оркестратора может сама написать короткое решение и задачи реализации с целью, зависимостями, ожидаемым результатом и критериями в Linear, без отдельных агентов на каждый этап и жёсткого маршрута Idea → Research → Discovery → Tech → Handoff. Дополнительный навык (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) открывается только при реальном пробеле в фактах, продуктовом выборе, макете или сложной архитектуре.
 
-Когда запускается отдельный этап, он сам пишет и читает обратно свои записи Linear. В implement, preflight и ship исполнитель сам пишет и читает обратно отчёты, комментарии и статусы своей задачи через Linear MCP. Записи оркестратора в задаче доставки описаны в [Delivery Write Barriers](references/orchestration-delivery.md#delivery-write-barriers).
+Когда запускается отдельный этап, он сам пишет и читает обратно свои записи Linear. В implement, preflight и ship исполнитель сам пишет и читает обратно отчёты, комментарии и статусы своей задачи через Linear MCP. Записи оркестратора в задаче доставки описаны в [Барьеры записей и коллектор](skills/orchestrate/references/delivery.md#барьеры-записей-и-коллектор).
 
 Делегирование: в последней записи идеи вне заборов строка «Ведёт оркестратор: владелец принёс идею оркестратору <дата>.» или слова владельца «веди сам» в комментарии проекта со строкой «Решение владельца: …». Без обоих проект ведёт владелец (`by=owner`). В делегированном проекте оркестратор сам утверждает и даёт старт с причиной (`by=orchestrator`). Узкий режим «веди до Handoff» (PC-019) оставляет старт работ владельцу (`by=owner`). Явный стоп владельца, первые эталоны дизайна и новые правила вкуса всегда остаются за владельцем; его слово открывает любое решение заново.
 Слова наперёд (`references/owner-dialog.md`, PC-016): владелец, утверждая PRD при
@@ -123,7 +123,7 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
-Для каждого подключённого продукта в Workbench [установка ролей](references/orchestration-stages.md#workbench-role-bundles)
+Для каждого подключённого продукта в Workbench [установка ролей](skills/orchestrate/references/stages.md#роли-в-workbench)
 готовит отдельные определения для каждого профиля Claude на компьютере. У каждого этапа свои
 разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
 разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
@@ -151,7 +151,7 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 установок и данные файлов. Если изменился файл, его идентификатор или
 время изменения метаданных, проверка заново вычисляет хеш.
 
-Второе мнение и независимая встречная проверка (`references/second-voice.md`) добровольны: запускаются только по явному запросу владельца/оркестратора или для спорного решения, никогда как обязательный шлюз перед утверждением, записью пакета (включая одну задачу любого риска) или стартом работ. Обязательные отдельные `mono:review` и `mono:check` перед записью или стартом убраны; при вызове по запросу они работают в режиме отчёта/диагностики без обязательного повторного круга ради записи. Если второе мнение запускалось, вердикт, модель, версия и при совпадении семьи «противовес той же семьи» пишутся вне заборов той же записи. Владелец получает итог делегированного этапа или короткого пакета с «Утвердил сам, потому что…» и решениями за него первыми. Новые правила вкуса, первые эталоны и явный стоп остаются за владельцем. Подробности: [общий разговор](references/owner-dialog.md), [политика](references/orchestration-stages.md).
+Второе мнение и независимая встречная проверка (`references/second-voice.md`) добровольны: запускаются только по явному запросу владельца/оркестратора или для спорного решения, никогда как обязательный шлюз перед утверждением, записью пакета (включая одну задачу любого риска) или стартом работ. Обязательные отдельные `mono:review` и `mono:check` перед записью или стартом убраны; при вызове по запросу они работают в режиме отчёта/диагностики без обязательного повторного круга ради записи. Если второе мнение запускалось, вердикт, модель, версия и при совпадении семьи «противовес той же семьи» пишутся вне заборов той же записи. Владелец получает итог делегированного этапа или короткого пакета с «Утвердил сам, потому что…» и решениями за него первыми. Новые правила вкуса, первые эталоны и явный стоп остаются за владельцем. Подробности: [общий разговор](references/owner-dialog.md), [политика](skills/orchestrate/references/stages.md).
 
 ## Итог и разговор
 
@@ -567,7 +567,7 @@ setup](references/qa-recipes.md#recipe-setup-by-the-agent).
 Без подтверждения ворота
 отвечают «не опубликовано». Прежний проход доходит до проверки вердикта, если
 неизменённая пара отчёта и годного сертификата была в снимке установки.
-[Публикация QA](references/orchestration-delivery.md#qa-publication)
+[Публикация QA](skills/orchestrate/references/delivery.md#публикация-qa)
 
 При ручной проверке до публикации команда
 `node scripts/qa-certificate.mjs <report.json> <expected.json>` сама считает
@@ -682,7 +682,7 @@ QA автоматически сверяет состав версии U7. Дл�
 Перед откатом на 0.58 `qa.mjs rollback-check` перечисляет проходы, которые ещё держат
 ворота, и открытые замечания журналов для заведения задачами; порядок отката в [UPGRADING](UPGRADING.md). Исполнитель экраны не снимает, новых стоянок у него нет; видимость
 у него `unverified`, пока нет отчёта хоста о той же голове. QA после Ship остаётся
-полным: [Screen check before review](references/orchestration-delivery.md#screen-check-before-review).
+полным: [Сверка экранов до ревью](skills/orchestrate/references/delivery.md#сверка-экранов-до-ревью).
 
 Места на симуляторах: продукт объявляет `qa.seats` (целое ≥ 1, только при `qa.mode:
 mobile`; нет поля = одно место, как раньше), отпечаток рецепта от этого не меняется.
@@ -699,7 +699,7 @@ mobile`; нет поля = одно место, как раньше), отпеч
 своему времени. Отказ стенда «места заняты» — временный сбой. Веб и терминал идут без
 очереди. `qa.seats` объявлять только после установки выпуска с этим правилом, перед
 откатом на прежний выпуск убрать (старый валидатор отвергает поле). Правило:
-[Simulator seat rule](references/orchestration-delivery.md#simulator-seat-rule).
+[Очередь на симулятор](skills/orchestrate/references/delivery.md#очередь-на-симулятор).
 
 Последнюю задачу определяет состояние PR в GitHub: задача закрывается при
 вливании своего PR. После последнего merge финальная
@@ -712,7 +712,7 @@ mobile`; нет поля = одно место, как раньше), отпеч
 Полный набор head нужен при проверке проекта; ранней задаче достаточно своего
 сертификата, даже если у будущих задач ещё нет PR.
 
-Хостовые входы и команды: [Independent QA before merge](references/orchestration-delivery.md#independent-qa-before-merge).
+Хостовые входы и команды: [Независимый QA до слияния](skills/orchestrate/references/delivery.md#независимый-qa-до-слияния).
 Состояние `waiting|failed|passed|not-connected` одинаково для подготовки deploy,
 очереди и `delivery-state.mjs qa-status`. Подготовка использует прочитанный обратно
 ship-сертификат и не требует регистрации исполнителя; без рецепта не нужны и
@@ -722,7 +722,7 @@ ship-сертификат и не требует регистрации испо
 
 ## Workflow
 
-Short dispatch extracts PRD/Tech Spec definitions through the [U12 snapshot markup contract](references/orchestration-dispatch.md#snapshot-markup-contract-u12): parse blocks, then select coverage; unknown IDs refuse, while duplicates or unclosed fences retain full documents.
+Short dispatch extracts PRD/Tech Spec definitions through the [snapshot assembly rules](skills/orchestrate/references/dispatch.md#команда-запуска-и-снимок-контекста): parse blocks, then select coverage; unknown IDs refuse, while duplicates or unclosed fences retain full documents.
 
 A **wave** is the work dispatched for an Issue, including retries, review, and its eventual delivery or recorded stop. A green PR is ready for deploy; deploy supplies the merge, delivery verification, and Linear closeout.
 
@@ -743,7 +743,7 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 7. **Start.** `mono:implement` verifies pack identity, the approved package, start authorization, and the five-field context seam. For an orchestrated lifecycle move, the worker emits a gate acknowledgement before the orchestrator applies and reads back the move. In codex-cli `handshake: wait`, it waits in place for verified consumption and checks delivery on those read-backs; `resume` (default) retains exit and same-thread resume. After `ackWaitSec` the watcher reports the delay and the worker keeps waiting for confirmed consumption.
 8. **Implement and prepare.** `mono:deliver` sequences `mono:implement`, `mono:preflight`, and `mono:ship` in one context. Implement exactly one approved Issue. Record every verification item verbatim, perform targeted checks, commit, and pass the collection's review round (`clean` or `clean-with-successors`; one round on the fast path unless urgent managed on-demand bot remarks need a checked fix, then the worker's full verification on the final head; a warning after two on the strict path) and verification. Record the ready certificate. `profile: short` is limited to tiny/standard, `critical: null`, `afk: true` and `openDecisions: 0`: targeted checks, commit and orchestrator collection remain mandatory. The worker writes its own Linear comments and statuses and reads each back; the collector started with the attempt runs each review round from the worker's round request without an orchestrator turn. Start facts live in the code report; the Russian ready-certificate comment retains its machine block. Review runs only in the external collection on a committed head, for every transport; managed Claude Code's ready certificate also names its stop/resume startup. Preserve phase ownership.
 9. **Ship to green.** Preflight opens the PR as a draft at its first collection request (`scripts/ship-pr.mjs open`, secrets checked before every push where GitHub push protection is off) and feeds the bot remarks, failed CI checks and owner instructions it fixed into the next review round (`prRemarks`), where a fixed remark closes when the reviewer stops reporting it on a new head (a checked one, including urgent managed on-demand bot findings, also needs the checker's verified fix). The PR title names one change in at most 70 characters with the Issue key (`open` adds the key unless the title already names it and reports a longer title without refusing it). Ship writes the description for people in the product's `languages.linear` from `templates/pr-body.md` (`ship-pr.mjs body`, rewritten after every round: the author's part between Ship's markers names its head and publication time (PR activity cannot move Deploy's boundary; republish a legacy body without that time), a bot's block outside them is kept, and Ship itself writes the checks line and the Issue key in the same language («Проверки … прошли» / «Checks … passed», where only finished successful checks count as passed; Russian when the setting is Russian or missing, English for any other language, read from the Git top level unless `--worktree` names the product)), synchronizes accepted drift, settles every other remark through a read-only pass (`ship-pr.mjs check`), leaves draft (`ship-pr.mjs ready`) only with a clean receipt on the head, no failed CI and every remark settled, and writes and reads back the Linear status. Immediately before `gh pr ready`, Ship reads the current PR head from GitHub and keeps the PR in draft if it differs from `--head`. A bot remark that needs code (a P1, or a P2 the worker accepts) and a failed CI check become a ship fix in the same worker session, with no return to draft, park, task change or orchestrator turn: fix, full verification (the worker's, or the round's own with host verification), push, a review round under the path's rules with the remark in `prRemarks` (fast path: urgent managed on-demand bot findings require a checked round, other verified fixes need no second round), a reply with the Ship marker in the thread that opens with what changed and ends with the commit hash, and resolve, then the next ship-gate attempt with a new state file. A P2 without a fix gets a reasoned reply or becomes a harmless successor. Commit subjects name the substance of the change in `languages.repo`, never «review round N». Ship reports raised risk as a warning and holds for an open owner instruction or a dangerous finding. Ship speaks Russian to the owner: one to three product lines above the certificate name the attempt, the review rounds spent and elapsed wait; in the Linear comment only the first of them stands above the folded `>>> **Для агента**` block that holds the certificate. Run by hand in the owner's session, Ship needs a branch with a ready Linear Issue and a clean receipt on the current head from the Issue's collection; otherwise it refuses with the reason, and without permission to post replies it stops with «нет права публиковать ответы». Complete required pre-ship review and readiness checks, and the configured documentation workflow before green. Wait for current-head CI and the bounded task bot outcome. Emit the green certificate only after all ship conditions pass and its Linear comment reads back.
-10. **Deploy and close.** `mono:deploy` merges the pinned green head after its pre-merge gates. Late PR remarks need the orchestrator’s journaled reply, as described in [Late PR remarks](references/orchestration-delivery.md#late-pr-remarks-before-merge). without a deploy.targets block it closes «выкатили, не проверено» with that reason and no project update, and an invalid block refuses. With a block it proves the actual version and checks the Issue scenario/product health. Close the Issue on merge with a truthful comment. New repeated browser failure against a green previous build permits rollback and one repair. Only proven delivery earns a project update; only shipment of its last open Issue may complete a Project. Retire the delivered worker after closeout.
+10. **Deploy and close.** `mono:deploy` merges the pinned green head after its pre-merge gates. Late PR remarks need the orchestrator’s journaled reply, as described in [Поздние замечания PR](skills/orchestrate/references/delivery.md#поздние-замечания-pr-и-после-слияния). without a deploy.targets block it closes «выкатили, не проверено» with that reason and no project update, and an invalid block refuses. With a block it proves the actual version and checks the Issue scenario/product health. Close the Issue on merge with a truthful comment. New repeated browser failure against a green previous build permits rollback and one repair. Only proven delivery earns a project update; only shipment of its last open Issue may complete a Project. Retire the delivered worker after closeout.
 
 The watcher records every worker death and gives the time to resume the same
 attempt. The second consecutive death of the same cause without a new commit,
@@ -959,7 +959,7 @@ Dispatch и receipt связывают результат проверки и с
 `outcome` (`ready`, `hold`, `not-required`) и непустую причину у последних двух.
 Лишние поля разрешены; проза и другие документы проекта не влияют на результат.
 Снимок содержит `research/document.json` (`id`, `url`, `title`, `projectId`) и
-`research/document.md`; сборка описана в [Orchestration](references/orchestration-dispatch.md#orchestrator-dispatch-command).
+`research/document.md`; сборка описана в [Orchestration](skills/orchestrate/references/dispatch.md#команда-запуска-и-снимок-контекста).
 Вывод одной строкой: `research-gate: pass|fail: <code> project=<id>`.
 Отказ не расходует попытку. Задача без проекта и пакет с `approval.createdAt`
 строго до `researchGate.since` проходят без каталога `research/`; имеющийся каталог
@@ -1122,7 +1122,7 @@ The evidence and acknowledgment limits warn while the wait continues. Those
 windows and the Ship quiet interval count awake time using the power log, with
 a wall-time fallback when the log is unavailable. The worker and helper
 prompts report their UTC start, elapsed time, and applicable attempt and review
-round. See [Monitoring Protocol](references/orchestration-delivery.md#monitoring-protocol).
+round. See [Ожидания и события сторожа](skills/orchestrate/references/delivery.md#ожидания-со-сроком-и-события-сторожа).
 
 The installed `gate.mjs ship --request <json>` checks an open PR on `HEAD` in a single
 pass against host branch protection and enforced rulesets (`requiredShipChecks`),
@@ -1146,7 +1146,7 @@ remarks already on the PR remain visible in `ship-pr.mjs remarks` and
 second Linear write.
 Urgent Greptile fixes go to the checker even on the fast path. Mandatory CI and owner
 remarks still block. Keep bot checks outside branch-required CI. See
-[Greptile decisions](references/orchestration-delivery.md#greptile-decisions).
+[Решения по Greptile](skills/orchestrate/references/delivery.md#решения-по-greptile).
 
 After a ship fix, made in the same worker session, preserve old gate state; new
 head/stateFile/proof uses a new gate attempt without resetting task bot state. Green reports retain issue/head/PR
@@ -1157,7 +1157,7 @@ persistent mode by `watch-workers.mjs` via `scripts/late-pr-remarks.mjs` against
 no Linear writes by the watcher); `late-pr-remarks.mjs ack --root <root> --remark
 <id> --version <ver> --issue <KEY>` acknowledges that exact version (keeping newer
 edits in `pending`) and reads it back after the follow-up Issue is recorded. See
-[Heartbeat](references/orchestration-delivery.md#heartbeat).
+[Ожидания со сроком и события сторожа](skills/orchestrate/references/delivery.md#ожидания-со-сроком-и-события-сторожа).
 
 ### Write barriers and recovery
 
@@ -1175,7 +1175,7 @@ The saved idea and selected record are pinned through collection, receipt
 and ship, including canonical artifact contents. Resume preserves the
 binding; a new record requires a new attempt. Attempts pinned to packs older than
 0.32.0 can finish without the idea field; every attempt keeps its original packRoot. Issue-only retains its existing envelope and seam.
-See [snapshot assembly](references/orchestration-dispatch.md#orchestrator-dispatch-command).
+See [snapshot assembly](skills/orchestrate/references/dispatch.md#команда-запуска-и-снимок-контекста).
 `orchestrator/accept.mjs ack` validates a move plan before connector writes; there
 is no report confirmation command and no `amend`. Launch pins stay immutable with
 their fingerprint (`effectivePins`, round binding); `pins.v<n>.json` and
@@ -1191,7 +1191,7 @@ machine line and the comparison of obligations. Export fresh Issue comments,
 then run `task-change.mjs mark` on the host before resuming with `taskChange`
 omitted. The command restores a clean receipt on the same head and base when
 the last active change was absent from every receipt of the attempt.
-See [delivery instructions](references/orchestration-delivery.md#monitoring-protocol).
+See [delivery instructions](skills/orchestrate/references/delivery.md#ожидания-со-сроком-и-события-сторожа).
 After an environmental `not-reviewed` streak, `resume.mjs` with
 `reviewRetry: true` (never with `taskChange`) records a retry in
 `dispatch/KEY-aN/review-retries.json` instead, dropped when the launch is refused;
@@ -1203,14 +1203,14 @@ A worker death of any cause, including before Codex emits
 `thread.started`, is recorded beside the attempt pins. Resume in the
 same attempt at the watcher time (1, 5 or 15 minutes, then every 15). A second
 identical failure without progress parks with the resume, retry and retire
-commands. See [attempts and progress](references/orchestration-delivery.md#monitoring-protocol). Dispatch and launch
+commands. See [attempts and progress](skills/orchestrate/references/delivery.md#ожидания-со-сроком-и-события-сторожа). Dispatch and launch
 lock only per-attempt local writes (`locks/<ISSUE>.lock`, with brief `workers.lock` for registry updates and zero network calls under lock), start directly without watcher PID/pulse, `control.state` admission, or two-phase ACK (explicit owner `control.halt: true` still stops launch, and dead/stale PIDs in `workers.json` do not block new attempts). Collector
 admissions use `launch.lock`. The collector admits each round request into the
 host-owned ledger (`consumed/KEY-aN/rounds/`): a new collectionId only after every
 earlier round has a result, the same collectionId never with another request, and
 the result bound to its request's digest; landing waits for a result of every
-admitted round, and a refused or failed round never blocks it. See [command inputs and snapshot composition](references/orchestration-dispatch.md#orchestrator-dispatch-command)
-and [sessions/admissions](references/orchestration-delivery.md#delivery-write-barriers).
+admitted round, and a refused or failed round never blocks it. See [command inputs and snapshot composition](skills/orchestrate/references/dispatch.md#команда-запуска-и-снимок-контекста)
+and [sessions/admissions](skills/orchestrate/references/delivery.md#барьеры-записей-и-коллектор).
 On the short path, gates check registered pins before returning `pending` (exit 2); workers write only its `publishRequest` as the round request, and a matching receipt is still required to pass.
 Scripts do not write to Linear; the worker and the orchestrator use their own Linear MCP connectors. The collector started with the attempt handles round requests; `.agents/`
 pre-application uses `dispatch.mjs --preapply` under a recorded owner mandate, before start gates. It names the launch base when both that base and the merged HEAD already carry the approved bytes. Otherwise it names the task's pre-application commit. Manifest repairs go through the artifact owner before a new launch. Manifests use path/`sha256` list items with column-zero `text` fences, allowing nested item indentation and blank lines as serialized by Linear.
@@ -1219,7 +1219,7 @@ The delivery worker is the sole writer of its Issue's reports, comments and stat
 
 Resume the same context and phase from its capsule with the round request, decisions, head and writable roots. Recheck pack identity on every resume. A head change never drops pending obligations.
 
-The collector runs the review round outside worker sandboxes; the worker runs the full product verification; workers only read the sealed receipt with `collect:false`. Evidence lives outside every worker-writable root. Reports are the worker mailbox; the collector ledger and orchestrator control state remain read-only to workers. Wait deadlines prompt a process and log check under the [Monitoring Protocol](references/orchestration-delivery.md#monitoring-protocol). A parked delivery carries a dictionary reason. Final outcomes are `green` or `parked`, with the latter written visibly to Linear by the worker (by the orchestrator only for a dead worker); intermediate readiness is never terminal delivery.
+The collector runs the review round outside worker sandboxes; the worker runs the full product verification; workers only read the sealed receipt with `collect:false`. Evidence lives outside every worker-writable root. Reports are the worker mailbox; the collector ledger and orchestrator control state remain read-only to workers. Wait deadlines prompt a process and log check under [Ожидания и события сторожа](skills/orchestrate/references/delivery.md#ожидания-со-сроком-и-события-сторожа). A parked delivery carries a dictionary reason. Final outcomes are `green` or `parked`, with the latter written visibly to Linear by the worker (by the orchestrator only for a dead worker); intermediate readiness is never terminal delivery.
 
 The review round runs on a read-only export of the pinned tree and needs no write grant.
 
@@ -1254,7 +1254,7 @@ version: the attempt has its own pins, and verdicts of the earlier attempt never
 
 `orchestrator/retire.mjs --root <root> --issue <KEY> --attempt <N> --mode retry|closeout [--closeout <Linear link>] [--repair <KEY>]`
 is the only way an attempt leaves `workers.json`, for any product with git and main, including the pack release Issue
-([rule](references/orchestration-dispatch.md#claude-worker-transports)). When to retire and whether the attempt is
+([rule](skills/orchestrate/references/dispatch.md#транспорты-claude)). When to retire and whether the attempt is
 still alive stay with the caller. The command holds `deploy.lock`, `dispatch.lock` and `launch.lock` (the order of
 deploy and landing bookkeeping) from the mode check to the entry removal, in a process of its own process group, so
 a later run reclaims the locks of a killed retire run by pid and start time while the caller lives; any other holder
@@ -1324,7 +1324,7 @@ after the merge (`waiting-validation`, a backfill) and a manual PR without attem
 | Role | Responsibility and decision boundary |
 | --- | --- |
 | Owner | Product scope, slicing, design, acceptance of risk, package/start approval and the product deploy block |
-| Orchestrator | One control session per product; prepares short task packages directly for clear ideas (or invokes stage skills on a gap), dispatches, monitors, answers technical questions, writes and reads back its [delivery Issue records](references/orchestration-delivery.md#delivery-write-barriers), and runs deploy; never absorbs code/preflight/ship |
+| Orchestrator | One control session per product; prepares short task packages directly for clear ideas (or invokes stage skills on a gap), dispatches, monitors, answers technical questions, writes and reads back its [delivery Issue records](skills/orchestrate/references/delivery.md#барьеры-записей-и-коллектор), and runs deploy; never absorbs code/preflight/ship |
 | Delivery worker | One Issue/worktree/context; execute code, local readiness and ship in order; report evidence; write and read back its own Issue comments and statuses through Linear MCP; no other Linear writes, sub-workers, session management or owner questions in AFK mode |
 | Second Voice | Optional independent check on request or for contested decisions |
 | Code reviewer and checker | Read-only review round by [role:code-review](references/model-policy.md#roles) and [role:code-review-checker](references/model-policy.md#roles) with two families by default. The checker rechecks risky P0/P1 findings and urgent managed on-demand bot remarks on either path |
@@ -1369,7 +1369,7 @@ An attempt keeps its recorded transport and pins when the product settings
 change. Before registration, Mono checks the selected transport's model
 and login requirements. Claude workers require a native Anthropic route.
 Codex workers may use their existing provider configuration.
-[Dispatch and launch](references/orchestration-dispatch.md#worker-transports).
+[Dispatch and launch](skills/orchestrate/references/dispatch.md#транспорты-и-модели-исполнителей).
 
 Both workers deliver one approved Issue to a green PR through the same gates,
 certificates, review rounds and Linear writes. Five differences are worth knowing
@@ -1466,7 +1466,7 @@ scenario on the host. Ship requires the recorded result on the same head. Review
 `MONO_HOST_RUN_SLOTS` overrides an explicit `MONO_HOST_SLOTS` or the default of
 one slot per four available cores, rounded down with a minimum of one (4 on 18 cores),
 reclaiming dead owners; its wait is outside the gate's stuck ceiling, Ctrl-C
-ends it without launching, and a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge the task's Linear writer files all `must-file` entries in Triage as one Issue per PR (serious findings first, each row keeping its finding key and place): [review rounds](references/orchestration-delivery.md#review-rounds),
+ends it without launching, and a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge the task's Linear writer files all `must-file` entries in Triage as one Issue per PR (serious findings first, each row keeping its finding key and place): [review rounds](skills/orchestrate/references/delivery.md#круги-ревью-и-доработка),
 worker [round rule](references/review-admission.md).
 
 ### Host verification
@@ -1746,7 +1746,7 @@ node scripts/speed-report.mjs --root <orchestrator-state> --repo <owner/repo> --
 
 `scripts/speed-report.mjs` is a read-only weekly speed report (idea→package, task start→merged, merged PRs/day, and per-step breakdown with the 3 slowest steps against owner targets: 30 min idea→package, 30 min task, 50 PR/day); pass `--linear-json <file>` or set `LINEAR_API_KEY` to include un-dispatched Linear projects alongside local orchestrator snapshots.
 
-See [Cost Telemetry](references/orchestration.md#cost-telemetry) for inputs and unavailable-data handling. Compare improvements only against a recorded baseline and protocol; report insufficient evidence plainly.
+See [Учёт цены](skills/orchestrate/references/orchestration.md#учёт-цены) for inputs and unavailable-data handling. Compare improvements only against a recorded baseline and protocol; report insufficient evidence plainly.
 
 Attempt launch and resume start the installed collector; `collector.mjs
 start|stop|status --root DIR --issue KEY --attempt N` restarts or inspects it, and
@@ -1784,7 +1784,7 @@ inserts its journal rows together, so an event is never lost, duplicated or
 half written, and the database lock goes with a process that dies. There is no "no directory, no limit" mode: the first `hold` creates the
 directory, and a directory that cannot be created or written is an error with
 no seat. The host rule takes a seat before every mobile stand it raises
-([Simulator seat rule](references/orchestration-delivery.md#simulator-seat-rule));
+([Очередь на симулятор](skills/orchestrate/references/delivery.md#очередь-на-симулятор));
 web and terminal checks never wait here.
 
 `hold --config <product settings file>` is the host's form: the product is the id
@@ -2593,8 +2593,8 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-01.** Write statuses, reports and briefs with the product or user outcome as their subject so the owner can understand them without knowing the workflow — [Product Language For The Owner](references/human-friendly-output.md#product-language-for-the-owner).
 - **K-02.** Put Issue keys, slice codes, SHAs, stage names and internal labels in the closing technical block rather than making them the subject, so identifiers cannot hide the result — [Product Language For The Owner](references/human-friendly-output.md#product-language-for-the-owner).
 - **K-03.** Distinguish live production verification, automatic post-deploy verification and deployment without live inspection, reserving “works” or “in production” claims for current live proof so unverified delivery cannot masquerade as verified behavior — [Product Language For The Owner](references/human-friendly-output.md#product-language-for-the-owner).
-- **K-04.** End every status with the owner's required decisions (including “none”) and repeat the decision count at the start so requests cannot get lost — [Status Update](templates/orchestrator-brief.md#статус-status-update).
-- **K-05.** Include “What went wrong” in every status, naming delays over five minutes and departures from agreements or explicitly saying none, so the real cost remains visible — [Status Update](templates/orchestrator-brief.md#статус-status-update).
+- **K-04.** End every status with the owner's required decisions (including “none”) and repeat the decision count at the start so requests cannot get lost — [Статус](skills/orchestrate/templates/orchestrator-brief.md#статус).
+- **K-05.** Include “What went wrong” in every status, naming delays over five minutes and departures from agreements or explicitly saying none, so the real cost remains visible — [Статус](skills/orchestrate/templates/orchestrator-brief.md#статус).
 - **K-06.** Publish one shipment-form project update for each deployed Issue with an outcome title, one or two sentences and the Issue link last, so releases appear in the project feed — [Shape](templates/project-update.md#shape).
 - **K-07.** Limit update titles to ten words and bodies to one or two sentences and 35 words, allowing a third sentence only in the final Project update, so updates remain readable — [Invariants, item 2](templates/project-update.md#invariants).
 - **K-08.** Exclude SHAs, build numbers, PRs, slices, rounds, reviews, stages, sessions, dates and completion percentages from project-update prose while permitting product vocabulary, so the update describes the product — [Invariants, item 15](templates/project-update.md#invariants).
@@ -2605,8 +2605,8 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-13.** Assign new agent-created Project leads and Issue assignees to the acting owner while preserving existing assignments, so created work reaches the owner's lists — [Linear Artifact Rules](references/artifact-rules.md#linear-artifact-rules).
 - **K-14.** Treat project updates as informational closeout results whose absence or failure cannot block delivery or change its verdict, so reporting cannot stop shipment — [Linear Artifact Rules](references/artifact-rules.md#linear-artifact-rules).
 - **K-15.** Clarify unclear ideas with the owner before delivery; for a clear idea, one orchestrator session may write a short decision and execution Issues directly without separate stage agents, opening extra skills only on a gap — [Order And Statuses](references/lifecycle.md#order-and-statuses).
-- **K-16.** Keep package slicing goal-based with clear dependencies, expected outcome and criteria; pre-write package review (`mono:review handoff`) is opt-in at every risk and task count with no mandatory repeat round to write — [Pre-write package review](references/orchestration-stages.md#pre-write-package-review).
-- **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Second Voice](references/orchestration-stages.md#second-voice).
+- **K-16.** Keep package slicing goal-based with clear dependencies, expected outcome and criteria; pre-write package review (`mono:review handoff`) is opt-in at every risk and task count with no mandatory repeat round to write — [Ревью пакета до записи](skills/orchestrate/references/stages.md#ревью-пакета-до-записи).
+- **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Встречная проверка и второе мнение](skills/orchestrate/references/stages.md#встречная-проверка-и-второе-мнение).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Autonomy Defaults](references/questioning.md#autonomy-defaults).
 - **K-19.** Require a green Ship certificate bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
 - **K-20.** Grant issue-only delivery only when all nine conditions hold and the exact Issue fingerprint has a verified approval, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
@@ -2618,8 +2618,8 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-26.** Verify user-facing changes live against Issue acceptance after deployment and file defects as immediate out-of-queue hotfixes, and keep unverified results visible in the closed Issue, so automated checks cannot substitute for the user experience — [Deploy](skills/deploy/SKILL.md#run).
 - **K-27.** Include a compact checked/not-checked boundary in every stage result and call uninspected work unverified, so the owner cannot infer unsupported confidence — [Checked / Not Checked](references/human-friendly-output.md#checked--not-checked).
 - **K-28.** Report a stop with completed work, the exact blocking point, unperformed work and the smallest unblock action, so unfinished work cannot be mistaken for ready — [Blocked / Timed-Out Shape](references/human-friendly-output.md#blocked--timed-out-shape).
-- **K-29.** Append only observed facts with actual recording times to the ledger and append corrections instead of rewriting history, so invented history cannot conceal delays — [Mailbox And Ledger](references/orchestration.md#mailbox-and-ledger).
-- **K-30.** Let the delivery worker write and read back its own Issue reports, comments and statuses through Linear MCP. Apply [Delivery Write Barriers](references/orchestration-delivery.md#delivery-write-barriers) for the orchestrator's Issue records. Optional pre-delivery stage agents write and read back their own records when invoked — [Linear Writes](references/worker-contract.md#linear-writes).
+- **K-29.** Append only observed facts with actual recording times to the ledger and append corrections instead of rewriting history, so invented history cannot conceal delays — [Почтовый ящик и журнал](skills/orchestrate/references/orchestration.md#почтовый-ящик-и-журнал).
+- **K-30.** Let the delivery worker write and read back its own Issue reports, comments and statuses through Linear MCP. Apply [Барьеры записей и коллектор](skills/orchestrate/references/delivery.md#барьеры-записей-и-коллектор) for the orchestrator's Issue records. Optional pre-delivery stage agents write and read back their own records when invoked — [Linear Writes](references/worker-contract.md#linear-writes).
 - **K-31.** Start every pack change with a Linear Issue before the first edit, so no shortcut evades review and verification — [Change Discipline](AGENTS.md#change-discipline).
 - **K-32.** Update affected checks with behavior changes using structure and named behavior fixtures, keep prose free of pins and agent-only rules free of a second machine encoding, and preserve the four bounded contracts and fingerprints unless explicitly changed, so editorial rewrites stay green while protected invariants remain checked — [Fixture Coupling](AGENTS.md#fixture-coupling).
 - **K-33.** Write Linear artifacts, comments, templates and examples in the configured project language (Russian here), the stages listed in `scripts/russian-stages.mjs` and `references/owner-dialog.md` in Russian, and other skills in English, so the owner can read the artifacts and models can execute the pack consistently — [Source Of Truth](AGENTS.md#source-of-truth).
@@ -2704,7 +2704,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:ship](skills/ship/SKILL.md) | Accepted pre-ship drift, PR, docs, feedback and green certificate |
 | [mono:qa](skills/qa/SKILL.md) | Независимая проверка готовой задачи или всего проекта на хосте: ожидания до действий, доказательства, баги и сертификат; заданная версия без права вливания |
 | [mono:deploy](skills/deploy/SKILL.md) | Guarded merge, version proof, production checks, rollback/return and truthful outcome |
-| [mono:orchestrate](skills/orchestrate/SKILL.md) | Product control plane: dispatch, monitoring, decisions and Linear writes |
+| [mono:orchestrate](skills/orchestrate/SKILL.md) | Управляющая сессия продукта: короткие пакеты или нужные этапы, запуск исполнителей, ожидания со сроком (`wait.mjs`), решения и выкладка |
 
 ## Documentation Map
 
@@ -2714,8 +2714,8 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | Scoped discovery intake and source precedence | [Artifact intake](references/artifact-intake.md); supplied paths, current Linear package and scoped context take precedence over stale scratch evidence; name missing/conflicting inputs |
 | Artifact form and execution quality | [Artifact rules](references/artifact-rules.md), [quality bar](references/artifact-quality.md), [execution quality](references/execution-quality.md), [repair](references/repair-machine.md) |
 | Risk, review and phase boundaries | [Readiness gates](references/readiness-gates.md), [review rubric](references/review-rubric.md), [lifecycle](references/lifecycle.md) (order, statuses, record chain and stage tasks; each stage keeps its own rules in its skill), [ship feedback loop](references/ship-feedback-loop.md) |
-| Decisions and owner-facing wording | [Questioning](references/questioning.md), [human output](references/human-friendly-output.md), [decision/status/wave brief](templates/orchestrator-brief.md), [writing guide](references/writing.md) (Russian; stages and the orchestrator read it before text for people, delivery workers do not) |
-| Runtime and worker recovery | [Orchestration](references/orchestration.md) with its parts for [stages](references/orchestration-stages.md), [dispatch](references/orchestration-dispatch.md) and [delivery](references/orchestration-delivery.md), [worker contract](references/worker-contract.md), [dispatch](templates/orchestrator-dispatch.md), [report](templates/orchestrator-report.md), [compaction](templates/compact-instructions.md) |
+| Decisions and owner-facing wording | [Questioning](references/questioning.md), [human output](references/human-friendly-output.md), [decision/status/wave brief](skills/orchestrate/templates/orchestrator-brief.md), [writing guide](references/writing.md) (Russian; stages and the orchestrator read it before text for people, delivery workers do not) |
+| Runtime and worker recovery | [Orchestration](skills/orchestrate/references/orchestration.md) with its parts for [stages](skills/orchestrate/references/stages.md), [dispatch](skills/orchestrate/references/dispatch.md) and [delivery](skills/orchestrate/references/delivery.md), [worker contract](references/worker-contract.md), [dispatch](skills/orchestrate/templates/orchestrator-dispatch.md), [report](skills/orchestrate/templates/orchestrator-report.md), [compaction](skills/orchestrate/templates/compact-instructions.md) |
 | Linear artifact templates | [Project](templates/project.md), [PRD](templates/prd.md), [Tech Spec](templates/tech-spec.md), [Issue](templates/issue.md), [project updates](templates/project-update.md); templates define form, contracts define obligations |
 | Review, check and delivery output | [Review](templates/review-output.md), [check](templates/check-output.md), [ship](templates/ship-output.md), [interactive ship status](templates/ship-status-ux.md), [deploy](skills/deploy/references/output.md); examples are placeholders, not evidence |
 | Installation and policy | [Install](references/install.md), [versioning](references/install.md), [models](references/model-policy.md), [risk classes](references/readiness-gates.md#risk-classification) |
@@ -3407,7 +3407,7 @@ Historical Codex sources omit owner rubric input only when a completed additiona
 trace has no assistant text, window calls or writes. Scenario response anchors
 use stems/alternatives; malformed questions and unauthorized records still fail.
 The AC1 guard reads all files under `skills/` and `templates/`, plus
-`references/owner-dialog.md` and `references/orchestration*.md`, for retired window
+`references/owner-dialog.md` and `skills/orchestrate/`, for retired window
 labels and answer-list formatting. History and old fixtures are outside that scope.
 The suite saves the native trace, writes and fresh dump with their rubric digest.
 Review that saved evidence, then use the same request with `resume: true` to

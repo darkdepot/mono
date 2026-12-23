@@ -2,7 +2,7 @@
 title: Шаблоны
 section: Справка
 order: 19
-summary: В папке templates/ собраны <!-- count:templates -->20<!-- /count --> файлов, включая служебные скрипты и <!-- count:template-docs -->18<!-- /count --> текстовых шаблонов для документов, заданий и отчётов.
+summary: В папке templates/ собраны <!-- count:templates -->15<!-- /count --> файлов, включая служебные скрипты и <!-- count:template-docs -->14<!-- /count --> текстовых шаблонов для документов, заданий и отчётов.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -31,18 +31,15 @@ sources:
 
 ## Агенты и отчёты
 
+Шаблоны и хук сжатия, которые относятся только к оркестратору, лежат внутри `skills/orchestrate/templates/`.
+
 | Файл | Назначение |
 | --- | --- |
 | [`stage-agent.md`](../../templates/stage-agent.md) | Инструкции агенту одного этапа |
 | [`qa-agent.md`](../../templates/qa-agent.md) | Задание независимому тестировщику |
-| [`orchestrator-brief.md`](../../templates/orchestrator-brief.md) | Вопросы владельцу, статус и итог работы |
-| [`orchestrator-dispatch.md`](../../templates/orchestrator-dispatch.md) | Задание исполнителю одной задачи |
-| [`orchestrator-report.md`](../../templates/orchestrator-report.md) | Отчёт исполнителя и журнал оркестратора |
-| [`compact-instructions.md`](../../templates/compact-instructions.md) | Что сохранить при сокращении контекста |
 
 ## Служебные скрипты
 
 | Файл | Назначение |
 | --- | --- |
-| [`orchestrator-compaction-hook.sh`](../../templates/orchestrator-compaction-hook.sh) | Откладывает автоматическое сокращение контекста до паузы |
 | [`stage-helper-hook.mjs`](../../templates/stage-helper-hook.mjs) | Проверяет разрешение на запуск помощника |

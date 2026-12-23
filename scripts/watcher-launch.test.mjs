@@ -120,7 +120,7 @@ test('MONO-1084: direct start works without watcher PID/pulse, control.state, or
     assert.equal(read(path.join(launched, 'pins.json')).handshake, 'direct');
     assert.equal(read(path.join(launched, 'pins.json')).hostVerification, true);
     assert.equal(Object.hasOwn(read(path.join(launched, 'pins.json')), 'screenCheck'), false);
-    assert.match(fs.readFileSync(path.join(launched, 'dispatch.md'), 'utf8'), /## Проверка на хосте\n\nPinned `hostVerification: true`/);
+    assert.match(fs.readFileSync(path.join(launched, 'dispatch.md'), 'utf8'), /## Проверка на хосте\n\nЗакреплено `hostVerification: true`/);
     assert.equal(f.entry().gates, undefined);
     await stopped(first.pid);
 
@@ -559,4 +559,84 @@ test('MONO-1083 regression(blocker 2): real dispatch on legacy-migrate accepts b
       assert.doesNotThrow(() => verifyIdeaArtifact(read(launched.pins.file).idea, fNew.issue), label);
     } finally { await fNew.cleanup(); }
   }
+});
+
+test('MONO-857: verification defaults from fetched origin/main (never true) and openDecisions counts PRD open questions', async () => {
+  const f = fixture();
+  try {
+    const cfg = read(f.config);
+    delete cfg.orchestration.dispatch.openDecisions;
+    delete cfg.orchestration.dispatch.verification;
+    cfg.orchestration.delivery.releaseVerification = false;
+    delete cfg.orchestration.delivery.ciVerification;
+    put(f.config, JSON.stringify(cfg));
+    pass(f.run('git', ['add', '.agents/mono-workflow.config.json']));
+    pass(f.run('git', ['commit', '-qm', 'drop dispatch openDecisions and verification']));
+    pass(f.run('git', ['push', '-q', 'origin', 'main']));
+
+    // 1. Local unpushed scripts/verify.mjs is ignored; without config or origin/main check, dispatch refuses (never falls back to true).
+    put(path.join(f.repo, 'scripts/verify.mjs'), 'process.exit(0);\n');
+    const noCheck = f.dispatch();
+    assert.notEqual(noCheck.status, 0);
+    assert.match(noCheck.stderr, /Не задана команда проверки/u);
+    fs.unlinkSync(path.join(f.repo, 'scripts/verify.mjs'));
+
+    // 2. package.json test script on origin/main selects npm test.
+    put(path.join(f.repo, 'package.json'), JSON.stringify({ name: 'fixture', scripts: { test: 'node --test' } }));
+    pass(f.run('git', ['add', 'package.json']));
+    pass(f.run('git', ['commit', '-qm', 'add package.json test script']));
+    pass(f.run('git', ['push', '-q', 'origin', 'main']));
+
+    // Invalid explicit --open-decisions still refuses.
+    const bad = f.dispatch('--open-decisions', '-1');
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--open-decisions/u);
+
+    // 3. Standard AFK with PRD open question -> openDecisions=1 -> profile stays full and preserves the open question.
+    put(path.join(f.snapshot, `issue-${f.issue}.md`),
+      '# Watcher fixture\n# Что сделать\nWatch.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nR1, U1\n# Как проверить\nWatch.\n# Ключевые контракты\nNo lost events.\nРиск: standard\n');
+    put(path.join(f.snapshot, 'prd.md'),
+      '# PRD\n## Кратко\nКратко.\n## Требования\n- R1. Требование.\n## Открытые вопросы\n- Какой формат отчёта нужен? Решает владелец.\n');
+    put(path.join(f.snapshot, 'tech-spec.md'),
+      '# Tech Spec\n## Кратко\nКратко.\n## Решения\n- U1. Решение.\n');
+    const withOpen = JSON.parse(pass(f.dispatch()));
+    const openPins = read(withOpen.pins.file);
+    assert.equal(openPins.profile, 'full');
+    assert.deepEqual(openPins.verification, { command: 'npm', args: ['test'] });
+    const openPrompt = fs.readFileSync(withOpen.dispatchFile, 'utf8');
+    assert.match(openPrompt, /Какой формат отчёта нужен/u);
+    assert.match(openPrompt, /Прямой старт: подтверждение двухфазных ворот не требуется\./u);
+    assert.doesNotMatch(openPrompt, /—|Direct start|No approved mockup|No Blocked by predecessor/u);
+    await f.retire();
+
+    // 4. Push scripts/verify.mjs to origin/main (takes precedence over package.json) and clear PRD open questions -> profile=short.
+    put(path.join(f.repo, 'scripts/verify.mjs'), 'process.exit(0);\n');
+    pass(f.run('git', ['add', 'scripts/verify.mjs']));
+    pass(f.run('git', ['commit', '-qm', 'add scripts/verify.mjs']));
+    pass(f.run('git', ['push', '-q', 'origin', 'main']));
+    put(path.join(f.snapshot, 'prd.md'),
+      '# PRD\n## Кратко\nКратко.\n## Требования\n- R1. Требование.\n## Открытые вопросы\nНет.\n');
+    const noOpen = JSON.parse(pass(f.dispatch()));
+    const shortPins = read(noOpen.pins.file);
+    assert.equal(shortPins.profile, 'short');
+    assert.deepEqual(shortPins.verification, { command: 'node', args: ['scripts/verify.mjs'] });
+    await f.retire();
+
+    // 5. Short package without PRD defaults openDecisions=0 (never throws on missing PRD).
+    fs.unlinkSync(path.join(f.snapshot, 'prd.md'));
+    fs.unlinkSync(path.join(f.snapshot, 'tech-spec.md'));
+    fs.unlinkSync(path.join(f.snapshot, 'project-brief.md'));
+    ideaDispatchFixture(f.snapshot, f.issue, i => {
+      i.context.blockedBy = [];
+      i.body = [
+        'Старт работ записан.',
+        '```text',
+        `mono-package: start project=${ideaProjectId} mode=short issues=T1:${f.issue} by=owner`,
+        'approval_status=approved',
+        '```',
+      ].join('\n');
+    });
+    const shortPkg = JSON.parse(pass(f.dispatch()));
+    assert.deepEqual(read(shortPkg.pins.file).verification, { command: 'node', args: ['scripts/verify.mjs'] });
+  } finally { await f.cleanup(); }
 });

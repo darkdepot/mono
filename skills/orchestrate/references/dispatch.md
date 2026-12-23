@@ -1,0 +1,74 @@
+# Оркестрация: запуск исполнителей
+
+Часть политики `mono:orchestrate`. Читай перед запуском, возобновлением, остановкой или снятием исполнителя доставки.
+
+## Приоритет правил и адаптер аудитории
+
+Скилл этапа побеждает по правилам, сгенерированное задание по фактам задачи (`<корень>/references/worker-contract.md`). Исполнитель сам пишет и перечитывает свою задачу в Linear (`references/delivery.md`); прямой старт (`handshake=direct`) действует по умолчанию.
+
+Настройка `orchestration.workerAudience` (`gpt-worker` | `claude-5`, по умолчанию `gpt-worker`) задаёт объём повторов в задании. Задание может повторять правила и переводить пункты «Прочитай, когда» в обязательные, но не может смягчать правила скилла; точные пути, команды, хэши и критерии проверки передаются полностью обеим аудиториям.
+
+| Элемент задания | `gpt-worker` | `claude-5` |
+| --- | --- | --- |
+| `verify-pack-state.mjs identity`, хэши и критерии проверки | полностью | полностью |
+| Правила AFK (один писатель, без передачи работы дальше, не спрашивать, отчёт до стопа) | текстом | ссылкой на скилл |
+| Причины парковки и примеры форм комментариев/отчётов | полностью | только вероятные / ссылкой |
+| Порядок шагов, уже заданный в скилле | повторяется | опускается |
+
+## Команда запуска и снимок контекста
+
+Передавай только [задачи исполнения](<корень>/references/lifecycle.md#задачи-этапов), никогда задачи с меткой `Этап`.
+
+Команда: `node <pack-root>/scripts/orchestrator/dispatch.mjs --issue <KEY> --root <DIR> --config <FILE> --snapshot <DIR>`
+
+Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--handshake direct|wait|resume`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--gates`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
+
+Скрипт сам забирает `origin/main` вне блокировок, готовит `.worktrees/<KEY>` (сливает свежий `main` или передаёт конфликты исполнителю), собирает привязки, выжимки U12, промпт из `templates/orchestrator-dispatch.md`, запускает `spawn.mjs` и пишет строку в `ledger.md`. Отказ до запуска попытку не тратит.
+
+Что подготовить в `--snapshot <DIR>` до вызова:
+1. **Проект**: `issue-<KEY>.md`, `approval.md` (точный комментарий старта `by=owner` или делегированный `by=orchestrator`; при согласии наперёд до старта проверь условия PC-016 в `<корень>/references/contracts/project.md`: нет отзыва, версии PRD и дизайна совпадают, есть привязка к решению владельца и цепочка версий пакета; после ремонта класса 3 нужен новый старт), `approval.json` (`{commentId, createdAt, bodySha256}`), `project-brief.md`, `prd.md`, `tech-spec.md` (для пакетной записи содержимое блока `mono-package`). Для короткого пакета (`approval.md` с `mode=short`) `project-brief.md`, `prd.md`, `tech-spec.md` и `research/` необязательны.
+2. **Идея и блокеры**: из свежего постраничного чтения проекта и комментариев в Linear собери `idea/project.json`, `idea/idea-records.json` (`complete: true`) и `issue-context.json` (`{issueId, issueKey, projectId, blockedBy}`).
+3. **Предшественницы**: для блокеров из `issues=` в `approval.md` положи `predecessors/<KEY>/code-report.json` (или `code-report.md`) и `merge.json` (`{issue, mergeCommit, head}`).
+4. **Research**: для полного пакета проекта (не `mode=short`, с даты `researchGate.since` / `2026-10-19`) сохрани `research/document.json` и `research/document.md` документа, названного в `approval.md` (проверка: `idea-gate.mjs research`).
+5. **Дизайн U2**: при наличии записи U2 в задаче положи `design.json` (`{issue, recordId, images, dump}`); скрипт сам разложит PNG и JSON в `snapshot/design/` вне рабочей копии.
+6. **Без проекта (`issue-only`)**: вместо файлов проекта положи `issue-<KEY>.md`, `approval.md` и `issue-only.json`. Прямо перед запуском перечитай комментарии задачи из Linear в новый файл в `~/.mono-agent-workflow/decisions`, передай в `--owner-comments` и удали после команды (при повторе перечитай заново). Скрипт повторно проверяет `Решение владельца:` и отпечаток через `resolve-issue-context.mjs --verify-owner`.
+7. **Мелкие починки и релизы**: для починки из QA дополнительно передай свежие комментарии исходной задачи через `--source-comments`; для `--release true` скрипт сам проверит `orchestration.releases.permission`, коммиты `origin/main` и утверждения задач.
+
+`profile=short` (для `tiny`/`standard`, `critical: null`, `afk: true`, `openDecisions: 0`) вырезает нужные пункты по U12; `deep`/`risky` и `--full-snapshot` сохраняют документы целиком.
+
+## Прямой старт и старый handshake
+
+По умолчанию (`handshake=direct`) исполнитель сразу входит в `mono:deliver` без ACK-паузы, без проверки `control.state`, без требования пульса сторожа и без блокировки на старых PID (проверяется живая пара PID + `procStart`). Явный `control.halt: true` (`scripts/orchestrator/control.mjs halt`) останавливает новые запуски и продолжения, не трогая живых исполнителей; живой дубль попытки по-прежнему блокируется. Старый путь `--gates` + `--handshake wait|resume` работает через `scripts/orchestrator/accept.mjs ack` и `consume-gate-ack.mjs` только при явном запросе.
+
+## Транспорты и модели исполнителей
+
+Приоритет транспорта из базового `<конфиг>`: 1) явный `orchestration.transport`; 2) семейство выбранной роли (`worker-default` / `worker-complex`: GPT -> `codex-cli`, Claude -> `claude-cli`, Antigravity -> `agy-cli`, при конфликте с `orchestration.transport` запуск отклоняется); 3) `codex-cli`. Активная попытка сохраняет исходные транспорт, `packVersion`, `surfaceRevision` и привязки. Сообщи выбранный транспорт в первом статусе; не блокируйся из-за функции, которой нет в клиенте.
+
+### Выбор модели исполнителя
+
+Для обычной задачи Codex бери [role:worker-default](<корень>/references/model-policy.md#roles), для сложной по суждению оркестратора [role:worker-complex](<корень>/references/model-policy.md#roles) с записью причины в «Решил сам:» (привязки класса риска к модели нет). Модель и effort разрешаются через `spawn.mjs --pins` из базового конфига и фиксируются в задании и `workers.json` (`templates/orchestrator-report.md`); при продолжении потока старые привязки сохраняются.
+
+- `codex-cli`: запускай и продолжай только через установленные `scripts/orchestrator/spawn.mjs --request <json>` и `resume.mjs --request <json>`, без сессионных самоделок. Скрипт ждёт `thread.started` (до 120 с) и пробрасывает `orchestration.tools` (с откатом на `orchestration.codex.mcpServers`, `missingMcpServers` и `addTool` в `resume.mjs`).
+- `agy-cli`: управляемый запуск и продолжение через те же `spawn.mjs` и `resume.mjs` на маршруте `antigravity` с наследованием среды хоста и `--add-dir <root>/reports`.
+
+### Транспорты Claude
+
+Обычный исполнитель Claude использует [role:worker-claude](<корень>/references/model-policy.md#roles) (или маршрут Claude для `worker-default`), сложный [role:worker-complex](<корень>/references/model-policy.md#roles) с причиной в «Решил сам:».
+
+- `claude-cli`: управляемый запуск и продолжение через `spawn.mjs` и `resume.mjs` с наследованием среды хоста и MCP, `--add-dir <root>/reports` и внешним сбором кругов (`wait-round` на переднем плане). Запись `result` без отчёта это `completed-without-report`, не зелёный исход. Не печатай секреты.
+- `claude-code-desktop`: запуск через карточку задачи; модель выбирает владелец вручную (`manually selected, actual model unverified`, неизвестные параметры равны `null`).
+- `fallback` (CLI/headless): именованный фоновый субагент внутри сессии оркестратора; в `model_launch` фиксируется псевдоним и `effort_source: runtime-default`. При недоступности маршрута сообщи об этом, без молчаливой подмены.
+
+### Песочница и проверка пака
+
+Исполнитель наследует штатные настройки хоста без ограничений от Mono. Управляющее состояние и `evidenceRoot` лежат вне прав записи исполнителя; на запись выдаётся только `--add-dir <root>/reports`. На старте и возобновлении исполнитель выполняет `verify-pack-state.mjs identity` с абсолютными путями и привязками задания (`<корень>/references/worker-contract.md`); несовместимая `surfaceRevision` требует новой попытки.
+
+### Рабочие копии, остановка и снятие
+
+Для `codex-cli`, `claude-cli`, `agy-cli` и `fallback` рабочая копия (`git worktree add <repo>/.worktrees/<ISSUE-KEY> -b <branch>`) живёт через все фазы и удаляется после закрытия выкладки.
+- **Намеренная остановка**: только через `scripts/orchestrator/stop.mjs <ISSUE> --root <DIR> --reason <TEXT>` (ставит `stopRequested` в `workers.json`, перечитывает и останавливает группу процессов).
+- **Снятие из `workers.json`**: только через `scripts/orchestrator/retire.mjs --root <DIR> --issue <KEY> --attempt <N> --mode retry|closeout [--closeout <Linear link>] [--repair <KEY>]` (никогда вручную; `closeout` после подтверждённой выкладки и закрытия задачи, `retry` до открытого или влитого `deploy`; при exit 2 повтор доводит план). `attempts.json` и `logs/` не удаляй; новую попытку в счётчике учитывает только `--approach-changed <причина>` (предупреждение на третьей, `attempt-cap.mjs`).
+
+## Предприменение по мандату
+
+`dispatch.mjs --preapply` применяет утверждённые байты под `.agents/` на чистом дереве до старта исполнителя, только если в `<конфиг>` задан URL мандата владельца `orchestration.preapply.mandate`. Манифест лежит в `# Предприменение` (`issue-only`) или в пункте `Предприменение:` покрытого блока `U` (путь в обратных кавычках, `sha256`, 64-символьный хэш и блок `text` без отступа). Скрипт проверяет пути, хэши и коммитит `<KEY>: pre-applied .agents changes (orchestrator)` с записью `PREAPPLY ... per mandate <url>` в `ledger.md`. При замечании ревью на эти файлы исполнитель паркуется `blocked` с байтами замены; после ремонта через `mono:handoff` или `mono:issue` запускается новая попытка с `--preapply` (`resume.mjs` файлы не применяет).
