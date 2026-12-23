@@ -351,7 +351,7 @@ test('MONO-1133: compatibility with pinned 0.81.0 packs and delivery records cre
   }
 });
 
-test('MONO-1133: resume rebinds saved delivery skill path inside packRoot after in-place upgrade and rollback', async () => {
+test('MONO-1133: launch and resume keep dispatch and taskChange byte-for-byte, append delivery_skill note only when missing, and fail cold resume without dispatch.md', async () => {
   const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rebind-resume-')));
   guardScratch(scratch);
@@ -442,78 +442,110 @@ setInterval(() => {}, 1000);
     write(path.join(root, 'workers.json'), {});
     writeWatcherFixture(root, env);
     const snapshot = path.join(scratch, 'snapshot');
-    write(path.join(snapshot, 'issue-MONO-991.md'), '# Fixture\n# Что сделать\nIn-place upgrade resume\n# Готовность агента\nAFK\n# Как проверить\nRun verification\n# Ключевые контракты\nKeep roots\nРиск: risky\n');
+    const oldSkillPath = path.join(pack, 'skills/deliver/SKILL.md');
+    const newSkillPath = path.join(pack, 'skills/delivery/SKILL.md');
+    const backupLikePath = `/Volumes/Backup${pack}/skills/deliver/SKILL.md`;
+    const bakPath = `${oldSkillPath}.bak`;
+    write(path.join(snapshot, 'issue-MONO-991.md'), `# Fixture
+# Что сделать
+Preserve verbatim paths: ${backupLikePath}, ${bakPath}, and ${oldSkillPath}
+# Готовность агента
+AFK
+# Как проверить
+Check ${oldSkillPath} stays verbatim
+# Ключевые контракты
+Keep roots
+Риск: risky
+`);
     for (const file of ['approval.md', 'project-brief.md', 'prd.md', 'tech-spec.md']) write(path.join(snapshot, file), 'Approved fixture');
     ideaDispatchFixture(snapshot, 'MONO-991');
     const writable = path.join(scratch, 'writable.json');
     write(writable, [temp]);
 
-    // 1. Dispatch created on 0.81.0 layout (dispatch.md points to <pack>/skills/deliver/SKILL.md).
+    // 1. Normal launch when delivery_skill file exists on disk: no relocation note added, dispatch arrives byte-for-byte.
     const launched = JSON.parse(run(process.execPath, [
       path.join(pack, 'scripts/orchestrator/dispatch.mjs'),
       '--issue', 'MONO-991', '--root', root, '--config', config, '--snapshot', snapshot,
       '--skills-root', helper, '--worker-writable-roots', writable,
     ]));
-    await waitForFile(path.join(capturedDir, 'prompt-1.txt'));
+    const initialPrompt = await waitForFile(path.join(capturedDir, 'prompt-1.txt'));
     await stopPid(launched.pid);
+    const initialDispatch = fs.readFileSync(launched.dispatchFile, 'utf8');
+    assert.equal(initialPrompt.includes(initialDispatch), true, 'initial dispatch must arrive byte-for-byte');
+    assert.equal(initialPrompt.includes('Скилл доставки теперь здесь:'), false, 'no note when delivery_skill file exists');
 
-    const oldSkillPath = path.join(pack, 'skills/deliver/SKILL.md');
-    const newSkillPath = path.join(pack, 'skills/delivery/SKILL.md');
-    const foreignPath = '/outside/pack/skills/deliver/SKILL.md';
-    const legacyDispatch = fs.readFileSync(launched.dispatchFile, 'utf8')
-      .replaceAll(newSkillPath, oldSkillPath) + `\nForeign untouched: ${foreignPath}\n`;
+    // 2. Legacy 0.81.0 dispatch after in-place upgrade (`skills/deliver/SKILL.md` removed, `skills/delivery/SKILL.md` present).
+    const legacyDispatch = initialDispatch.replace(
+      `- Транспорт: codex-cli | Скилл доставки: ${newSkillPath}`,
+      `- Транспорт: codex-cli | Скилл доставки: ${oldSkillPath}`,
+    );
     fs.writeFileSync(launched.dispatchFile, legacyDispatch);
-
-    // Pack was upgraded in-place to new layout (`skills/delivery/SKILL.md` exists, `skills/deliver/SKILL.md` does not).
     assert.equal(fs.existsSync(newSkillPath), true);
     assert.equal(fs.existsSync(oldSkillPath), false);
 
-    // Cold resume (thread_id: null, worker died before thread.started) after upgrade: rebinds oldSkillPath -> newSkillPath inside packRoot, leaves foreign path untouched.
+    // Cold resume (`thread_id: null`): dispatch.md and resume.md arrive byte-for-byte, plus separate service line outside assignment.
     const workers = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
     workers['MONO-991'].pid = null;
     workers['MONO-991'].thread_id = null;
+    delete workers['MONO-991'].delivery_skill;
     fs.writeFileSync(workers['MONO-991'].log, '');
     write(path.join(root, 'workers.json'), workers);
     const resumeFile = path.join(scratch, 'resume.md');
-    write(resumeFile, `Continue from ${oldSkillPath}`);
+    const coldResumeText = `Continue verbatim: ${oldSkillPath}, ${backupLikePath}, ${bakPath}`;
+    write(resumeFile, coldResumeText);
     const resumeReq = path.join(scratch, 'resume.json');
     write(resumeReq, { root, issue: 'MONO-991', resumeFile });
     const coldResumed = JSON.parse(run(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq]));
-    const promptAfterUpgradeCold = await waitForFile(path.join(capturedDir, 'prompt-2.txt'));
+    const promptCold = await waitForFile(path.join(capturedDir, 'prompt-2.txt'));
     await stopPid(coldResumed.pid);
-    assert.equal(promptAfterUpgradeCold.includes(newSkillPath), true, 'cold resume after upgrade must rebind to skills/delivery/SKILL.md');
-    assert.equal(promptAfterUpgradeCold.includes(oldSkillPath), false, 'cold resume after upgrade must not keep deleted skills/deliver/SKILL.md');
-    assert.equal(promptAfterUpgradeCold.includes(foreignPath), true, 'paths outside packRoot must stay untouched');
+    const expectedNote = `Скилл доставки теперь здесь: ${newSkillPath}`;
+    assert.equal(promptCold.includes(expectedNote), true, 'cold resume must add separate relocation line');
+    assert.equal(promptCold.includes(legacyDispatch), true, 'cold resume must keep dispatch.md byte-for-byte');
+    assert.equal(promptCold.includes(coldResumeText), true, 'cold resume must keep resume.md byte-for-byte');
+    assert.equal(promptCold.includes(backupLikePath), true);
+    assert.equal(promptCold.includes(bakPath), true);
 
-    // Warm resume (thread_id present) after upgrade: informs resumed session about newSkillPath.
+    // Warm resume with taskChange: resume.md and task-changes.json stay byte-for-byte, separate relocation line added outside resume.md.
     const workersWarm = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
     workersWarm['MONO-991'].pid = null;
     workersWarm['MONO-991'].thread_id = 'existing-thread-1';
+    workersWarm['MONO-991'].delivery_skill = oldSkillPath;
     write(path.join(root, 'workers.json'), workersWarm);
-    write(resumeFile, 'Continue warm session');
+    const taskChangeUrl = 'https://linear.app/darkdepot/issue/MONO-991#comment-11330001';
+    const taskChangeText = `Изменение задачи: ${taskChangeUrl}\nKeep ${oldSkillPath} and ${bakPath} verbatim.`;
+    write(resumeFile, taskChangeText);
+    write(resumeReq, { root, issue: 'MONO-991', resumeFile, taskChange: taskChangeUrl });
     const warmResumed = JSON.parse(run(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq]));
-    const promptAfterUpgradeWarm = await waitForFile(path.join(capturedDir, 'prompt-3.txt'));
+    const promptWarm = await waitForFile(path.join(capturedDir, 'prompt-3.txt'));
     await stopPid(warmResumed.pid);
-    assert.equal(promptAfterUpgradeWarm.includes(newSkillPath), true, 'warm resume after upgrade must pass rebound skills/delivery/SKILL.md');
+    assert.equal(promptWarm.includes(expectedNote), true, 'warm resume must add separate relocation line');
+    assert.equal(promptWarm.includes(taskChangeText), true, 'warm resume with taskChange must arrive byte-for-byte');
+    const recordedChanges = JSON.parse(fs.readFileSync(path.join(path.dirname(workersWarm['MONO-991'].pins.file), 'task-changes.json'), 'utf8'));
+    assert.equal(recordedChanges.at(-1).text, taskChangeText, 'task-changes.json must store taskChange text byte-for-byte');
 
-    // 2. Rollback in-place back to 0.81.0 layout (`skills/delivery` removed, `skills/deliver/SKILL.md` restored), dispatch references newSkillPath.
-    fs.renameSync(path.join(pack, 'skills/delivery'), path.join(pack, 'skills/deliver'));
-    assert.equal(fs.existsSync(oldSkillPath), true);
-    assert.equal(fs.existsSync(newSkillPath), false);
-    const newDispatch = fs.readFileSync(launched.dispatchFile, 'utf8').replaceAll(oldSkillPath, newSkillPath);
-    fs.writeFileSync(launched.dispatchFile, newDispatch);
+    // Warm resume when delivery_skill file exists on disk: no relocation line added.
+    const workersPresent = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
+    workersPresent['MONO-991'].pid = null;
+    workersPresent['MONO-991'].thread_id = 'existing-thread-1';
+    workersPresent['MONO-991'].delivery_skill = newSkillPath;
+    write(path.join(root, 'workers.json'), workersPresent);
+    write(resumeFile, 'Plain continue');
+    write(resumeReq, { root, issue: 'MONO-991', resumeFile });
+    const presentResumed = JSON.parse(run(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq]));
+    const promptPresent = await waitForFile(path.join(capturedDir, 'prompt-4.txt'));
+    await stopPid(presentResumed.pid);
+    assert.equal(promptPresent.includes('Скилл доставки теперь здесь:'), false, 'no note when delivery_skill exists');
 
-    const workersRollback = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
-    workersRollback['MONO-991'].pid = null;
-    workersRollback['MONO-991'].thread_id = null;
-    fs.writeFileSync(workersRollback['MONO-991'].log, '');
-    write(path.join(root, 'workers.json'), workersRollback);
-    write(resumeFile, `Continue after rollback from ${newSkillPath}`);
-    const rolledResumed = JSON.parse(run(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq]));
-    const promptAfterRollback = await waitForFile(path.join(capturedDir, 'prompt-4.txt'));
-    await stopPid(rolledResumed.pid);
-    assert.equal(promptAfterRollback.includes(oldSkillPath), true, 'resume after rollback must rebind to skills/deliver/SKILL.md');
-    assert.equal(promptAfterRollback.includes(newSkillPath), false, 'resume after rollback must not keep deleted skills/delivery/SKILL.md');
+    // 3. Cold resume without dispatch.md must fail with the original read error (never send an empty assignment).
+    const workersMissing = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
+    workersMissing['MONO-991'].pid = null;
+    workersMissing['MONO-991'].thread_id = null;
+    fs.writeFileSync(workersMissing['MONO-991'].log, '');
+    write(path.join(root, 'workers.json'), workersMissing);
+    fs.unlinkSync(launched.dispatchFile);
+    const failed = spawnSync(process.execPath, [path.join(checkout, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq], { cwd: repo, env, encoding: 'utf8' });
+    assert.notEqual(failed.status, 0, 'cold resume without dispatch.md must fail');
+    assert.match(failed.stderr + failed.stdout, /ENOENT|no such file/i);
   } finally {
     await reapScratch(scratch, { graceMs: 0 });
     catalog.unregister();

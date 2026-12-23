@@ -497,7 +497,7 @@ test('Round 2 regression: symlinked CODEX_HOME (/tmp vs /private/tmp) canonicali
   }
 });
 
-test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across 0.81.0 and new packs and refreshes installed 1.0.0 resolver', t => {
+test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across 0.81.0 and new packs and refreshes only verified Mono-owned resolvers', t => {
   const f = makeIsolatedCodexHome(t, 'mono-codex-1133-');
   const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
 
@@ -512,18 +512,29 @@ test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across
     write(path.join(packNew, `skills/${s}/SKILL.md`), `# ${s} 0.82.0\n`);
   }
 
-  // Simulate an older 1.0.0 mono-entry already installed before MONO-1133: normal install refreshes it to 1.1.0.
+  // Foreign mono-entry even WITH a spoofed entry.json must be treated as unknown (backed up, never deleted).
   const entryDir = codexEntryDir(f.codexHome);
   const standalone = codexEntryResolverPath(f.codexHome);
-  write(path.join(entryDir, 'SKILL.md'), '# old 1.0.0 entry\n');
-  write(standalone, '#!/usr/bin/env node\nconsole.log("stale-1.0.0");\n');
+  write(path.join(entryDir, 'SKILL.md'), '# foreign user skill\n');
+  write(standalone, '#!/usr/bin/env node\nconsole.log("foreign");\n');
   fs.chmodSync(standalone, 0o755);
   atomicJson(path.join(entryDir, 'entry.json'), {
     schema: 1, name: 'mono-entry', source: 'darkdepot/mono', entryVersion: '1.0.0',
     pointerPath: currentPointerPath(f.home), resolverScript: standalone, installedAt: '2026-12-22T00:00:00.000Z',
   });
+  const overForeign = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
+  assert.equal(overForeign.outcome, 'installed');
+  assert.ok(overForeign.backupDir, 'foreign mono-entry with spoofed entry.json must be backed up, not deleted');
+  assert.equal(fs.readFileSync(path.join(overForeign.backupDir, 'SKILL.md'), 'utf8'), '# foreign user skill\n');
+
+  // Verified Mono-owned older entry (matching recorded file digests) refreshes cleanly without backup.
+  const meta = readJson(path.join(entryDir, 'entry.json'));
+  assert.ok(meta.files?.['SKILL.md']?.startsWith('sha256:'));
+  assert.ok(meta.files?.['resolve.mjs']?.startsWith('sha256:'));
+  atomicJson(path.join(entryDir, 'entry.json'), { ...meta, entryVersion: '1.0.0' });
   const refreshed = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
   assert.equal(refreshed.outcome, 'updated');
+  assert.equal(refreshed.backupDir, undefined);
   assert.equal(refreshed.entryVersion, CODEX_ENTRY_VERSION);
   assert.equal(installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] }).outcome, 'unchanged');
 

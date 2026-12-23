@@ -346,6 +346,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       atomicJson(gateFile, gate);
       fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
       const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
+        delivery_skill: layout.skill("delivery"),
         writable_roots: lockedGrants.extras, workerWritableRoots: roots, gates, lifecycle_moves: moves, config: args.config, product_name: product, handshake, profile,
         pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
       const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;

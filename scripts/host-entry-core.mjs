@@ -53,39 +53,6 @@ export function resolvePackSkillPath(packRoot, skill) {
   return { skillPath: null, resolvedSkill: null };
 }
 
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-export function rebindMissingSkillPathsInText(text, packRoot) {
-  if (typeof text !== 'string' || !text || typeof packRoot !== 'string' || !packRoot.trim()) {
-    return { text: String(text ?? ''), rebound: [] };
-  }
-  const normalizedPack = path.resolve(packRoot);
-  const prefixes = new Set([normalizedPack]);
-  try {
-    if (stat(normalizedPack)?.isDirectory()) prefixes.add(fs.realpathSync(normalizedPack));
-  } catch { /* ignore */ }
-  const ordered = [...prefixes].sort((a, b) => b.length - a.length);
-  const pattern = new RegExp(`(${ordered.map(escapeRegExp).join('|')})/skills/([^/\\\\\\s\`'"<>)]+)/SKILL\\.md`, 'g');
-  const rebound = [];
-  const seen = new Set();
-  const updated = text.replace(pattern, (full, prefix, skill) => {
-    if (stat(full)?.isFile()) return full;
-    let resolved;
-    try { resolved = resolvePackSkillPath(normalizedPack, skill); } catch { return full; }
-    if (!resolved.skillPath || !resolved.resolvedSkill) return full;
-    const replacement = `${prefix}/skills/${resolved.resolvedSkill}/SKILL.md`;
-    const key = `${full}\0${replacement}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      rebound.push({ from: full, to: replacement, skill, resolvedSkill: resolved.resolvedSkill });
-    }
-    return replacement;
-  });
-  return { text: updated, rebound };
-}
-
 export function normalizeHostName(host) {
   if (typeof host !== 'string' || !host.trim() || /[\0\r\n]/u.test(host)) {
     throw new Error('для привязки версии требуется поле host');

@@ -32,7 +32,6 @@ import {
   inspectClaudeProfileScopes,
   normalizeHostName,
   readCurrentReleasePointer,
-  rebindMissingSkillPathsInText,
   releasesRootDir,
   resolveClaudeProfileDir,
   resolveHostSkill,
@@ -54,7 +53,6 @@ export {
   inspectClaudeProfileScopes,
   normalizeHostName,
   readCurrentReleasePointer,
-  rebindMissingSkillPathsInText,
   releasesRootDir,
   resolveHostSkill,
   resolveHostTaskPack,
@@ -64,10 +62,47 @@ export {
 export const HOST_ENTRY_VERSION = '1.1.0';
 export const HOST_ENTRY_NAME = 'mono-entry';
 export const HOST_ENTRY_SOURCE = 'darkdepot/mono';
+export const LEGACY_ENTRY_RESOLVER_SHA256 = Object.freeze({
+  codex: 'sha256:82a4442b6b31ac488b277d59fb8b3b42358ee94ccf3006611e483f959fa8c196',
+  claude: 'sha256:91083c670590bb1d4a8ada08171605c33acf822cc28b5913647868d0dfdc75af',
+  agy: 'sha256:ac3fcfe5e7b3f014f659e1d3e04b4b79d304b86544c5bdb0b3e7bd0ea5b6dd6f',
+});
 
 const CORE_MODULE_URL = new URL('./host-entry-core.mjs', import.meta.url);
+const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
+const sha256Text = value => `sha256:${crypto.createHash('sha256').update(value).digest('hex')}`;
+const serializedEntryContent = content => (typeof content === 'string' ? content : `${JSON.stringify(content, null, 2)}\n`);
+
+export function entryFileDigests(files) {
+  return Object.fromEntries(
+    Object.entries(files).filter(([rel]) => rel !== 'entry.json').map(([rel, content]) => [rel, sha256Text(serializedEntryContent(content))])
+  );
+}
+
+export function verifyOwnEntryDir(entryDir, meta, legacyExpected, { requireFiles = [], allowMissingResolver = false } = {}) {
+  const dirStat = stat(entryDir);
+  if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink() || !meta || typeof meta !== 'object') return false;
+  let expectedFiles = null;
+  if (meta.files && typeof meta.files === 'object' && !Array.isArray(meta.files)) {
+    expectedFiles = meta.files;
+  } else if (meta.entryVersion === '1.0.0' && typeof meta.resolverScript === 'string' && typeof meta.pointerPath === 'string') {
+    expectedFiles = legacyExpected(meta);
+  }
+  if (!expectedFiles || !['SKILL.md', ...requireFiles].every(rel => Object.hasOwn(expectedFiles, rel))) return false;
+  const allowed = new Set(['entry.json', ...Object.keys(expectedFiles)]);
+  let entries;
+  try { entries = fs.readdirSync(entryDir, { withFileTypes: true }); } catch { return false; }
+  if (entries.some(e => !allowed.has(e.name) || e.isSymbolicLink() || !e.isFile())) return false;
+  return Object.entries(expectedFiles).every(([rel, digest]) => {
+    if (typeof digest !== 'string' || !SHA256_RE.test(digest)) return false;
+    const full = path.join(entryDir, rel);
+    const info = stat(full);
+    if (!info) return allowMissingResolver && rel === 'resolve.mjs';
+    return !info.isSymbolicLink() && info.isFile() && sha256Text(fs.readFileSync(full)) === digest;
+  });
+}
 
 export const claudeEntryDir = profileDir => path.join(path.resolve(profileDir), 'skills/mono-entry');
 export const claudeEntryResolverPath = profileDir => path.join(claudeEntryDir(profileDir), 'resolve.mjs');
@@ -141,7 +176,7 @@ export function renderStandaloneHostResolver(defaultHost) {
   ].join('\n');
 }
 
-function renderEntrySkill({ host, resolverScript, pointerFile }) {
+function renderEntrySkill({ host, resolverScript, pointerFile, entryVersion = HOST_ENTRY_VERSION }) {
   const canonicalHost = normalizeHostName(host);
   const sessionNote = canonicalHost === 'claude-code'
     ? '; falls back to `CLAUDE_SESSION_ID` when `--session-id` is omitted, and prefers the project-scoped install matching `cwd` when `current.json` is absent'
@@ -154,7 +189,7 @@ function renderEntrySkill({ host, resolverScript, pointerFile }) {
     '',
     `# Mono Stable Entrypoint (${host})`,
     '',
-    `Source: \`${HOST_ENTRY_SOURCE}\`. Entrypoint version: \`${HOST_ENTRY_VERSION}\` (independent of bundle \`VERSION\`).`,
+    `Source: \`${HOST_ENTRY_SOURCE}\`. Entrypoint version: \`${entryVersion}\` (independent of bundle \`VERSION\`).`,
     '',
     '1. If `MONO_BOUND_PACK_ROOT` is set, stay on that bound pack root for the entire task.',
     `2. Otherwise resolve the active release via \`node "${resolverScript}" resolve --host ${host} [--session-id <id>] [--skill <name>]\` (reads \`${pointerFile}\`${sessionNote}).`,
@@ -163,7 +198,19 @@ function renderEntrySkill({ host, resolverScript, pointerFile }) {
   ].join('\n');
 }
 
-function atomicInstallEntryDir(entryDir, files, { ownExisting }) {
+export function isVerifiedHostEntryDir(entryDir, host, { allowMissingResolver = false } = {}) {
+  const meta = readRegularJson(path.join(entryDir, 'entry.json'));
+  if (!isOwnEntryMeta(meta, host)) return false;
+  const shortHost = normalizeHostName(host) === 'claude-code' ? 'claude' : 'agy';
+  return verifyOwnEntryDir(entryDir, meta, m => ({
+    'SKILL.md': sha256Text(renderEntrySkill({ host: shortHost, resolverScript: m.resolverScript, pointerFile: m.pointerPath, entryVersion: '1.0.0' })),
+    ...(shortHost === 'agy' ? { 'plugin.json': sha256Text(serializedEntryContent({ name: HOST_ENTRY_NAME, version: '1.0.0', description: 'Stable Mono entrypoint for Antigravity', skills: ['./'] })) } : {}),
+    ...(path.resolve(m.resolverScript) === path.resolve(path.join(entryDir, 'resolve.mjs')) || stat(path.join(entryDir, 'resolve.mjs'))
+      ? { 'resolve.mjs': LEGACY_ENTRY_RESOLVER_SHA256[shortHost] } : {}),
+  }), { requireFiles: shortHost === 'agy' ? ['plugin.json'] : [], allowMissingResolver });
+}
+
+export function atomicInstallEntryDir(entryDir, files, { ownExisting }) {
   durableDirectory(path.dirname(entryDir));
   const staging = path.join(path.dirname(entryDir), `.mono-entry-stage-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
   let backupDir = null;
@@ -223,7 +270,7 @@ export function installClaudeStableEntry({
   const entryDir = claudeEntryDir(dir);
   const existingStat = stat(entryDir);
   const existing = existingStat?.isDirectory() ? readRegularJson(path.join(entryDir, 'entry.json')) : null;
-  const ownExisting = Boolean(existingStat?.isDirectory() && isOwnEntryMeta(existing, 'claude'));
+  const ownExisting = isVerifiedHostEntryDir(entryDir, 'claude', { allowMissingResolver: true });
 
   if (!updateEntrypoint && ownExisting && existing.entryVersion === HOST_ENTRY_VERSION && entryTargetOk(entryDir, existing, 'claude')) {
     return {
@@ -233,16 +280,17 @@ export function installClaudeStableEntry({
   }
   const pointerPath = currentPointerPath(resolvedHome);
   const installedResolver = resolverScript ? path.resolve(resolverScript) : claudeEntryResolverPath(dir);
+  const writtenFiles = {
+    ...(!resolverScript ? { 'resolve.mjs': renderStandaloneHostResolver('claude') } : {}),
+    'SKILL.md': renderEntrySkill({ host: 'claude', resolverScript: installedResolver, pointerFile: pointerPath }),
+  };
   const meta = {
     schema: HOST_ENTRY_SCHEMA, host: 'claude', name: HOST_ENTRY_NAME, source: HOST_ENTRY_SOURCE,
     entryVersion: HOST_ENTRY_VERSION, pointerPath, resolverScript: installedResolver,
+    files: entryFileDigests(writtenFiles),
     installedAt: new Date().toISOString(),
   };
-  const files = {
-    ...(!resolverScript ? { 'resolve.mjs': renderStandaloneHostResolver('claude') } : {}),
-    'SKILL.md': renderEntrySkill({ host: 'claude', resolverScript: meta.resolverScript, pointerFile: pointerPath }),
-    'entry.json': meta,
-  };
+  const files = { ...writtenFiles, 'entry.json': meta };
   const { backupDir } = atomicInstallEntryDir(entryDir, files, { ownExisting });
   return {
     code: 0, ok: true, host: 'claude', profileDir: dir, outcome: ownExisting ? 'updated' : 'installed',
@@ -267,7 +315,7 @@ export function installAgyStableEntry({
   const legacyMeta = stat(legacyDir)?.isDirectory() ? readAgyMetadata(legacyDir) : { ok: false };
   const existingStat = stat(entryDir);
   const existing = existingStat?.isDirectory() ? readRegularJson(path.join(entryDir, 'entry.json')) : null;
-  const ownExisting = Boolean(existingStat?.isDirectory() && isOwnEntryMeta(existing, 'agy'));
+  const ownExisting = isVerifiedHostEntryDir(entryDir, 'agy', { allowMissingResolver: true });
 
   if (!updateEntrypoint && ownExisting && existing.entryVersion === HOST_ENTRY_VERSION && entryTargetOk(entryDir, existing, 'agy')) {
     return {
@@ -301,17 +349,18 @@ export function installAgyStableEntry({
   const pointerPath = currentPointerPath(resolvedHome);
   const previousTag = (ownExisting ? existing.previousTag : null) ?? (legacyMeta.ok ? legacyMeta.data.tag : null);
   const installedResolver = resolverScript ? path.resolve(resolverScript) : agyEntryResolverPath(resolvedHome);
+  const writtenFiles = {
+    ...(!resolverScript ? { 'resolve.mjs': renderStandaloneHostResolver('agy') } : {}),
+    'SKILL.md': renderEntrySkill({ host: 'agy', resolverScript: installedResolver, pointerFile: pointerPath }),
+    'plugin.json': { name: HOST_ENTRY_NAME, version: HOST_ENTRY_VERSION, description: 'Stable Mono entrypoint for Antigravity', skills: ['./'] },
+  };
   const meta = {
     schema: HOST_ENTRY_SCHEMA, host: 'agy', name: HOST_ENTRY_NAME, source: HOST_ENTRY_SOURCE,
     entryVersion: HOST_ENTRY_VERSION, pointerPath, resolverScript: installedResolver,
+    files: entryFileDigests(writtenFiles),
     previousTag, installedAt: new Date().toISOString(),
   };
-  const files = {
-    ...(!resolverScript ? { 'resolve.mjs': renderStandaloneHostResolver('agy') } : {}),
-    'SKILL.md': renderEntrySkill({ host: 'agy', resolverScript: meta.resolverScript, pointerFile: pointerPath }),
-    'plugin.json': { name: HOST_ENTRY_NAME, version: HOST_ENTRY_VERSION, description: 'Stable Mono entrypoint for Antigravity', skills: ['./'] },
-    'entry.json': meta,
-  };
+  const files = { ...writtenFiles, 'entry.json': meta };
   let backupDir = null;
   if (typeof agyAdapter === 'function') {
     if (stat(entryDir) && !ownExisting) {
