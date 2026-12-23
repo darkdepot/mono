@@ -6,6 +6,38 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.80.0] - 2026-12-23
+
+<!-- fragment: MONO-854 sha256:2e1e80364223a9727d3ab347bd32db5ec4c397851c19a1d0fe3b4d6613738fd9 -->
+- Сторож (`watch-workers.mjs`) в постоянном режиме раз в 10 минут бодрствования читает новые и отредактированные замечания ботов к PR, влитым за последние 14 дней (начиная с `firstStartedAt`), через `scripts/late-pr-remarks.mjs` и ограниченный журнал `late-remarks.json`, шлёт `EVENT:late-remark <repo> <pr> <id> version=<ver>` с лимитом на тик и пакетной записью в `events.jsonl` и одно общее предупреждение при сбое `gh`/сети, а `late-pr-remarks.mjs ack --remark <id> --version <ver> --issue <key>` подтверждает конкретную версию замечания с обратным чтением; ручное правило «Late bot feedback» удалено из правил оркестратора (MONO-854).
+
+<!-- fragment: MONO-857 sha256:55747b0ebe5c99ac87af85e40c477be5262722ad393ce862be7836f0ff5293d2 -->
+- Скилл оркестратора, его собственные справки и шаблоны перенесены внутрь `skills/orchestrate/` и переписаны по-русски без дублирования логики скриптов и сторожа (MONO-857)
+
+<!-- fragment: MONO-916 sha256:5548fc08db4c0b9e275d3b1ee3e98c898276c56f05b018c3ff4f87fac121837d -->
+- В публичных примерах `UPGRADING.md` (раздел «Как установить с общей папкой агентов») имя профиля `~/.claude-work` заменено на нейтральное `~/.claude-second`, а ключ задачи `--issue MONO-902` — на заполнитель `--issue "<ISSUE-KEY>"` (MONO-916).
+
+<!-- fragment: MONO-1112 sha256:31010bb66552807c692ce08dcf907d32f5f24b0c4443e82728d358738fd8c76d -->
+- При сбое DNS во время POST вызова Greptile (`publishGreptileCall`) отметка `pending` снимается и вызывается `onRefused`, чтобы следующий проход мог опубликовать вызов, а сетевые сбои после отправки сохраняют `pending` (MONO-1112).
+
+<!-- fragment: MONO-1115 sha256:3c80a9e41d3f8c79d44aa14c0b1279c48f6f470c98aaedcd7392224511074b13 -->
+- В тесте `scripts/wait-round-quiet.test.mjs` живой сборщик останавливается и завершается до ручной записи синтетического раунда, что устраняет гонку с падением `launch pins digest mismatch` и очисткой временной папки (MONO-1115).
+
+<!-- fragment: MONO-1116 sha256:850e721a13474fdbb99c7bc156bd96092ad6e3e81782fd36c7c7ab526f9146a8 -->
+- Публикация Workbench (`publishWorkbench` в `scripts/workbench-install.mjs`) после переключения и проверки новой публикации обновляет постоянный журнал хэшей `workbench/agent-files.json` (сохраняемый через переустановки и архивацию) и под неблокирующей блокировкой корней проб переносит устаревшие более 3 дней файлы ролей `mono-<product>-wb-<hash>-*.md` (для старых наборов без отметки отсчёт начинается с первого прохода с окном 1 день) и наборы продуктов, убранных из `workbench/products.json`, в архив `~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/` с сохранением текущей публикации, цели отката и активных проб, очисткой архивных дат старше 30 дней и пропуском `EXDEV` без удаления (MONO-1116).
+
+<!-- fragment: MONO-1117 sha256:e07aa98bbd43d046b12a4dba57cd4df64d7fc9383894959a23ce75fd920636b9 -->
+- Добавлен неблокирующий скрипт уборки локального состояния `scripts/housekeep.mjs` с режимом `--dry-run`, одиночным замком `housekeep.lock` (PID, время старта и лимит 6 ч), очисткой остатков `.trash.noindex` на старте, общим порогом 7 дней по полной глубине и проверкой cwd живых процессов через `lsof` для всех категорий включая `verify-wt`, сопоставлением снятия по задаче и номеру попытки, поиском грязных git-репозиториев на любой глубине без `node_modules` и `.git`, безопасным фоновым запуском с обработкой ошибок spawn, созданием копий в `*.noindex` и маркера `.metadata_never_index`, а также удалением симлинка `monotest/codex-home/auth.json` и отчётом путей с токенами и PEM (MONO-1117).
+
+<!-- fragment: MONO-1118 sha256:f3edd20d708b3f49c89c1794c56661e4d7218d6e0ad4f1b5beea14151d6d76b5 -->
+- Добавлен модуль автоматической синхронизации Linear (`scripts/linear-sync.mjs`) на общем GraphQL-клиенте из `scripts/speed-report.mjs` (`LINEAR_API_KEY`) без новых ворот и блокировок (при сбое только предупреждение): запуск попытки (`launch.mjs`) переводит задачу и проект в работу и выставляет даты, выход PR из черновика (`ship-pr.mjs ready`) переводит задачу в `In Review` при наличии статуса в команде, автослияние (`auto-merge.mjs`) и закрытие выкладки (`deploy.mjs`) переводят задачу в `Done`, публикуют короткий продуктовый апдейт проекта и завершают проект при закрытии всех задач, снятие с отменой (`retire.mjs --mode cancel --reason`) отменяет задачу с комментарием причины, выпуск (`pack-release.mjs` и закрытие релизной выкладки в `deploy.mjs`) публикует один апдейт версии со списком задач, а сторож (`watch-workers.mjs`) раз в сутки бодрствования запускает сверку без модели с итогом одной строкой в журнал (MONO-1118).
+
+<!-- fragment: MONO-1119 sha256:8ef7785541396b7c8df82cf43e141c1b79c0571269797d1271fd176bc03cd2be -->
+- Убрана лишняя фоновая работа в стороже, сборщике и рантайме: чтение `pmset -g log` выполняется только при скачке часов или изменении `sysctl kern.sleeptime`/`kern.waketime` с кэшированием событий сна и повтором при ошибках `pmset` через 30 с в `qa-sleep.mjs`, `watch-workers.mjs`, `wait.mjs` и `delivery-state.mjs`, добавлено кэширование по `stat` для чтения истории квитанций (`issuePasses`, `spentRounds`, `receiptHistoryEntries`) и `dispatchEvidenceRoots`/`hostVerificationInRoot` вне `launch.lock`, проверки живости одного PID (`waitForRound`, `stop.mjs`, `retire.mjs`, `lockTreeDead`) переведены на лёгкий вызов `ps -p` без полного `processTable()` с `python3`, удалён неиспользуемый поток `collector-alive-worker.mjs` и отключён `fsync` на эфемерных пульсах, пустые тики цикла `collector.mjs` и `auto-merge.mjs` пропускают лишние блокировки, перезаписи `collection-running.json` и пересканы с привязкой кэша к HEAD отчёта, опрос CI идёт раз в 3 с в первые две минуты после пуша и на первых двух повторах регистрации workflow и далее раз в 30 с бодрствования (`CI_EVENT_FAST_POLL_MS` / `CI_EVENT_POLL_MS`), в `agy-cli.mjs` сохранён инкрементальный курсор лога с проверкой `dev`/`ino`/размера и 4 КиБ границ (и разовой полной проверкой перед терминальным статусом), а в `runtime.mjs` кэшируются метаданные процесса и загрузки и устранены повторные tmp+fsync при ретраях `withLockSync` (MONO-1119).
+
+<!-- fragment: MONO-1129 sha256:fa407bb47876d0c2df4ad2503067534f85e8ef631bc66c5b3b4d0cec3a9fff4c -->
+- Уборка `scripts/housekeep.mjs` теперь охватывает все прямые подпапки `orchestrator/<продукт>/hostcheck*` (включая `hostcheck-mini`, с учётом префикса в `skipDirNames`) и удаляет в их корне файлы `*.log`, `*.sh`, `*.txt` старше 7 дней по общему правилу (MONO-1129).
+
 ## [0.79.1] - 2026-12-23
 
 <!-- fragment: MONO-1113 sha256:f07ce47faf80325049dbffdb23489769afa69afdf7a291498b43565566b73c19 -->
