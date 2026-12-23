@@ -135,10 +135,11 @@ path skip it. A legacy Tech Spec remains a valid input. These coexist before Del
 ## PC-015 — Handoff readiness state
 
 While the package is assembled, keep the Project in Discovery or an equivalent
-configured pre-delivery state. After the package record, its review and execution
-Issues are written and `mono:check handoff` passes, Handoff sets Ready before the
-owner's start; Ready never authorizes implementation. Record readiness in comments
-or check output, not in the Project body.
+configured pre-delivery state. After the package record and execution Issues
+are written, Handoff sets Ready before the owner's start; pre-write package
+review and `mono:check handoff` are opt-in diagnostics, and Ready never
+authorizes implementation. Record readiness in comments or check output, not
+in the Project body.
 
 ## PC-016 — Delivery state
 
@@ -158,7 +159,7 @@ older consent quoting the words, the start repeats that quote or carries its own
 decision line. A start on neither path fails. Both paths keep the
 same machine record. Ordinary Projects require `by=owner`; only Projects delegated
 with work start (PC-019, not the narrow mode) accept `by=orchestrator` with a reason
-and the countercheck verdict outside fences.
+outside fences (plus the countercheck verdict when an optional countercheck was run).
 
 ## PC-017 — Ship state ownership
 
@@ -167,8 +168,8 @@ state mechanism.
 
 ## PC-018 — Transition check
 
-Before finishing a Project mutation, run or report `mono:check <mode>` for the
-transition being supported.
+`mono:check <mode>` is an opt-in diagnostic for checking transition readiness;
+it does not mutate artifacts and is not required before finishing a Project mutation.
 
 ## PC-019 — Delegated Project
 
@@ -188,19 +189,20 @@ start cannot reapprove an Idea snapshot. After that the delegated orchestrator
 may start Research and work, answer stages
 and approve their shown versions with reasons, including irreversible decisions
 and changes to earlier owner decisions. Every `by=orchestrator` approval requires
-an independent read-only countercheck and its model/version verdict outside fences
-in the same comment. Use at most two countercheck rounds. Round two only checks
-the first round's objections. Move new topics to open questions or a follow-up.
-The orchestrator decides remaining disagreements and records the reason and
-the reviewer's disagreement in the approval. Taste-memory consent and first-product exemplars stay with
+a reason outside fences in the same comment; an independent read-only countercheck
+is opt-in (when run, record its model/version verdict outside fences, using at most
+two countercheck rounds where round two only checks the first round's objections,
+moving new topics to open questions or a follow-up, and the orchestrator decides
+remaining disagreements and records the reason and the reviewer's disagreement in
+the approval). Taste-memory consent and first-product exemplars stay with
 the owner; their later words reopen approvals. Merge/release policy stays configured.
 
 Narrow mode «веди до Handoff»: a Project comment with the owner's decision line
 naming the handover up to Handoff (older comments quote the words) and the outside-fence line «Ведёт оркестратор до Handoff: <дата>. Старт работ за владельцем.»
 delegates everything above except work start. The orchestrator may start Research,
-answer stages and approve their shown versions with reasons and counterchecks up to
-Handoff; Handoff stops at Ready with the start question to the owner, and the start
-record stays `by=owner`. This mark never authorizes `by=orchestrator` work start.
+answer stages and approve their shown versions with reasons (and optional
+counterchecks when run) up to Handoff; Handoff stops at Ready with the start
+question to the owner, and the start record stays `by=owner`. This mark never authorizes `by=orchestrator` work start.
 The owner's correction in words reopens that stage; an orchestrator approval of the
 earlier version no longer counts. The latest owner handover comment decides between
 the two modes.

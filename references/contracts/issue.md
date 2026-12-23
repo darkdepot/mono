@@ -223,4 +223,4 @@ Project-first instead of renewing it in place.
 
 ## IS-034 — Issue check
 
-Before finishing, run or report `mono:check issue`.
+`mono:check issue` is an opt-in diagnostic for checking Issue readiness; it is not required before finishing an Issue mutation.

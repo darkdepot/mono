@@ -16,7 +16,7 @@ import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { qaRecipeDigest } from './qa-gate.mjs';
-import { validateShipCertificate } from './ship-certificate.mjs';
+import { shipBinding } from './ship-certificate.mjs';
 import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
@@ -256,7 +256,7 @@ function refusedVerdict(report, reason, evidence) {
     certificate: `${QA_MARKER}\n${JSON.stringify(cert)}` };
 }
 
-function finishQa({ identity, config, opened, expected, expectedFile, output, shipCertificate, refusal, inputsFile }) {
+function finishQa({ identity, config, opened, expected, expectedFile, output, shipCertificate, shipReport, refusal, inputsFile }) {
   const { root, issue, head, scope } = identity;
   const reportFile = path.join(output, 'report.json');
   requireInput(fs.lstatSync(output).isDirectory() && fs.lstatSync(reportFile).isFile(), 'Codex report must be a regular file in the output directory');
@@ -271,14 +271,14 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
   }
   const expectedDigest = digest(expected);
   if (opened.progress) {
-    const settled = settlePass({ ...identity, config, shipCertificate, reportBytes: bytes, launchId: opened.launch.id, expectedDigest });
+    const settled = settlePass({ ...identity, config, shipCertificate, shipReport, reportBytes: bytes, launchId: opened.launch.id, expectedDigest });
     requireInput(settled.action === 'closed', settled.reason);
   } else {
     withTaskMutex(root, issue, () => {
       requireInput(digest(readJson(expectedFile)) === expectedDigest, 'ожидания хоста изменились во время прохода');
       checkReportForLaunch({ ...identity, report });
-      const certificate = validateQaCertificate(JSON.parse(bytes), { ...expected, shipCertificate },
-        { earlyShip: qaEarlyStart(config) && shipCertificate === undefined });
+      const certificate = validateQaCertificate(JSON.parse(bytes), { ...expected, shipCertificate, ...(shipReport ? { shipReport } : {}) },
+        { earlyShip: qaEarlyStart(config) && shipCertificate === undefined && shipReport === undefined });
       requireInput(certificate.reason === opened.launch.videoOmissionReason, 'сертификат не называет назначенную причину пропуска видео');
       publishPassFile({ ...identity, part: 'report', bytes });
     });
@@ -350,14 +350,22 @@ export async function launchGptQa(identity, options, budget) {
     const expectedFile = path.join(dir, `${scope}-expected.json`);
     const ship = options['ship-report'] ? readJson(options['ship-report']) : undefined;
     if (ship) {
-      requireInput(ship.head === head && ship.issue === issue, 'сертификат Ship относится к другой задаче или голове');
-      validateShipCertificate(ship);
-    } else requireInput(input.mode !== 'ship' || qaEarlyStart(config), 'для прохода ship нужен read-back сертификата Ship');
+      requireInput(ship.head === head && ship.issue === issue, 'отчёт Ship относится к другой задаче или голове');
+      shipBinding(ship);
+    } else requireInput(input.mode !== 'ship' || qaEarlyStart(config), 'для прохода ship нужен подтверждённый отчёт Ship');
     const recipeDigest = qaRecipeDigest(config);
     requireInput(input.recipeDigest === undefined || input.recipeDigest === recipeDigest, 'отпечаток ожиданий не совпадает с рецептом origin/main');
     const expectedInput = { ...input, evidenceRoot: dir, recipeDigest, hostRunner: 'gpt' };
-    if (ship) expectedInput.shipCertificate = ship.certificate;
-    else delete expectedInput.shipCertificate;
+    if (ship && ship.certificate !== undefined) {
+      expectedInput.shipCertificate = ship.certificate;
+      delete expectedInput.shipReport;
+    } else if (ship) {
+      expectedInput.shipReport = ship;
+      delete expectedInput.shipCertificate;
+    } else {
+      delete expectedInput.shipCertificate;
+      delete expectedInput.shipReport;
+    }
     const completed = await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
         ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'cast' }) });
@@ -391,7 +399,7 @@ export async function launchGptQa(identity, options, budget) {
       const refusal = recipeChanged ? { recipeChanged, reason: 'Блок qa проверенной версии отличается от origin/main.' }
         : recipe?.record ? { reason: 'Терминальный рецепт завершился с ненулевым кодом.' } : null;
       const finished = finishQa({ identity, config, opened, expected, expectedFile, output,
-        shipCertificate: ship?.certificate, refusal, inputsFile });
+        shipCertificate: ship?.certificate, shipReport: ship && ship.certificate === undefined ? ship : undefined, refusal, inputsFile });
       return { ...opened, ...finished, session, inputsFile };
     });
     return { ...completed, publication: await publishGptQa({ ...identity, launchId: completed.launch.id }) };

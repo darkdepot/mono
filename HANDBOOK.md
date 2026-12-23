@@ -107,18 +107,17 @@ PRD без `next=`: Handoff проверяет действующую техоц
 для среднего или большого проекта спрашивает о старте Tech Evaluation текстом; без согласия не продолжает и пакет не пишет. Старый размер читается через соответствие Discovery.
 
 Оркестратор собирает определения этапа и разведчиков в `~/.claude/agents/`
-под текущий хост: только точные имена файловых, терминальных, вспомогательных,
-Linear, дизайн-Paper/Wonder/Figma и поисковых инструментов. Никаких звёздочек по серверу.
-[Шаблон](templates/stage-agent.md) вне `agents/`, рядом
-[хук](templates/stage-helper-hook.mjs) PreToolUse `Agent|Task`, допускающий только
-имена разведчиков этапа. Сборка через `agent-launch.mjs render` берёт модель и усилие из настроек роли.
-Перед каждым запуском `agent-launch.mjs check` повторно сверяет модель, вход и
-определение. Устаревшее определение пересобирают и загружают в новой сессии.
-Путь и права хука сверяются при старте и перед запуском.
+под текущий хост. Определения наследуют штатные инструменты сессии без ручных
+списков `tools`/`disallowedTools`. [Шаблон](templates/stage-agent.md) вне `agents/`,
+рядом [хук](templates/stage-helper-hook.mjs) для разведчиков. Сборка через
+`agent-launch.mjs render` обновляет в шапке только модель и усилие из настроек роли.
+Перед запуском `agent-launch.mjs check` сверяет маршрут и определение без
+предварительного опроса входа или каталога моделей. Устаревшее определение
+пересобирают и загружают в новой сессии.
 У нативного Agent модель и усилие подтверждает его транскрипт. Стартовая проба
 через `claude -p` явно передаёт усилие, сверяет модель по `init` и читает
 усилие из записи той же сессии.
-Это ограничение вызовов, не изоляция. Делегированные этапы в Codex не запускаются.
+Это разделение ролей, не изоляция. Делегированные этапы в Codex не запускаются.
 В Workbench не копируйте разговор и не давайте ссылку на локальный файл. В других средах разговор дописывается
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
@@ -132,15 +131,14 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 затронутый запуск и подсказывает, что проверить. После установки откройте
 новый чат. Desktop и терминал используют прежний способ запуска.
 
-В Workbench этап и его разведчик Linear ждут ответа ToolSearch до первого чтения.
-До создания проекта в Idea они загружают `RetrieveEntities`/`ListTeams`, для существующего проекта — `RetrieveEntities`. Реестр инструментов Linear MCP (`PascalCase`) и нормализаторы ответов живут в `scripts/linear-tools.mjs`.
-Если этап нарушил порядок, результат отклоняется. На старте нового чата
-`workbench.mjs product` ждёт первичной загрузки инструментов встроенного Linear
-в журнале (до 8 с), не принимая список ролей или Desktop Linear за готовность,
-и сразу останавливает с «пропали инструменты Workbench» при отзыве уже
-загруженных инструментов или потере после сжатия. После сжатия чата тестировщик
-может опубликовать отчёт, когда восстановлены все обязательные инструменты.
-Роли с помощниками также ждут совпадающего списка ролей.
+В Workbench этап и его разведчик Linear используют `RetrieveEntities` (до создания
+проекта в Idea `RetrieveEntities` или `ListTeams`; при отложенной загрузке схемы
+сначала вызывается `ToolSearch`). Реестр инструментов Linear MCP (`PascalCase`) и
+нормализаторы ответов живут в `scripts/linear-tools.mjs`. Чтение журнала в
+`workbench.mjs` необязательно: команды не ждут первичных дельт каталога Linear,
+не ставят синхронный PreToolUse-допуск и не блокируют следующий ход из-за
+порядка ToolSearch или прежнего сбоя. После сжатия чата тестировщик может
+опубликовать отчёт, когда доступны нужные инструменты публикации.
 
 Одну команду Linear можно подключить к нескольким репозиториям. В этом случае
 укажите в [реестре](references/install.md#register-products-outside-chats)
@@ -178,16 +176,13 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 пакет, последним свёрнутый блок `>>> **Для агента**` … `>>>` с машинными строками в
 заборе `text`. Текст машинных строк прежний; разборщики ищут их по всему
 комментарию, старые записи с машинной строкой первой действительны.
-Комментарий исполнителя о завершении (`delivery-state.mjs comment`), сертификаты
-Preflight и Ship и комментарий закрытия выкладки тоже идут в две зоны: первая
-строка говорит, что случилось и нужно ли что-то от владельца, ниже разделы для
-людей, последним свёрнутый блок с `phase_result=`, `head=`, `worktree=`, командами
-и английским ядром сертификата в заборе `text` (`human-friendly-output.md`,
-«Machine Blocks In Linear Comments»). Проверка сертификата Ship ищет, как прежде,
-одну подстроку маркера и строки «Поле: значение» и принимает старый блок без
-свёртки; Deploy сравнивает копию из свёрнутого комментария с подтверждённым Ship
-по ядру блока. Над свёрнутым блоком Ship в Linear стоит только первая строка
-итога. Сертификат QA не меняется.
+Комментарий исполнителя о завершении (`delivery-state.mjs comment`) и комментарий
+закрытия выкладки идут в две зоны: первая строка говорит, что случилось и нужно ли
+что-то от владельца, ниже разделы для людей, последним свёрнутый блок с `phase_result=`,
+`head=`, `worktree=` и командами (`human-friendly-output.md`, «Machine Blocks In Linear Comments»).
+Отчёт Ship собирается из фактов PR через `ship-pr.mjs report` без ручного сертификата;
+проверка прежних сертификатов Ship в старых записях сохраняет обратную совместимость.
+Сертификат QA не меняется.
 Перед публикацией писатель сам перечитывает текст и пересказывает по-деловому
 цитаты владельца, мат, оценки, капс и эмоции; работа не ждёт (`owner-dialog.md`,
 самопроверка писателя). Исполнителю это одно предложение в `human-friendly-output.md`.
@@ -715,7 +710,7 @@ mobile`; нет поля = одно место, как раньше), отпеч
 Хостовые входы и команды: [Независимый QA до слияния](skills/orchestrate/references/delivery.md#независимый-qa-до-слияния).
 Состояние `waiting|failed|passed|not-connected` одинаково для подготовки deploy,
 очереди и `delivery-state.mjs qa-status`. Подготовка использует прочитанный обратно
-ship-сертификат и не требует регистрации исполнителя; без рецепта не нужны и
+PR-отчёт Ship (или прежний ship-сертификат) и не требует регистрации исполнителя; без рецепта не нужны и
 локальные файлы ship. Наблюдатели читают единый конфиг хоста, а не копию исполнителя. Пак подключается терминальным рецептом;
 примеры вымышленного продукта в справочнике подключением не являются.
 Проверка после выкладки сохраняется.
@@ -727,10 +722,10 @@ Short dispatch extracts PRD/Tech Spec definitions through the [snapshot assembly
 A **wave** is the work dispatched for an Issue, including retries, review, and its eventual delivery or recorded stop. A green PR is ready for deploy; deploy supplies the merge, delivery verification, and Linear closeout.
 
 ```text
-raw idea → recorded owner approval → Project in Idea → owner or delegated orchestrator starts Research (Project status Discovery) → Discovery → Design when needed → Tech Evaluation by size → Handoff: reviewed package record, Issues, Ready
+raw idea → recorded owner approval → Project in Idea → owner or delegated orchestrator starts Research (Project status Discovery) → Discovery → Design when needed → Tech Evaluation by size → Handoff: package record, Issues, Ready
 → owner or delegated orchestrator starts work → start handshake → one mono:deliver worker
-    code → worker's own Linear writes, read back → local readiness → certificate
-    → PR → reviews and checks → green certificate
+    code → worker's own Linear writes, read back → local readiness → review receipt
+    → PR → reviews and checks → green Ship report
 → mono:deploy → verification → Linear closeout and project update
 ```
 
@@ -741,8 +736,8 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 5. **Evaluate.** `mono:tech-evaluation` reads the project Brief and checks the solution and shows its page, position and contextual question as its final message. Approval records the corrected Tech Spec and the owner's decision line; Handoff starts only when authorized.
 6. **Package.** `mono:handoff` reconciles the Brief with approved inputs before recording, reviews and records the package and execution Issues, checks each and sets Ready before its final summary, position and start question. Work starts only on agreement to that question or explicit owner words; delegation needs an explicit request.
 7. **Start.** `mono:implement` verifies pack identity, the approved package, start authorization, and the five-field context seam. For an orchestrated lifecycle move, the worker emits a gate acknowledgement before the orchestrator applies and reads back the move. In codex-cli `handshake: wait`, it waits in place for verified consumption and checks delivery on those read-backs; `resume` (default) retains exit and same-thread resume. After `ackWaitSec` the watcher reports the delay and the worker keeps waiting for confirmed consumption.
-8. **Implement and prepare.** `mono:deliver` sequences `mono:implement`, `mono:preflight`, and `mono:ship` in one context. Implement exactly one approved Issue. Record every verification item verbatim, perform targeted checks, commit, and pass the collection's review round (`clean` or `clean-with-successors`; one round on the fast path unless urgent managed on-demand bot remarks need a checked fix, then the worker's full verification on the final head; a warning after two on the strict path) and verification. Record the ready certificate. `profile: short` is limited to tiny/standard, `critical: null`, `afk: true` and `openDecisions: 0`: targeted checks, commit and orchestrator collection remain mandatory. The worker writes its own Linear comments and statuses and reads each back; the collector started with the attempt runs each review round from the worker's round request without an orchestrator turn. Start facts live in the code report; the Russian ready-certificate comment retains its machine block. Review runs only in the external collection on a committed head, for every transport; managed Claude Code's ready certificate also names its stop/resume startup. Preserve phase ownership.
-9. **Ship to green.** Preflight opens the PR as a draft at its first collection request (`scripts/ship-pr.mjs open`, secrets checked before every push where GitHub push protection is off) and feeds the bot remarks, failed CI checks and owner instructions it fixed into the next review round (`prRemarks`), where a fixed remark closes when the reviewer stops reporting it on a new head (a checked one, including urgent managed on-demand bot findings, also needs the checker's verified fix). The PR title names one change in at most 70 characters with the Issue key (`open` adds the key unless the title already names it and reports a longer title without refusing it). Ship writes the description for people in the product's `languages.linear` from `templates/pr-body.md` (`ship-pr.mjs body`, rewritten after every round: the author's part between Ship's markers names its head and publication time (PR activity cannot move Deploy's boundary; republish a legacy body without that time), a bot's block outside them is kept, and Ship itself writes the checks line and the Issue key in the same language («Проверки … прошли» / «Checks … passed», where only finished successful checks count as passed; Russian when the setting is Russian or missing, English for any other language, read from the Git top level unless `--worktree` names the product)), synchronizes accepted drift, settles every other remark through a read-only pass (`ship-pr.mjs check`), leaves draft (`ship-pr.mjs ready`) only with a clean receipt on the head, no failed CI and every remark settled, and writes and reads back the Linear status. Immediately before `gh pr ready`, Ship reads the current PR head from GitHub and keeps the PR in draft if it differs from `--head`. A bot remark that needs code (a P1, or a P2 the worker accepts) and a failed CI check become a ship fix in the same worker session, with no return to draft, park, task change or orchestrator turn: fix, full verification (the worker's, or the round's own with host verification), push, a review round under the path's rules with the remark in `prRemarks` (fast path: urgent managed on-demand bot findings require a checked round, other verified fixes need no second round), a reply with the Ship marker in the thread that opens with what changed and ends with the commit hash, and resolve, then the next ship-gate attempt with a new state file. A P2 without a fix gets a reasoned reply or becomes a harmless successor. Commit subjects name the substance of the change in `languages.repo`, never «review round N». Ship reports raised risk as a warning and holds for an open owner instruction or a dangerous finding. Ship speaks Russian to the owner: one to three product lines above the certificate name the attempt, the review rounds spent and elapsed wait; in the Linear comment only the first of them stands above the folded `>>> **Для агента**` block that holds the certificate. Run by hand in the owner's session, Ship needs a branch with a ready Linear Issue and a clean receipt on the current head from the Issue's collection; otherwise it refuses with the reason, and without permission to post replies it stops with «нет права публиковать ответы». Complete required pre-ship review and readiness checks, and the configured documentation workflow before green. Wait for current-head CI and the bounded task bot outcome. Emit the green certificate only after all ship conditions pass and its Linear comment reads back.
+8. **Implement and prepare.** `mono:deliver` sequences `mono:implement`, `mono:preflight`, and `mono:ship` in one context. Implement exactly one approved Issue. Record every verification item verbatim, perform targeted checks, commit, and pass the collection's review round (`clean` or `clean-with-successors`; one round on the fast path unless urgent managed on-demand bot remarks need a checked fix, then the worker's full verification on the final head; a warning after two on the strict path) and verification. `profile: short` is limited to tiny/standard, `critical: null`, `afk: true` and `openDecisions: 0`: targeted checks, commit and orchestrator collection remain mandatory. The worker writes its own Linear comments and statuses and reads each back; the collector started with the attempt runs each review round from the worker's round request without an orchestrator turn. Start facts live in the code report. Review runs only in the external collection on a committed head, for every transport. Preserve phase ownership.
+9. **Ship to green.** Preflight opens the PR as a draft at its first collection request (`scripts/ship-pr.mjs open`, secrets checked before every push where GitHub push protection is off) and feeds the bot remarks, failed CI checks and owner instructions it fixed into the next review round (`prRemarks`), where a fixed remark closes when the reviewer stops reporting it on a new head (a checked one, including urgent managed on-demand bot findings, also needs the checker's verified fix). The PR title names one change in at most 70 characters with the Issue key (`open` adds the key unless the title already names it and reports a longer title without refusing it). Ship writes the description for people in the product's `languages.linear` from `templates/pr-body.md` (`ship-pr.mjs body`, rewritten after every round: the author's part between Ship's markers names its head and publication time (PR activity cannot move Deploy's boundary; republish a legacy body without that time), a bot's block outside them is kept, and Ship itself writes the checks line and the Issue key in the same language («Проверки … прошли» / «Checks … passed», where only finished successful checks count as passed; Russian when the setting is Russian or missing, English for any other language, read from the Git top level unless `--worktree` names the product)), synchronizes accepted drift, settles every other remark through a read-only pass (`ship-pr.mjs check`), leaves draft (`ship-pr.mjs ready`) only with a clean receipt on the head, no failed CI and every remark settled, and writes and reads back the Linear status. Immediately before `gh pr ready`, Ship reads the current PR head from GitHub and keeps the PR in draft if it differs from `--head`. A bot remark that needs code (a P1, or a P2 the worker accepts) and a failed CI check become a ship fix in the same worker session, with no return to draft, park, task change or orchestrator turn: fix, full verification (the worker's, or the round's own with host verification), push, a review round under the path's rules with the remark in `prRemarks` (fast path: urgent managed on-demand bot findings require a checked round, other verified fixes need no second round), a reply with the Ship marker in the thread that opens with what changed and ends with the commit hash, and resolve, then the next ship-gate attempt with a new state file. A P2 without a fix gets a reasoned reply or becomes a harmless successor. Commit subjects name the substance of the change in `languages.repo`, never «review round N». Ship reports raised risk as a warning and holds for an open owner instruction or a dangerous finding. Ship speaks Russian to the owner: one to three product lines name the attempt, the review rounds spent and elapsed wait; `ship-pr.mjs report` builds the machine Ship report directly from GitHub PR facts without a manual certificate. Run by hand in the owner's session, Ship needs a branch with a ready Linear Issue and a clean receipt on the current head from the Issue's collection; otherwise it refuses with the reason, and without permission to post replies it stops with «нет права публиковать ответы». Complete required pre-ship review and readiness checks, and the configured documentation workflow before green. Wait for current-head CI and the bounded task bot outcome. Return the green Ship report once all ship conditions pass.
 10. **Deploy and close.** `mono:deploy` merges the pinned green head after its pre-merge gates. Late PR remarks need the orchestrator’s journaled reply, as described in [Поздние замечания PR](skills/orchestrate/references/delivery.md#поздние-замечания-pr-и-после-слияния). without a deploy.targets block it closes «выкатили, не проверено» with that reason and no project update, and an invalid block refuses. With a block it proves the actual version and checks the Issue scenario/product health. Close the Issue on merge with a truthful comment. New repeated browser failure against a green previous build permits rollback and one repair. Only proven delivery earns a project update; only shipment of its last open Issue may complete a Project. Retire the delivered worker after closeout.
 
 The watcher records every worker death and gives the time to resume the same
@@ -915,14 +910,12 @@ UUID берётся из `uuid`, а не из человекочитаемого
 JSON с машинным кодом. Скрипт не обращается в Linear.
 Состав dump и команды также описаны в `node scripts/idea-gate.mjs --help`.
 
-`agent-launch.mjs check --role scout` проверяет перед вызовом модель и усилие
-[role:scout](references/model-policy.md#roles) из настроек продукта. Из Codex
-разведчик на GPT идёт встроенным субагентом, точная модель Claude идёт через
-`claude -p`. То же в сессии владельца Claude Code для полного имени модели Claude.
-Запуск разведчика на GPT под Claude Code останавливается с причиной
-«вынесено в отдельный проект».
-В CLI-сеансе кодовый разведчик читает историю Git и PR через два инструмента
-пака. Аргументы Git и GitHub CLI формирует пак, доступ к Bash закрыт.
+`agent-launch.mjs check --role scout` проверяет перед вызовом маршрут и усилие
+[role:scout](references/model-policy.md#roles) из настроек продукта без предварительного
+опроса входа или каталога моделей. Из Codex разведчик на GPT идёт встроенным субагентом,
+точная модель Claude идёт через `claude -p`. То же в сессии владельца Claude Code для
+полного имени модели Claude. В `claude-cli` команда наследует штатные настройки хоста
+без собственных списков инструментов, `dontAsk` или пустого MCP.
 Ошибка инструмента в записи Claude или в проверяемом ходе Codex останавливает
 вызов разведчика. Прямой вызов MCP или веба без результата в этом ходе Codex
 тоже останавливает разведчика. Поиск без гарантии совпадений GPT-разведчик
@@ -931,8 +924,8 @@ JSON с машинным кодом. Скрипт не обращается в L
 Если Claude записал модель без усилия, Mono подтверждает модель и показывает
 усилие как неподтверждённое. Расхождение записанного усилия с настройкой
 останавливает вызов.
-[Порядок вызова](references/scout-launch.md) описывает списки инструментов,
-проверку записи запущенного помощника и причины отказа.
+[Порядок вызова](references/scout-launch.md) описывает запуск помощника,
+проверку его журнала и причины отказа.
 
 `scripts/idea-gate.mjs` проверяет запись «да» по снимку без сети.
 `check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]` читает сырые ответы Linear в той же
@@ -1345,7 +1338,7 @@ In orchestrated mode, select the worker transport from the pinned product settin
 
 This repository delivers its own Issues on Codex, with `.agents/mono-workflow.config.json` set to `orchestration.transport: "codex-cli"`. `codex-cli` launches and resumes with `-c background_terminal_max_timeout=1800000` (30m) so a worker waits for `wait-round` or `ship-pr.mjs ready` in one plain foreground command (empty stdin, no wrappers or status polling) instead of waking the model on short command timeouts; changing or rolling back this window affects new launches and resumes only. For `agy-cli`, `--print-timeout` remains unbounded (`0s` default), launch and resume pass `--dangerously-skip-permissions` (matching `claude-cli` in headless `--print` mode, while `codex-cli` inherits host settings with no narrowing) so workers keep full host-supported permissions (`mcp(linear/*)`, `command(*)`, edits) on any machine without editing per-machine settings files, and the worker runs one plain `wait-round` or `ship-pr.mjs ready` and waits for its completion notification without polling.
 
-The `claude-cli` transport runs a managed Claude Code session using `worker-claude` for ordinary attempts and `worker-complex` for complex attempts. It requires a native Anthropic route and positively confirmed subscription login, without provider keys or address overrides. Per-attempt settings bind file edits and shell writes to the approved grants, require the shell sandbox, use the product's shared MCP allowlist, and enable WebFetch, WebSearch and wildcard network access while keeping local binding disabled. GitHub login is fetched outside the sandbox and passed as a real environment variable. Base-branch refresh preserves the sandbox proxy settings when the transport supplies its managed-worker hint. A private per-attempt GitHub CLI configuration directory is prepared inside the grants and reused on resume; both stored streams redact the login. GitHub CLI credential files and their resolved targets are read-denied to shell and file tools; resume retains those protections. Internal temporary paths must remain within short pinned grants; ungranted system fallbacks are denied, so a worktree or other write grant inside one of them (such as `/private/tmp/claude-<uid>`) , in `~/.claude` or in a GitHub credential source is refused with its reason before the attempt is registered (MONO-577). Shell commands run in dontAsk mode, where Claude Code's own command check denies some harmless forms, such as a command followed by `echo "exit=$?"`, even inside the sandbox; no narrow allow rule fixes it without allowing each verifier's command prefix. The worker therefore never appends an exit-code echo, retries a denied command once as the needed command alone, verbatim, with anything appended or chained removed, and stops only on a second denial of a command the work needs, naming that command. Startup checks the pinned session and model, requires all matched MCP servers and Linear tools before registering a new attempt, and then waits for the first successful response. Startup refusal names any foreign or disconnected matched server. Missing optional servers are named in the launch record. Resume regenerates settings and retains the session, model and rights, refusing a live writer. Effort remains requested rather than observed. Start acknowledgement stops the worker; the orchestrator applies and reads back moves, then resumes the same session. Start handshake `wait` is refused. Review round waits (`wait-round`) run in the foreground under the raised Bash timeout ceiling and existing deadlines. Wait evidence binds session, attempt, current process instance and call ID; old calls cannot prove a resumed wait. The watcher uses log freshness, including command progress, and distinguishes completion without an attempt-correlated report from green/parked. Pre-PR review uses external collection on committed heads, without an in-worker pass; dispatch, launch record and ready certificate name both differences. Never print credential values: native session transcripts persist command output outside pack redaction. Live waits, expiry and collection are probed by the orchestrator at closeout.
+The `claude-cli` transport runs a headless Claude Code session (`claude --print --verbose --output-format stream-json --input-format text --dangerously-skip-permissions`) using `worker-default` (or legacy `worker-claude`) for ordinary attempts and `worker-complex` for complex attempts, inheriting normal host session settings, subscription login, and MCP connectors without per-attempt sandbox, `dontAsk`, tool/MCP allowlist, or pre-launch login overrides (`scripts/transports/claude-cli.mjs`). Startup checks the pinned session (`thread_id`), process identity (`procStart`), and first non-error assistant response; resume retains the session, model, and pins while refusing a live process group. Effort remains requested rather than observed. Start acknowledgement stops the worker; the orchestrator applies and reads back moves, then resumes the same session. Review round waits (`wait-round`) run in the foreground under `BASH_MAX_TIMEOUT_MS` and existing deadlines. Wait evidence binds session, attempt, current process instance, and call ID; old calls cannot prove a resumed wait. The watcher uses log freshness, including command progress, and distinguishes completion without an attempt-correlated report from green/parked. Pre-PR review uses external collection on committed heads, without an in-worker pass. Never print credential values: native session transcripts persist command output outside pack redaction. Live waits, expiry, and collection are probed by the orchestrator at closeout.
 
 Launch and resume derive the worktree-specific and common Git directories from the requested worktree, canonicalize them, and require the complete effective grant set to match the dispatch pin exactly. A regular checkout contributes one Git directory. Git environment overrides cannot redirect these reads or the capsule HEAD; worker environment settings remain intact. The evidence, installed skills and orchestrator paths remain guarded. Missing or extra pinned roots refuse launch. Compatible pack updates allow resume under [the versioning rule](references/install.md#compatibility); incompatible updates require a new attempt. Reports retain the task's original identity, and the watcher emits `phase-rejected` with the task and reason when a phase report differs.
 
@@ -1368,9 +1361,8 @@ On a compatible route Mono uses configured effort when present and the role's
 default otherwise.
 
 An attempt keeps its recorded transport and pins when the product settings
-change. Before registration, Mono checks the selected transport's model
-and login requirements. Claude workers require a native Anthropic route.
-Codex workers may use their existing provider configuration.
+change. Configured model identifiers pass directly to the selected host without
+pre-launch login or catalog refusals.
 [Dispatch and launch](skills/orchestrate/references/dispatch.md#транспорты-и-модели-исполнителей).
 
 Both workers deliver one approved Issue to a green PR through the same gates,
@@ -2318,8 +2310,7 @@ The settings view names the six stage roles from Idea through Handoff. Each
 shows the pack's Claude model and high effort by default. The defaults file
 also holds a GPT route for each stage for the later rollout. The save checks
 that every local Mono reader understands a stage role before writing its
-choice. Saving an explicit GPT choice for a stage or scout returns
-«вынесено в отдельный проект».
+choice.
 Second Voice defaults to GPT in Claude Code and Claude in Codex. Use
 `worker-default` and `second-voice` for new choices. Old role names can still
 supply the Claude model. Saving warns when review roles share a family or the
@@ -2327,16 +2318,13 @@ Second Voice shares the author's family.
 [Model policy](references/model-policy.md#roles) lists the defaults and launch boundaries.
 
 `settings.mjs choose` and `settings-check.mjs apply` validate each changed
-model route using the two files' effective settings. A rewrite also checks
-existing explicit GPT choices for stages, scouts and QA against launch policy.
-The catalog and login
-probes run before the settings lock. The save checks that both files still
-match the probed inputs. A login probe that cannot confirm its result allows
-saving with a warning. The startup check shows the same model and login
-errors for callable roles, including conflicts between an explicit transport
-and a selected worker family. Changes to worker roles or transport must
-resolve these conflicts. Other saves warn that the affected worker cannot
-launch until its settings are fixed.
+model route via `checkSettingsModels` (rejecting cross-family engine/model
+mismatches) without pre-launch catalog or login probes. The checks run before
+the settings lock, and the save verifies that both files still match. The startup
+check reports unknown roles, cross-family mismatches, and conflicts between an
+explicit transport and a selected worker family. Changes to worker roles or
+transport must resolve these conflicts. Other saves warn that the affected
+worker cannot launch until its settings are fixed.
 [Model choices](references/settings-check.md#model-choices)
 
 An old-shape file is rewritten only with the owner's «да»
@@ -2493,27 +2481,14 @@ Second Voice is opt-in and advisory: an unavailable route or blocker does not ho
 A worker and its code reviewer of one family are allowed; the launch result, its
 `mono.launch` log event and the dispatch ledger line name it (`sameFamilyReview`).
 
-Model availability is checked at launch beside the logins, before the attempt is
-registered, for every pinned native role. Codex accepts models from the bundled
-list (`codex debug models --bundled`) and the account's live list (`codex debug models`).
-Mono confirms the live list by matching the model identifiers and supported
-reasoning levels against `models_cache.json` in the same Codex profile. When a
-model is in both lists, the live entry decides which efforts are supported. If
-the live list is unavailable, the bundled list can still admit a model.
-Checks use the profile of each role, including the PR remark checker.
-Isolated Codex sessions start with a private copy of their account's model cache.
-For launches that use a catalog file, Mono keeps the bundled file as the base
-when it contains the selected model. It substitutes the live entry if the effort
-is only available there and uses the live catalog as the base for live-only models.
-Claude: the pack does not track the Claude Code
-version; it checks the name and effort against its own list
-(`models.claudeModels` in the defaults file); an unknown name refuses with «модель
-X неизвестна этой версии пака: проверь имя или обнови пак». Neither refusal spends
-an attempt. If the installed Claude Code still refuses a name the pack knows, that
-shows at the role's first run: the worker's death is `cause=model` (an error result
-with Claude Code's `[claude-code:unrecognized_model]` stderr line, or the provider's
-404 / `not_found_error`), the next attempt does not count, and a review role
-failing so does not spend the round; update Claude Code or pin an earlier model.
+Model identifiers are passed directly to the selected host without Mono-side
+model allowlists or pre-launch login refusals (`scripts/login-preflight.mjs`);
+short Claude aliases resolve through `models.claudeModels` in defaults. If the
+installed host refuses an unknown model at runtime, the worker's death records
+`cause=model` (for example Claude Code's `[claude-code:unrecognized_model]`
+stderr line or provider 404 / `not_found_error`), the next attempt does not
+count, and a review role failing so does not spend the round; update the host
+or pin an earlier model.
 
 Before dispatch, `orchestrator/spawn.mjs --pins <request-json>` prints `modelRoutes`
 from the immutable base commit. Carry those pins into launch and collection requests;
@@ -2610,7 +2585,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-16.** Keep package slicing goal-based with clear dependencies, expected outcome and criteria; pre-write package review (`mono:review handoff`) is opt-in at every risk and task count with no mandatory repeat round to write — [Ревью пакета до записи](skills/orchestrate/references/stages.md#ревью-пакета-до-записи).
 - **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Встречная проверка и второе мнение](skills/orchestrate/references/stages.md#встречная-проверка-и-второе-мнение).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Autonomy Defaults](references/questioning.md#autonomy-defaults).
-- **K-19.** Require a green Ship certificate bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
+- **K-19.** Require a green Ship report (or legacy green Ship certificate) bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
 - **K-20.** Grant issue-only delivery only when all nine conditions hold and the exact Issue fingerprint has a verified approval, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
 - **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
 - **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on `risky` tasks, urgent PR remarks from any bot (`bot` source) in a managed Greptile on-demand attempt or escalated by `remark-check`, and serious PR remarks named in a task change, on both fast and strict paths. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
@@ -2702,8 +2677,8 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:check](skills/check/SKILL.md) | Readiness-only transition assessment |
 | [mono:deliver](skills/deliver/SKILL.md) | One delivery context sequencing its three phase owners |
 | [mono:implement](skills/implement/SKILL.md) | Свой инженерный этап: старт, код и доказательства каждого критерия; один отчёт для Preflight |
-| [mono:preflight](skills/preflight/SKILL.md) | Local verification, commit, the collection's review round and ready certificate |
-| [mono:ship](skills/ship/SKILL.md) | Accepted pre-ship drift, PR, docs, feedback and green certificate |
+| [mono:preflight](skills/preflight/SKILL.md) | Local verification, commit, the collection's review round and receipt |
+| [mono:ship](skills/ship/SKILL.md) | Accepted pre-ship drift, PR, docs, feedback and green Ship report |
 | [mono:qa](skills/qa/SKILL.md) | Независимая проверка готовой задачи или всего проекта на хосте: ожидания до действий, доказательства, баги и сертификат; заданная версия без права вливания |
 | [mono:deploy](skills/deploy/SKILL.md) | Guarded merge, version proof, production checks, rollback/return and truthful outcome |
 | [mono:orchestrate](skills/orchestrate/SKILL.md) | Управляющая сессия продукта: короткие пакеты или нужные этапы, запуск исполнителей, ожидания со сроком (`wait.mjs`), решения и выкладка |
@@ -2728,7 +2703,7 @@ The [writing guide](references/writing.md) gives the form of every text kind for
 
 The templates open in plain words. An Issue starts with «Коротко», two or three sentences on what changes and why; current behavior, desired behavior and reproduction steps belong only to bug and performance Issues, other Issues omit them rather than marking them «Не относится», and «Что не входит» is required in every Issue. Section order is not part of the Issue contract: the issue-context resolver and criteria capture find sections by heading. PRD and Tech Spec open with «Кратко» without codes; requirement and decision lines open with `- R<n>.` and `- U<n>.` so the dispatch snapshot can extract them (an Issue's coverage names the `AE` examples its requirements rely on), a requirement stays within three sentences and a decision within five, and sources go to «Откуда:» lines and «Связи». The Research document leads with the main result and findings and ends its «Для Discovery» part with one advice line `**Совет: …**`; the `research-draft` check accepts the advice only there or, in older documents, in «Кратко», and still refuses a ready or hold draft without it; Discovery reads the advice from the same two places.
 
-Runtime scripts live in [scripts/](scripts/): `gate.mjs` checks evidence; `delivery-state.mjs` publishes reports and waits for review rounds (`wait-round`); `review-rounds.mjs` keeps the round ledger; `orchestrator/rounds.mjs` enforces the 2-round countercheck and package review cap; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `orchestrator/spawn.mjs`, `resume.mjs` and `consume-gate-ack.mjs` use the shared launch implementation (inheriting normal host session settings without Mono-added sandbox, tool, MCP, approval-mode, model-allowlist, or pre-launch login overrides); `watch-workers.mjs` monitors registered work; `linear-sync.mjs` keeps Linear statuses, updates and dates current automatically; `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help` and pinned dispatch inputs. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
+Runtime scripts live in [scripts/](scripts/): `gate.mjs` checks evidence; `delivery-state.mjs` publishes reports and waits for review rounds (`wait-round`); `review-rounds.mjs` keeps the round ledger; `orchestrator/rounds.mjs` tracks the 2-round countercheck and package review cap when invoked; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `orchestrator/spawn.mjs`, `resume.mjs` and `consume-gate-ack.mjs` use the shared launch implementation (inheriting normal host session settings without Mono-added sandbox, tool, MCP, approval-mode, model-allowlist, or pre-launch login overrides); `watch-workers.mjs` monitors registered work; `linear-sync.mjs` keeps Linear statuses, updates and dates current automatically; `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help` and pinned dispatch inputs. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
 
 ## Principles
 

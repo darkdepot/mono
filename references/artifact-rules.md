@@ -4,7 +4,7 @@ Apply `AGENTS.md` source-of-truth, artifact responsibilities, stage ownership an
 
 Set newly created Project leads and Issue assignees to acting user in every owner stage, including hotfix/follow-up; preserve existing assignments.
 
-Project body: only what/why/outcome/in/out (`Что`, `Зачем`, `Образ результата`, `Что входит`, `Что не входит`). PRD WHAT; Spec HOW; Issue one PR/snapshot, no full copies. Apply `references/execution-quality.md`; judge responsibility before heading spelling. Attach PRD/Spec only to Project; Issue references/resources follow [references/linear-links.md](linear-links.md). Remove obsolete/closed PR chips; no dashboard/mechanics in durable bodies.
+Project body: only what/why/outcome (`Что`, `Зачем`, `Образ результата`; scope boundaries live in PRD; legacy packages may keep `Что входит`, `Что не входит`). PRD WHAT; Spec HOW; Issue one PR/snapshot, no full copies. Apply `references/execution-quality.md`; judge responsibility before heading spelling. Attach PRD/Spec only to Project; Issue references/resources follow [references/linear-links.md](linear-links.md). Remove obsolete/closed PR chips; no dashboard/mechanics in durable bodies.
 
 Record user/package acceptance in comments: package, PRD/Spec links/titles, Issue slices/IDs, start authorization. Legacy: missing/rejected approval or requested changes forbids execution-Issue creation/Delivery (BLOCKED/INCOMPLETE, links). `mono-package`: Issues and Ready precede the owner's recorded start; Handoff records, never grants it; implement verifies it. Raw discovery implementation plans require handoff first.
 

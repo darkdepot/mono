@@ -27,7 +27,8 @@ export function prepareQa({ root, config, issue, head, shipReport }) {
   const report = readJson(shipReport);
   if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
   shipBinding(report);
-  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate });
+  return requireQaPassed({ root, config, issue, head,
+    ...(report.certificate !== undefined ? { shipCertificate: report.certificate } : { shipReport: report }) });
 }
 
 function launchPins(pins) {
@@ -110,8 +111,11 @@ function progress(action, args, resumeLaunch) {
   if (action === 'step') return recordStep({ ...base, pass, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
   if (action === 'pause') return pausePass({ ...base, pass, reason: args.reason });
   // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
-  if (action === 'settle') return settlePass({ ...base, config: readGateConfig(args.config),
-    ...(args['ship-report'] ? { shipCertificate: readJson(args['ship-report']).certificate } : {}) });
+  if (action === 'settle') {
+    const ship = args['ship-report'] ? readJson(args['ship-report']) : null;
+    return settlePass({ ...base, config: readGateConfig(args.config),
+      ...(ship ? (ship.certificate !== undefined ? { shipCertificate: ship.certificate } : { shipReport: ship }) : {}) });
+  }
   throw new Error('progress: action must be start, step, pause or settle');
 }
 

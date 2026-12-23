@@ -157,4 +157,4 @@ Verify all implementation details remain deferred to Tech Spec.
 
 ## PR-032 — Discovery check
 
-Before finishing, run or report `mono:check discovery`.
+`mono:check discovery` is an opt-in diagnostic for checking Discovery readiness; it is not required before finishing a PRD mutation.

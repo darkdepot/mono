@@ -12,8 +12,8 @@
 самый новый произвольный комментарий. Отпечаток только командами:
 
 ```bash
-node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <issue-body> --emit-fingerprint
-node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> --emit-fingerprint
+node '<корень>/scripts/resolve-issue-context.mjs' --issue <issue-body> --emit-fingerprint
+node '<корень>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> --emit-fingerprint
 ```
 
 Одобрение — отдельный комментарий с точным отпечатком и строками ниже; ответ
@@ -37,13 +37,13 @@ Owner principal: <ID владельца>
 вне блока маркера:
 
 ```bash
-node '<pack-root>/scripts/resolve-issue-context.mjs' --owner-principal --session-user <id из GetCurrentUser> --config <project-config>
+node '<корень>/scripts/resolve-issue-context.mjs' --owner-principal --session-user <id из GetCurrentUser> --config <project-config>
 ```
 
 Комментарий пишет сессия владельца, поэтому его автор и есть этот ID.
 Комментарий коннектором без предшествующих слов владельца не одобрение.
 Оркестратор хранит показанный итог, вопрос и настоящий ответ и передаёт этапу в задании.
-Оркестратор может утвердить только [мелкую починку](../../../references/issue-only-lane.md#delegated-small-fix) или [выпуск по постоянному разрешению](../../../references/issue-only-lane.md#delegated-release).
+Оркестратор может утвердить только [мелкую починку](<корень>/references/issue-only-lane.md#delegated-small-fix) или [выпуск по постоянному разрешению](<корень>/references/issue-only-lane.md#delegated-release).
 Передай этапу решение и основание (встречная проверка добровольная; вердикт пиши, только если она запускалась). В комментарии одобрения с прежним
 отпечатком, `Старт: сейчас` и `Owner principal:` вместо слов владельца запиши:
 
@@ -84,13 +84,13 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --owner-principal --session
 сохранив комментарий одобрения из `RetrieveEntities` целиком (`body`, `author.id`):
 
 ```bash
-node '<pack-root>/scripts/resolve-issue-context.mjs' --verify-owner <approval-comment.json> --config <project-config>
+node '<корень>/scripts/resolve-issue-context.mjs' --verify-owner <approval-comment.json> --config <project-config>
 ```
 
 Выход 0 — автор равен строке `Owner principal:`, а при заданном `ownerPrincipal`
 оба равны ему. Прежнее одобрение без строки проходит, только если автор равен
 заданному `ownerPrincipal`. Одобрение с `by=orchestrator` проходит только по правилам
-мелкой починки. Одобрение с маркером или новое без нужной строки решения отказывает. Сессия, проверяющая чужое одобрение, владельцем не
+мелкой починки или выпуска по постоянному разрешению. Одобрение с маркером или новое без нужной строки решения отказывает. Сессия, проверяющая чужое одобрение, владельцем не
 становится. Выход 1 — старта нет.
 
 Маркер ровно из пяти полей: `Marker version: 1`, `Scope fingerprint`,
@@ -102,7 +102,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --verify-owner <approval-co
 Команда проверки контекста принимает живое тело и последний маркер:
 
 ```bash
-node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> --marker <marker-comment> --config <project-config> --label issue-only --approval-verified <fingerprint>
+node '<корень>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> --marker <marker-comment> --config <project-config> --label issue-only --approval-verified <fingerprint>
 ```
 
 `--label` только после чтения метки; `--approval-verified` только после проверки
@@ -146,8 +146,8 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
    ```
 
    Сверь результат с отпечатком одобрения и показанной версии. Локальная
-   заготовка, старый JSON или файл тела не заменяют этот файл. Несовпадение —
-   маркер запрещён, ревью, «Было / Стало» и новое согласие.
+   заготовка, старый JSON или файл тела не заменяют этот файл. Несовпадение:
+   маркер запрещён, «Было / Стало» и новое согласие (отдельное `mono:review issue-only` добровольно).
 6. `issue-start:permit-marker` — только после успешных чтения и совпадений
    запиши разрешающий маркер последним; перечитай запись.
 7. `issue-start:handoff` — передай проверенное разрешение на старт (отдельный `mono:check issue` запускается только по запросу).
@@ -176,7 +176,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
    ```
 
 4. `issue-edit:superseded-marker` — запиши `superseded` с новым живым отпечатком,
-   составом AC и риском; затем ревью, «Было / Стало» и новое согласие. Новое «да»
+   составом AC и риском; затем «Было / Стало» и новое согласие (отдельное ревью добровольно). Новое «да»
    проходит всю разрешающую последовательность выше с повторным чтением автора
    и живого тела после комментария одобрения.
 
@@ -209,7 +209,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
   `superseded` с живым отпечатком. Отзыв отложенного согласия идёт этим же путём.
 - **Правка после «да».** С разрешающим маркером: снять метку → `superseded`
   со старым отпечатком → правка тела → чтение живого тела из Linear →
-  новый отпечаток → `superseded` с ним, AC и риском → ревью → «Было / Стало», короткий итог и новое согласие.
+  новый отпечаток → `superseded` с ним, AC и риском → «Было / Стало», короткий итог и новое согласие (отдельное ревью добровольно).
   Без разрешающего маркера сначала запиши `superseded` со старым отпечатком,
   затем сними метку, правь тело и продолжай тем же порядком. Не делай даже
   мелкую поправку внутри прежнего согласия. Новое «да» идёт полной разрешающей
@@ -217,8 +217,8 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
   Смена состава AC или класса риска до нового маркера даёт `broken marker`
   раньше сверки отпечатка; восстанавливай как `stale marker`, старта нет.
   Риск выше `standard` выводит из пути: старта нет, причина и Idea или Handoff,
-  исходную задачу к проекту не прикрепляй. Обычная правка после сертификата
-  `mono:preflight` со значением `ready` — у Ship
+  исходную задачу к проекту не прикрепляй. Обычная правка после пройденного круга ревью
+  (`ready` preflight) у Ship
   в границах замороженной части по общей справке пути.
 - **Вопрос/сомнение.** Ответь, ничего не утверждай и не запускай. Последний
   ответ на уточнение не подменяет согласие на итог.
@@ -306,8 +306,8 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
 | `edit-body-broken-criteria` | Правка состава критериев до нового маркера: тот же запрет старта. | `дописать` |
 | `edit-body-broken-risk` | Правка класса риска до нового маркера: восстановить, как устаревший. | `дописать` |
 | `edit-outside-lane` | Риск поднят выше standard; новый правильный superseded, выход в Idea/Handoff. | `старта нет` |
-| `edit-new-superseded` | Новый superseded совпал с телом, до ревью. | `дописать` |
-| `edit-reviewed` | Новое тело прошло ревью, до показа «Было / Стало». | `дописать` |
+| `edit-new-superseded` | Новый superseded совпал с телом, до показа «Было / Стало» (ревью добровольно). | `дописать` |
+| `edit-reviewed` | Добровольное ревью нового тела завершено, до показа «Было / Стало». | `дописать` |
 | `edit-shown` | «Было / Стало» показано, нового согласия нет. | `ждать` |
 | `edit-new-consent` | После «Было / Стало» новое «да» на руках, записи ещё нет. | `дописать` |
 | `superseded-new-yes-label` | Новое согласие после superseded: метка до нового одобрения. | `дописать` |

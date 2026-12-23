@@ -2191,3 +2191,26 @@ test('MONO-529 review 4: an unfinished confirmed record keeps its merge basis', 
   const next = { issue, head, state: 'not-connected', lists: null, tester: { state: 'waiting', finished: false, basis: { tasks: {}, projects: {} } } };
   assert.equal(keepConfirmedGate(prev, next).tester.basis, basis);
 });
+
+test('MONO-1132 PR-based Ship report without manual certificate passes qaDeliveryState, settlePass, prepare and qa-status', t => {
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  f.cert.pass = 1; f.cert.gateEligible = true; f.save();
+  const prShip = { issue: f.issue, head: f.head, pr: 42, repo: 'acme/app' };
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  const { shipCertificate: _omitted, ...noShip } = f.base;
+  assert.equal(settlePass({ ...noShip, shipReport: prShip, config: serialConfig, now: at(5) }).action, 'closed');
+  const { shipCertificate: _inOmitted, ...noCertInput } = f.input;
+  assert.equal(qaDeliveryState({ ...noCertInput, shipReport: prShip }).state, 'passed');
+  assert.equal(qaDeliveryState({ ...noCertInput, pr: 42, repo: 'acme/app' }).state, 'passed');
+  const configFile = path.join(f.root, 'config.json'); fs.writeFileSync(configFile, JSON.stringify(f.config));
+  const shipFile = path.join(f.root, 'pr-ship.json'); fs.writeFileSync(shipFile, JSON.stringify(prShip));
+  const prepare = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
+    '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--ship-report', shipFile], { encoding: 'utf8' });
+  assert.equal(prepare.status, 0, prepare.stdout + prepare.stderr);
+  assert.equal(JSON.parse(prepare.stdout).state, 'passed');
+  const status = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
+    '--root', f.root, '--config', configFile, '--report', shipFile], { encoding: 'utf8' });
+  assert.equal(status.status, 0, status.stdout + status.stderr);
+  assert.equal(JSON.parse(status.stdout).state, 'passed');
+});

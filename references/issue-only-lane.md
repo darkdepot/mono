@@ -53,7 +53,7 @@ Linear user ID), read back, verify, write marker and issue-only label. Intake
 never activates delivery; mono:implement owns its check and move.
 
 Save `--verify-owner` / `--verify-owner-identity` JSON directly in `~/.mono-agent-workflow/decisions` (fresh, single-link).
-The resolver checks structure, freshness, eligibility, provenance: `--verify-owner <comment.json>` first (author.id equals the line, and ownerPrincipal when set; without the line, author must be ownerPrincipal; an orchestrator approves only a delegated small fix), then `--label issue-only --approval-verified`.
+The resolver checks structure, freshness, eligibility, provenance: `--verify-owner <comment.json>` first (author.id equals the line, and ownerPrincipal when set; without the line, author must be ownerPrincipal; an orchestrator approves only a delegated small fix or delegated release), then `--label issue-only --approval-verified`.
 
 ## Delegated small fix
 
@@ -147,6 +147,6 @@ Frozen slice disposition: ship-unchanged-or-cancel
 
 Expansion destination: separate-follow-up-project
 
-After a `ready` preflight certificate, freeze the Issue body, acceptance IDs, marker fingerprint and PR scope; approval stays valid only while the fingerprint matches. Ship and deploy that slice as-is; every expansion goes to a separate follow-up Project with its own PRD, Tech Spec, Issue, review and approval, lead and Issue assignees set to the acting user (`lead: "me"`, `assignee: "me"`) at creation, never overwriting an existing assignment. A slice that cannot stay independently shippable or matching is cancelled, not promoted.
+After a passing review round (`ready` preflight), freeze the Issue body, acceptance IDs, marker fingerprint and PR scope; approval stays valid only while the fingerprint matches. Ship and deploy that slice as-is; every expansion goes to a separate follow-up Project with its own PRD, Tech Spec, Issue, review and approval, lead and Issue assignees set to the acting user (`lead: {id: "<UUID>"}`, `assignee: {id: "<UUID>"}` from `GetCurrentUser`) at creation, never overwriting an existing assignment. A slice that cannot stay independently shippable or matching is cancelled, not promoted.
 
 Escalation after code but before `ready` exits preflight as `drift-candidate`: cancel and restart Project-first, or stop for the orchestrator's risk decision.

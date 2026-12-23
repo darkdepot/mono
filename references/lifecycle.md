@@ -44,8 +44,8 @@ Project to Discovery and writes one «Исследование» document. Next:
 `mono:discovery` (`skills/discovery/SKILL.md`): finds the solution with the owner
 and writes the PRD with one `mono-prd: approved` record that decides `design=`
 and the route, or closes/defers the Project. The old path is decided by records, never
-dates; product `discoveryGate.since` no longer changes routing. Its home is
-`skills/check/SKILL.md`, mode `discovery`, which is also the gate.
+dates; product `discoveryGate.since` no longer changes routing. Optional diagnostic:
+`skills/check/SKILL.md`, mode `discovery`.
 
 ## Design
 
@@ -55,21 +55,19 @@ ordinary/large work to Tech Evaluation and tiny work to Handoff. Optional check:
 
 ### Record chain
 
-Handoff entry, work-start recording and Project-first `mono:check` modes
-`discovery`, `tech`, `handoff` and `delivery` always first save raw Project and
-complete comment responses with actual request cursors and run:
+When checking chain integrity on request or doubt (including opt-in `mono:check` modes
+`discovery`, `tech`, `handoff` and `delivery`), save raw Project and
+complete comment responses with `offset` pagination and run:
 `node <pack-root>/scripts/idea-gate.mjs route --mode fresh --dump <dir> --config <path>`.
-Require exit 0, «Готово», JSON `pass` before deciding which stage checks to skip.
-This also applies without a PRD approval: old-path exemptions apply only after
-`pass`. `requiredRecords` names the records to verify; route validates fields and
-closed dictionaries, not freshness or stage completion. `bad-record` stops at its
-named writer stage; it is never absence. The most recent approval by `createdAt`
+Running `route` is optional for ordinary stages, not a mandatory pre-entry gate.
+`requiredRecords` names the records to verify; route validates fields and
+closed dictionaries, not freshness or stage completion. `bad-record` names the
+writer stage to repair; it is never absence. The most recent approval by `createdAt`
 wins; no fallback from a damaged newer one. A PRD without `design=` is the Design
 old path, with or without `next=`. Records, never dates.
 
 The chain follows the last approval: PRD → Design when required → Tech Evaluation
-when named → Handoff. Handoff and work start require a valid record at every named
-stage; missing or stale returns to that stage, never skips. Record formats and
+when named → Handoff. Record formats and
 writing order live with their writers: `mono-prd: approved` in
 `skills/discovery/references/prd.md`, `mono-design: approved` in
 `skills/design/references/approval.md`, `mono-tech: approved` with its
@@ -140,18 +138,16 @@ Required:
 
 - Exact before/after preview grouped by stable ID and a proposed class with
   evidence.
-- `mono:review artifact` report-only classification review.
 - Class 1 preserves approval and Issues.
 - Class 2 stops or quiesces every affected active worker before any repair
   mutation, then synchronizes affected implementation-critical Issue snapshots,
-  re-derives fingerprints, and stales preflight certificates issued before the
+  re-derives fingerprints, and stales review receipts / preflight results issued before the
   repair.
 - Class 3 stops workers, supersedes approvals, invalidates dependent artifacts,
   and requires a new authorized start on a new summary. A legacy package moves a Delivery
   or Ready Project back to Discovery and needs a new approval in its old format; a
   package record keeps or returns it to Ready. After the start a PRD change waits
   until Handoff has stopped affected work; then Discovery writes it.
-- `mono:check repair` reports readiness after all class effects are recorded.
 
 Forbidden:
 
@@ -161,7 +157,7 @@ Forbidden:
 - Using handoff repair for accepted pre-ship drift; that remains owned by
   `mono:ship`.
 - Letting a stale-contract worker continue or shipping on a pre-repair
-  preflight certificate.
+  review receipt.
 
 Optional diagnostics: `mono:review artifact` and `mono:check repair` on request or when class is contested.
 
@@ -201,7 +197,7 @@ closes out. The code review round (`mono:code-review` roles) runs inside Preflig
 independent QA (`mono:qa`) starts in parallel with review from the confirmed code
 report by default (`qa.earlyStart`, opt out with `false`), and merge waits for both.
 
-Gate: `mono:check delivery`.
+Optional diagnostic: `mono:check delivery` on request only.
 
 ## Preflight
 
@@ -215,9 +211,9 @@ Required:
 - Targeted tests/checks run or explicitly reported as not run.
 - The collection's read-only review round by [role:code-review](model-policy.md#roles) ([role:code-review-checker](model-policy.md#roles) for P0/P1 of a `risky` task, urgent PR remarks from any bot in a managed Greptile on-demand attempt or escalated by `remark-check`, and serious PR remarks named in a task change, on either path) ends `clean` or `clean-with-successors` within two rounds and verification passes, or preflight parks.
 - Commit state reported, with commits created only when safe and configured.
-- Preflight certificate emitted with status `ready`, `blocked`, `drift-candidate`, or `needs-human`.
+- Passing review receipt and preflight status reported (`ready`, `blocked`, `drift-candidate`, or `needs-human`; no manual Linear certificate).
 
-Preflight (`skills/preflight/SKILL.md`) is optional: use it when you want a local scenario run or requested manual review on the current diff before Ship.
+In orchestrated delivery (`mono:deliver`), the code review round (`gate.mjs preflight`) is mandatory before `mono:ship` and auto-merge to produce a passing review receipt for `HEAD`; standalone `gate.mjs ship` accepts optional `--preflight` without a manual Linear certificate.
 
 ## Ship
 
@@ -239,10 +235,10 @@ skills only on real gaps), and sequences delivery through delegated workers.
 Required:
 
 - Delivery workers write and read back their own Issue reports, comments and
-  statuses. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
+  statuses. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …», and confirms QA publications (each tester publishes its own saved report, certificate and main recording; the orchestrator reads back and runs `confirm-publication`).
   When optional pre-delivery stage agents run, they write and read back their own records.
 - Honor the owner's explicit stop at any point. Unclear scope/Idea, new taste rules and first-product exemplars stay with the owner. Delegated Projects allow autonomous decisions and work start with a reason; ordinary Projects and «веди до Handoff» leave work start with the owner (`by=owner`).
-- Second Voice / countercheck, `mono:review` and `mono:check` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. When run, count rounds via `scripts/orchestrator/rounds.mjs next` (hard cap: 2 rounds per subject, new text version does not reset count; after round 2 the stage lead decides and records reason/disagreement); record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
+- Second Voice / countercheck, `mono:review` and `mono:check` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. When run, `scripts/orchestrator/rounds.mjs` is available as an optional counter (not a write gate; after round 2 the stage lead decides and records reason/disagreement); record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
 - In Workbench never store chats or link conversation files.
 - Deploy approval follows configured policy.
 
@@ -255,4 +251,4 @@ Forbidden:
 
 ## One Delivery Context
 
-For orchestrated work dispatch mono:deliver once. Its code, preflight and ship phases retain the owners and order above. Each phase publishes its capsule; the worker writes its Linear records and advances only after reading them back, and a review round request waits for its result with `wait-round`. In-phase barriers preserve drift-before-ready, certificate-before-formal-review and In-Review-after-ready ordering. Recover the same phase after interruption; final status is green or parked with a dictionary reason, read back from Linear in the same orchestrator turn.
+For orchestrated work dispatch mono:deliver once. Its code, preflight and ship phases retain the owners and order above. Each phase publishes its capsule; the worker writes its Linear records and advances only after reading them back, and a review round request waits for its result with `wait-round`. In-phase barriers preserve drift-before-ready, ready-before-review and In-Review-after-ready ordering. Recover the same phase after interruption; final status is green or parked with a dictionary reason, read back from Linear in the same orchestrator turn.

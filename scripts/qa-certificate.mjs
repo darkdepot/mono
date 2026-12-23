@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { validateShipCertificate } from './ship-certificate.mjs';
+import { shipBinding, validateShipCertificate } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
 import { buildScreenCaptureDigest, compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues, selectedScreenFiles } from './qa-screen.mjs';
 import { digest as contentDigest } from './runtime.mjs';
@@ -346,7 +346,23 @@ function validate(report, expected, ctx) {
     'screenNoiseOnly requires the polish duty');
   const gateEligible = cert.recipeSource !== 'file' && (cert.mode === 'ship' || (cert.mode === 'main-final' && expected.polish === true));
   need(typeof cert.gateEligible === 'boolean' && cert.gateEligible === gateEligible, 'gateEligible mismatch');
-  if (cert.mode === 'ship' && !ctx.skipShip) validateShipCertificate({ issue: expected.issue, head: expected.head, certificate: expected.shipCertificate });
+  if (cert.mode === 'ship' && !ctx.skipShip) {
+    if (expected.shipCertificate === undefined && (expected.shipReport !== undefined || expected.pr !== undefined || expected.prReport !== undefined)) {
+      const ship = expected.shipReport && typeof expected.shipReport === 'object' ? expected.shipReport : {};
+      need(ship.issue === undefined || ship.issue === expected.issue, 'green ship report issue mismatch');
+      need(ship.head === undefined || ship.head === expected.head, 'green ship report head mismatch');
+      shipBinding({
+        ...ship,
+        issue: expected.issue,
+        head: expected.head,
+        ...(expected.pr !== undefined ? { pr: expected.pr } : {}),
+        ...(expected.prReport !== undefined ? { prReport: expected.prReport } : {}),
+        ...(expected.repo !== undefined ? { repo: expected.repo } : {}),
+      });
+    } else {
+      validateShipCertificate({ issue: expected.issue, head: expected.head, certificate: expected.shipCertificate });
+    }
+  }
   if (cert.scope === 'project') need(buildIdentity(cert.build) === buildIdentity(expected.build), 'project build changed');
   need(['behavior', 'no-behavior'].includes(cert.kind) && cert.kind === expected.kind, 'kind mismatch');
   need(expected.purpose === undefined || ['change', 'release', 'acceptance'].includes(expected.purpose), 'purpose must be change, release or acceptance');

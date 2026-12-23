@@ -10,7 +10,7 @@ control.json/dispatch/consumed/logs/other reports). Read-only: own
 consumed/<KEY>-gate-ack-a<N>.json, pinned own snapshot/design.json,
 snapshot/design/*.{png,json}. No secrets/.orchestrator commits/questions: mailbox recommendation, stop.
 Other registry/dispatch reads: gates only. Report before stops except passed pause
-ack. Sequenced stops park; standalone keeps statuses/certificates.
+ack. Sequenced stops park; standalone keeps statuses and PR-based Ship reports.
 
 ## Orchestration Mode Precedence
 
@@ -67,8 +67,8 @@ exit): `approval_status=approved-fresh`, matching fingerprints/owner, eligible
 risk, oracle; no Project docs. Phase outcomes: start.md, preflight step 1, ship step 1.
 
 Project start: by=owner, also via «Согласие наперёд:» (checked pre-dispatch; snapshot
-gaps not BLOCKED); PC-019 allows by=orchestrator with reason/countercheck (model/version
-outside fence, same comment) only by «Ведёт оркестратор:» outside the last Idea
+gaps not BLOCKED); PC-019 allows by=orchestrator with reason (optional countercheck
+verdict outside fence when run) only by «Ведёт оркестратор:» outside the last Idea
 approval fence or an owner «веди сам» comment, never «до Handoff». Delegated
 stale/legacy-migrate Idea needs new owner words, record, fresh check. Legacy
 package/start or bundled approval can authorize code; «запускай реализацию»
@@ -81,12 +81,12 @@ Readiness-only: no findings/writes/repair/install; PASS/FAIL/BLOCKED per
 human-friendly-output. Return mode/meaning/boundary/unblock;
 failure: FAIL - Linear <mode> not ready.
 Delivery: Delivery Project/current PRD/Spec-record-or-exception/approved Issues/start/
-coherent risk-review; docs alone fail. Issue-only pre-activation: oracle/marker/
-label/fresh authenticated approval/review; started/terminal fails. Retry/read-back:
+risk class (pre-write `mono:review` and `mono:check` are opt-in); docs alone fail. Issue-only pre-activation: oracle/marker/
+label/fresh authenticated approval; started/terminal fails. Retry/read-back:
 configured started/nonterminal, no Project for issue-only.
-Pre-ship: diff/Issue match, recoverable current preflight/review/artifacts, synced
+Pre-ship: diff/Issue match, passing review receipt on HEAD and current artifacts, synced
 drift, no stale PR chips/raw URLs; lane oracle/fingerprint replaces docs. Reject
-wrong roles, mechanics, premature code/Delivery, missing review; no fail-closed package creation.
+wrong roles, mechanics, premature code/Delivery; no fail-closed package creation.
 
 ## Review contract
 
@@ -102,7 +102,7 @@ Apply `references/execution-quality.md`/`references/artifact-quality.md`.
 Intake: paths→snapshot/reviews→decisions→configured roots→gstack; no broad
 scans; absent roots unavailable. Approved Linear > scratch; compatible stale
 choices only. Missing/conflicting scope/proof/risk/slicing stops writes;
-no stale certificates/local bodies. Translate roles. Nonempty notes:
+no stale receipts/certificates or local bodies. Translate roles. Nonempty notes:
 read/unavailable/stale_or_ignored/conflicts/decisions_carried_forward/confidence_boundary:
 one Russian sentence.
 
@@ -116,7 +116,7 @@ report/chat omit human lead.
 
 Worker is sole writer of its Issue reports/comments/statuses via Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`; codex-cli: MCP/app; claude-cli: user server/connector). Orchestrator writes handshake
 start moves, «Изменение задачи» (incl. screen-check mismatches; no comment for `passed`),
-«Живой прогон: …», and tester report/certificate/main recording while it owns that publication.
+«Живой прогон: …», and confirms QA publications (each tester publishes its own report/certificate/recording; orchestrator reads back and confirms).
 
 First after handshake: one
 Linear MCP read; failure/denial parks blocked before code. Before a write find the
@@ -147,9 +147,7 @@ window; Claude: exact foreground Bash; agy: wait notification). Fails if collect
 Verify collect:false. Collection = review round; verify yourself unless hostVerification
 or ciVerification (ciVerification alone: workerVerification only on fallback refusal, new
 request). Gate line per review-admission; same head increments n/sequence.
-Ship: preflight={full collect:false request}; judgment={head,preShipReview,
-readinessCheck,documentation,documentationReason,closures,botRemarks}. Verify sealed
-head/merge-base receipt before judgment; no string substitutes.
+Ship: `gate.mjs ship` runs in one pass with optional `preflight`/`judgment` (in orchestrated delivery, verify the sealed head/merge-base review receipt before Ship/auto-merge; no string substitutes).
 
 ## Implementation exit evidence
 

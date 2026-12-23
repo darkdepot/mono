@@ -263,13 +263,13 @@ function pauseLocked({ root, issue, head, scope, pass, resumeLaunch, reason, now
 // The next host step after the certificate is published (and recovery after a crash in between): a report with
 // the same pass number and a result for every item first moves its visual remarks (by id, no duplicates), then closes
 // the file. A report of another pass, a missing item or a changed key keeps the file open and the gate waiting.
-export function settlePass({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now = new Date().toISOString() }) {
+export function settlePass({ root, config, issue, head, scope, shipCertificate, shipReport, pr, prReport, repo, reportBytes, launchId, resumeLaunch, expectedDigest, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
   const saved = readFile(path.join(path.dirname(file), `${scope}-expected.json`));
   const screenLocks = saved?.screenDesigns !== undefined ? screenPassIssues(issue, scope, saved.build, saved.screenDesigns) : [issue];
-  return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }));
+  return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, shipCertificate, shipReport, pr, prReport, repo, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }));
 }
-function settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }) {
+function settleLocked({ root, config, issue, head, scope, shipCertificate, shipReport, pr, prReport, repo, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }) {
   const { file, progress } = openProgress(root, issue, head, scope, "any", resumeLaunch);
   const expected = expectedOf(root, issue, head, scope);
   if (expectedDigest !== undefined && digest(expected) !== expectedDigest)
@@ -303,9 +303,14 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, repor
     if (expected.screenDesigns !== undefined)
       accepted = acceptedScreenPassRemarks(root, issue, scope, expected.build, expected.screenDesigns);
     const recipeSource = expected.recipeSource === "file" ? "file" : qaRecipeSource(config);
+    const hasShip = Boolean(shipCertificate || shipReport || pr !== undefined || prReport);
     validated = validateQaCertificate(reportBytes === undefined ? reportWithQaCaptures(value, reportFile) : value, { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource,
-      ...(shipCertificate ? { shipCertificate } : {}) }, { taskDir: path.join(root, "qa", issue),
-      acceptedScreenRemarks: accepted, earlyShip: !shipCertificate && qaEarlyStart(config) });
+      ...(shipCertificate ? { shipCertificate } : {}),
+      ...(shipReport ? { shipReport } : {}),
+      ...(pr !== undefined ? { pr } : {}),
+      ...(prReport ? { prReport } : {}),
+      ...(repo ? { repo } : {}) }, { taskDir: path.join(root, "qa", issue),
+      acceptedScreenRemarks: accepted, earlyShip: !hasShip && qaEarlyStart(config) });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.
   const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => items.get(id)?.outcome !== entry.result).map(([id]) => id);

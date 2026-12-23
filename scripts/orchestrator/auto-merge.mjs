@@ -346,7 +346,7 @@ function loadProductConfig({ config = null, configPath = null, worktree = null, 
 // When QA is configured for the product (qa.beforeMerge !== false with a recipe, or an
 // explicit failed gate record on this head), require a passed QA result for the exact head.
 export function verifyQaForAutoMerge(
-  { config = null, configPath = null, worktree = null, head, baseRef = null, root = null, issue = null, shipCertificate = null },
+  { config = null, configPath = null, worktree = null, head, baseRef = null, root = null, issue = null, shipCertificate = null, shipReport = null, pr = null, prReport = null, repo = null },
   io = {},
 ) {
   let productConfig;
@@ -394,6 +394,10 @@ export function verifyQaForAutoMerge(
     issue,
     head,
     ...(shipCertificate ? { shipCertificate } : {}),
+    ...(shipReport ? { shipReport } : {}),
+    ...(pr != null ? { pr } : {}),
+    ...(prReport ? { prReport } : {}),
+    ...(repo ? { repo } : {}),
   });
   if (qa.state === 'passed' || qa.state === 'not-connected') {
     return { ok: true, state: qa.state, reason: null };
@@ -972,7 +976,7 @@ export async function autoMergePr(
 
     // 4. Require passed QA for the exact head whenever QA is configured for the product.
     const qaCheck = verifyQaForAutoMerge(
-      { config, configPath, worktree, head: approval.approvedHead, baseRef, root, issue, shipCertificate },
+      { config, configPath, worktree, head: approval.approvedHead, baseRef, root, issue, shipCertificate, pr, repo },
       io,
     );
     if (!qaCheck.ok) {
@@ -993,7 +997,7 @@ export async function autoMergePr(
         return { merged: false, blocked: true, head, reason: finalApproval.reason ?? `approved head ${finalApproval.approvedHead} !== ${snapshot.head}` };
       }
       const finalQa = verifyQaForAutoMerge(
-        { config, configPath, worktree, head: finalApproval.approvedHead, baseRef, root, issue, shipCertificate },
+        { config, configPath, worktree, head: finalApproval.approvedHead, baseRef, root, issue, shipCertificate, pr, repo },
         io,
       );
       if (!finalQa.ok) {

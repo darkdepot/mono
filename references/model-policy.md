@@ -25,8 +25,7 @@ Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
 | `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Owner. |
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Owner. |
 
-`idea-helper` and `scout` default to the host. An explicit GPT choice for a stage
-or scout is refused with «вынесено в отдельный проект». Owner-led stages in
+`idea-helper` and `scout` default to the host. Owner-led stages in
 Codex run in the host session. See [stage and scout launches](scout-launch.md).
 Tool errors in the selected Codex turn or Claude session stop scouts, as do
 unfinished MCP or web calls in that Codex turn.
@@ -48,8 +47,9 @@ from the tagged checkout before replacing any installed version.
 
 `code-review` and `code-review-checker` use native subscriptions and default to
 different families. A match warns on save and marks «одна семья» in the report.
-Claude includes short names in `models.claudeModels`. A fallback stops either
-role with its model and cause. `sameFamilyReview` marks a worker/reviewer match.
+Short Claude aliases map via `models.claudeModels` in defaults; other model names
+pass directly to the host. A fallback stops either role with its model and cause.
+`sameFamilyReview` marks a worker/reviewer match.
 `models.pairingAccepted` decides nothing.
 
 ## Product overrides
@@ -59,18 +59,18 @@ Set engine or transport, effort and provider as needed. Omitted fields inherit.
 
 Legacy `worker-claude` and `second-voice-alt` supply Claude models for
 `worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
-Kimi and Pi. [Worker roles and transport order](../skills/orchestrate/references/dispatch.md#транспорты-и-модели-воркеров).
+Kimi and Pi. [Worker roles and transport order](../skills/orchestrate/references/dispatch.md#транспорты-и-модели-исполнителей).
 
 Worker roles also accept `antigravity`/`agy-cli` (native Google; split `<id>`+effort fuses to `<id>-<effort>`).
 
 Startup reports worker transport conflicts. Launches reject them and pin effort.
 
 [Checks at save and launch](settings-check.md#model-choices).
-Check the catalog before registration. Claude refusal records `cause=model`.
+Claude refusal records `cause=model`.
 
 ## Audience profile
 
-`workerAudience`: redundancy only; suitability unmeasured.
+`workerAudience`: config key validated by `project-config.mjs`; `dispatch.mjs` and `launch.mjs` do not read it.
 
 ## Application boundary
 
@@ -98,7 +98,7 @@ login overrides.
 | Transport | Model | Effort | Served model |
 | --- | --- | --- | --- |
 | `codex-cli` | Pinned id. | Pinned effort. | Unknown. |
-| `claude-cli` | Pin id; match startup. | Explicit, unobserved. | Init + first response; check subscription login separately. |
+| `claude-cli` | Pin id; match startup. | Explicit, unobserved. | Init + first response. |
 | `agy-cli` | Pinned (fused). | Pinned. | `init.model`. |
 | `fallback` | Alias; record alias/id assumption. | Runtime default. | Unknown. |
 | `claude-code-desktop` | Owner selects. | Unverified. | Unverified. |

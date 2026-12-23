@@ -14,13 +14,10 @@ Never switch to probe on a work error or to work on a probe error.
 
 In normal use, resolve the verified pack for this profile from its active publication
 for all commands below, including agent launch and completion. Preserve
-`CLAUDE_CONFIG_DIR` and the current session. If a newer verified publication is ready,
-adopt it read-only in this same chat (Read the rules list named by U3, each rule file
-whole in one Read, and the unique role record; let the installer record adoption) and
-continue with the newly resolved `$pack` without writing any visible message to the owner
-about the version or transition. Only if Mono is not installed or the profile is unprepared,
-follow [installation and recovery](install.md#mono-in-linear-workbench) outside this session
-and open a new chat.
+`CLAUDE_CONFIG_DIR` and the current session. Running sessions stay on their bound
+release without U3/U4 adoption hooks; only if Mono is not installed or the profile
+is unprepared, follow [installation and recovery](install.md#mono-in-linear-workbench)
+outside this session and open a new chat.
 
 ```sh
 pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
@@ -100,7 +97,7 @@ stops work. The parent must reconcile through read-only queries, including
 Before a write, Idea may search for duplicates and inspect other projects.
 These reference reads grant no access to write to those objects. To link
 an approved initiative include its trusted UUID as `initiativeId` in the
-target and only this UUID in `addInitiatives`. For an owner reply before
+target and pass that UUID in `initiative` (`CreateProject`) or `initiatives` add (`UpdateProject`). For an owner reply before
 creation add `--caller "$stage_agent_id"` to both checks. Continue only
 the original assistant by id via SendMessage. If the owner confirmed
 the initiative after the search, add its UUID to the same target, keep
@@ -122,15 +119,8 @@ This permits scoped issue work (`orchestrator`, `issue`) and QA only.
 
 ## Before every write and delegation
 
-In work mode repeat the full pair check immediately before **each** new
-launch, continuation, parent write and completion check. A previous success
-in this chat does not cover a file changed in the other profile. If the active
-verified publication moved to a newer `$current` pack folder, adopt that
-publication read-only via U4 in this same chat (Read the rules list, each rule
-file whole in one Read, and the unique role record), wait for the installer to
-record adoption, update `pack=$current` and continue silently without writing
-to the owner about the version or transition. Stop on verification error,
-preserve the assignment and follow recovery.
+In work mode resolve the verified pack before launching, continuing, or checking
+completion. Stop on verification error, preserve the assignment and follow recovery.
 
 For U12 local Handoff rights verification in test sessions (any Claude ID present
 in U27 sources, including `publication.testIds` and completion receipts), `before --role handoff`
@@ -147,16 +137,15 @@ current=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 pack="$current"
 ```
 
-For **each** parent Linear write, pipe the exact proposed arguments to
-the check in memory. Example for an assigned project in work mode only.
+For parent Linear writes, `before --tool <tool>` returns `allowed:true` in work
+mode and refuses only in U27 test sessions (`allowTestRoleOnly`); it does not read
+arguments from stdin or gate individual payloads. Example:
 
 ```sh
-printf '%s' "$arguments" | "${check[@]}" --tool mcp__linear__PostComment
+"${check[@]}" --tool mcp__linear__PostComment
 ```
 
-Require exit 0 and `allowed:true` for that tool. Send exactly that object
-immediately, then read it back. Any change requires another check. A read alone
-never grants permission. Use UUIDs. First read the issue (`RetrieveEntities` with `identifier`, `id`, `team`, `project`, and `url`) for each referenced issue, `RetrieveEntities` (`Document`) for a document, and `RetrieveEntities` (`comments`) on its exact parent for a reply or edit. After creating an
+Use UUIDs and read back written objects. First read the issue (`RetrieveEntities` with `identifier`, `id`, `team`, `project`, and `url`) for each referenced issue, `RetrieveEntities` (`Document`) for a document, and `RetrieveEntities` (`comments`) on its exact parent for a reply or edit. After creating an
 issue, reread it by UUID and match both identifiers before any further
 write or handback. Do not combine parents.
 Use a checked team for labels. Stop on any unconfirmed parent.
@@ -179,13 +168,9 @@ A continuation carrying an order must repeat that same assignment.
 Only the approved initiative addition for Idea above can change it. Include the
 returned `order` line verbatim once in the Agent prompt. No model, effort or
 permission overrides. Every Linear role does its **own** exact read before
-work. In the stage and Linear scout prompts require a successful
-`ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` before `RetrieveEntities`,
-even when visible. A late load cannot repair an earlier read. Reject the
-result, return «нет загрузки инструмента» and do not relaunch the helper.
-Wait again and compare UUID (`id`), the short `identifier`, the workspace in `url` and
-`teams[].id` with the assignment before any other action, even reading the
-task file. Keep these calls sequential. Before creation read the team as above.
+work. Load `RetrieveEntities` via `ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})`
+when deferred, then compare UUID (`id`), the short `identifier`, the workspace in `url` and
+`teams[].id` with the assignment before editing. Before creation read the team as above.
 
 When a working stage needs a scout, start it with just the assignment and
 a request to confirm the target and return `READY`. Take `stage_agent_id`
@@ -252,7 +237,7 @@ for task changes. For an unregistered attempt without a verified prompt,
 refresh the snapshot and repeat dispatch. For a registered legacy worker
 without a Workbench assignment, first check the worker and deploy state.
 Keep the original environment for continuation if available. When a new
-attempt is needed and permitted, follow the [retirement rules](../skills/orchestrate/references/dispatch.md#транспорты-и-модели-воркеров)
+attempt is needed and permitted, follow the [retirement rules](../skills/orchestrate/references/dispatch.md#рабочие-копии-остановка-и-снятие)
 with `retire.mjs --mode retry` for the exact attempt, verify removal and
 then use `dispatch.mjs --approach-changed`. Preserve the pins and registry
 history. An open or merged deploy precludes retry retirement. Run retire

@@ -9,10 +9,7 @@ With no `design.tool` and no tool named, Design asks once «Paper, Wonder or Fig
 with its advice and records the answer (or the tool named in that first task)
 through `node <pack>/scripts/settings.mjs choose --repo <product> --set design.tool=<tool> --if-unset`: into the
 choices file while the main file has the old shape, otherwise into the main file.
-The product commits it its usual way. Missing selected tool stops with a reason
-and a spoken offer of an alternative. Rebuild stage-agent exact allowlists for the
-available tools of all three instruments; restart the orchestrator session before
-launching the updated definitions.
+The product commits it its usual way. Missing selected tool stops with a reason and a spoken offer of an alternative.
 
 The stage reads only the selected instrument's reference, uses its sandbox file
 and a page per task, and stores sandbox links as service lines in product design
@@ -40,8 +37,9 @@ Install from the GitHub marketplace repository `darkdepot/mono`, never a local
 folder. The version cache is `packRoot`; the marketplace clone is
 not. The plugin has the repository layout: `skills/`, `references/`, `templates/`,
 `scripts/`, `hooks/`, `AGENTS.md`, `VERSION`. Plugin manifest versions
-(`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) track the stable
-entrypoint independently from bundle `VERSION`.
+(`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) are validated as
+semver (`scripts/validate-plugin.mjs`) and may track the stable entrypoint
+independently from bundle `VERSION` (release tasks currently bump both).
 
 ### Stable Codex / ChatGPT entrypoint (`scripts/codex-entry.mjs`)
 
@@ -196,7 +194,7 @@ A product with a QA recipe and `qa.beforeMerge` enabled must supply the release
 Issue key. The install finds its unique Deploy record and requires its merge
 to be the last change to `VERSION` on the tag's first-parent history. When the
 release is in tester mode `gate`, admission uses the Deploy record's build and
-Ship certificate. For an older record without the certificate, pass
+Ship PR binding (or legacy Ship certificate). For an older record without either, pass
 `--ship-certificate FILE` with the real Ship certificate for that head.
 Proceed after `admitted`. A `stopped` result leaves the installed versions
 as observed and the Deploy run open. Restore the required evidence and rerun the check.
@@ -220,12 +218,14 @@ pairs eligible at that moment. A launch record still requires confirmed
 publication. The installation records the permanent snapshot after the
 successful replacements (step 6 for a manual update).
 
-Folder condition, before any command: list the installed version folders each
+Legacy non-side-by-side folder condition (only when manually overwriting an
+in-place cache without `current.json`): list the installed version folders each
 update will overwrite or delete, pause launches in the affected products and run
 `node <pack-root>/scripts/verify-pack-state.mjs before-update --folder DIR
 --products-root DIR` for each folder; wait until no live or unknown session or
 worker holds it. An incompatible release instead needs [Quiescence](#quiescence)
-in every product.
+in every product. Work installs through `pack-install.mjs` serialize only via
+`pack-install.lock` without holder polling or installer pauses (see below).
 
 For orchestrated Greptile in on-demand mode, install `flock` from util-linux
 on Linux or make `python3` with `fcntl` available on macOS before launch. This
@@ -253,7 +253,9 @@ For manual plugin updates outside that path follow these steps.
    `agy plugin install` from a staged `git archive v<VERSION>` directory, then
    verify `agy plugin list --json` reports `mono` enabled at `<VERSION>`. The
    installer runs `agy login --status` first, records tag and tree digest in
-   `.mono-agy-install.json`, verifies a fresh `agy -p --no-server` session, and
+   `.mono-agy-install.json`, runs a fresh `agy -p --no-server` check only on
+   legacy non-side-by-side updates (skipped when `current.json` / side-by-side
+   is active), and
    rolls back only its own Antigravity copy on failure. It never updates or
    uninstalls a directory whose `.mono-agy-install.json` tag and digest do not
    match what it wrote: remove a manual copy with `agy plugin uninstall mono`
@@ -270,8 +272,9 @@ For manual plugin updates outside that path follow these steps.
    Antigravity ownership proof requires `.mono-agy-install.json` inside `path`
    from `agy plugin list --json` with matching `source`, `tag`, `revision`, and
    tree `digest`.
-5. Fresh run in each host: `claude -p`, `codex exec`, and (when opting in)
-   `agy -p --no-server` must load a Mono skill from the new version folder.
+5. Legacy non-side-by-side fresh check (skipped when side-by-side `current.json`
+   is active, see `shouldSkipFreshCalls`): `claude -p`, `codex exec`, and (when
+   opting in) `agy -p --no-server` load a Mono skill from the new version folder.
    Running sessions keep old rules until restarted.
 6. For each product with an orchestrator state root: `node <new version
    folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
@@ -290,7 +293,7 @@ A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place
 ([Pack](../skills/deploy/references/pack.md)).
 
-The installer automates these steps with holders, pauses and rollback.
+The installer automates these steps with `pack-install.lock` serialization and rollback.
 Run the following from the verified tag copy:
 `node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
 (`--wave`, `--profile`, `--remove-place`, `--watcher-config`, `--breaking`, `--antigravity`, `--antigravity-only`; see `--help`).
@@ -399,7 +402,7 @@ check ignores local replacement objects and grafts.
 
 #### Publish and recover
 
-Keep pack launches paused. After admission use the full command
+After admission (or directly inside a single locked run) use the full command
 below in place of manual steps 0–6. It covers clean installs, updates and the
 same tag already present after those steps. If the plugins have already been
 updated manually, still run it. Do not edit agent files from a Claude session.
@@ -412,7 +415,7 @@ Mono copy, omit `--config` (and optionally `--root` and `--repo`, using
 `--source` only when mirroring `darkdepot/mono`): readiness records
 `productRoot: null` and never requires a local Mono checkout for installation,
 verification or rollback.
-Use the same release inputs, profile flags, Ship certificate and breaking
+Use the same release inputs, profile flags, Ship PR binding (or legacy certificate) and breaking
 conditions as for admission. For actual replacements, supply
 `--watcher-config ROOT=FILE` for each neighbor whose config cannot be inferred.
 In a profile with a project installation for the persistent Mono checkout,
@@ -481,11 +484,9 @@ resumes first using the recorded rollback intent and publication number `N+1`
 returning to publication 0 restores the preserved `ready.json` via `RENAME_SWAP`
 or verified byte-copy fallback). Rollback carries forward `testIds` so probe and
 acceptance sessions stay excluded from work selection and rollback, and probe-root
-rollbacks return only their own root to its read-only baseline copy. Affected chats
-that do not adopt a rollback within 60 s active time on the U2 clock, wait on an
-incomplete rollback, predate the baseline, or return from unload continue in the same
-conversation through the sha256-verified previous-rules adapter (rejecting revoked
-rights before writes). If the restored caches and roles do not match the saved
+rollbacks return only their own root to its read-only baseline copy. Running work
+chats stay on their bound release without U2/U3/U4 adoption clocks or previous-rules
+adapters. If the restored caches and roles do not match the saved
 pointer, or there was no previous plugin, the installer keeps work blocked until a
 successful retry. On a name collision, changed
 file or link, preserve the user's version outside the agents or hooks directory
@@ -517,9 +518,9 @@ folder is gone or the format differs, refuse with **start a new attempt**; never
 redirect the task to new files. Protect both roots from worker writes.
 A product model alias (`gpt-latest` / `claude-latest`) follows the installed pack
 for new attempts only: an attempt keeps the model names it pinned and its own pack
-folder. A model the installed Codex catalog or the pack's Claude list does not have
-refuses the launch before registration: update Codex or the pack, or pin the earlier
-model by name in `models.roles.<role>.model`.
+folder. Mono passes configured model identifiers directly to the host without
+pre-launch catalog allowlist refusals; if the host rejects an unknown model, update
+the host/pack or pin an earlier model in `models.roles.<role>.model`.
 
 ## Quiescence
 
@@ -576,18 +577,17 @@ a subscription login. The round runs [role:code-review](model-policy.md#roles), 
 [role:code-review-checker](model-policy.md#roles) for P0/P1 of a risky task, pinned at launch from BASE config. Optional
 `"orchestration"` selects transport/concurrency; model routes come from BASE config.
 
-Transport `claude-cli` additionally requires the Claude Code CLI installed on the
-machine and a completed native Anthropic subscription login, positively confirmed
-before each launch; provider keys and address overrides are refused and CLI versions
-are not checked. The worker writes its own Issue records through Linear, so Claude
-Code also needs a connected `linear` MCP server in user or local scope or else the
-connected «claude.ai Linear» connector; without either, choosing the transport is
-refused and the launch refuses before the attempt counts. A missing tool or login
-refuses the launch with the required action.
+Transport `claude-cli` runs `claude --print` with `--dangerously-skip-permissions`
+and the pinned model/effort, inheriting normal host session settings, subscription
+login, and Linear MCP connectors without pre-launch login or MCP server refusals.
+If the Claude CLI, login, or Linear connector is unavailable, the host surfaces the
+error at launch or during worker execution.
 Codex remains required under every transport because review collection runs in its
 sandbox.
 
 ## Release Policy
 
-Use SemVer; pre-1.0 breaking minors require clear release notes. Plugin versions
-equal `VERSION`; only release tasks change them. Try unreleased code per the [handbook](../HANDBOOK.md#install-or-update-a-release).
+Use SemVer; pre-1.0 breaking minors require clear release notes. Release tasks
+update `VERSION` and the plugin manifests (`.claude-plugin/plugin.json`,
+`.codex-plugin/plugin.json`; `scripts/validate-plugin.mjs` validates semver in each).
+Try unreleased code per the [handbook](../HANDBOOK.md#install-or-update-a-release).

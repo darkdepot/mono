@@ -6102,3 +6102,17 @@ test('MONO-1122: symlinked settings.json never shadows regular target file in ei
     assert.equal(fs.lstatSync(linkFile).isSymbolicLink(), true, scenario.label);
   }
 });
+
+test('MONO-1132 pack-install QA admission accepts PR-based Ship binding without legacy certificate', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  const prRecord = {
+    ...f.record,
+    repo: 'acme/app',
+    qaAdmission: { pr: 42, repo: 'acme/app', state: f.record.qaAdmission.state },
+  };
+  atomicJson(f.recordFile, prRecord);
+  assert.equal(f.manual().outcome, 'admitted');
+  const result = await f.runRelease();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+});

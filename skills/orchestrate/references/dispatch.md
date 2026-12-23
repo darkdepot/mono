@@ -6,20 +6,13 @@
 
 Скилл этапа побеждает по правилам, сгенерированное задание по фактам задачи (`<корень>/references/worker-contract.md`). Исполнитель сам пишет и перечитывает свою задачу в Linear (`references/delivery.md`); прямой старт (`handshake=direct`) действует по умолчанию.
 
-Настройка `orchestration.workerAudience` (`gpt-worker` | `claude-5`, по умолчанию `gpt-worker`) задаёт объём повторов в задании. Задание может повторять правила и переводить пункты «Прочитай, когда» в обязательные, но не может смягчать правила скилла; точные пути, команды, хэши и критерии проверки передаются полностью обеим аудиториям.
-
-| Элемент задания | `gpt-worker` | `claude-5` |
-| --- | --- | --- |
-| `verify-pack-state.mjs identity`, хэши и критерии проверки | полностью | полностью |
-| Правила AFK (один писатель, без передачи работы дальше, не спрашивать, отчёт до стопа) | текстом | ссылкой на скилл |
-| Причины парковки и примеры форм комментариев/отчётов | полностью | только вероятные / ссылкой |
-| Порядок шагов, уже заданный в скилле | повторяется | опускается |
+Поле `orchestration.workerAudience` (`gpt-worker` | `claude-5`) проверяется схемой `project-config.mjs`, но скрипты `dispatch.mjs` и `launch.mjs` его не читают; задание всегда передаёт точные пути, команды, хэши и критерии проверки полностью и не может смягчать правила скилла.
 
 ## Команда запуска и снимок контекста
 
 Передавай только [задачи исполнения](<корень>/references/lifecycle.md#задачи-этапов), никогда задачи с меткой `Этап`.
 
-Команда: `node <pack-root>/scripts/orchestrator/dispatch.mjs --issue <KEY> --root <DIR> --config <FILE> --snapshot <DIR>`
+Команда: `node <корень>/scripts/orchestrator/dispatch.mjs --issue <KEY> --root <DIR> --config <FILE> --snapshot <DIR>`
 
 Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--handshake direct|wait|resume`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--gates`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
 
