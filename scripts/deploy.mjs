@@ -500,19 +500,20 @@ export async function runDeploy(command, request, clock = {}) {
     const health = target => need(quick(target, target.recipe.kind === 'local' ? '' : url(target.recipe.domain)).result === 'green', 'restored production quick check failed; Stop');
     const followup = (target, reason, kind = 'repair') => {
       if (!(run.followups ??= []).some(row => row.target === target.key && row.reason === reason)) run.followups.push({ target: target.key, reason, kind }); persist(); };
-    const stopped = (reason, target, browser = false) => {
-      run.stop = { reason, target: target?.key, browser, at: now() }; persist();
+    const stopped = (reason, target, browser = false, customLines = null) => {
       let production = 'не подтверждён';
       if (browser && target?.recipe.kind === 'vercel') try {
         const current = domain(target), rb = rollback(target);
         if (ready(current)) production = current.id === (rb?.rollback.id ?? target.baseline?.id) ? 'на прошлой версии'
           : current.id === target.proof?.id ? 'на новой версии' : 'на версии, которую этот запуск не подтвердил';
       } catch { /* The owner line must preserve unavailable production identity. */ }
-      return { state: 'stopped', outcome: null, open: true, reason, followups: run.followups ?? [], lines: browser ? [
+      const lines = customLines ?? (browser ? [
         `Стоп в ${config.projectName}: проверка недоступна.`,
-        `Сделал: не откатывал, проверить ${rollback(target)?.fix ? 'сборку починки' : 'прошлую сборку'} без браузера со входом Vercel не смог; прод сейчас ${production}.`,
+        `Сделал: проверить ${rollback(target)?.fix ? 'сборку починки' : 'новую сборку'} без браузера со входом Vercel не смог; прод сейчас ${production}.`,
         'От тебя: дай браузер со входом Vercel.'
-      ] : [`Стоп в ${config.projectName}: ${reason}.`] };
+      ] : [`Стоп в ${config.projectName}: ${reason}.`]);
+      run.stop = { reason, target: target?.key, browser, ...(customLines ? { lines: customLines } : {}), at: now() }; persist();
+      return { state: 'stopped', outcome: null, open: true, reason, followups: run.followups ?? [], lines };
     };
     const flagMatches = async (target, expected, deadline = now() + 30_000) => {
       while (project(target).autoAssignCustomDomains !== expected) { need(now() < deadline, 'rollback file and Vercel disagree'); await sleep(Math.min(1_000, deadline - now())); }
@@ -1105,10 +1106,13 @@ export async function runDeploy(command, request, clock = {}) {
     }
     if (command === 'rollback') {
       need(target.recipe.kind === 'vercel' && target.proof && target.baseline, 'proven vercel deployment required');
-      if (browserMissing(target)) return stopped('browser with Vercel login unavailable', target, true);
       const id = (target.rollbackFrom ?? target.proof).id;
-      const failing = ['quick', 'scenario'].filter(kind => (kind === 'scenario' || latest(target, id, 'domain', kind)?.result === 'red') && [1, 2].every(attempt => target.checks.some(check => check.id === id && check.surface === 'browser' && check.kind === kind && check.attempt === attempt && check.result === 'red')) && latest(target, target.baseline.id, 'browser', kind)?.result === 'green');
-      need(failing.length, 'rollback requires browser red twice on new and green on recorded rollback target');
+      const browserFailing = ['quick', 'scenario'].filter(kind => (kind === 'scenario' || latest(target, id, 'domain', kind)?.result === 'red') && [1, 2].every(attempt => target.checks.some(check => check.id === id && check.surface === 'browser' && check.kind === kind && check.attempt === attempt && check.result === 'red')) && latest(target, target.baseline.id, 'browser', kind)?.result === 'green');
+      const domainQuicks = target.checks.filter(check => check.id === id && check.surface === 'domain' && check.kind === 'quick');
+      const domainRedTwice = domainQuicks.length >= 2 && domainQuicks.slice(-2).every(check => check.result === 'red');
+      const hasBrowserResult = target.checks.some(check => check.surface === 'browser' && check.result !== 'unavailable' && [id, target.baseline.id].includes(check.id));
+      const domainFallback = !hasBrowserResult && domainRedTwice;
+      need(browserFailing.length || domainFallback, 'rollback requires domain quick check red twice without browser, or browser red twice on new and green on recorded rollback target');
       const existingRb = rollback(target);
       need(!existingRb || existingRb.head === run.head, 'product on rollback; rollback record belongs to another run');
       try {
@@ -1118,12 +1122,31 @@ export async function runDeploy(command, request, clock = {}) {
           need(ready(current) && current.id === before.id && commit(current) === deploySha, 'production version changed; refuse rollback');
         }
         target.rollbackFrom = before; persist(); await webAction('rollback', target.baseline);
-        health(target); await flagMatches(target, false);
+        const restored = quick(target, url(target.recipe.domain));
+        await flagMatches(target, false);
         const currentRb = rollback(target);
         need(!currentRb || currentRb.head === run.head, 'product on rollback; rollback record belongs to another run');
         save(rollbackFile(target), { head: run.head, issue: request.repairIssue ?? null, rollback: target.baseline, before, phase: 'rolled-back', fix: null });
+        if (restored.result !== 'green') {
+          const reason = 'откат на прошлую версию не помог: быстрая проверка домена всё ещё красная; между сборками не прыгаем, ищем причину';
+          const lines = [
+            `Стоп в ${config.projectName}: откат на прошлую версию не помог, домен прода всё ещё красный.`,
+            'Сделал: откатил на сборку до слияния и перепроверил домен, но ошибка осталась; между сборками не прыгаю, продолжаю искать причину.',
+          ];
+          return { ...stopped(reason, target, false, lines), rollbackHelped: false };
+        }
         followup(target, 'production rolled back; create repair Issue with Прод на откате label');
-        target.rolledBack = true; delete run.stop; persist(); return { state: 'rolled-back', outcome: 'откатили' };
+        target.rolledBack = true; delete run.stop; persist();
+        return {
+          state: 'rolled-back',
+          outcome: 'откатили',
+          rollbackHelped: true,
+          lines: [
+            `Откатил ${config.projectName}: после выкатки быстрая проверка домена прода упала.`,
+            'Прод на прошлой версии, проверил быстрой проверкой домена без ошибок.',
+            `Новое в ${config.projectName} не вливаю до починки, она идёт отдельной задачей.`,
+          ],
+        };
       } catch (error) { return stopped(error.message, target); }
     }
     if (command === 'return') {
@@ -1429,7 +1452,7 @@ export async function runDeploy(command, request, clock = {}) {
     if (command === 'outcome') {
       need(run.qaRevision !== null || !gated(), 'merge not recorded in qa/state.json; repeat merge');
       refreshUngated();
-      if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser);
+      if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser, run.stop.lines ?? null);
       const packOpForAdmit = request.packResult?.operationId
         ? readOperationById(request.root, request.packResult.operationId)
         : null;

@@ -123,8 +123,8 @@ test('AE1 old browser failure never triggers rollback; known breakage gets follo
 test('S19 explicit U5 exception retains domain red, follows up discrepancy, forbids verified outcome',async t=>{
  const f=fixture(t);f.mutate(s=>s.health=1);await f.prove();await f.check('quick');await f.check('scenario');const out=await f.call('outcome');assert.equal(out.outcome,'выкатили, не проверено');assert.match(out.targets[0].reason,/по домену красная, по адресу сборки зелёная/);assert.ok(f.savedRun().targets[0].checks.some(c=>c.surface==='domain'&&c.result==='red'));assert.equal(out.followups[0].kind,'discrepancy');
 });
-test('browser unavailable leaves run open, refuses rollback and return, Stop gives truthful action and resumes same check',async t=>{
- const f=fixture(t);await f.prove();const r=await f.check('quick','unavailable','old','browser',1,{reason:'no signed-in browser',who:'owner'});assert.equal(r.outcome,null);assert.match(r.lines[1],/Сделал: не откатывал/);assert.equal((await f.call('rollback')).state,'stopped');assert.equal((await f.call('outcome')).open,true);assert.equal(f.savedRun().closedAt,undefined);f.mutate(s=>s.clock++);await f.check('quick','green','old');assert.equal(f.savedRun().stop,undefined);
+test('browser unavailable leaves run open, refuses unprovoked rollback and return, Stop gives truthful action and resumes same check',async t=>{
+ const f=fixture(t);await f.prove();const r=await f.check('quick','unavailable','old','browser',1,{reason:'no signed-in browser',who:'owner'});assert.equal(r.outcome,null);assert.match(r.lines[1],/Сделал: проверить новую сборку/);await assert.rejects(f.call('rollback'),/red twice/);assert.equal((await f.call('outcome')).open,true);assert.equal(f.savedRun().closedAt,undefined);f.mutate(s=>s.clock++);await f.check('quick','green','old');assert.equal(f.savedRun().stop,undefined);
 });
 test('rollback requires red twice on own URL, uses saved baseline, records rollback and health',async t=>{
  const f=fixture(t);await f.badNew();f.mutate(s=>{s.project.lastRollbackTarget='wrong';});const r=await f.call('rollback',{repairIssue:'MONO-424'});assert.equal(r.outcome,'откатили');assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).rollback.id,'old');assert.equal(f.read().domain.id,'old');assert.equal((await f.call('outcome')).outcome,'откатили');
@@ -4639,4 +4639,107 @@ test('MONO-1132 round 2: open 0.80.0 deploy finishes local -> outcome with mixed
   const out = await f.call('outcome', { certificate: undefined, pr: undefined });
   assert.equal(out.outcome, 'выкатили и проверили');
   assert.equal(f.savedRun().repo, 'Test/Product', 'original repository spelling preserved in deploy run');
+});
+
+test('MONO-1150: rollback without browser succeeds when domain quick check is red twice in a row', async t => {
+  const f = fixture(t);
+  f.mutate(s => { s.health = 1; });
+  await f.prove();
+  await f.call('prove');
+  await f.check('quick', 'unavailable', 'new', 'browser', 1, { reason: 'no signed-in browser', who: 'owner' });
+
+  f.mutate(s => { s.health = 0; });
+  const rb = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rb.state, 'rolled-back');
+  assert.equal(rb.outcome, 'откатили');
+  assert.equal(rb.rollbackHelped, true);
+  assert.ok(Array.isArray(rb.lines) && rb.lines.length >= 2);
+  assert.doesNotMatch(rb.lines.join('\n'), /браузер/i, 'successful rollback without browser must not ask for a browser');
+  assert.equal(f.read().domain.id, 'old');
+  assert.equal(f.read().calls.filter(c => c[1] === 'rollback').length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).rollback.id, 'old');
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).issue, 'MONO-424');
+  assert.equal(f.savedRun().stop, undefined);
+
+  const out = await f.call('outcome');
+  assert.equal(out.state, 'closed');
+  assert.equal(out.outcome, 'откатили');
+  assert.ok(out.followups.some(item => /Прод на откате/.test(item.reason)));
+
+  // Also works directly after two consecutive red domain checks without recording browser unavailable.
+  const g = fixture(t);
+  g.mutate(s => { s.health = 1; });
+  await g.prove();
+  await g.call('prove');
+  g.mutate(s => { s.health = 0; });
+  const rb2 = await g.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rb2.state, 'rolled-back');
+  assert.equal(rb2.outcome, 'откатили');
+  assert.equal(g.read().domain.id, 'old');
+});
+
+test('MONO-1150: rollback without browser reports honestly when domain stays red and does not bounce between builds', async t => {
+  const f = fixture(t);
+  f.mutate(s => { s.health = 1; });
+  await f.prove();
+  await f.call('prove');
+
+  const rb = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rb.state, 'stopped');
+  assert.equal(rb.outcome, null);
+  assert.equal(rb.open, true);
+  assert.equal(rb.rollbackHelped, false);
+  assert.match(rb.lines.join('\n'), /откат.*не помог/i);
+  assert.match(rb.lines.join('\n'), /не прыга/i);
+  assert.doesNotMatch(rb.lines.join('\n'), /браузер/i, 'unhelpful rollback must not ask for a browser');
+  assert.equal(f.read().domain.id, 'old', 'production stays on previous build without bouncing back');
+  assert.equal(f.read().calls.filter(c => c[1] === 'rollback').length, 1);
+  assert.equal(f.read().calls.filter(c => c[1] === 'promote').length, 0);
+  assert.ok(fs.existsSync(f.rbFile()), 'rollback file stays recorded so unrelated PRs cannot deploy over broken prod');
+
+  // Calling rollback again or outcome does not replay rollback or bounce between builds.
+  const rbAgain = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rbAgain.state, 'stopped');
+  assert.equal(f.read().domain.id, 'old');
+  assert.equal(f.read().calls.filter(c => c[1] === 'rollback').length, 1);
+  assert.equal(f.read().calls.filter(c => c[1] === 'promote').length, 0);
+
+  const out = await f.call('outcome');
+  assert.equal(out.state, 'stopped');
+  assert.equal(out.open, true);
+  assert.match(out.lines.join('\n'), /откат.*не помог/i);
+  assert.doesNotMatch(out.lines.join('\n'), /браузер/i);
+});
+
+test('MONO-1150: single red domain check never triggers rollback without browser, and return without browser still stops', async t => {
+  const f = fixture(t);
+  f.mutate(s => { s.health = 1; });
+  await f.prove();
+  await assert.rejects(f.call('rollback'), /red twice/);
+  assert.equal(f.read().calls.some(c => c[1] === 'rollback'), false);
+
+  // Even with browser unavailable recorded, one red check still refuses rollback.
+  await f.check('quick', 'unavailable', 'new', 'browser', 1, { reason: 'no browser', who: 'owner' });
+  await assert.rejects(f.call('rollback'), /red twice/);
+  assert.equal(f.read().calls.some(c => c[1] === 'rollback'), false);
+
+  // Non-consecutive reds (red -> green -> red) do not trigger rollback either.
+  f.mutate(s => { s.health = 0; });
+  await f.call('prove');
+  f.mutate(s => { s.health = 1; });
+  await f.call('prove');
+  await assert.rejects(f.call('rollback'), /red twice/);
+  assert.equal(f.read().calls.some(c => c[1] === 'rollback'), false);
+
+  // return without browser stays stopped while production remains on the previous version.
+  const r = fixture(t);
+  await r.repair();
+  const miss = await r.check('quick', 'unavailable', 'fix', 'browser', 1, { reason: 'no signed-in browser', who: 'owner' });
+  assert.equal(miss.state, 'stopped');
+  assert.match(miss.lines[1], /сборку починки.*прод сейчас на прошлой версии/);
+  assert.match(miss.lines[2], /дай браузер со входом Vercel/);
+  const ret = await r.call('return');
+  assert.equal(ret.state, 'stopped');
+  assert.equal(r.read().domain.id, 'old');
+  assert.equal(r.read().calls.filter(c => c[1] === 'promote').length, 0);
 });
