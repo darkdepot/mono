@@ -1351,6 +1351,8 @@ Launch and resume derive the worktree-specific and common Git directories from t
 
 Run `node --test scripts/worktree-sandbox.test.mjs` on the orchestrator host at deploy for the paired Git permission proof. It reports `deferred` inside a nested sandbox; outside one, missing Codex or sandbox startup failure fails the probe. This host check runs separately from the portable `verify.mjs` suite.
 
+`scripts/housekeep.mjs` keeps `~/.mono-agent-workflow` bounded without blocking work: it removes only regenerable copies, caches, build outputs, `codex-home` clones, merged `verify-wt/` worktrees, empty `workbench-probes/` folders, `control.json.pre-update-*` backups beyond the last 3, and unpinned `releases/` copies beyond the last 3 after checking `workers.json`, attempt/QA/deploy state, and live PIDs. It preserves all small evidence, kept media (`.mp4`, `trace.zip`, screenshots, listed separately in `--dry-run`), and `private/`, `models/`, `research/`, `backups/`, and `archive/`. It also drops `.metadata_never_index` in `~/.mono-agent-workflow` (while copy-creating scripts place disposable copies under `*.noindex`), unlinks only the `monotest/codex-home/auth.json` symlink without touching its target, and reports paths only for plain files matching token/PEM patterns. `scripts/orchestrator/retire.mjs` launches it in the background after an attempt retires and `scripts/watch-workers.mjs` launches it in the background once per 24 awake hours (`housekeep.log`). Verified by `scripts/housekeep.test.mjs`.
+
 ### Choosing the delivery worker
 
 Mono reads the worker's settings from the Issue's immutable base commit.

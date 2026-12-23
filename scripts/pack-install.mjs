@@ -9,7 +9,7 @@ export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { atomicJson, canonical, currentBootUuid, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
+import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
 import { verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
@@ -56,7 +56,7 @@ function openReleaseRepo(options) {
   const source = options.source ?? options.env.MONO_PACK_SOURCE ?? DEFAULT_PACK_SOURCE;
   if (typeof source !== 'string' || /[\0\r\n]/u.test(source) || (!GITHUB_REMOTE_RE.test(source) && !path.isAbsolute(source)))
     throw new Error('invalid --source: expected GitHub URL or absolute path');
-  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-repo-')));
+  const repo = fs.realpathSync(mkdtempNoIndex(os.tmpdir(), 'mono-pack-repo-'));
   const git = releaseGit(repo, options.env);
   try {
     git('init', '--bare', '-q');
@@ -2265,7 +2265,7 @@ async function installMultiPlace(input, overrides = {}) {
         }
         const skipFresh = shouldSkipFreshCalls(options);
         if (!skipFresh) {
-          const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
+          const cwd = mkdtempNoIndex(os.tmpdir(), 'mono-fresh-');
           try {
             for (const place of result.places) {
               if (place.verified) {
@@ -2777,7 +2777,7 @@ async function installMultiPlace(input, overrides = {}) {
             if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
               let allCodexUpdated = true;
               const updatedCodexResults = [];
-              const cwdCodex = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-fresh-'));
+              const cwdCodex = mkdtempNoIndex(os.tmpdir(), 'mono-codex-fresh-');
               try {
                 for (const cp of deferredCodexPlaces) {
                   const priorTag = (() => { try { return codexRef(cp); } catch { return null; } })();
@@ -3055,7 +3055,7 @@ function freshAgy(bin, place, pluginDir, desired, env, home, expectedDigest, { s
     },
     required: ['skill', 'path'],
   });
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-agy-'));
+  const cwd = mkdtempNoIndex(os.tmpdir(), 'mono-fresh-agy-');
   try {
     const raw = run(bin, ['-p', prompt, '--no-server', '--output-format', 'json', '--json-schema', schema], {
       cwd, env: agyEnv(place, env, resolvedHome), timeout: FRESH_TIMEOUT,

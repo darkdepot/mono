@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { digest, atomicJson, readJson, mkdtempNoIndex, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 function decodeChildBytes(value) {
@@ -391,7 +391,7 @@ function disposableReviewClone(repo, policy, { scratch, head } = {}) {
   const realScratch = scratch && fs.existsSync(scratch) ? fs.realpathSync(scratch) : null;
   const insideRepo = realScratch && (realScratch === realRepo || realScratch.startsWith(realRepo + path.sep));
   const parent = realScratch && !insideRepo ? realScratch : os.tmpdir();
-  const cloneRoot = fs.mkdtempSync(path.join(parent, 'mono-review-git-'));
+  const cloneRoot = mkdtempNoIndex(parent, 'mono-review-git-');
   try {
     readGit(parent, policy.env, policy.args, ['clone', '--shared', '--no-checkout', '--quiet', '--', realRepo, cloneRoot]);
     let targetHead = head && /^[a-f0-9]{40}$/.test(head) ? head : null;

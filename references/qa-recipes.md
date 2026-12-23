@@ -9,7 +9,9 @@
 
 ## Копия и данные
 
-Создай копию вне worktree исполнителя. В `ship`: для пака detached worktree;
+Создай копию вне worktree исполнителя и размести её в папке с суффиксом `.noindex`
+(например, `~/.mono-agent-workflow/qa-copies.noindex/<KEY>-<short-head>`), чтобы
+macOS Spotlight не индексировал копию и её зависимости. В `ship`: для пака detached worktree;
 для продукта, в чей репозиторий писать нельзя, независимый клон без remote.
 После `git -C <copy> remote remove origin` проверь `git -C <copy> remote -v`:
 вывод пуст, сохрани его в доказательства. Проверка до удаления не считается.
