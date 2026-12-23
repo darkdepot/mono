@@ -3094,11 +3094,10 @@ before moving), it moves superseded Mono-owned `mono-<product>-wb-<hash>-*.md`
 role sets (both older hashes of active products and leftover sets of products
 retired from `workbench/products.json`) into
 `~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/` once they have
-been superseded for at least 14 days (legacy sets with no `supersededAt` record
-start their 14-day clock on the first prune run rather than trusting file
-`mtime`), always keeping the active `ready.json`, rollback (`previous`), and
-probe hashes, and expires archive date folders older than 30 days. Going
-forward, files with a recorded hash move only on exact SHA-256 match so user
+been superseded for at least 3 days (legacy sets with no `supersededAt` record
+start a 1-day clock on the first prune run rather than trusting file `mtime`),
+always keeping the active `ready.json`, rollback (`previous`), and probe hashes,
+and expires archive date folders older than 30 days. Going forward, files with a recorded hash move only on exact SHA-256 match so user
 edits stay untouched; legacy files without any recorded hash fall back to Mono
 frontmatter matching because archiving is reversible within the 30-day retention
 window. Cross-volume `EXDEV` moves are skipped in place (never copy+unlink),

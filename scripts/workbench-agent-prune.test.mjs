@@ -12,7 +12,7 @@ import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { atomicJson, tryDescriptorLock } from './runtime.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 import { installPack } from './pack-install.mjs';
-import { agentFilesLedgerPath, pruneWorkbenchAgentFiles, SUPERSEDED_ROLE_GRACE_MS } from './workbench-install.mjs';
+import { agentFilesLedgerPath, LEGACY_ROLE_GRACE_MS, pruneWorkbenchAgentFiles, SUPERSEDED_ROLE_GRACE_MS } from './workbench-install.mjs';
 import { rolePrefix } from './workbench-roles.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -153,8 +153,9 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   return { tmp, home, repo, root, product, config, mainBinding, claude, depot, codex, env, releases, runInstall, ready, ledger };
 }
 
-test('legacy 14-day clock starts at first prune run (ignoring old mtime) and archives only after 14 days', async t => {
-  assert.equal(SUPERSEDED_ROLE_GRACE_MS, 14 * DAY_MS);
+test('legacy 1-day clock starts at first prune run (ignoring old mtime) while tracked superseded sets wait 3 days', async t => {
+  assert.equal(SUPERSEDED_ROLE_GRACE_MS, 3 * DAY_MS);
+  assert.equal(LEGACY_ROLE_GRACE_MS, 1 * DAY_MS);
   const f = makeEnv(t, 'mono-prune-legacy-clock-');
   const r1 = await f.runInstall('v1.1.0', { now: atOffset(0) });
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
@@ -190,7 +191,7 @@ test('legacy 14-day clock starts at first prune run (ignoring old mtime) and arc
   setMtime(legacyClaudeFile, BASE_NOW_MS - 60 * DAY_MS);
   setMtime(staleDepotFile, BASE_NOW_MS - 60 * DAY_MS);
 
-  // First prune run at T0: NOTHING archived regardless of 60-day-old mtime; supersededAt clock starts at T0!
+  // First prune run at T0: NOTHING archived regardless of 60-day-old mtime; 1-day legacy clock and 3-day superseded clock start at T0!
   const r2 = await f.runInstall('v1.2.0', { now: atOffset(0) });
   assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
   const ready12 = f.ready();
@@ -204,28 +205,37 @@ test('legacy 14-day clock starts at first prune run (ignoring old mtime) and arc
   assert.equal(fs.existsSync(staleDepotFile), true);
 
   const ledgerAfterT0 = f.ledger();
-  assert.equal(ledgerAfterT0.supersededAt[`mono-mono-agent-workflow-wb-${staleHash}-`], atOffset(0));
-  assert.equal(ledgerAfterT0.supersededAt[`mono-mono-wb-${legacyMonoHash}-`], atOffset(0));
+  assert.equal(ledgerAfterT0.legacyAt[`mono-mono-agent-workflow-wb-${staleHash}-`], atOffset(0));
+  assert.equal(ledgerAfterT0.legacyAt[`mono-mono-wb-${legacyMonoHash}-`], atOffset(0));
   assert.equal(ledgerAfterT0.supersededAt[`mono-mono-agent-workflow-wb-${fp11Claude}-`], atOffset(0));
 
-  // Day 13: STILL nothing archived (<14 days since first prune run).
-  const r3Early = await f.runInstall('v1.3.0', { now: atOffset(13 * DAY_MS) });
-  assert.equal(r3Early.outcome, 'installed', JSON.stringify(r3Early));
-  const ready13 = f.ready();
-  const fp13Claude = ready13.products[0].profiles.claude.slice(0, 20);
-  const fp13Depot = ready13.products[0].profiles['claude-depot'].slice(0, 20);
-  assert.equal(r3Early.agentFilesPruned, undefined, 'day 13 must still defer all legacy and v1.1.0 sets');
+  // At 23h (<1 day): STILL nothing archived.
+  const r23h = await f.runInstall('v1.2.0', { now: atOffset(23 * 3600_000) });
+  assert.equal(r23h.outcome, 'installed', JSON.stringify(r23h));
+  assert.equal(r23h.agentFilesPruned, undefined, '23h must still defer legacy sets');
   assert.equal(fs.existsSync(staleClaudeFile), true);
   assert.equal(fs.existsSync(legacyClaudeFile), true);
   assert.equal(fs.existsSync(staleDepotFile), true);
+
+  // At 1 day + 1 min: legacy backlog (3) archives cleanly, while tracked v1.1.0 waits for its 3-day grace!
+  const r3Legacy = await f.runInstall('v1.3.0', { now: atOffset(1 * DAY_MS + 60_000) });
+  assert.equal(r3Legacy.outcome, 'installed', JSON.stringify(r3Legacy));
+  const ready13 = f.ready();
+  const fp13Claude = ready13.products[0].profiles.claude.slice(0, 20);
+  const fp13Depot = ready13.products[0].profiles['claude-depot'].slice(0, 20);
+  assert.equal(r3Legacy.agentFilesPruned?.archivedCount, 3);
+  assert.equal(r3Legacy.agentFilesPruned?.deferredGraceCount, 72);
+  assert.ok(r3Legacy.agentFilesPruned.archiveDir.startsWith(path.join(f.home, '.mono-agent-workflow/archive/agent-files/2026-12-02')));
+  assert.equal(fs.readFileSync(path.join(r3Legacy.agentFilesPruned.archiveDir, 'claude', `${staleClaudeName}.md`), 'utf8'), staleClaudeBytes);
+  assert.equal(fs.readFileSync(path.join(r3Legacy.agentFilesPruned.archiveDir, 'claude', `${legacyClaudeName}.md`), 'utf8'), legacyClaudeBytes);
+  assert.equal(fs.readFileSync(path.join(r3Legacy.agentFilesPruned.archiveDir, 'claude-depot', `${staleDepotName}.md`), 'utf8'), staleDepotBytes);
   assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp11Claude}-`)).length, 36);
 
-  // Day 14 + 1 min: legacy backlog (3) + v1.1.0 (72) archive cleanly; v1.2.0 (superseded on day 13) + v1.3.0 stay.
-  const r3After14 = await f.runInstall('v1.3.0', { now: atOffset(14 * DAY_MS + 60_000) });
-  assert.equal(r3After14.outcome, 'installed', JSON.stringify(r3After14));
-  assert.equal(r3After14.agentFilesPruned?.archivedCount, 75);
-  assert.equal(r3After14.agentFilesPruned?.deferredGraceCount, 72);
-  assert.ok(r3After14.agentFilesPruned.archiveDir.startsWith(path.join(f.home, '.mono-agent-workflow/archive/agent-files/2026-12-15')));
+  // Day 3 + 1 min: tracked v1.1.0 (72 files) archives cleanly; v1.2.0 (superseded at day 1) + v1.3.0 stay.
+  const r3After3 = await f.runInstall('v1.3.0', { now: atOffset(3 * DAY_MS + 60_000) });
+  assert.equal(r3After3.outcome, 'installed', JSON.stringify(r3After3));
+  assert.equal(r3After3.agentFilesPruned?.archivedCount, 72);
+  assert.equal(r3After3.agentFilesPruned?.deferredGraceCount, 72);
 
   const claudeFiles = fs.readdirSync(path.join(f.claude, 'agents'));
   const depotFiles = fs.readdirSync(path.join(f.depot, 'agents'));
@@ -243,36 +253,31 @@ test('legacy 14-day clock starts at first prune run (ignoring old mtime) and arc
   assert.equal(depotFiles.filter(n => n.includes(`-wb-${fp12Depot}-`)).length, 36);
   assert.equal(depotFiles.filter(n => n.includes(`-wb-${fp11Depot}-`)).length, 0);
 
-  // Verify archived copies match original bytes.
-  assert.equal(fs.readFileSync(path.join(r3After14.agentFilesPruned.archiveDir, 'claude', `${staleClaudeName}.md`), 'utf8'), staleClaudeBytes);
-  assert.equal(fs.readFileSync(path.join(r3After14.agentFilesPruned.archiveDir, 'claude', `${legacyClaudeName}.md`), 'utf8'), legacyClaudeBytes);
-  assert.equal(fs.readFileSync(path.join(r3After14.agentFilesPruned.archiveDir, 'claude-depot', `${staleDepotName}.md`), 'utf8'), staleDepotBytes);
-
-  // Day 28 (15 days after v1.2.0 was superseded on day 13): v1.2.0 archives cleanly while v1.3.0 inodes stay identical.
+  // Day 5 (4 days after v1.2.0 was superseded on day 1): v1.2.0 archives cleanly while v1.3.0 inodes stay identical.
   const v13InodesBefore = claudeFiles
     .filter(n => n.includes(`-wb-${fp13Claude}-`))
     .sort()
     .map(n => fs.statSync(path.join(f.claude, 'agents', n)).ino);
-  const r4 = await f.runInstall('v1.3.0', { now: atOffset(28 * DAY_MS) });
+  const r4 = await f.runInstall('v1.3.0', { now: atOffset(5 * DAY_MS) });
   assert.equal(r4.outcome, 'installed', JSON.stringify(r4));
   assert.equal(r4.agentFilesPruned?.archivedCount, 72);
-  const claudeFilesAfter28 = fs.readdirSync(path.join(f.claude, 'agents'));
-  assert.equal(claudeFilesAfter28.filter(n => n.includes(`-wb-${fp13Claude}-`)).length, 36);
-  assert.equal(claudeFilesAfter28.filter(n => n.includes(`-wb-${fp12Claude}-`)).length, 0);
-  const v13InodesAfter = claudeFilesAfter28
+  const claudeFilesAfter5 = fs.readdirSync(path.join(f.claude, 'agents'));
+  assert.equal(claudeFilesAfter5.filter(n => n.includes(`-wb-${fp13Claude}-`)).length, 36);
+  assert.equal(claudeFilesAfter5.filter(n => n.includes(`-wb-${fp12Claude}-`)).length, 0);
+  const v13InodesAfter = claudeFilesAfter5
     .filter(n => n.includes(`-wb-${fp13Claude}-`))
     .sort()
     .map(n => fs.statSync(path.join(f.claude, 'agents', n)).ino);
   assert.deepEqual(v13InodesAfter, v13InodesBefore);
 
   // Next repeat archives nothing.
-  const r5 = await f.runInstall('v1.3.0', { now: atOffset(28 * DAY_MS + 60_000) });
+  const r5 = await f.runInstall('v1.3.0', { now: atOffset(5 * DAY_MS + 60_000) });
   assert.equal(r5.outcome, 'installed', JSON.stringify(r5));
   assert.equal(r5.agentFilesPruned, undefined);
 });
 
-test('14-day supersededAt grace protects live sessions across A -> B -> C and A -> B -> B reinstalls', async t => {
-  // Sequence 1: A -> B -> C within 14 days (even with old file mtime on A).
+test('3-day supersededAt grace protects live sessions across A -> B -> C and A -> B -> B reinstalls', async t => {
+  // Sequence 1: A -> B -> C within 3 days (even with old file mtime on A).
   const f1 = makeEnv(t, 'mono-prune-grace-abc-');
   assert.equal((await f1.runInstall('v1.1.0', { now: atOffset(0) })).outcome, 'installed');
   const readyA = f1.ready();
@@ -290,39 +295,39 @@ test('14-day supersededAt grace protects live sessions across A -> B -> C and A 
   const fpBClaude = f1.ready().products[0].profiles.claude.slice(0, 20);
   assert.equal(f1.ledger().supersededAt[prefixAClaude], atOffset(0));
 
-  // B -> C on day 13: A is no longer previous, but still within 14-day grace -> stays on disk.
-  const rC13 = await f1.runInstall('v1.3.0', { now: atOffset(13 * DAY_MS) });
-  assert.equal(rC13.outcome, 'installed', JSON.stringify(rC13));
-  assert.equal(rC13.agentFilesPruned, undefined);
+  // B -> C on day 2: A is no longer previous, but still within 3-day grace -> stays on disk.
+  const rC2 = await f1.runInstall('v1.3.0', { now: atOffset(2 * DAY_MS) });
+  assert.equal(rC2.outcome, 'installed', JSON.stringify(rC2));
+  assert.equal(rC2.agentFilesPruned, undefined);
   assert.equal(fs.readdirSync(path.join(f1.claude, 'agents')).filter(n => n.includes(`-wb-${fpAClaude}-`)).length, 36);
   assert.equal(fs.readdirSync(path.join(f1.depot, 'agents')).filter(n => n.includes(`-wb-${fpADepot}-`)).length, 36);
   assert.equal(fs.readdirSync(path.join(f1.claude, 'agents')).filter(n => n.includes(`-wb-${fpBClaude}-`)).length, 36);
 
-  // Day 14 + 1 min: A archives cleanly; B (superseded on day 13) stays.
-  const rC14 = await f1.runInstall('v1.3.0', { now: atOffset(14 * DAY_MS + 60_000) });
-  assert.equal(rC14.outcome, 'installed', JSON.stringify(rC14));
-  assert.equal(rC14.agentFilesPruned?.archivedCount, 72);
-  assert.equal(rC14.agentFilesPruned?.deferredGraceCount, 72);
+  // Day 3 + 1 min: A archives cleanly; B (superseded on day 2) stays.
+  const rC3 = await f1.runInstall('v1.3.0', { now: atOffset(3 * DAY_MS + 60_000) });
+  assert.equal(rC3.outcome, 'installed', JSON.stringify(rC3));
+  assert.equal(rC3.agentFilesPruned?.archivedCount, 72);
+  assert.equal(rC3.agentFilesPruned?.deferredGraceCount, 72);
   assert.equal(fs.readdirSync(path.join(f1.claude, 'agents')).filter(n => n.includes(`-wb-${fpAClaude}-`)).length, 0);
   assert.equal(fs.readdirSync(path.join(f1.depot, 'agents')).filter(n => n.includes(`-wb-${fpADepot}-`)).length, 0);
   assert.equal(fs.readdirSync(path.join(f1.claude, 'agents')).filter(n => n.includes(`-wb-${fpBClaude}-`)).length, 36);
 
-  // Sequence 2: A -> B -> B (same-tag reinstall of B within 14 days).
+  // Sequence 2: A -> B -> B (same-tag reinstall of B within 3 days).
   const f2 = makeEnv(t, 'mono-prune-grace-abb-');
   assert.equal((await f2.runInstall('v1.1.0', { now: atOffset(0) })).outcome, 'installed');
   const fp2AClaude = f2.ready().products[0].profiles.claude.slice(0, 20);
   const fp2ADepot = f2.ready().products[0].profiles['claude-depot'].slice(0, 20);
   assert.equal((await f2.runInstall('v1.2.0', { now: atOffset(3600_000) })).outcome, 'installed');
 
-  const rBB13 = await f2.runInstall('v1.2.0', { now: atOffset(13 * DAY_MS) });
-  assert.equal(rBB13.outcome, 'installed', JSON.stringify(rBB13));
-  assert.equal(rBB13.agentFilesPruned, undefined);
+  const rBB2 = await f2.runInstall('v1.2.0', { now: atOffset(2 * DAY_MS) });
+  assert.equal(rBB2.outcome, 'installed', JSON.stringify(rBB2));
+  assert.equal(rBB2.agentFilesPruned, undefined);
   assert.equal(fs.readdirSync(path.join(f2.claude, 'agents')).filter(n => n.includes(`-wb-${fp2AClaude}-`)).length, 36);
   assert.equal(fs.readdirSync(path.join(f2.depot, 'agents')).filter(n => n.includes(`-wb-${fp2ADepot}-`)).length, 36);
 
-  const rBB15 = await f2.runInstall('v1.2.0', { now: atOffset(15 * DAY_MS) });
-  assert.equal(rBB15.outcome, 'installed', JSON.stringify(rBB15));
-  assert.equal(rBB15.agentFilesPruned?.archivedCount, 72);
+  const rBB4 = await f2.runInstall('v1.2.0', { now: atOffset(4 * DAY_MS) });
+  assert.equal(rBB4.outcome, 'installed', JSON.stringify(rBB4));
+  assert.equal(rBB4.agentFilesPruned?.archivedCount, 72);
   assert.equal(fs.readdirSync(path.join(f2.claude, 'agents')).filter(n => n.includes(`-wb-${fp2AClaude}-`)).length, 0);
 });
 
@@ -346,23 +351,23 @@ test('per-file SHA ledger survives same-tag reinstall and archival so user edits
   fs.appendFileSync(editedFile, '\n# custom user edit with valid frontmatter\n');
   const editedBytes = fs.readFileSync(editedFile, 'utf8');
 
-  // Seed one legacy file (no recorded SHA) to verify reversible frontmatter match after 14d grace.
+  // Seed one legacy file (no recorded SHA) to verify reversible frontmatter match after 1-day legacy grace.
   const legacyHash = '44444444444444444444';
   const legacyName = `mono-mono-agent-workflow-wb-${legacyHash}-qa`;
   const legacyFile = path.join(f.claude, 'agents', `${legacyName}.md`);
   fs.writeFileSync(legacyFile, fakeMonoRoleBytes(legacyName, 'legacy-no-record'));
 
-  // Upgrade v1.1.0 -> v1.2.0 at T0 + 2h: starts 14-day clock for v1.1.0 and legacyFile (archives nothing).
+  // Upgrade v1.1.0 -> v1.2.0 at T0 + 2h: starts 3-day clock for v1.1.0 and 1-day clock for legacyFile (archives nothing).
   const r2 = await f.runInstall('v1.2.0', { now: atOffset(2 * 3600_000) });
   assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
   assert.equal(r2.agentFilesPruned, undefined);
   assert.equal(fs.existsSync(legacyFile), true);
 
-  // Upgrade v1.2.0 -> v1.3.0 at day 15: unedited v1.1.0 (71) + legacyFile (1) archive; edited file stays!
-  const r3 = await f.runInstall('v1.3.0', { now: atOffset(15 * DAY_MS) });
+  // Upgrade v1.2.0 -> v1.3.0 on day 4: unedited v1.1.0 (71) + legacyFile (1) archive; edited file stays!
+  const r3 = await f.runInstall('v1.3.0', { now: atOffset(4 * DAY_MS) });
   assert.equal(r3.outcome, 'installed', JSON.stringify(r3));
   assert.equal(r3.agentFilesPruned?.archivedCount, 72);
-  assert.equal(fs.existsSync(legacyFile), false, 'legacy untracked file archives reversibly after 14d');
+  assert.equal(fs.existsSync(legacyFile), false, 'legacy untracked file archives reversibly after 1d');
   assert.equal(fs.existsSync(editedFile), true, 'user-edited file with valid frontmatter stays untouched');
   assert.equal(fs.readFileSync(editedFile, 'utf8'), editedBytes);
   assert.equal(fs.existsSync(archivedThenEditedFile), false);
@@ -378,12 +383,12 @@ test('per-file SHA ledger survives same-tag reinstall and archival so user edits
   fs.appendFileSync(archivedThenEditedFile, '\n# user edit after manual restore from archive\n');
   const restoredEditedBytes = fs.readFileSync(archivedThenEditedFile, 'utf8');
 
-  // First prune sees prefix (still has editedFile so supersededAt stayed at T0+2h, >14d old) and checks SHA right away.
+  // Prune past grace checks SHA right away against surviving ledger.files.
   const direct = pruneWorkbenchAgentFiles({
     location: { home: f.home, root: f.root },
     ready: f.ready(),
     previousReady: null,
-    now: atOffset(30 * DAY_MS),
+    now: atOffset(8 * DAY_MS),
   });
   assert.equal(fs.existsSync(archivedThenEditedFile), true, 'edited file with surviving ledger SHA must stay untouched');
   assert.equal(fs.readFileSync(archivedThenEditedFile, 'utf8'), restoredEditedBytes);
@@ -431,7 +436,7 @@ test('non-blocking probe lock skips prune when probe is busy and re-reads probe 
   assert.equal(seedRes.archivedCount, 0);
   assert.equal(seedRes.deferredGraceCount, 2);
 
-  // Part 1: On day 15, hold exclusive probe descriptor lock (exact lock taken by workbench-probe.mjs:103).
+  // Part 1: On day 2 (>1d legacy grace), hold exclusive probe descriptor lock (exact lock taken by workbench-probe.mjs:103).
   const logs = [];
   t.mock.method(console, 'error', (...args) => logs.push(args.join(' ')));
   const lockFd = fs.openSync(busyProbeDir, 'r');
@@ -441,7 +446,7 @@ test('non-blocking probe lock skips prune when probe is busy and re-reads probe 
       location: { home, root },
       ready,
       previousReady: null,
-      now: atOffset(15 * DAY_MS),
+      now: atOffset(2 * DAY_MS),
     });
     assert.equal(busyRes.skippedBusyProbe, true, 'prune must skip when probe lock is held');
     assert.equal(busyRes.archivedCount, 0);
@@ -474,7 +479,7 @@ test('non-blocking probe lock skips prune when probe is busy and re-reads probe 
     location: { home, root },
     ready,
     previousReady: null,
-    now: atOffset(15 * DAY_MS),
+    now: atOffset(2 * DAY_MS),
   });
   assert.equal(injectedNewProbe, true);
   assert.equal(unlockedRes.skippedBusyProbe, false);
@@ -513,7 +518,7 @@ test('EXDEV leaves role file untouched in place without copy+unlink and counts i
   const old2 = makeRole(fpOld2);
   const old2Ino = fs.lstatSync(old2.file).ino;
 
-  // Run 1 at T0 starts the 14-day clock.
+  // Run 1 at T0 starts the 1-day legacy clock.
   assert.equal(pruneWorkbenchAgentFiles({ location: { home, root }, ready, previousReady: null, now: atOffset(0) }).archivedCount, 0);
 
   const origRename = fs.renameSync;
@@ -534,7 +539,7 @@ test('EXDEV leaves role file untouched in place without copy+unlink and counts i
     location: { home, root },
     ready,
     previousReady: null,
-    now: atOffset(15 * DAY_MS),
+    now: atOffset(2 * DAY_MS),
   });
 
   assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
@@ -562,7 +567,7 @@ test('rollback stays safe both before and after verifyWorkbench pruning and clea
 
   // Case 1: failure in onAfterSwitch (before verifyWorkbench) -> rollback keeps v1.2.0 intact with same mtime/ino.
   const rb1 = await f.runInstall('v1.3.0', {
-    now: atOffset(15 * DAY_MS),
+    now: atOffset(4 * DAY_MS),
     onAfterSwitch: ({ expected }) => {
       if (expected.version === '1.3.0') throw new Error('stop after switch');
     },
@@ -573,10 +578,10 @@ test('rollback stays safe both before and after verifyWorkbench pruning and clea
   assert.equal(fs.lstatSync(v12RoleFile).mtimeMs, v12StatBefore.mtimeMs);
   assert.equal(fs.readdirSync(path.join(f.claude, 'agents')).filter(n => n.includes(`-wb-${fp11Claude}-`)).length, 36);
 
-  // Case 2: failure AFTER verifyWorkbench archived >14d v1.1.0 -> rollback to v1.2.0 succeeds and clears supersededAt.
+  // Case 2: failure AFTER verifyWorkbench archived >3d v1.1.0 -> rollback to v1.2.0 succeeds and clears supersededAt.
   let trippedFinal = false;
   const rb2 = await f.runInstall('v1.3.0', {
-    now: atOffset(15 * DAY_MS),
+    now: atOffset(4 * DAY_MS),
     onBeforeFinalCheck: ({ outcome }) => {
       if (outcome === 'installed' && !trippedFinal) {
         trippedFinal = true;
@@ -597,7 +602,7 @@ test('rollback stays safe both before and after verifyWorkbench pruning and clea
   assert.equal(Object.hasOwn(f.ledger().supersededAt, v12Prefix), false, 'rollback must clear supersededAt for restored version');
 });
 
-test('products removed from workbench/products.json have their leftover role sets archived after 14-day grace', async t => {
+test('products removed from workbench/products.json have their leftover role sets archived after 3-day grace', async t => {
   const f = makeEnv(t, 'mono-prune-retired-');
   const e2eCheckout = path.join(f.home, 'mono-e2e-1');
   fs.mkdirSync(path.join(e2eCheckout, '.agents'), { recursive: true });
@@ -614,16 +619,16 @@ test('products removed from workbench/products.json have their leftover role set
   assert.equal((await f.runInstall('v1.2.0', { now: atOffset(3600_000) })).outcome, 'installed');
   const fpE2e12 = f.ready().products.find(p => p.binding.product === 'mono-e2e-1').profiles.claude.slice(0, 20);
 
-  // Remove mono-e2e-1 from workbench/products.json and upgrade on day 15: older v1.1.0 archives, v1.2.0 stays for rollback.
+  // Remove mono-e2e-1 from workbench/products.json and upgrade on day 4: older v1.1.0 archives, v1.2.0 stays for rollback.
   atomicJson(registryPath(f.root), [f.mainBinding]);
-  const r3 = await f.runInstall('v1.3.0', { now: atOffset(15 * DAY_MS) });
+  const r3 = await f.runInstall('v1.3.0', { now: atOffset(4 * DAY_MS) });
   assert.equal(r3.outcome, 'installed', JSON.stringify(r3));
   const filesAfterRemoval = fs.readdirSync(path.join(f.claude, 'agents'));
   assert.equal(filesAfterRemoval.filter(n => n.startsWith(`mono-mono-e2e-1-wb-${fpE2e11}-`)).length, 0);
   assert.equal(filesAfterRemoval.filter(n => n.startsWith(`mono-mono-e2e-1-wb-${fpE2e12}-`)).length, 36);
 
-  // Day 30 (15 days after v1.3.0 superseded v1.2.0): retired product's last role set archives cleanly.
-  const r4 = await f.runInstall('v1.3.0', { now: atOffset(30 * DAY_MS) });
+  // Day 8 (4 days after v1.3.0 superseded v1.2.0): retired product's last role set archives cleanly.
+  const r4 = await f.runInstall('v1.3.0', { now: atOffset(8 * DAY_MS) });
   assert.equal(r4.outcome, 'installed', JSON.stringify(r4));
   const filesAfterNext = fs.readdirSync(path.join(f.claude, 'agents'));
   assert.equal(filesAfterNext.filter(n => n.startsWith('mono-mono-e2e-1-wb-')).length, 0);
@@ -689,17 +694,17 @@ test('safety boundaries, shared agents dir, archive collisions, 30-day archive e
   const hardlinkFile = path.join(sharedAgents, hardlinkName);
   fs.linkSync(hardlinkPartner, hardlinkFile);
 
-  // Run 1 at 2026-12-01 starts the 14-day clock (archives nothing).
+  // Run 1 at 2026-12-21 starts the 1-day legacy clock (archives nothing).
   const firstRun = pruneWorkbenchAgentFiles({
     location: { home, root },
     ready: curReady,
     previousReady: null,
-    now: '2026-12-01T05:00:00.000Z',
+    now: '2026-12-21T05:00:00.000Z',
   });
   assert.equal(firstRun.archivedCount, 0);
   assert.equal(firstRun.deferredGraceCount, 2);
 
-  // Archive collision + 30-day archive expiry fixtures for run 2 at 2026-12-23 (+22d > 14d).
+  // Archive collision + 30-day archive expiry fixtures for run 2 at 2026-12-23 (+2d > 1d legacy grace).
   const fixedDate = '2026-12-23T05:00:00.000Z';
   const archiveBase = path.join(home, '.mono-agent-workflow/archive/agent-files');
   const archiveToday = path.join(archiveBase, '2026-12-23/claude');
@@ -854,7 +859,7 @@ test('performance fixture: pruning ~3,000 stale Mono role files completes within
     }
   }
 
-  // Run 1 at T0 records supersededAt for all 84 legacy hashes (0 archived).
+  // Run 1 at T0 records legacyAt for all 84 legacy hashes (0 archived).
   const firstRes = pruneWorkbenchAgentFiles({
     location: { home, root },
     ready,
@@ -864,13 +869,13 @@ test('performance fixture: pruning ~3,000 stale Mono role files completes within
   assert.equal(firstRes.archivedCount, 0);
   assert.equal(firstRes.deferredGraceCount, expectedArchived);
 
-  // Run 2 at T0 + 15 days archives all 3,024 files in a few seconds.
+  // Run 2 at T0 + 2 days (>1d legacy grace) archives all 3,024 files in a few seconds.
   const started = performance.now();
   const res = pruneWorkbenchAgentFiles({
     location: { home, root },
     ready,
     previousReady: null,
-    now: atOffset(15 * DAY_MS),
+    now: atOffset(2 * DAY_MS),
   });
   const elapsedMs = Math.round(performance.now() - started);
   t.diagnostic(`pruned ${res.archivedCount} files in ${elapsedMs} ms`);

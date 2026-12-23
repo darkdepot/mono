@@ -674,7 +674,8 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 const WB_ROLE_FILE_RE = /^mono-([a-z0-9][a-z0-9-]*)-wb-([a-f0-9]{20})-([a-z-]+)\.md$/u;
 const ARCHIVE_DATE_DIR_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
 const AGENT_FILES_LEDGER_SCHEMA = 1;
-export const SUPERSEDED_ROLE_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
+export const SUPERSEDED_ROLE_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
+export const LEGACY_ROLE_GRACE_MS = 1 * 24 * 60 * 60 * 1000;
 export const ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const agentFilesLedgerPath = root => path.join(root, 'workbench/agent-files.json');
 
@@ -701,7 +702,12 @@ function writeJsonAtomicClean(file, value) {
 
 function readAgentFilesLedger(root) {
   const file = agentFilesLedgerPath(root);
-  const empty = { schema: AGENT_FILES_LEDGER_SCHEMA, files: Object.create(null), supersededAt: Object.create(null) };
+  const empty = {
+    schema: AGENT_FILES_LEDGER_SCHEMA,
+    files: Object.create(null),
+    supersededAt: Object.create(null),
+    legacyAt: Object.create(null),
+  };
   try {
     const raw = readRegularFile(file);
     if (raw === null) return empty;
@@ -715,15 +721,23 @@ function readAgentFilesLedger(root) {
         }
       }
     }
-    const supersededAt = Object.create(null);
-    if (parsed.supersededAt && typeof parsed.supersededAt === 'object' && !Array.isArray(parsed.supersededAt)) {
-      for (const [key, val] of Object.entries(parsed.supersededAt)) {
-        if (typeof key === 'string' && typeof val === 'string' && Number.isFinite(Date.parse(val))) {
-          supersededAt[key] = val;
+    const readTimestampMap = rawMap => {
+      const out = Object.create(null);
+      if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+        for (const [key, val] of Object.entries(rawMap)) {
+          if (typeof key === 'string' && typeof val === 'string' && Number.isFinite(Date.parse(val))) {
+            out[key] = val;
+          }
         }
       }
-    }
-    return { schema: AGENT_FILES_LEDGER_SCHEMA, files, supersededAt };
+      return out;
+    };
+    return {
+      schema: AGENT_FILES_LEDGER_SCHEMA,
+      files,
+      supersededAt: readTimestampMap(parsed.supersededAt),
+      legacyAt: readTimestampMap(parsed.legacyAt),
+    };
   } catch {
     return empty;
   }
@@ -1037,10 +1051,10 @@ function pruneOldArchiveDirs(archiveBaseDir, nowMs, retentionMs) {
 
 // Move superseded Mono-owned Workbench role bundles out of each profile's agents
 // folder into ~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/ after
-// the 14-day grace period (legacy sets start their clock on first prune),
-// preserving current, rollback (previous) and active probe hashes, keeping
-// per-file SHA records across reinstalls and archival, and expiring archive date
-// folders older than 30 days.
+// the grace period (3 days for tracked superseded publications; 1 day from first
+// prune run for legacy sets with no supersededAt record), preserving current,
+// rollback (previous) and active probe hashes, keeping per-file SHA records across
+// reinstalls and archival, and expiring archive date folders older than 30 days.
 export function pruneWorkbenchAgentFiles({
   location,
   ready,
@@ -1048,6 +1062,7 @@ export function pruneWorkbenchAgentFiles({
   publishedFiles = null,
   now = new Date(),
   supersededGraceMs = SUPERSEDED_ROLE_GRACE_MS,
+  legacyGraceMs = LEGACY_ROLE_GRACE_MS,
   archiveRetentionMs = ARCHIVE_RETENTION_MS,
 }) {
   if (!location?.home || !location?.root || !ready) {
@@ -1072,6 +1087,7 @@ export function pruneWorkbenchAgentFiles({
   const nowIso = new Date(nowMs).toISOString();
   const dateStamp = nowIso.slice(0, 10);
   const graceMs = Number.isFinite(supersededGraceMs) && supersededGraceMs >= 0 ? supersededGraceMs : SUPERSEDED_ROLE_GRACE_MS;
+  const legacyWaitMs = Number.isFinite(legacyGraceMs) && legacyGraceMs >= 0 ? legacyGraceMs : LEGACY_ROLE_GRACE_MS;
   const retentionMs = Number.isFinite(archiveRetentionMs) && archiveRetentionMs >= 0 ? archiveRetentionMs : ARCHIVE_RETENTION_MS;
   const archiveBaseDir = path.join(realHome, '.mono-agent-workflow/archive/agent-files');
   const archiveRoot = path.join(archiveBaseDir, dateStamp);
@@ -1116,11 +1132,21 @@ export function pruneWorkbenchAgentFiles({
       delete ledger.supersededAt[prefix];
       ledgerDirty = true;
     }
+    if (Object.hasOwn(ledger.legacyAt, prefix)) {
+      delete ledger.legacyAt[prefix];
+      ledgerDirty = true;
+    }
   }
   for (const prefix of previousPrefixes) {
-    if (!activePrefixes.has(prefix) && !Object.hasOwn(ledger.supersededAt, prefix)) {
-      ledger.supersededAt[prefix] = nowIso;
-      ledgerDirty = true;
+    if (!activePrefixes.has(prefix)) {
+      if (!Object.hasOwn(ledger.supersededAt, prefix)) {
+        ledger.supersededAt[prefix] = nowIso;
+        ledgerDirty = true;
+      }
+      if (Object.hasOwn(ledger.legacyAt, prefix)) {
+        delete ledger.legacyAt[prefix];
+        ledgerDirty = true;
+      }
     }
   }
 
@@ -1131,6 +1157,7 @@ export function pruneWorkbenchAgentFiles({
         schema: AGENT_FILES_LEDGER_SCHEMA,
         files: ledger.files,
         supersededAt: ledger.supersededAt,
+        legacyAt: ledger.legacyAt,
       });
       ledgerDirty = false;
     } catch (error) {
@@ -1242,10 +1269,17 @@ export function pruneWorkbenchAgentFiles({
             survivingPrefixes.add(prefix);
             continue;
           }
+        } else if (Object.hasOwn(ledger.legacyAt, prefix)) {
+          const sinceMs = Date.parse(ledger.legacyAt[prefix]);
+          if (Number.isFinite(sinceMs) && nowMs - sinceMs < legacyWaitMs) {
+            deferredGraceCount += items.length;
+            survivingPrefixes.add(prefix);
+            continue;
+          }
         } else {
-          // Legacy set with no supersededAt record: start the grace clock on first
-          // prune run instead of trusting file mtime, so old bound sessions stay safe.
-          ledger.supersededAt[prefix] = nowIso;
+          // Legacy set with no supersededAt record: start the 1-day clock on first
+          // prune run instead of trusting file mtime, so live sessions stay safe.
+          ledger.legacyAt[prefix] = nowIso;
           ledgerDirty = true;
           deferredGraceCount += items.length;
           survivingPrefixes.add(prefix);
@@ -1324,6 +1358,12 @@ export function pruneWorkbenchAgentFiles({
       for (const prefix of Object.keys(ledger.supersededAt)) {
         if (!survivingPrefixes.has(prefix)) {
           delete ledger.supersededAt[prefix];
+          ledgerDirty = true;
+        }
+      }
+      for (const prefix of Object.keys(ledger.legacyAt)) {
+        if (!survivingPrefixes.has(prefix)) {
+          delete ledger.legacyAt[prefix];
           ledgerDirty = true;
         }
       }
@@ -1604,12 +1644,17 @@ export function restoreWorkbench(location, journal, rollbackOptions = {}) {
             delete ledger.supersededAt[prefix];
             dirty = true;
           }
+          if (Object.hasOwn(ledger.legacyAt, prefix)) {
+            delete ledger.legacyAt[prefix];
+            dirty = true;
+          }
         }
         if (dirty) {
           writeJsonAtomicClean(ledgerFile, {
             schema: AGENT_FILES_LEDGER_SCHEMA,
             files: ledger.files,
             supersededAt: ledger.supersededAt,
+            legacyAt: ledger.legacyAt,
           });
         }
       }
