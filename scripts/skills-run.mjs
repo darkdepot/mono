@@ -521,7 +521,7 @@ function finishRun(request,run){
   const allReplied=targetsAnswered(request,run.replies)&&run.replies.every(r=>r.received)&&(request.scenario.expectedReplies?check.exchanges?.length===request.scenario.expectedReplies.length:check.windows.every(w=>run.replies.some(r=>r.callId===w.callId&&r.received)));
   const status=worstStatus(run.cardCheck?.status??'passed',...(run.cardChecks??[]).map(c=>c.status),historical?worstStatus(failure?'failed':'passed',run.evidenceMissing?'unverified':'passed',checked.status,allReplied?'passed':'unverified')
    :failure?'failed':run.evidenceMissing?'unverified':check.status!=='passed'?check.status:allReplied?'passed':'unverified');
-  return {host:request.host,status,...run,check,sourceChecks:checked.sources,notes,reason:failure??run.evidenceMissing??(checked.sources.find(source=>source.status===status)?.reason)??(!allReplied?'not every expected window was answered':null),conversation:{status:'unverified',rubric:'references/qa-skills.md#рубрика-разговора'}};
+  return {host:request.host,status,...run,check,sourceChecks:checked.sources,notes,reason:failure??run.evidenceMissing??(checked.sources.find(source=>source.status===status)?.reason)??(!allReplied?'not every expected window was answered':null),conversation:{status:'unverified',rubric:'skills/qa/references/qa-skills.md#рубрика-разговора'}};
 }
 
 export async function runScenario(request){

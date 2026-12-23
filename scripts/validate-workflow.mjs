@@ -6228,8 +6228,8 @@ const STRING_PINS = [
   ["references/qa-recipes.md", "screenCheck"],
 ];
 const REQUIRED_HEADINGS = [
-  ["references/qa-skills.md", "Драйверы"],
-  ["references/qa-skills.md", "Рубрика разговора"],
+  ["skills/qa/references/qa-skills.md", "Драйверы"],
+  ["skills/qa/references/qa-skills.md", "Рубрика разговора"],
   ["skills/orchestrator/references/delivery.md", "Независимый QA до слияния"],
   ["skills/orchestrator/references/delivery.md", "Хостовые входы QA"],
   ["skills/orchestrator/references/delivery.md", "Итоговый проход проекта и доводка"],

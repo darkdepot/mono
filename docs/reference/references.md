@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежат <!-- count:references -->32<!-- /count --> файла с правилами для скиллов и требованиями к документам.
+summary: В папке references/ лежит <!-- count:references -->31<!-- /count --> файл с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -71,9 +71,10 @@ sources:
 
 ## Тестирование
 
+Справка по проверке скиллов лежит внутри `skills/qa/references/`.
+
 | Файл | Назначение |
 | --- | --- |
 | [`qa-recipes.md`](../../references/qa-recipes.md) | Как подготовить копию продукта и собрать записи |
 | [`qa-claude-launch.md`](../../references/qa-claude-launch.md) | Запуск тестировщика на Claude |
 | [`qa-gpt-launch.md`](../../references/qa-gpt-launch.md) | Запуск тестировщика на GPT |
-| [`qa-skills.md`](../../references/qa-skills.md) | Проверка скиллов по сценариям |
