@@ -5709,7 +5709,7 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
   assert.equal(buildGitFetchEnv('file:///tmp/local-repo', { GH_TOKEN: rtToken }).GIT_CONFIG_COUNT, undefined);
 });
 
-test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks with backup, neutralizes released compaction script, preserves foreign hooks/settings, handles excluded symlinks and missing files, and is idempotent on repeat', async t => {
+test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks from Claude profiles with backup, neutralizes released compaction scripts without touching product settings.json, preserves foreign hooks/settings, handles excluded symlinks and missing files, and is idempotent on repeat', async t => {
   const f = workbenchFixture(t);
   addRelease(f, '1.3.0');
   const [claudeProfile, depotProfile] = f.profiles;
@@ -5742,8 +5742,13 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
   const foreignPreHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo keep-foreign-pre', timeout: 5 }] };
   const foreignLookalikeHook = { matcher: '.*', hooks: [{ type: 'command', command: "echo '# mono-workbench-u3:work'" }] };
   const foreignStopHook = { hooks: [{ type: 'command', command: 'echo keep-foreign-stop', timeout: 5 }] };
+  const foreignPreCompact = { matcher: 'auto', hooks: [{ type: 'command', command: 'bash /usr/local/bin/custom-compact.sh' }] };
+  const monoPreCompact = {
+    matcher: 'auto',
+    hooks: [{ type: 'command', command: `bash ${f.root}/hooks/defer-auto-compaction.sh ${f.root}`, timeout: 10 }],
+  };
 
-  // Seed ~/.claude/settings.json with foreign Stop + foreign PreToolUse + lookalike + genuine Mono U3.
+  // Seed ~/.claude/settings.json with foreign Stop + foreign PreToolUse + lookalike + genuine Mono U3 + Mono/foreign PreCompact.
   const claudeSettingsFile = path.join(claudeProfile, 'settings.json');
   atomicJson(claudeSettingsFile, {
     ...read(claudeSettingsFile),
@@ -5755,6 +5760,7 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
         foreignLookalikeHook,
         { matcher: '.*', hooks: [{ type: 'command', command: claudeU3Command, timeout: 15, onFailure: 'block' }] },
       ],
+      PreCompact: [monoPreCompact, foreignPreCompact],
     },
   });
 
@@ -5785,23 +5791,24 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
   const foreignRawBefore = fs.readFileSync(foreignSettingsFile, 'utf8');
 
   // Seed product-local .claude/settings.json with exact Mono PreCompact + foreign PreCompact.
+  // Installer MUST NOT modify files inside product repositories; neutralization happens in orchestrator hooks/.
   const productSettingsFile = path.join(f.product, '.claude/settings.json');
-  const foreignPreCompact = { matcher: 'auto', hooks: [{ type: 'command', command: 'bash /usr/local/bin/custom-compact.sh' }] };
   atomicJson(productSettingsFile, {
     env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '75' },
     hooks: {
-      PreCompact: [
-        {
-          matcher: 'auto',
-          hooks: [{ type: 'command', command: `bash ${f.root}/hooks/defer-auto-compaction.sh ${f.root}`, timeout: 10 }],
-        },
-        foreignPreCompact,
-      ],
+      PreCompact: [monoPreCompact, foreignPreCompact],
     },
   });
+  const productRawBefore = fs.readFileSync(productSettingsFile);
 
-  // Seed an UNREGISTERED product's released defer-auto-compaction.sh (exact SHA-256) and a customized copy in another root.
+  // Seed released defer-auto-compaction.sh (exact SHA-256) in both active and unregistered orchestrator roots,
+  // plus a customized copy in another orchestrator root that must never be overwritten.
   const releasedCompactionScript = RELEASED_COMPACTION_HOOK_SOURCE;
+  const rootHookFile = path.join(f.root, 'hooks/defer-auto-compaction.sh');
+  fs.mkdirSync(path.dirname(rootHookFile), { recursive: true });
+  fs.writeFileSync(rootHookFile, releasedCompactionScript);
+  fs.chmodSync(rootHookFile, 0o755);
+
   const unregRoot = path.join(f.home, '.mono-agent-workflow/orchestrator/unregistered-prod');
   const unregHookFile = path.join(unregRoot, 'hooks/defer-auto-compaction.sh');
   fs.mkdirSync(path.dirname(unregHookFile), { recursive: true });
@@ -5825,9 +5832,10 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
   assert.equal(drySymlinkCheck.cleaned.some(r => fs.realpathSync(r.file) === fs.realpathSync(claudeSettingsFile)), true,
     'excluded symlink pointing to active profile must NOT exclude active profile');
   assert.equal(fs.readFileSync(retiredSettingsFile, 'utf8'), retiredRawBefore, 'excluded retired real profile stays untouched');
+  assert.equal(fs.readFileSync(productSettingsFile).equals(productRawBefore), true, 'product settings.json stays untouched');
   fs.unlinkSync(excludedSymlinkToActive);
 
-  // Re-seed claudeSettingsFile for end-to-end installPack verification with removePlaces=[excludedSymlinkToActive, retiredRealProfile].
+  // Re-seed claudeSettingsFile, depotSettingsFile, and orchestrator hooks for end-to-end installPack verification.
   fs.rmSync(path.join(claudeProfile, 'settings.json.pre-u3-cleanup.bak'), { force: true });
   atomicJson(claudeSettingsFile, {
     ...read(claudeSettingsFile),
@@ -5838,9 +5846,9 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
         foreignLookalikeHook,
         { matcher: '.*', hooks: [{ type: 'command', command: claudeU3Command, timeout: 15, onFailure: 'block' }] },
       ],
+      PreCompact: [monoPreCompact, foreignPreCompact],
     },
   });
-  // Re-seed unregHookFile & depot & product settings since drySymlinkCheck cleaned depot and unregHookFile too.
   fs.rmSync(path.join(depotProfile, 'settings.json.pre-u3-cleanup.bak'), { force: true });
   atomicJson(depotSettingsFile, {
     ...read(depotSettingsFile),
@@ -5852,10 +5860,12 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
       ],
     },
   });
+  fs.writeFileSync(rootHookFile, releasedCompactionScript);
+  fs.chmodSync(rootHookFile, 0o755);
   fs.writeFileSync(unregHookFile, releasedCompactionScript);
   fs.chmodSync(unregHookFile, 0o755);
 
-  // First install: cleans active profiles + product PreCompact + neutralizes exact released script.
+  // First install: cleans active Claude profiles and neutralizes exact released scripts, without touching product repo settings.json.
   const first = await f.run({
     tag: 'v1.2.0',
     codexOutsideWorkbench: true,
@@ -5864,13 +5874,14 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
   });
   assert.equal(first.code, 0, JSON.stringify(first));
   assert.equal(first.outcome, 'installed');
-  assert.equal(first.removedLegacyU3Hooks?.length, 3, JSON.stringify(first.removedLegacyU3Hooks));
-  assert.equal(first.neutralizedCompactionHooks?.length, 1, JSON.stringify(first.neutralizedCompactionHooks));
+  assert.equal(first.removedLegacyU3Hooks?.length, 2, JSON.stringify(first.removedLegacyU3Hooks));
+  assert.equal(first.neutralizedCompactionHooks?.length, 2, JSON.stringify(first.neutralizedCompactionHooks));
 
   const claudeAfter = read(claudeSettingsFile);
   assert.equal(claudeAfter.language, 'russian');
   assert.deepEqual(claudeAfter.hooks.Stop, [foreignStopHook]);
   assert.deepEqual(claudeAfter.hooks.PreToolUse, [foreignPreHook, foreignLookalikeHook]);
+  assert.deepEqual(claudeAfter.hooks.PreCompact, [foreignPreCompact]);
   assert.equal(fs.existsSync(path.join(claudeProfile, 'settings.json.pre-u3-cleanup.bak')), true);
 
   const depotAfter = read(depotSettingsFile);
@@ -5879,16 +5890,20 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
   assert.deepEqual(depotAfter.hooks.PreToolUse, [{ matcher: '.*', hooks: [{ type: 'command', command: 'echo keep-mixed-wildcard' }] }]);
   assert.equal(fs.existsSync(path.join(depotProfile, 'settings.json.pre-u3-cleanup.bak')), true);
 
-  // Product-local PreCompact Mono entry removed, foreign PreCompact and env kept.
-  const productAfter = read(productSettingsFile);
-  assert.deepEqual(productAfter.env, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '75' });
-  assert.deepEqual(productAfter.hooks.PreCompact, [foreignPreCompact]);
-  assert.equal(fs.existsSync(path.join(f.product, '.claude/settings.json.pre-u3-cleanup.bak')), true);
+  // Product-local .claude/settings.json is byte-for-byte unchanged and gets no backup file.
+  assert.equal(fs.readFileSync(productSettingsFile).equals(productRawBefore), true,
+    'installer must not modify product repo .claude/settings.json');
+  assert.equal(fs.existsSync(path.join(f.product, '.claude/settings.json.pre-u3-cleanup.bak')), false);
 
-  // Unregistered product's released compaction script is now harmless no-op; custom script untouched.
-  const unregRun = spawnSync('bash', [unregHookFile, unregRoot], { input: '{"trigger":"auto"}\n', encoding: 'utf8', timeout: 5000 });
-  assert.equal(unregRun.status, 0, unregRun.stderr);
-  assert.deepEqual(JSON.parse(unregRun.stdout.trim()), {});
+  // Neutralized compaction hooks exit 0 and output nothing that defers compaction; custom script untouched.
+  for (const [hookFile, orchRoot] of [[rootHookFile, f.root], [unregHookFile, unregRoot]]) {
+    const run = spawnSync('bash', [hookFile, orchRoot], { input: '{"trigger":"auto"}\n', encoding: 'utf8', timeout: 5000 });
+    assert.equal(run.status, 0, run.stderr);
+    const parsed = JSON.parse(run.stdout.trim());
+    assert.deepEqual(parsed, {});
+    assert.equal(parsed.decision, undefined);
+    assert.equal(run.stdout.includes('block'), false);
+  }
   assert.equal(fs.readFileSync(customHookFile, 'utf8'), customHookBody);
 
   // Retired profile, foreign-only profile, and missing settings.json stayed untouched with no errors.
@@ -5900,6 +5915,7 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
   // Second install (repeat run): nothing changes and no new backups are created.
   const claudeBackupsBefore = fs.readdirSync(claudeProfile).filter(n => n.includes('pre-u3-cleanup')).sort();
   const depotBackupsBefore = fs.readdirSync(depotProfile).filter(n => n.includes('pre-u3-cleanup')).sort();
+  const rootMtimeBefore = fs.statSync(rootHookFile).mtimeMs;
   const unregMtimeBefore = fs.statSync(unregHookFile).mtimeMs;
   const second = await f.run({
     tag: 'v1.3.0',
@@ -5913,5 +5929,7 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks w
   assert.equal(second.neutralizedCompactionHooks, undefined);
   assert.deepEqual(fs.readdirSync(claudeProfile).filter(n => n.includes('pre-u3-cleanup')).sort(), claudeBackupsBefore);
   assert.deepEqual(fs.readdirSync(depotProfile).filter(n => n.includes('pre-u3-cleanup')).sort(), depotBackupsBefore);
+  assert.equal(fs.readFileSync(productSettingsFile).equals(productRawBefore), true);
+  assert.equal(fs.statSync(rootHookFile).mtimeMs, rootMtimeBefore);
   assert.equal(fs.statSync(unregHookFile).mtimeMs, unregMtimeBefore);
 });

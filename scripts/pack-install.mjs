@@ -3789,12 +3789,13 @@ const profileEntryLocation = dir => {
 };
 
 // Removes legacy Mono-generated `# mono-workbench-u3:` PreToolUse and `PreCompact` entries
-// from Claude profile and known product settings.json files (with byte-exact backup and
-// concurrent-write retry), and neutralizes exact released copies of `defer-auto-compaction.sh`.
+// from Claude profile settings.json files (`~/.claude*`, with byte-exact backup and
+// concurrent-write retry), and neutralizes exact released copies of `defer-auto-compaction.sh`
+// under orchestrator roots (`~/.mono-agent-workflow/orchestrator/*/hooks/`) without modifying
+// product repositories.
 export function cleanupLegacyClaudeU3Hooks({
   home = os.homedir(),
   profileDirs = [],
-  productRoots = [],
   orchestratorRoots = [],
   productsRoot = null,
   excludePlaces = [],
@@ -3827,10 +3828,6 @@ export function cleanupLegacyClaudeU3Hooks({
         addProfileDir(path.join(home, entry.name));
       }
     } catch { /* missing or unreadable home is never fatal */ }
-  }
-  for (const productRoot of productRoots) {
-    if (!productRoot || typeof productRoot !== 'string') continue;
-    addSettingsFile(path.join(path.resolve(productRoot), '.claude/settings.json'));
   }
 
   const cleaned = [];
@@ -3892,25 +3889,9 @@ export async function installPack(input, overrides = {}) {
       ...(input?.profiles ?? []),
       ...(input?.env?.CLAUDE_CONFIG_DIR ? [input.env.CLAUDE_CONFIG_DIR] : []),
     ];
-    const productRoots = [];
-    if (input?.config) productRoots.push(path.dirname(path.dirname(path.resolve(input.config))));
-    if (outcomeResult.workbench?.productRoot) productRoots.push(outcomeResult.workbench.productRoot);
-    const registryRoot = input?.root ? path.resolve(input.root) : workbenchStateRoot(home);
-    const productsFile = path.join(registryRoot, 'workbench/products.json');
-    try {
-      if (fs.lstatSync(productsFile, { throwIfNoEntry: false })?.isFile()) {
-        const rows = JSON.parse(fs.readFileSync(productsFile, 'utf8'));
-        if (Array.isArray(rows)) {
-          for (const row of rows) {
-            if (typeof row?.productRoot === 'string' && row.productRoot) productRoots.push(row.productRoot);
-          }
-        }
-      }
-    } catch { /* missing or unreadable products.json is never fatal */ }
     const u3Cleanup = cleanupLegacyClaudeU3Hooks({
       home,
       profileDirs: claudeDirs,
-      productRoots,
       orchestratorRoots: input?.root ? [input.root] : [],
       productsRoot: input?.productsRoot ?? null,
       excludePlaces: [...(outcomeResult.removedPlaces ?? []), ...(input?.removePlaces ?? [])],
