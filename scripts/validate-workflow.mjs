@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
-import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { promisify } from "node:util";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -22,7 +21,7 @@ import {
   GENERATED_MARKER, GENERATED_ATTR, TEST_DIRS, TEST_PATTERNS, TSHIRT_THRESHOLDS,
 } from './change-size.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Fixture watchers and roles never read the real Claude login or start the real CLI.
 process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
 // Only this process records section timings; nested validator runs must not overwrite them.
@@ -42,7 +41,7 @@ const validationStateRoot = fs.mkdtempSync(
 process.on("exit", () => {
   fs.rmSync(validationStateRoot, { recursive: true, force: true });
 });
-const failures = [];
+let failures = [];
 const EXPECTED_SKILLS = [
   "check",
   "code-review",
@@ -534,7 +533,7 @@ function stageHookCases(base, observed = null) {
   return { cases, digest, results };
 }
 
-function validateStageDelegation() {
+function validateStageDelegation(observedOverride = null) {
   const launchReference = "second-voice.md";
   requireMachineToken(launchReference);
   for (const file of STAGE_VOICE_FILES) {
@@ -552,8 +551,8 @@ function validateStageDelegation() {
   ]) if (!stageTemplateFaults(altered).length) fail(`stage template ${label} fixture passed`);
   // Only AE6's inner document checks receive an observation of this exact
   // hook. Always re-evaluate the assertions, even on an unchanged copy.
-  const observed = process.argv.includes("--document-skeleton-only") && process.argv.includes("--ae6-hook-observations")
-    ? JSON.parse(fs.readFileSync(0, "utf8")) : null;
+  const observed = observedOverride ?? (process.argv.includes("--document-skeleton-only") && process.argv.includes("--ae6-hook-observations")
+    ? JSON.parse(fs.readFileSync(0, "utf8")) : null);
   const { cases, results } = stageHookCases(root, observed);
   for (const [index, [label, , , status]] of cases.entries()) {
     const result = results[index];
@@ -5731,77 +5730,22 @@ function checkModelPolicy(base) {
   return errors;
 }
 
-// Split only the long file. Companion commands run whole and have their own
-// state roots. Wait for every child before scratch cleanup, even on failure.
-async function runFixtureShards(cwd, file, count, flags, companions, subset = null) {
-  const run = promisify(execFile);
-  const start = async (args, shard) => {
-    const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
-    const reports = path.join(dir, "reports");
-    const env = { ...process.env, MONO_WORKFLOW_STATE_ROOT: dir };
-    if (shard) Object.assign(env, { MONO_TEST_SHARD: shard, MONO_TEST_SHARD_REPORT: reports });
-    await run(process.execPath, ["--test", ...args], { cwd, env });
-    if (!shard) return;
-    const files = fs.readdirSync(reports);
-    if (files.length !== 1) throw new Error(`${file} ${shard}: expected one shard report`);
-    const report = JSON.parse(fs.readFileSync(path.join(reports, files[0]), "utf8"));
-    if (report.file !== file || report.shard !== shard || !Number.isInteger(report.total) || report.total <= 0)
-      throw new Error(`${file} ${shard}: invalid shard report`);
-    return report;
-  };
-  const indices = subset ?? Array.from({ length: count }, (_, index) => index + 1);
-  const parts = indices.map((shardIndex) => start([...flags, file], `${shardIndex}/${count}`));
-  const results = await Promise.allSettled([...parts, ...companions.map(args => start(args))]);
-  for (const result of results) if (result.status === "rejected") throw result.reason;
-  const reports = results.slice(0, indices.length).map(result => result.value);
-  const total = reports[0].total;
-  if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - (indices[index] - 1)) / count)) ||
-      (!subset && reports.reduce((sum, report) => sum + report.kept, 0) !== total))
-    throw new Error(`${file}: inconsistent fixture counts`);
-  console.log(`PASS ${file}: ${total} registrations across ${subset ? `shards ${subset.join(",")}/${count}` : `${count} shards`}`);
-}
-
-// The model consumers run on a clean copy of the pack, independently of the
-// policy mutations. Keep the direct --model-policy-fixtures path whole.
-async function validateModelConsumers(scratch, mode) {
-  const launch = ["--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"];
-  if (!mode) {
-    runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
-    runNode(["--test", ...launch], { cwd: scratch });
-  } else if (mode === "gate-1") {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [1, 2]);
-  } else if (mode === "gate-2") {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [3, 4]);
-  } else if (mode === "gate") {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], []);
-  } else if (mode === "rest") {
-    const run = promisify(execFile);
-    const start = async (args) => {
-      const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
-      await run(process.execPath, ["--test", ...args], { cwd: scratch, env: { ...process.env, MONO_WORKFLOW_STATE_ROOT: dir } });
-    };
-    const results = await Promise.allSettled([start(["scripts/project-config.test.mjs"]), start(launch)]);
-    for (const result of results) if (result.status === "rejected") throw result.reason;
-  } else {
-    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [["scripts/project-config.test.mjs"], launch]);
-  }
-  console.log("PASS model role consumers: config, gate and immutable BASE launch pins");
-}
-
-async function validateModelPolicyFixtures(mode = "all") {
+async function validateModelPolicyFixtures() {
   const scratch = fs.mkdtempSync(path.join(fixtureScratchParent(), "mono-model-policy-"));
   try {
     for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });
     }
-    const script = path.join(scratch, "scripts/validate-workflow.mjs");
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
     fs.copyFileSync(path.join(root, '.agents/mono-workflow.config.json'), path.join(scratch, '.agents/mono-workflow.config.json'));
-    if (["consumers", "consumers-gate", "consumers-gate-1", "consumers-gate-2", "consumers-rest"].includes(mode)) {
-      await validateModelConsumers(scratch, mode === "consumers" ? "split" : mode.slice("consumers-".length));
-      return;
-    }
-    const check = () => runNode([script, "--model-policy-only"], { cwd: scratch });
+    const check = () => {
+      const errors = checkModelPolicy(scratch);
+      if (errors.length) {
+        const error = new Error(errors.join("\n"));
+        error.stderr = errors.join("\n");
+        throw error;
+      }
+    };
     const file = (name) => path.join(scratch, name);
     const originalPolicy = fs.readFileSync(file(MODEL_POLICY_PATH), "utf8");
     const originals = new Map();
@@ -5981,7 +5925,7 @@ async function validateModelPolicyFixtures(mode = "all") {
     change("README.md", (text) => text + `\n${[...MODEL_ENUM_ALLOWLIST].join(" ")}\n`);
     check(); restore(); check();
     console.log("PASS model-policy enum allowlist");
-    if (mode === "all") await validateModelConsumers(scratch, false);
+    // Model consumer tests (gate.test.mjs, project-config.test.mjs, delivery-runtime.test.mjs) run in verify.mjs delivery-runtime.
     // Worker launch policy is exercised by the installed spawn/resume fixture in delivery-runtime.test.mjs; no shell-template prose pin.
     negative("AE4 route table outside the policy cell", () => change("references/readiness-gates.md",
       (text) => `${text}\n| \`tiny\` | [role:code-review](model-policy.md#roles) | \`high\` | Copied route. |\n`), "route rows outside the policy");
@@ -7363,15 +7307,6 @@ function validateLandingSurface() {
   if (documentSection(read("AGENTS.md"), "Change Discipline") === null) fail("AGENTS: missing Change Discipline section");
   assertIncludes("AGENTS.md", "changelog.d/<ISSUE-KEY>.md");
 }
-async function validateLandingBehavior() {
-  const flags = ["--test-name-pattern=landing"];
-  try {
-    await runFixtureShards(root, "scripts/landing-drain.test.mjs", 2, flags, [
-      [...flags, "scripts/project-config.test.mjs", "scripts/landing.test.mjs", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs"],
-    ]);
-  }
-  catch (error) { fail(`landing named scratch fixtures: ${error.message}`); }
-}
 function validateCheckModeDeclaration() {
   requireMachineToken("Режимы:");
   const lines = documentSection(read("skills/check/SKILL.md"), "Mono Check") || [];
@@ -7538,7 +7473,99 @@ function validateDocumentBoundaries() {
   }
 }
 
-function validateAe6Fixtures(mode = "all") {
+// Named workflow steps are machine identifiers; ordinal changes are editorial.
+function namedWorkflowStep(text, id) {
+  const lines = text.split("\n");
+  let start = -1, end = lines.length, count = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const match = /^\d+\.\s+`([^`]+)`(?:\s|:|$)/.exec(lines[index]);
+    if (match?.[1] === id) { count++; start = index; }
+    else if (start >= 0 && /^\d+\.\s/.test(lines[index]) && end === lines.length) end = index;
+  }
+  return count === 1 ? lines.slice(start, end).join("\n") : null;
+}
+function validateCostCommandStructure() {
+  const status = read("skills/orchestrate/SKILL.md");
+  for (const [label, text, field] of [["orchestrator status", status, "Цена волны:"]]) {
+    if (text === null) { fail(`${label}: missing or duplicate named step`); continue; }
+    for (const token of ["scripts/wave-cost.mjs", field, "unavailable: <reason>"]) {
+      requireMachineToken(token);
+      if (!text.includes(token)) fail(`${label}: missing command operand ${token}`);
+    }
+  }
+  if (exists("skills/mono-issue-intake")) fail("Retired skills/mono-issue-intake directory must be absent");
+}
+function validateMachineShapes() {
+  function example(file, predicate) {
+    const records = [];
+    for (const block of fencedBlocks(read(file))) {
+      if (!block.trim().startsWith("{")) continue;
+      try { records.push(JSON.parse(block.replaceAll("<repeat the dispatch pin, integer>", "1"))); }
+      catch { continue; }
+    }
+    const matches = records.filter(predicate);
+    if (matches.length !== 1) { fail(`${file}: missing or duplicate machine example`); return null; }
+    return matches[0];
+  }
+  function fields(record, required, label) {
+    required.forEach(requireMachineToken);
+    if (!record || required.some((field) => !Object.hasOwn(record, field))) fail(`${label}: missing mandatory machine field`);
+  }
+  const report = example("references/worker-contract.md", (value) => value.issue === "<ISSUE-KEY>" && Object.hasOwn(value, "stage"));
+  fields(report, ["issue", "stage", "head", "phase_result", "status", "packVersion", "sourceCommit", "surfaceRevision", "branch", "changed_files", "tests", "verification_items", "question", "recommendation", "linear_mutations_pending", "certificate", "notes", "next"], "worker report");
+  if (report) {
+    fields(report.tests, ["run", "result"], "report tests");
+    fields(report.verification_items?.[0], ["item", "status", "evidence"], "verification item");
+    const status = report.verification_items?.[0]?.status;
+    requireMachineToken("pass | deferred | not-run");
+    if (status !== "pass | deferred | not-run") fail("verification item: closed status dictionary changed");
+  }
+}
+
+function runDocumentSkeletonChecks(targetRoot = root, { observed = null, quiet = false } = {}) {
+  const prevRoot = root;
+  const prevFailures = failures;
+  const prevLog = console.log;
+  const prevWarn = console.warn;
+  const localFailures = [];
+  root = targetRoot;
+  failures = localFailures;
+  if (quiet) {
+    console.log = () => {};
+    console.warn = () => {};
+  }
+  try {
+    validateReadme();
+    failures.push(...checkModelPolicy(root));
+    failures.push(...checkPlugin(root));
+    validatePluginAgents();
+    validateStageDelegation(observed);
+    validateStageDialogueRules();
+    validateLandingSurface();
+    validateDocumentSkeleton();
+    validateCheckModeDeclaration();
+    validateDocumentBoundaries();
+    validateCostCommandStructure();
+    validateMachineShapes();
+    validateChangeSizeSync();
+    validateSkills();
+    validateReadFirstTierContract();
+    validateProjectUpdateSurface();
+    validateArtifactContractParity();
+    validateRepairAndRoutingContract();
+    validateRegistryGateContract();
+    validateCostTemplateFields();
+    validateStatusTemplateFields();
+  } finally {
+    root = prevRoot;
+    failures = prevFailures;
+    console.log = prevLog;
+    console.warn = prevWarn;
+  }
+  return localFailures;
+}
+
+function validateAe6Fixtures(mode = "all", sourceRoot = root) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-document-schema-"));
   const originals = new Map();
   const file = (name) => path.join(scratch, name);
@@ -7557,9 +7584,21 @@ function validateAe6Fixtures(mode = "all") {
   const check = () => {
     hookObservations ??= stageHookCases(scratch);
     const { digest, results } = hookObservations;
-    return runNode([file("scripts/validate-workflow.mjs"), "--document-skeleton-only", "--ae6-hook-observations"], {
-      cwd: scratch, input: JSON.stringify({ digest, results }), stdio: ["pipe", "pipe", "pipe"],
-    });
+    // Mutations to JS modules loaded by this validator must run in a child Node process
+    // so Node evaluates the mutated module code; pure document/hook mutations run in-process.
+    if (originals.has("scripts/validate-workflow.mjs") || originals.has("scripts/russian-stages.mjs")) {
+      return runNode([file("scripts/validate-workflow.mjs"), "--document-skeleton-only", "--ae6-hook-observations"], {
+        cwd: scratch, input: JSON.stringify({ digest, results }), stdio: ["pipe", "pipe", "pipe"],
+      });
+    }
+    const found = runDocumentSkeletonChecks(scratch, { observed: { digest, results }, quiet: true });
+    if (found.length) {
+      const error = new Error(found.join("\n"));
+      error.stdout = "";
+      error.stderr = found.join("\n");
+      throw error;
+    }
+    return "";
   };
   function negative(label, mutate, expected) {
     const before = failures.length;
@@ -7569,7 +7608,7 @@ function validateAe6Fixtures(mode = "all") {
   }
   try {
     for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples", "VERSION", ".claude-plugin", ".codex-plugin"]) {
-      fs.cpSync(path.join(root, name), file(name), { recursive: true });
+      fs.cpSync(path.join(sourceRoot, name), file(name), { recursive: true });
     }
     check();
     // Select prose by its section and paragraph shape, never its wording.
@@ -7589,10 +7628,10 @@ function validateAe6Fixtures(mode = "all") {
     change("references/worker-contract.md", text => text.replace(/("question"\s*:\s*)(null|"(?:[^"\\]|\\.)*")/u,
       (_, field, value) => field + JSON.stringify("Reworded " + JSON.parse(value))));
     check();
-    // Re-run the entire AE6 suite against already reworded documents. The
-    // child still exercises every fixture; only recursive rehearsal stops.
+    // Re-run the entire AE6 suite against already reworded documents.
+    // Every positive and negative fixture still runs; only recursive rehearsal stops.
     if (mode !== "source" && !process.argv.includes("--ae6-reworded-tree")) {
-      runNode([file("scripts/validate-workflow.mjs"), "--ae6-fixtures", "--ae6-reworded-tree"], { cwd: scratch });
+      validateAe6Fixtures("source", scratch);
       console.log("PASS AE6 reworded tree: complete AE6 suite green");
     }
     restore(); check();
@@ -7658,7 +7697,7 @@ function validateAe6Fixtures(mode = "all") {
       });
     }, "Expansion destination: dictionary mismatch");
     negative("arbitrary sentence pin", () => change("scripts/validate-workflow.mjs", (text) => text.replace(
-      "\n  validateDocumentSkeleton();", '\n  assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n  validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
+      "\n    validateDocumentSkeleton();", '\n    assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n    validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
     negative("contract edited without fingerprint refresh", () => change("references/contracts/issue.md", (text) => text + "\nFixture edit.\n"), "fingerprint");
     negative("field donated by nested section", () => change("references/issue-only-lane.md", (text) => text.replace(
       "Expansion destination: separate-follow-up-project", "#### Nested fixture\n\nExpansion destination: separate-follow-up-project")), "Expansion destination: missing or duplicate field");
@@ -7677,57 +7716,8 @@ function validateAe6Fixtures(mode = "all") {
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
 
-// Named workflow steps are machine identifiers; ordinal changes are editorial.
-function namedWorkflowStep(text, id) {
-  const lines = text.split("\n");
-  let start = -1, end = lines.length, count = 0;
-  for (let index = 0; index < lines.length; index++) {
-    const match = /^\d+\.\s+`([^`]+)`(?:\s|:|$)/.exec(lines[index]);
-    if (match?.[1] === id) { count++; start = index; }
-    else if (start >= 0 && /^\d+\.\s/.test(lines[index]) && end === lines.length) end = index;
-  }
-  return count === 1 ? lines.slice(start, end).join("\n") : null;
-}
-function validateCostCommandStructure() {
-  const status = read("skills/orchestrate/SKILL.md");
-  for (const [label, text, field] of [["orchestrator status", status, "Цена волны:"]]) {
-    if (text === null) { fail(`${label}: missing or duplicate named step`); continue; }
-    for (const token of ["scripts/wave-cost.mjs", field, "unavailable: <reason>"]) {
-      requireMachineToken(token);
-      if (!text.includes(token)) fail(`${label}: missing command operand ${token}`);
-    }
-  }
-  if (exists("skills/mono-issue-intake")) fail("Retired skills/mono-issue-intake directory must be absent");
-}
-function validateMachineShapes() {
-  function example(file, predicate) {
-    const records = [];
-    for (const block of fencedBlocks(read(file))) {
-      if (!block.trim().startsWith("{")) continue;
-      try { records.push(JSON.parse(block.replaceAll("<repeat the dispatch pin, integer>", "1"))); }
-      catch { continue; }
-    }
-    const matches = records.filter(predicate);
-    if (matches.length !== 1) { fail(`${file}: missing or duplicate machine example`); return null; }
-    return matches[0];
-  }
-  function fields(record, required, label) {
-    required.forEach(requireMachineToken);
-    if (!record || required.some((field) => !Object.hasOwn(record, field))) fail(`${label}: missing mandatory machine field`);
-  }
-  const report = example("references/worker-contract.md", (value) => value.issue === "<ISSUE-KEY>" && Object.hasOwn(value, "stage"));
-  fields(report, ["issue", "stage", "head", "phase_result", "status", "packVersion", "sourceCommit", "surfaceRevision", "branch", "changed_files", "tests", "verification_items", "question", "recommendation", "linear_mutations_pending", "certificate", "notes", "next"], "worker report");
-  if (report) {
-    fields(report.tests, ["run", "result"], "report tests");
-    fields(report.verification_items?.[0], ["item", "status", "evidence"], "verification item");
-    const status = report.verification_items?.[0]?.status;
-    requireMachineToken("pass | deferred | not-run");
-    if (status !== "pass | deferred | not-run") fail("verification item: closed status dictionary changed");
-  }
-}
-
-validateReadme();
 if (process.argv.includes("--handbook-only")) {
+  validateReadme();
   if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
   console.log("Handbook sections and 34 rule links passed.");
   process.exit(0);
@@ -7749,47 +7739,19 @@ if (process.argv.includes("--retired-adapters-only")) {
 // Partial modes run their own subset in the original order and always exit.
 const PARTIAL_MODES = ["--ae6-fixtures", "--document-skeleton-only", "--model-policy-only", "--model-policy-fixtures"];
 if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
-  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && !process.argv.includes("--model-policy-fixtures")) { validateReadBudget(); validateReadBudgetFixtures(); }
-  failures.push(...checkModelPolicy(root));
-  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && failures.length === 0) await validateModelPolicyFixtures();
   if (process.argv.includes("--model-policy-only") || process.argv.includes("--model-policy-fixtures")) {
+    failures.push(...checkModelPolicy(root));
+    if (process.argv.includes("--model-policy-fixtures") && failures.length === 0) await validateModelPolicyFixtures();
     if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
     console.log("Model policy validation passed.");
     process.exit(0);
   }
 
-  failures.push(...checkPlugin(root));
-  validatePluginAgents();
-  validateStageDelegation();
-  validateStageDialogueRules();
-  validateLandingSurface();
-  validateDocumentSkeleton();
-  validateCheckModeDeclaration();
-  validateDocumentBoundaries();
-  validateCostCommandStructure();
-  validateMachineShapes();
-  validateChangeSizeSync();
-  if (process.argv.includes("--document-skeleton-only") || process.argv.includes("--ae6-fixtures")) {
-    validateSkills();
-    validateReadFirstTierContract();
-    validateProjectUpdateSurface();
-
-
-
-
-
-
-
-    validateArtifactContractParity();
-    validateRepairAndRoutingContract();
-    validateRegistryGateContract();
-    validateCostTemplateFields();
-    validateStatusTemplateFields();
-    if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
-    if (process.argv.includes("--ae6-fixtures")) validateAe6Fixtures();
-    if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
-    console.log("Document skeleton validation passed."); process.exit(0);
-  }
+  failures.push(...runDocumentSkeletonChecks(root));
+  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+  if (process.argv.includes("--ae6-fixtures")) validateAe6Fixtures();
+  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+  console.log("Document skeleton validation passed."); process.exit(0);
 }
 
 function validateChangeSizeSync() {
@@ -7813,65 +7775,55 @@ function validateChangeSizeSync() {
   }
 }
 
-function validateRecordReadbackFixtures() {
-  try {
-    runNode(["--test", "--test-name-pattern=MONO-357", "scripts/skills-records.test.mjs"]);
-    console.log("PASS records fixtures: relative link wrappers, content then patch, invalid patch anchors");
-  } catch (error) {
-    fail(`Records read-back fixtures failed: ${error.message}\n${error.stdout || ""}\n${error.stderr || ""}`);
-  }
-}
-
 // The full validation is a list of independent sections. Under MONO_TEST_SHARD
 // (scripts/verify.mjs splits this check) a process runs its weighted share and
 // records it, so the run can prove every section ran exactly once. Weights are
 // seconds on a GitHub runner; MONO_SECTION_TIMINGS=<file> records actual ones.
+// Duplicate test suites (gate, project-config, delivery-runtime, landing*,
+// skills-records) run in verify.mjs directly rather than being repeated here.
 const SECTIONS = [
+  ["handbook", 0.1, validateReadme],
   ["read-budget", 1, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
   // Fixtures assume a policy that already passes its own check.
-  ["model-policy", 24, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
-  ["model-consumers-gate-1", 20, () => validateModelPolicyFixtures("consumers-gate-1")],
-  ["model-consumers-gate-2", 20, () => validateModelPolicyFixtures("consumers-gate-2")],
-  ["model-consumers-rest", 16, () => validateModelPolicyFixtures("consumers-rest")],
-  ["plugin", 1, () => failures.push(...checkPlugin(root))],
-  ["plugin-agents", 1, validatePluginAgents],
-  ["stage-delegation", 1, validateStageDelegation],
-  ["stage-dialogue", 1, validateStageDialogueRules],
-  ["landing-surface", 1, validateLandingSurface],
-  ["document-skeleton", 1, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
-  ["check-mode", 1, validateCheckModeDeclaration],
-  ["document-boundaries", 1, validateDocumentBoundaries],
-  ["cost-command", 1, validateCostCommandStructure],
-  ["machine-shapes", 1, validateMachineShapes],
+  ["model-policy", 6, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures(); }],
+  ["plugin", 0.1, () => failures.push(...checkPlugin(root))],
+  ["plugin-agents", 0.1, validatePluginAgents],
+  ["stage-delegation", 0.3, validateStageDelegation],
+  ["stage-dialogue", 0.1, validateStageDialogueRules],
+  ["landing-surface", 0.1, validateLandingSurface],
+  ["document-skeleton", 0.1, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
+  ["check-mode", 0.1, validateCheckModeDeclaration],
+  ["document-boundaries", 0.1, validateDocumentBoundaries],
+  ["cost-command", 0.1, validateCostCommandStructure],
+  ["machine-shapes", 0.1, validateMachineShapes],
   // Partial modes above intentionally do not load the scenario corpus.
-  ["scenario-catalog", 1, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
-  ["record-readback", 1, validateRecordReadbackFixtures],
-  ["skills", 1, validateSkills],
-  ["read-first-tier", 1, validateReadFirstTierContract],
-  ["project-update", 1, validateProjectUpdateSurface],
-  ["retired-adapters", 1, validateRetiredAdapterReferenceAllowlist],
-  ["artifact-parity", 1, validateArtifactContractParity],
-  ["repair-routing", 1, validateRepairAndRoutingContract],
-  ["landing-behavior", 26, validateLandingBehavior],
-  ["project-config-behavior", 1, validateProjectConfigBehavior],
-  ["issue-only-lane", 12, validateIssueOnlyLaneBehavior],
+  ["scenario-catalog", 0.1, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
+  ["skills", 0.1, validateSkills],
+  ["read-first-tier", 0.1, validateReadFirstTierContract],
+  ["project-update", 0.1, validateProjectUpdateSurface],
+  ["retired-adapters", 0.1, validateRetiredAdapterReferenceAllowlist],
+  ["artifact-parity", 0.1, validateArtifactContractParity],
+  ["repair-routing", 0.1, validateRepairAndRoutingContract],
+  ["project-config-behavior", 2, validateProjectConfigBehavior],
+  ["issue-only-lane", 13, validateIssueOnlyLaneBehavior],
   ["issue-owner", 4, validateIssueOwnerFixtures],
-  ["issue-decision", 1, validateIssueDecisionSteps],
-  ["issue-recovery", 5, validateIssueRecoveryStates],
-  ["watcher-contamination", 1, validateWatcherContaminationBehavior],
-  ["watcher-inactive-gate", 3, validateWatcherInactiveGateSpawnBehavior],
-  ["watcher-v3", 9, validateWatcherV3Behavior],
-  ["watcher-gate-ack", 1, validateWatcherGateAckBehavior],
-  ["gate-ack-suppression", 1, validateGateAckSuppressionPredicate],
-  ["registry-gate", 1, validateRegistryGateContract],
-  ["cost-template", 1, validateCostTemplateFields],
-  ["wave-cost", 1, validateWaveCostBehavior],
-  ["ae6", 28, () => validateAe6Fixtures("source")],
-  ["ae6-reworded", 28, () => validateAe6Fixtures("reworded")],
-  ["status-template", 1, validateStatusTemplateFields],
+  ["issue-decision", 0.2, validateIssueDecisionSteps],
+  ["issue-recovery", 4, validateIssueRecoveryStates],
+  ["watcher-contamination", 0.2, validateWatcherContaminationBehavior],
+  ["watcher-inactive-gate", 4, validateWatcherInactiveGateSpawnBehavior],
+  ["watcher-v3", 10, validateWatcherV3Behavior],
+  ["watcher-gate-ack", 2, validateWatcherGateAckBehavior],
+  ["gate-ack-suppression", 0.1, validateGateAckSuppressionPredicate],
+  ["registry-gate", 0.1, validateRegistryGateContract],
+  ["cost-template", 0.1, validateCostTemplateFields],
+  ["wave-cost", 0.5, validateWaveCostBehavior],
+  ["status-template", 0.1, validateStatusTemplateFields],
+  ["ae6", 10, () => validateAe6Fixtures("source")],
+  ["ae6-reworded", 9, () => validateAe6Fixtures("reworded")],
 ];
-const DOC_ONLY_DIFF_PATH = /^(?:AGENTS\.md|HANDBOOK\.md|README\.md|UPGRADING\.md|CHANGELOG\.md|SECURITY\.md|docs\/.+|changelog\.d\/.+|plans\/.+|references\/.+|skills\/.+\.md|templates\/.+\.md|examples\/.+|agents\/.+\.md)$/;
+const DOC_ONLY_DIFF_PATH = /^(?:AGENTS\.md|HANDBOOK\.md|README\.md|UPGRADING\.md|CHANGELOG\.md|SECURITY\.md|docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|references\/.+\.md|skills\/.+\.md|templates\/.+\.md|examples\/.+\.md|agents\/.+\.md)$/;
 const FAST_SECTION_NAMES = new Set([
+  "handbook",
   "read-budget",
   "plugin",
   "plugin-agents",
@@ -8010,7 +7962,7 @@ if (!inShardOrCi && !wantsSerial) {
     for (const failure of failures) console.error(`- ${failure}`);
     process.exit(1);
   }
-  await runParallelLocalShards(4);
+  await runParallelLocalShards(3);
 }
 
 const sectionTimings = {};

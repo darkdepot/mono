@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { isMain, verificationEnvironment } from "./runtime.mjs";
+import { DOCS_ONLY_PATH, isDocsOnlyDiff, isMain, verificationEnvironment } from "./runtime.mjs";
+export { DOCS_ONLY_PATH, isDocsOnlyDiff };
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_LOCAL_JOBS = 12;
@@ -18,9 +19,10 @@ const GIB = 1024 ** 3;
 const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["pack-install", 14], ["delivery-runtime", 14], ["code-review", 14],
   ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
-  ["claude-worker", 14], ["skills", 14],
+  ["claude-worker", 14], ["skills", 14], ["fast-review-auto-merge", 14],
   ["workbench-deploy-readiness", 14], ["workbench-holders", 14],
   ["workbench-agent", 14], ["workbench-rollback", 14],
+  ["workbench-transition", 14], ["workbench-agent-prune", 14],
 ]);
 
 function macPerfCores() {
@@ -102,9 +104,9 @@ export function stepCommandArgs(step, { machine, timings, cores, jobs, fileConcu
 }
 
 function usage(exitCode = 2) {
-  console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>] [--pr-scope]");
-  console.error("       node scripts/verify.mjs --list [--machines <n>] [--pr-scope]");
-  console.error("       node scripts/verify.mjs --collect <dir> --machines <n> [--pr-scope]");
+  console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>] [--pr-scope | --scope <full|docs-only>]");
+  console.error("       node scripts/verify.mjs --list [--machines <n>] [--pr-scope | --scope <full|docs-only>]");
+  console.error("       node scripts/verify.mjs --collect <dir> --machines <n> [--pr-scope | --scope <full|docs-only>]");
   console.error("");
   console.error("Without options every check runs on this machine.");
   console.error("Options:");
@@ -112,7 +114,8 @@ function usage(exitCode = 2) {
   console.error("  --report <file>    Write local or machine results as JSON");
   console.error("  --rerun-failed <file>  Retry failed units from a local report on this clean HEAD");
   console.error("  --timings <dir>    Write per-test JUnit timings of node --test checks");
-  console.error("  --pr-scope         On a PR touching only docs/changelog/plans/SECURITY.md, plan only doc checks");
+  console.error("  --pr-scope         Infer docs-only vs full scope from PR diff against origin/$GITHUB_BASE_REF");
+  console.error("  --scope <name>     Use an explicit scope (full or docs-only) without re-inspecting git diff");
   console.error("  --list             Print the plan as JSON (with --machines: the machine split)");
   console.error("  --collect <dir>    Check that the part reports in <dir> cover the whole plan");
   console.error("                     for this commit, once each, all green");
@@ -150,6 +153,10 @@ function parseArgs(argv) {
       options.timings = path.resolve(value());
     } else if (arg === "--pr-scope") {
       options.prScope = true;
+    } else if (arg === "--scope") {
+      const scope = value();
+      if (scope !== "full" && scope !== "docs-only") { console.error("--scope must be full or docs-only"); usage(); }
+      options.scope = scope;
     } else if (arg === "--list") {
       options.list = true;
     } else if (arg === "--collect") {
@@ -165,6 +172,7 @@ function parseArgs(argv) {
     options.machines = options.machinesFlag;
   }
   if (options.collect && !options.machines) { console.error("--collect needs --machines"); usage(); }
+  if (options.scope && options.prScope) { console.error("--scope conflicts with --pr-scope"); usage(); }
   if (options.report && (options.list || options.collect)) usage();
   if (options.retry && (options.report || options.machine || options.list || options.collect)) usage();
   if ([options.list, options.collect, options.machine !== undefined].filter(Boolean).length > 1) {
@@ -194,16 +202,19 @@ function whitespaceCheckArgs() {
 const whitespaceArgs = whitespaceCheckArgs();
 
 // Fail-closed PR scope: only a PR whose diff against origin/$GITHUB_BASE_REF
-// stays strictly inside docs/, changelog.d/, plans/ or SECURITY.md uses the
-// docs-only plan. Any other file, rename from outside, missing ref or git error
-// runs the full suite. Push-to-main and local runs never pass --pr-scope.
-const DOCS_ONLY_PATH = /^(?:docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|SECURITY\.md)$/;
+// stays strictly inside docs/, plans/ or changelog.d/ files that no other test
+// suite reads uses the docs-only plan (DOCS_ONLY_PATH / isDocsOnlyDiff live in
+// scripts/runtime.mjs so scripts/gate.mjs enforces the exact same allowlist).
 const DOCS_ONLY_STEPS = new Set([
-  "whitespace", "lint-artifacts", "retired-adapters", "docs-check", "docs-check-test",
-  "prose-check", "wiki-sync", "read-budget", "release-notes", "verify-plan",
+  "whitespace", "lint-artifacts", "docs-check", "docs-check-test",
+  "prose-check", "wiki-sync", "read-budget", "release-notes",
 ]);
-function resolveScope(prScope) {
-  if (!prScope) return "full";
+const docsOnlyExtraUnits = [
+  { id: "validate-workflow-fast", step: "validate-workflow-fast", weight: 2, label: "node scripts/validate-workflow.mjs --fast", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--fast"] },
+];
+function resolveScope(options) {
+  if (options.scope) return options.scope;
+  if (!options.prScope) return "full";
   const baseRef = process.env.GITHUB_BASE_REF;
   if (!baseRef) return "full";
   try {
@@ -212,7 +223,7 @@ function resolveScope(prScope) {
       cwd: root, env: verificationEnv, encoding: "utf8",
     });
     const files = raw.split("\0").filter(Boolean);
-    if (files.length > 0 && files.every((file) => DOCS_ONLY_PATH.test(file))) return "docs-only";
+    if (isDocsOnlyDiff(files)) return "docs-only";
   } catch {
     // Missing base ref or unreadable diff fails closed to the full suite.
   }
@@ -250,20 +261,23 @@ function sessionAuditTestSteps() {
 }
 
 const steps = [
-  { id: "deploy", weight: [10, 18, 25, 10, 15, 11, 16, 14, 13, 18, 11, 10], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
+  { id: "deploy", weight: [4, 20, 12, 7, 10, 11, 19, 13, 19, 19, 13, 19], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
   // A green run still shows both budget lines: bytes, ceiling and what remains.
   { id: "read-budget", weight: 1, label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
-  { id: "pack-install", weight: [21, 19, 21, 19, 11, 32, 11, 11, 10, 15, 6, 9, 7, 26, 17, 7, 19, 15, 13, 13, 19, 11, 22, 22, 16], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
-  { id: "codex-entry", weight: 5, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
-  { id: "host-entry", weight: 5, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
+  { id: "pack-install", weight: [31, 12, 22, 30, 12, 30, 13, 9, 16, 6, 11, 14, 9, 13, 10, 14, 7, 18, 15, 10, 10, 21, 31, 31, 17], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
+  { id: "codex-entry", weight: 2, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
+  { id: "host-entry", weight: 2, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
   { id: "wiki-sync", weight: 8, label: "node --test wiki sync program", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync.test.mjs"] },
-  { id: "code-review", weight: [9, 16, 19, 10, 7, 10, 16], shards: 7, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
+  { id: "code-review", weight: [6, 8, 11, 5, 4, 7, 5], shards: 7, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
+  // Reads 20 historical commits from evals/code-review/real-changes.json; CI unshallows only this machine.
+  { id: "code-review-real", weight: 18, label: "node --test code review real pack changes", cmd: "node", cmdArgs: ["--test", "scripts/code-review-real.test.mjs"] },
   // Kept whole until MONO-713 settles its timing fixes in this file.
   { id: "claude-login", weight: 1, label: "node --test Claude login", cmd: "node", cmdArgs: ["--test", "scripts/claude-login.test.mjs"] },
-  { id: "skills", weight: [10, 10, 12, 15, 8], shards: 5, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
-  { id: "sim-seats", weight: [8, 6, 8], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
+  { id: "skills", weight: [13, 15, 11, 13, 16], shards: 5, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
+  { id: "skills-continuation", weight: 2, label: "node --test skills continuation", cmd: "node", cmdArgs: ["--test", "scripts/skills-continuation.test.mjs"] },
+  { id: "sim-seats", weight: [10, 7, 10], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
   { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs"] },
-  { id: "qa-gpt-launch", weight: [8, 7, 20, 8], shards: 4, label: "node --test QA GPT launch", cmd: "node", cmdArgs: ["--test", "scripts/qa-gpt-launch.test.mjs"] },
+  { id: "qa-gpt-launch", weight: [5, 2, 6, 6], shards: 4, label: "node --test QA GPT launch", cmd: "node", cmdArgs: ["--test", "scripts/qa-gpt-launch.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
   { id: "check-lint-artifacts", weight: 1, label: "node --check scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["--check", "scripts/lint-mono-artifacts.mjs"] },
@@ -275,65 +289,84 @@ const steps = [
   { id: "check-linear-sync", weight: 1, label: "node --check scripts/linear-sync.mjs", cmd: "node", cmdArgs: ["--check", "scripts/linear-sync.mjs"] },
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
   { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
-  { id: "retired-adapters", weight: 1, label: "node scripts/validate-workflow.mjs --retired-adapters-only", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--retired-adapters-only"] },
-  { id: "release-notes", weight: 2, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
-  { id: "pack-release", weight: 9, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs"] },
-  { id: "pack-update", weight: 8, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs", "scripts/mono-1090.test.mjs"] },
-  { id: "pack-releases", weight: 5, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs"] },
-  { id: "decision-storage", weight: 3, label: "node --test decision storage and pack tree", cmd: "node", cmdArgs: ["--test", "scripts/decision-storage.test.mjs"] },
-  { id: "rounds", weight: 1, label: "node --test countercheck rounds", cmd: "node", cmdArgs: ["--test", "scripts/rounds.test.mjs"] },
+  { id: "release-notes", weight: 3, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
+  { id: "pack-release", weight: 8, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs"] },
+  { id: "pack-update", weight: 25, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs", "scripts/mono-1090.test.mjs"] },
+  { id: "pack-releases", weight: 2, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs"] },
+  { id: "decision-storage", weight: 3, label: "node --test decision storage and pack tree", cmd: "node", cmdArgs: ["--test", "scripts/decision-storage.test.mjs", "scripts/decision-home.test.mjs"] },
+  { id: "rounds", weight: 2, label: "node --test countercheck rounds", cmd: "node", cmdArgs: ["--test", "scripts/rounds.test.mjs"] },
   { id: "speed-report", weight: 1, label: "node --test speed report", cmd: "node", cmdArgs: ["--test", "scripts/speed-report.test.mjs"] },
-  { id: "linear-sync", weight: 2, label: "node --test Linear auto-sync and reconcile", cmd: "node", cmdArgs: ["--test", "scripts/linear-sync.test.mjs"] },
-  { id: "remark-check", weight: 8, label: "node --test remark check and collector alive", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
-  { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
+  { id: "linear-sync", weight: 5, label: "node --test Linear auto-sync and reconcile", cmd: "node", cmdArgs: ["--test", "scripts/linear-sync.test.mjs"] },
+  { id: "remark-check", weight: 2, label: "node --test remark check and collector alive", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
+  { id: "fast-review-auto-merge", weight: [8, 2], shards: 2, label: "node --test fast review and auto-merge", cmd: "node", cmdArgs: ["--test", "scripts/fast-review-auto-merge.test.mjs"] },
+  { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/codex-warnings.test.mjs"] },
+  { id: "orphan-guard", weight: 2, label: "node --test orphan process guard", cmd: "node", cmdArgs: ["--test", "scripts/orphan-guard.test.mjs"] },
+  { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.
   { id: "docs-check", weight: 1, label: "node scripts/docs-check.mjs", cmd: "node", cmdArgs: ["scripts/docs-check.mjs"], echo: /^Docs:/ },
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "prose-check", weight: 1, label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
-  { id: "settings", weight: 23, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs"] },
-  { id: "agent-launch", weight: [8, 7, 10, 46, 10, 50, 26, 25, 18, 6, 11, 5, 11, 13, 8, 8, 10, 4, 5, 8, 16, 9, 10, 19, 9], shards: 25, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
-  { id: "idea-gates", weight: [8, 12, 13], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
-  { id: "watcher-launch", weight: [12, 21, 6, 9, 9], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
+  { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs"] },
+  { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
+  { id: "idea-gates", weight: [16, 14, 18], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
+  { id: "watcher-launch", weight: [7, 8, 11, 12, 16], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
   { id: "orchestrator-control", weight: 1, label: "node --test orchestrator control", cmd: "node", cmdArgs: ["--test", "scripts/control.test.mjs"] },
-  { id: "orchestrator-stop", weight: 2, label: "node --test watcher crash vs finished turn and stop", cmd: "node", cmdArgs: ["--test", "scripts/watcher-stop.test.mjs"] },
-  { id: "orchestrator-wait", weight: 2, label: "node --test orchestrator waits with deadline", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-wait.test.mjs"] },
-  { id: "watcher-sleep", weight: 1, label: "node --test sleep and battery handling", cmd: "node", cmdArgs: ["--test", "scripts/watcher-sleep.test.mjs"] },
-  { id: "watcher-late-remarks", weight: 1, label: "node --test watcher late merged-PR remarks", cmd: "node", cmdArgs: ["--test", "scripts/watcher-late-remarks.test.mjs"] },
+  { id: "orchestrator-stop", weight: 4, label: "node --test watcher crash vs finished turn and stop", cmd: "node", cmdArgs: ["--test", "scripts/watcher-stop.test.mjs"] },
+  { id: "orchestrator-wait", weight: 13, label: "node --test orchestrator waits with deadline", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-wait.test.mjs"] },
+  { id: "watcher-sleep", weight: 2, label: "node --test sleep and battery handling", cmd: "node", cmdArgs: ["--test", "scripts/watcher-sleep.test.mjs"] },
+  { id: "watcher-late-remarks", weight: 9, label: "node --test watcher late merged-PR remarks", cmd: "node", cmdArgs: ["--test", "scripts/watcher-late-remarks.test.mjs"] },
   { id: "housekeep", weight: 2, label: "node --test local state housekeeping", cmd: "node", cmdArgs: ["--test", "scripts/housekeep.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
   // Node queued this file behind shorter files even on an otherwise idle host.
-  { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
-  { id: "delivery-runtime", weight: [15, 26, 23, 19, 14, 13, 14, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs"] },
-  { id: "agy-worker", weight: 14, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
-  { id: "linear-tools", weight: 3, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
-  { id: "workbench-deploy-readiness", weight: [15, 28, 36, 30, 26], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
-  { id: "workbench-holders", weight: 18, label: "node --test Workbench holders", cmd: "node", cmdArgs: ["--test", "scripts/workbench-holders.test.mjs"] },
-  { id: "workbench-agent", weight: [28, 26], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
-  { id: "workbench-rollback", weight: [17, 16], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
-  { id: "workbench-publication", weight: 18, label: "node --test Workbench publication and rights", cmd: "node", cmdArgs: ["--test", "scripts/workbench-publication.test.mjs", "scripts/workbench-rights.test.mjs"] },
-  { id: "validate-workflow", weight: [28, 30, 31, 24, 38, 24, 15, 16, 15, 10], shards: 10, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "orchestrator-commands", weight: [23, 10, 8, 5, 33, 3, 12, 6, 8, 28], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
+  { id: "delivery-runtime", weight: [37, 39, 24, 17, 19, 11, 11, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
+  { id: "claude-worker", weight: [6, 10, 7, 5], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs"] },
+  { id: "agy-worker", weight: 23, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
+  { id: "linear-tools", weight: 1, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
+  { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
+  { id: "workbench-holders", weight: 12, label: "node --test Workbench holders", cmd: "node", cmdArgs: ["--test", "scripts/workbench-holders.test.mjs"] },
+  { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
+  { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
+  { id: "workbench-transition", weight: [21, 20, 16, 21], shards: 4, label: "node --test Workbench transition", cmd: "node", cmdArgs: ["--test", "scripts/workbench-transition.test.mjs"] },
+  { id: "workbench-agent-prune", weight: [11, 12, 16], shards: 3, label: "node --test Workbench agent prune", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent-prune.test.mjs"] },
+  { id: "validate-workflow", weight: [24, 24, 24], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   ...sessionAuditTestSteps(),
 ];
 
+// Host-only checks run separately outside the portable CI suite (HANDBOOK.md).
+const HOST_ONLY_TESTS = new Set(["scripts/worktree-sandbox.test.mjs"]);
 const explicitTests = new Set(steps.flatMap((step) => step.cmdArgs));
-const workbenchTests = fs.readdirSync(path.join(root, "scripts"), { withFileTypes: true })
-  .filter((file) => file.isFile() && /^workbench-.*\.test\.mjs$/.test(file.name))
+const allScriptTests = fs.readdirSync(path.join(root, "scripts"), { withFileTypes: true })
+  .filter((file) => file.isFile() && file.name.endsWith(".test.mjs"))
   .map((file) => "scripts/" + file.name)
-  .filter((file) => !explicitTests.has(file))
   .sort();
+const workbenchTests = allScriptTests
+  .filter((file) => /^scripts\/workbench-.*\.test\.mjs$/.test(file) && !explicitTests.has(file));
 steps.push({
   id: "workbench",
-  weight: 62,
+  weight: 5,
   label: "node --test Workbench",
   cmd: "node",
   cmdArgs: workbenchTests.length
     ? ["--test", ...workbenchTests]
     : ["-e", 'console.error("no unassigned scripts/workbench-*.test.mjs"); process.exit(1);'],
 });
+// Auto-discover any new scripts/*.test.mjs not explicitly assigned to a step,
+// so newly added test files are never silently skipped by CI.
+const assignedTests = new Set([...explicitTests, ...workbenchTests, ...HOST_ONLY_TESTS]);
+const extraTests = allScriptTests.filter((file) => !assignedTests.has(file));
+if (extraTests.length) {
+  steps.push({
+    id: "other-tests",
+    weight: Math.max(2, extraTests.length * 2),
+    label: "node --test unassigned scripts tests",
+    cmd: "node",
+    cmdArgs: ["--test", ...extraTests],
+  });
+}
 
 // Each check has a stable id. Weights estimate seconds on GitHub Ubuntu ARM64
-// (measured from run 50693764854 across 20 runners). Stale weights never drop checks.
+// (measured from run 51304265763 across 24 runners). Stale weights never drop checks.
 for (const [index, step] of steps.entries()) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(step.id ?? "")) throw new Error(`check ${index} needs an id`);
   const weights = Array.isArray(step.weight) ? step.weight : [step.weight];
@@ -364,12 +397,14 @@ const units = steps.flatMap((step) => step.shards === undefined
 // leave one of the three outer queues free there. The plan never depends on the
 // CPU count of the calculating host.
 const PLAN_QUEUES = 3;
-const busy = new Set(["agent-launch-6", "agent-launch-4", "orchestrator-commands-4", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"]);
+const busy = new Set(["orchestrator-commands-5", "delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
 const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "session-audit-1", "session-audit-2", "idea-gates", "settings", "qa"]);
 function plan(machines = 1, scope = "full") {
-  const active = scope === "docs-only" ? units.filter((unit) => DOCS_ONLY_STEPS.has(unit.step)) : units;
+  const active = scope === "docs-only"
+    ? [...units.filter((unit) => DOCS_ONLY_STEPS.has(unit.step)), ...docsOnlyExtraUnits]
+    : units;
   const order = [...active].sort((left, right) =>
     Number(busy.has(right.id)) - Number(busy.has(left.id)) ||
     right.weight - left.weight || left.id.localeCompare(right.id));
@@ -459,7 +494,7 @@ function headSha() {
 
 async function main() {
 const options = parseArgs(process.argv.slice(2));
-const runScope = resolveScope(options.prScope);
+const runScope = resolveScope(options);
 
 if (options.list) {
   console.log(JSON.stringify(plan(options.machines ?? 1, runScope), null, 2));
@@ -548,7 +583,7 @@ if (options.retry) {
   if (!selected.length) throw new Error("no failed checks to retry");
   options.report = options.retry;
 }
-const byId = new Map(units.map((unit) => [unit.id, unit]));
+const byId = new Map([...units, ...docsOnlyExtraUnits].map((unit) => [unit.id, unit]));
 
 // Steps do not depend on each other, so they run side by side, heaviest
 // first; a step keeps its own --test-concurrency for the files inside it.

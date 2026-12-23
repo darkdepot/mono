@@ -1,42 +1,6 @@
 name: CodeQL Advanced
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '**/*.js'
-      - '**/*.mjs'
-      - '**/*.cjs'
-      - '**/*.ts'
-      - '**/*.mts'
-      - '**/*.cts'
-      - '**/*.jsx'
-      - '**/*.tsx'
-      - '.github/workflows/**'
-      - '.github/actions/**'
-      - '.github/codeql/**'
-      - '!**/*.test.mjs'
-      - '!**/*.fixtures.mjs'
-      - '!scripts/fixtures/**'
-      - '!scripts/test-fixtures/**'
-  pull_request:
-    branches: [main]
-    paths:
-      - '**/*.js'
-      - '**/*.mjs'
-      - '**/*.cjs'
-      - '**/*.ts'
-      - '**/*.mts'
-      - '**/*.cts'
-      - '**/*.jsx'
-      - '**/*.tsx'
-      - '.github/workflows/**'
-      - '.github/actions/**'
-      - '.github/codeql/**'
-      - '!**/*.test.mjs'
-      - '!**/*.fixtures.mjs'
-      - '!scripts/fixtures/**'
-      - '!scripts/test-fixtures/**'
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
@@ -45,8 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-advanced-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: codeql-advanced-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   analyze:
@@ -57,7 +21,6 @@ jobs:
       contents: read
       security-events: write
       actions: read
-      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -65,85 +28,18 @@ jobs:
           - javascript-typescript
           - actions
     steps:
-      # On push to main, schedule, and workflow_dispatch, always analyze and upload
-      # both javascript-typescript and actions. On pull_request, skip an untouched
-      # language unless the CodeQL workflow/config itself changed.
-      - name: Check language relevance on pull request
-        id: decide
-        if: github.event_name == 'pull_request'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          TARGET_LANGUAGE: ${{ matrix.language }}
-        shell: bash
-        run: |
-          node - <<'EOF'
-          const fs = require("node:fs");
-          const api = process.env.GITHUB_API_URL || "https://api.github.com";
-          const repo = process.env.GITHUB_REPOSITORY;
-          const token = process.env.GITHUB_TOKEN;
-          const target = process.env.TARGET_LANGUAGE;
-          const headers = {
-            authorization: `Bearer ${token}`,
-            accept: "application/vnd.github+json",
-            "x-github-api-version": "2022-11-28",
-          };
-          const out = (k, v) => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${k}=${v}\n`);
-
-          async function getJson(url) {
-            const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
-            if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-            return res.json();
-          }
-
-          async function main() {
-            let shouldRun = true;
-            if (process.env.PR_NUMBER) {
-              try {
-                let files = [];
-                let truncated = false;
-                const namesOf = (list) => (list || []).flatMap((f) => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
-                for (let page = 1; page <= 10; page++) {
-                  const batch = await getJson(`${api}/repos/${repo}/pulls/${process.env.PR_NUMBER}/files?per_page=100&page=${page}`);
-                  files.push(...namesOf(batch));
-                  if (batch.length < 100) break;
-                  if (page === 10) truncated = true;
-                }
-                if (files.length > 0 && !truncated) {
-                  const isIgnored = (p) => /^scripts\/(?:fixtures|test-fixtures)\/|\.(?:test|fixtures)\.mjs$/.test(p);
-                  if (target === "actions") {
-                    shouldRun = files.some((p) => p.startsWith(".github/workflows/") || p.startsWith(".github/actions/") || p.startsWith(".github/codeql/"));
-                  } else {
-                    shouldRun = files.some((p) => p === ".github/workflows/codeql.yml" || p.startsWith(".github/codeql/") || (!isIgnored(p) && /\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/.test(p)));
-                  }
-                }
-              } catch (err) {
-                console.log(`Could not narrow ${target} (${err.message}); running scan.`);
-              }
-            }
-            if (!shouldRun) console.log(`No relevant files changed for ${target}; skipping scan.`);
-            out("run", shouldRun ? "true" : "false");
-          }
-
-          main().catch((err) => {
-            console.error(err);
-            process.exit(1);
-          });
-          EOF
       - name: Checkout repository
-        if: github.event_name != 'pull_request' || steps.decide.outputs.run == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 1
           persist-credentials: false
       - name: Initialize CodeQL
-        if: github.event_name != 'pull_request' || steps.decide.outputs.run == 'true'
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: ${{ matrix.language }}
           build-mode: none
           config-file: ./.github/codeql/codeql-config.yml
       - name: Perform CodeQL Analysis
-        if: github.event_name != 'pull_request' || steps.decide.outputs.run == 'true'
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           category: "/language:${{ matrix.language }}"

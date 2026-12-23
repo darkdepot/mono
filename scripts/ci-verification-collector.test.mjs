@@ -1623,3 +1623,422 @@ test("MONO-1119 Astra #7: CI polling uses 3s for first 2 minutes after push and 
     assert.deepEqual(pendingSleeps.slice(40), [30_000], "reviewCI after 2 minutes must step down to 30s");
   }
 });
+
+test("MONO-1120: watchPinnedCiCheck accepts docs-only CI scope only for strictly docs-only PR diffs and rejects it otherwise", async t => {
+  const treeOf = (repo, sha) => execFileSync("git", ["rev-parse", `${sha}^{tree}`], { cwd: repo, encoding: "utf8" }).trim();
+  const makeActionsRun = ({ id, head, status = "completed", conclusion = "success", wfRunId = id + 50000, completed_at = "2026-12-22T08:00:00Z" }) => ({
+    ...makeRun({ id, name: "validate", head, status, conclusion, completed_at }),
+    app: { slug: "github-actions" },
+    details_url: `https://github.com/darkdepot/mono/actions/runs/${wfRunId}/job/${id}`,
+  });
+  const nonDocsEnv = makeMonoParallelEnv(t, { issue: "MONO-1120" });
+  const hSkill = nonDocsEnv.commit("skills/deliver/SKILL.md", "# edited skill\n");
+  const tSkill = treeOf(nonDocsEnv.repo, hSkill);
+  const mergeSkill = execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tSkill, "-p", nonDocsEnv.base, "-p", hSkill, "-m", "synthetic merge"], { cwd: nonDocsEnv.repo, encoding: "utf8" }).trim();
+  const mergeTreeSkill = tSkill;
+  const makeWfRun = (id, head, event = "pull_request") => ({
+    id,
+    event,
+    path: ".github/workflows/validate.yml",
+    head_sha: head,
+    head_repository: { full_name: "darkdepot/mono" },
+    pull_requests: event === "pull_request" ? [{ number: 789, head: { sha: head }, base: { ref: "review-base", sha: nonDocsEnv.base } }] : [],
+    status: "completed",
+    conclusion: "success",
+  });
+
+  // 1. Non-docs PR diff (skills/deliver/SKILL.md) with docs-only CI log must be REJECTED.
+  const rejected = await watchPinnedCiCheck({
+    pins: nonDocsEnv.pins,
+    repo: nonDocsEnv.repo,
+    head: hSkill,
+    binding: nonDocsEnv.binding,
+    readPrHead: () => hSkill,
+    readChecks: () => [makeActionsRun({ id: 11201, head: hSkill, conclusion: "success", wfRunId: 51326000001 })],
+    readWorkflowRun: () => makeWfRun(51326000001, hSkill, "pull_request"),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeSkill}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeSkill
+      ? { sha: mergeSkill, tree: { sha: mergeTreeSkill }, parents: [{ sha: nonDocsEnv.base }, { sha: hSkill }] }
+      : sha === hSkill ? { sha: hSkill, tree: { sha: tSkill }, parents: [{ sha: nonDocsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+  });
+  assert.equal(rejected.status, "red");
+  assert.equal(rejected.conclusion, "tree-mismatch");
+  assert.match(rejected.reason, /ran docs-only scope.*skills\/deliver\/SKILL\.md.*full CI run required/);
+  assert.equal(readCiVerified(hSkill, "validate", nonDocsEnv.binding), null);
+
+  // 2. Same non-docs PR diff with a FULL CI log is ACCEPTED and records scope="full".
+  const acceptedFull = await watchPinnedCiCheck({
+    pins: nonDocsEnv.pins,
+    repo: nonDocsEnv.repo,
+    head: hSkill,
+    binding: nonDocsEnv.binding,
+    readPrHead: () => hSkill,
+    readChecks: () => [makeActionsRun({ id: 11202, head: hSkill, conclusion: "success", wfRunId: 51326000002 })],
+    readWorkflowRun: () => makeWfRun(51326000002, hSkill, "pull_request"),
+    readJobLogs: () => `Verification passed (158 checks on 24 machines, commit ${mergeSkill}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeSkill
+      ? { sha: mergeSkill, tree: { sha: mergeTreeSkill }, parents: [{ sha: nonDocsEnv.base }, { sha: hSkill }] }
+      : sha === hSkill ? { sha: hSkill, tree: { sha: tSkill }, parents: [{ sha: nonDocsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+  });
+  assert.equal(acceptedFull.status, "green");
+  assert.equal(acceptedFull.scope, "full");
+  assert.equal(readCiVerified(hSkill, "validate", nonDocsEnv.binding)?.scope, "full");
+
+  // 3. Strictly docs-only PR diff (docs/** + changelog.d/**) with docs-only CI log is ACCEPTED.
+  const docsEnv = makeMonoParallelEnv(t, { issue: "MONO-1121" });
+  docsEnv.commit("docs/guide.md", "# guide\n");
+  const hDocs = docsEnv.commit("changelog.d/MONO-1121.md", "- Doc tweak (MONO-1121)\n");
+  const tDocs = treeOf(docsEnv.repo, hDocs);
+  const mergeDocs = execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tDocs, "-p", docsEnv.base, "-p", hDocs, "-m", "synthetic merge"], { cwd: docsEnv.repo, encoding: "utf8" }).trim();
+  const mergeTreeDocs = tDocs;
+  const acceptedDocs = await watchPinnedCiCheck({
+    pins: docsEnv.pins,
+    repo: docsEnv.repo,
+    head: hDocs,
+    binding: docsEnv.binding,
+    readPrHead: () => hDocs,
+    readChecks: () => [makeActionsRun({ id: 11203, head: hDocs, conclusion: "success", wfRunId: 51326000003 })],
+    readWorkflowRun: () => ({
+      id: 51326000003,
+      event: "pull_request",
+      path: ".github/workflows/validate.yml",
+      head_sha: hDocs,
+      head_repository: { full_name: "darkdepot/mono" },
+      pull_requests: [{ number: 790, head: { sha: hDocs }, base: { ref: "review-base", sha: docsEnv.base } }],
+      status: "completed",
+      conclusion: "success",
+    }),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeDocs}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeDocs
+      ? { sha: mergeDocs, tree: { sha: mergeTreeDocs }, parents: [{ sha: docsEnv.base }, { sha: hDocs }] }
+      : sha === hDocs ? { sha: hDocs, tree: { sha: tDocs }, parents: [{ sha: docsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+  });
+  assert.equal(acceptedDocs.status, "green");
+  assert.equal(acceptedDocs.scope, "docs-only");
+  assert.equal(readCiVerified(hDocs, "validate", docsEnv.binding)?.scope, "docs-only");
+
+  // 4. docs-only CI log outside pull_request (workflow_dispatch) must be REJECTED even for a docs-only diff.
+  const rejectedEvent = await watchPinnedCiCheck({
+    pins: docsEnv.pins,
+    repo: docsEnv.repo,
+    head: hDocs,
+    readPrHead: () => hDocs,
+    readChecks: () => [makeActionsRun({ id: 11204, head: hDocs, conclusion: "success", wfRunId: 51326000004 })],
+    readWorkflowRun: () => makeWfRun(51326000004, hDocs, "workflow_dispatch"),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${hDocs}).\n`,
+    readCommit: (_slug, sha) => (sha === hDocs ? { sha: hDocs, tree: { sha: tDocs }, parents: [{ sha: docsEnv.base }] } : null),
+  });
+  assert.equal(rejectedEvent.status, "red");
+  assert.equal(rejectedEvent.conclusion, "tree-mismatch");
+  assert.match(rejectedEvent.reason, /docs-only scope outside pull_request/);
+
+  // 5. Unverifiable / empty diff with docs-only CI log fails closed.
+  const rejectedEmpty = await watchPinnedCiCheck({
+    pins: docsEnv.pins,
+    repo: docsEnv.repo,
+    head: hDocs,
+    readPrHead: () => hDocs,
+    readChecks: () => [makeActionsRun({ id: 11205, head: hDocs, conclusion: "success", wfRunId: 51326000005 })],
+    readWorkflowRun: () => ({
+      id: 51326000005,
+      event: "pull_request",
+      path: ".github/workflows/validate.yml",
+      head_sha: hDocs,
+      head_repository: { full_name: "darkdepot/mono" },
+      pull_requests: [{ number: 790, head: { sha: hDocs }, base: { ref: "review-base", sha: docsEnv.base } }],
+      status: "completed",
+      conclusion: "success",
+    }),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeDocs}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeDocs
+      ? { sha: mergeDocs, tree: { sha: mergeTreeDocs }, parents: [{ sha: docsEnv.base }, { sha: hDocs }] }
+      : sha === hDocs ? { sha: hDocs, tree: { sha: tDocs }, parents: [{ sha: docsEnv.base }] } : null),
+    isBaseAncestor: () => true,
+    readDiffFiles: () => [],
+  });
+  assert.equal(rejectedEmpty.status, "red");
+  assert.equal(rejectedEmpty.conclusion, "tree-mismatch");
+  assert.match(rejectedEmpty.reason, /empty diff/);
+});
+
+test("MONO-1120 Astra R2 #1: post-review rerun with transient log failure or unavailable expectedTree preserves prior verified CI confirmation and never turns unknown scope into full", async t => {
+  const cleanReviewRecord = { outcome: "clean", findings: [], failures: [], unreviewedFiles: [] };
+  const forbidHost = async () => { throw new Error("host verification must not run under ciVerification"); };
+  const makeActionsRun = ({ id, head, status = "completed", conclusion = "success", wfRunId = id + 60000, completed_at = "2026-12-23T01:00:00Z" }) => ({
+    ...makeRun({ id, name: "validate", head, status, conclusion, completed_at }),
+    app: { slug: "github-actions" },
+    details_url: `https://github.com/darkdepot/mono/actions/runs/${wfRunId}/job/${id}`,
+  });
+  const makeWfRun = (id, head, base) => ({
+    id,
+    event: "pull_request",
+    path: ".github/workflows/validate.yml",
+    head_sha: head,
+    head_repository: { full_name: "darkdepot/mono" },
+    pull_requests: [{ number: 789, head: { sha: head }, base: { ref: "review-base", sha: base } }],
+    status: "completed",
+    conclusion: "success",
+  });
+
+  // 1. Initial run #101 verified as docs-only; during review, rerun #102 completes green on the
+  //    same SHA, but GitHub temporarily fails to serve job logs for #102 (transient: true).
+  //    Collector must keep the prior verified #101 (scope "docs-only") instead of writing #102 as "full".
+  {
+    const env = makeMonoParallelEnv(t, { issue: "MONO-1125" });
+    const head = env.commit("docs/r2-transient.md", "# transient\n");
+    const git = (...args) => execFileSync("git", args, { cwd: env.repo, encoding: "utf8" }).trim();
+    const headTree = git("rev-parse", `${head}^{tree}`);
+    const mergeSha = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", headTree, "-p", env.base, "-p", head, "-m", "synthetic merge");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "MONO-1125", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let firstRead = true;
+
+    const result = await verifyPreflight({ ...req, collect: true }, null, false, {
+      runHostVerification: forbidHost,
+      readPrHead: () => head,
+      readCiChecks: async () => {
+        if (firstRead) {
+          firstRead = false;
+          setImmediate(() => releaseReview());
+          return [makeActionsRun({ id: 101, head, completed_at: "2026-12-23T01:00:00Z" })];
+        }
+        return [
+          makeActionsRun({ id: 101, head, completed_at: "2026-12-23T01:00:00Z" }),
+          makeActionsRun({ id: 102, head, completed_at: "2026-12-23T01:02:00Z" }),
+        ];
+      },
+      readWorkflowRun: (_slug, wfId) => makeWfRun(Number(wfId), head, env.base),
+      readJobLogs: async (_slug, jobId) => {
+        if (String(jobId) === "102") throw new Error("HTTP 502 temporary log outage");
+        return `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeSha}).\n`;
+      },
+      readCommit: (_slug, sha) => (sha === mergeSha
+        ? { sha: mergeSha, tree: { sha: headTree }, parents: [{ sha: env.base }, { sha: head }] }
+        : sha === head ? { sha: head, tree: { sha: headTree }, parents: [{ sha: env.base }] } : null),
+      isBaseAncestor: () => true,
+      runReviewRound: async () => {
+        await reviewGate;
+        return cleanReviewRecord;
+      },
+    });
+    recordResult(env.root, "MONO-1125", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(result.receipt.path, "utf8")).receipt;
+    assert.equal(receipt.review.outcome, "clean");
+    assert.deepEqual(receipt.verification.ci, { check: "validate", head, runId: 101 }, "transient log outage must keep prior verified runId #101");
+    const cached = readCiVerified(head, "validate", env.binding);
+    assert.equal(cached?.runId, 101, "transient log outage must not overwrite cached verified runId with #102");
+    assert.equal(cached?.scope, "docs-only", "transient log outage must not turn docs-only into full");
+  }
+
+  // 2. Unavailable expectedTree during post-review rerun #202 must also preserve prior verified #201.
+  {
+    const env = makeMonoParallelEnv(t, { issue: "MONO-1126" });
+    const head = env.commit("docs/r2-notree.md", "# notree\n");
+    const git = (...args) => execFileSync("git", args, { cwd: env.repo, encoding: "utf8" }).trim();
+    const headTree = git("rev-parse", `${head}^{tree}`);
+    const mergeSha = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", headTree, "-p", env.base, "-p", head, "-m", "synthetic merge");
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "MONO-1126", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let firstRead = true;
+    let failExpectedTree = false;
+
+    const result = await verifyPreflight({ ...req, collect: true }, null, false, {
+      runHostVerification: forbidHost,
+      readPrHead: () => head,
+      readCiChecks: async () => {
+        if (firstRead) {
+          firstRead = false;
+          setImmediate(() => releaseReview());
+          return [makeActionsRun({ id: 201, head, completed_at: "2026-12-23T01:00:00Z" })];
+        }
+        failExpectedTree = true;
+        return [
+          makeActionsRun({ id: 201, head, completed_at: "2026-12-23T01:00:00Z" }),
+          makeActionsRun({ id: 202, head, completed_at: "2026-12-23T01:02:00Z" }),
+        ];
+      },
+      readWorkflowRun: (_slug, wfId) => makeWfRun(Number(wfId), head, env.base),
+      readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeSha}).\n`,
+      readCommit: (_slug, sha) => {
+        if (failExpectedTree && sha === head) throw new Error("temporary commit lookup failure");
+        if (sha === mergeSha) return { sha: mergeSha, tree: { sha: headTree }, parents: [{ sha: env.base }, { sha: head }] };
+        if (sha === head) return { sha: head, tree: { sha: headTree }, parents: [{ sha: env.base }] };
+        return null;
+      },
+      isBaseAncestor: () => true,
+      runReviewRound: async () => {
+        await reviewGate;
+        return cleanReviewRecord;
+      },
+    });
+    recordResult(env.root, "MONO-1126", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(result.receipt.path, "utf8")).receipt;
+    assert.deepEqual(receipt.verification.ci, { check: "validate", head, runId: 201 }, "unavailable expectedTree must keep prior verified runId #201");
+    const cached = readCiVerified(head, "validate", env.binding);
+    assert.equal(cached?.runId, 201);
+    assert.equal(cached?.scope, "docs-only");
+  }
+
+  // 3. Verified rerun with unknown/omitted scope must never fabricate scope="full".
+  {
+    const env = makeMonoParallelEnv(t, { issue: "MONO-1127" });
+    const head = env.commit("docs/r2-unknown-scope.md", "# unknown scope\n");
+    const git = (...args) => execFileSync("git", args, { cwd: env.repo, encoding: "utf8" }).trim();
+    const headTree = git("rev-parse", `${head}^{tree}`);
+    const req = env.makeRequest(head, { n: 1 });
+    const adm = admitRound(env.root, "MONO-1127", 1, req);
+    let releaseReview;
+    const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+    let firstRead = true;
+
+    const result = await verifyPreflight({ ...req, collect: true }, null, false, {
+      runHostVerification: forbidHost,
+      readPrHead: () => head,
+      readCiChecks: async () => {
+        if (firstRead) {
+          firstRead = false;
+          setImmediate(() => releaseReview());
+          return [makeActionsRun({ id: 301, head, completed_at: "2026-12-23T01:00:00Z" })];
+        }
+        return [
+          makeActionsRun({ id: 301, head, completed_at: "2026-12-23T01:00:00Z" }),
+          makeActionsRun({ id: 302, head, completed_at: "2026-12-23T01:02:00Z" }),
+        ];
+      },
+      verifyCheckTree: async () => ({ ok: true, verifiedCommit: head, verifiedTree: headTree, event: "pull_request" }),
+      runReviewRound: async () => {
+        await reviewGate;
+        return cleanReviewRecord;
+      },
+    });
+    recordResult(env.root, "MONO-1127", 1, adm, { status: "done" });
+    const receipt = JSON.parse(fs.readFileSync(result.receipt.path, "utf8")).receipt;
+    assert.deepEqual(receipt.verification.ci, { check: "validate", head, runId: 302 });
+    const cached = readCiVerified(head, "validate", env.binding);
+    assert.equal(cached?.runId, 302);
+    assert.equal(cached?.scope, undefined, "unknown scope must stay undefined, never default to full");
+  }
+});
+
+test("MONO-1120 Astra R2 #2: synthetic merge docs-only check compares baseParent and verifiedCommit in local git and GitHub Compare when branch code fix is already on main", async t => {
+  const env = makeMonoParallelEnv(t, { issue: "MONO-1128" });
+  const git = (...args) => execFileSync("git", args, { cwd: env.repo, encoding: "utf8" }).trim();
+  const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+  const makeActionsRun = ({ id, head, wfRunId = id + 70000 }) => ({
+    ...makeRun({ id, name: "validate", head, status: "completed", conclusion: "success", completed_at: "2026-12-23T02:00:00Z" }),
+    app: { slug: "github-actions" },
+    details_url: `https://github.com/darkdepot/mono/actions/runs/${wfRunId}/job/${id}`,
+  });
+
+  // Feature branch contains both a code fix and a doc change.
+  env.commit("scripts/already-landed.mjs", "export const fixed = true;\n");
+  const head = env.commit("docs/r2-note.md", "# note\n");
+  const headTree = git("rev-parse", `${head}^{tree}`);
+
+  // Meanwhile, main (review-base) independently receives the exact same code fix.
+  git("checkout", "-q", "review-base");
+  fs.mkdirSync(path.join(env.repo, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(env.repo, "scripts/already-landed.mjs"), "export const fixed = true;\n");
+  git("add", "scripts/already-landed.mjs");
+  git(...author, "commit", "-q", "-m", "land code fix on main");
+  const mainTip = git("rev-parse", "HEAD");
+  git("checkout", "-q", env.pins.branch);
+
+  // Confirm the branch triple-dot diff against mainTip still reports the code file,
+  // whereas the synthetic merge commit M (parents [mainTip, head]) only changes docs/r2-note.md.
+  assert.deepEqual(
+    git("diff", "--name-only", "--no-renames", `${mainTip}...${head}`).split("\n").filter(Boolean).sort(),
+    ["docs/r2-note.md", "scripts/already-landed.mjs"],
+  );
+  const mergeSha = git(...author, "commit-tree", headTree, "-p", mainTip, "-p", head, "-m", "synthetic PR merge");
+  assert.deepEqual(
+    git("diff", "--name-only", "--no-renames", `${mainTip}...${mergeSha}`).split("\n").filter(Boolean).sort(),
+    ["docs/r2-note.md"],
+  );
+
+  // 1. Local Git path: verifiedCommit (mergeSha) exists locally; collector must diff mainTip...mergeSha.
+  const localRes = await watchPinnedCiCheck({
+    pins: env.pins,
+    repo: env.repo,
+    head,
+    binding: env.binding,
+    readPrHead: () => head,
+    readChecks: () => [makeActionsRun({ id: 11281, head, wfRunId: 51339000001 })],
+    readWorkflowRun: () => ({
+      id: 51339000001,
+      event: "pull_request",
+      path: ".github/workflows/validate.yml",
+      head_sha: head,
+      head_repository: { full_name: "darkdepot/mono" },
+      pull_requests: [{ number: 789, head: { sha: head }, base: { ref: "review-base", sha: mainTip } }],
+      status: "completed",
+      conclusion: "success",
+    }),
+    readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${mergeSha}).\n`,
+    readCommit: (_slug, sha) => (sha === mergeSha
+      ? { sha: mergeSha, tree: { sha: headTree }, parents: [{ sha: mainTip }, { sha: head }] }
+      : sha === head ? { sha: head, tree: { sha: headTree }, parents: [{ sha: env.base }] } : null),
+    isBaseAncestor: () => true,
+  });
+  assert.equal(localRes.status, "green", `expected local synthetic merge docs-only pass, got: ${localRes.reason}`);
+  assert.equal(localRes.scope, "docs-only");
+  assert.equal(readCiVerified(head, "validate", env.binding)?.scope, "docs-only");
+
+  // 2. GitHub Compare path: remoteMergeSha is NOT in the local repo (typical refs/pull/N/merge);
+  //    collector must NOT fall back to local mainTip...head and must query compare/mainTip...remoteMergeSha.
+  const remoteMergeSha = "e".repeat(40);
+  const binDir = path.join(env.scratch, "gh-stub-bin");
+  const compareLog = path.join(env.scratch, "compare-endpoints.log");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "gh"), `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const endpoint = args[1] ?? "";
+fs.appendFileSync(${JSON.stringify(compareLog)}, endpoint + "\\n");
+if (endpoint === ${JSON.stringify(`repos/darkdepot/mono/compare/${mainTip}...${remoteMergeSha}`)}) {
+  console.log(JSON.stringify({ files: [{ filename: "docs/r2-note.md" }] }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ files: [{ filename: "scripts/already-landed.mjs" }, { filename: "docs/r2-note.md" }] }));
+`, { mode: 0o700 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${savedPath}`;
+  try {
+    const compareRes = await watchPinnedCiCheck({
+      pins: env.pins,
+      repo: env.repo,
+      head,
+      binding: env.binding,
+      readPrHead: () => head,
+      readChecks: () => [makeActionsRun({ id: 11282, head, wfRunId: 51339000002 })],
+      readWorkflowRun: () => ({
+        id: 51339000002,
+        event: "pull_request",
+        path: ".github/workflows/validate.yml",
+        head_sha: head,
+        head_repository: { full_name: "darkdepot/mono" },
+        pull_requests: [{ number: 789, head: { sha: head }, base: { ref: "review-base", sha: mainTip } }],
+        status: "completed",
+        conclusion: "success",
+      }),
+      readJobLogs: () => `Verification passed (9 checks on 1 machines, scope docs-only, commit ${remoteMergeSha}).\n`,
+      readCommit: (_slug, sha) => (sha === remoteMergeSha
+        ? { sha: remoteMergeSha, tree: { sha: headTree }, parents: [{ sha: mainTip }, { sha: head }] }
+        : sha === head ? { sha: head, tree: { sha: headTree }, parents: [{ sha: env.base }] } : null),
+      isBaseAncestor: () => true,
+    });
+    assert.equal(compareRes.status, "green", `expected GitHub Compare synthetic merge docs-only pass, got: ${compareRes.reason}`);
+    assert.equal(compareRes.scope, "docs-only");
+    const queried = fs.readFileSync(compareLog, "utf8").trim().split("\n").filter(Boolean);
+    assert.deepEqual(queried, [`repos/darkdepot/mono/compare/${mainTip}...${remoteMergeSha}`]);
+  } finally {
+    process.env.PATH = savedPath;
+  }
+});

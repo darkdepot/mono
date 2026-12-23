@@ -2081,6 +2081,13 @@ export function sanitizeUrlCredentials(rawUrl, env = process.env) {
   return redactSecrets(cleaned, env);
 }
 
+// Fail-closed PR docs-only allowlist shared by scripts/verify.mjs and scripts/gate.mjs.
+// Only paths that no non-doc test suite reads from the repository root are allowed here.
+export const DOCS_ONLY_PATH = /^(?:docs\/(?:.+\.md|sources\.lock\.json)|plans\/.+\.md|changelog\.d\/[^/]+\.md)$/;
+export function isDocsOnlyDiff(files) {
+  return Array.isArray(files) && files.length > 0 && files.every((file) => typeof file === "string" && DOCS_ONLY_PATH.test(file));
+}
+
 if (isMain(import.meta.url)) {
   try {
     const args = flags(process.argv.slice(2));

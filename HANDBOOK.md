@@ -3215,10 +3215,14 @@ existing home. A standalone Codex Design record check requires the same
 
 The `workbench` step in `scripts/verify.mjs` discovers every
 `scripts/workbench-*.test.mjs` file except those already listed by another
-step. It fails if no files remain. `workbench-roles.test.mjs` runs once in
-`agent-launch`. Run `node --test scripts/workbench-transition.test.mjs`
-for the isolated [first transition probe](#first-transition-in-an-open-mono-chat)
-and its test discovery checks.
+step (and `scripts/verify.mjs` also auto-discovers any unassigned
+`scripts/*.test.mjs` outside `worktree-sandbox.test.mjs`). It fails if no
+unassigned Workbench files remain. `workbench-roles.test.mjs` runs once in
+`agent-launch`; `workbench-transition.test.mjs` (4 shards) and
+`workbench-agent-prune.test.mjs` (3 shards) run as sharded steps. Run
+`node --test scripts/workbench-transition.test.mjs` for the isolated
+[first transition probe](#first-transition-in-an-open-mono-chat) and its
+test discovery checks.
 
 `node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
 checks the Workbench definitions, host-inherited launch paths, and reproducibility.
@@ -3292,7 +3296,7 @@ through `scripts/test-fixtures/shard.mjs` (`MONO_TEST_SHARD=k/n`). Every shard r
 the tests it kept; the run fails unless all shards saw the same tests and together kept each one exactly once.
 A test file of a sharded check imports `test` from that helper instead of `node:test`.
 `scripts/validate-workflow.mjs` splits the same way by named, weighted sections (`shardSections`); its partial modes such as
-`--handbook-only` run whole. In PR CI (`--pr-scope`), diffs strictly inside `docs/`, `changelog.d/`, `plans/` or `SECURITY.md` plan only doc/changelog checks while keeping `validate` green; pushes to `main` and local runs always run the full plan.
+`--handbook-only` run whole. In PR CI, a lightweight `scope` pre-job decides once (`--pr-scope`) whether the diff stays strictly inside `docs/` (`*.md`, `sources.lock.json`), `plans/*.md`, or `changelog.d/*.md` (paths no non-doc test reads; any `skills/`, `references/`, `templates/`, `agents/`, `examples/`, `AGENTS.md`, `HANDBOOK.md`, `README.md`, `UPGRADING.md`, `CHANGELOG.md`, code, schema or hook change selects `full`) and passes an explicit `--scope` to downstream jobs so runners never re-decide. If `scope` succeeds with `docs-only`, `validate` skips the 24-machine matrix and runs the doc/changelog checks plus `validate-workflow --fast` on a single runner; if `scope` fails, is cancelled, or returns an invalid output, `part` runs the full suite and `validate` (`if: always()`) fails rather than passing or being skipped. `scripts/gate.mjs` verifies the reported CI scope against the PR diff and refuses `docs-only` runs for non-doc diffs. `validate.yml` uses shallow checkouts (`fetch-depth: 1` on `push`, `2` on `pull_request` for merge-parent PR diffs) and unshallows only the single runner assigned to `code-review-real` (which checks out 20 historical commits from `evals/code-review/real-changes.json`), while `release.yml` keeps `fetch-depth: 0` for tag/history inspection; CodeQL runs weekly on schedule and via `workflow_dispatch`.
 A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
 Its session-audit step runs every `*.test.mjs` of the project skill `.claude/skills/session-audit/scripts/` (not part of the pack) on synthetic fixtures without listing the files.
 It also runs the recorded code-review round and evaluation fixtures:

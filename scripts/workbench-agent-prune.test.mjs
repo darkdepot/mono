@@ -1,6 +1,5 @@
-import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
-import test from 'node:test';
+import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
