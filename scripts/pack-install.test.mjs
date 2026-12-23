@@ -6103,15 +6103,44 @@ test('MONO-1122: symlinked settings.json never shadows regular target file in ei
   }
 });
 
-test('MONO-1132 pack-install QA admission accepts PR-based Ship binding without legacy certificate', async t => {
+test('MONO-1132 pack-install QA admission accepts matching Ship binding without legacy certificate and rejects foreign repo/PR', async t => {
   const f = await releaseQa(t);
   f.confirm();
-  const prRecord = {
+  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  const savedExpected = read(expectedFile);
+  delete savedExpected.shipCertificate;
+  const goodShip = { issue: f.record.issue, head: f.record.head, pr: 42, repo: 'acme/app' };
+  savedExpected.ship = goodShip;
+  atomicJson(expectedFile, savedExpected);
+  const baseRecord = {
     ...f.record,
     repo: 'acme/app',
-    qaAdmission: { pr: 42, repo: 'acme/app', state: f.record.qaAdmission.state },
+    pr: 42,
+    qaAdmission: { ship: goodShip, state: f.record.qaAdmission.state },
   };
-  atomicJson(f.recordFile, prRecord);
+  // Foreign repo in qaAdmission is rejected by --check-admission.
+  atomicJson(f.recordFile, { ...baseRecord, qaAdmission: { ship: { ...goodShip, repo: 'other/repo' }, state: f.record.qaAdmission.state } });
+  const badRepo = f.manual();
+  assert.equal(badRepo.outcome, 'stopped');
+  assert.match(badRepo.reason, /repository mismatch/);
+  // Foreign PR in qaAdmission is rejected by --check-admission.
+  atomicJson(f.recordFile, { ...baseRecord, qaAdmission: { ship: { ...goodShip, pr: 99 }, state: f.record.qaAdmission.state } });
+  const badPr = f.manual();
+  assert.equal(badPr.outcome, 'stopped');
+  assert.match(badPr.reason, /PR number mismatch/);
+  // Foreign PR inside saved task-expected.json is rejected even when qaAdmission matches record.
+  atomicJson(expectedFile, { ...savedExpected, ship: { ...goodShip, pr: 99 } });
+  atomicJson(f.recordFile, baseRecord);
+  const badSavedPr = f.manual();
+  assert.equal(badSavedPr.outcome, 'stopped');
+  assert.match(badSavedPr.reason, /PR number mismatch/);
+  // Foreign repo inside saved task-expected.json is rejected even when qaAdmission matches record.
+  atomicJson(expectedFile, { ...savedExpected, ship: { ...goodShip, repo: 'other/repo' } });
+  const badSavedRepo = f.manual();
+  assert.equal(badSavedRepo.outcome, 'stopped');
+  assert.match(badSavedRepo.reason, /repository mismatch/);
+  // Matching binding passes admission and full install.
+  atomicJson(expectedFile, savedExpected);
   assert.equal(f.manual().outcome, 'admitted');
   const result = await f.runRelease();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));

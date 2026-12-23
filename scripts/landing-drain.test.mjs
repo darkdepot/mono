@@ -988,3 +988,33 @@ test('QA preparation names missing required flags without a Node path error', t 
     assert.doesNotMatch(result.stderr, /Received undefined|The "path" argument/);
   }
 });
+
+test('MONO-1132 landedShip, attemptState and landing-drain close attempt with PR-based Ship report and no manual certificate', t => {
+  const f = qaFixture(t);
+  delete f.report.certificate;
+  f.report.pr = 901;
+  f.report.repo = 'owner/repo';
+  f.report.prReport = { repo: 'owner/repo', pr: 901, head: f.head, issue: f.issue };
+  f.publish();
+  f.expected.ship = { issue: f.issue, head: f.head, pr: 901, repo: 'owner/repo' };
+  f.save();
+  atomicJson(f.pending, [f.record]);
+  const config = JSON.parse(fs.readFileSync(f.config, 'utf8'));
+
+  // Direct landedShip() and attemptState() succeed without manual certificate.
+  assert.deepEqual(state.landedShip(f.root, f.entry, 'owner/repo', config),
+    { repo: 'owner/repo', pr: 901, head: f.head, branch: 'main' });
+  const attempt = state.attemptState(f.root, f.entry, config);
+  assert.equal(attempt.state, 'landed', JSON.stringify(attempt));
+
+  // Foreign repo is rejected by landedShip().
+  assert.throws(() => state.landedShip(f.root, f.entry, 'other/repo', config), /repository mismatch/);
+
+  // landing-drain record + verify also pass end-to-end without manual certificate.
+  atomicJson(f.pending, []);
+  const recorded = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901', '--repo', 'owner/repo']);
+  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+  atomicJson(path.join(f.root, 'control.json'), { halt: true });
+  const verified = f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]);
+  assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+});

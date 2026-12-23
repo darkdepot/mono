@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
+import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
 import { after } from './workbench.mjs';
 import { sessionDirectory } from './workbench-profiles.mjs';
 import { root as installerState, wbName, beforeStateChange, home } from './workbench-host.mjs';
@@ -547,9 +548,11 @@ export function confirmQaPublication(input, budget) {
         need(attachmentId === undefined && downloadedFile === undefined, 'no-behavior launch has no main video attachment');
         const expected = readOptional(paths.expected);
         need(expected?.kind === 'no-behavior', 'omitting video requires no-behavior expectations');
-        const shipCertificate = shipReport ? readOptional(shipReport)?.certificate : expected.shipCertificate;
-        const certificate = validateQaCertificate(report, { ...expected, issue, head, scope, shipCertificate },
-          { earlyShip: shipCertificate == null });
+        const shipData = shipReport ? readOptional(shipReport) : null;
+        const ship = shipData ? normalizeShipBinding(shipData, { issue, head }) : undefined;
+        const hasShip = Boolean(ship) || hasShipEvidence(expected);
+        const certificate = validateQaCertificate(report, { ...expected, issue, head, scope },
+          { ...(ship ? { ship } : {}), earlyShip: !hasShip });
         need(certificate.kind === 'no-behavior', 'omitting video requires a valid no-behavior certificate');
       } else {
         need(text(attachmentId), 'main video attachment is missing from Linear read-back');

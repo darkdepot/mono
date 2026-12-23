@@ -49,7 +49,7 @@ import {
   sanitizeHolder,
   verifyBeforeDecision,
 } from './workbench-holders.mjs';
-import { shipCertificateCore } from './ship-certificate.mjs';
+import { hasShipEvidence, normalizeShipBinding, shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -325,23 +325,20 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
       if (fs.realpathSync(installerRoot) !== checkout || git('rev-parse', 'HEAD') !== expected.sha)
         throw new Error(`запустите установщик из проверенной копии ${expected.tag} в --repo`);
       verifyTree(checkout, expected, 'git', settingsLock && fs.realpathSync(settingsLock));
-      const saved = record.qaAdmission?.shipCertificate;
-      const certificate = saved ?? (options.shipCertificate ? fs.readFileSync(options.shipCertificate, 'utf8') : null);
-      const prBinding = record.qaAdmission?.pr !== undefined || record.qaAdmission?.prReport !== undefined
-        ? {
-          ...(record.qaAdmission.pr !== undefined ? { pr: record.qaAdmission.pr } : {}),
-          ...(record.qaAdmission.prReport !== undefined ? { prReport: record.qaAdmission.prReport } : {}),
-          ...(record.qaAdmission.repo || record.repo ? { repo: record.qaAdmission.repo ?? record.repo } : {}),
-        }
-        : null;
-      if (typeof certificate === 'string' && certificate.trim()) {
-        requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, shipCertificate: shipCertificateCore(certificate),
-          state });
-      } else if (prBinding) {
-        requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, ...prBinding, state });
-      } else {
-        throw new Error(`${record.issue}: нужен сертификат Ship или PR-отчёт Ship`);
-      }
+      const admission = record.qaAdmission;
+      const source = hasShipEvidence(admission)
+        ? admission
+        : options.shipCertificate
+          ? { certificate: shipCertificateCore(fs.readFileSync(options.shipCertificate, 'utf8')) }
+          : null;
+      if (!source) throw new Error(`${record.issue}: нужен сертификат Ship или PR-отчёт Ship`);
+      const ship = normalizeShipBinding(source, {
+        issue: record.issue,
+        head: record.head,
+        ...(record.repo !== undefined ? { repo: record.repo } : {}),
+        ...(record.pr !== undefined ? { pr: record.pr } : {}),
+      });
+      requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, ship, state });
     }
     return guardedAction(state);
   }));

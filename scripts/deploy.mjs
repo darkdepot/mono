@@ -8,7 +8,7 @@ import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
-import { shipBinding, shipCertificateCore } from './ship-certificate.mjs';
+import { hasShipEvidence, normalizeShipBinding, shipBinding, shipCertificateCore } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, requiredShipChecks, lateFixReceipt } from './gate.mjs';
 import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
@@ -357,16 +357,24 @@ export async function runDeploy(command, request, clock = {}) {
     // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
     const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, request.head)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
     // MONO-529 (review 4): an ungated record is read again at outcome, so a pass finished after the merge reaches it.
-    const shipQaFields = () => ({
-      ...(request.certificate !== undefined ? { shipCertificate: request.certificate } : {}),
-      ...(request.certificate === undefined && request.pr !== undefined ? { pr: request.pr } : {}),
-      ...(request.certificate === undefined && request.prReport !== undefined ? { prReport: request.prReport } : {}),
-      ...(request.certificate === undefined && request.repo !== undefined ? { repo: request.repo } : {}),
-    });
+    const resolveDeployShip = ({ preferAdmission = true, expectedPr } = {}) => {
+      const targetRun = run;
+      const admission = preferAdmission ? targetRun?.qaAdmission : null;
+      const source = hasShipEvidence(admission) ? admission : hasShipEvidence(request) ? request : null;
+      if (!source) return undefined;
+      return normalizeShipBinding(source, {
+        issue: targetRun?.issue ?? request.issue,
+        head: targetRun?.head ?? request.head,
+        repo: targetRun?.repo ?? request.repo,
+        ...(expectedPr !== undefined ? { pr: expectedPr } : targetRun?.pr !== undefined ? { pr: targetRun.pr } : {}),
+      });
+    };
     const refreshUngated = () => { try {
       const prev = gateOf();
-      if (prev?.state !== 'not-connected' || (!request.certificate && request.pr === undefined && !request.prReport) || !qaSource()) return;
-      const seen = ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ...shipQaFields(), state: prev.tester?.basis });
+      if (prev?.state !== 'not-connected' || !qaSource()) return;
+      const ship = resolveDeployShip();
+      if (!ship) return;
+      const seen = ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ship, state: prev.tester?.basis });
       // Only a report read to a verdict is new; a host state that names no task here adds nothing.
       if (Object.values(seen.tester.scopes ?? {}).some(scope => scope?.finished === true && scope.state !== 'none'))
         save(gateFile(request.root, request.issue, request.head), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason, ...seen, at: now() }));
@@ -638,8 +646,9 @@ export async function runDeploy(command, request, clock = {}) {
           && filesIn(path.dirname(runFile)).map(file => readJson(file)).find(row => row.head !== request.head && row.merge && row.qaRevision === null);
         if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
           lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
+        const mergeShip = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
         let qa;
-        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, ...shipQaFields(),
+        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, ...(mergeShip ? { ship: mergeShip } : {}),
           ...(snapshot ? { state: snapshot } : {}) }); }
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         testerLine = qa.state === 'not-connected' ? qa.reason : null;
@@ -662,7 +671,7 @@ export async function runDeploy(command, request, clock = {}) {
           // (`expectations`). A failed one reaches the closeout with its lists but is not finished: a red task verdict
           // stops the read before an open project pass. A pass open or a report not yet published is not finished.
           if (qaRecipeSource(config)) try {
-            qa = { ...qa, ...ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ...shipQaFields(), state: snapshot }) };
+            qa = { ...qa, ...ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ...(mergeShip ? { ship: mergeShip } : {}), state: snapshot }) };
             record();
           } catch { /* the polish input then asks for it */ }
         } else if (qa.lists || fs.existsSync(file)) record();
@@ -710,10 +719,10 @@ export async function runDeploy(command, request, clock = {}) {
       if (!run.release && isPackRelease()) run.release = true;
       delete run.prValidationCheck;
       const keepQaAdmission = snapshot => {
+        const ship = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
         run.qaAdmission = {
-          ...(request.certificate !== undefined
-            ? { shipCertificate: request.certificate }
-            : { pr: binding.pr, ...(request.prReport !== undefined ? { prReport: request.prReport } : {}), repo: request.repo }),
+          ship,
+          ...(request.certificate !== undefined ? { shipCertificate: request.certificate } : {}),
           state: qaGateBasis(request.root, request.issue, snapshot),
         };
       };
@@ -918,8 +927,14 @@ export async function runDeploy(command, request, clock = {}) {
     // Retain the merge's QA basis when available. Older runs consult current
     // host state and have to pass the same gate before any new release write.
     const admitRelease = state => {
-      if (gated()) requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head,
-        shipCertificate: run.qaAdmission?.shipCertificate ?? request.certificate, state });
+      if (!gated()) return;
+      let ship;
+      try { ship = resolveDeployShip(); }
+      catch (error) {
+        const qa = { state: 'failed', reason: `QA: ${error.message}` };
+        throw Object.assign(new Error(`QA: failed: ${error.message}`), { qa });
+      }
+      requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head, ...(ship ? { ship } : {}), state });
     };
     const withReleaseAdmission = writeIntent => {
       if (!gated() && underSettings(() => {

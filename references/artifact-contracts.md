@@ -72,11 +72,12 @@ and count-limit wording. Legacy records with `одна`, `too-big` and without s
 fields remain valid. The Project and Issue contract fingerprints change with
 these rules; PRD and Tech Spec contracts do not change.
 
-MONO-1132 explicitly changes PC-015, PC-016, PC-018, PC-019, PR-032, TS-035 and
-IS-034: `mono:check`, pre-write `mono:review` and independent counterchecks are
-opt-in diagnostics rather than mandatory write or approval gates (owner approval
-and orchestrator reason requirements stay intact). All four bounded contract
-fingerprints change with these rules.
+MONO-1132 explicitly changes PC-001, PC-015, PC-016, PC-018, PC-019, PR-032, TS-035 and
+IS-034: `mono:check`, pre-write `mono:review`, standalone `idea-gate.mjs route`/`design`/`tech`
+checks and independent counterchecks are opt-in diagnostics rather than mandatory
+write or approval gates (owner approval, read-back verification and orchestrator
+reason requirements stay intact). All four bounded contract fingerprints change
+with these rules.
 
 | Contract source | Rule ID | Named consumers |
 | --- | --- | --- |

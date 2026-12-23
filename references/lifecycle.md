@@ -213,7 +213,7 @@ Required:
 - Commit state reported, with commits created only when safe and configured.
 - Passing review receipt and preflight status reported (`ready`, `blocked`, `drift-candidate`, or `needs-human`; no manual Linear certificate).
 
-In orchestrated delivery (`mono:deliver`), the code review round (`gate.mjs preflight`) is mandatory before `mono:ship` and auto-merge to produce a passing review receipt for `HEAD`; standalone `gate.mjs ship` accepts optional `--preflight` without a manual Linear certificate.
+In orchestrated delivery (`mono:deliver`), the code review round (`gate.mjs preflight`) is mandatory before `mono:ship` and auto-merge to produce a passing review receipt for `HEAD`; standalone `gate.mjs ship` accepts optional `preflight` in the JSON request without a manual Linear certificate.
 
 ## Ship
 

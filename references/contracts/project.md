@@ -38,8 +38,9 @@ large size require a contextual text question about starting Tech Evaluation. Co
 that opens Tech Evaluation on the old path. Without consent, Handoff stops before
 writing a package; discussion cannot bypass Tech Evaluation. Tiny work may skip it.
 Handoff still consumes existing `mono-tech` on that old path.
-Route validation precedes all exemptions, then every required Design and Tech
-approval must pass its command. Package repairs stay with `mono:handoff`.
+Verify the recorded PRD route and any required Design or Tech approval by reading
+them back in Linear (running standalone `idea-gate.mjs` `route`/`design`/`tech`
+commands is an opt-in diagnostic). Package repairs stay with `mono:handoff`.
 
 ## PC-002 — Concise project description
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { shipBinding, validateShipCertificate } from './ship-certificate.mjs';
+import { hasShipEvidence, verifyQaShipBinding } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
 import { buildScreenCaptureDigest, compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues, selectedScreenFiles } from './qa-screen.mjs';
 import { digest as contentDigest } from './runtime.mjs';
@@ -142,14 +142,14 @@ function carriedItem(item, prior, bound) {
 
 // Expected identity comes from the caller, never from the certificate being checked.
 // `taskDir` is the host's qa/<KEY>/ folder; the gate passes it, the CLI derives it from the recheck block.
-export function validateQaCertificate(report, expected, { taskDir, acceptedScreenRemarks, earlyShip = false } = {}) {
-  return validate(report, expected, { skipShip: earlyShip, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
+export function validateQaCertificate(report, expected, { taskDir, acceptedScreenRemarks, earlyShip = false, ship, requireShip = false } = {}) {
+  return validate(report, expected, { skipShip: earlyShip, ship, requireShip, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
 }
 
 // Legacy gates also obtained Ship separately from the QA expectations. The
 // install snapshot checks the QA pair. Admission still checks Ship on every use.
 export function validateQaCertificateAtInstall(report, expected, taskDir) {
-  return validate(report, expected, { skipShip: expected.shipCertificate == null, taskDir, seen: new Set(), top: true });
+  return validate(report, expected, { skipShip: !hasShipEvidence(expected), taskDir, seen: new Set(), top: true });
 }
 
 // MONO-503: a bug is blocking (breaks an acceptance item, regresses a passing item, data, security,
@@ -347,21 +347,7 @@ function validate(report, expected, ctx) {
   const gateEligible = cert.recipeSource !== 'file' && (cert.mode === 'ship' || (cert.mode === 'main-final' && expected.polish === true));
   need(typeof cert.gateEligible === 'boolean' && cert.gateEligible === gateEligible, 'gateEligible mismatch');
   if (cert.mode === 'ship' && !ctx.skipShip) {
-    if (expected.shipCertificate === undefined && (expected.shipReport !== undefined || expected.pr !== undefined || expected.prReport !== undefined)) {
-      const ship = expected.shipReport && typeof expected.shipReport === 'object' ? expected.shipReport : {};
-      need(ship.issue === undefined || ship.issue === expected.issue, 'green ship report issue mismatch');
-      need(ship.head === undefined || ship.head === expected.head, 'green ship report head mismatch');
-      shipBinding({
-        ...ship,
-        issue: expected.issue,
-        head: expected.head,
-        ...(expected.pr !== undefined ? { pr: expected.pr } : {}),
-        ...(expected.prReport !== undefined ? { prReport: expected.prReport } : {}),
-        ...(expected.repo !== undefined ? { repo: expected.repo } : {}),
-      });
-    } else {
-      validateShipCertificate({ issue: expected.issue, head: expected.head, certificate: expected.shipCertificate });
-    }
+    verifyQaShipBinding(expected, ctx.ship, { issue: expected.issue, head: expected.head }, { requireIncoming: ctx.requireShip });
   }
   if (cert.scope === 'project') need(buildIdentity(cert.build) === buildIdentity(expected.build), 'project build changed');
   need(['behavior', 'no-behavior'].includes(cert.kind) && cert.kind === expected.kind, 'kind mismatch');

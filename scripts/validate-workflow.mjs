@@ -845,7 +845,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/project.md",
       ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "283c57a6e32a3f4d38d2ea1503d5dda38e62a657d335fb841f77b16e87e6c6f7",
+      contractFingerprint: "5562d3a64bee20e792c8f39f13ba886122e50772a577f64755c7df53b84778bd",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -7334,7 +7334,7 @@ function validateLandingSurface() {
   for (const file of ["references/worker-contract.md", "skills/implement/SKILL.md", "skills/preflight/SKILL.md", "skills/ship/SKILL.md"]) {
     const target = file.startsWith("references/") ? "landing.md" : "references/landing.md";
     requireMachineToken(target);
-    const targets = isRussianStage(file) ? [target, `<корень>/${target}`] : [target];
+    const targets = isRussianStage(file) ? [target, `<корень>/${target}`] : [target, `../../${target}`];
     if (targets.reduce((count, link) => count + read(file).split(`](${link})`).length - 1, 0) !== 1) fail(`${file}: expected one landing reference`);
   }
   for (const heading of ["Landing", "Shared paths", "Configuration", "Task fragment", "Release task", "Changelog assembly", "Merge validation", "Install", "Scheduling", "Landing journal"])

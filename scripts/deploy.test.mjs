@@ -4568,3 +4568,42 @@ test('MONO-1103 Astra blocker 5: manual release with targets pack+none stays ope
     assert.equal(f.savedRun().closedAt, undefined);
   }
 });
+
+test('MONO-1132 full merge -> local -> outcome chain passes under QA gate without manual Ship certificate and rejects tampered qaAdmission', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  releasePublication(f);
+  const expectedFile = path.join(f.root, 'qa', f.request.issue, f.request.head, 'task-expected.json');
+  const savedExpected = readJson(expectedFile);
+  delete savedExpected.shipCertificate;
+  savedExpected.ship = { issue: f.request.issue, head: f.request.head, pr: 1, repo: f.request.repo };
+  fs.writeFileSync(expectedFile, JSON.stringify(savedExpected, null, 2));
+
+  // Merge using PR-based Ship report (no manual certificate).
+  const merged = await f.call('merge', {
+    certificate: undefined,
+    pr: 1,
+    prReport: { repo: f.request.repo, pr: 1, head: f.request.head, issue: f.request.issue },
+  });
+  assert.equal(merged.state, 'merged');
+  const savedRun = f.savedRun();
+  assert.deepEqual(savedRun.qaAdmission.ship, { issue: f.request.issue, head: f.request.head, pr: 1, repo: f.request.repo });
+  assert.equal(savedRun.qaAdmission.shipCertificate, undefined);
+
+  // Tampering saved qaAdmission to foreign PR or foreign repo blocks post-merge release admission.
+  f.editRun(run => { run.qaAdmission.ship = { ...run.qaAdmission.ship, pr: 99 }; });
+  const badPr = await f.call('local', { certificate: undefined, pr: undefined });
+  assert.equal(badPr.state, 'blocked');
+  assert.match(badPr.reason, /PR number mismatch/);
+  f.editRun(run => { run.qaAdmission.ship = { ...run.qaAdmission.ship, pr: 1, repo: 'other/repo' }; });
+  const badRepo = await f.call('local', { certificate: undefined, pr: undefined });
+  assert.equal(badRepo.state, 'blocked');
+  assert.match(badRepo.reason, /repository mismatch/);
+
+  // Restoring canonical qaAdmission lets post-merge local -> outcome succeed without certificate or pr in request.
+  f.editRun(run => { run.qaAdmission.ship = { issue: f.request.issue, head: f.request.head, pr: 1, repo: f.request.repo }; });
+  const local = await f.call('local', { certificate: undefined, pr: undefined });
+  assert.equal(local.state, 'proven');
+  assert.equal((await f.call('check', { certificate: undefined, pr: undefined, kind: 'scenario', result: 'green', id: M, surface: 'local', attempt: 1 })).state, 'recorded');
+  const out = await f.call('outcome', { certificate: undefined, pr: undefined });
+  assert.equal(out.outcome, 'выкатили и проверили');
+});

@@ -97,7 +97,7 @@ stops work. The parent must reconcile through read-only queries, including
 Before a write, Idea may search for duplicates and inspect other projects.
 These reference reads grant no access to write to those objects. To link
 an approved initiative include its trusted UUID as `initiativeId` in the
-target and pass that UUID in `initiative` (`CreateProject`) or `initiatives` add (`UpdateProject`). For an owner reply before
+target and pass that UUID in `initiative` (`CreateProject`: `{"id":"<uuid>"}`, `UpdateProject`: `[{"type":"add","ids":["<uuid>"]}]`). For an owner reply before
 creation add `--caller "$stage_agent_id"` to both checks. Continue only
 the original assistant by id via SendMessage. If the owner confirmed
 the initiative after the search, add its UUID to the same target, keep

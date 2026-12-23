@@ -1,7 +1,7 @@
 import { readBaseConfig } from '../settings.mjs';
 import { greptileModeAtBase } from '../greptile-ship.mjs';
 import fs from "node:fs";
-import { shipBinding } from "../ship-certificate.mjs";
+import { normalizeShipBinding, shipBinding } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
 import crypto from "node:crypto";
@@ -340,14 +340,13 @@ export function attemptDeployContext(root, entry, report, overrides = {}) {
 
 export function landedShip(root, entry, repo, config) {
   const { report } = confirmedShip(root, entry);
-  const { repo: certificateRepo, pr } = shipBinding(report, repo);
-  repo = certificateRepo;
-  if (!repo) throw new Error("numeric ship certificate requires the record repository");
+  const ship = normalizeShipBinding(report, { issue: entry.issue, head: report.head, ...(repo !== undefined ? { repo } : {}) });
+  if (!ship.repo) throw new Error("numeric ship certificate requires the record repository");
   const pins = effectivePins(entry);
   const branch = pins.baseRef?.replace(/^refs\/remotes\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
   if (!branch || branch.startsWith("-") || /[\s~^:?*\[\\]/.test(branch)) throw new Error("landing branch unavailable in pins");
-  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, shipCertificate: report.certificate });
-  return { repo, pr, head: report.head, branch };
+  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, ship });
+  return { repo: ship.repo, pr: ship.pr, head: ship.head, branch };
 }
 
 export function landingRecords(root) {
@@ -373,7 +372,9 @@ export function attemptState(root, entry, config) {
     const fallback = path.join(entry.worktree, '.orchestrator', `${entry.issue}-phase-ship.json`);
     if (fs.existsSync(shipFile) || fs.existsSync(fallback)) {
       const { report } = confirmedShip(root, entry);
-      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, shipCertificate: report.certificate });
+      const pinsRepo = effectivePins(entry)?.shipRepo;
+      const ship = normalizeShipBinding(report, { issue: entry.issue, head: report.head, ...(pinsRepo ? { repo: pinsRepo } : {}) });
+      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, ship });
       if (!['passed', 'not-connected'].includes(qa.state)) return active(qa.reason);
     }
     if (!Number.isInteger(entry.pid) || entry.pid <= 0 || !entry.thread_id) return active("unfinished start or suspended attempt");

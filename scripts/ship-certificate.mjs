@@ -51,23 +51,159 @@ export function shipCertificateCore(certificate) {
   return lines.slice(start, end < 0 ? undefined : end).join("\n");
 }
 
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SHA40_RE = /^[a-f0-9]{40}$/;
+const GITHUB_PR_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/;
+
+function parsePrNumber(raw, label = "green ship report requires a valid PR number") {
+  const value = typeof raw === "object" && raw !== null ? raw.number : raw;
+  const pr = Number(value);
+  if (!Number.isSafeInteger(pr) || pr < 1) throw new Error(label);
+  return pr;
+}
+
 // Accept either the legacy `mono-ship green certificate` string or the new PR-based green Ship report (`pr` / `prReport`).
 export function shipBinding(report, repo) {
-  if (report?.certificate !== undefined) return validateShipCertificate(report, repo);
-  const prRaw = report?.prReport?.pr ?? (typeof report?.pr === 'object' && report.pr !== null ? report.pr.number : report?.pr);
-  const pr = Number(prRaw);
-  if (!Number.isSafeInteger(pr) || pr < 1) throw new Error("green ship report requires a valid PR number");
-  if (typeof report?.issue !== "string" || !report.issue.trim() || !/^[a-f0-9]{40}$/.test(report?.head ?? ""))
+  if (repo !== undefined && repo !== null && !REPO_RE.test(repo)) throw new Error("invalid record repository");
+  const expectedRepo = repo ?? undefined;
+  if (report?.certificate !== undefined) {
+    const bound = validateShipCertificate({ ...report, certificate: shipCertificateCore(report.certificate) }, expectedRepo);
+    if (report.pr !== undefined && report.pr !== null && parsePrNumber(report.pr, "ship certificate PR numbers mismatch") !== bound.pr)
+      throw new Error("ship certificate PR numbers mismatch");
+    if (report.prReport?.pr !== undefined && report.prReport.pr !== null && parsePrNumber(report.prReport.pr, "ship certificate PR numbers mismatch") !== bound.pr)
+      throw new Error("ship certificate PR numbers mismatch");
+    if (report.prReport?.repo !== undefined && report.prReport.repo !== null) {
+      if (typeof report.prReport.repo !== "string" || !REPO_RE.test(report.prReport.repo)) throw new Error("invalid ship report repository");
+      if (bound.repo !== undefined && report.prReport.repo !== bound.repo) throw new Error("ship certificate repository mismatch");
+    }
+    return bound;
+  }
+  if (typeof report?.issue !== "string" || !report.issue.trim() || !SHA40_RE.test(report?.head ?? ""))
     throw new Error("green ship report issue/head missing");
-  const reportHead = report?.prReport?.head ?? report?.head;
-  if (reportHead !== report.head) throw new Error("green ship report head mismatch");
-  if (report?.prReport?.issue && report.prReport.issue !== report.issue)
+  if (report?.prReport?.head !== undefined && report.prReport.head !== null && report.prReport.head !== report.head)
+    throw new Error("green ship report head mismatch");
+  if (report?.prReport?.issue !== undefined && report.prReport.issue !== null && report.prReport.issue !== report.issue)
     throw new Error("green ship report issue mismatch");
-  const reportRepo = report?.prReport?.repo ?? report?.repo ?? (typeof report?.pr === 'object' && report.pr !== null ? report.pr.repo : undefined) ?? undefined;
-  if (repo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error("invalid record repository");
-  if (reportRepo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(reportRepo)) throw new Error("invalid ship report repository");
-  if (reportRepo && repo !== undefined && reportRepo !== repo) throw new Error("ship report repository mismatch");
-  return { repo: repo ?? reportRepo, pr, head: report.head };
+
+  const urlMatch = typeof report?.prReport?.url === "string" ? GITHUB_PR_URL_RE.exec(report.prReport.url.trim()) : null;
+  const prCandidates = [];
+  if (report?.pr !== undefined && report.pr !== null) prCandidates.push(parsePrNumber(report.pr));
+  if (report?.prReport?.pr !== undefined && report.prReport.pr !== null) prCandidates.push(parsePrNumber(report.prReport.pr));
+  if (urlMatch) prCandidates.push(parsePrNumber(urlMatch[2]));
+  if (!prCandidates.length) throw new Error("green ship report requires a valid PR number");
+  const pr = prCandidates[0];
+  if (prCandidates.some(candidate => candidate !== pr)) throw new Error("green ship report PR number mismatch");
+
+  const repoCandidates = [
+    report?.prReport?.repo,
+    report?.repo,
+    typeof report?.pr === "object" && report.pr !== null ? report.pr.repo : undefined,
+    urlMatch?.[1],
+  ].filter(value => value !== undefined && value !== null);
+  let reportRepo;
+  for (const candidate of repoCandidates) {
+    if (typeof candidate !== "string" || !REPO_RE.test(candidate)) throw new Error("invalid ship report repository");
+    if (reportRepo !== undefined && candidate !== reportRepo) throw new Error("ship report repository mismatch");
+    reportRepo = candidate;
+  }
+  if (reportRepo !== undefined && expectedRepo !== undefined && reportRepo !== expectedRepo)
+    throw new Error("ship report repository mismatch");
+  return { repo: expectedRepo ?? reportRepo, pr, head: report.head };
+}
+
+export function hasShipEvidence(source) {
+  if (!source || typeof source !== "object") return false;
+  return (source.ship !== undefined && source.ship !== null)
+    || source.shipCertificate !== undefined
+    || source.certificate !== undefined
+    || (source.shipReport !== undefined && source.shipReport !== null)
+    || (source.pr !== undefined && source.pr !== null)
+    || (source.prReport !== undefined && source.prReport !== null);
+}
+
+function unwrapShipSource(source, fallback = {}) {
+  if (!source || typeof source !== "object") return null;
+  if (source.ship !== undefined && source.ship !== null) return unwrapShipSource(source.ship, fallback);
+  if (source.shipCertificate !== undefined) {
+    return {
+      issue: source.issue ?? fallback.issue,
+      head: source.head ?? fallback.head,
+      certificate: source.shipCertificate,
+      ...(source.pr !== undefined ? { pr: source.pr } : {}),
+      ...(source.prReport !== undefined ? { prReport: source.prReport } : {}),
+      ...(source.repo !== undefined ? { repo: source.repo } : {}),
+    };
+  }
+  if (source.certificate !== undefined) {
+    return {
+      ...source,
+      issue: source.issue ?? fallback.issue,
+      head: source.head ?? fallback.head,
+    };
+  }
+  if (source.shipReport !== undefined && source.shipReport !== null) {
+    const inner = source.shipReport;
+    if (typeof inner !== "object") throw new Error("green ship report must be an object");
+    return {
+      ...inner,
+      issue: inner.issue ?? source.issue ?? fallback.issue,
+      head: inner.head ?? source.head ?? fallback.head,
+    };
+  }
+  return {
+    ...source,
+    issue: source.issue ?? fallback.issue,
+    head: source.head ?? fallback.head,
+  };
+}
+
+// Single canonical Ship binding representation ({ issue, head, pr, repo? }) validated through shipBinding.
+export function normalizeShipBinding(source, expected = {}) {
+  const raw = unwrapShipSource(source, expected);
+  if (!raw) throw new Error("one green ship certificate required");
+  if (expected.issue !== undefined && raw.issue !== expected.issue)
+    throw new Error("green ship report issue mismatch");
+  if (expected.head !== undefined && raw.head !== expected.head)
+    throw new Error("green ship report head mismatch");
+  const expectedRepo = expected.repo ?? undefined;
+  const bound = shipBinding(raw, expectedRepo);
+  if (expected.pr !== undefined && expected.pr !== null) {
+    const expectedPr = parsePrNumber(expected.pr, "invalid expected PR number");
+    if (bound.pr !== expectedPr) throw new Error(`ship PR number mismatch (expected #${expectedPr}, got #${bound.pr})`);
+  }
+  return {
+    issue: raw.issue,
+    head: bound.head,
+    pr: bound.pr,
+    ...(bound.repo !== undefined ? { repo: bound.repo } : {}),
+  };
+}
+
+// Validate QA Ship binding without letting caller fields overwrite saved PR/repo identity.
+export function verifyQaShipBinding(saved, incoming, expected = {}, { requireIncoming = false } = {}) {
+  const incomingPresent = hasShipEvidence(incoming);
+  const savedPresent = hasShipEvidence(saved);
+  if (requireIncoming && !incomingPresent) {
+    return validateShipCertificate({ issue: expected.issue, head: expected.head, certificate: undefined });
+  }
+  if (incomingPresent) {
+    const incomingBound = normalizeShipBinding(incoming, expected);
+    if (savedPresent) {
+      const savedBound = normalizeShipBinding(saved, {
+        issue: incomingBound.issue,
+        head: incomingBound.head,
+        pr: incomingBound.pr,
+        ...(incomingBound.repo !== undefined ? { repo: incomingBound.repo } : expected.repo !== undefined ? { repo: expected.repo } : {}),
+      });
+      return {
+        ...incomingBound,
+        ...(incomingBound.repo === undefined && savedBound.repo !== undefined ? { repo: savedBound.repo } : {}),
+      };
+    }
+    return incomingBound;
+  }
+  if (savedPresent) return normalizeShipBinding(saved, expected);
+  return validateShipCertificate({ issue: expected.issue, head: expected.head, certificate: undefined });
 }
 
 // Shared publication/landing validation; confirmation is a separate barrier.

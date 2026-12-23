@@ -1133,12 +1133,22 @@ test('MONO-529 review 2: a remark without bug fields is matched by its certifica
   assert.deepEqual(run({ ...legacy, item: 'L05' }).map(row => row.bug), ['R1'], 'another item is another finding');
 });
 
-test('MONO-1132 ship mode accepts PR-based Ship binding without legacy certificate and rejects mismatched head/issue', t => {
+test('MONO-1132 ship mode accepts canonical Ship binding without legacy certificate and rejects foreign repo/PR/prReport mismatch', t => {
   const { cert, expected, check } = fixture(t);
   const { shipCertificate: _omitted, ...withoutCert } = expected;
-  assert.equal(check(cert, { ...withoutCert, pr: 42, repo: 'acme/app' }).verdict, 'passed');
-  assert.equal(check(cert, { ...withoutCert, shipReport: { issue: expected.issue, head: expected.head, pr: 42, repo: 'acme/app' } }).verdict, 'passed');
+  const goodShip = { issue: expected.issue, head: expected.head, pr: 42, repo: 'acme/app' };
+  const matchingPrReport = { repo: 'acme/app', pr: 42, head: expected.head, issue: expected.issue };
+  assert.equal(check(cert, { ...withoutCert, ship: goodShip }).verdict, 'passed');
+  assert.equal(check(cert, { ...withoutCert, pr: 42, repo: 'acme/app', prReport: matchingPrReport }).verdict, 'passed');
+  assert.equal(validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: goodShip, requireShip: true }).verdict, 'passed');
+  // Mismatched prReport.pr or prReport.repo rejected.
+  assert.throws(() => check(cert, { ...withoutCert, pr: 42, repo: 'acme/app', prReport: { ...matchingPrReport, pr: 99 } }), /PR number mismatch/);
+  assert.throws(() => check(cert, { ...withoutCert, pr: 42, repo: 'acme/app', prReport: { ...matchingPrReport, repo: 'other/repo' } }), /repository mismatch/);
+  // Mismatched head or issue rejected.
   assert.throws(() => check(cert, { ...withoutCert, shipReport: { issue: expected.issue, head: 'f'.repeat(40), pr: 42 } }), /head mismatch/);
   assert.throws(() => check(cert, { ...withoutCert, shipReport: { issue: 'EXAMPLE-99', head: expected.head, pr: 42 } }), /issue mismatch/);
+  // Foreign incoming repo or PR never overwrites saved binding.
+  assert.throws(() => validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: { ...goodShip, pr: 99 }, requireShip: true }), /PR number mismatch/);
+  assert.throws(() => validateQaCertificate({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }, { ...withoutCert, ship: goodShip }, { ship: { ...goodShip, repo: 'other/repo' }, requireShip: true }), /repository mismatch/);
   assert.throws(() => check(cert, withoutCert), /ship certificate/);
 });
