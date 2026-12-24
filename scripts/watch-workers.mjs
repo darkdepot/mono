@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -16,8 +16,6 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 //   (c) a non-empty log with no valid JSON events -> spawn-fail,
 //       immediately, without waiting for any age threshold; a non-JSON
 //       first line followed by valid events is contamination and warns once;
-//   (c2) an atomically pre-registered gate attempt with an empty log and null
-//       process identity stays quiet for one startup window, then spawn-fail;
 //   (d) a log that stopped growing with no writer process evidence
 //       (registry pid gone, or silent for 2x the stall threshold) -> dead.
 //       MONO-504: its detail ends with cause=capacity|rate-limit|network|other from the log's last CLI event.
@@ -27,12 +25,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 // as fresh as the log's last event, or within one stall threshold behind it
 // (the CLI appends its final shutdown events to the log just after the worker
 // writes the report), and never older than the log file's creation time (a
-// prior attempt's report proves nothing about a retry's writer). A fresh
-// usable gate-ack suppresses them on the same bounded predicate: `gates-passed`
-// waits for resume, while `blocked` waits for its stage report or consumption.
-// When the current registry entry carries `gates`, the shared ack read requires
-// exact set equality for `gates-passed`; `blocked` accepts a non-empty subset
-// but still rejects foreign or duplicate names.
+// prior attempt's report proves nothing about a retry's writer).
 //
 // Parked and green events: the newest correlated stage report or phase capsule
 // of the registered attempt that stopped (parked, blocked, needs-decision,
@@ -40,7 +33,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 // EVENT:parked / EVENT:green with reason, next and phase, and repeats every
 // --repeat-sec until a resume, a new attempt or deregistration.
 //
-// Report and gate-ack events apply to managed CLI workers with a
+// Report events apply to managed CLI workers with a
 // correlated A5 identity and use file mtime+size as the in-process version
 // key. Idle follows the A5 retirement contract: registry entries remain
 // active until deploy closeout removes them; control active/draining never
@@ -102,22 +95,10 @@ const RUNNING_COMMAND_LIMIT_MS = 60 * 60 * 1000;
 const LOG_SCAN_MAX_BYTES = 256 * 1024;
 const LOG_PENDING_MAX_CHARS = 64 * 1024;
 const DETAIL_SNIPPET_LENGTH = 80;
-// A gate-ack is a handful of gate entries; anything larger is not one, and the
-// bound keeps a worker-controlled path from feeding the watcher unbounded data.
-const GATE_ACK_MAX_BYTES = 64 * 1024;
-// How long a gate pause may suppress liveness, as a multiple of the stall
-// threshold. The pause waits on the orchestrator applying a couple of Linear
-// mutations and resuming — seconds, not hours — so suppression that outlives
-// this bound is describing a stuck handshake, not a healthy wait.
-const GATE_PAUSE_SUPPRESSION_STALLS = 4;
 // Allowance for coarse filesystem timestamp granularity when deciding whether
-// an ack is dated in the future. Seconds-resolution filesystems exist; this is
+// a report is dated in the future. Seconds-resolution filesystems exist; this is
 // not a tolerance for worker-chosen future dates.
 const FS_TIMESTAMP_SLACK_MS = 1_000;
-// The registry is orchestrator-owned, but wall clocks can step. A small,
-// explicit allowance covers publication/scan skew without letting a malformed
-// future timestamp silence liveness until that future arrives.
-const INACTIVE_SPAWN_FUTURE_SKEW_MS = 5_000;
 
 // <ISSUE-KEY>-<stage>.jsonl or <ISSUE-KEY>-<stage>-a<attempt>.jsonl,
 // where <stage> itself may contain hyphens (e.g. mono-implement).
@@ -128,13 +109,13 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
   console.error(`  --stall-sec <n>     Stall threshold (config stallSec, otherwise ${DEFAULT_STALL_SEC}; minimum ${MIN_STALL_SEC})`);
   console.error(`  --hang-sec <n>      Awake no-progress hang threshold (config hangSec, otherwise ${DEFAULT_HANG_SEC})`);
-  console.error("  --config <file>     Product delivery config; validate ackWaitSec against the effective threshold");
+  console.error("  --config <file>     Product delivery config");
   console.error("  --repo <owner/repo> GitHub repo to monitor for late merged-PR bot remarks (repeatable)");
   console.error(`  --late-remark-interval-sec <n> Awake interval for late merged-PR bot remark checks (default ${DEFAULT_LATE_REMARK_INTERVAL_SEC})`);
   console.error(`  --linear-sync-interval-sec <n> Awake interval for batched EVENT:linear-sync notifications (default ${DEFAULT_NOTIFY_INTERVAL_SEC})`);
@@ -280,7 +261,6 @@ try {
 } catch {}
 const emittedReportVersions = new Map();
 const emittedRejectedPhaseVersions = new Map();
-const emittedGateAckVersions = new Map();
 const logInspectionStates = new Map();
 const commandObservations = new Map();
 const progressObservations = new Map();
@@ -425,7 +405,6 @@ function inspectLog(filePath, transport) {
         completeLineCount: 0,
         hasJsonEvent: false,
         hasThreadStarted: false,
-        terminalTargetSize: null,
         commands: new Set(),
         commandRun: {},
         turnOutcome: null,
@@ -437,10 +416,9 @@ function inspectLog(filePath, transport) {
     }
 
     const buffer = Buffer.alloc(LOG_READ_BYTES);
-    const scanTargetSize = state.terminalTargetSize ?? stat.size;
     let remaining = Math.min(
       LOG_SCAN_MAX_BYTES,
-      Math.max(0, scanTargetSize - state.offset)
+      Math.max(0, stat.size - state.offset)
     );
     while (remaining > 0) {
       const requested = Math.min(LOG_READ_BYTES, remaining);
@@ -487,7 +465,6 @@ function inspectLog(filePath, transport) {
         }
         if (event !== null && transport.startIdentity(event) !== null) {
           state.hasThreadStarted = true;
-          state.terminalTargetSize = null;
         }
         if (transport.transport === "codex-cli") {
           if (event?.type === "thread.started") {
@@ -513,7 +490,6 @@ function inspectLog(filePath, transport) {
       }
       if (trailingEvent !== null && transport.startIdentity(trailingEvent) !== null) {
         state.hasThreadStarted = true;
-        state.terminalTargetSize = null;
       }
     }
     const hasIncompleteTrailing = state.pendingOverflow || (state.pending.trim().length > 0 && trailingEvent === null);
@@ -534,12 +510,11 @@ function inspectLog(filePath, transport) {
       hasThreadStarted: state.hasThreadStarted,
       hasCompleteLine: state.completeLineCount > 0,
       hasTrailingPartial: state.pendingOverflow || state.pending.length > 0,
-      observedSize: stat.size,
       caughtUp: state.offset >= stat.size,
       commandRun: state.offset >= stat.size && state.commands.size
         ? state.commandRun : null,
       scanComplete:
-        state.hasThreadStarted || state.offset >= scanTargetSize,
+        state.hasThreadStarted || state.offset >= stat.size,
       turnOutcome: state.offset >= stat.size ? effectiveTurnOutcome : null,
       progressCount: state.progressCount,
       hasNonProgressTail: state.hasNonProgressTail,
@@ -548,12 +523,6 @@ function inspectLog(filePath, transport) {
   } finally {
     fs.closeSync(descriptor);
   }
-}
-
-function freezeLogInspectionTarget(filePath, observedSize) {
-  const state = logInspectionStates.get(filePath);
-  if (state === undefined || state.terminalTargetSize !== null) return;
-  state.terminalTargetSize = Math.max(state.offset, observedSize);
 }
 
 function loadRegistry(registryPath) {
@@ -642,8 +611,7 @@ function collectLatestLogs(logsDir, registry = null) {
   return latestByIssue;
 }
 
-// The freshness predicate every intentional-stop artefact shares. A report or
-// a gate-ack proves something about THIS log's writer only when it is at
+// A report proves something about THIS log's writer only when it is at
 // least as new as the log file's creation (a prior attempt's file proves
 // nothing about a retry) and no more than one stall threshold behind the
 // log's last event (the CLI appends its shutdown tail just after the worker
@@ -655,263 +623,10 @@ function isFreshForLog(stat, log) {
   );
 }
 
-// Gate-ack of the two-phase dispatch handshake (skills/orchestrator/references/dispatch.md,
-// "## Two-Phase Dispatch Handshake"): the worker passed its start gates and
-// stopped, waiting for the orchestrator to apply the dispatch's lifecycle
-// moves and resume it. Its shape is deliberately minimal and carries no pack
-// identity, so it is correlated through the registry entry and the log it
-// belongs to, never through fields of its own.
-//
-// The ack is the only evidence the gates ran, so it is validated whole and
-// fails closed: a non-empty `gates` array of well-formed entries, and
-// `gates-passed` only when every entry passed. An ack claiming `gates-passed`
-// over a blocked gate is self-contradictory and is treated as no ack at all.
-// Every usable ack suppresses liveness for the bounded gate/report handoff:
-// `gates-passed` waits for resume, while `blocked` waits for its ordinary stage
-// report or consumption. When the registry carries the dispatch's gate list,
-// the shared read boundary also requires exact set equality for `gates-passed`,
-// while `blocked` may carry a non-empty subset with no foreign names. It checks
-// this before either delivery or suppression sees the ack; an absent or
-// malformed registry list makes an existing ack unusable.
-//
-// Lifecycle: the orchestrator consumes the ack by renaming it — to
-// `<ISSUE-KEY>-gate-ack.applied.json` once the worker is resumed AND its new
-// writer registered, or to `<ISSUE-KEY>-gate-ack.rejected.json` when the ack
-// fails its gate-list coverage check. Either rename is what re-arms stall/dead,
-// since the resumed worker appends to the same stage log and a retained ack
-// would keep suppressing them. Renaming any earlier than the registration is
-// its own defect: the gate-phase pid is already gone, so an unsuppressed window
-// would report a healthy resume as dead (skills/orchestrator/references/dispatch.md, step 5).
-function isGateEntry(entry) {
-  return (
-    entry !== null &&
-    typeof entry === "object" &&
-    !Array.isArray(entry) &&
-    typeof entry.gate === "string" &&
-    entry.gate.length > 0 &&
-    (entry.status === "pass" || entry.status === "blocked") &&
-    typeof entry.evidence === "string" &&
-    entry.evidence.length > 0
-  );
-}
-
-function readGateAckAt(ackPath, log) {
-  // Open ONCE and decide everything from that descriptor — never check a
-  // pathname and then reopen it. The fallback ack path lives inside the
-  // worker's own worktree, so it is worker-controlled: between a path-based
-  // check and a path-based read, the file can be swapped for a symlink, FIFO,
-  // or device (TOCTOU). This watcher is synchronous and single-threaded, so
-  // opening a FIFO would block it forever and a device such as /dev/zero would
-  // read without bound — either one silently ends ALL liveness monitoring for
-  // every worker, which is the exact opposite of what an ack is for.
-  //
-  // O_NOFOLLOW refuses a symlink at open time; O_NONBLOCK keeps a FIFO from
-  // blocking the open itself. Type and size then come from fstat on the
-  // descriptor already held, and the read never resolves the path again.
-  let fd;
-  try {
-    fd = fs.openSync(ackPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  } catch {
-    return null;
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > GATE_ACK_MAX_BYTES) return null;
-
-    const buffer = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < stat.size) {
-      let bytesRead;
-      try {
-        bytesRead = fs.readSync(fd, buffer, offset, stat.size - offset, offset);
-      } catch {
-        return null;
-      }
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-    }
-
-    let ack;
-    try {
-      ack = JSON.parse(buffer.subarray(0, offset).toString("utf8"));
-    } catch {
-      return null;
-    }
-    if (ack?.issue !== log.issue || ack.phase !== "gate") return null;
-    if (ack.status !== "gates-passed" && ack.status !== "blocked") return null;
-    if (!Array.isArray(ack.gates) || ack.gates.length === 0) return null;
-    if (!ack.gates.every(isGateEntry)) return null;
-    // Gate names are unique. A repeated name can otherwise stand in for an
-    // omitted one under any coverage check that counts entries rather than
-    // comparing the set, and this artifact authorizes lifecycle mutations.
-    const gateNames = ack.gates.map((entry) => entry.gate);
-    if (new Set(gateNames).size !== gateNames.length) return null;
-    // The invariant runs BOTH ways. `gates-passed` over a gate that did not
-    // pass would authorize a move on failed gates; `blocked` over gates that
-    // all passed is the mirror defect and no less costly — it is consumed as a
-    // real refusal, the lifecycle move never lands, and a dispatch whose gates
-    // actually passed is stranded. Either contradiction is no usable ack.
-    if (ack.status === "gates-passed" && !ack.gates.every((entry) => entry.status === "pass")) return null;
-    if (ack.status === "blocked" && !ack.gates.some((entry) => entry.status === "blocked")) return null;
-    return { ackPath, stat, status: ack.status, gateNames };
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-// `gates` is the durable list dispatched for this attempt. An absent or
-// malformed value fails closed whenever an ack exists: there is no form-only
-// legacy branch. Entries without an ack never reach this consumer boundary.
-//
-// Validate the complete element shape before the Set operation. That keeps a
-// partially valid array from influencing comparison and leaves the registry
-// snapshot untouched for every consumer of this scan.
-function readRegistryGates(registryEntry) {
-  if (!Object.prototype.hasOwnProperty.call(registryEntry ?? {}, "gates")) {
-    return null;
-  }
-  const gates = registryEntry.gates;
-  if (!Array.isArray(gates) || gates.length === 0) return null;
-  for (const gate of gates) {
-    if (typeof gate !== "string" || gate.length === 0) return null;
-  }
-  const gateNames = new Set(gates);
-  if (gateNames.size !== gates.length) return null;
-  return { gateNames };
-}
-
-// A gate-carrying attempt is durably registered before its process starts.
-// That narrow state is identified entirely from existing registry fields: no
-// new selector is added to workers.json. While the attempt log is still empty,
-// null process identity means startup is in progress rather than worker death.
-// A partial first JSON event, including one after a complete contamination
-// line, remains startup. Only a valid thread.started event completes startup;
-// other JSON events and non-JSON contamination remain bounded until timeout.
-function isInactiveGateRegistryEntry(registryEntry) {
-  if (!["mono-implement", "mono-deliver"].includes(registryEntry?.stage)) return null;
-  if (registryEntry.thread_id !== null) return null;
-  if (registryEntry.pid !== null && !(registryEntry.stage === "mono-deliver" && Number.isInteger(registryEntry.pid) && registryEntry.pid > 0)) return null;
-  if (readRegistryGates(registryEntry) === null) return null;
-  if (typeof registryEntry.log !== "string") return null;
-  return true;
-}
-
-function inactiveGateSpawnState(log, registryEntry, nowMs) {
-  if (!isInactiveGateRegistryEntry(registryEntry)) return null;
-  if (path.resolve(expandHome(registryEntry.log)) !== path.resolve(log.filePath)) return null;
-  const spawnedAtMs = Date.parse(registryEntry.spawned_at);
-  if (
-    !Number.isFinite(spawnedAtMs) ||
-    spawnedAtMs > nowMs + INACTIVE_SPAWN_FUTURE_SKEW_MS
-  ) {
-    return { spawnedAtMs: null, invalidTimestamp: true };
-  }
-  return { spawnedAtMs, invalidTimestamp: false };
-}
-
-// The mailbox path and the sandbox fallback the protocol permits under the
-// worker's own worktree. An ack the watcher cannot see reads as a dead worker,
-// which would send the healing ladder against a contracted wait.
-//
-// The ack file is numbered by ATTEMPT, exactly as the attempt logs are and for
-// the same stated reason. Timestamps cannot tell overlapping writers apart: a
-// superseded attempt that is still alive can write after its successor's log
-// was born, and its ack would then look fresh for that successor. Since a retry
-// carries the same gate names, no set-equality check downstream would notice
-// either — the orchestrator would apply lifecycle moves and resume a worker on
-// gates that worker never ran, which is the one thing this protocol exists to
-// prevent. The attempt number in the path is what makes an ack belong to the
-// writer that produced it.
-//
-// Both locations are evaluated and the CURRENT candidate wins: a structurally
-// valid mailbox ack left over from an earlier write must not shadow the fresh
-// fallback ack of the worker actually paused right now.
-function readGateAck(reportsDir, log, registryEntry) {
-  // No attempt number means no attempt identity to bind to. Logs are numbered
-  // from -a1 by contract, so this is a malformed or legacy log; failing closed
-  // costs only a suppression the handshake never promised for it.
-  if (!Number.isInteger(log.attempt)) return null;
-  const ackBase = `${log.issue}-gate-ack-a${log.attempt}`;
-  const ackName = `${ackBase}.json`;
-  const worktree =
-    typeof registryEntry?.worktree === "string" ? path.resolve(expandHome(registryEntry.worktree)) : null;
-  const ackDirs = [reportsDir, ...(worktree === null ? [] : [path.join(worktree, ".orchestrator")])];
-
-  // Three consumption states, one meaning: this attempt's ack is spent.
-  // `.applied` after a resume, `.rejected` for a coverage failure, `.blocked`
-  // for a valid ack whose gates did not pass — that last one is a normal
-  // outcome and still needs a state, or it redelivers on every watcher restart.
-  //
-  // Consumption is per ATTEMPT, not per file. Both locations may hold a fresh
-  // ack, only one of them is ever selected, and the rename lands on that one —
-  // so without this the unselected leftover becomes current on the next scan
-  // and delivers a second gate-ack, suppresses execution-phase liveness, and,
-  // when the two disagree, drives the opposite status branch. A consumed
-  // marker in EITHER location is a tombstone for the whole attempt.
-  for (const dir of ackDirs) {
-    for (const suffix of ["applied", "rejected", "blocked"]) {
-      if (fs.existsSync(path.join(dir, `${ackBase}.${suffix}.json`))) return null;
-    }
-  }
-
-  // An attempt has exactly ONE ack. The mailbox path and the sandbox fallback
-  // are two places it MAY live, never two acks to choose between.
-  //
-  // Choosing between them was the mistake. Every ranking rule tried here —
-  // newest wins, fresh-first, valid-only — handed the gate to whichever file
-  // happened to score best, which is how a stale, a mid-write, or a
-  // future-dated artifact could outrank the current one and authorize a
-  // lifecycle move on superseded evidence. Two files for one attempt is a
-  // contradiction about which gates ran, and a contradiction fails closed:
-  // delivering nothing costs a stall the orchestrator reconciles, delivering
-  // the wrong ack costs the gate itself.
-  //
-  // Presence is tested with lstat, which opens nothing: a hostile entry counts
-  // toward the contradiction without being read, and the survivor is validated
-  // by readGateAckAt below.
-  const present = ackDirs
-    .map((dir) => path.join(dir, ackName))
-    .filter((ackPath) => {
-      try {
-        fs.lstatSync(ackPath);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-  if (present.length !== 1) return null;
-
-  // Do not evaluate the gate-list consumer rule for ordinary entries without
-  // an ack. Once exactly one candidate exists, validate the complete registry
-  // value before ack parsing performs any gate-name Set operation.
-  const registryGates = readRegistryGates(registryEntry);
-  if (registryGates === null) return null;
-  const ack = readGateAckAt(present[0], log);
-  if (ack === null) return null;
-  const hasForeignGate = !ack.gateNames.every((gateName) => registryGates.gateNames.has(gateName));
-  const incompletePassedAck =
-    ack.status === "gates-passed" && ack.gateNames.length !== registryGates.gateNames.size;
-  if (hasForeignGate || incompletePassedAck) return null;
-  // Future-dated acks are rejected HERE, at the one read boundary, not only in
-  // the suppression branch: a check that lives in one consumer still lets the
-  // artifact be delivered and still lets it count as evidence. The worker sets
-  // its own mtime on the fallback path, and this watcher shares its clock.
-  //
-  // The comparison is against a reading taken NOW, after the file was read —
-  // never the scan-start clock. A worker that acks while the scan is already
-  // running writes a perfectly legitimate mtime that is nonetheless later than
-  // scan start, and rejecting it there would call a worker dead in the same
-  // scan in which it completed its gate pause. The allowance covers coarse
-  // filesystem timestamp granularity, nothing more.
-  if (ack.stat.mtimeMs > Date.now() + FS_TIMESTAMP_SLACK_MS) return null;
-  return ack;
-}
-
 function hasPackIdentity(value) { return identity(value); }
 
-// Shared correlation surface for the two delivery events: only a managed CLI
-// worker whose registry entry names this exact log, this stage, and a full
-// A5 identity can produce a `report` or a `gate-ack`.
+// Only a managed CLI worker whose registry entry names this exact log, this
+// stage, and a full A5 identity can produce a `report`.
 function isCorrelatedDeliveryLog(log, registryEntry) {
   // Desktop and fallback transports deliberately have no JSONL correlation
   // surface. Their deliveries remain under the orchestrator's polling
@@ -923,23 +638,13 @@ function isCorrelatedDeliveryLog(log, registryEntry) {
   return registryLogPath === log.filePath && hasPackIdentity(registryEntry);
 }
 
-// The handshake exists only where a dispatch can carry a lifecycle move, and
-// that is the implement stage: preflight and ship advances carry none and have
-// no gate phase at all (skills/orchestrator/references/dispatch.md). An ack sitting beside any
-// other stage's log is spurious, and must neither deliver nor suppress.
-const GATE_PHASE_STAGE = "mono-implement";
-
-// The ack belongs to the attempt the REGISTRY names, never to whichever log
-// happens to carry the newest mtime. collectLatestLogs selects by mtime, so a
-// superseded attempt that is still appending outranks the current one; its path
-// then fails correlation, the current attempt's ack is never read, and a worker
-// sitting in a contracted gate pause is reported stalled or dead. Building the
-// ack's log context from the registry entry fixes that without touching which
-// log drives the pre-existing liveness checks: it can only ever add a
-// suppression, never an event.
+// The log of the attempt the REGISTRY names, never whichever log happens to
+// carry the newest mtime. collectLatestLogs selects by mtime, so a superseded
+// attempt that is still appending outranks the current one; its path then fails
+// correlation and the current attempt would lose its report and liveness checks.
 function registryGateAckLog(issueKey, registryEntry) {
   if (!workerTransport(registryEntry?.transport)?.correlatesReports) return null;
-  if (![GATE_PHASE_STAGE, "mono-deliver"].includes(registryEntry.stage)) return null;
+  if (!["mono-implement", "mono-deliver"].includes(registryEntry.stage)) return null;
   if (!hasPackIdentity(registryEntry)) return null;
   const filePath =
     typeof registryEntry.log === "string" ? path.resolve(expandHome(registryEntry.log)) : null;
@@ -963,47 +668,8 @@ function registryGateAckLog(issueKey, registryEntry) {
   };
 }
 
-// Delivery asks only whether the ack BELONGS to this attempt, not whether the
-// attempt is still paused. isFreshForLog additionally requires the ack to sit
-// within one stall threshold of the log's latest event, which is right for
-// suppression but wrong for delivery: after a resume the worker's own execution
-// advances that same log, so an ack left unconsumed by the crash window would
-// stop being delivered exactly when the consumer most needs to see it — the
-// stage report would then arrive alone and the ambiguity reconciliation the
-// protocol requires would never be triggered. Suppression keeps the stricter
-// test in checkLog; only an ack predating this attempt's log is rejected here.
-function ackBelongsToAttempt(stat, log) {
-  return stat.mtimeMs >= log.stat.birthtimeMs;
-}
-
-function checkGateAck(log, gateAck, nowMs) {
-  if (gateAck === null || !ackBelongsToAttempt(gateAck.stat, log)) return;
-
-  const version = `${gateAck.stat.mtimeMs}:${gateAck.stat.size}`;
-  if (emittedGateAckVersions.get(gateAck.ackPath) === version) return;
-  emittedGateAckVersions.set(gateAck.ackPath, version);
-  emitEvent(
-    "gate-ack",
-    log.issue,
-    // The FULL path, never the basename: the mailbox and worktree-fallback
-    // acks share a filename and can coexist while disagreeing, so a basename
-    // would leave the consumer free to coverage-check a different artifact
-    // than the one validated here — and authorize a lifecycle move on gate
-    // evidence this watcher never saw.
-    // Not "fresh": delivery only establishes that the ack belongs to this
-    // attempt, and a retained crash-window ack is delivered long after the
-    // pause ended. Calling it fresh would tell the consumer the worker is still
-    // waiting, which is exactly the thing it must reconcile rather than assume.
-    `gate-ack ${gateAck.ackPath} status ${gateAck.status} belongs to this attempt and is registry-correlated (version ${version})`,
-    `gate-ack:${gateAck.ackPath}:${version}`,
-    nowMs
-  );
-}
-
 // The stage report for this log, when one exists that is fresh and fully
-// correlated. Split out of checkReport so gate-ack delivery can defer to it:
-// a completed stage report proves execution already resumed, and v2 freshness
-// semantics stay exactly as they were.
+// correlated.
 function correlatedReport(log, reportsDir, registryEntry) {
   if (!isCorrelatedDeliveryLog(log, registryEntry)) return null;
 
@@ -1046,28 +712,6 @@ function checkReport(log, report, nowMs) {
     `report:${reportPath}:${version}`,
     nowMs
   );
-}
-
-// `log` here is the ATTEMPT log: the scan passes the registry-named attempt when
-// there is one and the mtime-selected log otherwise. Driving liveness from the
-// selected log let a superseded attempt that kept writing trip the healthy early
-// return, so the current attempt's pause bound was never reached and a stuck
-// dispatch could stay silent forever — the recovery guarantee this protocol adds
-// was unreachable exactly when it was needed. Orchestrator amendment 2 on
-// MONO-47 authorises this over the dispatch's additive-only-v3 constraint;
-// without a registry context the behaviour is unchanged.
-function waitingContinuation(log, entry, nowMs, getPower = powerEvents) {
-  if (entry?.handshake !== "wait" || entry.attempt !== log.attempt || !isCorrelatedDeliveryLog(log, entry)) return false;
-  const consumedAt = Date.parse(entry.last_wait?.consumedAt), wallAge = nowMs - consumedAt;
-  if (!Number.isFinite(consumedAt) || wallAge < 0 || log.stat.mtimeMs >= consumedAt) return false;
-  const awakeAge = wallAge >= args.stallSec * 1000 ? awakeWindow(consumedAt, nowMs, getPower(consumedAt)).ms : wallAge;
-  if (awakeAge >= args.stallSec * 1000) return false;
-  if (!entry.procStart || !entry.thread_id || entry.last_wait.pid !== entry.pid ||
-      entry.last_wait.procStart !== entry.procStart || entry.last_wait.thread_id !== entry.thread_id ||
-      writerPidState(entry) !== "alive" || processStart(entry.pid) !== entry.procStart) return false;
-  const name = `${log.issue}-gate-ack-a${log.attempt}.applied.json`;
-  const candidates = [path.join(args.root, "reports", name), ...(typeof entry.worktree === "string" ? [path.join(entry.worktree, ".orchestrator", name)] : [])];
-  return candidates.some(file => readGateAckAt(file, log)?.status === "gates-passed");
 }
 
 function emitDeath(event, issue, detail, entry, log, nowMs) {
@@ -1143,19 +787,8 @@ function cachedProgressStop(root, issue, attempt) {
   return stop;
 }
 
-function emitDeliveryWarnings(entry, gateAck, nowMs, getPower = powerEvents) {
+function emitDeliveryWarnings(entry, nowMs) {
   if (entry?.stage !== "mono-deliver") return;
-  let config;
-  try { config = deliveryConfig(entry.config ?? args.config); } catch { config = deliveryConfig(); }
-  if (gateAck?.status === "gates-passed") {
-    const start = gateAck.stat.mtimeMs, key = `ack-warning:${entry.issue}:${entry.attempt}`;
-    const since = Math.max(start, emittedAt.get(key) ?? start), interval = config.ackWaitSec * 1000;
-    if (nowMs - since >= interval) {
-      const events = getPower(since);
-      if (awakeWindow(since, nowMs, events).ms >= interval)
-        emitEvent("deadline", entry.issue, `ackWaitSec exceeded; waiting for lifecycle read-back; ${awakeWindow(start, nowMs, events).text}`, key, nowMs, 0);
-    }
-  }
   const file = path.join(args.root, "reports", `${entry.issue}-ship-wait-a${entry.attempt}.json`);
   let state;
   try {
@@ -1183,7 +816,10 @@ function isDecisionWaitPhase(latestPhase, log, entry) {
   return false;
 }
 
-function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, latestPhase = null, getPower = powerEvents) {
+// `log` here is the ATTEMPT log: the scan passes the registry-named attempt when
+// there is one and the mtime-selected log otherwise, so a superseded attempt that
+// keeps writing cannot hide the silence of the current one.
+function checkLog(log, report, registry, nowMs, phasePending = false, latestPhase = null, getPower = powerEvents) {
   const registryEntry = registry[log.issue];
   if (isStopRequested(registryEntry)) {
     commandObservations.delete(log.filePath);
@@ -1197,7 +833,6 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
   const wallAgeMs = Math.max(0, nowMs - activityMs);
   const awakeAgeMs = wallAgeMs >= args.stallSec * 1000 ? awakeWindow(activityMs, nowMs, getPower(activityMs)).ms : wallAgeMs;
   const ageSec = Math.round(awakeAgeMs / 1000);
-  const inactiveSpawn = inactiveGateSpawnState(log, registryEntry, nowMs);
   const pidState = writerPidState(registryEntry);
   const decisionWait = isDecisionWaitPhase(latestPhase, log, registryEntry);
   const commandRun = transport.runningCommandState?.(registryEntry) ?? inspection.commandRun;
@@ -1235,53 +870,6 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     return;
   }
 
-  // The producer barrier intentionally exposes an inactive registry entry
-  // before Codex can emit thread.started. Any output without a valid
-  // thread.started remains bounded startup — empty, partial, contamination,
-  // another JSON event, or a completed non-JSON line. The same stall threshold
-  // is its spawn timeout; after it expires, report spawn-fail so the
-  // orchestrator retires the inactive entry before pre-registering a retry.
-  if (inactiveSpawn !== null && !inspection.hasThreadStarted) {
-    if (inactiveSpawn.invalidTimestamp) {
-      emitEvent(
-        "spawn-fail",
-        log.issue,
-        `inactive gate spawn has invalid or future-dated spawned_at (${log.name})`,
-        `spawn-fail:inactive-time:${log.name}`,
-        nowMs
-      );
-      return;
-    }
-    const startupWallMs = Math.max(0, nowMs - inactiveSpawn.spawnedAtMs);
-    const startupAgeMs = startupWallMs >= args.stallSec * 1000
-      ? awakeWindow(inactiveSpawn.spawnedAtMs, nowMs, getPower(inactiveSpawn.spawnedAtMs)).ms
-      : startupWallMs;
-    if (startupAgeMs < args.stallSec * 1000) return;
-    if (!inspection.scanComplete) {
-      // Freeze the timeout snapshot once. Later appends cannot postpone the
-      // decision forever, while bytes already present remain eligible to
-      // prove that this attempt did reach thread.started.
-      freezeLogInspectionTarget(log.filePath, inspection.observedSize);
-      if (
-        args.once &&
-        inspection.observedSize !== undefined &&
-        logInspectionStates.has(log.filePath)
-      ) {
-        oneShotNeedsRescan = true;
-      }
-      return;
-    }
-    const startupAgeSec = Math.floor(startupAgeMs / 1000);
-    emitEvent(
-      "spawn-fail",
-      log.issue,
-      `inactive gate spawn did not reach thread.started within ${startupAgeSec}s of registry publication (${log.name})`,
-      `spawn-fail:inactive:${log.name}`,
-      nowMs
-    );
-    return;
-  }
-
   if (inspection.scanComplete && firstLine !== null && !hasJsonEvent) {
     // A non-empty log with no JSON events means the spawn command failed
     // before Codex started a thread; report it immediately.
@@ -1300,13 +888,10 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     );
   }
 
-  const pausedOnAck =
-    gateAck !== null &&
-    ackBelongsToAttempt(gateAck.stat, log);
   const reportStat = report?.stat ?? null;
-  const hasFreshReport = !pausedOnAck && reportStat !== null && isFreshForLog(reportStat, log);
+  const hasFreshReport = reportStat !== null && isFreshForLog(reportStat, log);
   const turn = transport.turnState?.(registryEntry);
-  if (turn && !report && !gateAck && !decisionWait) {
+  if (turn && !report && !decisionWait) {
     const event = turn.status === "failed" ? "failed" : "completed-without-report";
     const detail = `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report`;
     if (event === "failed") emitDeath(event, log.issue, detail, registryEntry, log.filePath, nowMs);
@@ -1316,7 +901,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
   const hasResumeOffsetAtEnd = Number.isFinite(registryEntry?.logOffset) && log.stat.size <= registryEntry.logOffset;
   const completedCurrentTurn = inspection.turnOutcome === "completed" && !hasResumeOffsetAtEnd;
   if (!turn && pidState === "dead" && completedCurrentTurn &&
-      !hasFreshReport && !gateAck && !decisionWait) {
+      !hasFreshReport && !decisionWait) {
     const detail = `completed turn without an attempt-correlated terminal report (${log.name}); resume the same session for a report`;
     emitEvent(
       "completed-without-report",
@@ -1328,13 +913,11 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     );
     return;
   }
-  const continuationPending = registryEntry?.last_wait &&
-    !(log.stat.mtimeMs >= Date.parse(registryEntry.last_wait.consumedAt));
   // MONO-847 (U2): live process with no real progress for 60 awake minutes (reconnect/retry
   // errors do not reset progress) emits one advisory EVENT:long-command for inspection without
   // sending any signal. Never kill live work on a timer.
   if (pidState === "alive" && progressObs && !command && !commandInspectionPending &&
-      !pausedOnAck && !continuationPending && !phasePending && !decisionWait && !hasFreshReport &&
+      !phasePending && !decisionWait && !hasFreshReport &&
       inspection.turnOutcome !== "completed" && !progressObs.hungHandled &&
       nowMs - progressObs.since >= hangLimitMs) {
     const awake = awakeWindow(progressObs.since, nowMs, getPower(progressObs.since));
@@ -1356,71 +939,16 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     emittedAt.delete(`stall:${log.name}`);
     return;
   }
-  // One fixed post-consumption window, only while the waiting command's log
-  // has not resumed. Reading the tombstone never renews consumedAt.
-  if (waitingContinuation(log, registryEntry, nowMs, getPower)) return;
-
   if (hasFreshReport || decisionWait) return;
-
-  // The gate pause of the two-phase dispatch handshake is a contracted wait,
-  // not a death: a fresh `gates-passed` ack waits for lifecycle application
-  // and resume, while a valid `blocked` ack waits for its ordinary stage report
-  // or consumption. Both use this bounded handoff window, so the normal gap
-  // between blocked ack and report cannot trigger a duplicate healing attempt.
-  // Suppression ends when the orchestrator consumes the ack; a retained ack
-  // cannot be told apart from a live handoff here, which is why that rename is
-  // a protocol obligation and not a nicety.
-  //
-  // `gateAck` is the scan's single ack snapshot, already registry-correlated by
-  // the caller — one read shared with checkGateAck, so a consumption landing
-  // between two reads can never make one scan emit `gate-ack` and `dead` for
-  // the same worker. Suppression demands the SAME correlation delivery does: an
-  // ack that cannot be delivered — foreign stage, foreign log, incomplete
-  // identity, non-Codex entry — must not be able to silence liveness either, or
-  // an untrustworthy registry entry would leave its worker both unreported and
-  // unhealable.
-  //
-  // Suppression is bounded in wall-clock as well as against the log. Both
-  // operands of isFreshForLog are FIXED file timestamps, so once the worker
-  // stops writing at its gate pause that predicate never expires on its own.
-  // If lifecycle application succeeds but the resume, the writer registration,
-  // or the consuming rename then fails, the ack stays in place, the gate-phase
-  // pid is already gone, and delivery has been emitted once — so without this
-  // bound the watcher would go permanently silent on a parked Issue: no
-  // gate-ack, no stall, no dead. Past the bound the pause itself is the
-  // anomaly, and the ladder re-arms so the orchestrator hears about it.
-  // The bound is an age WINDOW, not just a ceiling, and the window starts at
-  // zero. A negative age means the ack is dated in the future, and on the
-  // worker-controlled fallback path a worker sets its own mtime — `utimes` and
-  // `touch` take any date. Any future tolerance is simply suppression a worker
-  // can mint for itself, so there is none: the ack and this watcher share a
-  // filesystem, and the protocol says a future-dated ack buys no suppression
-  // at all. Past the ceiling the pause is a stuck handshake, not a wait.
-  // Freshness and the bound are both measured on the ATTEMPT's log, not the
-  // mtime-picked one: otherwise a superseded attempt that keeps writing holds
-  // suppression open long after the current attempt's pause has expired.
-  if (gateAck !== null && ackBelongsToAttempt(gateAck.stat, log)) {
-    // The deadline is measured from the PAUSE — this log's silence — never from
-    // the ack's own mtime. The ack sits at a worker-writable path, so anchoring
-    // to it let a stuck or superseded worker touch the file before every
-    // deadline and hold suppression open forever; a renewable deadline is no
-    // deadline. The log's quiet age cannot be renewed that way: writing to the
-    // log is what being alive looks like, and a live log returns above long
-    // before this line. Future-dating is separately decided once, at the read
-    // boundary, against the clock read there.
-    if (ageSec <= args.stallSec * GATE_PAUSE_SUPPRESSION_STALLS || (pidState === "alive" && registryEntry?.handshake === "wait")) {
-      return;
-    }
-  }
 
   // Catch-up may defer only ordinary classification, never a protocol deadline.
   // A large completion record must not leave a stale start in the command set.
-  if (!pausedOnAck && !continuationPending && !phasePending &&
+  if (!phasePending &&
       inspection.caughtUp === false && pidState === "alive") {
     oneShotNeedsRescan = true;
     return;
   }
-  const ordinaryCommand = !pausedOnAck && !continuationPending && !phasePending ? command : null;
+  const ordinaryCommand = !phasePending ? command : null;
   if (ordinaryCommand) {
     if (nowMs - command.since < commandLimitMs) return;
     if (awakeWindow(command.since, nowMs, getPower(command.since)).ms < commandLimitMs) return;
@@ -1475,20 +1003,17 @@ function checkRegistry(registry, nowMs) {
       }
     }
     if (!hasReadableLog) {
-      const inactiveGateEntry = isInactiveGateRegistryEntry(entry);
       const pidState = writerPidState(entry);
       if (wakeReportedFailed.has(`${issueKey}:${entry?.pid ?? ""}:${entry?.procStart ?? ""}`)) continue;
-      if (pidState === "dead" || (!inactiveGateEntry && pidState !== "alive")) {
-        emitDeath(inactiveGateEntry ? "spawn-fail" : "dead", issueKey, "registry entry has no readable attempt log", entry, logPath, nowMs);
+      if (pidState !== "alive") {
+        emitDeath("dead", issueKey, "registry entry has no readable attempt log", entry, logPath, nowMs);
         continue;
       }
       emitEvent(
-        inactiveGateEntry ? "spawn-fail" : "dead",
+        "dead",
         issueKey,
-        inactiveGateEntry
-          ? `inactive gate spawn has no readable attempt log (${entry.log})`
-          : `workers.json entry (stage ${entry?.stage ?? "unknown"}) has no live log file`,
-        `${inactiveGateEntry ? "spawn-fail" : "dead"}:registry:${issueKey}`,
+        `workers.json entry (stage ${entry?.stage ?? "unknown"}) has no live log file`,
+        `dead:registry:${issueKey}`,
         nowMs
       );
     }
@@ -1510,11 +1035,8 @@ function workerCrashedAcrossSleep(issueKey, entry, latestLogs, reportsDir, nowMs
   if (entry?.transport && !workerTransport(entry.transport)?.logLiveness) return false;
   const pidState = writerPidState(entry);
   if (pidState !== "dead") return false;
-  const ackLog = registryGateAckLog(issueKey, entry);
-  const log = ackLog ?? latestLogs.get(issueKey) ?? null;
+  const log = registryGateAckLog(issueKey, entry) ?? latestLogs.get(issueKey) ?? null;
   if (!log) return true;
-  const gateAck = ackLog === null ? null : readGateAck(reportsDir, ackLog, entry);
-  if (gateAck !== null && ackBelongsToAttempt(gateAck.stat, log)) return false;
   const report = correlatedReport(log, reportsDir, entry);
   if (report !== null && isFreshForLog(report.stat, log)) return false;
   const transport = workerTransport(entry?.transport) ?? workerTransport("codex-cli");
@@ -1960,47 +1482,17 @@ function scan() {
     // skipped silently instead of flooding EVENT:dead on every scan.
     if (!Object.prototype.hasOwnProperty.call(registry, log.issue)) continue;
     const registryEntry = registry[log.issue];
-    // One ack snapshot per log per scan, read once and shared: the delivery
-    // check and the liveness check must never disagree about whether this
-    // worker is in its gate pause.
-    // A completed stage report outranks an unconsumed gate-ack. That pairing
-    // is reachable exactly as the protocol's crash window describes: the
-    // resume succeeded and the worker finished, but the orchestrator died
-    // before consuming the ack. Delivering the ack there would tell it to
-    // apply the moves and resume a worker that has already run — a replay. So
-    // the report is read first, and while it stands the ack is consumption
-    // recovery, not a signal.
-    // Delivery is evaluated in ONE attempt context. Reading the ack from the
-    // registry-named log while correlating the report against the mtime-picked
-    // log pairs artefacts from two different attempts — and that pairing is
-    // exactly what the reconciliation protocol reasons about, so an incoherent
-    // pair defeats it: a current blocked report would never be emitted, and a
-    // report beside a current `gates-passed` ack would be hidden instead of
-    // producing the ambiguity the consumer must reconcile. With no registry
-    // attempt context the selected log is used, unchanged from before.
-    const ackLog = registryGateAckLog(log.issue, registryEntry);
-    const attemptLog = ackLog ?? log;
-    const gateAck = ackLog === null ? null : readGateAck(reportsDir, ackLog, registryEntry);
+    // Reports and liveness are evaluated in ONE attempt context: the log the
+    // registry names. Without one the selected log is used.
+    const attemptLog = registryGateAckLog(log.issue, registryEntry) ?? log;
     const report = correlatedReport(attemptLog, reportsDir, registryEntry);
-    // The ack is emitted FIRST, because the consumer contract reads the ack's
-    // status before it reads the report and never acts on the report alone. An
-    // event-by-event consumer that saw `report` first could advance the stage
-    // pipeline before it ever learned an unconsumed ack was sitting beside it —
-    // the pairing the protocol requires it to reconcile.
-    //
-    // The ack still does not suppress the report, and the report does not
-    // suppress the ack: a report carries no attempt number, so a superseded
-    // worker still alive can write one after its successor's log was born and
-    // after that successor's ack, and no timestamp rule tells the two apart.
-    // Both events go out; the consumer branches on the ack's status.
-    checkGateAck(attemptLog, gateAck, nowMs);
-    emitDeliveryWarnings(registryEntry, gateAck, nowMs, getPower);
+    emitDeliveryWarnings(registryEntry, nowMs);
     const waitingOnPhase = checkPhase(attemptLog, registryEntry, nowMs);
     // Both report and green events can start landing. A blocked history write
     // leaves the phase unannounced so the next scan retries its publishedAt.
     if (!waitingOnPhase?.awaitingGreenShip || report?.report.status !== "green") checkReport(log, report, nowMs);
     if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
-    if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null, getPower);
+    if (!waitingOnPhase?.waiting) checkLog(attemptLog, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null, getPower);
   }
   checkRegistry(registry, nowMs);
   try {

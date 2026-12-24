@@ -215,7 +215,7 @@ function commandOutput(event) {
 export const claudeCli = Object.freeze({
   transport: "claude-cli", workerRoles: Object.freeze(["worker-claude", "worker-complex"]), complexRole: "worker-complex",
   linearWrites: true,
-  handshakeModes: Object.freeze(["direct", "resume"]), correlatesReports: true, logLiveness: true,
+  correlatesReports: true, logLiveness: true,
   deliveryDifferences: Object.freeze(["Start acknowledgement stops the worker; the orchestrator applies/read-backs moves and resumes the same session.",
     "Pre-PR review uses external collection on committed heads only; no in-worker review pass."]),
   waitingPhase, runningCommandState, turnState, activityTime: stat => stat.mtimeMs, readLog: readJsonLines, attemptUsage, readingInputs, commandOutput,

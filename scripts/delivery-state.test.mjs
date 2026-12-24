@@ -1,17 +1,14 @@
-import { copyPluginFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
-import crypto from "node:crypto";
-import { publishPhase, validatePhase, waitForGateAck } from "./delivery-state.mjs";
+import { createHash } from "node:crypto";
+import { publishPhase, validatePhase } from "./delivery-state.mjs";
 import { admitRound, recordResult } from "./review-rounds.mjs";
-import { atomicJson, canonical, currentBootUuid, digest, processInfo, processStart, processStartEpoch, readJson, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
-import { consumeAck } from "./orchestrator/consume-gate-ack.mjs";
+import { atomicJson, currentBootUuid, processInfo, processStart, processStartEpoch, readJson, withLockSync } from "./runtime.mjs";
 import {
   appendLedgerLine,
   checkSpawnAvailability,
@@ -76,147 +73,13 @@ test("phase chain: earlier phases are required; no report waits for a confirmati
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("blocked ack requires current pack identity, parked reason and log freshness", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-blocked-ack-"));
-  const put = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
-  try {
-    const issue = "MONO-999", log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
-    put(log, { type: "thread.started", thread_id: "fixture" });
-    const entry = { issue, stage: "mono-deliver", transport: "codex-cli", attempt: 1, log, worktree: path.join(root, "repo"),
-      packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 4, gates: ["identity"] };
-    put(path.join(root, "workers.json"), { [issue]: entry });
-    const ackFile = path.join(root, "reports", `${issue}-gate-ack-a1.json`);
-    put(ackFile, { issue, phase: "gate", status: "blocked", gates: [{ gate: "identity", status: "blocked", evidence: "fixture" }] });
-    const reportFile = path.join(root, "reports", `${issue}-mono-deliver.json`);
-    const report = { issue, stage: "mono-deliver", attempt: 1, packVersion: "test", sourceCommit: entry.sourceCommit,
-      surfaceRevision: 4, status: "parked", reason: "blocked", text: "identity failed" };
-    const request = { root, issue, attempt: 1, outcome: "blocked" };
-    for (const change of [{ packVersion: "foreign" }, { sourceCommit: "b".repeat(40) }, { surfaceRevision: 3 },
-      { stage: "mono-ship" }, { attempt: 2 }, { reason: "invented" }, { text: " " }]) {
-      put(reportFile, { ...report, ...change });
-      await assert.rejects(consumeAck(request), /correlated blocked report/);
-      assert.ok(fs.existsSync(ackFile));
-      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, "workers.json")))[issue].gates, entry.gates);
-    }
-    put(reportFile, report);
-    const old = new Date(fs.statSync(log).birthtimeMs - 1000); fs.utimesSync(reportFile, old, old);
-    await assert.rejects(consumeAck(request), /correlated blocked report/);
-    put(reportFile, report);
-    const later = new Date(Date.now() + 150_000); fs.utimesSync(log, later, later);
-    await assert.rejects(consumeAck(request), /correlated blocked report/);
-    const now = new Date(); fs.utimesSync(log, now, now); put(reportFile, report);
-    await consumeAck(request);
-    assert.ok(fs.existsSync(ackFile.replace(/\.json$/, ".blocked.json")));
-    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "workers.json")))[issue].gates, undefined);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('wait-ack binds consumption to own ack, attempt and every dispatched move', async () => {
-  const { waitForGateAck } = await import('./delivery-state.mjs');
-  const { digest } = await import('./runtime.mjs');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wait-ack-'));
-  const issue = 'MONO-993', attempt = 1;
-  const ack = path.join(root, 'reports', `${issue}-gate-ack-a1.json`);
-  const consumed = path.join(root, 'consumed', `${issue}-gate-ack-a1.json`);
-  const moves = [{ entity: 'issue', key: issue, from: 'Backlog', to: 'In Progress' }];
-  const own = { issue, phase: 'gate', status: 'gates-passed', gates: [{ gate: 'identity', status: 'pass', evidence: 'fixture' }] };
-  const put = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
-  const record = { issue, attempt, outcome: 'applied', ack: own, ackDigest: digest(own), readback: [{ moveDigest: digest(moves[0]), evidence: { state: 'In Progress' } }] };
-  const request = { root, issue, attempt, ack, moves, config: { orchestration: { delivery: { ackWaitSec: 2, pollSec: 0.01 } } } };
-  try {
-    put(ack, own);
-    for (const change of [{ issue: 'MONO-994' }, { attempt: 2 }, { ackDigest: '0'.repeat(64) }, { readback: [] }, { readback: [{ moveDigest: '0'.repeat(64), evidence: 'foreign' }] }]) {
-      put(consumed, { ...record, ...change });
-      await assert.rejects(waitForGateAck(request), /consumption|read-back/);
-    }
-    for (const outcome of ['blocked', 'rejected']) {
-      put(consumed, { ...record, outcome });
-      await assert.rejects(waitForGateAck(request), new RegExp(`gate-ack ${outcome}`));
-    }
-    const rejected = ack.replace(/\.json$/, '.rejected.json');
-    fs.renameSync(ack, rejected);
-    await assert.rejects(waitForGateAck(request), /gate-ack rejected/, 'an early rejection retains its recorded outcome');
-    put(consumed, { ...record, outcome: 'rejected', ackDigest: '0'.repeat(64) });
-    await assert.rejects(waitForGateAck(request), /identity\/digest mismatch/, 'the rejected tombstone does not bypass identity');
-    fs.renameSync(rejected, ack);
-    put(consumed, record);
-    assert.deepEqual(await waitForGateAck(request), record);
-    const tombstone = ack.replace(/\.json$/, '.applied.json');
-    fs.renameSync(ack, tombstone);
-    assert.deepEqual(await waitForGateAck(request), record, 'consumption can rename ack before initialization');
-    fs.renameSync(tombstone, ack);
-    fs.unlinkSync(consumed);
-    const futureRecord = setTimeout(() => put(consumed, record), 20);
-    assert.deepEqual(await waitForGateAck(request), record);
-    clearTimeout(futureRecord);
-    fs.unlinkSync(consumed);
-    const before = Date.now();
-    const past = new Date(before - 1900); fs.utimesSync(ack, past, past);
-    fs.renameSync(ack, tombstone);
-    const warnings = [];
-    let polls = 0, now = before + 2000;
-    assert.deepEqual(await waitForGateAck(request, { now: () => now, journal: () => null, warn: line => warnings.push(line), sleep: async () => {
-      now += 2000;
-      if (++polls === 3) put(consumed, record);
-    } }), record);
-    assert.equal(warnings.length, 3);
-    assert.ok(warnings.every(line => /ackWaitSec.*начало .*Z, прошло 0 мин.*сон не учтён/u.test(line)));
-    fs.unlinkSync(consumed);
-    warnings.length = 0;
-    const start = fs.statSync(tombstone).mtimeMs;
-    const journal = () => [
-      { type: 'Sleep', at: start - 1000 }, { type: 'Wake', at: start + 1000 },
-      { type: 'Sleep', at: start + 2000 }, { type: 'Wake', at: start + 3000 },
-    ];
-    now = start + 3999;
-    let delay;
-    await waitForGateAck(request, { now: () => now, journal, warn: line => warnings.push(line), sleep: async ms => {
-      if (delay === undefined) { delay = ms; assert.deepEqual(warnings, []); now += ms; }
-      else put(consumed, record);
-    } });
-    assert.equal(delay, 1);
-    assert.equal(warnings.length, 1);
-    assert.doesNotMatch(warnings[0], /сон не учтён/u);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('wait-ack reads a recorded outcome before declaring expiry after a delayed poll', async () => {
-  const { waitForGateAck } = await import('./delivery-state.mjs');
-  const { digest } = await import('./runtime.mjs');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wait-ack-delayed-poll-'));
-  const issue = 'MONO-993', attempt = 1;
-  const ack = path.join(root, 'reports', `${issue}-gate-ack-a1.json`);
-  const consumed = path.join(root, 'consumed', `${issue}-gate-ack-a1.json`);
-  const own = { issue, phase: 'gate', status: 'gates-passed', gates: [{ gate: 'identity', status: 'pass', evidence: 'fixture' }] };
-  const record = { issue, attempt, outcome: 'applied', ackDigest: digest(own), readback: [] };
-  fs.mkdirSync(path.dirname(ack), { recursive: true });
-  fs.mkdirSync(path.dirname(consumed), { recursive: true });
-  fs.writeFileSync(ack, JSON.stringify(own));
-  const deadline = fs.statSync(ack).mtimeMs + 200;
-  const publisher = setTimeout(() => {
-    fs.writeFileSync(consumed, JSON.stringify(record));
-    // Model an event-loop delay after publication but before the polling continuation.
-    while (Date.now() < deadline + 50) {}
-  }, 10);
-  try {
-    const request = { root, issue, attempt, ack, moves: [], config: { orchestration: { delivery: { ackWaitSec: 0.2, pollSec: 0.03 } } } };
-    assert.deepEqual(await waitForGateAck(request), record);
-    fs.writeFileSync(consumed, JSON.stringify({ ...record, attempt: 2 }));
-    await assert.rejects(waitForGateAck(request), /identity\/digest mismatch/, 'an expired poll still validates the record');
-    fs.unlinkSync(consumed);
-    fs.writeFileSync(consumed, JSON.stringify({ ...record, readback: null }));
-    await assert.rejects(waitForGateAck(request), /read-back incomplete/, 'expiry still requires verified consumption');
-  } finally { clearTimeout(publisher); fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('delivery configuration shares stall and ack clocks and rejects incompatible windows', async () => {
+test('delivery configuration rejects an invalid stall clock and ignores the removed ackWaitSec', async () => {
   const { deliveryConfig } = await import('./runtime.mjs');
   assert.equal(deliveryConfig().stallSec, 120);
-  assert.equal(deliveryConfig().ackWaitSec, 420);
-  assert.doesNotThrow(() => deliveryConfig({ orchestration: { delivery: { stallSec: 90, ackWaitSec: 350, pollSec: 10 } } }));
-  assert.doesNotThrow(() => deliveryConfig({ orchestration: { delivery: { stallSec: 90, ackWaitSec: 351, pollSec: 10 } } }));
-  for (const [field, value] of [['stallSec', 0], ['ackWaitSec', -1], ['ackWaitSec', Infinity]])
-    assert.throws(() => deliveryConfig({ orchestration: { delivery: { [field]: value } } }), /invalid/);
+  assert.equal(Object.hasOwn(deliveryConfig(), 'ackWaitSec'), false);
+  for (const ackWaitSec of [420, 0, -1, 'soon', null])
+    assert.deepEqual(deliveryConfig({ orchestration: { delivery: { ackWaitSec } } }), deliveryConfig(), 'an older config with the removed setting keeps working');
+  assert.throws(() => deliveryConfig({ orchestration: { delivery: { stallSec: 0 } } }), /invalid/);
   // MONO-457: host verification is off unless the product opts in with a boolean.
   assert.equal(deliveryConfig().hostVerification, false);
   assert.equal(deliveryConfig({ orchestration: { delivery: { hostVerification: true } } }).hostVerification, true);
@@ -246,37 +109,6 @@ test('pre-rename stage fixture: queued certificate comments are refused and the 
     assert.match(printed.stdout, /\nНе проверено\n/);
     assert.doesNotMatch(printed.stdout, /delivery-state comment: pass/);
     assert.throws(() => publishPhase(ready, path.join(reports, 'MONO-993-phase-preflight.json')), /queued writes no longer exist/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('scratch wait-ack CLI scenario refuses foreign digest and accepts own read-backs past expiry', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wait-cli-'));
-  const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const skills = path.join(root, 'skills'), state = path.join(root, 'state');
-  const put = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
-  const env = { ...process.env, };
-  const run = args => spawnSync(process.execPath, args, { cwd: checkout, env, encoding: 'utf8' });
-  try {
-    copyPluginFixture(skills);
-    const issue = 'MONO-993', ack = path.join(state, 'reports', `${issue}-gate-ack-a1.json`), config = path.join(root, 'config.json'), moves = path.join(root, 'moves.json');
-    const own = { issue, phase: 'gate', status: 'gates-passed', gates: [{ gate: 'identity', status: 'pass', evidence: 'fixture' }] };
-    put(ack, own); put(moves, []); put(config, { orchestration: { delivery: { ackWaitSec: 0.3, pollSec: 0.01 } } });
-    const consumed = path.join(state, 'consumed', `${issue}-gate-ack-a1.json`);
-    const command = [path.join(skills, 'scripts/delivery-state.mjs'), 'wait-ack', '--root', state, '--issue', issue, '--attempt', '1', '--ack', ack, '--moves', moves, '--config', config];
-    const canonical = value => value && typeof value === 'object' ? Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : `{${Object.keys(value).sort().map(k=>`${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}` : JSON.stringify(value);
-    const digest = value => createHash('sha256').update(canonical(value)).digest('hex');
-    put(consumed, { issue, attempt: 1, outcome: 'applied', ackDigest: '0'.repeat(64), readback: [] });
-    const forged = run(command); assert.notEqual(forged.status, 0); assert.match(forged.stderr, /digest mismatch/);
-    put(ack, own); put(consumed, { issue, attempt: 1, outcome: 'applied', ackDigest: digest(own), readback: [] });
-    const applied = run(command); assert.equal(applied.status, 0, applied.stderr); assert.match(applied.stdout, /wait-ack: pass/);
-    fs.unlinkSync(consumed); put(ack, own);
-    const publish = spawnSync(process.execPath, ['-e', `const fs=require('node:fs');fs.writeFileSync(process.argv[1],process.argv[2])`, consumed,
-      JSON.stringify({ issue, attempt: 1, outcome: 'applied', ackDigest: digest(own), readback: [] })]);
-    assert.equal(publish.status, 0, publish.stderr?.toString());
-    const past = new Date(Date.now() - 1000); fs.utimesSync(ack, past, past);
-    const after = run(command); assert.equal(after.status, 0, after.stderr);
-    put(config, { orchestration: { delivery: { stallSec: 0, ackWaitSec: 351, pollSec: 10 } } });
-    const invalid = run(command); assert.notEqual(invalid.status, 0); assert.match(invalid.stderr, /invalid/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -701,7 +533,7 @@ test('MONO-1084 blocker 1: timezone change keeps live worker alive via UTC procS
   }
 });
 
-test('MONO-1084 blocker 3: retire finalize and wait-mode consumeAck serialize workers.json through workers.lock without losing live worker B', async () => {
+test('MONO-1084 blocker 3: retire finalize serializes workers.json through workers.lock without losing live worker B', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1084-registry-race-'));
   try {
     const epoch = processStartEpoch(process.pid);
@@ -712,7 +544,7 @@ test('MONO-1084 blocker 3: retire finalize and wait-mode consumeAck serialize wo
     const liveLock = { pid: process.pid, procStart, procStartEpoch: epoch, bootUuid, lockId: 'concurrent-launcher-b', createdAt: new Date().toISOString() };
     const workerB = { issue: 'MONO-902', stage: 'mono-deliver', attempt: 1, pid: process.pid, procStart, procStartEpoch: epoch };
 
-    // 3a. retire.mjs finalize(): while finalize waits on workers.lock, launcher B adds MONO-902 and releases the lock.
+    // retire.mjs finalize(): while finalize waits on workers.lock, launcher B adds MONO-902 and releases the lock.
     const workerA = { issue: 'MONO-901', stage: 'mono-deliver', attempt: 1, pid: 999999, procStart: 'dead-a' };
     atomicJson(workersFile, { 'MONO-901': workerA });
     atomicJson(lockFile, liveLock);
@@ -739,57 +571,6 @@ test('MONO-1084 blocker 3: retire finalize and wait-mode consumeAck serialize wo
     const afterRetire = readJson(workersFile);
     assert.equal(afterRetire['MONO-901'], undefined, 'retired attempt A must be removed');
     assert.deepEqual(afterRetire['MONO-902'], workerB, 'concurrent live worker B must not be lost by retire');
-
-    // 3b. consume-gate-ack.mjs wait-mode last_wait + gates update:
-    // consumeAck reads stale workers.json containing only A; while it waits on workers.lock for its
-    // last_wait write, launcher B adds MONO-902 to workers.json and releases workers.lock.
-    const worktree = path.join(root, 'wt');
-    const log = path.join(root, 'logs', 'MONO-901-mono-deliver-a1.jsonl');
-    const cid = 'cid-race-wait-1';
-    fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
-    fs.mkdirSync(path.dirname(log), { recursive: true });
-    fs.mkdirSync(path.join(worktree, '.orchestrator'), { recursive: true });
-    fs.writeFileSync(log, [
-      JSON.stringify({ event: 'init', conversation_id: cid, init: { model: 'gemini-4-neon-high' } }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: {
-          conversation_id: cid, step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command',
-          tool_info: { name: 'run_command', parameters: { CommandLine: `node delivery-state.mjs wait-ack --root '${root}' --issue MONO-901 --attempt 1` } },
-        },
-      }),
-    ].join('\n') + '\n');
-    const waitWorkerA = {
-      issue: 'MONO-901', stage: 'mono-deliver', transport: 'agy-cli', handshake: 'wait',
-      attempt: 1, pid: process.pid, procStart, procStartEpoch: epoch,
-      thread_id: cid, log, worktree, gates: ['identity'], lifecycle_moves: [],
-    };
-    const ack = { issue: 'MONO-901', phase: 'gate', status: 'gates-passed', gates: [{ gate: 'identity', status: 'pass', evidence: 'ok' }] };
-    atomicJson(path.join(root, 'reports', 'MONO-901-gate-ack-a1.json'), ack);
-    atomicJson(workersFile, { 'MONO-901': waitWorkerA });
-    atomicJson(lockFile, liveLock);
-    let injectedDuringAck = false;
-    const ackResult = await consumeAck({
-      root, issue: 'MONO-901', attempt: 1, outcome: 'applied', readback: [],
-      registryLockOptions: {
-        onWait() {
-          if (!injectedDuringAck) {
-            injectedDuringAck = true;
-            const cur = readJson(workersFile);
-            cur['MONO-902'] = workerB;
-            atomicJson(workersFile, cur);
-            fs.unlinkSync(lockFile);
-          }
-          return true;
-        },
-      },
-    });
-    assert.deepEqual(ackResult, { issue: 'MONO-901', attempt: 1, outcome: 'applied' });
-    assert.equal(injectedDuringAck, true, 'consumeAck last_wait write must serialize under workers.lock');
-    const afterAck = readJson(workersFile);
-    assert.equal(afterAck['MONO-901'].gates, undefined, 'consumed gates must be cleared on A');
-    assert.equal(afterAck['MONO-901'].last_wait?.gateAckDigest, digest(ack), 'last_wait must be persisted on A');
-    assert.deepEqual(afterAck['MONO-902'], workerB, 'concurrent live worker B must not be lost by wait-mode consumeAck');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -888,47 +669,10 @@ test('MONO-1084 blocker 5: append-only PREAPPLY rollback preserves concurrent DI
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('MONO-1119: waitForGateAck avoids post-sleep journal storms; atomicJson durable:false skips fsync; withLockSync fsyncs once across retries', async t => {
+test('MONO-1119: atomicJson durable:false skips fsync; withLockSync fsyncs once across retries', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1119-ds-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
-  fs.mkdirSync(path.join(root, 'consumed'), { recursive: true });
-
-  // 1. waitForGateAck calls journal() once across 20 post-wake polls before ackWaitSec elapses.
-  const ackFile = path.join(root, 'reports', 'MONO-1119-gate-ack.json');
-  const ackPayload = { issue: 'MONO-1119', phase: 'gate', status: 'gates-passed', gates: [] };
-  atomicJson(ackFile, ackPayload);
-  const ackMtime = Date.UTC(2026, 11, 22, 10, 0, 0);
-  fs.utimesSync(ackFile, new Date(ackMtime), new Date(ackMtime));
-  const consumedFile = path.join(root, 'consumed', 'MONO-1119-gate-ack-a1.json');
-  let clock = ackMtime + 3_610_000;
-  let journalCalls = 0;
-  let polls = 0;
-  const warnings = [];
-  const sleepEvents = [
-    { at: ackMtime + 10_000, type: 'Sleep', reason: 'Clamshell Sleep' },
-    { at: ackMtime + 3_610_000, type: 'Wake', reason: null },
-  ];
-  const ackRes = await waitForGateAck(
-    { root, issue: 'MONO-1119', attempt: 1, ack: ackFile, moves: [], config: { orchestration: { delivery: { ackWaitSec: 60, pollSec: 1 } } } },
-    {
-      now: () => clock,
-      journal: () => { journalCalls += 1; return sleepEvents; },
-      warn: msg => warnings.push(msg),
-      sleep: async () => {
-        polls += 1;
-        clock += 1_000;
-        if (polls === 20) {
-          atomicJson(consumedFile, { issue: 'MONO-1119', attempt: 1, ackDigest: digest(ackPayload), outcome: 'applied', readback: [] });
-        }
-      },
-    },
-  );
-  assert.equal(ackRes.outcome, 'applied');
-  assert.equal(journalCalls, 1, `expected 1 journal() call across 20 post-wake polls, got ${journalCalls}`);
-  assert.deepEqual(warnings, [], 'awake time remained below ackWaitSec (30s < 60s)');
-
-  // 2. atomicJson({ durable: false }) skips fsyncSync; withLockSync contended retries fsync tmp only once.
+  // atomicJson({ durable: false }) skips fsyncSync; withLockSync contended retries fsync tmp only once.
   const origFsync = fs.fsyncSync;
   let fsyncCount = 0;
   fs.fsyncSync = (...args) => { fsyncCount += 1; return origFsync.apply(fs, args); };
