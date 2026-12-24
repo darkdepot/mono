@@ -2049,10 +2049,10 @@ test("every macOS test the release check requires still exists in the selected f
 
 // Titles of tests a source skips outside macOS; null for a title built at run time.
 function macOnlyTitles(source) {
-  const platform = `process\\.platform(?! !== ["']linux["'])`;
+  const platform = `process\\.platform(?!\\s*!==\\s*["']linux["'])`;
   const names = [...source.matchAll(new RegExp(`^const (\\w+) = [^\\n]*${platform}`, "gm"))].map(match => match[1]);
   const only = new RegExp([`\\bskip\\b[^\\n]*(?:${[platform, ...names.map(name => `\\b${name}\\b`)].join("|")})`,
-    `process\\.platform !== ["']darwin["']`, `^[^\\n]*process\\.platform === ["']darwin["']\\) test\\(`].join("|"));
+    `process\\.platform\\s*!==\\s*["']darwin["']`, `^[^\\n]*process\\.platform\\s*===\\s*["']darwin["']\\s*\\)\\s*test\\(`].join("|"));
   return declaredTests(source).filter(item => only.test(item.block)).map(item => item.title);
 }
 
@@ -2082,8 +2082,12 @@ test("every test skipped outside macOS runs in the macOS part of the release che
     `test("old", () => {});\n  if (${platform} === 'darwin') test('new', () => {});`,
     `test("new", t => {\n  if (${platform} !== "darwin") return t.skip("macOS");\n});`,
     `test("new", t => { if (${platform} !== 'darwin') return t.skip('macOS'); });`,
+    `test("new", t => {\n  if(${platform}!=="darwin") return t.skip("mac")\n});`,
+    `for (const n of [1]) {\n  test("new", { skip: ${platform} !== "darwin" }, () => {});\n}`,
+    `if(${platform}==="darwin")test("new", () => {});`,
   ]) for (const file of ["scripts/new.test.mjs", "scripts/gate.test.mjs"]) assert.deepEqual(missing(file, source), ["new"], source);
-  for (const source of ['test("portable", () => {});', `test("linux", { skip: ${platform} !== "linux" && "Linux only" }, () => {});`])
+  for (const source of ['test("portable", () => {});', `test("linux", { skip: ${platform} !== "linux" && "Linux only" }, () => {});`,
+    `test("linux", { skip: ${platform}!=="linux" }, () => {});`])
     assert.deepEqual(missing("scripts/new.test.mjs", source), [], source);
 });
 

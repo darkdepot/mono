@@ -515,8 +515,8 @@ export const RELEASE_MAC_RUNS = [
 export const LINUX_ONLY_TESTS = ["Linux bwrap allows the checkout and private temp, and denies a neighboring write"];
 // Tests declared at the start of a line, also after `if (…) ` or `for (…) `. A title built at run time keeps its fixed
 // start; null when it has none.
-export const declaredTests = source => source.split(/^(?=(?:[^\n]*\) )?test\()/m).flatMap(block => {
-  const match = /^(?:[^\n]*?\) )?test\((?:(["'`])((?:\\.|(?!\1).)*)\1( \+)?)?/.exec(block);
+export const declaredTests = source => source.split(/^(?=(?:[^\n]*\))?[ \t]*test\()/m).flatMap(block => {
+  const match = /^(?:[^\n]*?\))?[ \t]*test\((?:(["'`])((?:\\.|(?!\1).)*)\1( \+)?)?/.exec(block);
   if (!match) return [];
   const [title, ...rest] = match[2]?.split("${") ?? [null];
   return [{ title: title?.replace(/\\(.)/g, "$1") ?? null, dynamic: Boolean(match[3] || rest.length), block }];
