@@ -33,7 +33,7 @@
 
 ## Переопределения продукта
 
-`models.roles` принимает имена моделей, `gpt-latest`, `claude-latest`, `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; у ролей ревью движок без `engine` следует за моделью), а для исполнителей и `antigravity`/`agy-cli` (`<id>-<effort>`). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. Подробнее: [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
+`models.roles` принимает имена моделей, `gpt-latest`, `claude-latest`, `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; у ролей ревью движок без `engine` следует за моделью), а для исполнителей и этапов и `antigravity`/`agy-cli` (`<id>-<effort>`). Модель Claude в Antigravity требует явного `engine`; этап на Antigravity открывается только в Workbench. Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. Подробнее: [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
 
 ## Личный профиль
 
@@ -59,6 +59,7 @@
 | «Включи профиль ночной» | `on --profile ночной` |
 | «Выключи мои модели» | `off` |
 | «Верни как было» | `back` |
+| «Макеты пусть делает Neon» | `set --role stage-design --model gemini-4-neon` |
 | «Для QA убери мою модель» | `unset --role qa` |
 | «Какие модели сейчас?» | `show` |
 

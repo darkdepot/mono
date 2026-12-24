@@ -23,7 +23,9 @@ node "$pack/scripts/workbench.mjs" product
 
 После утверждения идеи открой одну дочернюю сессию проекта через `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя по проекту; в `task` ссылка на проект, кто ведёт, до какого места вести и что вернуть) и скажи владельцу, где она (`skills/orchestrator/references/stages.md`).
 
-Перед запуском или продолжением роли этапа в Claude Workbench:
+Если для этапа выбрана другая программа или модель, его открывает оркестратор отдельной сессией: [этап на другой модели](../skills/orchestrator/references/stages.md#этап-на-другой-модели).
+
+Перед запуском или продолжением помощника этапа в Claude Workbench (`mode: "workbench-session"` в ответе `check` значит, что этап идёт отдельной сессией):
 
 ```sh
 target='{"project":"P-Q-23","projectId":"<UUID>"}'
@@ -39,6 +41,19 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$st
 - Вложи строку `order` из вывода `before` в задание субагенту; продолжай того же помощника через `SendMessage` с тем же поручением.
 - Разведчики плагина (`mono:linear-scout`, `mono:code-scout`, `mono:web-scout` из поля `helpers`) запускаются напрямую без отдельного `--definition` и без ритуала `READY`/`--caller` (см. [scout-launch.md](scout-launch.md)).
 - После возврата этапа или помощника при необходимости проверь завершение через `node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" --session "$session" --target "$target"`.
+
+### Модель этапа
+
+Строку «Модель: выбрано ...; работало ...» этап заполняет по журналу своей сессии:
+
+```sh
+node "$pack/scripts/agent-launch.mjs" verify --native --host claude-code --role "stage-$stage_id" --config "$config" --log "$log"
+```
+
+- Claude: `$log` это `<папка профиля Claude>/projects/*/$CLAUDE_CODE_SESSION_ID.jsonl`.
+- Codex: `$log` это `~/.codex/sessions/**/rollout-*-$CODEX_THREAD_ID.jsonl`; проверяется текущий ход.
+- Antigravity: фактической модели в журнале нет, пиши «выбрано ..., не подтверждено».
+- Команда отказала: возьми модель из «записано ...» в её ответе. Если там её нет или нет журнала, пиши «неизвестно». Выбранную модель за фактическую не выдавай, этап из-за этого не останавливай.
 
 ### Worker and QA assignments
 

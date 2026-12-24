@@ -134,9 +134,9 @@ test('a provider the launch would refuse skips the role and blocks writing', t =
 test('one unsuitable or malformed role leaves the other roles running', t => {
   const f = workspace(t);
   const file = f.product('one');
-  f.profile({ 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' }, scout: 'broken', qa: { effort: 'max' },
+  f.profile({ 'second-voice': { engine: 'antigravity', model: 'gemini-fixture' }, scout: 'broken', qa: { effort: 'max' },
     'stage-design': { model: null }, 'stage-research': { effort: 4 }, 'stage-discovery': { extra: true } });
-  assert.throws(() => agentRoute({ role: 'stage-idea', host, file }), /stage-idea.*unsupported engine/);
+  assert.throws(() => agentRoute({ role: 'second-voice', host, file }), /second-voice.*unsupported engine/);
   assert.equal(agentRoute({ role: 'qa', host, file }).effort, 'max');
   for (const role of ['scout', 'stage-design', 'stage-research', 'stage-discovery'])
     assert.deepEqual(agentRoute({ role, host, file }), roleRoute(role, {}, { host }));
@@ -194,7 +194,11 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   const out = ok(f.cli('set', '--role', 'stage-idea,second-voice', '--model', claude(9)));
   assert.match(out, new RegExp(`не запустятся:\n- Этап Idea: ${claude(9)}: .*короткое имя`));
   assert.match(out, new RegExp(`Действует на новые запуски:\n- Второй голос: ${claude(9)}`));
-  assert.match(ok(f.cli('set', '--role', 'stage-idea', '--model', 'gemini-fixture')), /не запустятся:\n- Этап Idea: .*unsupported engine/);
+  const stage = (hostKind, ...args) => ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'set', '--role', 'stage-idea', ...args, '--host', host],
+    { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+  assert.match(stage('cli', '--model', 'gemini-fixture'), /не запустятся:\n- Этап Idea: .*только в Linear Workbench/);
+  for (const args of [['--effort', 'low'], ['--model', 'gpt-latest'], ['--model', claude(9)], ['--model', claude(9), '--engine', 'antigravity']])
+    assert.doesNotMatch(stage('workbench', ...args), /не запустятся/);
 });
 
 test('the answer covers workers and review, and names the ones that cannot run', t => {
@@ -253,11 +257,11 @@ test('a broken or unknown file prints one line, launches go on, and no command o
 test('settings-show marks the personal profile, and the product check does not see it', t => {
   const f = workspace(t);
   const file = f.product('one', { qa: { effort: 'low' } }), repo = path.join(f.dir, 'one');
-  f.profile({ qa: { model: claude(3) }, 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' }, 'worker-default': { model: claude(3) } });
+  f.profile({ qa: { model: claude(3) }, 'stage-idea': { engine: 'antigravity' }, 'worker-default': { model: claude(3) } });
   const text = ok(f.node('settings-show.mjs', '--repo', repo));
   assert.match(text, /Личный профиль: «astra»\.$/m);
   assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
-  assert.match(text, /Этап Idea: ошибка: .*unsupported engine/);
+  assert.match(text, /Этап Idea: семья Antigravity из личного профиля, модель gemini-4-neon/);
   assert.match(text, new RegExp(`Основной исполнитель: .*${claude(3)}`));
   const checked = f.node('settings-check.mjs', '--repo', repo);
   assert.equal(checked.status, 0, checked.stderr);

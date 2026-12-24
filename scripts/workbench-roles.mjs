@@ -47,8 +47,9 @@ export function normalizeRevokedRights(revokedRights = []) {
 
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
-const notNative = (role, route) => route.engine === 'claude' && isNativeRoute(route) ? null
-  : `${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`;
+// A stage on another program opens as its own Workbench session (agent-launch.mjs stage).
+const notNative = (role, route) => isNativeRoute(route) && (route.engine === 'claude' || role.startsWith('stage-')) ? null
+  : `${role}: Workbench requires a native ${role.startsWith('stage-') ? '' : 'Claude '}route. Select a subscription without a custom endpoint or key.`;
 // The role's model now, from the live settings and the personal profile, not the one recorded at install.
 export function currentRoute(bundle, role, profile) {
   const route = agentRoute({ role, host: 'claude-code', file: path.join(bundle.productRoot, CONFIG_FILE), profile });
