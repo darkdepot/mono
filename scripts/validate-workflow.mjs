@@ -792,7 +792,7 @@ function validateArtifactContractParity() {
       prefix: "TS",
       contractPath: "references/contracts/tech-spec.md",
       templatePath: "templates/tech-spec.md",
-      contractFingerprint: "fafc5372d38e1d033daa6b3baa577f6d17d79b87fdc8f82cf6a0e13d88970767",
+      contractFingerprint: "e5a491b9f1eca23be8fced70188a616175adea1905a9be14173d729483d1c506",
       contractConsumers: [
         "skills/handoff/SKILL.md",
         "skills/ship/SKILL.md",

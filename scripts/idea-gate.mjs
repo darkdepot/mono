@@ -1579,8 +1579,8 @@ function main(argv) {
        idea-gate.mjs research-draft --draft FILE [--config CONFIG] [--project UUID]
        idea-gate.mjs fingerprint --snapshot FILE [--config CONFIG]
 Dump: project.json and comments-N.json are raw Linear responses (N=1,2,...).
-Each response needs comments-N.request.json: {} for page 1, {"cursor":"previous response cursor"} thereafter.
-Save the actual request cursor; the final response has hasNextPage=false and no cursor.
+Each response needs comments-N.request.json: {} for page 1, {"offset":N} thereafter
+(N = comments already read; older dumps with "cursor" are still accepted). Include every page.
 route validates all record fields before selecting requiredRecords in the active Design chain.
 design reads raw prd.json and the immutable PNG and composition files under ~/.mono-agent-workflow/design/;
 --config supplies projectName and its repository location.

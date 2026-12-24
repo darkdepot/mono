@@ -29,7 +29,6 @@ Tech Evaluation is skipped by default (`next=handoff` with a one-line reason) pe
 `references/lifecycle.md`, and runs (`next=tech-evaluation`) only on an open
 technical choice, irreversible change, or explicit request. When it runs, its
 checked page authorizes the new Spec. Old path without `next=` keeps its recorded route.
-Activation in T2.
 
 ## TS-005 — Linear-facing language
 
