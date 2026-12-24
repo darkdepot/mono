@@ -76,6 +76,16 @@ export async function reapScratch(dir, { graceMs = 5000 } = {}) {
   return survivors;
 }
 
+// dispatch and retire start cleanup-sweep.mjs in the background at the lowest CPU
+// priority, so on a busy machine it outlives the reapScratch grace. Returns as soon
+// as the sweeps of this directory exit; any other process, and a sweep stuck past
+// the limit, is left for reapScratch to report.
+export async function awaitSweeps(dir, { limitMs = 5 * 60_000 } = {}) {
+  const deadline = Date.now() + limitMs;
+  const running = () => (scratchProcesses(dir) ?? []).some(row => /\/cleanup-sweep\.mjs --root /.test(row.command));
+  while (running() && Date.now() < deadline) await sleep(100);
+}
+
 // Starts the janitor for one scratch directory. It exits on its own once the
 // directory is removed (the normal finally path); if the owner test process dies
 // first, it reaps the directory's processes and removes the directory. Without a

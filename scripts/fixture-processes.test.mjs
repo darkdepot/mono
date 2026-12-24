@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { test } from './test-fixtures/shard.mjs';
-import { guardScratch, ownerWatchdog, processTableAvailable, reapScratch, scratchProcesses } from './test-fixtures/fixture-processes.mjs';
+import { awaitSweeps, guardScratch, ownerWatchdog, processTableAvailable, reapScratch, scratchProcesses } from './test-fixtures/fixture-processes.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -75,6 +75,32 @@ test('reapScratch finds and kills only processes of its scratch directory, with 
     await reapScratch(scratch, { graceMs: 0 });
     fs.rmSync(scratch, { recursive: true, force: true }); fs.rmSync(other, { recursive: true, force: true });
   }
+});
+
+test('awaitSweeps waits for a background sweep only, and reapScratch still reports a forgotten process', { skip: noPs }, async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fixture-sweep-'));
+  const start = name => {
+    const file = path.join(scratch, name);
+    fs.writeFileSync(file, 'setInterval(()=>{},1000);');
+    const child = spawn(process.execPath, [file, '--root', scratch], { detached: true, stdio: 'ignore' });
+    child.unref();
+    return child;
+  };
+  try {
+    const sweep = start('cleanup-sweep.mjs'), forgotten = start('forgotten.mjs');
+    assert.ok(await until(() => scratchProcesses(scratch).length === 2));
+    let done = false;
+    const waiting = awaitSweeps(scratch).then(() => { done = true; });
+    await sleep(300);
+    assert.equal(done, false, 'the sweep is still running');
+    sweep.kill('SIGKILL');
+    await waiting;
+    assert.ok(alive(forgotten.pid), 'the wait neither kills nor waits for other processes');
+    const stuck = start('cleanup-sweep.mjs');
+    assert.ok(await until(() => scratchProcesses(scratch).length === 2));
+    await awaitSweeps(scratch, { limitMs: 0 });
+    assert.deepEqual((await reapScratch(scratch, { graceMs: 0 })).map(row => row.pid).sort(), [forgotten.pid, stuck.pid].sort());
+  } finally { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
 test('the scratch janitor reaps an unguarded stub and the directory when its test is SIGKILLed', { skip: noPs }, async () => {
