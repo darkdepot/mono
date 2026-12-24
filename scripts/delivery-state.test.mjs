@@ -5,10 +5,10 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
-import crypto, { createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { publishPhase, validatePhase } from "./delivery-state.mjs";
 import { admitRound, recordResult } from "./review-rounds.mjs";
-import { atomicJson, currentBootUuid, processInfo, processStart, processStartEpoch, readJson, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, currentBootUuid, processInfo, processStart, processStartEpoch, readJson, withLockSync } from "./runtime.mjs";
 import {
   appendLedgerLine,
   checkSpawnAvailability,
