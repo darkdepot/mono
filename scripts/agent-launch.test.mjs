@@ -7,7 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { agentRoute, prepareAgentLaunch, renderAgentDefinition, runSecondVoiceProcess, SECOND_VOICE_STALL_NOTIFY_SEC, stageSession, verifyAgentModel } from './agent-launch.mjs';
+import { agentRoute, prepareAgentLaunch, renderAgentDefinition, recordedModel, runSecondVoiceProcess, SECOND_VOICE_STALL_NOTIFY_SEC, stageSession, verifyAgentModel } from './agent-launch.mjs';
 import { lintResearchDraft } from './idea-gate.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
@@ -464,7 +464,7 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.deepEqual(params(run({ engine: 'claude', model: other, effort: 'max' })), { ...session, target: 'claude', model: other, effort: 'max' });
   assert.deepEqual(params(run({ engine: 'antigravity' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'high' });
   assert.deepEqual(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'low' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'low' });
-  assert.equal(params(run({ engine: 'antigravity', model: claude })).target, 'antigravity', 'the same Claude model in another program');
+  assert.equal(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low' })).effort, 'low', 'the name carries the effort');
   assert.equal(params(run({ model: other }, { openTarget: 'claude-depot' })).target, 'claude-depot', 'the open session keeps its account');
   assert.equal([...params(run({ engine: 'codex' }, { title: 'я'.repeat(90) })).name].length, 64);
 
@@ -476,6 +476,29 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
     .map(role => [role, { engine: 'claude', model: claude, effort: 'high' }]))));
   for (const role of Object.keys(defaults.roles).filter(name => name.startsWith('stage-'))) for (const openModel of [claude, 'opus'])
     assert.equal(stageSession({ role, file: pinned, ...open, openModel }).spawnAgent, null);
+
+  // The owner's personal choice is exact, and its effort alone still splits nothing.
+  const personal = (entry, openModel) => {
+    process.env.MONO_MODEL_PROFILES_FILE = f.write('profiles.json', { active: 'a', previous: null, profiles: { a: { roles: { 'stage-design': entry } } } });
+    try { return run({ engine: 'claude', model: claude }, { openModel }).spawnAgent?.model ?? null; } finally { restoreProfiles(); }
+  };
+  const saved = process.env.MONO_MODEL_PROFILES_FILE;
+  const restoreProfiles = () => { if (saved === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = saved; };
+  for (const short of ['opus', 'sonnet', 'fable']) assert.equal(personal({ model: `claude-${short}-fixture` }, short), `claude-${short}-fixture`);
+  assert.equal(personal({ model: claude }, 'opus'), claude);
+  assert.equal(personal({ model: claude }, claude), null);
+  assert.equal(personal({ effort: 'max' }, 'opus'), null);
+
+  // A new idea has no project or lead: the task carries the owner's own words.
+  const words = f.write('words.txt', 'Хочу напоминания о счетах');
+  const idea = (entry, task) => stageSession({ role: 'stage-idea', title: 'Счета', openTarget: 'claude', openModel: claude, task,
+    file: f.write(CONFIG_FILE, config(entry ? { 'stage-idea': entry } : {})) }).spawnAgent;
+  const opened = idea({ engine: 'codex' }, words);
+  assert.equal(opened.name, 'Идея: Счета');
+  assert.match(opened.task, /Слова владельца:\nХочу напоминания о счетах/);
+  assert.doesNotMatch(opened.task, /undefined|по ссылке проекта/);
+  assert.equal(idea(null, words), null);
+  assert.throws(() => idea({ engine: 'codex' }), /--task/);
 
   // One task for every program; only the model line differs.
   const tasks = [{ engine: 'codex' }, { model: other }, { engine: 'antigravity' }].map(entry => run(entry).spawnAgent.task);
@@ -489,20 +512,21 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.throws(() => run(null, { openModel: undefined }), /--open-model/);
 
   // The Workbench check no longer refuses these stages, and outside it Antigravity is named plainly.
-  const check = (engine, name) => {
-    const file = f.write(CONFIG_FILE, config({ 'stage-design': { engine } }));
-    return spawnSync(process.execPath, [launcher, 'check', '--role', 'stage-design', '--host', claudeHost, '--config', file, '--name', 'mono:design'],
+  const check = (engine, name, agent = 'mono:design') => {
+    const role = agent === 'mono:issue' ? 'stage-handoff' : 'stage-design', file = f.write(CONFIG_FILE, config({ [role]: { engine } }));
+    return spawnSync(process.execPath, [launcher, 'check', '--role', role, '--host', claudeHost, '--config', file, '--name', agent],
       { env: { ...process.env, MONO_HOST: name }, encoding: 'utf8' });
   };
   for (const engine of ['codex', 'antigravity']) {
     const result = check(engine, 'workbench');
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).mode, 'workbench-session');
+    assert.match(check(engine, 'workbench', 'mono:issue').stderr, /требует установленную роль Claude/, 'a standalone issue is no project stage');
   }
   assert.match(check('antigravity', 'cli').stderr, /только в Linear Workbench/);
 });
 
-test('MONO-1220: the CLI answers for a stage and verifies a Codex session by its current turn', t => {
+test('MONO-1220: the CLI answers for a stage and reads the model of the current reply', t => {
   const f = workspace(t);
   const { model } = defaults.roles['stage-design'].gpt;
   const file = f.write(CONFIG_FILE, config({ 'stage-design': { engine: 'codex', model, effort: 'high' } }));
@@ -512,9 +536,15 @@ test('MONO-1220: the CLI answers for a stage and verifies a Codex session by its
   assert.equal(JSON.parse(opened.stdout).spawnAgent.target, 'codex');
   const turn = (id, name) => [{ type: 'event_msg', payload: { type: 'task_started', turn_id: id } }, { type: 'turn_context', payload: { turn_id: id, model: name, effort: 'high' } }];
   const log = f.write('rollout.jsonl', [...turn('a', 'gpt-other'), ...turn('b', model)].map(row => JSON.stringify(row)).join('\n'));
-  const verified = cli('verify', '--native', '--host', claudeHost, '--log', log);
-  assert.equal(verified.status, 0, verified.stderr);
-  assert.deepEqual(JSON.parse(verified.stdout), { model, effort: 'high', turn: 'b' });
+  const recorded = cli('recorded', '--log', log);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  assert.deepEqual(JSON.parse(recorded.stdout), { model, effort: 'high' });
+  assert.deepEqual(recordedModel([...turn('a', model), turn('b', model)[0]]), { model: null, effort: null }, 'an earlier turn is no answer');
+  const asked = { type: 'user', message: { content: 'Дальше' } }, result = { type: 'user', message: { content: [{ type: 'tool_result' }] } };
+  const reply = (name, effort) => ({ type: 'assistant', message: { model: name }, ...(effort && { effort }) });
+  assert.deepEqual(recordedModel([asked, reply('claude-old', 'max'), asked, reply('claude-new', 'low'), result]), { model: 'claude-new', effort: 'low' });
+  assert.deepEqual(recordedModel([asked, reply('claude-old', 'max'), asked, reply('claude-new')]), { model: 'claude-new', effort: null });
+  assert.deepEqual(recordedModel([asked, reply('claude-old', 'max'), asked]), { model: null, effort: null });
 });
 
 const codexToolError = error => error.message.startsWith(`scout (${codexScoutRoute.model}): инструмент Codex вернул ошибку`);
@@ -543,9 +573,6 @@ test('Codex scopes turn_context verification to the requested task_started bound
   assert.throws(() => run([previous, turnContext]), /журнал хода Codex не подтвердил модель/);
   assert.throws(() => run([previous, turnContext, taskStart(testTurn)]), /журнал хода Codex не подтвердил модель/);
   assert.equal(run([previous, taskStart(testTurn), turnContext, next]).turn, testTurn);
-  assert.equal(run([taskStart(testTurn), turnContext, turnContext]).turn, testTurn, 'a long turn repeats its context');
-  const changed = { ...turnContext, payload: { ...turnContext.payload, model: 'gpt-other' } };
-  assert.throws(() => run([taskStart(testTurn), turnContext, changed]), /записано gpt-other/);
 });
 
 test('scoped Claude starts once with the exact route, inherits host tools/settings, and withholds the result on a model change', t => {

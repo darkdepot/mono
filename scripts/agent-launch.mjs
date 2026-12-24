@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { launchConfig, launchProfile } from './model-profiles.mjs';
+import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { sessionModel, sessionName, workerLaunch } from './worker-transport.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
@@ -193,21 +193,28 @@ export function agentRoute({ role, host, file, profile }, settings) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
     reject(role, { model }, error.message);
   }
-  return route;
+  // `gemini-4-neon-low` without its own effort field means low, not the role's default.
+  const named = isStage(role) && route.engine === 'antigravity' && config.models?.roles?.[role]?.effort === undefined
+    ? sessionModel(route.engine, route.model).effort : null;
+  return named ? { ...route, effort: named } : route;
 }
 
 const reject = (role, route, reason) => { throw new Error(`${role} (${route.model}): ${reason}`); };
 
 const isStage = role => /^stage-/u.test(role);
 
-function launchMode({ role, kind, host, delegated }, route, workbench) {
+function launchMode({ role, kind, host, delegated, name }, route, workbench) {
   if (role === 'second-voice') return route.engine + '-cli';
   if (role === 'qa') {
     if (route.engine === 'codex') return 'codex-cli';
     return host === 'claude-code' ? 'claude-agent' : 'claude-cli';
   }
   if (role !== 'scout') {
-    if (workbench && route.engine !== 'claude') return 'workbench-session';
+    if (workbench && route.engine !== 'claude') {
+      // A standalone issue borrows the handoff role but is no project stage.
+      if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
+      return 'workbench-session';
+    }
     if (route.engine === 'antigravity') reject(role, route, 'этап на Antigravity открывается только в Linear Workbench');
     if (route.engine === 'codex') return host === 'codex' ? 'codex-agent' : 'codex-cli';
     return host === 'claude-code' ? 'claude-agent' : 'claude-cli';
@@ -308,14 +315,17 @@ const LEADS = { owner: 'Ведёт владелец.', orchestrator: 'Ведёт
 
 // MONO-1220: whether a stage stays in the open Workbench session or needs its own, with the ready spawn_agent
 // parameters. The orchestrator opens the session; this only answers. Another effort alone never splits a chat.
-export function stageSession({ role, file, project, title, lead, openTarget, openModel }) {
+// A new idea has no project or lead yet: `task` is a file with the owner's own words instead.
+export function stageSession({ role, file, project, title, lead, task, openTarget, openModel }) {
   if (!Object.hasOwn(STAGE_LABELS, role)) throw new Error('укажите роль этапа: ' + Object.keys(STAGE_LABELS).join(', '));
-  if (![file, project, title, openTarget, openModel].every(Boolean) || !Object.hasOwn(LEADS, lead))
-    throw new Error('stage: нужны --config, --project, --title, --lead owner|orchestrator, --open-target и --open-model');
+  const newIdea = role === 'stage-idea' && !project;
+  if (![file, project || (newIdea && task), title, openTarget, openModel].every(Boolean) || !(Object.hasOwn(LEADS, lead) || (role === 'stage-idea' && !lead)))
+    throw new Error('stage: нужны --config, --project, --title, --lead owner|orchestrator, --open-target и --open-model; ' +
+      'для новой идеи вместо --project и --lead файл со словами владельца в --task');
   const host = 'claude-code';
-  let config, route;
+  let config, route, sources;
   try {
-    config = launchConfig(readSettings({ file }).merged, role, { host, packRoot });
+    ({ config, sources } = withProfile(readSettings({ file }).merged, role, { host, packRoot, active: launchProfile() }));
     route = agentRoute({ role, host }, config);
     const mismatch = modelMismatch(role, route);
     if (mismatch) throw new Error(mismatch);
@@ -328,7 +338,9 @@ export function stageSession({ role, file, project, title, lead, openTarget, ope
   const session = sessionModel(engine, model, effort);
   // `claude-depot` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
-  const sameModel = observedClaudeModel(openModel, session.model) || observedClaudeModel(session.model, openModel);
+  // The owner's personal choice is exact; a product's `opus` and any exact Opus are one model.
+  const sameModel = openModel === session.model || (!sources.model &&
+    [[openModel, session.model], [session.model, openModel]].some(([full, short]) => /^(opus|sonnet|haiku|fable)$/u.test(short) && full.startsWith(`claude-${short}-`)));
   const answer = { role, engine, model, effort, chosen };
   if (!chosen || (sameProgram && sameModel)) return { ...answer, spawnAgent: null };
   const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
@@ -337,17 +349,19 @@ export function stageSession({ role, file, project, title, lead, openTarget, ope
     : `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`;
   return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...session, ...(sameProgram ? { target: openTarget } : {}),
     task: [`Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`,
-      `Ты ведёшь этап «${label}» проекта ${project}. ${LEADS[lead]}`,
+      newIdea ? `Ты ведёшь этап «${label}» новой идеи: проекта в Linear ещё нет, его создаёт этот этап.${lead ? ' ' + LEADS[lead] : ''}\n\nСлова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`
+        : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
       `Прочитай целиком и выполни скилл этапа: ${path.join(packRoot, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${packRoot}, файлы Mono бери только оттуда.`,
       `Настройки продукта: ${path.resolve(file)}`,
-      'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. Делай только этот этап: следующий откроет оркестратор.',
+      (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап: следующий откроет оркестратор.',
       'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
       `Последней строкой в ответе и в комментарии проекта о результате этапа напиши: «${modelLine}». Как узнать: ${path.join(packRoot, 'references/workbench.md')}, раздел «Модель этапа».`,
     ].join('\n\n') } };
 }
 
 function observedClaudeModel(observed, requested) {
-  return observed === requested || (typeof observed === 'string' && observed.startsWith(`claude-${requested}-`));
+  return observed === requested || (shortClaudeModel.test(requested) && typeof observed === 'string' &&
+    observed.startsWith(`claude-${requested}-`));
 }
 
 export function checkOwnerQaSession({ file, family, model, effort, launch, profile }) {
@@ -407,15 +421,28 @@ function parseJson(text) {
   catch { return undefined; }
 }
 
+// What a session's journal records for its current reply, for the «работало» line; null is unknown. Compares nothing.
+export function recordedModel(events) {
+  const codex = events.findLastIndex(codexTaskStart);
+  if (codex !== -1) {
+    const { model = null, effort = null } = events.slice(codex).findLast(event => event.type === 'turn_context')?.payload ?? {};
+    return { model, effort };
+  }
+  const own = events.filter(event => !event.isSidechain);
+  const asked = own.findLastIndex(event => event.type === 'user' && !event.isMeta &&
+    !(Array.isArray(event.message?.content) && event.message.content.some(part => part.type === 'tool_result')));
+  const reply = own.slice(asked + 1).findLast(event => event.type === 'assistant' && event.message?.model !== '<synthetic>');
+  return { model: reply?.message?.model ?? null, effort: reply?.effort ?? null };
+}
+
 export function verifyAgentModel(events, route, { turn, native = false, transcript = [], agentId } = {}) {
   if (route.engine === 'codex') {
     const start = events.findIndex(event => codexTaskStart(event) && event.payload.turn_id === turn);
     const end = events.findIndex((event, index) => index > start && codexTaskStart(event));
     const scoped = start === -1 ? [] : events.slice(start, end === -1 ? events.length : end);
     const contexts = scoped.filter(event => event.type === 'turn_context' && event.payload?.turn_id === turn);
-    // A long turn records its context again; every copy has to agree.
-    const context = (contexts.find(({ payload }) => payload.model !== route.model || payload.effort !== route.effort) ?? contexts[0])?.payload;
-    if (!turn || !context || context.model !== route.model || context.effort !== route.effort) {
+    const context = contexts[0]?.payload;
+    if (!turn || contexts.length !== 1 || context.model !== route.model || context.effort !== route.effort) {
       reject(route.role, route, 'журнал хода Codex не подтвердил модель и усилие' +
         (context ? ` (записано ${context.model}, ${context.effort})` : ''));
     }
@@ -806,6 +833,9 @@ async function main(argv) {
     case 'stage':
       console.log(JSON.stringify(stageSession({ ...options, openTarget: options['open-target'], openModel: options['open-model'] })));
       break;
+    case 'recorded':
+      console.log(JSON.stringify(recordedModel(parseLog(fs.readFileSync(options.log, 'utf8')))));
+      break;
     case 'scout':
       console.log(JSON.stringify(await runScout(options)));
       break;
@@ -825,13 +855,11 @@ async function main(argv) {
       const route = { role: options.role, ...agentRoute(options) };
       const transcript = options.transcript ? parseLog(fs.readFileSync(options.transcript, 'utf8')) : undefined;
       const events = parseLog(fs.readFileSync(options.log, 'utf8'));
-      // Without --turn a Codex session is checked by its current turn.
-      const turn = options.turn ?? events.findLast(codexTaskStart)?.payload.turn_id;
-      console.log(JSON.stringify(verifyAgentModel(events, route, { ...options, turn, transcript })));
+      console.log(JSON.stringify(verifyAgentModel(events, route, { ...options, transcript })));
       break;
     }
     default:
-      throw new Error('Usage: agent-launch.mjs render|check|stage|scout|stage-probe|second-voice|verify --host <host>');
+      throw new Error('Usage: agent-launch.mjs render|check|stage|recorded|scout|stage-probe|second-voice|verify --host <host>');
   }
 }
 

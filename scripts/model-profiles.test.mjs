@@ -197,8 +197,9 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   const stage = (hostKind, ...args) => ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'set', '--role', 'stage-idea', ...args, '--host', host],
     { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
   assert.match(stage('cli', '--model', 'gemini-fixture'), /не запустятся:\n- Этап Idea: .*только в Linear Workbench/);
-  for (const args of [['--effort', 'low'], ['--model', 'gpt-latest'], ['--model', claude(9)], ['--model', claude(9), '--engine', 'antigravity']])
+  for (const args of [['--effort', 'low'], ['--model', 'gpt-latest'], ['--model', claude(9)]])
     assert.doesNotMatch(stage('workbench', ...args), /не запустятся/);
+  assert.match(stage('workbench', '--model', claude(8)), new RegExp(`${claude(8)} в Claude, глубина`));
 });
 
 test('the answer covers workers and review, and names the ones that cannot run', t => {

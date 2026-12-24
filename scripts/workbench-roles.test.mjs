@@ -211,6 +211,7 @@ test('unsafe profile names, unsafe paths, unsupported modes and non-native route
   const withGpt = buildWorkbenchRoles(options);
   assert.equal(withGpt.warnings, undefined, 'MONO-1220: a stage on another program opens as its own session');
   assert.equal(selectWorkbenchRole(withGpt, 'handoff').role.model, defaults['stage-handoff'].gpt.model);
+  assert.throws(() => selectWorkbenchRole(withGpt, 'issue'), /stage-handoff.*native Claude/, 'a standalone issue is no project stage');
   assert.equal(selectWorkbenchRole(withGpt, 'idea').id, 'idea');
 });
 

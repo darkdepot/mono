@@ -44,16 +44,16 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$st
 
 ### Модель этапа
 
-Строку «Модель: выбрано ...; работало ...» этап заполняет по журналу своей сессии:
+Строку «Модель: выбрано ...; работало ...» этап заполняет по журналу своей сессии. Команда возвращает модель и усилие текущего ответа:
 
 ```sh
-node "$pack/scripts/agent-launch.mjs" verify --native --host claude-code --role "stage-$stage_id" --config "$config" --log "$log"
+node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 ```
 
 - Claude: `$log` это `<папка профиля Claude>/projects/*/$CLAUDE_CODE_SESSION_ID.jsonl`.
-- Codex: `$log` это `~/.codex/sessions/**/rollout-*-$CODEX_THREAD_ID.jsonl`; проверяется текущий ход.
+- Codex: `$log` это `~/.codex/sessions/**/rollout-*-$CODEX_THREAD_ID.jsonl`.
 - Antigravity: фактической модели в журнале нет, пиши «выбрано ..., не подтверждено».
-- Команда отказала: возьми модель из «записано ...» в её ответе. Если там её нет или нет журнала, пиши «неизвестно». Выбранную модель за фактическую не выдавай, этап из-за этого не останавливай.
+- `null` или нет журнала: пиши «неизвестно». Выбранную модель за фактическую не выдавай, этап из-за этого не останавливай.
 
 ### Worker and QA assignments
 
