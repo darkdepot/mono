@@ -110,14 +110,17 @@ claude plugin marketplace add darkdepot/mono
 claude plugin install mono@mono-marketplace
 ```
 
-В Codex:
+В Codex плагин не нужен: установщик добавляет скилл `mono-entry`, который открывает
+действующую версию Mono. Поставить его и включить версию на компьютере можно так:
 
 ```bash
-codex plugin marketplace add darkdepot/mono --ref v<VERSION>
-codex plugin add mono@mono-marketplace
+git clone --branch v<VERSION> https://github.com/darkdepot/mono.git mono
+node mono/scripts/pack-releases.mjs publish --repo "$PWD/mono" --tag v<VERSION>
+node mono/scripts/codex-entry.mjs install
 ```
 
-Новый выпуск ставится обновлением плагина в каждом профиле Claude Code и в Codex.
+Новый выпуск ставится обновлением плагина в каждом профиле Claude Code и сменой
+действующей версии для Codex. Старый плагин Mono в Codex установщик убирает сам.
 После обновления копия сверяется с тегом, и свежая сессия должна загрузить новую
 версию. Порядок, проверка занятых папок и сверка описаны в
 [инструкции установки](references/install.md#plugin-updates). Автообновление не
