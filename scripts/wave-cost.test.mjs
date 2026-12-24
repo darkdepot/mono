@@ -193,3 +193,100 @@ test('MONO-1125: wave-cost reads unified mono-deliver.json (kind=phase, phase=sh
     assert.equal(ship.intervals.dispatch_to_green_pr.seconds, 720);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MONO-1168: wave-cost parses dispatch.mjs DISPATCHED/AUTO-MERGED ledger lines, keeps legacy format, and counts current packLayout paths', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1168-cost-'));
+  try {
+    fs.mkdirSync(path.join(root, 'logs'));
+    fs.mkdirSync(path.join(root, 'reports'));
+    const packFiles = [
+      path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/skills/delivery/SKILL.md'),
+      path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/references/contracts/project.md'),
+      path.join(root, '.claude/plugins/cache/mono-marketplace/mono/0.86.0/skills/ship/SKILL.md'),
+      path.join(root, '.codex/plugins/cache/mono-marketplace/mono/0.86.0/templates/issue.md'),
+      path.join(root, '.gemini/config/plugins/mono/references/lifecycle.md'),
+      path.join(root, '.claude/skills/mono-implement/SKILL.md'),
+    ];
+    const repoFiles = [
+      path.join(root, 'product-repo/AGENTS.md'),
+      path.join(root, 'product-repo/references/notes.md'),
+    ];
+    for (const file of [...packFiles, ...repoFiles]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `# ${path.basename(file)}\n1234567890\n`);
+    }
+    const events = [
+      ...[...packFiles, ...repoFiles].map(file => ({
+        type: 'item.completed',
+        item: { type: 'command_execution', command: `cat ${file}` },
+      })),
+      { type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } },
+    ];
+    fs.writeFileSync(path.join(root, 'logs/MONO-999-mono-deliver-a1.jsonl'),
+      events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    fs.writeFileSync(path.join(root, 'reports/MONO-999-mono-deliver.json'), JSON.stringify({
+      issue: 'MONO-999', stage: 'mono-deliver', attempt: 1, kind: 'phase', phase: 'ship', sequence: 2,
+      status: 'green', phase_result: 'green', publishedAt: '2026-12-24T01:12:00+08:00', review_rounds: 1,
+    }));
+    fs.writeFileSync(path.join(root, 'ledger.md'), [
+      '## 2026-12-24',
+      '- 2026-12-24T01:00:00+08:00 DISPATCHED MONO-999 a1: dispatch/MONO-999-a1/dispatch.md; pins abc',
+      '- 2026-12-24T01:02:00+08:00 DISPATCHED MONO-9999 a1: dispatch/MONO-9999-a1/dispatch.md; pins def',
+      '- 2026-12-24T01:05:00+08:00 MONO-1000 MERGED: mentions DISPATCHED MONO-999',
+      '- 2026-12-24T01:20:00+08:00 AUTO-MERGED {"repo":"darkdepot/mono","issue":"MONO-999","pr":852}',
+      '',
+    ].join('\n'));
+
+    const out = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const parsed = JSON.parse(out.slice(0, out.lastIndexOf('\nЦена волны')));
+    const line = out.slice(out.lastIndexOf('\nЦена волны') + 1).trim();
+    assert.equal(parsed.orchestrator.ledger_entries, 2);
+    assert.equal(parsed.intervals.sources.dispatch, 'ledger.md:2');
+    assert.equal(parsed.intervals.dispatch_to_green_pr.seconds, 720);
+    assert.equal(parsed.intervals.dispatch_to_merge.seconds, 1200);
+    assert.match(line, /до зелёного PR 12 мин, до слияния 20 мин/);
+    const expectedBytes = packFiles.reduce((sum, f) => sum + fs.statSync(f).size, 0);
+    assert.equal(parsed.pack_reading.files.length, packFiles.length, JSON.stringify(parsed.pack_reading.files));
+    assert.equal(parsed.pack_reading.total_bytes, expectedBytes);
+    assert.doesNotMatch(line, /чтение пака ~0 токенов/);
+
+    // Legacy ledger format still parses.
+    fs.writeFileSync(path.join(root, 'ledger.md'), '## 2026-09-09\n- 10:00 (09.09) MONO-999 DISPATCHED: legacy\n- 10:15 (09.09) MONO-999 MERGED: legacy\n');
+    fs.rmSync(path.join(root, 'reports/MONO-999-mono-deliver.json'));
+    const legacyOut = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const legacy = JSON.parse(legacyOut.slice(0, legacyOut.lastIndexOf('\nЦена волны')));
+    assert.equal(legacy.intervals.dispatch_to_merge.seconds, 900);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MONO-1168 r1: DISPATCHED lines with merged main or ship green tail never count as merge or green_pr', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1168-r1-cost-'));
+  try {
+    fs.mkdirSync(path.join(root, 'logs'));
+    fs.writeFileSync(path.join(root, 'logs/MONO-999-mono-deliver-a1.jsonl'),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } }) + '\n');
+    const dispatches = [
+      '## 2026-12-24',
+      '- 2026-12-24T01:00:00Z DISPATCHED MONO-999 a1: dispatch/MONO-999-a1/dispatch.md; pins aaa; profile short; snapshot extracts',
+      '- 2026-12-24T01:05:00Z DISPATCHED MONO-999 a2: dispatch/MONO-999-a2/dispatch.md; pins bbb; profile full; merged main 1111111 as 2222222; snapshot extracts; approach changed: retry after ship green',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(root, 'ledger.md'), dispatches);
+
+    const beforeMergeOut = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const beforeMerge = JSON.parse(beforeMergeOut.slice(0, beforeMergeOut.lastIndexOf('\nЦена волны')));
+    const beforeLine = beforeMergeOut.slice(beforeMergeOut.lastIndexOf('\nЦена волны') + 1).trim();
+    assert.match(String(beforeMerge.intervals.dispatch_to_merge), /^unavailable:/, JSON.stringify(beforeMerge.intervals));
+    assert.match(String(beforeMerge.intervals.sources.merge), /^unavailable:/, JSON.stringify(beforeMerge.intervals.sources));
+    assert.match(String(beforeMerge.intervals.dispatch_to_green_pr), /^unavailable:/, JSON.stringify(beforeMerge.intervals));
+    assert.match(beforeLine, /до слияния н\/д/);
+
+    fs.appendFileSync(path.join(root, 'ledger.md'),
+      '- 2026-12-24T01:25:00Z AUTO-MERGED {"repo":"darkdepot/mono","issue":"MONO-999","pr":862}\n');
+    const afterMergeOut = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const afterMerge = JSON.parse(afterMergeOut.slice(0, afterMergeOut.lastIndexOf('\nЦена волны')));
+    assert.equal(afterMerge.intervals.sources.dispatch, 'ledger.md:2');
+    assert.equal(afterMerge.intervals.sources.merge, 'ledger.md:4');
+    assert.equal(afterMerge.intervals.dispatch_to_merge.seconds, 1500);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

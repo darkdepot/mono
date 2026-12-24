@@ -73,11 +73,11 @@
 
 ```text
 ## <YYYY-MM-DD>
-- <HH:MM> <ISSUE-KEY> dispatched: <stage>, worker `<ISSUE-KEY>: <stage>`
-- <HH:MM> <ISSUE-KEY> решил сам: <decision> (<one-line reason>)
-- <HH:MM> <ISSUE-KEY> user decision: <decision>
-- <HH:MM> <ISSUE-KEY> landed/deployed: <PR/SHA + evidence>
-- <HH:MM> blocker: <exact blocker and what is needed>
+- <ISO time> <ISSUE-KEY> dispatched: <stage>, worker `<ISSUE-KEY>: <stage>`
+- <ISO time> <ISSUE-KEY> решил сам: <decision> (<one-line reason>)
+- <ISO time> <ISSUE-KEY> user decision: <decision>
+- <ISO time> <ISSUE-KEY> landed/deployed: <PR/SHA + evidence>
+- <ISO time> blocker: <exact blocker and what is needed>
 ```
 
 Пишут оркестратор и его скрипты (`dispatch.mjs`, `auto-merge.mjs`), без рутинного опроса; исполнители не трогают. Фазы доставки сохраняют `stage: "mono-deliver"`. `attempts.json` сохраняет счётчик попыток после снятия.

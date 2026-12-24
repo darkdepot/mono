@@ -554,3 +554,87 @@ test("MONO-1125 blocker 1: intermediate code/preflight unified report with statu
     assert.doesNotMatch(out, new RegExp(`EVENT:(report|green) ${issue}\\b`), out);
   }
 });
+
+test("MONO-1168: without --repeat-sec, halt and idle re-emit after state clears, ignore unreadable files, stay quiet while unchanged, and --help matches", t => {
+  const root = makeRoot(t, "mono-1168-watch-");
+  const controlFile = path.join(root, "control.json");
+  const workersFile = path.join(root, "workers.json");
+  const powerLog = path.join(root, "no-sleep-pmset.log");
+  fs.writeFileSync(powerLog, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
+
+  const startWall = Date.now();
+  const pastIdle = new Date(startWall - 400_000);
+  atomicJson(controlFile, { state: "active", halt: true });
+  atomicJson(workersFile, {});
+  fs.utimesSync(workersFile, pastIdle, pastIdle);
+
+  const runner = path.join(root, "reemit-clock.mjs");
+  fs.writeFileSync(runner, `import fs from "node:fs";
+import path from "node:path";
+const root = ${JSON.stringify(root)};
+const controlFile = path.join(root, "control.json");
+const workersFile = path.join(root, "workers.json");
+let clock = ${startWall};
+Date.now = () => clock;
+const setJson = (file, value, mtimeMs = clock) => {
+  fs.writeFileSync(file, JSON.stringify(value));
+  const at = new Date(mtimeMs);
+  fs.utimesSync(file, at, at);
+};
+globalThis.setInterval = scan => {
+  // Scan 1 already ran at startup: halt=true emits EVENT:halt (updates lastEventAtMs).
+  console.log("MARK:1");
+  // Scan 2: +400s -> idle threshold elapsed -> emits 1st EVENT:idle; halt still active -> no repeat.
+  clock += 400_000; scan();
+  console.log("MARK:2");
+  // Scan 3: +600s unchanged active states -> neither halt nor idle repeats without --repeat-sec.
+  clock += 600_000; scan();
+  console.log("MARK:3");
+  // Scan 4: unreadable control.json and workers.json -> must NOT clear emittedAt keys.
+  fs.writeFileSync(controlFile, "{broken");
+  fs.writeFileSync(workersFile, "{broken");
+  clock += 60_000; scan();
+  // Scan 5: files readable again with same active halt/idle -> still no repeat.
+  setJson(controlFile, { state: "active", halt: true });
+  setJson(workersFile, {}, clock - 400_000);
+  clock += 600_000; scan();
+  console.log("MARK:5");
+  // Scan 6: halt cleared and a worker is registered -> keys reset.
+  setJson(controlFile, { state: "active", halt: false });
+  setJson(workersFile, { "MONO-1": { issue: "MONO-1", stage: "mono-deliver", transport: "fallback" } });
+  clock += 60_000; scan();
+  // Scan 7: second halt + empty registry (idle threshold not elapsed yet) -> 2nd halt, still 1 idle.
+  setJson(controlFile, { state: "active", halt: true });
+  setJson(workersFile, {}, clock);
+  clock += 60_000; scan();
+  console.log("MARK:7");
+  // Scan 8: +400s -> idle threshold elapsed for second empty period -> 2nd idle; halt unchanged -> still 2 halts.
+  clock += 400_000; scan();
+  console.log("MARK:8");
+  // Scan 9: +600s -> both states persist -> no repeat without --repeat-sec.
+  clock += 600_000; scan();
+  console.log("MARK:9");
+  process.exit(0);
+};
+await import(${JSON.stringify(pathToFileURL(watchScript).href)});
+`);
+
+  const res = spawnSync(process.execPath, [runner, "--root", root, "--idle-sec", "300"], {
+    cwd: checkout, encoding: "utf8", timeout: 15_000,
+    env: { ...process.env, MONO_POWER_LOG_FILE: powerLog },
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const upTo = mark => res.stdout.slice(0, res.stdout.indexOf(`MARK:${mark}`));
+  const count = (text, re) => (text.match(re) ?? []).length;
+  assert.deepEqual([count(upTo(1), /EVENT:halt\b/g), count(upTo(1), /EVENT:idle\b/g)], [1, 0], res.stdout);
+  assert.deepEqual([count(upTo(2), /EVENT:halt\b/g), count(upTo(2), /EVENT:idle\b/g)], [1, 1], "first idle fires once threshold elapses");
+  assert.deepEqual([count(upTo(3), /EVENT:halt\b/g), count(upTo(3), /EVENT:idle\b/g)], [1, 1], "unchanged state must not repeat");
+  assert.deepEqual([count(upTo(5), /EVENT:halt\b/g), count(upTo(5), /EVENT:idle\b/g)], [1, 1], "unreadable files must not reset state");
+  assert.deepEqual([count(upTo(7), /EVENT:halt\b/g), count(upTo(7), /EVENT:idle\b/g)], [2, 1], "second halt re-emits after clear");
+  assert.deepEqual([count(upTo(8), /EVENT:halt\b/g), count(upTo(8), /EVENT:idle\b/g)], [2, 2], "second idle re-emits after worker clears idle");
+  assert.deepEqual([count(upTo(9), /EVENT:halt\b/g), count(upTo(9), /EVENT:idle\b/g)], [2, 2], "second active state must not repeat");
+
+  const help = spawnSync(process.execPath, [watchScript, "--help"], { cwd: checkout, encoding: "utf8" });
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stderr, /--repeat-sec.*once per state/i, help.stderr);
+});
