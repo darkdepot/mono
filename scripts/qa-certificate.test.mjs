@@ -469,7 +469,7 @@ test('MONO-1135: a release check of the next build carries a finished or an inte
   for (const name of ['task-progress.json', 'task-progress-1.json']) {
     const invalid = path.join(f.dir(f.heads.A), name);
     fs.writeFileSync(invalid, JSON.stringify({ pass: 1, closedBy: 'invalid' }));
-    assert.throws(() => f.check(certB, { ...f.expectedB, ...release }), /declared invalid/);
+    assert.throws(() => f.check(certB, { ...f.expectedB, ...release }), /C1 must be checked live/);
     fs.rmSync(invalid);
   }
   // The pass on A ended before its report: only the progress file is left.
@@ -495,6 +495,20 @@ test('MONO-1135: a release check of the next build carries a finished or an inte
     + JSON.stringify({ id: 'C2', outcome: 'passed', evidence: [] }) + '\n{"id":"C');
   write({ results: {}, itemsFile, items: f.items });
   assert.deepEqual(carriedItems(expected, path.join(f.root, 'qa', f.issue)).map(item => item.id), ['C1']);
+  // A later line takes the earlier result back, with or without evidence.
+  for (const outcome of ['failed', 'unverified', 'passed']) {
+    fs.writeFileSync(itemsFile, [f.certA.items[0].evidence, []].map((evidence, index) =>
+      JSON.stringify({ id: 'C1', outcome: index ? outcome : 'passed', evidence, reason: 'seen again' })).join('\n') + '\n');
+    assert.deepEqual(carriedItems(expected, path.join(f.root, 'qa', f.issue)), [], outcome);
+  }
+  // C continues the interrupted B, whose C1 came from A; once A is declared invalid, C1 is checked live there too.
+  const fileB = path.join(f.dir(f.heads.B), 'task-progress.json'), passB = JSON.parse(fs.readFileSync(fileB, 'utf8'));
+  fs.writeFileSync(fileB, JSON.stringify({ ...passB, key: { ...passB.key, recipe: f.expectedA.recipeDigest } }));
+  const expectedC = f.expectedFor(f.heads.C, { ...release, recheck: { previousHead: f.heads.B, previousProgress: fileB, live: [], smoke: ['C3'] } });
+  write();
+  assert.deepEqual(carriedItems(expectedC, path.join(f.root, 'qa', f.issue)).map(item => [item.id, item.carriedFrom]), [['C1', f.heads.A]]);
+  write({ closedBy: 'invalid' });
+  assert.deepEqual(carriedItems(expectedC, path.join(f.root, 'qa', f.issue)), []);
   write();
   const touched = { ...expected, recheck: { ...expected.recheck, live: [{ id: 'C1', reason: 'the fix touched it' }] } };
   assert.throws(() => f.check(live, touched), /C1 must be checked live/);

@@ -111,7 +111,8 @@ function priorPass(cert, expected, ctx) {
     need(object(entry) && text(entry.id) && text(entry.reason) && expected.expectedItems.some(item => item.id === entry.id), 'recheck live entries need an expected id and reason');
     live.add(entry.id);
   }
-  for (const item of prev.items) if (['failed', 'unverified'].includes(item.outcome)) live.add(item.id);
+  for (const item of prev.items) if (['failed', 'unverified'].includes(item.outcome)
+    || provedByInvalid(path.join(taskDir, item.carriedFrom ?? block.previousHead), item)) live.add(item.id);
   for (const item of expected.expectedItems) {
     const old = prev.expectations.get(item.id);
     if (!old || old.source !== item.source || old.expectation !== item.expectation || !sameMarks(old, item)) live.add(item.id);
@@ -135,7 +136,6 @@ function finishedPass(block, expected, ctx, taskDir) {
   const prevCert = carryStep('previous QA report invalid', () => validate(prevReport, { ...prevExpected, ...(expected.polish === true ? { polish: true } : {}) },
     { skipShip: true, taskDir, seen: new Set([...ctx.seen, expected.head]) }));
   need(prevCert.kind === 'behavior', 'previous report has no item results');
-  need(!declaredInvalid(path.join(taskDir, block.previousHead), prevCert.pass), 'the previous pass was declared invalid');
   return { items: prevCert.items, successors: prevCert.successors,
     expectations: new Map(prevExpected.expectedItems.map(item => [item.id, item])) };
 }
@@ -157,7 +157,8 @@ function interruptedPass(block, expected) {
 }
 
 // The results of a pass: recorded by the host, then the lines a GPT tester wrote as it decided each item. The host that
-// ran that tester may be dead, so whoever continues the pass reads them. A cut or unproved line is skipped.
+// ran that tester may be dead, so whoever continues the pass reads them. The last whole line of an item stands: a result
+// without its evidence replaces an earlier one and is never carried.
 export function savedResults(progress) {
   const results = { ...progress.results };
   let lines = [];
@@ -165,19 +166,24 @@ export function savedResults(progress) {
   for (const line of lines) {
     try {
       const { id, outcome, evidence, reason } = JSON.parse(line), item = progress.items.find(entry => entry.id === id);
-      if (item && evidence.length && evidence.every(name => path.isAbsolute(name) && fs.statSync(name).size > 0))
-        results[id] = { result: outcome, at: progress.startedAt, item, evidence, ...(reason ? { reason } : {}) };
+      const proved = Array.isArray(evidence) && evidence.length > 0
+        && evidence.every(name => typeof name === 'string' && path.isAbsolute(name) && fs.statSync(name, { throwIfNoEntry: false })?.size > 0);
+      if (item) results[id] = { result: outcome, at: progress.startedAt, item, ...(proved ? { evidence } : {}), ...(reason ? { reason } : {}) };
     } catch { /* not a finished line */ }
   }
   return results;
 }
 
-// A report of a pass the host declared invalid proves nothing, whatever pass file came after it.
-function declaredInvalid(dir, pass) {
-  return ['task-progress.json', `task-progress-${pass}.json`].some(name => {
-    try { const saved = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); return saved.pass === pass && saved.closedBy === 'invalid'; }
-    catch { return false; }
-  });
+// Evidence of a pass the host declared invalid proves nothing on any later build, however many builds carried it since:
+// it is looked up in the folder of the head where the item was observed. A valid pass there that states the same clears it.
+function provedByInvalid(dir, item) {
+  let names = [], cert = null;
+  try { names = fs.readdirSync(dir).filter(name => /^task-progress(-\d+)?\.json$/.test(name)); } catch { return false; }
+  try { cert = reportCertificate(JSON.parse(fs.readFileSync(path.join(dir, 'task-report.json'), 'utf8'))); } catch { /* no report */ }
+  const same = entry => entry && JSON.stringify(entry.evidence) === JSON.stringify(item.evidence);
+  const passes = names.map(name => { try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return null; } })
+    .filter(pass => pass && (same(savedResults(pass)[item.id]) || pass.pass === cert?.pass && same(cert.items?.find(entry => entry.id === item.id))));
+  return passes.some(pass => pass.closedBy === 'invalid') && !passes.some(pass => pass.closedBy !== 'invalid');
 }
 
 // What a pass with a recheck block takes over at its start, by the rules its certificate is checked with.
