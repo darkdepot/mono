@@ -130,12 +130,12 @@ function detectWorkerChild() {
   return null;
 }
 
-// The program right under the worker owns the Workbench chat: `codex exec` started from a Claude chat stays with
-// Claude. With no worker above, this is an ordinary Codex chat, whatever Claude left in the same folder.
+// The program right under the worker owns the Workbench chat. With no worker above, this is an ordinary Codex chat,
+// whatever Claude left in the same folder. `codex exec` started from a Claude chat stays with Claude in both cases.
 function codexChat() {
   if (!process.env.CODEX_THREAD_ID) return null;
   const child = detectWorkerChild();
-  return child === 'codex' ? 'workbench' : child === null ? 'outside' : null;
+  return child === 'codex' ? 'workbench' : child === null && !process.env.CLAUDECODE ? 'outside' : null;
 }
 
 function findSessionInDir(configDir, cwd, requested) {

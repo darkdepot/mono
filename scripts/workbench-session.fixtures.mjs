@@ -595,7 +595,7 @@ syncBuiltinESMExports();
   const read = (stub, extra) => {
     const out = spawnSync(process.execPath, ['--input-type=module', '-e',
       `import { hostKind, workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify([hostKind(), workbenchClient()]));`],
-    { cwd: f.cwd, env: { ...f.env, TERM_PROGRAM: '', ...extra, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href }, encoding: 'utf8' });
+    { cwd: f.cwd, env: { ...f.env, TERM_PROGRAM: '', CLAUDECODE: '', ...extra, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href }, encoding: 'utf8' });
     assert.equal(out.status, 0, out.stderr);
     return JSON.parse(out.stdout);
   };
@@ -608,12 +608,13 @@ syncBuiltinESMExports();
     ['Codex in a terminal', terminal, { ...thread, TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
     ['Codex outside Workbench without a terminal', terminal, { ...thread, CLAUDE_SESSION_ID: session }, ['legacy', 'codex']],
     ['codex exec started by a Claude chat', under('claude', '/opt/homebrew/bin/codex'), thread, ['workbench', 'claude']],
+    ['codex exec started by Claude Code in a terminal', terminal, { ...thread, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'claude']],
     ['Claude in Workbench', under('claude'), {}, ['workbench', 'claude']],
     ['Antigravity in Workbench', under('/Users/operator/.local/bin/agy'), agy, ['workbench', 'antigravity']],
   ]) assert.deepEqual(read(stub, extra), expected, name);
 
   // An ordinary Codex chat gets the same product as the Workbench one.
-  Object.assign(f.env, thread, { TERM_PROGRAM: 'ghostty', NODE_OPTIONS: '--import=' + pathToFileURL(terminal).href });
+  Object.assign(f.env, thread, { CLAUDECODE: '', TERM_PROGRAM: 'ghostty', NODE_OPTIONS: '--import=' + pathToFileURL(terminal).href });
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'cli');
   const { product, config, root, teamKey } = ok(f.run([wb, 'product']));
   assert.deepEqual([product, config, root, teamKey], ['demo', f.file, f.root, 'Q']);
@@ -780,9 +781,11 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
       assert.equal(ok(f.run([agents, 'check', '--host', 'claude-code', '--role', role, '--kind', 'code', '--config', f.file])).mode, mode);
   }
   write(f.file, product);
-  const bypass = f.run([agents, 'check', '--host', 'codex', '--role', 'scout', '--kind', 'linear', '--config', f.file]);
-  assert.notEqual(bypass.status, 0);
-  assert.match(bypass.stderr, /Workbench/);
+  for (const role of ['scout', 'second-voice', 'stage-research']) {
+    const bypass = f.run([agents, 'check', '--host', 'codex', '--role', role, '--kind', 'linear', '--config', f.file]);
+    assert.notEqual(bypass.status, 0, role);
+    assert.match(bypass.stderr, /Workbench/);
+  }
   const head = '1'.repeat(40);
   const sibling = path.join(path.dirname(f.root), 'sibling');
   const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir + '/',
@@ -1532,7 +1535,7 @@ else {
     assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'neither client may touch ~/.claude');
   }
   assert.ok(routes[0].length);
-  assert.deepEqual(routes[2], routes[0], 'the worker model does not depend on the program of the lead');
+  assert.deepEqual(routes[2], routes[0], 'the worker model does not depend on the client of the lead');
 });
 
 test('Antigravity Workbench fails closed on missing/tampered evidence, enforces targets, refuses Claude-only commands, and leaves Claude+agy child on Claude path', t => {
