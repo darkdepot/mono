@@ -3,7 +3,7 @@
 // Structured requests only (no shell commands, chat env or secrets); reuses pack-install.mjs
 // serialization/recovery and workbench-agent.mjs launchd helpers; defers Codex while ChatGPT runs.
 import { machineStatuses, updateMachines } from './pack-machines.mjs';
-import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
+import * as releases from './pack-releases.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -798,7 +798,7 @@ export async function readUpdateStatusEverywhere(root, requestId = null, { home 
   const realHome = resolvedLocation(path.resolve(home));
   let selected = null;
   try {
-    const current = readCurrentRelease(defaultReleasesRoot(realHome), { verify: false });
+    const current = releases.readCurrentRelease(releases.defaultReleasesRoot(realHome), { verify: false });
     if (current) selected = { tag: current.tag, commit: current.commit };
   } catch { /* a damaged pointer confirms no version */ }
   const local = { ...readBackgroundUpdateStatus(root, requestId), selected };
