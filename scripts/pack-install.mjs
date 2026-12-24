@@ -1556,10 +1556,13 @@ async function installMultiPlace(input, overrides = {}) {
         const next = await continueRequestedTag(activeOp.id);
         if (next) return next;
       }
+      const recoveredWarnings = activeOp.outcome === 'installed' && Array.isArray(activeOp.workbenchWarnings) && activeOp.workbenchWarnings.length
+        ? activeOp.workbenchWarnings : null;
       return {
         ...result,
         places: recovered.resolvedPlaces,
         ...(recovered.resolvedWorkbench ? { workbench: recovered.resolvedWorkbench } : {}),
+        ...(recoveredWarnings ? { workbenchWarnings: recoveredWarnings } : {}),
         ...(recovered.releaseStore ? { releaseStore: recovered.releaseStore } : {}),
         ...(recovered.releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: recovered.releaseStore.entrypointWarnings } : {}),
         ...(recovered.codexMeta ?? {}),
@@ -1627,10 +1630,15 @@ async function installMultiPlace(input, overrides = {}) {
         }
         const next = await continueRequestedTag(activeOp.id);
         if (next) return next;
+        const opWarnings = Array.isArray(latestOp?.workbenchWarnings) && latestOp.workbenchWarnings.length
+          ? latestOp.workbenchWarnings
+          : (Array.isArray(activeOp.workbenchWarnings) && activeOp.workbenchWarnings.length ? activeOp.workbenchWarnings : null);
+        const recoveredWarnings = postRes.outcome === 'installed' ? opWarnings : null;
         return {
           ...result,
           places: resolvedPlaces,
           ...(resolvedWorkbench ? { workbench: resolvedWorkbench } : {}),
+          ...(recoveredWarnings ? { workbenchWarnings: recoveredWarnings } : {}),
           ...(releaseStore ? { releaseStore } : {}),
           ...(releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: releaseStore.entrypointWarnings } : {}),
           ...(codexMeta ?? {}),
@@ -2571,6 +2579,8 @@ async function installMultiPlace(input, overrides = {}) {
                   op.publicationNumber = progress.workbench.publicationNumber ?? op.publicationNumber;
                   op.packRoots = progress.workbench.target?.packRoots ?? op.packRoots;
                   if (progress.workbench.pub0Reserve) op.pub0Reserve = progress.workbench.pub0Reserve;
+                  if (result.workbenchWarnings?.length) op.workbenchWarnings = result.workbenchWarnings;
+                  else delete op.workbenchWarnings;
                 });
               }
             }, inspections, current);
@@ -2777,6 +2787,7 @@ async function installMultiPlace(input, overrides = {}) {
         }
         result.localCopies = localCopies();
         const rollbackCode = options.mode === 'rollback' ? 0 : 1;
+        if (progress.phase === 'rollback') delete result.workbenchWarnings;
         Object.assign(result, { code: progress.phase === 'rollback' ? rollbackCode : 0, outcome: progress.phase === 'rollback' ? 'rolled-back' : 'installed', ...(progress.reason ? { reason: progress.reason } : {}) });
         // A record that cannot be written never undoes the installation: the next install writes it.
         if (result.outcome === 'installed' && expected.tree.has(TESTER_DEFAULT_MARKER)) {
@@ -3058,6 +3069,7 @@ async function installMultiPlace(input, overrides = {}) {
             activeOp = updateOperation(wb.root, activeOp.id, op => {
               op.places = result.places;
               if (result.workbench) op.workbench = result.workbench;
+              if (result.outcome !== 'installed') delete op.workbenchWarnings;
               if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
             });
             closeOperation(wb.root, activeOp.id, {
@@ -3071,6 +3083,7 @@ async function installMultiPlace(input, overrides = {}) {
             activeOp = updateOperation(wb.root, activeOp.id, op => {
               op.places = result.places;
               if (result.workbench) op.workbench = result.workbench;
+              if (result.outcome !== 'installed') delete op.workbenchWarnings;
               if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
             });
           }
@@ -4149,6 +4162,7 @@ async function runPackInstallCli() {
             collected: op.collected,
             places: op.places ?? [],
             ...(op.workbench ? { workbench: op.workbench } : {}),
+            ...(op.outcome === 'installed' && Array.isArray(op.workbenchWarnings) && op.workbenchWarnings.length ? { workbenchWarnings: op.workbenchWarnings } : {}),
             ...(op.codexOutsideWorkbench ? { codexOutsideWorkbench: true } : {}),
             ...(op.codexDeferred !== undefined ? { codexDeferred: op.codexDeferred } : {}),
             ...(op.codexStatus ? { codexStatus: op.codexStatus } : {}),

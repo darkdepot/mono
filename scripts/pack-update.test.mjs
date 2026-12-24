@@ -878,3 +878,61 @@ test('MONO-1170 #3: pack-install --background and pack-update enqueue refuse uns
   assert.equal(okDefault.code, 0, JSON.stringify(okDefault));
   assert.equal(okDefault.started, true);
 });
+
+test('MONO-1170 Astra #1: crash after installed decision and before readyAt preserves workbenchWarnings across recovery in result, status.json and update.log', async t => {
+  const f = makeWorkspace(t, 'mono-1170-recover-warn-');
+  const productDir = path.dirname(path.dirname(f.config));
+  const choicesFile = path.join(productDir, '.agents/mono-workflow.choices.json');
+  const gptHandoff = packDefaults(REPO_ROOT).models.roles['stage-handoff'].gpt;
+  const commonOverrides = {
+    uid: 501, launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }), readClock: () => makeClock(100),
+    installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  };
+
+  // 1. Install v1.1.0 cleanly first.
+  const r11 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const run11 = await runBackgroundUpdate({ root: f.root, requestId: r11.requestId, home: f.home, env: f.env }, commonOverrides);
+  assert.equal(run11.code, 0, JSON.stringify(run11));
+
+  // 2. Configure non-native Claude route (GPT) for stage-handoff and crash v1.2.0 update after decision, before readyAt.
+  atomicJson(choicesFile, { models: { roles: { 'stage-handoff': { engine: 'codex', ...gptHandoff } } } });
+  const r12 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const crashScript = `
+    import { runBackgroundUpdate } from ${JSON.stringify(PACK_UPDATE_SCRIPT)};
+    await runBackgroundUpdate(
+      { root: ${JSON.stringify(f.root)}, requestId: ${JSON.stringify(r12.requestId)}, home: ${JSON.stringify(f.home)}, env: process.env },
+      {
+        readClock: () => ({ ticks: '200000', freq: '1000', bootUuid: ${JSON.stringify(BOOT_A)} }),
+        installInputExtra: { jqBin: ${JSON.stringify(f.jqBin)}, onAfterDecision: () => process.exit(137) },
+        installOverrides: { processes: () => [], cwdOf: () => ${JSON.stringify(f.tmp)}, restartWatcher: async () => {}, checkLogin: false },
+      }
+    );
+  `;
+  const crashed = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', crashScript], { env: f.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stderr }));
+  });
+  assert.equal(crashed.status, 137, crashed.stderr);
+  assert.equal(readOperation(f.root)?.outcome, 'installed');
+  assert.equal(readOperation(f.root)?.readyAt, null);
+
+  // 3. Recovery run of the SAME requestId must preserve workbenchWarnings in installResult, status.json and update.log.
+  const recovered = await runBackgroundUpdate({ root: f.root, requestId: r12.requestId, home: f.home, env: f.env }, {
+    ...commonOverrides, readClock: () => makeClock(205),
+  });
+  assert.equal(recovered.code, 0, JSON.stringify(recovered));
+  assert.equal(recovered.state, 'active');
+  assert.equal(recovered.installResult.finalizedWithoutReplacement, true);
+  assert.equal(recovered.installResult.workbenchWarnings?.length, 1, JSON.stringify(recovered.installResult));
+  assert.equal(recovered.installResult.workbenchWarnings[0].product, 'mono-agent-workflow');
+  assert.equal(recovered.installResult.workbenchWarnings[0].role, 'stage-handoff');
+  assert.match(recovered.installResult.workbenchWarnings[0].reason, /native Claude/);
+  const savedStatus = readJson(updateStatusPath(f.root, r12.requestId));
+  assert.deepEqual(savedStatus.workbenchWarnings, recovered.installResult.workbenchWarnings);
+  const logText = fs.readFileSync(updateLogPath(f.root, r12.requestId), 'utf8');
+  assert.match(logText, /warning \[mono-agent-workflow\/stage-handoff\]:.*native Claude/);
+});
