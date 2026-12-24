@@ -95,14 +95,40 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
    - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
 4. **Архив**: после ответа сессии проверь результат `confirm-publication` и комментарий в Linear, затем вызови `archive_agent` с `stop: true`. Не опубликовано: напиши в ту же сессию через `message_agent`, в архив не убирай. Перепроверка новой сборки идёт новой сессией.
 
-Дальше работает сессия QA:
+Дальше работает сессия QA.
 
-1. На Codex ставь `CLAUDE_SESSION_ID="$CODEX_THREAD_ID" CLAUDE_CONFIG_DIR="<папка профиля из задания>"` перед каждой командой Mono: по ним Mono узнаёт сессию Workbench и её пак. Назови сессию, войди по началу этого файла и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
-2. Подготовь ожидания по [правилам выше](#worker-and-qa-assignments) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани через `qa.mjs publish --part expected`.
-3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход: `qa.mjs open --config <config> --family <claude|gpt> --model <модель> --effort <усилие> --session <id> --target <target> --main-video <evidenceRoot>/<scope>-main.mp4` (для `no-behavior` вместо видео `--video-omission-reason <причина>`). `<id>` это `$CLAUDE_CODE_SESSION_ID` или `$CODEX_THREAD_ID`, он остаётся в записи запуска. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
-4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web` или `mobile`, с записью видео. Передавай `--launch-id <launch.id>` в `copy`, `progress` и `publish --part report`. После паузы или остановки сначала выполни `check-owner` с теми же `--config`, `--family`, `--model`, `--effort`, `--session`, `--target` и `--launch-id <launch.id>`, затем `progress start` (кроме короткой проверки).
-5. Сохрани отчёт через `publish --part report`, закрой и подтверди проход сам. Если есть отчёт Ship, добавь `--ship-report <file>` там, где он указан:
-   - **С видео**: `progress settle --config <config> --launch-id <launch.id> [--ship-report <file>]`, затем опубликуй комментарий с телом из `publication-body --launch-id <launch.id>` и главное видео в ресурсах задачи. Прочитай их обратно, скачай видео и выполни `confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <file> --attachment-id <id> --downloaded-file <path>`.
-   - **Короткая проверка (`no-behavior`)**: команд `progress` нет, проход закрывает сам отчёт. Опубликуй комментарий с телом из `publication-body --launch-id <launch.id>` без вложения, прочитай его обратно и выполни `confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <file> [--ship-report <file>]`.
+Все команды Mono запускай из исходной папки сессии Workbench, даже когда проверяешь копию продукта: из копии Mono не узнаёт сессию. Общий вызов (на Claude без двух переменных, `session` там `$CLAUDE_CODE_SESSION_ID`):
 
-   `verify-claude` и `publication-claude-*` нужны только помощнику Claude.
+```sh
+cd "<папка Workbench>" && session="$CODEX_THREAD_ID" && \
+CLAUDE_SESSION_ID="$session" CLAUDE_CONFIG_DIR="<папка профиля из задания>" \
+node "<корень>/scripts/orchestrator/qa.mjs" <команда> \
+  --root "<root>" --issue <КЛЮЧ> --head <SHA> --scope <scope> <свои аргументы>
+```
+
+Команды по порядку со своими аргументами:
+
+```text
+publish --session "$session" --part expected --file <ожидания.json>
+open --session "$session" --target "$target" --config <config> --family <claude|gpt> --model <модель> --effort <усилие> --main-video <evidenceRoot>/<scope>-main.mp4
+copy --launch-id <launch.id> --source <checkout продукта>
+progress step --launch-id <launch.id> --pass <progress.pass> --item <id> --result <исход> --evidence <файл,файл>
+publish --launch-id <launch.id> --part report --file <отчёт.json>
+progress settle --launch-id <launch.id> --config <config> [--ship-report <файл>]
+publication-body --launch-id <launch.id>
+confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <файл> --attachment-id <id> --downloaded-file <файл>
+```
+
+1. Назови сессию, войди по началу этого файла с теми же папкой и переменными и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
+2. Подготовь ожидания по [правилам выше](#worker-and-qa-assignments) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани их.
+3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход. Из ответа возьми `launch.id`, `launch.mainVideo` и `progress.pass`. Для `no-behavior` вместо `--main-video` передай `--video-omission-reason <причина>`. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
+4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web` или `mobile`. Запись клади в `evidenceRoot` и переведи: `qa.mjs video --from <запись> --to <launch.mainVideo>`.
+5. Сохрани отчёт и закрой проход. Дальше иди только при `action: closed`; при `waiting` исправь названную причину и повтори `settle`. Опубликуй комментарий с телом из `publication-body` и главное видео в ресурсах задачи, прочитай их обратно, скачай видео и подтверди.
+6. Для `no-behavior` команд `progress` нет, проход закрывает сам отчёт. Комментарий идёт без вложения, `confirm-publication` без `--attachment-id` и `--downloaded-file`, с `--ship-report <файл>`, если отчёт Ship есть.
+
+После остановки сначала выполни `check-owner --launch-id <launch.id>` с аргументами `open` без видео. Затем:
+
+- **Проход открыт**: `progress start --launch-id <launch.id> --config <config>` продолжит его с первого пункта без результата.
+- **Проход закрыт** (`closedAt` в `<scope>-progress.json`, для `no-behavior` сохранён отчёт): `progress start` не вызывай. С тем же `launch.id` найди в задаче свой комментарий и видео, допиши только недостающее и подтверди.
+
+`verify-claude` и `publication-claude-*` нужны только помощнику Claude.

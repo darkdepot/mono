@@ -142,6 +142,12 @@ function checkReportLaunch(report, launch) {
   }
 }
 
+// A report is published, confirmed and admitted only with the very bytes its pass was closed with.
+function requireClosedPass({ root, issue, head, scope }, bytes) {
+  const open = openPassReason(root, issue, head, scope, bytes);
+  need(!open, open);
+}
+
 export const readQaLaunch = identity => readLaunch(identity, false);
 
 function readLaunch({ root, issue, head, scope, launchId }, historical) {
@@ -214,10 +220,13 @@ export function formatQaPublication({ root, issue, head, scope, launchId }) {
   const reportText = readUtf8(paths.report);
   const report = JSON.parse(reportText);
   checkReportLaunch(report, launch);
+  requireClosedPass({ root, issue, head, scope }, reportText);
   need(typeof report.certificate === 'string', 'saved report lacks its certificate string');
   need(!reportText.includes('\r') && !report.certificate.includes('\r'), 'saved report and certificate must use LF');
   const summary = qaPublicationSummary(report.certificate);
-  return `${summary}\n\n${AGENT_FOLD}\n\n${fence(reportText)}\n\n${fence(report.certificate)}\n>>>`;
+  const cert = reportCertificate(report);
+  need(cert.head === head && (scope === 'project' || cert.issue === issue), 'saved report certificate names another task or commit');
+  return `${summary}\n\n${AGENT_FOLD}\n\nПроверка шла на ${launch.model}, усилие ${launch.effort}.\n\n${fence(reportText)}\n\n${fence(report.certificate)}\n>>>`;
 }
 
 function publicationTurnFile({ root, issue, head, launchId }) {
@@ -241,8 +250,7 @@ function recordClaudeVerification(identity, launch, prior, agentId, log, budget)
   const bytes = fs.readFileSync(paths.report);
   const report = JSON.parse(bytes);
   checkReportLaunch(report, launch);
-  const open = openPassReason(root, issue, head, scope, bytes);
-  need(!open, open);
+  requireClosedPass(identity, bytes);
   if (isWorkbenchQa(launch)) budget = beforeStateChange('QA', sessionDirectory(home), budget, launch.workbench?.session);
   clearConfirmation(paths.confirmation);
 
@@ -491,6 +499,7 @@ export function confirmQaPublication(input, budget) {
       const bytes = fs.readFileSync(paths.report);
       const report = JSON.parse(bytes);
       checkReportLaunch(report, launch);
+      requireClosedPass(input, bytes);
       const hashes = reportPublicationDigests(report, bytes);
       const claudeVerification = launch.agent && requireClaudeVerification(input, launch, paths.dir, hashes.report);
       if (isWorkbenchQa(launch)) {
@@ -549,6 +558,7 @@ export function requireQaPublication({ root, issue, head, scope, report, bytes, 
     if (launch) {
       checkLaunch(launch, { issue, head, scope }, paths.dir, true);
       checkReportLaunch(report, launch);
+      requireClosedPass({ root, issue, head, scope }, bytes);
       const confirmation = readOptional(paths.confirmation);
       need(confirmation?.launchId === launch.id && text(confirmation.commentId)
         && confirmation.report === hashes.report && confirmation.certificate === hashes.certificate,

@@ -396,7 +396,7 @@ function checkExpected(ctx, args, expected, target) {
     (scope !== 'project' || expected.project && expected.project === expected.projectId),
     'ожидания QA принадлежат другой задаче, сборке или продукту');
   const { issue, issueId, projectId } = expected;
-  need(issueId && (projectId === null || projectId) && (!target || target.issueId === issueId && target.projectId === projectId),
+  need(issueId && (projectId === null || projectId) && (!target || target.issue === issue && target.issueId === issueId && target.projectId === projectId),
     'другая цель ожиданий QA');
   checkLinearTarget(ctx.bundle.binding, { issue, issueId, projectId }, 'orchestrator');
   if (scope !== 'project') return;

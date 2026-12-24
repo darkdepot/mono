@@ -398,5 +398,5 @@ export function openPassReason(root, issue, head, scope, report) {
   }
   const last = progress.pauses?.at(-1);
   return `${scope} pass ${progress.pass ?? "?"} on ${head} is not finished${last ? ` (paused: ${last.reason})` : ""}; ` +
-    "continue it from the first item without a result, or settle it after the certificate is published";
+    "continue it from the first item without a result, or settle it with its saved report";
 }

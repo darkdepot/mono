@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState } from './qa-gate.mjs';
-import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progress.mjs';
+import { openQaPass, publishPassFile, recordStep, settlePass, startPass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
 import { checkQaVideo, convertQaVideo, recordingBeside, RECORDINGS, requireVideoTools } from './qa-video.mjs';
 import { fixtureReport, HOST_PATH, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
@@ -294,7 +294,7 @@ test('only a read-back body and a separately downloaded matching file can confir
   const opened = f.open(), report = save(f, opened);
   const evidence = readback(f, opened.launch);
   const original = fs.readFileSync(evidence.bodyFile, 'utf8');
-  assert.match(original, /^Проверка тестировщика пройдена: пунктов 1, прошло 1, не прошло 0, не проверено 0\. От владельца ничего не нужно\.\n\n>>> \*\*Для агента\*\*\n\n`{5}\n/);
+  assert.match(original, /^Проверка тестировщика пройдена: пунктов 1, прошло 1, не прошло 0, не проверено 0\. От владельца ничего не нужно\.\n\n>>> \*\*Для агента\*\*\n\nПроверка шла на fixture-model, усилие high\.\n\n`{5}\n/);
   assert.match(original, /\n```\n>>>$/);
   for (const [change, reason] of [
     [original.replace('Fixture report', 'Edited report'), /report digest differs/],
@@ -496,6 +496,38 @@ test('main-final and project scopes use the same publication gate', t => {
   assert.equal(gate().state, 'passed');
 });
 
+test('MONO-1224: a pass that did not close has no publication body, confirmation or admission', t => {
+  for (const family of ['claude', 'gpt']) for (const kinded of [false, true]) {
+    const f = fixture(t, { kinded }), opened = f.open(family);
+    writeFixtureVideo(f.mainVideo);
+    recordStep({ ...f, pass: opened.progress.pass, item: f.item.id, result: 'failed', evidence: [f.mainVideo] });
+    const report = fixtureReport(f, opened);
+    publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(report)) });
+    assert.equal(settlePass(f).action, 'waiting');
+    assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }), /is not finished/);
+    const bodyFile = path.join(f.root, 'body.md'), downloadedFile = path.join(f.root, 'download.mp4');
+    fs.writeFileSync(bodyFile, '`````\n' + JSON.stringify(report) + '\n`````\n\n```\n' + report.certificate + '\n```');
+    fs.copyFileSync(f.mainVideo, downloadedFile);
+    assert.throws(() => confirmQaPublication({ ...f, launchId: opened.launch.id, commentId: 'c1', bodyFile, attachmentId: 'v1', downloadedFile }), /is not finished/);
+    // A confirmation written before this check opens nothing either.
+    atomicJson(f.files.publication, { launchId: opened.launch.id, commentId: 'c1', report: publicationDigest(fs.readFileSync(f.files.report)),
+      certificate: publicationDigest(report.certificate), attachment: { id: 'v1', sha256: publicationDigest(fs.readFileSync(f.mainVideo)) } });
+    assert.notEqual(f.gate().state, 'passed');
+  }
+});
+
+test('MONO-1224: the body takes model and effort from the launch and refuses a report of another task or commit', t => {
+  const f = fixture(t, { kind: 'no-behavior' }), opened = f.open('gpt');
+  const report = { ...fixtureReport(f, opened), summary: 'Проверила other-model, усилие low' };
+  const body = value => {
+    publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(value)) });
+    return formatQaPublication({ ...f, launchId: opened.launch.id });
+  };
+  assert.match(body(report), /^Проверка шла на fixture-model, усилие high\.$/m);
+  for (const [from, to] of [[ISSUE, 'TEST-2'], [HEAD, 'c'.repeat(40)]])
+    assert.throws(() => body({ ...report, certificate: report.certificate.replace(from, to) }), /another task or commit/);
+});
+
 test('MONO-721: formatQaPublication leads with summary line above folded verbatim blocks and ignores excluded items', t => {
   const cases = [
     {
@@ -552,7 +584,7 @@ test('MONO-721: formatQaPublication leads with summary line above folded verbati
     assert.equal(settlePass(f).action, 'closed');
 
     const body = formatQaPublication({ ...f, launchId: opened.launch.id });
-    const expectedBody = `${scenario.summary}\n\n>>> **Для агента**\n\n\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\`\n>>>`;
+    const expectedBody = `${scenario.summary}\n\n>>> **Для агента**\n\nПроверка шла на fixture-model, усилие high.\n\n\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\`\n>>>`;
     assert.equal(body, expectedBody);
     const firstLine = body.split('\n', 1)[0];
     assert.equal(firstLine, scenario.summary);
@@ -583,7 +615,7 @@ test('MONO-721: no-behavior formatQaPublication uses certificate verdict with ze
     const rawReport = fs.readFileSync(f.files.report, 'utf8');
     const summary = `Проверка тестировщика ${label}: пунктов 0, прошло 0, не прошло 0, не проверено 0. От владельца ничего не нужно.`;
     const body = formatQaPublication({ ...f, launchId: opened.launch.id });
-    assert.equal(body, `${summary}\n\n>>> **Для агента**\n\n\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\`\n>>>`);
+    assert.equal(body, `${summary}\n\n>>> **Для агента**\n\nПроверка шла на fixture-model, усилие high.\n\n\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\`\n>>>`);
     const evidence = readback(f, opened.launch);
     assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment, null);
     verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });

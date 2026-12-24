@@ -998,8 +998,12 @@ test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to 
   const target = (issueId = issue) => ['--session', thread, '--target', JSON.stringify({ issue: task.id, issueId, projectId: project })];
   const open = (session = observed(), to = target()) => cmd('open', ...session, ...to, '--main-video', qa.mainVideo);
   const file = path.join(qa.dir, 'task-expected.json'), launchFile = path.join(qa.dir, 'task-launch.json');
-  const publish = value => cmd('publish', '--part', 'expected', '--file', write(path.join(f.root, 'input.json'), value));
+  const publish = value => cmd('publish', '--session', thread, '--part', 'expected', '--file', write(path.join(f.root, 'input.json'), value));
 
+  // Without the variables of the instruction the known session id refuses to save anything.
+  delete f.env.CLAUDE_SESSION_ID;
+  refused(publish(expected), /нет регистрации сессии/, 1);
+  f.env.CLAUDE_SESSION_ID = thread;
   // The assignment check of launch-claude: another task, target, commit, model or effort opens nothing.
   refused(publish({ ...expected, issueId: other, projectId: other }), /QA/, 1);
   write(file, { ...expected, issueId: other, projectId: other });
@@ -1008,6 +1012,7 @@ test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to 
   refused(open(), /QA/, 1);
   ok(publish(expected));
   refused(open(undefined, target(other)), /другая цель/, 1);
+  refused(open(undefined, ['--session', thread, '--target', JSON.stringify({ issue: 'Q-2', issueId: issue, projectId: project })]), /другая цель/, 1);
   for (const [session, reason] of [[observed('max'), /усилие сессии не совпадает/], [observed('high', 'gpt-product'), /модель сессии не совпадает/]]) {
     const wrong = open(session);
     assert.equal(wrong.status, 1);
