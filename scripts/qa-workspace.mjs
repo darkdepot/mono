@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -141,12 +142,19 @@ export function createQaCopy({ root, issue, head, scope = 'task', launchId, repo
   }
   const workspace = ensureQaWorkspace({ root: realRoot, issue, head, scope, launchId }), copy = path.join(workspace, name);
   const evidence = path.join(dir, `copy-${launchId}-${name}.json`);
-  need(!safeLstat(copy) && !safeLstat(evidence), `QA copy: ${name} already exists`);
-  const checkedHead = makeQaCopy({ repo: realRepo, copy, expected: { head, base, mode }, version });
+  const free = () => need(!safeLstat(copy), `QA copy: ${name} already exists`);
+  free();
+  // Built under a hidden name and renamed last, so an interrupted copy never takes the name; its leftovers go with the workspace.
+  const partial = path.join(workspace, `.${name}-${randomUUID()}`);
+  const checkedHead = makeQaCopy({ repo: realRepo, copy: partial, expected: { head, base, mode }, version });
   try {
-    atomicJson(evidence, { launchId, issue, head, scope, name, mode, base, ...(version !== undefined ? { version } : {}),
-      checkedHead, remotes: [], history: { ok: true, isolated: version !== undefined || mode === 'given-version', target: version ?? head } });
-  } catch (error) { try { fs.rmSync(copy, { recursive: true, force: true }); } catch {} throw error; }
+    withTaskMutex(realRoot, issue, () => {
+      free();
+      atomicJson(evidence, { launchId, issue, head, scope, name, mode, base, ...(version !== undefined ? { version } : {}),
+        checkedHead, remotes: [], history: { ok: true, isolated: version !== undefined || mode === 'given-version', target: version ?? head } });
+      fs.renameSync(partial, copy);
+    });
+  } catch (error) { try { fs.rmSync(partial, { recursive: true, force: true }); } catch {} throw error; }
   return { workspace, copy, checkedHead, evidence };
 }
 
