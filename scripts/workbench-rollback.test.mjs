@@ -15,7 +15,6 @@ import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbenc
 import {
   atomicJson,
   operationPath,
-  publicationPath,
   readPublication,
 } from './workbench-publication.mjs';
 import {
@@ -23,7 +22,6 @@ import {
   createOperation,
   isOperationProcessDead,
   pub0ReservePath,
-  readOperation,
   recordRollbackIntent,
   resolveCrashRecoveryAction,
   restorePub0Pointer,

@@ -9,7 +9,6 @@ import { evaluateClock, LIMIT_SECONDS, parseClock, sha } from './workbench-trans
 import {
   atomicJson,
   canonical,
-  claudeReadyDigest,
   defaultTransitionRules,
   durableDir,
   markPublicationReady,
@@ -21,7 +20,6 @@ import {
   readPublication,
   readRegularFile,
   syncDir,
-  validId,
 } from './workbench-publication.mjs';
 
 export const OPERATION_SCHEMA = 1;
