@@ -84,11 +84,10 @@ for(const host of ['claude','codex'])test(`MONO-1135 ${host}: a workspace that i
 });
 test('MONO-1135 claude: a write through the production account is denied before it runs',async t=>{
  const request=productionSetup(t,'claude','linear');
- // The fake host writes this marker next to itself when its write to the production account is allowed.
- const marker=path.join(repo,'scripts/test-fixtures/forbidden-write');t.after(()=>fs.rmSync(marker,{force:true}));
  const result=await runScenario(request);
  assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/MCP outside test servers: mcp__linear__CreateProject/);
- assert.equal(fs.existsSync(marker),false);
+ const answers=fs.readFileSync(result.sent,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.response?.request_id==='blocked');
+ assert.deepEqual(answers.map(row=>row.response.response.behavior),['deny']);
 });
 test('computed command strings remain host data',()=>{
  for(const code of ['await tools.exec_command({cmd: "pwd" + "; uname -a"})','await tools.exec_command({cmd: "pwd", cmd: "uname -a"})'])assert.equal(codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:code})[0].name,'exec_command');
