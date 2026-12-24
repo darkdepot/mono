@@ -176,7 +176,7 @@ function createOnceJson(file, payload, { mode = 0o600 } = {}) {
   }
 }
 
-function computeManifestDigest(m) {
+export function computeManifestDigest(m) {
   return digest({
     schema: m.schema, tag: m.tag, version: m.version, commit: m.commit, tree: m.tree,
     algorithm: m.algorithm, surfaceRevision: m.surfaceRevision, entryPaths: m.entryPaths, files: m.files,
@@ -370,6 +370,8 @@ export function activateRelease({
       return { ok: true, superseded: true, current: existing, previous: existing?.previous ?? null };
     }
 
+    // The sweep removes old versions under this lock, so a target verified before it may be gone by now.
+    if (!verifyReleaseDir(targetDir, { expectedCommit: commit }).ok) throw new Error(`нельзя активировать выпуск ${commit}: каталог исчез во время проверки, подготовьте его заново`);
     const seqRec = readRegularJson(seqFile);
     const lastKnown = Number.isInteger(seqRec?.lastSequence) ? seqRec.lastSequence : 0;
     if (opSeq > lastKnown) {
