@@ -60,20 +60,10 @@ const model = ${JSON.stringify(modes.initModel ?? null)} || value("--model") || 
 if (${JSON.stringify(Boolean(modes.ignoreSigterm))}) {
   process.on("SIGTERM", () => {});
 }
-const waitAckCommand = ${JSON.stringify(modes.waitAckCommand ?? null)};
 const stayAliveMs = ${JSON.stringify(modes.stayAliveMs ?? 0)};
 const waitForFile = ${JSON.stringify(modes.waitForFile ?? null)};
 function emitAndRun() {
   console.log(JSON.stringify({ event: "init", conversation_id: cid, init: { model, cwd: process.cwd(), tools: ["run_command", "view_file", "call_mcp_tool"], permission_mode: "always-proceed" } }));
-  if (waitAckCommand) {
-    console.log(JSON.stringify({
-      event: "step_update",
-      step_update: {
-        conversation_id: cid, step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
-        tool_info: { name: "run_command", parameters: { CommandLine: waitAckCommand } },
-      },
-    }));
-  }
   if (stayAliveMs > 0) {
     setTimeout(() => process.exit(0), stayAliveMs);
   } else {
@@ -260,40 +250,37 @@ test("agy-cli parses real captured stream-json fixture (init, tools, cumulative 
   assert.deepEqual(outputs, ["Command exited with code 0.\n\nCommand output:\nhi-from-shell\r\n"]);
 });
 
-test("agy-cli tracks waitingCommand, runningCommandState, turnState, and error/interrupted usage", t => {
+test("agy-cli tracks runningCommandState, turnState, and error/interrupted usage", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-state-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const transport = workerTransport("agy-cli");
   const log = path.join(dir, "MONO-99-mono-deliver-a1.jsonl");
-  const cid = "cid-wait-1";
+  const cid = "cid-command-1";
   const entry = { log, thread_id: cid };
 
   const writeLines = lines => fs.writeFileSync(log, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
   const init = { event: "init", conversation_id: cid, init: { model: "gemini-4-neon-high" } };
-  const waitStart = {
+  const commandStart = {
     event: "step_update",
     step_update: {
       conversation_id: cid, step_index: 3, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
-      tool_info: { name: "run_command", parameters: { CommandLine: "node '/pack/scripts/delivery-state.mjs' wait-ack --root '/r' --issue MONO-99 --attempt 1" } },
+      tool_info: { name: "run_command", parameters: { CommandLine: "npm test" } },
     },
   };
-  const waitDone = {
+  const commandDone = {
     event: "step_update",
     step_update: {
       conversation_id: cid, step_index: 3, state: "DONE", step_type: "tool", tool_name: "run_command",
-      tool_info: { name: "run_command", parameters: { CommandLine: "node '/pack/scripts/delivery-state.mjs' wait-ack --root '/r' --issue MONO-99 --attempt 1" }, output: "released" },
+      tool_info: { name: "run_command", parameters: { CommandLine: "npm test" }, output: "released" },
     },
   };
-  writeLines([init, waitStart]);
-  assert.equal(transport.waitingCommand(entry, "MONO-99", 1), true);
-  assert.equal(transport.waitingCommand(entry, "MONO-99", 2), false);
+  writeLines([init, commandStart]);
   const runningId = transport.runningCommandState(entry);
   assert.equal(typeof runningId, "string");
   assert.strictEqual(transport.runningCommandState(entry), runningId);
   assert.equal(transport.turnState(entry), null);
 
-  writeLines([init, waitStart, waitDone]);
-  assert.equal(transport.waitingCommand(entry, "MONO-99", 1), false);
+  writeLines([init, commandStart, commandDone]);
   assert.equal(transport.runningCommandState(entry), null);
 
   const errorResult = {
@@ -489,8 +476,8 @@ test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, and re
   const request = {
     root, issue: "AGY-1", worktree: repo, branch: "mono/agy-1", base, packRoot: pack, skillsRoot: skills,
     ...installed, dispatchFile, evidenceRoot: evidence, writable_roots: [temp], workerWritableRoots: roots,
-    gates: [], lifecycle_moves: [], config: configFile, product_name: "fixture-agy",
-    handshake: "resume", profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
+    lifecycle_moves: [], config: configFile, product_name: "fixture-agy",
+    profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
   };
 
   // Pin resolution works with antigravity worker + codex code-review.
@@ -592,7 +579,7 @@ test("settingsCheck reports agy-cli delivery readiness and warns when complex wo
   assert.ok(result.warnings.includes("сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity"));
 });
 
-async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_moves = [], withPins = false, handshake = "resume" } = {}) {
+async function setupLaunchFixture(t, issue = "AGY-FIX", { withPins = false } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   registerFixtureCatalog(scratch, { t });
@@ -647,7 +634,6 @@ async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_
   writeWatcherFixture(root, process.env);
 
   const { spawnWorker, resumeWorker } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/launch.mjs")));
-  const { acceptAck } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/accept.mjs")));
   const { taskChanges } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/command-state.mjs")));
   const { openHostRun, settleHostRun } = await import(pathToFileURL(path.join(pack, "scripts/review-rounds.mjs")));
   const { packLayout } = await import(pathToFileURL(path.join(pack, "scripts/runtime.mjs")));
@@ -661,11 +647,11 @@ async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_
   const request = {
     root, issue, worktree: repo, branch: `mono/${issue.toLowerCase()}`, base, packRoot: pack, skillsRoot: skills,
     ...installed, dispatchFile, evidenceRoot: evidence, writable_roots: [temp], workerWritableRoots: roots,
-    gates, lifecycle_moves, config: configFile, product_name: "fixture-agy",
-    handshake, profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
+    lifecycle_moves: [], config: configFile, product_name: "fixture-agy",
+    profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
     ...(pins ? { pins } : {}),
   };
-  return { scratch, root, bin, evidence, request, spawnWorker, resumeWorker, acceptAck, taskChanges, openHostRun, settleHostRun };
+  return { scratch, root, bin, evidence, request, spawnWorker, resumeWorker, taskChanges, openHostRun, settleHostRun };
 }
 
 async function waitForExit(pid, timeoutMs = 3000) {
@@ -850,11 +836,8 @@ await import(${JSON.stringify(pathToFileURL(watcher).href)});
   assert.equal(transport.runningCommandState(entry), null);
 });
 
-test("regression(6): refused resume for foreign conversation does not record last_resume, refuses acceptAck, and keeps gates", async t => {
-  const { scratch, root, bin, request, spawnWorker, resumeWorker, acceptAck } = await setupLaunchFixture(t, "AGY-6", {
-    gates: ["identity"],
-    lifecycle_moves: [{ kind: "status", issue: "AGY-6", state: "In Progress" }],
-  });
+test("regression(6): refused resume for foreign conversation does not record last_resume and a later confirmed resume does", async t => {
+  const { scratch, root, bin, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-6");
   const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
   makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
 
@@ -867,16 +850,10 @@ test("regression(6): refused resume for foreign conversation does not record las
   assert.equal(spawned.thread_id, "cid-1");
   assert.equal(await waitForExit(spawned.pid), true);
 
-  const ackFile = path.join(root, "reports", "AGY-6-gate-ack-a1.json");
-  write(ackFile, {
-    issue: "AGY-6", phase: "gate", status: "gates-passed",
-    gates: [{ gate: "identity", status: "pass", evidence: "verified" }],
-  });
-
   // Refused resume (opens cid-2 instead of cid-1) must not persist last_resume.
   makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", stayAliveMs: 10_000 } });
   const resumeFile = path.join(scratch, "resume.md");
-  write(resumeFile, "Gates passed, continue.");
+  write(resumeFile, "Continue.");
   await assert.rejects(
     () => resumeWorker({ root, issue: "AGY-6", resumeFile }),
     /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/
@@ -886,27 +863,8 @@ test("regression(6): refused resume for foreign conversation does not record las
   assert.equal(await waitForExit(afterRefusal.pid), true);
   assert.equal(afterRefusal.startup.status, "refused");
   assert.equal(afterRefusal.last_resume, undefined);
-  assert.deepEqual(afterRefusal.gates, ["identity"]);
 
-  // acceptAck must refuse to apply and keep gates + unconsumed ack file.
-  let plan = null;
-  await acceptAck({ root, issue: "AGY-6", attempt: "1" }, value => { plan = value; });
-  assert.ok(plan?.planDigest);
-  const readbackFile = path.join(scratch, "readback.json");
-  write(readbackFile, {
-    planDigest: plan.planDigest,
-    readback: plan.moves.map(move => ({ moveDigest: move.moveDigest, evidence: "status confirmed", observedAt: new Date().toISOString() })),
-  });
-  await assert.rejects(
-    () => acceptAck({ root, issue: "AGY-6", attempt: "1", readback: readbackFile }, () => {}),
-    /worker startup was refused|resumed writer registration for this ack required before consumption/
-  );
-  const afterRejectedAck = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-6"];
-  assert.deepEqual(afterRejectedAck.gates, ["identity"]);
-  assert.equal(fs.existsSync(ackFile), true);
-  assert.equal(fs.existsSync(path.join(root, "consumed", "AGY-6-gate-ack-a1.json")), false);
-
-  // A subsequent confirmed resume for cid-1 records last_resume and lets acceptAck apply cleanly.
+  // A subsequent confirmed resume for cid-1 records last_resume.
   makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
   const resumed = await resumeWorker({ root, issue: "AGY-6", resumeFile });
   assert.equal(resumed.thread_id, "cid-1");
@@ -914,10 +872,6 @@ test("regression(6): refused resume for foreign conversation does not record las
   const afterConfirm = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-6"];
   assert.equal(afterConfirm.last_resume.thread_id, "cid-1");
   assert.equal(afterConfirm.last_resume.pid, resumed.pid);
-  const applied = await acceptAck({ root, issue: "AGY-6", attempt: "1", readback: readbackFile }, () => {});
-  assert.equal(applied.outcome, "applied");
-  const afterApplied = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-6"];
-  assert.equal(afterApplied.gates, undefined);
 });
 
 test("regression(7): refused resume with taskChange leaves task-changes.json untouched so retry records it once", async t => {
@@ -999,13 +953,8 @@ test("regression(8): null and non-object JSON lines after init do not throw or c
   assert.doesNotMatch(watch.stderr, /TypeError/);
 });
 
-test("regression(9): handshake wait refuses acceptAck while a refused foreign-conversation resume is still exiting", async t => {
-  const { scratch, root, bin, request, spawnWorker, resumeWorker, acceptAck } = await setupLaunchFixture(t, "AGY-9", {
-    handshake: "wait",
-    withPins: true,
-    gates: ["identity"],
-    lifecycle_moves: [{ kind: "status", issue: "AGY-9", state: "In Progress" }],
-  });
+test("regression(9): a refused foreign-conversation resume that is still exiting stays refused until a valid resume confirms", async t => {
+  const { scratch, root, bin, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-9", { withPins: true });
   const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
   makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
 
@@ -1018,24 +967,17 @@ test("regression(9): handshake wait refuses acceptAck while a refused foreign-co
   assert.equal(spawned.thread_id, "cid-1");
   assert.equal(await waitForExit(spawned.pid), true);
 
-  const ackFile = path.join(root, "reports", "AGY-9-gate-ack-a1.json");
-  write(ackFile, {
-    issue: "AGY-9", phase: "gate", status: "gates-passed",
-    gates: [{ gate: "identity", status: "pass", evidence: "verified" }],
-  });
-
-  // Resume opens a foreign conversation (cid-2), starts wait-ack, and stays alive after SIGTERM.
+  // Resume opens a foreign conversation (cid-2) and stays alive after SIGTERM.
   makeFakeAgy(bin, {
     mcpOutput: linearMcp,
     modes: {
       initConversation: "cid-2",
       ignoreSigterm: true,
       stayAliveMs: 10_000,
-      waitAckCommand: `node '/pack/scripts/delivery-state.mjs' wait-ack --root '${root}' --issue AGY-9 --attempt 1`,
     },
   });
   const resumeFile = path.join(scratch, "resume.md");
-  write(resumeFile, "Continue with wait-ack.");
+  write(resumeFile, "Continue.");
   await assert.rejects(
     () => resumeWorker({ root, issue: "AGY-9", resumeFile }),
     /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/
@@ -1046,41 +988,17 @@ test("regression(9): handshake wait refuses acceptAck while a refused foreign-co
   assert.doesNotThrow(() => process.kill(afterRefusal.pid, 0), "stub process must still be alive to test the exit window");
   assert.equal(afterRefusal.startup.status, "refused");
   assert.equal(afterRefusal.last_resume, undefined);
-  assert.deepEqual(afterRefusal.gates, ["identity"]);
 
-  // waitingCommand must refuse both when startup.status=refused and even before startup.status is persisted (foreign conversation).
-  const transport = workerTransport("agy-cli");
-  assert.equal(transport.waitingCommand(afterRefusal, "AGY-9", 1), false);
-  assert.equal(transport.waitingCommand({ ...afterRefusal, startup: undefined }, "AGY-9", 1), false);
-
-  // acceptAck must refuse while startup is refused and keep gates + unconsumed ack intact.
-  let plan = null;
-  await acceptAck({ root, issue: "AGY-9", attempt: "1" }, value => { plan = value; });
-  assert.ok(plan?.planDigest);
-  const readbackFile = path.join(scratch, "readback.json");
-  write(readbackFile, {
-    planDigest: plan.planDigest,
-    readback: plan.moves.map(move => ({ moveDigest: move.moveDigest, evidence: "status confirmed", observedAt: new Date().toISOString() })),
-  });
-  await assert.rejects(
-    () => acceptAck({ root, issue: "AGY-9", attempt: "1", readback: readbackFile }, () => {}),
-    /worker startup was refused|waiting writer not verified/
-  );
-  const afterRejectedAck = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-9"];
-  assert.deepEqual(afterRejectedAck.gates, ["identity"]);
-  assert.equal(fs.existsSync(ackFile), true);
-  assert.equal(fs.existsSync(path.join(root, "consumed", "AGY-9-gate-ack-a1.json")), false);
-
-  // Once the refused process is stopped and a valid resume confirms, acceptAck succeeds and clears gates.
+  // Once the refused process is stopped and a valid resume confirms, the attempt is ready again.
   try { process.kill(afterRefusal.pid, "SIGKILL"); } catch {}
   assert.equal(await waitForExit(afterRefusal.pid), true);
   makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
   const resumed = await resumeWorker({ root, issue: "AGY-9", resumeFile });
   assert.equal(resumed.thread_id, "cid-1");
   assert.equal(await waitForExit(resumed.pid), true);
-  const applied = await acceptAck({ root, issue: "AGY-9", attempt: "1", readback: readbackFile }, () => {});
-  assert.equal(applied.outcome, "applied");
-  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-9"].gates, undefined);
+  const afterConfirm = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-9"];
+  assert.equal(afterConfirm.last_resume.pid, resumed.pid);
+  assert.notEqual(afterConfirm.startup?.status, "refused");
 });
 
 test("regression(10): worker-deaths recognizes confirmed Linear writes from agy step_update events between HTTP 429s", t => {

@@ -3757,6 +3757,23 @@ test('Antigravity: clean opt-in install, update to newer tag, digest metadata, f
   assert.equal(f.calls().slice(offsetUpdate).filter(c => c.tool === 'agy' && c.args[0] === '-p').length, 1);
 });
 
+test('MONO-1123: one install with Antigravity switches the version pointer once, Antigravity alone still publishes', async t => {
+  const f = fixture(t);
+  addFakeAgy(f);
+  const pointer = () => read(path.join(f.home, '.mono-agent-workflow/releases/current.json'));
+
+  for (const [tag, sequence] of [['v1.0.0', 1], ['v1.1.0', 2], ['v1.1.0', 3]]) {
+    const installed = await f.run({ tag, antigravity: true });
+    assert.equal(installed.antigravity?.outcome, 'installed', JSON.stringify(installed));
+    assert.deepEqual([pointer().tag, pointer().sequence], [tag, sequence]);
+    assert.equal(installed.antigravity.releaseStore.sequence, sequence);
+  }
+
+  const alone = await installAntigravity({ ...f.options, tag: 'v1.0.0' }, f.host);
+  assert.equal(alone.outcome, 'installed', JSON.stringify(alone));
+  assert.deepEqual([pointer().tag, pointer().sequence], ['v1.0.0', 4]);
+});
+
 test('Antigravity: login precheck, fresh-session mismatch, own-copy rollback (update and first-time), and live session wait', async t => {
   const f = fixture(t);
   const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });

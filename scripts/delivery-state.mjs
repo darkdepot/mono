@@ -6,9 +6,8 @@ import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
 export { qaDeliveryState } from './qa-gate.mjs';
 import path from "node:path";
-import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, isMain, flags, deliveryConfig } from "./runtime.mjs";
+import { atomicJson, canonical, readJson, identity, IDENTITY_FIELDS, isMain, flags, deliveryConfig } from "./runtime.mjs";
 import { waitForRound } from "./review-rounds.mjs";
-import { awakeWindow, createAwakeDeadlineChecker, powerEvents } from "./qa-sleep.mjs";
 import { elapsed } from "./timing.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
@@ -188,52 +187,10 @@ export function publishPhase(report, output, root) {
   atomicJson(output, published);
   return published;
 }
-export async function waitForGateAck({ root, issue, attempt, ack, moves, config }, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), warn = console.error, journal = powerEvents } = {}) {
-  if (!path.isAbsolute(root ?? "") || !path.isAbsolute(ack ?? "") ||
-      !/^[A-Z][A-Z0-9]*-\d+$/.test(issue) || !Number.isInteger(attempt) || attempt < 1 || !Array.isArray(moves))
-    throw new Error("invalid gate-ack wait request");
-  let fd;
-  const candidates = [ack, ack.replace(/\.json$/, ".applied.json"), ack.replace(/\.json$/, ".rejected.json")];
-  for (const candidate of candidates) {
-    try { fd = fs.openSync(candidate, "r"); break; }
-    catch (error) { if (error.code !== "ENOENT" || candidate === candidates.at(-1)) throw error; }
-  }
-  let own, ackMtime;
-  try { own = JSON.parse(fs.readFileSync(fd, "utf8")); ackMtime = fs.fstatSync(fd).mtimeMs; }
-  finally { fs.closeSync(fd); }
-  const ackDigest = digest(own);
-  if (own.issue !== issue || own.phase !== "gate" || own.status !== "gates-passed") throw new Error("invalid own gate-ack");
-  const { ackWaitSec, pollSec } = deliveryConfig(config);
-  const interval = ackWaitSec * 1000;
-  let warnedAt = ackMtime;
-  const deadline = createAwakeDeadlineChecker({ limitMs: interval, power: journal });
-  const file = path.join(root, "consumed", `${issue}-gate-ack-a${attempt}.json`);
-  while (true) {
-    if (fs.existsSync(file)) {
-      const record = readJson(file);
-      if (record.issue !== issue || record.attempt !== attempt || record.ackDigest !== ackDigest)
-        throw new Error("gate-ack consumption identity/digest mismatch");
-      if (["blocked", "rejected"].includes(record.outcome)) throw new Error(`gate-ack ${record.outcome}`);
-      if (record.outcome !== "applied") throw new Error("invalid gate-ack consumption outcome");
-      if (!Array.isArray(record.readback) || record.readback.length !== moves.length ||
-          record.readback.some((entry, index) => entry?.moveDigest !== digest(moves[index]) || !entry.evidence))
-        throw new Error("lifecycle read-back incomplete");
-      return record;
-    }
-    const time = now();
-    const checked = deadline.check(warnedAt, time);
-    const remaining = checked.remainingMs;
-    if (checked.reached) {
-      warn(`warning: ackWaitSec (${ackWaitSec}s) exceeded; waiting for lifecycle read-back; ${awakeWindow(ackMtime, time, checked.events).text}`);
-      warnedAt = time;
-    }
-    await sleep(Math.min(pollSec * 1000, remaining > 0 ? remaining : interval));
-  }
-}
 if (isMain(import.meta.url)) {
   try {
     const [command, ...rest] = process.argv.slice(2); const args = flags(rest);
-    if (command === "--help" || args.help) console.log("Usage: delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <approved Issue read> --root <delivery root> | publish --report <file> --output <file> [--root <orchestrator root>] | comment --report <published code report> | qa-status --root <root> --config <file> --report <file> | wait-ack --root <root> --issue <KEY> --attempt <N> --ack <path> --moves <json-file> [--config <file>] | wait-round --request <KEY-round-aN.json>\nOne report per attempt: publish into reports/<KEY>-mono-deliver.json (phase: code -> preflight -> ship, advancing sequence); later phases inherit prior attempt fields automatically. A review round: write {issue,attempt,request:<gate publishRequest>} to reports/KEY-round-aN.json, then wait-round prints the collector's result bound to that request.");
+    if (command === "--help" || args.help) console.log("Usage: delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <approved Issue read> --root <delivery root> | publish --report <file> --output <file> [--root <orchestrator root>] | comment --report <published code report> | qa-status --root <root> --config <file> --report <file> | wait-round --request <KEY-round-aN.json>\nOne report per attempt: publish into reports/<KEY>-mono-deliver.json (phase: code -> preflight -> ship, advancing sequence); later phases inherit prior attempt fields automatically. A review round: write {issue,attempt,request:<gate publishRequest>} to reports/KEY-round-aN.json, then wait-round prints the collector's result bound to that request.");
     else if (command === 'qa-status') {
       const report = readJson(args.report);
       if (['stage', 'phase', 'attempt', 'sequence', 'capsule'].some(key => Object.hasOwn(report, key))) validatePhase(report);
@@ -247,11 +204,6 @@ if (isMain(import.meta.url)) {
       const captured = captureCriteria({ root: args.root, issue: args.issue, attempt: Number(args.attempt), issueFile: args["issue-file"] });
       console.log(JSON.stringify(captured));
       console.log("delivery-state capture-criteria: pass");
-    } else if (command === "wait-ack") {
-      const record = await waitForGateAck({ root: args.root, issue: args.issue, attempt: Number(args.attempt),
-        ack: args.ack, moves: readJson(args.moves), config: args.config });
-      console.log(JSON.stringify(record));
-      console.log("delivery-state wait-ack: pass");
     } else if (command === "wait-round") {
       const start = fs.statSync(args.request).mtimeMs;
       console.error(`delivery-state wait-round: waiting; ${elapsed(start, Date.now())}`);
