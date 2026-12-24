@@ -98,6 +98,7 @@ test("macOS default profile stays tight without DARWIN_USER_TEMP_DIR (C11=A) and
     "(allow default)",
     "(deny file-write* file-link)",
     `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$"))`,
+    '(allow file-write* (literal "/dev/ptmx") (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
     `(allow file-link (subpath ${realCheckout}) (subpath ${realTemp}))`,
     '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
   ].join("\n")]);
@@ -110,6 +111,7 @@ test("macOS default profile stays tight without DARWIN_USER_TEMP_DIR (C11=A) and
     "(allow default)",
     "(deny file-write* file-link)",
     `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (subpath "${userTemp}"))`,
+    '(allow file-write* (literal "/dev/ptmx") (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
     `(deny file-write-unlink (require-all (subpath "${userTemp}") (vnode-type DIRECTORY)))`,
     `(allow file-link (subpath ${realCheckout}) (subpath ${realTemp}))`,
     '(deny file-write* file-link (regex #"^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(mono-review-|mono-owner-|mono-second-voice-|owner-comments|source-comments|approval-comment|mono-qa-|mono-record-gates-|mono-shown-idea-|mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)"))',
@@ -640,6 +642,30 @@ test("nested Claude probes fit the private mount regardless of account length", 
   const root = createHostVerificationTemp();
   t.mock.restoreAll();
   await checkVolumeProbe(root);
+});
+
+test("macOS sandbox opens its own pseudo-terminal in both profiles but cannot write to a foreign one", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, async t => {
+  const { checkout, tempRoot } = layout(t);
+  // script(1) ships with macOS and runs a command on a new terminal. This one, outside the sandbox, stays open.
+  const holder = childProcess.spawn("/usr/bin/script", ["-q", "/dev/null", "/bin/sh", "-c", "tty; exec sleep 120"], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => holder.kill());
+  let foreign = "";
+  for await (const chunk of holder.stdout) if (/\n/.test(foreign += chunk)) break;
+  foreign = foreign.match(/\/dev\/ttys\d+/)[0];
+  fs.writeFileSync(foreign, "");
+  for (const darwinUserTemp of [false, true]) {
+    const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot, undefined, { darwinUserTemp });
+    if (!sandbox) return;
+    const run = spawnSync(sandbox.command, [...sandbox.args, "/usr/bin/script", "-q", "/dev/null", "/bin/sh", "-c",
+      'printf own-terminal > "$(tty)"; printf "" > "$1" && printf leaked', "sh", foreign],
+    { cwd: checkout, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
+    const output = run.stdout + run.stderr;
+    assert.match(output, /own-terminal/, `own terminal, darwinUserTemp ${darwinUserTemp}: ${output}`);
+    assert.ok(output.includes(`${foreign}: Operation not permitted`), `foreign terminal, darwinUserTemp ${darwinUserTemp}: ${output}`);
+    assert.doesNotMatch(output, /leaked/);
+  }
 });
 
 test("macOS shared filesystem never allows file-link before the private volume has been isolated", {

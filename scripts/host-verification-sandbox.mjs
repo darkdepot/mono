@@ -15,6 +15,10 @@ const LEGACY_TEMP = "^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(" +
   "mono-review-|mono-owner-|mono-second-voice-|owner-comments|source-comments|approval-comment|mono-qa-|mono-record-gates-|mono-shown-idea-|" +
   "mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)";
 
+// Terminal recorders and tmux open their own pseudo-terminals. The kernel gives this
+// extension only for a terminal the sandboxed process opened, so all others stay closed.
+const OWN_TERMINALS = '(allow file-write* (literal "/dev/ptmx") (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))';
+
 export const MIN_VOLUME_FREE_BYTES = 2 * 1024 * 1024 * 1024;
 
 export function darwinUserTemp(protectedRoots = []) {
@@ -310,6 +314,7 @@ export function hostVerificationSandbox(checkout, tempRoot, platform = process.p
         "(allow default)",
         "(deny file-write* file-link)",
         `(allow file-write* ${writes.join(" ")})`,
+        OWN_TERMINALS,
         // Hard-link sources are restricted to the writable directories.
         `(allow file-link ${subpaths.join(" ")})`,
         // macOS refuses setuid ps inside Seatbelt. Trust just the system ps binary.
@@ -330,6 +335,7 @@ export function hostVerificationSandbox(checkout, tempRoot, platform = process.p
       "(allow default)",
       "(deny file-write* file-link)",
       `(allow file-write* ${writes.join(" ")})`,
+      OWN_TERMINALS,
       // Deny moving or replacing an ancestor of a legacy nested TMPDIR.
       `(deny file-write-unlink (require-all (subpath ${JSON.stringify(userTemp)}) (vnode-type DIRECTORY)))`,
       // Hard-link sources are restricted to the writable directories.

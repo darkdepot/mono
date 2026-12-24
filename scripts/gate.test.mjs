@@ -1774,20 +1774,21 @@ const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(ghModeFile)}, 'utf8'));
 const start = Date.now();
 let sawReview = false;
 if (cfg.waitForReview) {
-  const deadline = Date.now() + 10_000;
+  // Stay below the pack's 120 s limit on one gh call.
+  const deadline = Date.now() + 100_000;
   while (Date.now() < deadline && !fs.existsSync(${JSON.stringify(reviewReadyFile)}))
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   sawReview = fs.existsSync(${JSON.stringify(reviewReadyFile)});
   if (sawReview) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
 }
+let macTimeout = null;
 if (cfg.waitForMacSettle) {
-  const deadline = Date.now() + 10_000;
-  const logFile = cfg.waitForMacSettle.logFile, markerFile = cfg.waitForMacSettle.markerFile;
-  while (Date.now() < deadline && !(fs.existsSync(logFile) && !fs.existsSync(markerFile)))
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  if (cfg.waitForMacSettle.taskChangesFile && !fs.existsSync(cfg.waitForMacSettle.taskChangesFile)) {
-    fs.writeFileSync(cfg.waitForMacSettle.taskChangesFile, JSON.stringify(cfg.waitForMacSettle.changes, null, 2));
-  }
+  // CI stays in progress until the Mac tests settle: the pack polls again, so its limit on one gh call does not matter.
+  const { logFile, markerFile, taskChangesFile, changes, startedAt, waitSec } = cfg.waitForMacSettle;
+  if (!fs.existsSync(logFile) || fs.existsSync(markerFile)) {
+    if (Date.now() - startedAt < waitSec * 1000) cfg.mode = 'pending';
+    else macTimeout = 'тесты Mac не закончились за ' + waitSec + ' секунд';
+  } else if (!fs.existsSync(taskChangesFile)) fs.writeFileSync(taskChangesFile, JSON.stringify(changes, null, 2));
 }
 const end = Date.now();
 fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({ who: 'ci', start, end, sawReview }) + '\\n');
@@ -1796,7 +1797,7 @@ if (cfg.mode === 'html') { console.log('<html>502 Bad Gateway</html>'); process.
 const run = { id: cfg.runId ?? 777, head_sha: cfg.head, head_repository: { full_name: 'darkdepot/mono' }, head_branch: 'mono/parallel',
   event: 'pull_request', path: '.github/workflows/validate.yml',
   status: cfg.mode === 'pending' ? 'in_progress' : 'completed',
-  conclusion: cfg.mode === 'red' ? 'failure' : cfg.mode === 'pending' ? null : 'success',
+  conclusion: macTimeout ?? (cfg.mode === 'red' ? 'failure' : cfg.mode === 'pending' ? null : 'success'),
   pull_requests: [{ head: { sha: cfg.head }, base: { ref: 'main' } }] };
 console.log(JSON.stringify({ workflow_runs: [run] }));
 `);
@@ -1872,7 +1873,7 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
   const events = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
   const ciEv = events.find(e => e.who === "ci"), revEv = events.find(e => e.who === "review");
   assert.ok(ciEv && revEv, "both CI poll and reviewer ran");
-  assert.equal(ciEv.sawReview, true, "CI poll observed the concurrent reviewer start before returning");
+  assert.equal(ciEv.sawReview, true, "CI poll did not see the concurrent reviewer start within 100 s");
   assert.ok(Math.max(ciEv.start, revEv.start) < Math.min(ciEv.end, revEv.end),
     `CI (${ciEv.start}-${ciEv.end}) and review (${revEv.start}-${revEv.end}) must overlap`);
   const r3 = JSON.parse(fs.readFileSync(path.join(evidence, `${head3}.json`), "utf8")).receipt;
@@ -1931,6 +1932,7 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
   const taskChangeUrl = "https://linear.app/example/issue/MONO-999/x#comment-late-ci";
   const taskChangeText = `Изменение задачи: ${taskChangeUrl}\nKeep app.mjs strictly scoped.`;
   atomicJson(ghModeFile, { mode: "pass", head: head6, runId: 780, waitForMacSettle: {
+    startedAt: Date.now(), waitSec: 600,
     logFile: log6, markerFile: marker6, taskChangesFile: path.join(pinsDir, "task-changes.json"),
     changes: [{ number: 1, url: taskChangeUrl, text: taskChangeText, recordedAt: new Date().toISOString() }],
   } });
