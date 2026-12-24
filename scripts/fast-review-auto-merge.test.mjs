@@ -2050,3 +2050,372 @@ test('MONO-1132 round 2: auto-merge accepts mixed-case repo in QA binding and re
     assert.deepEqual(blockedCalls, [], label);
   }
 });
+
+function makeAutoMergeFixture(t, prefix, commitVal) {
+  const env = initRepo(t, prefix);
+  const head = env.commit({ 'a.mjs': `export const a = ${commitVal};\n` }, 'ready');
+  const configFile = path.join(env.repo, '.agents/mono-workflow.config.json');
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  atomicJson(configFile, { schemaVersion: 1, projectName: 'AM', linearTeam: 'Mono', languages: { linear: 'Russian', repo: 'English' }, deploy: { targets: [{ kind: 'pack' }] }, qa: { beforeMerge: false } });
+  const baseClockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+  const rec = { producer: REVIEW_PRODUCER, head, base: env.base, review: { outcome: 'clean', round: 1 }, consistency: { passed: true, error: null }, verification: { source: 'ci', exitCode: 0 } };
+  atomicJson(path.join(env.evidenceRoot, `${head}.json`), { receipt: rec, checksum: digest(rec) });
+  const setupIssue = (issue, pr) => {
+    const wf = path.join(env.root, 'workers.json');
+    const workers = fs.existsSync(wf) ? JSON.parse(fs.readFileSync(wf, 'utf8')) : {};
+    workers[issue] = { issue, attempt: 1, stage: 'mono-deliver', worktree: env.repo, config: configFile, evidenceRoot: env.evidenceRoot, spawned_at: new Date(baseClockMs - 60_000).toISOString(), ...FIXTURE_IDENTITY };
+    atomicJson(wf, workers);
+    const pb = { issue, attempt: 1, stage: 'mono-deliver', kind: 'phase', ...FIXTURE_IDENTITY };
+    atomicJson(path.join(env.root, 'reports', `${issue}-phase-code.json`), { ...pb, phase: 'code', sequence: 1, status: 'done', head, publishedAt: new Date(baseClockMs - 30_000).toISOString(), capsule: { phase: 'code', head, decisions: [], writable_roots: [env.repo] } });
+    atomicJson(path.join(env.root, 'reports', `${issue}-phase-ship.json`), { ...pb, phase: 'ship', sequence: 2, status: 'green', head, publishedAt: new Date(baseClockMs - 5_000).toISOString(), capsule: { phase: 'ship', head, decisions: [], writable_roots: [env.repo] }, pr, prReport: { repo: 'darkdepot/mono', number: pr, head, checks: { passed: 1, total: 1 }, mergeState: 'CLEAN' } });
+  };
+  return { env, head, baseClockMs, setupIssue };
+}
+
+test('MONO-1165 A: tryAutoMergeAttempt waits with nextAt on unfinished main validation without logging merge, while red tip stops', async t => {
+  const { env, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-am-a-', 1165);
+  let clockMs = baseClockMs, callsA = 0;
+  setupIssue('MONO-1165', 901);
+  const resWait = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1165', attempt: 1 }, {
+    now: () => clockMs, pollCiMs: 15_000, recordGreenShip: () => {},
+    runDeploy: async () => { callsA += 1; throw new Error('deploy: landing tip validation unfinished (check unfinished); repeat deploy merge'); },
+  });
+  assert.equal(resWait.action, 'wait');
+  assert.equal(resWait.reason, 'waiting-ci');
+  const savedA = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1165', 1), 'utf8'));
+  assert.equal(savedA.status, 'waiting-ci');
+  assert.equal(savedA.nextAt, clockMs + 15_000);
+  assert.equal(fs.existsSync(path.join(env.root, 'ledger.md')), false, 'unfinished main check must not record AUTO-MERGED');
+  clockMs = savedA.nextAt + 1_000;
+  const resMerged = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1165', attempt: 1 }, {
+    now: () => clockMs, recordGreenShip: () => {},
+    runDeploy: async () => { callsA += 1; return { state: 'merged', closed: true, merge: 'e'.repeat(40) }; },
+  });
+  assert.equal(resMerged.action, 'merged');
+  assert.equal(callsA, 2);
+
+  setupIssue('MONO-1166', 902);
+  const resRed = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1166', attempt: 1 }, {
+    now: () => clockMs, recordGreenShip: () => {},
+    runDeploy: async () => { throw new Error('deploy: landing tip is red; corrective authorization required'); },
+  });
+  assert.equal(resRed.action, 'stopped');
+});
+
+test('MONO-1165 B: tryAutoMergeAttempt waits with nextAt on PR file list unavailable/incomplete and transient GitHub error, while real refusals stop', async t => {
+  const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-am-b-', 1166);
+  let clockMs = baseClockMs;
+  for (const [issue, pr, outcome] of [
+    ['MONO-1167', 903, async () => ({ state: 'blocked', outcome: null, targets: [0], reason: 'PR file list unavailable: HTTP 502 Bad Gateway' })],
+    ['MONO-1168', 904, async () => ({ state: 'blocked', outcome: null, targets: [0], reason: 'PR file list incomplete: expected 5, read 3' })],
+    ['MONO-1169', 905, async () => { throw new Error('Command failed: gh api repos/darkdepot/mono/pulls/905\nHTTP 503 Service Unavailable'); }],
+  ]) {
+    setupIssue(issue, pr);
+    const waitRes = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs, pollQueueMs: 15_000, recordGreenShip: () => {}, runDeploy: outcome });
+    assert.equal(waitRes.action, 'wait', issue);
+    const saved = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    assert.equal(saved.nextAt, clockMs + 15_000, issue);
+    clockMs = saved.nextAt + 1_000;
+    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs, recordGreenShip: () => {}, runDeploy: async () => ({ state: 'merged', closed: true, merge: 'f'.repeat(40) }) })).action, 'merged', issue);
+  }
+  setupIssue('MONO-1170', 906);
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1170', attempt: 1 }, { now: () => clockMs, recordGreenShip: () => {}, runDeploy: async () => { throw new Error('deploy: head changed; back to Ship'); } })).action, 'stopped');
+  setupIssue('MONO-1171', 907);
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1171', attempt: 1 }, {
+    now: () => clockMs, recordGreenShip: () => {},
+    readShipSnapshot: () => ({ head, state: 'OPEN', mergeStateStatus: 'BLOCKED', mergeable: 'MERGEABLE', threads: [], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'FAILURE' }] }),
+    runDeploy: async () => { throw new Error('deploy: checks unfinished or red'); },
+  })).action, 'stopped');
+});
+
+const makePrSnap = (head, extra = {}) => ({
+  head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', viewer: 'sasha', requiredChecks: ['validate'],
+  checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
+  reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-24T00:00:00Z', user: { login: 'reviewer' } }], threads: [], botComments: [], ...extra,
+});
+
+test('MONO-1165 D: autoMergePr and pending-CI classification ignore non-urgent bot threads but block urgent bot and human threads', async t => {
+  const head = 'c'.repeat(40);
+  const botP2 = { id: 'T-bot-p2', isResolved: false, comments: [{ id: 'B1', body: 'P2: consider renaming helper', author: { login: 'greptile-apps[bot]' } }] };
+  const okCalls = [];
+  const resBotP2 = await autoMergePr({ repo: 'darkdepot/mono', pr: 950, head }, { readShipSnapshot: () => makePrSnap(head, { threads: [botP2] }), gh: (...a) => { okCalls.push(a); return ''; }, ghJson: () => ({ merge_commit_sha: '1'.repeat(40) }) });
+  assert.equal(resBotP2.merged, true, JSON.stringify(resBotP2));
+  assert.deepEqual(okCalls, [['pr', 'merge', '950', '--repo', 'darkdepot/mono', '--squash', '--match-head-commit', head]]);
+
+  const resPending = await autoMergePr({ repo: 'darkdepot/mono', pr: 951, head }, { readShipSnapshot: () => makePrSnap(head, { threads: [botP2], mergeStateStatus: 'BLOCKED', checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'IN_PROGRESS', conclusion: null }] }), gh: () => { throw new Error('no merge'); } });
+  assert.equal(resPending.merged, false); assert.equal(resPending.pending, true);
+
+  const customBot = { id: 'T-custom-bot', isResolved: false, comments: [{ id: 'B-c', body: 'Minor nit', author: { login: 'custom-review[bot]' } }] };
+  const resCustom = await autoMergePr({ repo: 'darkdepot/mono', pr: 952, head, policy: { botChecks: ['Custom Review'] } }, {
+    readShipSnapshot: () => makePrSnap(head, { threads: [customBot], checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }, { __typename: 'CheckRun', name: 'Custom Review', head, status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'custom-review' } } }] }),
+    gh: () => '', ghJson: () => ({ merge_commit_sha: '2'.repeat(40) }),
+  });
+  assert.equal(resCustom.merged, true);
+
+  const blockedCalls = [];
+  for (const thread of [
+    { id: 'T-bot-p1', isResolved: false, comments: [{ id: 'B2', body: 'P1: null dereference', author: { login: 'greptile-apps[bot]' } }] },
+    { id: 'T-bot-p0-reply', isResolved: false, comments: [{ id: 'B3', body: 'P2: nit', author: { login: 'greptile-apps[bot]' } }, { id: 'B4', body: 'Actually P0: data loss', author: { login: 'greptile-apps[bot]' } }] },
+    { id: 'T-human', isResolved: false, comments: [{ id: 'H1', body: 'Please rename this', author: { login: 'reviewer' } }] },
+  ]) {
+    const res = await autoMergePr({ repo: 'darkdepot/mono', pr: 953, head }, { readShipSnapshot: () => makePrSnap(head, { threads: [thread] }), gh: (...a) => { blockedCalls.push(a); return ''; } });
+    assert.equal(res.merged, false, thread.id); assert.equal(res.blocked, true, thread.id);
+    assert.match(res.reason, new RegExp(`unresolved review thread ${thread.id}`));
+  }
+  assert.deepEqual(blockedCalls, []);
+
+  const { env, head: h, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-bot-ci-', 2);
+  setupIssue('MONO-1165', 955);
+  const waitBotRes = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1165', attempt: 1 }, {
+    now: () => baseClockMs, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(h, { mergeStateStatus: 'BLOCKED', threads: [botP2], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', head: h, status: 'IN_PROGRESS', conclusion: null }] }),
+    runDeploy: async () => { throw new Error('deploy: checks unfinished or red'); },
+  });
+  assert.equal(waitBotRes.action, 'wait'); assert.equal(waitBotRes.reason, 'waiting-ci');
+});
+
+test('MONO-1165 addendum: unresolved threads stop with PR link without retry loops and merge once resolved', async t => {
+  const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-threads-', 1167);
+  let clockMs = baseClockMs, resolved = false, deployCalls = 0, snapCalls = 0;
+  setupIssue('MONO-1180', 960);
+  const io1 = {
+    now: () => clockMs, pollThreadsMs: 30_000, recordGreenShip: () => {},
+    readShipSnapshot: () => { snapCalls += 1; return makePrSnap(head, { mergeStateStatus: resolved ? 'CLEAN' : 'BLOCKED', reviews: [], threads: [{ id: 'T-cq-960', isResolved: resolved, comments: [{ id: 'C1', body: 'P2: nit', author: { login: 'greptile-apps[bot]' } }] }] }); },
+    runDeploy: async () => { deployCalls += 1; if (!resolved) throw new Error('deploy: merge state is not clean'); return { state: 'merged', closed: true, merge: 'a'.repeat(40) }; },
+  };
+  const r1 = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1180', attempt: 1 }, io1);
+  assert.equal(r1.action, 'stopped'); assert.match(r1.reason, /unresolved review thread T-cq-960.*https:\/\/github\.com\/darkdepot\/mono\/pull\/960/);
+  const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1180', 1), 'utf8'));
+  assert.equal(st1.status, 'stopped'); assert.equal(st1.threadsBlocked, true);
+  clockMs += 5_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1180', attempt: 1 }, io1)).action, 'skip');
+  assert.equal(deployCalls, 1); assert.equal(snapCalls, 1);
+  clockMs = st1.nextAt + 1_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1180', attempt: 1 }, io1)).action, 'skip');
+  assert.equal(deployCalls, 1, 'must not retry deploy merge while thread stays open'); assert.equal(snapCalls, 2);
+  resolved = true;
+  clockMs = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1180', 1), 'utf8')).nextAt + 1_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1180', attempt: 1 }, io1)).action, 'merged');
+  assert.equal(deployCalls, 2);
+
+  setupIssue('MONO-1181', 961);
+  let resolved2 = false;
+  const io2 = {
+    now: () => clockMs, pollThreadsMs: 30_000, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { mergeStateStatus: resolved2 ? 'CLEAN' : 'BLOCKED', reviews: [], threads: [{ id: 'T-rule-961', isResolved: resolved2, comments: [{ id: 'C2', body: 'Fix', author: { login: 'reviewer' } }] }] }),
+    runDeploy: async () => { if (!resolved2) throw new Error('gh: GraphQL: Pull request is not mergeable: review threads must be resolved'); return { state: 'merged', closed: true, merge: 'b'.repeat(40) }; },
+  };
+  const rRule = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1181', attempt: 1 }, io2);
+  assert.equal(rRule.action, 'stopped'); assert.match(rRule.reason, /https:\/\/github\.com\/darkdepot\/mono\/pull\/961/);
+  resolved2 = true;
+  clockMs = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1181', 1), 'utf8')).nextAt + 1_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1181', attempt: 1 }, io2)).action, 'merged');
+
+  let polls = 0;
+  const blockedRule = await autoMergePr({ repo: 'darkdepot/mono', pr: 962, head, wait: true, pollMs: 1000, waitSec: 60 }, {
+    readShipSnapshot: () => { polls += 1; return makePrSnap(head, { mergeStateStatus: 'BLOCKED', threads: [{ id: 'T-cq-962', isResolved: false, comments: [{ id: 'C3', body: 'P2: nit', author: { login: 'greptile-apps[bot]' } }] }] }); },
+    gh: () => { throw new Error('must not call gh pr merge'); },
+  });
+  assert.equal(blockedRule.merged, false); assert.equal(blockedRule.blocked, true); assert.equal(polls, 1);
+  assert.match(blockedRule.reason, /unresolved review thread T-cq-962.*https:\/\/github\.com\/darkdepot\/mono\/pull\/962/);
+
+  const ghRefused = await autoMergePr({ repo: 'darkdepot/mono', pr: 963, head }, {
+    readShipSnapshot: () => makePrSnap(head),
+    gh: () => { throw new Error('Pull request #963 is not mergeable: All comments must be resolved'); },
+  });
+  assert.equal(ghRefused.merged, false); assert.equal(ghRefused.blocked, true);
+  assert.match(ghRefused.reason, /unresolved review thread.*https:\/\/github\.com\/darkdepot\/mono\/pull\/963/);
+});
+
+test('MONO-1165 Whispr: transient CLEAN re-read and UNSTABLE optional check wait and merge, while conflict and open thread stop with clear reason', async t => {
+  const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-whispr-', 1168);
+  let clockMs = baseClockMs, callsA = 0, callsB = 0;
+
+  setupIssue('MONO-1182', 970);
+  const ioA = {
+    now: () => clockMs, pollCiMs: 15_000, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { reviews: [] }),
+    runDeploy: async () => { callsA += 1; if (callsA === 1) throw new Error('deploy: merge state is not clean'); return { state: 'merged', closed: true, merge: 'c'.repeat(40) }; },
+  };
+  const rClean = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1182', attempt: 1 }, ioA);
+  assert.equal(rClean.action, 'wait'); assert.equal(rClean.reason, 'waiting-ci');
+  clockMs = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1182', 1), 'utf8')).nextAt + 1_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1182', attempt: 1 }, ioA)).action, 'merged');
+  assert.equal(callsA, 2);
+
+  setupIssue('MONO-1183', 971);
+  const ioB = {
+    now: () => clockMs, pollCiMs: 15_000, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { mergeStateStatus: 'UNSTABLE', reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }, { __typename: 'CheckRun', name: 'optional-preview', head, status: 'IN_PROGRESS', conclusion: null }] }),
+    runDeploy: async () => { callsB += 1; if (callsB === 1) throw new Error('deploy: merge state is not clean'); return { state: 'merged', closed: true, merge: 'd'.repeat(40) }; },
+  };
+  const rUnstable = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1183', attempt: 1 }, ioB);
+  assert.equal(rUnstable.action, 'wait'); assert.equal(rUnstable.reason, 'waiting-ci');
+  clockMs = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1183', 1), 'utf8')).nextAt + 1_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1183', attempt: 1 }, ioB)).action, 'merged');
+
+  setupIssue('MONO-1184', 972);
+  const rConflict = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1184', attempt: 1 }, {
+    now: () => clockMs, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { mergeStateStatus: 'DIRTY', mergeable: 'CONFLICTING', reviews: [] }),
+    runDeploy: async () => { throw new Error('deploy: merge state is not clean'); },
+  });
+  assert.equal(rConflict.action, 'stopped'); assert.match(rConflict.reason, /conflict/i); assert.doesNotMatch(rConflict.reason, /merge state is not clean/i);
+
+  setupIssue('MONO-1185', 973);
+  const rThread = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1185', attempt: 1 }, {
+    now: () => clockMs, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { mergeStateStatus: 'BLOCKED', reviews: [], threads: [{ id: 'T-hum-973', isResolved: false, comments: [{ id: 'H9', body: 'Fix', author: { login: 'reviewer' } }] }] }),
+    runDeploy: async () => { throw new Error('deploy: merge state is not clean'); },
+  });
+  assert.equal(rThread.action, 'stopped');
+  assert.match(rThread.reason, /unresolved review thread T-hum-973.*https:\/\/github\.com\/darkdepot\/mono\/pull\/973/);
+  assert.doesNotMatch(rThread.reason, /merge state is not clean/i);
+});
+
+test('MONO-1165 r1 #1: bot-started thread with published human reply blocks autoMergePr while Ship reply does not', async () => {
+  const head = 'c'.repeat(40);
+  const botRoot = { id: 'B1', body: 'P2: style nit', author: { login: 'greptile-apps[bot]' }, pullRequestReview: { state: 'COMMENTED' } };
+  const humanReply = { id: 'H2', body: 'Не вливай, здесь гонка при рестарте', author: { login: 'owner' }, pullRequestReview: { state: 'COMMENTED' } };
+  const shipReply = { id: 'S2', body: '<!-- mono:ship --> deferred', author: { login: 'sasha' }, pullRequestReview: { state: 'COMMENTED' } };
+  const pendingHuman = { id: 'H3', body: 'draft note', author: { login: 'owner' }, pullRequestReview: { state: 'PENDING' } };
+
+  const blockedCalls = [];
+  const resHuman = await autoMergePr({ repo: 'darkdepot/mono', pr: 980, head }, {
+    readShipSnapshot: () => makePrSnap(head, { threads: [{ id: 'T-bot-hum', isResolved: false, comments: [botRoot, humanReply] }] }),
+    gh: (...a) => { blockedCalls.push(a); return ''; },
+    ghJson: () => ({ merge_commit_sha: '8'.repeat(40) }),
+  });
+  assert.deepEqual(blockedCalls, [], 'human reply inside bot thread must prevent gh pr merge');
+  assert.equal(resHuman.merged, false);
+  assert.equal(resHuman.blocked, true);
+  assert.match(resHuman.reason, /unresolved review thread T-bot-hum/);
+
+  for (const [pr, comments] of [[981, [botRoot, shipReply]], [982, [botRoot, pendingHuman]]]) {
+    const resOk = await autoMergePr({ repo: 'darkdepot/mono', pr, head }, {
+      readShipSnapshot: () => makePrSnap(head, { threads: [{ id: `T-ok-${pr}`, isResolved: false, comments }] }),
+      gh: () => '', ghJson: () => ({ merge_commit_sha: '9'.repeat(40) }),
+    });
+    assert.equal(resOk.merged, true, `PR ${pr} should merge`);
+  }
+});
+
+test('MONO-1165 r1 #3: late remark after Ship pauses with nextAt, stays quiet on same reason, and merges once closed on same SHA', async t => {
+  const { env, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-r1-late-', 1186);
+  let clockMs = baseClockMs, closed = false, deployCalls = 0;
+  setupIssue('MONO-1186', 983);
+  const io = {
+    now: () => clockMs, pollThreadsMs: 30_000, recordGreenShip: () => {},
+    runDeploy: async () => {
+      deployCalls += 1;
+      if (!closed) throw new Error('deploy: new remarks after Ship: PRRC_late_p2; use pr-publications.mjs reply');
+      return { state: 'merged', closed: true, merge: 'e'.repeat(40) };
+    },
+  };
+  const r1 = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1186', attempt: 1 }, io);
+  assert.equal(r1.action, 'stopped');
+  assert.match(r1.reason, /new remarks after Ship: PRRC_late_p2/);
+  const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1186', 1), 'utf8'));
+  assert.equal(st1.status, 'stopped');
+  assert.equal(st1.nextAt, clockMs + 30_000);
+
+  clockMs += 5_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1186', attempt: 1 }, io)).action, 'skip');
+  assert.equal(deployCalls, 1);
+
+  clockMs = st1.nextAt + 1_000;
+  const rSame = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1186', attempt: 1 }, io);
+  assert.equal(rSame.action, 'skip', 'unchanged late remark reason must not emit repeat stop notifications');
+  assert.equal(deployCalls, 2);
+  const st2 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1186', 1), 'utf8'));
+  assert.equal(st2.status, 'stopped');
+  assert.equal(st2.reason, st1.reason);
+  assert.equal(st2.nextAt, clockMs + 30_000);
+
+  closed = true;
+  clockMs = st2.nextAt + 1_000;
+  const rMerged = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1186', attempt: 1 }, io);
+  assert.equal(rMerged.action, 'merged');
+  assert.equal(deployCalls, 3);
+});
+
+test('MONO-1165 r1 #4: base branch policy prohibits the merge re-reads PR and classifies thread, transient state, and real obstacle', async t => {
+  const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-r1-policy-', 1187);
+  let clockMs = baseClockMs;
+  const policyErr = 'gh: GraphQL: Pull request is not mergeable: the base branch policy prohibits the merge';
+
+  // A: thread appeared between read and gh pr merge -> threadsBlocked with PR link, merges after resolve.
+  setupIssue('MONO-1187', 984);
+  let resolved = false;
+  const ioThread = {
+    now: () => clockMs, pollThreadsMs: 30_000, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { mergeStateStatus: resolved ? 'CLEAN' : 'BLOCKED', reviews: [], threads: [{ id: 'T-race-984', isResolved: resolved, comments: [{ id: 'R1', body: 'P2: nit', author: { login: 'greptile-apps[bot]' } }] }] }),
+    runDeploy: async () => { if (!resolved) throw new Error(policyErr); return { state: 'merged', closed: true, merge: 'a'.repeat(40) }; },
+  };
+  const rThr = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1187', attempt: 1 }, ioThread);
+  assert.equal(rThr.action, 'stopped');
+  assert.match(rThr.reason, /unresolved review thread T-race-984.*https:\/\/github\.com\/darkdepot\/mono\/pull\/984/);
+  assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1187', 1), 'utf8')).threadsBlocked, true);
+  resolved = true;
+  clockMs = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1187', 1), 'utf8')).nextAt + 1_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1187', attempt: 1 }, ioThread)).action, 'merged');
+
+  // B: transient CLEAN re-read -> waiting-ci, then merges.
+  setupIssue('MONO-1188', 985);
+  let callsB = 0;
+  const ioClean = {
+    now: () => clockMs, pollCiMs: 15_000, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { reviews: [] }),
+    runDeploy: async () => { callsB += 1; if (callsB === 1) throw new Error(policyErr); return { state: 'merged', closed: true, merge: 'b'.repeat(40) }; },
+  };
+  const rWait = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1188', attempt: 1 }, ioClean);
+  assert.equal(rWait.action, 'wait'); assert.equal(rWait.reason, 'waiting-ci');
+  clockMs = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, 'MONO-1188', 1), 'utf8')).nextAt + 1_000;
+  assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1188', attempt: 1 }, ioClean)).action, 'merged');
+
+  // C: real conflict -> stopped with conflict reason.
+  setupIssue('MONO-1189', 986);
+  const rConf = await tryAutoMergeAttempt({ root: env.root, issue: 'MONO-1189', attempt: 1 }, {
+    now: () => clockMs, recordGreenShip: () => {},
+    readShipSnapshot: () => makePrSnap(head, { mergeStateStatus: 'DIRTY', mergeable: 'CONFLICTING', reviews: [] }),
+    runDeploy: async () => { throw new Error(policyErr); },
+  });
+  assert.equal(rConf.action, 'stopped'); assert.match(rConf.reason, /conflict/i);
+
+  // D: autoMergePr also re-reads and classifies on base branch policy error instead of throwing raw error.
+  let snapCount = 0;
+  const rPr = await autoMergePr({ repo: 'darkdepot/mono', pr: 987, head }, {
+    readShipSnapshot: () => {
+      snapCount += 1;
+      return snapCount === 1
+        ? makePrSnap(head)
+        : makePrSnap(head, { mergeStateStatus: 'BLOCKED', threads: [{ id: 'T-race-987', isResolved: false, comments: [{ id: 'R2', body: 'P2: nit', author: { login: 'greptile-apps[bot]' } }] }] });
+    },
+    gh: () => { throw new Error(policyErr); },
+  });
+  assert.equal(rPr.merged, false); assert.equal(rPr.blocked, true);
+  assert.match(rPr.reason, /unresolved review thread T-race-987.*https:\/\/github\.com\/darkdepot\/mono\/pull\/987/);
+});
+
+test('MONO-1165 r1 #5: Go HTTP timeout errors wait via waiting-queue and retry to merge', async t => {
+  const { env, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-r1-timeout-', 1190);
+  let clockMs = baseClockMs;
+  for (const [issue, pr, msg] of [
+    ['MONO-1190', 988, 'Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)'],
+    ['MONO-1191', 989, 'gh: request failed: Client.Timeout exceeded'],
+    ['MONO-1192', 990, 'read tcp 10.0.0.1:54321->140.82.121.6:443: i/o timeout'],
+  ]) {
+    setupIssue(issue, pr);
+    const rWait = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+      now: () => clockMs, pollQueueMs: 15_000, recordGreenShip: () => {},
+      runDeploy: async () => { throw new Error(msg); },
+    });
+    assert.equal(rWait.action, 'wait', issue);
+    assert.equal(rWait.reason, 'waiting-queue', issue);
+    clockMs = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).nextAt + 1_000;
+    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+      now: () => clockMs, recordGreenShip: () => {},
+      runDeploy: async () => ({ state: 'merged', closed: true, merge: 'f'.repeat(40) }),
+    })).action, 'merged', issue);
+  }
+});
