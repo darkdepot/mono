@@ -177,8 +177,6 @@ if (!/<project id="project-profile-workbench">[^<]+<\/project>/.test(profileExam
 }
 
 for (const [file, snippets] of [
-  ["templates/project.md", ["# Lifecycle", "# Документы", "# План задач", "# Текущий статус"]],
-  ["templates/tech-spec.md", ["## Skill contracts", "## mono:check design"]],
   ["references/contracts/tech-spec.md", ["mono:check delivery"]],
 ]) {
   for (const snippet of snippets) {

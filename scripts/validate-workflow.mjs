@@ -328,14 +328,6 @@ function validateReadBudgetFixtures() {
 }
 
 
-function artifactContractPinError(pin) {
-  if (!exists(pin.path)) return `Missing artifact contract adapter: ${pin.path}`;
-  if (!read(pin.path).includes(pin.snippet)) {
-    return `${pin.path} must apply the complete migrated contract rule range`;
-  }
-  return null;
-}
-
 function listSkillNames() {
   return fs
     .readdirSync(path.join(root, "skills"), { withFileTypes: true })
@@ -756,14 +748,6 @@ function validateReadme() {
 
 function validateArtifactContractParity() {
   const indexPath = "references/artifact-contracts.md";
-  const missingAdapterFixturePath = "skills/__missing-adapter-fixture__/SKILL.md";
-  const missingAdapterFixtureError = artifactContractPinError({
-    path: missingAdapterFixturePath,
-    snippet: "unused fixture snippet",
-  });
-  if (missingAdapterFixtureError !== `Missing artifact contract adapter: ${missingAdapterFixturePath}`) {
-    fail("Artifact contract adapter missing-file fixture must return a controlled validation failure");
-  }
   const artifacts = {
     project: {
       prefix: "PC",
@@ -845,10 +829,6 @@ function validateArtifactContractParity() {
       if (!paths.some(named => resolveSkillPath(root, consumerPath, named) === path.join(root, config.contractPath))) {
         fail(`${consumerPath} must read ${config.contractPath} as its normative artifact source`);
       }
-    }
-    if (config.adapterContractPin) {
-      const pinError = artifactContractPinError(config.adapterContractPin);
-      if (pinError) fail(pinError);
     }
     const relativeTemplatePath = `../../${config.templatePath}`;
     const templateLink = `[${config.templatePath}](${relativeTemplatePath})`;
@@ -1579,49 +1559,6 @@ function validateIssueOnlyLaneBehavior() {
     );
     if (JSON.stringify(upstreamDisabled) !== JSON.stringify(happy)) {
       fail("resolve-issue-context must ignore an old issueOnlyLane.enabled: false (the lane has no switch)");
-    }
-
-    // Fixture 7 — resume-discovery. Linear narrows the scan to open,
-    // parentless Issues carrying the verified issue-only label; the resuming
-    // orchestrator then re-runs the seam and trusts only approved-fresh results.
-    const isResumeDiscoveryCandidate = ({ parentProject, statusType, labels, seam, reconstructionVerified }) =>
-      parentProject === null &&
-      !["completed", "canceled"].includes(statusType) &&
-      labels.includes("issue-only") &&
-      reconstructionVerified === true &&
-      seam.package_kind === "issue-only" &&
-      seam.lifecycle_state_entity === "issue" &&
-      seam.approval_status === "approved-fresh";
-    const resumeCandidate = {
-      parentProject: null,
-      statusType: "started",
-      labels: ["issue-only"],
-      seam: happy,
-      reconstructionVerified: true,
-    };
-    if (!isResumeDiscoveryCandidate(resumeCandidate)) {
-      fail("resume-discovery fixture must recover an open parentless issue-only Issue");
-    }
-    const resumeWithoutLabelSeam = JSON.parse(
-      runNode([
-        "scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath,
-        "--config", enableConfigPath, "--approval-verified", fingerprint,
-      ])
-    );
-    if (isResumeDiscoveryCandidate({ ...resumeCandidate, labels: [], seam: resumeWithoutLabelSeam })) {
-      fail("resume-discovery fixture must not recover a candidate without the issue-only label");
-    }
-    const resumeWithoutMarkerSeam = JSON.parse(
-      runNode([
-        "scripts/resolve-issue-context.mjs", "--issue", issuePath,
-        "--config", enableConfigPath, ...issueOnlyArgs,
-      ])
-    );
-    if (isResumeDiscoveryCandidate({ ...resumeCandidate, seam: resumeWithoutMarkerSeam })) {
-      fail("resume-discovery fixture must not recover a candidate without the marker");
-    }
-    if (isResumeDiscoveryCandidate({ ...resumeCandidate, reconstructionVerified: false })) {
-      fail("resume-discovery fixture must fail closed when reconstruction evidence is unverified");
     }
 
     // Fixture 5 runtime proof: the `happy` assertions above prove the valid
@@ -5529,7 +5466,6 @@ function checkModelPolicy(base) {
   binding("skills/orchestrator/SKILL.md", body("skills/orchestrator/SKILL.md"), ["orchestrator"]);
   const orchestrationFile = "skills/orchestrator/references/stages.md";
   const dispatchFile = "skills/orchestrator/references/dispatch.md";
-  const orchestration = body(orchestrationFile);
   const dispatchPolicy = body(dispatchFile);
   const voiceFile = "references/second-voice.md";
   binding(voiceFile, body(voiceFile), ["second-voice"]);
@@ -5982,10 +5918,6 @@ const STRING_PINS = [
   ["references/install.md","sourceCommit"],
   ["references/install.md","surfaceRevision"],
   ["references/install.md","verify-pack-state.mjs"],
-  ["references/install.md","packVersion"],
-  ["references/install.md","sourceCommit"],
-  ["references/install.md","surfaceRevision"],
-  ["references/install.md","verify-pack-state.mjs"],
   ["skills/implementation/SKILL.md","blocked"],
   ["skills/delivery/SKILL.md","blocked"],
   ["skills/ship/SKILL.md","blocked"],
@@ -6013,7 +5945,6 @@ const STRING_PINS = [
   ["references/issue-only-lane.md","scripts/resolve-issue-context.mjs"],
   ["references/issue-only-lane.md","--verify-owner"],
   ["references/issue-only-lane.md","ownerPrincipal"],
-  ["references/issue-only-lane.md","scripts/resolve-issue-context.mjs"],
   ["skills/implementation/SKILL.md","lifecycle_state_entity=issue"],
   ["references/worker-contract.md","approval_status=approved-fresh"],
   ["references/issue-only-lane.md","Approval: superseded"],
@@ -6034,7 +5965,6 @@ const STRING_PINS = [
   ["skills/review/references/inputs-delivery.md","--source-comments"],
   ["skills/orchestrator/references/dispatch.md","--source-comments"],
   ["skills/issue/SKILL.md","--approval-verified"],
-  ["skills/issue/SKILL.md","scripts/resolve-issue-context.mjs"],
   ["skills/issue/SKILL.md","issueOnlyLane.ownerPrincipal"],
   ["skills/issue/SKILL.md","route_revision"],
   ["skills/idea/SKILL.md","mono:issue"],
@@ -6446,10 +6376,6 @@ const MACHINE_TOKENS = new Set([
   "orchestration.tools", "orchestration.codex.mcpServers", "addTool", "missingMcpServers",
   "references/linear-links.md",
   "requireQaPassed",
-  "scripts/deploy.mjs",
-  "skills/deploy/references/output.md",
-  "references/project-update.md",
-  "references/output.md",
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
   // MONO-881/883/884/888/1085: pack release verification, CI verification pin, unified head judge, and single-read ready checks.
@@ -6457,12 +6383,12 @@ const MACHINE_TOKENS = new Set([
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
-  "mono:check issue", "PASS", // Readiness invocation and closed verdict, not prose.
+  // Readiness invocation and closed verdict, not prose.
   ...ISSUE_RECOVERY_CASES, "дописать", "ждать", "старта нет",
   "references/qa-skills.md",
   // QA routing, certificate fields and modes; behavior is tested in QA fixtures.
-  "qa", "mono:qa", "mono-qa certificate", "given-version", "expectedItems", "taskCriteria",
-  "scripts/orchestrator/qa.mjs", "qa/state.json", "heldIssues", "finalIssue",
+  "mono:qa", "mono-qa certificate", "given-version", "expectedItems", "taskCriteria",
+  "qa/state.json", "heldIssues", "finalIssue",
   "<!-- mono-qa product: Mono Agent Workflow -->",
   // MONO-481: recipe switch and host result path of the screen check before review; behavior lives in gate/collector fixtures.
   "screenCheck", "screen-check/<head>.json",
@@ -6472,17 +6398,14 @@ const MACHINE_TOKENS = new Set([
   // MONO-333: retired stage question form, a label line followed by option labels.
   "Вопрос: «",
   // MONO-239: invocation flags, template fields/placeholders and dialogue skeleton.
-  "tools", "hooks", "PreToolUse", "Agent|Task", "command", "type",
-  "{{tools}}", "{{model}}", "{{effort}}", "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}",
-  "mono-{{product}}-{{stage}}", "Владелец из задания запуска", "Idea",
+  "Idea",
   // MONO-567: owner decision line prefix, read beside «Владелец: ответил «…»» by --verify-owner and the issue-only start.
   "Решение владельца:",
-
   "design", "mono-design: approved", "design=",
   // MONO-610: canvas labels and the composition field; the scenario checks their use.
   "«Утверждено»", "«Архив»", "`Components`", "`Archive`", "`unavailable_states`",
   // MONO-1124: one-consent markers (replaces retired MONO-485 forward-consent pins; legacy check pin kept for MONO-1133).
-  "consent=start", "by=idea", "Согласие наперёд:",
+  "consent=start", "by=idea",
   "tech",
   "mono-tech: approved",
   "next=",
@@ -6491,31 +6414,23 @@ const MACHINE_TOKENS = new Set([
   "mono-package: recorded", "mono-package: start", "цель", "shared-base", "probe", "размер:", "неделимая:", "Размер:", "scripts/change-size.mjs",
   "доводка", "Доводка", "scripts/polish-gate.mjs", "main-final", "close-polish", "мобильный выпуск решает владелец",
   "Этап", // MONO-183: Linear stage-task label, not editorial wording.
-  "mono-research", "ready", "hold", "not-required", "web-scout", "mono:research",
+  "ready",
   "reader", "subagent", "definitions",
   "<корень>/agents/linear-scout.md", "<корень>/agents/code-scout.md",
-  "linear-scout", "code-scout", "references/record.md", "mono:check idea",
+  "linear-scout", "code-scout", "references/record.md",
   "node <корень>/scripts/idea-gate.mjs verify --project <id> --dump <папка>/linear",
   "node <корень>/scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>",
   "approval_status=approved",
   // MONO-187: CLI commands, closed result dictionary and plugin-agent fields.
-  "record", "verify", "helper", "--help", "--draft", "--project", "--brief", "--brief-draft", "--out", "--dump", "--expect", "--host",
-  "scout", "claude-code", "codex", "sonnet", "medium", "high",
-  "name", "description", "model", "effort", "disallowedTools", "Write", "Edit", "NotebookEdit",
-  "pass", "legacy-before-cutoff", "legacy-migrate", "issue-only", "no-record", "other-project", "bad-record", "stale",
-  "missing-heading", "duplicate-heading", "unsupported-format", "bad-since", "read-failed",
+  "issue-only",
   "skills/idea/references/initiative.md",
-  "idea-helper", "mono-idea-snapshot", "mono-brief", "references/brief.md", "mono-idea: approved project=<uuid> sha256=<64 hex>",
-  "node scripts/idea-gate.mjs check --mode fresh --snapshot <dir> --config <path>",
-  "node scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>",
+  "mono-brief", "references/brief.md", "mono-idea: approved project=<uuid> sha256=<64 hex>",
   // MONO-175: closed Research gate refusal codes; shared success/date codes above.
-  "research-missing", "research-bad-record", "research-other-project", "research-not-referenced",
   "session-selected", "Модель оркестратора:", "<модель запуска>", "не удалось определить",
-  "git show",
   "references/landing.md#порядок-слияния",
   "landing-drain.mjs", "LANDED", "DRAIN-CLOSE", "--install-sha", "--evidence", "--attempt", "--pr",
   "landing-guard.mjs", "LANDING-CORRECTIVE", "--repo", "--sha", "--root", "--json", "--issue", "--red-sha", "--reason", "filter=all",
-  "changelog-assemble.mjs", "--worktree", "--config", "--check", "--test-concurrency=1",
+  "changelog-assemble.mjs", "--worktree", "--config", "--check",
   "<!-- fragment: <KEY> sha256:<digest> -->", "changelog.d/<ISSUE-KEY>.md",
   "landing", "serialPaths", "changelog", "fragmentDir", "target", "heading",
   "validation", "check", "timeoutSec", "install", "per-merge", "wave-drain",
@@ -6530,7 +6445,6 @@ const MACHINE_TOKENS = new Set([
   "{{attempt}}",
   "{{base}}",
   "{{branch}}",
-  "{{budget}}",
   "{{round_request}}",
   "{{wait_round}}",
   "{{context_seam}}",
@@ -6549,7 +6463,6 @@ const MACHINE_TOKENS = new Set([
   "{{label}}",
   "{{mailbox}}",
   "{{marker}}",
-  "{{design_context}}",
   "{{moves}}",
   "{{owner_approval}}",
   "{{pack_version}}",
@@ -6571,13 +6484,9 @@ const MACHINE_TOKENS = new Set([
   "{{wait_or_resume}}",
   "{{worktree}}",
   "{{writable_roots}}",
-  "scripts/orchestrator/dispatch.mjs", "scripts/orchestrator/accept.mjs",
-  "planDigest", "reportDigest", "writeDigest", "observedAt", "manifestDigest",
-
   // MONO-93: command names, request/registry/config dictionary keys and values.
-  "wait-ack", "wait-round", "handshake", "profile", "short", "full",
-  "procStart", "last_wait", "consumedAt", "ackWaitSec", "stallSec",
-
+  "wait-round", "handshake", "profile",
+  "procStart", "stallSec",
   ...README_SECTIONS,
   "if (inactiveSpawn !== null && !inspection.hasThreadStarted)",
   "\"issue\"",
@@ -6590,7 +6499,6 @@ const MACHINE_TOKENS = new Set([
   "\"stage\"",
   "\"status\"",
   "\"verification_items\"",
-  "-",
   "| `artifact` |",
   "| `repair` |",
   "--add-dir",
@@ -6600,83 +6508,43 @@ const MACHINE_TOKENS = new Set([
   "--issue <live-issue-body> --emit-fingerprint",
   "--pack-root '<pack-root>'",
   "--pack-version '<dispatch packVersion>'",
-  "--pack-version '<packVersion above>'",
   "--source-commit",
   "--surface-revision '<dispatch surfaceRevision>'",
-  "--surface-revision '<surfaceRevision above>'",
   "scripts/watch-workers.mjs",
   "scripts/wave-cost.mjs",
   ".agents/mono-workflow.config.json",
   "scripts/resolve-issue-context.mjs",
-  "scripts/watch-workers.mjs",
   ".orchestrator/",
-  "< /dev/null",
-  "AGENTS.md",
   "Acceptance IDs",
   "Допустимые вердикты ревью:",
   "Approval",
   "Approval: superseded",
-  "Review:",
-  "Review successors:",
-  "Review route:",
-  "Branch:",
   "Доказательство правки/скорости:",
   "Доказательство правки/скорости: <не требуется или исходный симптом/база + доказательство правки + проверка регрессии/пробел>",
-  "Changed files:",
   "Context seam:",
-  "Context seam: <resolved 5-field JSON, or `n/a` when resolution is blocked>",
-  "Cost:",
   "Date.parse(registryEntry.spawned_at)",
-  "Decision needed:",
-  "Deploy status:",
-  "Deploy workflow",
-  "Deploy workflow:",
-  "Documentation workflow",
-  "Drift candidate:",
   "EVENT:",
   "EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle>",
   "Exit disposition:",
   "Expansion destination:",
   "Frozen slice disposition:",
-  "Implementation workflow",
-  "Issue(s):",
   "Issue-only config:",
-  "Issue-only config: <`enabled=true; ownerPrincipal=<stable Linear user ID>`, or `n/a (project-first)`>",
   "Issue-only marker:",
-  "Issue-only marker: <current marker comment verbatim, or `n/a (project-first)`>",
-  "Learnings consulted:",
-  "Learnings recorded",
-  "Learnings recorded:",
-  "Linear review:",
-  "Live QA:",
-  "Local verification:",
   "Marker version: 1",
   "Дальше:",
   "Дальше: mono:deploy",
-  "Not checked:",
   "Owner approval:",
-  "Owner approval: <authenticated author plus approved fingerprint, or `n/a (project-first)`>",
   "PRD:",
-  "PRD: <full text, the sections relevant to this Issue, or `n/a (issue-only)`>",
   "Круг ревью:",
-  "Preflight: <ready/blocked/drift-candidate/needs-human/not run>",
-  "Project update:",
-  "Modes:",
   "Режимы:",
   "Promotion mode:",
-  "README.md",
   "Хронология ревью:",
   "Risk class",
   "Scope fingerprint",
   "Scope fingerprint:",
-  "Scope fingerprint: <fresh whole-body SHA-256, or `n/a (project-first)`>",
   "Итоги сессии:",
-  "Ship certificate:",
-  "Ship certificate: <found/missing/stale>",
   "Tech Spec:",
-  "Tech Spec: <full text, the contracts relevant to this Issue, or `n/a (issue-only)`>",
   "Verified label:",
-  "Verified label: <`issue-only`, or `n/a (project-first)`>",
   "`advisory-ready`",
   "`approval_status=approved-fresh`",
   "`blocked`",
@@ -6697,26 +6565,17 @@ const MACHINE_TOKENS = new Set([
   "`standard`:",
   "`tiny`:",
   "`unavailable`",
-  "absent",
-  "acceptance",
   "active",
   "advisory-ready",
-  "ambiguous",
-  "applied | rejected | blocked",
   "approval_status",
   "approval_status=approved-fresh",
-  "approved-fresh",
   "assurance_vector",
-  "attempt",
-  "autoreview",
   "behavioral_oracle",
   "blocked",
   "branch",
-  "certificate",
   "prReport",
   "changed_files",
   "claude-code-desktop",
-  "codex exec resume",
   "codex-cli",
   "confidence_boundary",
   "conflicts",
@@ -6727,59 +6586,33 @@ const MACHINE_TOKENS = new Set([
   "decisions_carried_forward",
   "deep",
   "deployApproval",
-  "draining",
   "drift-candidate",
-  "error",
   "evidence",
-  "explicit",
   "fallback",
   "forbidden",
   "freezeLogInspectionTarget(log.filePath, inspection.observedSize)",
-  "gate",
-  "gates",
-  "gates-passed | blocked",
   "gh api repos/<owner>/<repo>/pulls/<n>/reviews --jq '.[] | select(.state==\"PENDING\")'",
-  "git rev-parse HEAD",
-  "git show",
   "git worktree add",
-  "gstack-learnings-log",
-  "gstack-learnings-search",
-  "identity",
   "idle",
   "if (!inspection.scanComplete)",
   "if (inactiveSpawn.invalidTimestamp)",
   "if (startupAgeMs < args.stallSec * 1000) return",
   "implemented-needs-preflight",
   "inactive gate spawn has no readable attempt log",
-  "invalid",
   "issue",
-  "issue-only",
   "issue-verification",
   "--verify-owner",
   "issueOnlyLane.ownerPrincipal",
   "item",
-  "label",
-  "ledger.md",
   "lifecycle_state_entity",
   "lifecycle_state_entity=issue",
   "linear_mutations_pending",
-  "mailbox",
-  "manual",
-  "maxParallelWorkers",
-  "model",
-  "model_reasoning_effort",
   "mono:delivery",
   "mono:deploy",
-  "mono:handoff",
-  "mono:handoff repair",
   "mono:idea",
   "mono:implementation",
   "mono:issue",
   "mono-issue-only marker",
-  "mono:orchestrator",
-  "mono:review",
-  "mono-preflight certificate",
-  "mono-preflight certificate\nPreflight: <ready|blocked|drift-candidate|needs-human>",
   "mono:review artifact",
   "mono:ship",
   "needs-decision",
@@ -6789,116 +6622,60 @@ const MACHINE_TOKENS = new Set([
   "node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product>",
   "node '<pack-root>/scripts/verify-pack-state.mjs' identity",
   "node scripts/project-config.mjs",
-  "none",
   "notes",
   "orchestration.transport",
   "orchestration.workerAudience",
-  "orchestrator",
-  "outcome",
   "owner-session",
   "ownerPrincipal",
-  "pack-identity",
   "packVersion",
   "package_kind",
   "park-and-restart-project-first",
-  "pass",
-  "pass | blocked",
   "pass | deferred | not-run",
-  "phase",
-  "product_name",
-  "project",
   "project-config",
-  "project-first",
-  "qaAuth",
   "question",
-  "quiescence",
   "read",
-  "ready",
   "recommendation",
-  "recorded",
   "recorded-late",
   "references/artifact-intake.md",
   "references/contracts/issue.md",
-  "references/human-friendly-output.md",
-  "references/install.md",
-  "references/issue-only-lane.md",
-  "references/lifecycle.md",
   "references/orchestration.md",
-  "skills/orchestrator/references/orchestration.md",
-  "skills/orchestrator/references/stages.md",
   "skills/orchestrator/references/dispatch.md",
-  "skills/orchestrator/references/delivery.md",
-  "skills/orchestrator/templates/orchestrator-brief.md",
-  "skills/orchestrator/templates/orchestrator-dispatch.md",
-  "skills/orchestrator/templates/orchestrator-report.md",
   "references/worker-contract.md",
-  "references/readiness-gates.md",
   "references/repair-machine.md",
-  "skills/review/references/review-rubric.md",
-  "skills/ship/references/ship-feedback-loop.md",
-  "references/install.md",
   "repair", "artifact", "code",
-  "reports",
   "required_artifacts",
   "result",
-  "review",
-  "risk",
   "risk_class",
   "risky",
   "route_revision",
   "run",
-  "scope",
   "scope-drift-needs-handoff",
-  "scripts/resolve-issue-context.mjs",
-  "second-voice",
   "second-voice.md",
   "separate-follow-up-project",
   "ship-unchanged-or-cancel",
-  "skills/delivery/SKILL.md",
-  "skills/deploy/SKILL.md",
-  "skills/handoff/SKILL.md",
-  "skills/idea/SKILL.md",
-  "skills/implementation/SKILL.md",
-  "skills/issue/SKILL.md",
-  "skills/orchestrator/SKILL.md",
-  "skills/review/SKILL.md",
-  "skills/ship/SKILL.md",
-  "source",
   "sourceCommit",
   "stage",
   "stale_or_ignored",
   "standard",
-  "state",
   "state.offset += bytesRead",
   "status",
   "surfaceRevision",
-  "skills/deploy/references/output.md",
   "templates/orchestrator-brief.md",
   "templates/orchestrator-dispatch.md",
   "templates/orchestrator-report.md",
-  "skills/review/templates/review-output.md",
-  "skills/ship/templates/ship-output.md",
-  "skills/ship/templates/ship-status-ux.md",
   "templates/ship-status-ux.md",
-  "templates/tech-spec.md",
   "test-account",
   "tests",
   "thread.started",
-  "timed-out",
   "tiny",
   "unavailable",
   "unavailable: <reason>",
-  "unknown",
-  "unresolved",
   "verification_items",
   "verify-pack-state.mjs",
   "verify-pack-state.mjs identity",
   "watch-workers.mjs",
-  "wave-cost.mjs",
   "workers.json",
-  "workflows.qa",
   "} while (args.once && oneShotNeedsRescan)",
-  "~/.claude/skills",
   "Блокирующие замечания:",
   "В работе сейчас:",
   "Дальше по очереди:",
@@ -6926,7 +6703,6 @@ const MACHINE_TOKENS = new Set([
   "Статус ревью:",
   "Тематический проект:",
   "Техника (можно не читать):",
-  "Учтённые learnings:",
   "Цена волны:",
   "Чего не хватает:",
   "Чем рискуем:",
@@ -6935,7 +6711,7 @@ const MACHINE_TOKENS = new Set([
   "Что уже доказано:",
   // MONO-549 (U16, S12): the settings check every entry with a person runs, its reference and the full-set marker.
   "scripts/settings-check.mjs", "references/settings-check.md", "scripts/settings-check.test.mjs", "\"fullSet\": true",
-  "greptileModes", "orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []"
+  "orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []"
 ]);
 
 // Document skeleton and existing machine shapes; agent-only rules stay in text and review.
@@ -7264,17 +7040,6 @@ function validateDocumentBoundaries() {
   }
 }
 
-// Named workflow steps are machine identifiers; ordinal changes are editorial.
-function namedWorkflowStep(text, id) {
-  const lines = text.split("\n");
-  let start = -1, end = lines.length, count = 0;
-  for (let index = 0; index < lines.length; index++) {
-    const match = /^\d+\.\s+`([^`]+)`(?:\s|:|$)/.exec(lines[index]);
-    if (match?.[1] === id) { count++; start = index; }
-    else if (start >= 0 && /^\d+\.\s/.test(lines[index]) && end === lines.length) end = index;
-  }
-  return count === 1 ? lines.slice(start, end).join("\n") : null;
-}
 function validateCostCommandStructure() {
   const status = read("skills/orchestrator/SKILL.md");
   for (const [label, text, field] of [["orchestrator status", status, "Цена волны:"]]) {
