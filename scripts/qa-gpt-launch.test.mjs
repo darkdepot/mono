@@ -740,8 +740,11 @@ test('MONO-1179: SIGKILL of launch-gpt during Codex leaves workspace that the ne
   const run2 = spawnSync(process.execPath, f.launchArgs, { env, encoding: 'utf8', timeout: 60_000 });
   assert.equal(run2.status, 1, run2.stderr);
   const rec1 = path.join(f.dir, `workspace-${first.launchId}.json`);
-  assert.equal(await wait(() => !fs.existsSync(first.workspace) && !fs.existsSync(rec1)), true);
-  assert.equal(fs.readFileSync(path.join(f.root, 'cleanup.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).some(r => r.path === first.workspace && r.action === 'remove'), true);
+  const rows = path.join(f.root, 'cleanup.jsonl');
+  // The journal row is written last, so waiting for the folder alone would race it.
+  assert.equal(await wait(() => fs.existsSync(rows) && fs.readFileSync(rows, 'utf8').split('\n').filter(Boolean)
+    .some(line => { const row = JSON.parse(line); return row.path === first.workspace && row.action === 'remove'; })), true);
+  assert.equal(fs.existsSync(first.workspace) || fs.existsSync(rec1), false);
 });
 
 test('MONO-1179: a workspace that cannot be removed does not fail a finished check', t => {

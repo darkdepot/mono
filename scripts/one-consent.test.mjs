@@ -87,7 +87,7 @@ function createDispatchFixture(issueKey = 'MONO-901') {
   const evidence = path.join(scratch, 'evidence'), config = path.join(repo, '.agents/mono-workflow.config.json');
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const env = { ...clean, ...fixtureGitEnv, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
-  const run = (command, args, cwd = repo) => spawnSync(command, args, { cwd, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  const run = (command, args, cwd = repo, extra = {}) => spawnSync(command, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
   const pass = r => { assert.equal(r.status, 0, r.stderr + r.stdout); return r.stdout.trim(); };
   for (const dir of [repo, bin, path.join(root, 'reports')]) fs.mkdirSync(dir, { recursive: true });
   copyPluginFixture(pack);
@@ -116,11 +116,11 @@ function createDispatchFixture(issueKey = 'MONO-901') {
   atomicJson(writable, []);
   const writeIssue = key => write(path.join(snapshot, `issue-${key}.md`), `# ${key}\n# Что сделать\nOne consent.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nR1, U1\n# Как проверить\nUnit test.\n# Ключевые контракты\nOne consent.\nРиск: standard\n`);
   writeIssue(issueKey);
-  const dispatch = (key = issueKey) => run(process.execPath, [
+  const dispatch = (key = issueKey, extra = {}) => run(process.execPath, [
     path.join(pack, 'scripts/orchestrator/dispatch.mjs'),
     '--issue', key, '--root', root, '--config', config, '--snapshot', snapshot,
     '--skills-root', pack, '--worker-writable-roots', writable,
-  ]);
+  ], repo, extra);
   const retire = async () => {
     const workers = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
     for (const entry of Object.values(workers)) {
@@ -232,8 +232,12 @@ test('MONO-1124 e2e: one Idea consent passes every gate from Idea through Resear
     write(path.join(f.snapshot, 'project-brief.md'), 'Бриф.\n');
     write(path.join(f.snapshot, 'prd.md'), prdBody);
     write(path.join(f.snapshot, 'tech-spec.md'), specBody);
-    const res = f.dispatch('MONO-901');
+    const res = f.dispatch('MONO-901', { MONO_HOUSEKEEP_BACKGROUND: '1' });
     assert.equal(res.status, 0, res.stderr + res.stdout);
+    // MONO-1180: a real dispatch also starts the background sweep (the fixture's fake ps makes it stop right away).
+    const sweepLog = () => fs.readFileSync(path.join(f.root, 'cleanup.log'), 'utf8');
+    for (let i = 0; i < 200 && !sweepLog(); i += 1) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.match(sweepLog(), /process list unavailable/);
     const launched = JSON.parse(res.stdout.trim());
     const pins = JSON.parse(fs.readFileSync(launched.pins.file, 'utf8'));
     assert.equal(pins.idea.verdict, 'pass');
