@@ -121,10 +121,11 @@ except harsh passages (`references/owner-dialog.md`), each replaced by a bracket
 paraphrase with the same meaning. Idea's read-back compares the archive with that
 copy, not with the original body; archive entries already written stay unchanged.
 The approval comment retains the approved snapshot, a Brief link, and `consent=start`
-(or `consent=defer` when the owner explicitly defers work start).
+(or `consent=defer` when the owner leads the Project).
 Idea approval always remains with the owner; with `consent=start` the Project moves
-directly to Research without a second start question, while `consent=defer` allows
-preparation without starting execution tasks until explicit owner resumption.
+directly to Research without a second start question, while with `consent=defer`
+each stage and the start wait for the owner. An owner who only postpones the start
+keeps `consent=start` plus the visible line «Старт работ за владельцем.».
 
 ## PC-014 — Discovery state
 
@@ -194,8 +195,9 @@ Once Idea is approved (`mono-idea: approved ... consent=start`, or a legacy
 `mono-idea: approved` record without a start restriction), the Project proceeds
 through preparation to work start (`by=idea idea=<id>` or delegated
 `by=orchestrator` with a reason outside fences) without separate stage or start
-consents. With `consent=defer` (or a later `mono-idea: defer`), preparation may
-proceed while work start waits for explicit owner resumption. Owner-list
+consents. With `consent=defer` (or a later `mono-idea: defer`) the owner leads:
+each stage and the start wait for the owner. With «Старт работ за владельцем»
+preparation proceeds and only the start waits. Owner-list
 decisions (product, business or legal choices uninferable from the idea,
 Research `outcome=hold`, taste-memory consent,
 first-product exemplars, `AGENTS.md` hard lines, and configured merge/release

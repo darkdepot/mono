@@ -60,7 +60,7 @@ const ideaDraft = [
   '## Неизвестные', '1. Нужно ли отдельно проверять старые записи согласий?',
 ].join('\n');
 
-function recordIdeaComment(root, { id = projectId, consent } = {}) {
+function recordIdeaComment(root, { id = projectId, consent, decision = 'Решение владельца: согласен, делаем.\n' } = {}) {
   const briefUrl = 'https://linear.app/monotest/document/brief-one-consent';
   const briefText = '## Суть сейчас\nОдно согласие на идею ведёт до старта.';
   const briefBody = `${briefText}\n\n\`\`\`mono-brief\n${JSON.stringify({ project: id })}\n\`\`\``;
@@ -71,7 +71,7 @@ function recordIdeaComment(root, { id = projectId, consent } = {}) {
     '--brief', briefUrl, '--brief-draft', write(path.join(root, 'brief.md'), briefText),
     '--brief-read', write(path.join(root, 'brief-read.json'), { entities: [{ id: 'brief-1', entityName: 'Document', url: briefUrl, body: briefBody, parent: { type: 'Project', id }, trashed: false }] }),
     '--project-read', write(path.join(root, 'project-read.json'), { entities: [{ id, entityName: 'Project', identifier: 'P-MONO-900', name: 'Demo', status: { name: 'Idea' }, content: ideaDraft, url: 'https://linear.app/monotest/project/demo', trashed: false }] }),
-    '--decision', write(path.join(root, 'decision.md'), 'Решение владельца: согласен, делаем.\n'),
+    '--decision', write(path.join(root, 'decision.md'), decision),
     ...(consent ? ['--consent', consent] : []),
     '--config', config, '--out', out,
   ]);
@@ -394,6 +394,17 @@ test('MONO-1124 blocker 3: consent=defer allows preparation but blocks start unt
   const afterDeferStart = { id: 'start-after-defer', createdAt: '2026-12-23T03:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=idea idea=idea-start\napproval_status=approved\n\`\`\`` };
   const laterDeferSnap = writeSnap(path.join(root, 'snap-later-defer'), { body: started.body, comments: [startIdea, laterDefer, afterDeferStart], approvalComment: afterDeferStart, issueKey: 'MONO-901' });
   assert.throws(() => dispatchIdea(laterDeferSnap, cfgRu, 'MONO-901'), /idea-gate: fail: start-deferred/);
+});
+
+test('MONO-1167: postponed start line in an orchestrator-led Idea record holds the start until by=owner', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-postponed-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const recorded = recordIdeaComment(root, { consent: 'start', decision: 'Решение владельца: да, но позже.\nВедёт оркестратор.\nСтарт работ за владельцем.\n' });
+  const idea = { id: 'idea-postponed', createdAt: '2026-12-24T01:00:00.000Z', body: recorded.comment };
+  const start = (by, hour) => ({ id: `start-${by}`, createdAt: `2026-12-24T0${hour}:00:00.000Z`, body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=${by}${by === 'idea' ? ' idea=idea-postponed' : ''}\napproval_status=approved\n\`\`\`` });
+  const snap = (name, approval) => writeSnap(path.join(root, name), { body: recorded.body, comments: [idea, approval], approvalComment: approval });
+  assert.throws(() => dispatchIdea(snap('held', start('idea', 2)), cfgRu, 'MONO-901'), /idea-gate: fail: owner-start-required/);
+  assert.equal(dispatchIdea(snap('owner', start('owner', 3)), cfgRu, 'MONO-901').ok, true);
 });
 
 test('MONO-1124 blocker 4: legacy owner-only start restriction and revoked forward consent block start', t => {
