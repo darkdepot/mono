@@ -1706,7 +1706,7 @@ test('watcher names the cause a dead worker died of: capacity, rate-limit, netwo
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('watcher takes the stall clock from the product config and the flag overrides it', () => {
+test('watcher shares configured clocks: the stall clock comes from the product config and the flag overrides it', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-stall-clock-'));
   const env = watcherProcessFixture(root), issue = 'MONO-993';
   const log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`), config = path.join(root, 'config.json');
