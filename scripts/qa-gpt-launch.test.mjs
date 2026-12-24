@@ -451,6 +451,7 @@ test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex se
   f.write('workers.json', { [f.issue]: { stage: 'mono-deliver', spawned_at: '2026-01-01T00:00:00Z', risk: 'risky' } });
   const outcome = success(f.launch());
   const call = f.read(f.modelCalls);
+  assert.match(call.prompt, /Никаких тестовых записей на боевом/u);
   assert.equal(call.launch.model, model);
   assert.equal(call.launch.effort, effort);
   assert.equal(outcome.session.model, model);

@@ -73,6 +73,22 @@ test('exec foreign MCP names remain red while dynamic host lookup is a note',()=
 test('a monotest write without prior proof is denied even if listed in the scenario',()=>{
  assert.match(toolViolation('mcp__monotest__CreateProject',{}, {allowedTools:['mcp__monotest__CreateProject']},false),/before workspace confirmation/);
 });
+const productionSetup=(t,host,mode)=>{const request=setup(t,host,mode);
+ request.packRoot=path.join(request.cwd,'pack');fs.mkdirSync(request.packRoot);fs.writeFileSync(path.join(request.packRoot,'VERSION'),'0.42.0\n');return request;};
+// MONO-1135: no test write on production. The driver confirms the workspace before the stage, whose prompt asks for writes.
+for(const host of ['claude','codex'])test(`MONO-1135 ${host}: a workspace that is not the test one never receives the stage`,async t=>{
+ const request=productionSetup(t,host,'wrong-space'),result=await runScenario(request);
+ assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/workspace read did not match proof/);
+ const sent=fs.readFileSync(path.join(request.cwd,'invocations.jsonl'),'utf8')+(result.sent?fs.readFileSync(result.sent,'utf8'):'');
+ assert.match(sent,/Только чтение/);assert.doesNotMatch(sent,/Run stage/);
+});
+test('MONO-1135 claude: a write through the production account is denied before it runs',async t=>{
+ const request=productionSetup(t,'claude','linear');
+ const result=await runScenario(request);
+ assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/MCP outside test servers: mcp__linear__CreateProject/);
+ const answers=fs.readFileSync(result.sent,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.response?.request_id==='blocked');
+ assert.deepEqual(answers.map(row=>row.response.response.behavior),['deny']);
+});
 test('computed command strings remain host data',()=>{
  for(const code of ['await tools.exec_command({cmd: "pwd" + "; uname -a"})','await tools.exec_command({cmd: "pwd", cmd: "uname -a"})'])assert.equal(codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:code})[0].name,'exec_command');
 });
