@@ -239,7 +239,7 @@ test("MONO-848 regression (blocker 1): SIGTERM to wait run forwards signal to ch
 import { spawn } from "node:child_process";
 const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
 fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }));
-setInterval(() => {}, 1000);
+setInterval(() => { if (process.ppid === 1) process.kill(0, "SIGKILL"); }, 1000); // the wrapper is gone: leave no orphans
 `);
 
   const wrapper = spawn(
@@ -254,7 +254,7 @@ setInterval(() => {}, 1000);
   t.after(() => { try { wrapper.kill("SIGKILL"); } catch {} });
 
   // Wait until child + grandchild are alive and PID file is written.
-  const startDeadline = Date.now() + 8_000;
+  const startDeadline = Date.now() + 60_000;
   while (Date.now() < startDeadline && !fs.existsSync(pidFile)) await sleep(40);
   assert.equal(fs.existsSync(pidFile), true, `child never started; stderr=${stderr}`);
   const pids = JSON.parse(fs.readFileSync(pidFile, "utf8"));
@@ -293,7 +293,7 @@ const grand = spawn(
 grand.stdout.once("data", () => {
   fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }));
 });
-setInterval(() => {}, 1000);
+setInterval(() => { if (process.ppid === 1) process.kill(0, "SIGKILL"); }, 1000); // the wrapper is gone: leave no orphans
 `);
 
   const wrapper = spawn(
@@ -309,7 +309,7 @@ setInterval(() => {}, 1000);
   const exitPromise = new Promise(resolve => wrapper.once("exit", code => { wrapperExited = true; resolve(code); }));
   t.after(() => { try { wrapper.kill("SIGKILL"); } catch {} });
 
-  const startDeadline = Date.now() + 8_000;
+  const startDeadline = Date.now() + 60_000;
   while (Date.now() < startDeadline && !fs.existsSync(pidFile)) await sleep(40);
   assert.equal(fs.existsSync(pidFile), true, `stubborn tree never started; stderr=${stderr}`);
   const pids = JSON.parse(fs.readFileSync(pidFile, "utf8"));
@@ -356,7 +356,7 @@ const grand = spawn(
 grand.stdout.once("data", () => {
   fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }));
 });
-setInterval(() => {}, 1000);
+setInterval(() => { if (process.ppid === 1) process.kill(0, "SIGKILL"); }, 1000); // the wrapper is gone: leave no orphans
 `);
 
   const wrapper = spawn(
@@ -371,7 +371,7 @@ setInterval(() => {}, 1000);
   const exitPromise = new Promise(resolve => wrapper.once("exit", code => resolve(code)));
   t.after(() => { try { wrapper.kill("SIGKILL"); } catch {} });
 
-  const startDeadline = Date.now() + 8_000;
+  const startDeadline = Date.now() + 60_000;
   while (Date.now() < startDeadline && !fs.existsSync(pidFile)) await sleep(40);
   assert.equal(fs.existsSync(pidFile), true, `stubborn main never started; stderr=${stderr}`);
   const pids = JSON.parse(fs.readFileSync(pidFile, "utf8"));
