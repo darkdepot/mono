@@ -96,11 +96,14 @@ for(const hostName of ['claude','codex']){
   assert.equal(two.replies[0].kind,'inherited');
   const evidence=fs.readFileSync(two.trace,'utf8');
   assert.doesNotMatch(evidence,/Утверждаем и начинаем Handoff/,'the continued stage evidence holds only its own turns');
-  assert.doesNotMatch(evidence,/GetCurrentUser/,'no second workspace confirmation inside the same conversation');
+  assert.equal(two.confirmed,true);assert.match(evidence,/GetCurrentUser/,'the continued run confirms the workspace anew');
   if(hostName==='codex'){
    assert.equal(fs.existsSync(path.join(second.outputDir,'setup.log')),false,'no second plugin setup');
    assert.deepEqual(two.auditedTraces,[two.trace],'the earlier stage rollout is not this stage evidence');
-  }else assert.equal(sentLines(two.sent),1,'the stage prompt only');
+  }else assert.equal(sentLines(two.sent),2,'the workspace and stage prompts only');
+  const moved=await runScenario({...second,outputDir:path.join(first.dir,'out-moved'),binary:{...second.binary,args:[host,'moved',...second.binary.args.slice(2)]}});
+  assert.equal(moved.status,'failed');assert.match(moved.reason,/workspace read did not match/);assert.equal(moved.confirmed,false);
+  assert.doesNotMatch(fs.readFileSync(moved.trace,'utf8')+fs.readFileSync(moved.sent,'utf8'),/Начни handoff|Пакет:/,'a changed workspace never gets the stage prompt');
   const wrongHost=await runScenario({...second,outputDir:path.join(first.dir,'out-3'),continueSession:{...one.session,host:hostName==='claude'?'codex':'claude'}});
   assert.notEqual(wrongHost.status,'passed');assert.match(wrongHost.reason,/same host/);
  });
@@ -170,7 +173,7 @@ test('codex: a continued stage changes only MCP servers and keeps marketplace se
   for(const kept of ['model = "x"','[marketplaces.mono-marketplace]','source = "/pack"','[plugins."mono@mono-marketplace"]','enabled = true'])assert.ok(config.includes(kept),kept);
   assert.doesNotMatch(config,/"old"|A = "1"/);
   assert.match(config,/\[mcp_servers\.linear\]\nurl = "https:\/\/mcp\.linear\.app\/mcp"\nenabled = false/);
-  assert.match(config,/\[mcp_servers\.stage_driver\]\ndefault_tools_approval_mode = "approve"\ncommand = "node"\nargs = \["new"\]/);
+  assert.match(config,/\[mcp_servers\.stage_driver\]\nrequired = true\ndefault_tools_approval_mode = "approve"\ncommand = "node"\nargs = \["new"\]/);
   assert.match(config,/\[mcp_servers\.monotest\]/);
  }finally{fs.rmSync(home,{recursive:true,force:true});}
 });

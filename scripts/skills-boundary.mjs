@@ -13,7 +13,8 @@ export function privateCodexHome(home, authFile, servers) {
   fs.mkdirSync(home); // Never reuse a user home or silently trust existing config.
   if (!path.isAbsolute(authFile) || !fs.statSync(authFile).isFile()) throw new Error('explicit Codex auth file required');
   fs.symlinkSync(authFile,path.join(home,'auth.json'));
-  writeCodexConfig(home,servers);
+  // Plugins synced from the account would bring their own MCP servers.
+  writeCodexConfig(home,servers,'[features]\napps = false\n\n[plugins._default]\nenabled = false');
 }
 // Rewrites only the MCP servers of an existing private home: a continued stage
 // resumes the same thread with its own servers.
@@ -34,7 +35,7 @@ function writeCodexConfig(home, servers, prefix='') {
   for(const [name,value] of Object.entries(servers)){
     if(Object.keys(value).some(k=>!['url','command','args'].includes(k)) ||
       (typeof value.url!=='string' && typeof value.command!=='string'))throw new Error('MCP connection must use url or command/args');
-    config+=`\n[mcp_servers.${name}]\ndefault_tools_approval_mode = "approve"\n`;
+    config+=`\n[mcp_servers.${name}]\nrequired = true\ndefault_tools_approval_mode = "approve"\n`;
     for(const [k,v] of Object.entries(value)){
       if((k==='args'&&(!Array.isArray(v)||v.some(a=>typeof a!=='string'))) || (k!=='args'&&typeof v!=='string')) throw new Error('invalid MCP connection');
       config+=`${k} = ${JSON.stringify(v)}\n`;
@@ -43,6 +44,7 @@ function writeCodexConfig(home, servers, prefix='') {
   fs.writeFileSync(path.join(home,'config.toml'),config);
 }
 export class MissingEvidence extends Error {}
+export const shellQuote = value => `'${value.replaceAll("'","'\\''")}'`;
 
 // The driver prescribes this closed form for the probe's tools/exec route.
 // Merely mentioning a tool in other JavaScript cannot establish a read.
