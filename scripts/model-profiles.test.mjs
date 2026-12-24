@@ -191,12 +191,12 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   assert.equal(fs.existsSync(f.file), false);
   ok(f.cli('set', '--role', 'qa', '--model', 'mystery-9', '--engine', 'gpt'));
   assert.equal(f.saved().profiles['личный'].roles.qa.engine, 'codex');
-  const out = ok(f.cli('set', '--role', 'stage-idea,second-voice', '--model', claude(9)));
-  assert.match(out, new RegExp(`не запустятся:\n- Этап Idea: ${claude(9)}: .*короткое имя`));
+  const out = ok(f.cli('set', '--role', 'qa,second-voice', '--model', claude(9)));
+  assert.match(out, new RegExp(`не запустятся:\n- Тестировщик \\(модель\\): ${claude(9)}: .*короткое имя`));
   assert.match(out, new RegExp(`Действует на новые запуски:\n- Второй голос: ${claude(9)}`));
   const stage = (hostKind, ...args) => ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'set', '--role', 'stage-idea', ...args, '--host', host],
     { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
-  assert.match(stage('cli', '--model', 'gemini-fixture'), /не запустятся:\n- Этап Idea: .*только в Linear Workbench/);
+  for (const model of ['gemini-fixture', claude(9)]) assert.doesNotMatch(stage('cli', '--model', model), /не запустятся/, 'a stage outside the Workbench is a process');
   for (const args of [['--effort', 'low'], ['--model', 'gpt-latest'], ['--model', claude(9)]])
     assert.doesNotMatch(stage('workbench', ...args), /не запустятся/);
   assert.match(stage('workbench', '--model', claude(8)), new RegExp(`${claude(8)} в Claude, глубина`));

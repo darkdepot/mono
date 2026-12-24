@@ -1,6 +1,6 @@
 import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import './fixtures/terminal-ancestry.mjs';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -22,6 +22,7 @@ const claudeHost = 'claude-code';
 const stage = { role: 'stage-research', host: claudeHost };
 const scout = { role: 'scout', kind: 'code', host: 'codex' };
 const exact = defaults.roles['stage-research'].claude.model;
+const openStage = ['--project', 'https://linear.app/fixture/project/one', '--title', 'Проект', '--lead', 'owner', '--open-target', 'claude', '--open-model', exact];
 const other = defaults.legacyNames['idea-helper'].claude[0];
 const definition = fs.readFileSync(path.join(root, 'agents/research.md'), 'utf8');
 const config = roles => ({ models: { roles } });
@@ -514,7 +515,7 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.throws(() => run({ model: 'gemini-4-neon' }), /stage-design \(gemini-4-neon\): модель другой семьи.*Можно взять claude-/);
   assert.throws(() => run(null, { openModel: undefined }), /--open-model/);
 
-  // The Workbench check no longer refuses these stages, and outside it Antigravity is named plainly.
+  // The Workbench check no longer refuses these stages, and outside it a stage is a process of its program.
   const check = (engine, name, agent = 'mono:design') => {
     const role = agent === 'mono:issue' ? 'stage-handoff' : 'stage-design', file = f.write(CONFIG_FILE, config({ [role]: { engine } }));
     return spawnSync(process.execPath, [launcher, 'check', '--role', role, '--host', claudeHost, '--config', file, '--name', agent],
@@ -526,7 +527,8 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
     assert.equal(JSON.parse(result.stdout).mode, 'workbench-session');
     assert.match(check(engine, 'workbench', 'mono:issue').stderr, /требует установленную роль Claude/, 'a standalone issue is no project stage');
   }
-  assert.match(check('antigravity', 'cli').stderr, /только в Linear Workbench/);
+  assert.equal(JSON.parse(check('antigravity', 'cli').stdout).mode, 'agy-cli');
+  assert.match(check('antigravity', 'cli', 'mono:issue').stderr, /mono:issue на Antigravity не запускается/);
 });
 
 test('MONO-1220: the CLI answers for a stage and reads the model of the current reply', t => {
@@ -726,27 +728,6 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.equal(JSON.parse(missingEffort.stdout).effort, null);
   const missingEffortLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.equal(missingEffortLaunch.args[missingEffortLaunch.args.indexOf('--effort') + 1], 'low');
-
-  const name = 'mono-fixture-research';
-  const stageDefinition = f.write('stage.md', renderAgentDefinition(
-    definition.replace(/^name: research$/m, 'name: ' + name), agentRoute({ ...stage, file })));
-  const started = new Date(Math.ceil(fs.statSync(stageDefinition).mtimeMs) + 1000).toISOString();
-  f.write('prompt.md', 'neutral stage probe');
-  const stream = path.join(f.dir, 'stage.jsonl');
-  const ranStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage-probe', '--role', stage.role, '--host', claudeHost,
-    '--config', file, '--definition', stageDefinition, '--name', name, '--session-started', started,
-    '--prompt', prompt, '--log', stream], { env, encoding: 'utf8' });
-  assert.equal(ranStage.status, 0, ranStage.stderr);
-  const stageProof = JSON.parse(ranStage.stdout);
-  assert.equal(stageProof.effort, 'medium');
-  const stageLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.equal(stageLaunch.args[stageLaunch.args.indexOf('--agent') + 1], name);
-  assert.equal(stageLaunch.args[stageLaunch.args.indexOf('--effort') + 1], 'medium');
-  assert.ok(!stageLaunch.args.includes('--model'));
-  const verify = spawnSync(process.execPath, ['--import', terminal, launcher, 'verify', '--role', stage.role, '--host', claudeHost,
-    '--config', file, '--log', stream, '--transcript', stageProof.transcript], { encoding: 'utf8' });
-  assert.equal(verify.status, 0, verify.stderr);
-  assert.equal(JSON.parse(verify.stdout).effort, 'medium');
 });
 
 test('second voice CLI reports SIGTERM for both engines and preserves ordinary exit codes', async t => {
@@ -1192,7 +1173,7 @@ test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, no
   }
 });
 
-test('MONO-1081 regression (Astra #758 blockers 1 & 2): GPT scout from Claude Code and GPT stage check/render/stage-probe share engine decision and launch Codex', t => {
+test('MONO-1081 regression (Astra #758 blockers 1 & 2): GPT scout from Claude Code and GPT stage check/render/stage share engine decision and launch Codex', t => {
   const f = workspace(t);
   const gptScoutModel = defaults.roles.scout.gpt.model;
   const gptStageModel = defaults.roles['stage-research'].gpt.model;
@@ -1252,7 +1233,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   assert.equal(scoutOut.result, 'codex-ok:' + gptScoutModel);
   assert.equal(fs.existsSync(claudeCanary), false, 'GPT scout must launch Codex, never Claude');
 
-  // Blocker 2: stage-research on GPT — check, render, and stage-probe share one engine decision.
+  // Blocker 2: stage-research on GPT — check, render, and stage share one engine decision.
   const checkStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'check',
     '--role', 'stage-research', '--host', claudeHost, '--config', file], { env, encoding: 'utf8' });
   assert.equal(checkStage.status, 0, checkStage.stderr);
@@ -1265,18 +1246,15 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   assert.equal(renderStage.status, 0, renderStage.stderr);
   assert.match(renderStage.stdout, new RegExp('^model: ' + gptStageModel + '$', 'm'));
   assert.match(renderStage.stdout, /^effort: low$/m);
-  const renderedStage = f.write('stage-rendered.md', renderStage.stdout);
 
-  const probeStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage-probe',
-    '--role', 'stage-research', '--host', claudeHost, '--config', file,
-    '--definition', renderedStage, '--name', 'mono-fixture-research',
+  const ranStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage', '--role', 'stage-research', '--config', file, ...openStage,
     '--prompt', prompt, '--log', path.join(f.dir, 'gpt-stage.jsonl')], { env, encoding: 'utf8' });
-  assert.equal(probeStage.status, 0, probeStage.stderr);
-  const probeOut = JSON.parse(probeStage.stdout);
-  assert.equal(probeOut.model, gptStageModel);
-  assert.equal(probeOut.effort, 'low');
-  assert.equal(probeOut.result, 'codex-ok:' + gptStageModel);
-  assert.equal(fs.existsSync(claudeCanary), false, 'GPT stage-probe must launch Codex, never Claude');
+  assert.equal(ranStage.status, 0, ranStage.stderr);
+  const stageOut = JSON.parse(ranStage.stdout);
+  assert.equal(stageOut.model, gptStageModel);
+  assert.equal(stageOut.effort, 'low');
+  assert.equal(stageOut.result, 'codex-ok:' + gptStageModel);
+  assert.equal(fs.existsSync(claudeCanary), false, 'a GPT stage must launch Codex, never Claude');
 
   const calls = fs.readFileSync(observed, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(calls.length, 2);
@@ -1341,18 +1319,11 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
     '--task', task, '--prompt', prompt, '--log', scoutLog], { env, encoding: 'utf8' });
   assert.equal(scoutRes.status, 0, scoutRes.stderr);
 
-  const stageDraft = f.write('stage-draft.md', definition.replace(/^name: research$/m, 'name: mono-fixture-research'));
-  const renderRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'render',
-    '--role', 'stage-research', '--host', claudeHost, '--config', file, '--definition', stageDraft], { env, encoding: 'utf8' });
-  assert.equal(renderRes.status, 0, renderRes.stderr);
-  const renderedStage = f.write('stage-rendered.md', renderRes.stdout);
-  const stageRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage-probe',
-    '--role', 'stage-research', '--host', claudeHost, '--config', file,
-    '--definition', renderedStage, '--name', 'mono-fixture-research',
+  const stageRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage', '--role', 'stage-research', '--config', file, ...openStage,
     '--prompt', prompt, '--log', stageLog], { env, encoding: 'utf8' });
   assert.equal(stageRes.status, 0, stageRes.stderr);
 
-  for (const saved of [scoutLog, scoutLog + '.rollout.jsonl', stageLog, stageLog + '.rollout.jsonl']) {
+  for (const saved of [scoutLog, scoutLog + '.rollout.jsonl', stageLog]) {
     const content = fs.readFileSync(saved, 'utf8');
     assert.ok(content.includes('[REDACTED]'), `${path.basename(saved)} must contain [REDACTED]`);
     for (const secret of leakedValues) {
@@ -1361,4 +1332,131 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
       }
     }
   }
+});
+
+// One fake program for all three: a question on the first turn, the owner's answer on the next. `$FAKE_DIR/mode`:
+// `silent` writes no journal, `hang` starts its turn and waits to be stopped, `broken` dies before a session.
+const fakeProgram = `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path');
+const engine = path.basename(process.argv[1]), args = process.argv.slice(2), dir = process.env.FAKE_DIR;
+const after = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
+const input = engine === 'agy' ? after('--print') : fs.readFileSync(0, 'utf8');
+const mode = fs.existsSync(dir + '/mode') ? fs.readFileSync(dir + '/mode', 'utf8') : '';
+const resumed = engine === 'codex' ? after('resume') : after(engine === 'claude' ? '--resume' : '--conversation');
+const session = resumed ?? after('--session-id') ?? require('node:crypto').randomUUID();
+fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ engine, args, input, resumed, session, cwd: process.cwd(), pack: process.env.MONO_BOUND_PACK_ROOT }) + '\\n');
+if (mode === 'broken') { console.error('not signed in ' + process.env.GH_TOKEN); process.exit(3); }
+const model = after('--model'), answer = resumed ? 'Записал: ' + input : 'Какой срок?';
+const effort = engine === 'codex' ? args.find(arg => arg.startsWith('model_reasoning_effort=')).split('"')[1] : after('--effort');
+const emit = row => console.log(JSON.stringify(row));
+const journal = (file, rows) => { if (mode === 'silent') return; fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, rows.map(row => JSON.stringify(row) + '\\n').join('')); };
+const turn = 'turn-' + process.pid;
+const rollout = path.join(process.env.CODEX_HOME, 'sessions/2026/rollout-x-' + session + '.jsonl');
+if (engine === 'codex') {
+  // The first turn ran on another model, and a compacted turn records its context twice.
+  const context = { type: 'turn_context', payload: { turn_id: turn, model: resumed ? model : model + '-first', effort } };
+  journal(rollout, [{ type: 'event_msg', payload: { type: 'task_started', turn_id: turn } }, context, context]);
+  emit({ type: 'thread.started', thread_id: session }); emit({ type: 'turn.started' });
+} else if (engine === 'claude') emit({ type: 'system', subtype: 'init', session_id: session, model, cwd: process.cwd() });
+else emit({ event: 'init', conversation_id: session, init: { model } });
+if (mode === 'hang') { fs.writeFileSync(dir + '/ready', ''); setInterval(() => {}, 1000); }
+else if (engine === 'codex') {
+  emit({ type: 'item.completed', item: { type: 'error', message: 'notice', severity: 'warning' } });
+  emit({ type: 'item.completed', item: { type: 'agent_message', text: answer } }); emit({ type: 'turn.completed' });
+} else if (engine === 'claude') {
+  journal(path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), session + '.jsonl'),
+    [{ type: 'user', message: { content: input } }, { type: 'assistant', session_id: session, effort, message: { model } }]);
+  emit({ type: 'result', is_error: false, result: answer });
+} else emit({ event: 'result', result: { conversation_id: session, status: 'SUCCESS', response: answer } });
+`;
+
+function stageFixture(t) {
+  const f = workspace(t);
+  for (const name of ['claude', 'codex', 'agy']) fs.chmodSync(f.write('bin/' + name, fakeProgram), 0o700);
+  const cwd = path.join(fs.realpathSync(f.dir), 'product');
+  fs.mkdirSync(cwd);
+  const env = { ...process.env, PATH: path.join(f.dir, 'bin') + path.delimiter + process.env.PATH, FAKE_DIR: f.dir, GH_TOKEN: 'ghp_fixtureStageToken1234',
+    CODEX_HOME: path.join(f.dir, 'codex-home'), CLAUDE_CONFIG_DIR: path.join(f.dir, 'claude-home'), MONO_MODEL_PROFILES_FILE: path.join(f.dir, 'no-profiles.json') };
+  delete env.MONO_BOUND_PACK_ROOT;
+  const log = path.join(f.dir, 'stages/one.jsonl');
+  const args = (...rest) => ['--import', terminal, launcher, 'stage', '--log', log, ...rest];
+  const first = (entry, role = 'stage-research') => ['--role', role, ...openStage, '--config', f.write('product/' + CONFIG_FILE, config(entry ? { [role]: entry } : {}))];
+  const run = (rest, options = {}) => spawnSync(process.execPath, args(...rest), { cwd, env, encoding: 'utf8', ...options });
+  const reply = (id, text, options) => run(['--resume', id, '--prompt', f.write('reply.md', text)], options);
+  const calls = () => fs.existsSync(f.dir + '/calls.jsonl') ? fs.readFileSync(f.dir + '/calls.jsonl', 'utf8').trim().split('\n').map(JSON.parse) : [];
+  return { ...f, cwd, env, log, args, first, run, reply, calls, saved: () => JSON.parse(fs.readFileSync(log + '.session.json', 'utf8')) };
+}
+const ok = result => { assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout); };
+
+test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same session and keeps its model, folder and pack', async t => {
+  const gpt = defaults.roles['stage-research'].gpt.model;
+  for (const [engine, model, effort, worked] of [['codex', gpt, 'low', [gpt + '-first', 'low']], ['claude', other, 'max', [other, 'max']],
+    ['antigravity', 'gemini-4-neon', 'low', ['gemini-4-neon', 'low']]]) await t.test(engine, t => {
+    const f = stageFixture(t);
+    const asked = ok(f.run(f.first({ engine, model, effort })));
+    assert.equal(asked.result, 'Какой срок?');
+    assert.deepEqual([asked.requestedModel, asked.requestedEffort, asked.model, asked.effort], [model, effort, ...worked]);
+    assert.equal(f.saved().session, asked.session);
+
+    // The lead restarts elsewhere, on a newer pack and with other settings: the record beside the log is enough.
+    f.first({ engine: 'claude', model: 'sonnet' });
+    const answer = 'До пятницы.\nИ «без» пересказа';
+    const done = ok(f.reply(asked.session, answer, { cwd: f.dir, env: { ...f.env, MONO_BOUND_PACK_ROOT: f.dir } }));
+    assert.deepEqual([done.session, done.result, done.model, done.effort], [asked.session, 'Записал: ' + answer, model, effort]);
+    const [one, two] = f.calls();
+    assert.deepEqual([two.resumed, two.input, two.cwd, two.pack], [asked.session, answer, f.cwd, root.replace(/\/$/, '')]);
+    assert.deepEqual([one.cwd, one.pack, one.resumed], [two.cwd, two.pack, null]);
+    assert.match(one.input, /Ты ведёшь этап «Исследование» проекта https:/);
+    assert.doesNotMatch(one.input, /rename_session/);
+    // The same host permissions as a worker, or Linear writes would wait for a window that is not there.
+    if (engine !== 'codex') for (const call of [one, two]) assert.ok(call.args.includes('--dangerously-skip-permissions'));
+
+    // The next stage on the same choice goes on in this session; another model does not slip into it.
+    fs.writeFileSync(f.log + '.session.json', JSON.stringify({ ...f.saved(), packRoot: '/older-pack' }));
+    ok(f.run(['--resume', asked.session, ...f.first({ engine, model, effort: 'high' }, 'stage-discovery')]));
+    const next = f.calls()[2];
+    assert.deepEqual([next.resumed, next.pack], [asked.session, '/older-pack']);
+    assert.ok(next.input.includes(`«Требования»`) && next.input.includes('/older-pack/skills/discovery/SKILL.md'));
+    assert.match(f.run(['--resume', asked.session, ...f.first({ engine, model: { codex: 'gpt-other', claude: 'sonnet', antigravity: 'gemini-other' }[engine] })]).stderr, /откройте этап без --resume/);
+    assert.match(f.reply('another-id', 'да').stderr, /другая сессия/);
+    assert.equal(f.calls().length, 3);
+  });
+});
+
+test('MONO-1223: an unreadable model is not confirmed, and a stopped or failed stage names the way on', async t => {
+  const f = stageFixture(t), choice = f.first({ engine: 'codex' });
+  f.write('mode', 'broken');
+  const broken = f.run(choice);
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /Codex вернул код 3\. Журнал: /);
+  assert.doesNotMatch(broken.stderr, /--resume|not signed in/);
+  assert.equal(fs.readFileSync(f.log + '.stderr.log', 'utf8').trim(), 'not signed in [REDACTED]');
+
+  f.write('mode', 'hang');
+  const child = spawn(process.execPath, f.args(...choice), { cwd: f.cwd, env: f.env, stdio: ['ignore', 'ignore', 'pipe'] });
+  t.after(() => child.kill('SIGKILL'));
+  let stderr = '';
+  child.stderr.on('data', data => { stderr += data; });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  while (!fs.existsSync(f.dir + '/ready') || !fs.existsSync(f.log + '.session.json')) await new Promise(resolve => setTimeout(resolve, 20));
+  child.kill('SIGTERM');
+  assert.equal(await closed, 1);
+  const { session } = f.saved();
+  assert.match(stderr, new RegExp(`остановлен сигналом SIGTERM.*--resume ${session}`));
+  f.write('mode', '');
+  assert.match(f.run(choice).stderr, new RegExp(`уже начат, продолжение: --resume ${session}`), 'a started stage is not lost to a second launch');
+  const { model } = defaults.roles['stage-research'].gpt;
+  const resumed = ok(f.reply(session, 'Продолжай'));
+  assert.deepEqual([resumed.session, resumed.result, resumed.model], [session, 'Записал: Продолжай', model], 'the unfinished turn is not this one');
+
+  for (const engine of ['codex', 'claude']) {
+    const quiet = stageFixture(t);
+    quiet.write('mode', 'silent');
+    const answer = ok(quiet.run(quiet.first({ engine, ...(engine === 'claude' && { model: other }) })));
+    assert.deepEqual([answer.result, answer.model, answer.effort], ['Какой срок?', 'не подтверждено', 'не подтверждено']);
+  }
+  const plain = stageFixture(t);
+  assert.equal(ok(plain.run(plain.first(null))).spawnAgent, null);
+  assert.deepEqual(plain.calls(), [], 'without a choice nothing starts');
 });
