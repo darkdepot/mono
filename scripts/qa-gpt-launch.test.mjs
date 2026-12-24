@@ -743,3 +743,16 @@ test('MONO-1179: SIGKILL of launch-gpt during Codex leaves workspace that the ne
   assert.equal(await wait(() => !fs.existsSync(first.workspace) && !fs.existsSync(rec1)), true);
   assert.equal(fs.readFileSync(path.join(f.root, 'cleanup.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).some(r => r.path === first.workspace && r.action === 'remove'), true);
 });
+
+test('MONO-1179: a workspace that cannot be removed does not fail a finished check', t => {
+  const f = fixture(t, { recipeStart: () => 'mkdir -p cached && touch cached/item && chmod 555 cached' });
+  const run = f.launch();
+  const record = fs.readdirSync(f.dir).find(name => name.startsWith('workspace-'));
+  if (record) {
+    const { path: left } = f.read(path.join(f.dir, record));
+    fs.chmodSync(path.join(left, 'copy/cached'), 0o755);
+    fs.rmSync(left, { recursive: true, force: true });
+  }
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(Boolean(JSON.parse(run.stdout).launch.id && record), true);
+});

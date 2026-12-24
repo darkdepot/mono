@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
-import { createQaCopy } from '../qa-workspace.mjs';
+import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
 import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
@@ -112,7 +112,11 @@ function progress(action, args, resumeLaunch) {
   // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
   if (action === 'settle') {
     const ship = args['ship-report'] ? normalizeShipBinding(readJson(args['ship-report']), { issue: base.issue, head: base.head }) : undefined;
-    return settlePass({ ...base, config: readGateConfig(args.config), ...(ship ? { ship } : {}) });
+    const launchFile = path.join(path.dirname(progressFile(base.root, base.issue, base.head, scope)), `${scope}-launch.json`);
+    const launchId = fs.existsSync(launchFile) ? readJson(launchFile).id : undefined;
+    const settled = settlePass({ ...base, config: readGateConfig(args.config), ...(ship ? { ship } : {}) });
+    if (settled.action === 'closed') spawnQaWorkspaceCleanup({ ...base, launchId });
+    return settled;
   }
   throw new Error('progress: action must be start, step, pause or settle');
 }
@@ -275,8 +279,12 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
         console.log(JSON.stringify({ launchId: launch.id, ...verifyClaudeQaLog(args.log, args['agent-id'], launch, false, budget) }));
-      } else console.log(JSON.stringify(confirmQaPublication({ ...identity, launchId: args['launch-id'], commentId: args['comment-id'],
-        bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] }, budget)));
+      } else {
+        console.log(JSON.stringify(confirmQaPublication({ ...identity, launchId: args['launch-id'], commentId: args['comment-id'],
+          bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] }, budget)));
+        spawnQaWorkspaceCleanup(publication);
+      }
+      if (['open', 'launch-claude', 'launch-gpt'].includes(command)) spawnQaWorkspaceCleanup(identity);
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);

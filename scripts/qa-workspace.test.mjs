@@ -64,6 +64,8 @@ test('1 & 8: qa.mjs copy creates workspace, settle removes it while keeping evid
   assert.deepEqual(cleanQaWorkspaces({ root: f.root, issue: f.issue, head: f.head, scope: 'task' }), []);
   assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id }), null);
   assert.equal(spawnQaWorkspaceCleanup({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id, env: BG_ENV }).reason, 'none');
+  const evidence = fs.readFileSync(out.evidence, 'utf8'), late = f.copy();
+  assert.equal(late.status, 1); assert.match(late.stderr, /already closed/); assert.equal(fs.readFileSync(out.evidence, 'utf8'), evidence);
   assert.equal(readCleanup(f.root).length, rows.length);
   const gone = path.join(f.stateRoot, 'qa-copies.noindex', 'TEST-1-absent'); fs.mkdirSync(gone, { recursive: true, mode: 0o700 });
   const goneRec = recordQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id, workspace: gone });
@@ -105,8 +107,8 @@ test('5: live process in copy blocks settle cleanup; confirm-publication removes
   const bodyFile = path.join(f.scratch, 'body.md'), dlFile = path.join(f.scratch, 'dl.cast');
   fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: f.opened.launch.id })); fs.copyFileSync(f.mainVideo, dlFile);
   assert.equal(qaCli(['confirm-publication', ...f.commonArgs, '--launch-id', f.opened.launch.id, '--comment-id', 'c1', '--body-file', bodyFile, '--attachment-id', 'a1', '--downloaded-file', dlFile]).status, 0);
-  assert.equal(await waitFor(() => !fs.existsSync(out.workspace) && !fs.existsSync(recFile)), true);
-  assert.equal(readCleanup(f.root).at(-1).action, 'remove');
+  assert.equal(await waitFor(() => readCleanup(f.root).at(-1).action === 'remove'), true);
+  assert.equal(fs.existsSync(out.workspace) || fs.existsSync(recFile), false);
 });
 
 test('6: given-version isolates history to head and rejects --version outside head ancestors', t => {
@@ -118,6 +120,23 @@ test('6: given-version isolates history to head and rejects --version outside he
   for (const [name, sha] of [['future', f.newer], ['side', f.side]]) {
     assert.equal(f.copy('--name', name, '--version', sha).status, 1); assert.equal(fs.existsSync(path.join(mainCopy.workspace, name)), false);
   }
+});
+
+test('a new launch removes the abandoned workspace, a late cleanup keeps the one of the current launch', t => {
+  const f = makeFixture(t), first = JSON.parse(f.copy().stdout), identity = { root: f.root, issue: f.issue, head: f.head, scope: 'task' };
+  const next = openQaPass({ ...f, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: f.mainVideo });
+  const second = JSON.parse(qaCli(['copy', ...f.commonArgs, '--launch-id', next.launch.id, '--source', f.repo]).stdout);
+  assert.deepEqual(cleanQaWorkspaces(identity).map(row => [row.path, row.action]), [[first.workspace, 'remove']]);
+  assert.equal(fs.existsSync(second.copy), true);
+  assert.deepEqual(cleanQaWorkspaces(identity), []);
+});
+
+test('expectations republished in another mode need a new launch before a copy', t => {
+  const f = makeFixture(t, { mode: 'given-version', extraCommits: true });
+  publishPassFile({ ...f, part: 'expected', value: { ...f.expected, mode: 'ship', base: f.newer } });
+  const res = f.copy();
+  assert.equal(res.status, 1); assert.match(res.stderr, /changed their mode/);
+  assert.equal(fs.existsSync(workspaceRecordFile(f.root, f.issue, f.head, f.opened.launch.id)), false);
 });
 
 test('7: tampered workspace records delete nothing', t => {

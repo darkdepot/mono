@@ -120,15 +120,22 @@ export function ensureQaWorkspace({ root, issue, head, scope, launchId }) {
   });
 }
 
+const passClosed = (root, issue, head, scope) => {
+  try { return Boolean(JSON.parse(fs.readFileSync(path.join(qaPassFolder(root, issue, head), `${scope}-progress.json`), 'utf8')).closedAt); }
+  catch { return false; }
+};
+
 export function createQaCopy({ root, issue, head, scope = 'task', launchId, repo, name = 'copy', version }) {
   need(SCOPES.includes(scope) && typeof name === 'string' && COPY_NAME_RE.test(name), 'QA copy: valid scope and --name [a-z0-9-]+ required');
   need(typeof repo === 'string' && repo.length > 0 && fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory(), 'QA copy: --source must be a directory');
   const realRoot = fs.realpathSync(root), realRepo = fs.realpathSync(repo);
-  readQaLaunch({ root: realRoot, issue, head, scope, launchId });
+  const launch = readQaLaunch({ root: realRoot, issue, head, scope, launchId });
+  need(!passClosed(realRoot, issue, head, scope), 'QA copy: this pass is already closed');
   const dir = qaPassFolder(realRoot, issue, head), expectedFile = path.join(dir, `${scope}-expected.json`), expStat = safeLstat(expectedFile);
   need(expStat && !expStat.isSymbolicLink() && expStat.isFile(), `QA copy: missing ${scope}-expected.json`);
   const expected = JSON.parse(fs.readFileSync(expectedFile, 'utf8')), mode = expected?.mode ?? 'ship', base = expected?.base;
   need(MODES.includes(mode) && HEAD_RE.test(base ?? '') && (expected.head === undefined || expected.head === head), 'QA copy: invalid expected.json');
+  need(mode === (launch.mode ?? 'ship'), 'QA copy: expectations changed their mode after this launch; open a new pass');
   if (version !== undefined) {
     need(HEAD_RE.test(version), 'QA copy: --version must be a full 40-char SHA');
     if (mode === 'given-version') hostGit(realRepo, ['merge-base', '--is-ancestor', version, head]);
@@ -176,53 +183,45 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = 
   } catch (error) { return keep(`error: ${oneLine(error)}`); }
 }
 
-function listWorkspaceIds({ root, issue, head, scope, launchId, exceptLaunchId }) {
+// Over are the launch the caller has just closed and every launch the current <scope>-launch.json no longer names.
+// The current launch is read here, at removal time, so a late cleanup never takes the workspace of a newer launch.
+function finishedWorkspaceIds({ root, issue, head, scope, launchId }) {
   const dir = qaPassFolder(fs.realpathSync(root), issue, head);
-  if (launchId !== undefined) return safeLstat(path.join(dir, `workspace-${launchId}.json`)) ? [launchId] : [];
-  const dirStat = safeLstat(dir);
-  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
-  return fs.readdirSync(dir).sort().flatMap(name => {
-    const match = WORKSPACE_FILE_RE.exec(name);
-    if (!match || match[1] === exceptLaunchId) return [];
-    if (scope !== undefined) {
-      const file = path.join(dir, name), st = safeLstat(file);
-      if (st && !st.isSymbolicLink() && st.isFile()) {
-        try { const p = JSON.parse(fs.readFileSync(file, 'utf8')); if (SCOPES.includes(p?.scope) && p.scope !== scope) return []; } catch {}
-      }
-    }
-    return [match[1]];
+  const read = name => { try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return null; } };
+  if (!safeLstat(dir)?.isDirectory()) return [];
+  const records = fs.readdirSync(dir).sort().flatMap(name => {
+    const id = WORKSPACE_FILE_RE.exec(name)?.[1];
+    return id && read(name)?.scope === scope ? [id] : [];
   });
+  const current = read(`${scope}-launch.json`)?.id;
+  return records.filter(id => id === launchId || (current && id !== current));
 }
 
-export const cleanQaWorkspaces = opts => listWorkspaceIds(opts).map(id => cleanQaWorkspace({ ...opts, launchId: id })).filter(Boolean);
+export const cleanQaWorkspaces = opts => finishedWorkspaceIds(opts).map(id => cleanQaWorkspace({ ...opts, launchId: id })).filter(Boolean);
 
-export function spawnQaWorkspaceCleanup({ root, issue, head, scope, launchId, exceptLaunchId, env = process.env, spawnFn = spawn, scriptPath = SELF_PATH } = {}) {
-  if (env?.MONO_HOUSEKEEP_BACKGROUND === '0') return { spawned: false, reason: 'disabled' };
+export function spawnQaWorkspaceCleanup({ root, issue, head, scope, launchId, env = process.env }) {
+  if (env.MONO_HOUSEKEEP_BACKGROUND === '0') return { spawned: false, reason: 'disabled' };
   try {
-    if (typeof root !== 'string' || !path.isAbsolute(root) || !KEY_RE.test(issue ?? '') || !HEAD_RE.test(head ?? '') ||
-        (scope !== undefined && !SCOPES.includes(scope)) || (launchId !== undefined && !RUN_ID_RE.test(launchId)) ||
-        (exceptLaunchId !== undefined && !RUN_ID_RE.test(exceptLaunchId))) return { spawned: false, reason: 'invalid-args' };
-    if (!listWorkspaceIds({ root, issue, head, scope, launchId, exceptLaunchId }).length) return { spawned: false, reason: 'none' };
-    const logFile = path.join(root, 'cleanup.log'), logFd = fs.openSync(logFile, 'a', 0o600);
+    if (!finishedWorkspaceIds({ root, issue, head, scope, launchId }).length) return { spawned: false, reason: 'none' };
+    const logFd = fs.openSync(path.join(root, 'cleanup.log'), 'a', 0o600);
     try {
-      const cliArgs = [scriptPath, '--root', root, '--issue', issue, '--head', head,
-        ...(scope ? ['--scope', scope] : []), ...(launchId ? ['--launch-id', launchId] : []), ...(exceptLaunchId ? ['--except-launch-id', exceptLaunchId] : [])];
-      const child = spawnFn(process.execPath, cliArgs, { detached: true, stdio: ['ignore', logFd, logFd], env });
-      if (child && typeof child.on === 'function') child.on('error', () => {});
-      try { child?.unref?.(); } catch {}
-      return { spawned: true, pid: child?.pid ?? null, logFile };
-    } finally { try { fs.closeSync(logFd); } catch {} }
-  } catch (error) { return { spawned: false, reason: error?.code || oneLine(error) }; }
+      const child = spawn(process.execPath, [SELF_PATH, '--root', root, '--issue', issue, '--head', head, '--scope', scope,
+        ...(launchId ? ['--launch-id', launchId] : [])], { detached: true, stdio: ['ignore', logFd, logFd], env });
+      child.on('error', () => {});
+      child.unref();
+      return { spawned: true, pid: child.pid ?? null };
+    } finally { fs.closeSync(logFd); }
+  } catch (error) { return { spawned: false, reason: oneLine(error) }; }
 }
 
 if (isMain(import.meta.url)) {
   try {
     const argv = process.argv.slice(2), args = {};
     for (let i = 0; i < argv.length; i += 2) {
-      need(['--root', '--issue', '--head', '--scope', '--launch-id', '--except-launch-id'].includes(argv[i]) && i + 1 < argv.length, `invalid argument ${argv[i]}`);
+      need(['--root', '--issue', '--head', '--scope', '--launch-id'].includes(argv[i]) && i + 1 < argv.length, `invalid argument ${argv[i]}`);
       args[argv[i].slice(2)] = argv[i + 1];
     }
     try { os.setPriority(0, 19); } catch {}
-    console.log(JSON.stringify(cleanQaWorkspaces({ root: args.root, issue: args.issue, head: args.head, scope: args.scope, launchId: args['launch-id'], exceptLaunchId: args['except-launch-id'] })));
+    console.log(JSON.stringify(cleanQaWorkspaces({ root: args.root, issue: args.issue, head: args.head, scope: args.scope, launchId: args['launch-id'] })));
   } catch (error) { console.error(`qa-workspace: ${oneLine(error)}`); process.exitCode = 1; }
 }

@@ -241,7 +241,7 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
   }
   const expectedDigest = digest(expected);
   if (opened.progress) {
-    const settled = settlePass({ ...identity, config, ...(ship ? { ship } : {}), reportBytes: bytes, launchId: opened.launch.id, expectedDigest, cleanWorkspace: false });
+    const settled = settlePass({ ...identity, config, ...(ship ? { ship } : {}), reportBytes: bytes, launchId: opened.launch.id, expectedDigest });
     requireInput(settled.action === 'closed', settled.reason);
   } else {
     withTaskMutex(root, issue, () => {
@@ -279,8 +279,7 @@ export async function launchGptQa(identity, options, budget) {
   const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex' };
   const route = await prepareAgentLaunch(launchOptions, {}, budget);
   const repo = fs.realpathSync(options.repo);
-  const workspace = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-');
-  let workspaceRecord = null;
+  let workspace = null, workspaceRecord = null;
   const stateRoot = findMonoStateRoot(identity?.root);
   if (stateRoot) ensureNoIndexMarker(stateRoot);
   const started = Date.now();
@@ -305,10 +304,7 @@ export async function launchGptQa(identity, options, budget) {
     requireInput(short ? scope === 'task' && options['video-omission-reason']?.trim() :
       options['video-omission-reason'] === undefined && input.expectedItems.length > 0,
     'для полного прохода нужны ожидания, для no-behavior нужна причина без видео');
-    const hostTemp = path.join(workspace, 'host-tmp'), temp = path.join(workspace, 'gpt-tmp');
-    fs.mkdirSync(hostTemp);
-    fs.mkdirSync(temp);
-    const main = hostGit(repo, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'], hostTemp);
+    const main = hostGit(repo, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}']);
     const mainConfig = recipeConfigAt(repo, main);
     requireInput(Boolean(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig)),
       'в origin/main нужен конфиг qa');
@@ -334,7 +330,12 @@ export async function launchGptQa(identity, options, budget) {
     const completed = await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
         ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'cast' }) });
+      // Created only once the launch exists: a folder is on disk without its record for no longer than this line.
+      workspace = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-');
       workspaceRecord = recordQaWorkspace({ ...identity, launchId: opened.launch.id, workspace });
+      const hostTemp = path.join(workspace, 'host-tmp'), temp = path.join(workspace, 'gpt-tmp');
+      fs.mkdirSync(hostTemp);
+      fs.mkdirSync(temp);
       const expected = readJson(expectedFile);
       const output = path.join(dir, `gpt-${opened.launch.id}`);
       const host = path.join(dir, `host-${opened.launch.id}`);
@@ -371,7 +372,10 @@ export async function launchGptQa(identity, options, budget) {
     if (error.message.startsWith('qa (')) throw error;
     throw new Error(`qa (${route.model}): ${error.message}`, { cause: error });
   } finally {
-    fs.rmSync(workspace, { recursive: true, force: true });
-    if (workspaceRecord && !fs.lstatSync(workspace, { throwIfNoEntry: false })) fs.rmSync(workspaceRecord, { force: true });
+    // A folder that cannot be removed keeps its record for the next launch and never fails a finished check.
+    try {
+      if (workspace) fs.rmSync(workspace, { recursive: true, force: true });
+      if (workspaceRecord) fs.rmSync(workspaceRecord, { force: true });
+    } catch {}
   }
 }
