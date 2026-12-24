@@ -2,7 +2,7 @@
 import { readJson, isMain } from '../runtime.mjs';
 import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
-import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
+import { recordedRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { normalizeShipBinding } from '../ship-certificate.mjs';
@@ -17,6 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
+import { extractIssueKey } from '../speed-report.mjs';
 import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
 import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
 
@@ -28,6 +29,21 @@ export function prepareQa({ root, config, issue, head, shipReport }) {
   if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
   const ship = normalizeShipBinding(report, { issue, head });
   return requireQaPassed({ root, config, issue, head, ship });
+}
+
+// MONO-1135: what a release check starts from: every change since the previous release with the risk the host recorded.
+// Risky tasks come first, then those whose risk nobody recorded.
+export function releaseScope({ root, repo, from, to }) {
+  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8' }).trim();
+  const sha = name => git('rev-parse', '--verify', '--end-of-options', `${name}^{commit}`);
+  const base = sha(from), head = sha(to);
+  try { git('merge-base', '--is-ancestor', base, head); } catch { throw new Error(`release-scope: ${from} is not an ancestor of ${to}`); }
+  const order = change => change.risk === 'risky' ? 0 : change.risk === null ? 1 : 2;
+  const changes = git('log', '--first-parent', '--reverse', '--format=%H%x09%s', `${base}..${head}`).split('\n').filter(Boolean).map(line => {
+    const [commit, title] = line.split('\t'), issue = extractIssueKey(title);
+    return { issue, commit, title, risk: issue ? recordedRisk(root, issue).risk : null };
+  }).sort((a, b) => order(a) - order(b));
+  return { base, head, changes };
 }
 
 function launchPins(pins) {
@@ -163,6 +179,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     const workbench = wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench';
     const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command, budget) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
+      ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
@@ -190,6 +207,10 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       allowedFlags(args, ['config']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify({ recipeDigest: qaRecipeDigest(readGateConfig(args.config)) }));
+    } else if (command === 'release-scope') {
+      allowedFlags(args, ['root', 'repo', 'from', 'to']);
+      for (const key of ['root', 'repo', 'from', 'to']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify(releaseScope({ ...args, root: path.resolve(args.root) }), null, 2));
     } else if (command === 'screen-check') {
       allowedFlags(args, ['pins', 'head', 'outcome', 'findings', 'report']);
       for (const key of ['pins', 'head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
