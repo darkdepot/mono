@@ -1027,3 +1027,41 @@ test('MONO-1170 Astra #1: crash after installed decision and before readyAt pres
   const logText = fs.readFileSync(updateLogPath(f.root, r12.requestId), 'utf8');
   assert.match(logText, /warning \[mono-agent-workflow\/stage-handoff\]:.*native Claude/);
 });
+
+test('MONO-1190: recovery after a crash reports Codex as deferred with the reason when its entrypoint cannot be written', async t => {
+  const f = makeWorkspace(t, 'mono-1190-recover-codex-');
+  const request = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const crashScript = `
+    import { runBackgroundUpdate } from ${JSON.stringify(PACK_UPDATE_SCRIPT)};
+    await runBackgroundUpdate(
+      { root: ${JSON.stringify(f.root)}, requestId: ${JSON.stringify(request.requestId)}, home: ${JSON.stringify(f.home)}, env: process.env },
+      {
+        readClock: () => ({ ticks: '200000', freq: '1000', bootUuid: ${JSON.stringify(BOOT_A)} }),
+        installInputExtra: { jqBin: ${JSON.stringify(f.jqBin)}, onAfterDecision: () => process.exit(137) },
+        installOverrides: { processes: () => [], cwdOf: () => ${JSON.stringify(f.tmp)}, restartWatcher: async () => {}, checkLogin: false },
+      }
+    );
+  `;
+  const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', crashScript], { env: f.env, encoding: 'utf8', detached: true });
+  assert.equal(crashed.status, 137, crashed.stderr);
+  assert.equal(readOperation(f.root)?.readyAt, null);
+
+  const codexSkills = path.join(f.codex, 'skills');
+  fs.mkdirSync(codexSkills, { recursive: true });
+  fs.chmodSync(codexSkills, 0o555);
+  const recovered = await runBackgroundUpdate({ root: f.root, requestId: request.requestId, home: f.home, env: f.env }, {
+    readClock: () => makeClock(205), installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  });
+  assert.equal(recovered.state, 'active', JSON.stringify(recovered));
+  assert.equal(recovered.installResult.finalizedWithoutReplacement, true);
+  assert.equal(fs.existsSync(path.join(codexSkills, 'mono-entry/SKILL.md')), false);
+  assert.equal(recovered.status.codexDeferred, true);
+  assert.equal(recovered.status.codexStatus, 'deferred');
+  assert.match(recovered.status.codexDeferredReason, /EACCES|permission/i);
+  assert.equal(recovered.status.codexActualVersion, '1.1.0');
+  assert.match(recovered.summary, /Codex отложен, остаётся на 1\.1\.0/);
+  const journal = readJson(path.join(f.root, 'landing/install', `${f.v12.tag}.progress.json`));
+  assert.equal(journal.workbench.codexDeferred, true);
+  assert.equal(journal.workbench.codexDeferredReason, recovered.status.codexDeferredReason);
+});

@@ -347,6 +347,80 @@ test("MONO-1177 leftover trash runs full verdict, restores deleted tracked files
   assert.equal((await sweepRest(busy)).action, "remove"); assert.equal(fs.existsSync(tNoGit), false);
 });
 
+test("MONO-1186 a locked leftover or one with another worktree inside is kept before any file is restored", async t => {
+  for (const [issue, reason] of [["MONO-45", /locked/u], ["MONO-46", /another registered worktree/u]]) {
+    const f = makeWorktreeFixture(t, { issue }), trash = `${f.worktree}.mono-trash.noindex`;
+    git(f.repo, "worktree", "move", f.worktree, trash);
+    // dist/ is ignored, so git status alone does not show the inner copy.
+    if (issue === "MONO-45") git(f.repo, "worktree", "lock", trash);
+    else git(f.repo, "worktree", "add", "-q", "-b", "sasha/inner-46", path.join(trash, "dist"), "HEAD");
+    fs.rmSync(path.join(trash, "tracked.txt"));
+    const res = await cleanAttempt(f.root, issue, 1, { busy: { cwds: [], commands: [] } });
+    assert.equal(res.action, "keep"); assert.match(res.reason, reason);
+    assert.equal(fs.existsSync(path.join(trash, "tracked.txt")), false, issue);
+  }
+});
+
+// Runs one cleanup with a git that first does `script`; $real is git itself, $trash the staging path.
+async function cleanWithGit(f, script) {
+  const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim(), bin = path.join(f.scratch, "bin"), savedPath = process.env.PATH;
+  writeFile(path.join(bin, "git"), `#!/bin/sh\nreal='${realGit}'; wt='${f.worktree}'; trash="$wt.mono-trash.noindex"\n${script}\nexec "$real" "$@"\n`);
+  fs.chmodSync(path.join(bin, "git"), 0o755);
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  try { return await cleanAttempt(f.root, f.issue, 1, { busy: { cwds: [], commands: [] } }); } finally { process.env.PATH = savedPath; }
+}
+
+test("MONO-1186 a file the owner deleted before the removal started is not restored", async t => {
+  const busy = { cwds: [], commands: [] }, move = 'case "$*" in *"worktree move $wt $trash"*) rm "$wt/tracked.txt";';
+  const f = makeWorktreeFixture(t, { issue: "MONO-49" });
+  const first = await cleanWithGit(f, `${move} esac`);
+  assert.equal(first.action, "keep"); assert.equal(first.path, f.worktree);
+  assert.equal(fs.existsSync(path.join(f.worktree, "tracked.txt")), false);
+  assert.equal((await cleanAttempt(f.root, f.issue, 1, { busy })).action, "keep"); assert.equal(fs.existsSync(f.worktree), true);
+
+  const fLock = makeWorktreeFixture(t, { issue: "MONO-50" }), trash = `${fLock.worktree}.mono-trash.noindex`;
+  const locked = await cleanWithGit(fLock, `${move} "$real" "$@" && exec "$real" -C "$trash" worktree lock "$trash";; esac`);
+  assert.equal(locked.action, "keep"); assert.equal(locked.path, trash);
+  assert.equal(fs.existsSync(path.join(trash, "tracked.txt")), false);
+});
+
+test("MONO-1186 a copy that could not be restored in full stays in the trash for the next run", async t => {
+  const f = makeWorktreeFixture(t, { issue: "MONO-53" }), trash = `${f.worktree}.mono-trash.noindex`;
+  const res = await cleanWithGit(f, `case "$*" in
+*"worktree remove"*) rm "$trash/tracked.txt" "$trash/feature.txt"; exit 1;;
+*"checkout-index -a"*) "$real" -C "$trash" checkout-index tracked.txt; exit 1;;
+esac`);
+  assert.equal(res.action, "keep"); assert.equal(res.path, trash);
+  assert.equal(fs.existsSync(f.worktree), false); assert.equal(fs.existsSync(trash), true);
+  assert.equal((await cleanAttempt(f.root, f.issue, 1, { busy: { cwds: [], commands: [] } })).action, "remove");
+  assert.equal(fs.existsSync(trash), false);
+});
+
+test("MONO-1186 a removal stopped by its time limit is finished by the next run", async t => {
+  const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim(), savedPath = process.env.PATH;
+  t.after(() => { process.env.PATH = savedPath; });
+  for (const [issue, deleted, whole] of [["MONO-47", ["tracked.txt"], true], ["MONO-48", ["tracked.txt", ".git"], false]]) {
+    const f = makeWorktreeFixture(t, { issue }), bin = path.join(f.scratch, "bin"), trash = `${f.worktree}.mono-trash.noindex`;
+    const options = { root: f.root, issue, worktree: f.worktree, mergedHead: f.head, busy: { cwds: [], commands: [] } };
+    writeFile(path.join(bin, "git"), `#!/bin/sh
+case "$*" in *"worktree remove"*) cd '${trash}' && rm ${deleted.join(" ")}; exec sleep 600;; esac
+exec '${realGit}' "$@"
+`);
+    fs.chmodSync(path.join(bin, "git"), 0o755);
+    process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+    const stopped = await removeWorktree({ ...options, removeTimeoutMs: 5000 });
+    process.env.PATH = savedPath;
+    assert.equal(stopped.action, "keep"); assert.match(stopped.reason, /ETIMEDOUT/u);
+    assert.equal(fs.existsSync(f.worktree), whole, issue); assert.equal(fs.existsSync(trash), !whole, issue);
+    if (whole) assert.equal(git(f.worktree, "status", "--porcelain"), "");
+    assert.equal(git(f.repo, "rev-parse", "--verify", `refs/heads/${f.branch}`), f.head);
+    assert.equal((await removeWorktree(options)).action, "remove", issue);
+    assert.equal(fs.existsSync(f.worktree) || fs.existsSync(trash), false, issue);
+    git(f.repo, "worktree", "add", "-q", f.worktree, f.branch);
+    assert.equal(fs.readFileSync(path.join(f.repo, "tracked.txt"), "utf8"), "initial\n");
+  }
+});
+
 test("MONO-1177 detects open file descriptors and Cyrillic paths under LC_ALL=C", async t => {
   const fOpen = makeWorktreeFixture(t, { issue: "MONO-51" });
   await spawnWaiter(t, { cwd: fOpen.scratch, env: { ...process.env, OPEN_FILE: path.join(fOpen.worktree, "tracked.txt") },
