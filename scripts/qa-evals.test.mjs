@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 test('QA invocation graders require mono:qa and explicitly reject foreign qa', () => {
-  const cases = fs.readdirSync('evals/qa', { withFileTypes: true }).filter(entry => entry.isDirectory());
+  const cases = fs.readdirSync('evals/qa', { withFileTypes: true }).filter(entry => fs.existsSync(path.join('evals/qa', entry.name, 'prompt.md')));
   assert.equal(cases.length, 7);
   for (const entry of cases) {
     const dir = path.join('evals/qa', entry.name);
