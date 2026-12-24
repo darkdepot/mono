@@ -111,4 +111,7 @@ test('MONO-1123: an unreachable machine or a broken list is named and does not s
   const broken = await f.enqueue({ issue: 'MONO-2' });
   assert.equal(broken.started, true);
   assert.match(broken.machines[0].reason, /machines\.json: нужен список/);
+  const brokenStatus = await f.status(broken.requestId);
+  assert.equal(brokenStatus.state, 'queued', 'the state of this machine stays visible');
+  assert.match(brokenStatus.summary, /другие машины: не обновлена: .*нужен список/);
 });

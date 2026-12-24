@@ -111,7 +111,8 @@ export async function updateMachines(request, { home, env = process.env }) {
 
 // Current state of the requests that updateMachines started.
 export async function machineStatuses(sent, { home, env = process.env }) {
-  const machines = readMachines(home, env);
+  let machines = [];
+  try { machines = readMachines(home, env); } catch { /* the rows below say which machine is unknown */ }
   return Promise.all(sent.map(async row => {
     const machine = machines.find(({ ssh }) => ssh === row.machine);
     if (!row.ok || !machine) return { machine: row.machine, state: null, summary: `не обновлена: ${row.reason ?? 'машины нет в списке'}` };
