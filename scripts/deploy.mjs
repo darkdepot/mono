@@ -1593,9 +1593,6 @@ export async function runDeploy(command, request, clock = {}) {
             if (opRec.open === true && !opRec.readyAt) {
               return { state: 'waiting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? 'операция установки ещё не готова', detail: installed };
             }
-            if (opRec.codexStatus === 'broken') {
-              return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: opRec.codexDeferredReason ?? opRec.reason ?? 'регистрация Codex не восстановлена', detail: installed };
-            }
             if (opRec.outcome === 'rolled-back') {
               outcome = order[0];
               const rbPlaces = (Array.isArray(installed.places) && installed.places.length) ? installed.places : (opRec.places ?? installed.places);

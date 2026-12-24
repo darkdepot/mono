@@ -219,25 +219,16 @@ const releases=read(process.env.FAKE_RELEASES);
 const fault=fs.existsSync(process.env.FAKE_FAULT)?read(process.env.FAKE_FAULT):{};
 const profile=tool==='claude'?(process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude')):process.env.CODEX_HOME;
 fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ tool, args, profile }) + '\\n');
-const installed=()=>{if(tool==='claude')return read(path.join(profile,'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].installPath; const v=/ref = "([^"]+)"/.exec(fs.readFileSync(path.join(profile,'config.toml'),'utf8'))[1];return path.join(profile,'plugins/cache/mono-marketplace/mono',releases[v].version)};
+const installed=()=>read(path.join(profile,'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].installPath;
 if(tool==='claude' && args.includes('auth') && args.includes('status')){
   const outLoggedIn = !(fault.claudeLoggedOut === true || (typeof fault.claudeLoggedOut === 'string' && profile.endsWith(fault.claudeLoggedOut)));
   console.log(JSON.stringify({ loggedIn: outLoggedIn, authMethod: outLoggedIn ? 'claude.ai' : 'none' }));
   process.exit(outLoggedIn ? 0 : 1);
 }
-if(tool==='codex' && args[0]==='login' && args[1]==='status'){
-  if(fault.codexLoggedOut){console.log('Not logged in');process.exit(1)}
-  console.log('Logged in using ChatGPT');process.exit(0);
-}
 if(args[0]==='-p'&&tool==='claude'){
   if(fault.freshFailAt && (fault.freshFailAt===profile || profile.endsWith(fault.freshFailAt))){process.stderr.write('simulated fresh failure\\n');process.exit(1)}
   console.log(JSON.stringify({type:'system',subtype:'init',plugins:[{name:'mono',path:installed(),source:'mono@mono-marketplace'}],skills:['mono:ship']}));
   console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'OK'}));
-  process.exit(0);
-}
-if(args[0]==='exec'){
-  if(fault.freshFailAt==='codex'){process.stderr.write('simulated codex fresh failure\\n');process.exit(1)}
-  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({skill:'mono:ship',path:path.join(installed(),'skills/ship/SKILL.md')})}}));
   process.exit(0);
 }
 if(tool==='claude'){
@@ -252,12 +243,6 @@ if(tool==='claude'){
  write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:{...old,'mono@mono-marketplace':[{scope:'user',installPath:dest,version:r.version,gitCommitSha:r.sha}]}});
  process.exit(0);
 }
-if(args[1]==='marketplace'){if(args[2]==='remove'){if(fs.existsSync(path.join(profile,'config.toml')))fs.unlinkSync(path.join(profile,'config.toml'));if(fault.codexWipeOnRemove){fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true})}process.exit(0)}const ref=args[args.indexOf('--ref')+1];if(fault.codexMarketplaceAddFail===true || fault.codexMarketplaceAddFail===ref){process.stderr.write('simulated codex marketplace add failure for '+ref+'\\n');process.exit(1)}fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0)}
-if(args[1]==='list'){if(fault.codexListFail){process.stderr.write('simulated codex list error\\n');process.exit(1)}let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const f=installed();if(fs.existsSync(f))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(f,'VERSION'),'utf8').trim(),source:{source:'local',path:f}}]}console.log(JSON.stringify({installed:list}));process.exit(0)}
-const folder=installed(),v=path.basename(folder),r=releases['v'+v];
-fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});cloneTree(r.folder,folder);
-write(path.join(folder,'.codex-marketplace-install.json'),{revision:r.sha,ref_name:'v'+v});
-console.log(JSON.stringify({plugin:{installPath:folder}}));
 `;
   for (const name of ['claude', 'codex']) {
     fs.writeFileSync(path.join(binDir, name), fakeCli, { mode: 0o755 });
@@ -461,7 +446,7 @@ test('T7.2: Live Codex admission and zero global product locks/halt (MONO-1090)'
 test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained profile mandatory fresh session on rollback)', async t => {
   // --- Stand Row 8: Revoked login with mixed place ---
   const f = makeFakeWorkbenchEnv(t, 'mono-t7-login-');
-  const r1 = await f.runInstall('v1.1.0', { codexOutsideWorkbench: false });
+  const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
 
   // Create mixed state by failing replacement on the second profile while login is revoked.
@@ -470,7 +455,6 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   f.setFault({ failRef: 'v1.2.0', failProfile: '.claude-depot' });
   const rNoLogin1 = await f.runInstall('v1.2.0', {
     skipFresh: false,
-    codexOutsideWorkbench: false,
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -484,7 +468,6 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   f.setFault({});
   const rNoLogin2 = await f.runInstall('v1.2.0', {
     skipFresh: false,
-    codexOutsideWorkbench: false,
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -498,13 +481,12 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   const beforePass3 = f.readCalls().length;
   const rLoginOk = await f.runInstall('v1.2.0', {
     skipFresh: false,
-    codexOutsideWorkbench: false,
     checkLogin: () => ({ ok: true }),
     onBeforeFresh: () => { freshCalls++; },
   });
   assert.equal(rLoginOk.outcome, 'rolled-back', 'Row 8 pass 3: ' + JSON.stringify(rLoginOk));
   assert.equal(f.readCalls().slice(beforePass3).filter(c => ['update', 'install', 'add'].includes(c.args[1])).length, 0, 'Row 8 pass 3: replacement must NOT repeat after login returns');
-  assert.equal(freshCalls, 3, 'Row 8 pass 3: fresh session runs in all 3 places once login returns');
+  assert.equal(freshCalls, 2, 'Row 8 pass 3: fresh session runs in both Claude places once login returns');
 
   // --- Stand Row 9: Retained profile (only in prior ready.json) MUST pass fresh session on rollback ---
   const f9 = makeFakeWorkbenchEnv(t, 'mono-t7-retained-');
@@ -514,7 +496,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   atomicJson(path.join(extraProfile, 'plugins/installed_plugins.json'), { version: 2, plugins: {} });
 
   // Install v1.1.0 with 3 Claude profiles (.claude, .claude-depot, .claude-extra).
-  const r9Init = await f9.runInstall('v1.1.0', { codexOutsideWorkbench: false, profiles: [f9.depot, extraProfile] });
+  const r9Init = await f9.runInstall('v1.1.0', { profiles: [f9.depot, extraProfile] });
   assert.equal(r9Init.outcome, 'installed', JSON.stringify(r9Init));
 
   // Fail v1.2.0 replacement on extraProfile AND fail fresh session on extraProfile during rollback -> rollback-incomplete!
@@ -523,7 +505,6 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   f9.setHostProcesses(() => []);
   const r9Fail = await f9.runInstall('v1.2.0', {
     skipFresh: false,
-    codexOutsideWorkbench: false,
     profiles: [f9.depot, extraProfile],
     onBeforeFresh: ({ place, retained }) => { if (retained) retainedFreshSeen.push(place.place); },
   });
@@ -534,7 +515,6 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   // while freshFailAt STILL fails fresh session on extraProfile!
   const r9RetainedFail = await f9.runInstall('v1.2.0', {
     skipFresh: false,
-    codexOutsideWorkbench: false,
     profiles: [f9.depot],
     removePlaces: [extraProfile],
     onBeforeFresh: ({ place, retained }) => { if (retained) retainedFreshSeen.push(place.place); },
@@ -552,19 +532,19 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   assert.equal(r9Done.outcome, 'rolled-back', 'Row 9 recovery: ' + JSON.stringify(r9Done));
 });
 
-test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forward/rollback, verifyWorkbenchRelease passes, upgraded once Codex closes', async t => {
+test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forward/rollback, verifyWorkbenchRelease passes', async t => {
   const f = makeFakeWorkbenchEnv(t, 'mono-t7-p4-');
-  // Initial baseline v1.1.0 with Codex installed on 1.1.0.
-  const r1 = await f.runInstall('v1.1.0', { codexOutsideWorkbench: false });
+  const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  // An old plugin that is still on this machine.
   const codexCache110 = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0/VERSION');
-  assert.equal(fs.readFileSync(codexCache110, 'utf8').trim(), '1.1.0');
+  fs.mkdirSync(path.dirname(codexCache110), { recursive: true });
+  fs.writeFileSync(codexCache110, '1.1.0\n');
 
   // Keep Codex LIVE the entire time!
-  let codexLive = true;
-  f.setHostProcesses(() => codexLive ? [{ pid: 9100, command: 'codex', state: 'S', procStart: 's-codex' }] : []);
+  f.setHostProcesses(() => [{ pid: 9100, command: 'codex', state: 'S', procStart: 's-codex' }]);
 
-  // 1. Forward upgrade to v1.2.0 on legacy plugin-cache path (store unavailable) with П4 = «да»:
+  // 1. Forward upgrade to v1.2.0 while the release store is unavailable with П4 = «да»:
   // Workbench finishes cleanly, Codex folder untouched at 1.1.0, «Codex отложен»!
   const r2 = await f.runInstall('v1.2.0', {
     codexOutsideWorkbench: true,
@@ -609,25 +589,13 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forw
     true,
   );
 
-  // 2. Probe 42 rollback with live Codex under П4 = «да» (legacy plugin-cache fallback):
+  // 2. Probe 42 rollback with live Codex under П4 = «да»:
   f.setFault({ failRef: 'v1.3.0', failProfile: '.claude-depot' });
   const r3Rb = await f.runInstall('v1.3.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
   assert.equal(r3Rb.outcome, 'rolled-back', 'П4 rollback with live Codex must succeed: ' + JSON.stringify(r3Rb));
   assert.equal(r3Rb.codexDeferred, true);
   assert.equal(fs.readFileSync(codexCache110, 'utf8').trim(), '1.1.0', 'П4 rollback: Codex remains untouched at 1.1.0');
   f.setFault({});
-
-  // 3. Codex closes -> next Deploy of v1.2.0 upgrades legacy Codex plugin cache and clears codexDeferred!
-  codexLive = false;
-  const r2CodexUp = await f.runInstall('v1.2.0', {
-    codexOutsideWorkbench: true,
-    codexIncompatibleWithPrior: true,
-    disableReleaseStore: true,
-  });
-  assert.equal(r2CodexUp.outcome, 'installed', 'П4 follow-up after Codex closes: ' + JSON.stringify(r2CodexUp));
-  assert.equal(r2CodexUp.codexDeferred, false);
-  assert.equal(r2CodexUp.codexStatus, 'updated');
-  assert.equal(fs.existsSync(path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.2.0')), true, 'Codex upgraded once zero Codex processes run');
 });
 
 test('T7.5: Probes 19, 27, 29 — Crash resume rows (intent-without-phase, post-decision 0 replacements, post-readyAt missing outcome)', async t => {
@@ -737,39 +705,7 @@ test('T7.5: Probes 19, 27, 29 — Crash resume rows (intent-without-phase, post-
   assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).number, 9, 'Probe 19 row 2: publication number N+1 preserved');
 });
 
-test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-collection add fail and list fail', async t => {
-  // --- Blocker #1: Post-collection Codex marketplace add failure after remove ---
-  const f1 = makeFakeWorkbenchEnv(t, 'mono-t7-b1-');
-  assert.equal((await f1.runInstall('v1.1.0', { codexOutsideWorkbench: false })).outcome, 'installed');
-  // Case 1a: legacy plugin-cache path — marketplace add fails for v1.2.0 ONLY -> restores v1.1.0 registration and defers Codex!
-  f1.setFault({ codexMarketplaceAddFail: 'v1.2.0' });
-  const r1a = await f1.runInstall('v1.2.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
-  assert.equal(r1a.outcome, 'installed', 'Blocker #1a: restored prior Codex allows clean deferred install: ' + JSON.stringify(r1a));
-  assert.equal(r1a.codexDeferred, true);
-  assert.equal(r1a.codexStatus, 'deferred');
-  assert.match(fs.readFileSync(path.join(f1.codex, 'config.toml'), 'utf8'), /ref = "v1\.1\.0"/, 'Blocker #1a: prior Codex v1.1.0 registration MUST be restored on disk');
-
-  // Case 1b: marketplace remove wipes cache AND add fails for all refs -> restoration fails -> NOT installed / NOT «Codex отложен», Deploy returns stopped!
-  f1.setFault({ codexMarketplaceAddFail: true, codexWipeOnRemove: true });
-  const r1b = await f1.runInstall('v1.3.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
-  assert.equal(r1b.outcome, 'stopped', 'Blocker #1b: lost Codex registration MUST NOT return installed: ' + JSON.stringify(r1b));
-  assert.equal(r1b.codexStatus, 'broken');
-  assert.equal(r1b.codexRestoreFailed, true);
-  assert.notEqual(r1b.codexDeferredReason, 'Codex отложен');
-  const op1b = readOperationById(f1.root, r1b.operationId);
-  assert.equal(op1b?.codexStatus, 'broken');
-
-  // Case 1c (round-2 #1): `plugin list` fails BEFORE remove + add fails -> MUST still restore config.toml and NEVER falsely claim installed/deferred when unverified!
-  const f1c = makeFakeWorkbenchEnv(t, 'mono-t7-b1c-');
-  assert.equal((await f1c.runInstall('v1.1.0', { codexOutsideWorkbench: false })).outcome, 'installed');
-  f1c.setFault({ codexListFail: true, codexMarketplaceAddFail: 'v1.2.0' });
-  const r1c = await f1c.runInstall('v1.2.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
-  assert.equal(r1c.outcome, 'stopped', 'Round-2 #1: failed list + failed add must NOT return installed: ' + JSON.stringify(r1c));
-  assert.equal(r1c.codexStatus, 'broken');
-  assert.match(fs.readFileSync(path.join(f1c.codex, 'config.toml'), 'utf8'), /ref = "v1\.1\.0"/, 'Round-2 #1: prior config.toml registration MUST be restored even when initial list failed');
-});
-
-test('T7.6b: Astra round-1/2 regression (#2) — Deploy accepts --detach, --operation-status, broken Codex, and not-installed', async t => {
+test('T7.6b: Astra round-1/2 regression (#2) — Deploy accepts --detach, --operation-status, and not-installed', async t => {
   // --- Blocker #2: Deploy accepts --detach (`outcome: 'started'`) and --operation-status (no `places`, or `not-installed`) ---
   const d2 = makeDeployPackFixture(t);
   await d2.call('merge');
@@ -802,22 +738,6 @@ test('T7.6b: Astra round-1/2 regression (#2) — Deploy accepts --detach, --oper
   });
   assert.equal(d2Done.state, 'closed', 'Blocker #2: Deploy must hydrate places from archived operation when --operation-status omits places: ' + JSON.stringify(d2Done));
   assert.equal(d2Done.outcome, 'выкатили и проверили');
-
-  // Also verify Deploy rejects broken Codex operation (Blocker #1b) as stopped!
-  const d1b = makeDeployPackFixture(t);
-  await d1b.call('merge');
-  archiveClosedOperation(d1b.root, {
-    schema: 1, id: 'op-b1-broken', tag: 'v1.2.0', version: '1.2.0', open: false, phase: 'closed',
-    outcome: 'installed', readyAt: new Date(T).toISOString(), collected: true, bootUuid: boot,
-    codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'broken',
-    codexDeferredReason: 'обновление Codex не завершено, прежняя регистрация не восстановлена',
-    places: op2Places,
-  });
-  const d1bOut = await d1b.call('outcome', {
-    packResult: { outcome: 'installed', operationId: 'op-b1-broken', places: op2Places },
-  });
-  assert.equal(d1bOut.state, 'stopped', 'Blocker #1b: Deploy must reject codexStatus broken');
-  assert.equal(d1bOut.open, true);
 
   // Round-2 #2: Deploy accepts --operation-status with outcome: 'not-installed' -> returns stopped (not invalid pack install result)!
   const d2ni = makeDeployPackFixture(t);
@@ -880,19 +800,4 @@ test('T7.6e: Astra round-1/2 regression (#6) — default CLI checkLogin runs aut
   const b6Calls = f6.readCalls().slice(callsBeforeB6);
   assert.ok(b6Calls.some(c => c.tool === 'claude' && c.args.includes('auth') && c.args.includes('status')), 'Blocker #6: real claude auth status --json must be called');
   assert.equal(b6Calls.filter(c => c.args[0] === '-p' || c.args[0] === 'exec').length, 0, 'Blocker #6: zero fresh sessions may run when defaultCheckLogin detects revoked login');
-
-  // Round-2 #6: Re-installing the SAME version with П4 when Codex login is revoked must check login BEFORE codex exec!
-  const f6c = makeFakeWorkbenchEnv(t, 'mono-t7-b6c-');
-  assert.equal((await f6c.runInstall('v1.1.0')).outcome, 'installed');
-  f6c.setFault({ codexLoggedOut: true });
-  const cliEnv6c = { ...f6c.env };
-  delete cliEnv6c.NODE_TEST_CONTEXT;
-  delete cliEnv6c.MONO_CLAUDE_LOGIN_CHECK;
-  const callsBefore6c = f6c.readCalls().length;
-  const r6c = await f6c.runInstall('v1.1.0', { codexOutsideWorkbench: true, disableReleaseStore: true, env: cliEnv6c });
-  assert.equal(r6c.outcome, 'installed', 'Round-2 #6: Workbench installs while Codex stays deferred on revoked Codex login: ' + JSON.stringify(r6c));
-  assert.equal(r6c.codexDeferred, true);
-  const b6cCalls = f6c.readCalls().slice(callsBefore6c);
-  assert.ok(b6cCalls.some(c => c.tool === 'codex' && c.args[0] === 'login' && c.args[1] === 'status'), 'Round-2 #6: codex login status MUST run even on same-version П4 re-install');
-  assert.equal(b6cCalls.filter(c => c.tool === 'codex' && c.args[0] === 'exec').length, 0, 'Round-2 #6: zero codex exec fresh calls when Codex login is revoked');
 });

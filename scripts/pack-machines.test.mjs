@@ -187,13 +187,13 @@ test('MONO-1123: the real updater accepts the command sent to a machine and look
   const f = fixture(t);
   f.list([{ ssh: 'second', path: f.nodeBin }]);
   atomicJson(path.join(f.root, 'landing/release-verification', `${f.tree}.json`), f.record);
-  const queued = await f.enqueue({ breaking: true, wave: true, codexOutsideWorkbench: false });
+  const queued = await f.enqueue({ breaking: true, wave: true });
   assert.equal(queued.code, 0, JSON.stringify(queued));
   const [{ args: [command, ...rest] }] = f.calls();
   assert.equal(command, 'enqueue');
   const request = normalizeUpdateRequest(parsePackCliArgs(rest), { home: f.remoteHome });
   assert.deepEqual(
-    [request.tag, request.commit, request.issue, request.antigravity, request.breaking, request.wave, request.codexOutsideWorkbench],
-    [TAG, f.commit, 'MONO-1', true, true, true, false]);
+    [request.tag, request.commit, request.issue, request.antigravity, request.breaking, request.wave],
+    [TAG, f.commit, 'MONO-1', true, true, true]);
   assert.deepEqual(readJson(path.join(request.root, 'landing/release-verification', `${f.tree}.json`)), f.record);
 });

@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexRef, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, isChatGptOrCodexProcess, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
@@ -341,20 +340,20 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
   }));
 }
 
-function installedEntries(place, env, wave) {
+function installedEntries(place, env) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
   if (place.kind === 'agy') return agyEntries(place, env).filter(row => row.name === AGY_PLUGIN_NAME).map(row => ({
     version: row.version, enabled: row.enabled, installPath: row.path, ...agyProof(row.path),
   }));
   return codexEntries(place, env, { marketplace }).filter(row => row.pluginId === plugin).map(row => ({
-    version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
+    version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path),
   }));
 }
 
-export function codexInstalledFromEntries(entries, env, wave = true) {
+export function codexInstalledFromEntries(entries) {
   return entries.filter(row => row.pluginId === plugin).map(row => {
     const { revision, enabled, tag, source, digest, ...pub } = {
-      version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
+      version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path),
     };
     return pub;
   });
@@ -362,19 +361,17 @@ export function codexInstalledFromEntries(entries, env, wave = true) {
 
 // The settings reader consumes the public inventory, without recovery metadata.
 export function installed(place, env) {
-  const entries = installedEntries(place, env, true);
+  const entries = installedEntries(place, env);
   return place.kind === 'claude' ? entries : entries.map(({ revision, enabled, tag, source, digest, ...row }) => row);
 }
 function versionContext(place, expected, actual) {
   return `${place.place}: expected ${expected.version}, found ${actual || 'unknown'}`;
 }
-function inspect(place, expected, { env, wave }, pins = true) {
+function inspect(place, expected, { env }, pins = true) {
   let entries = [];
   try {
-    entries = installedEntries(place, env, wave);
+    entries = installedEntries(place, env);
     if (!entries.length) throw new Error('plugin not installed');
-    if (place.kind === 'codex' && entries.some(row => row.enabled === false)) throw new Error('Codex plugin disabled');
-    if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
     if (pins && place.kind === 'claude') {
       const settings = readJson(path.join(place.place, 'settings.json')), known = readJson(path.join(place.place, 'plugins/known_marketplaces.json'));
       verifyClaudeMarketplace(settings, known, expected.tag, place.workbench);
@@ -542,41 +539,25 @@ function pinClaude(place, tag, env, original, hooks) {
     throw new Error(`Claude pin/catalog refused at ${place.place}: ${error.message}`);
   }
 }
-function pinCodex(place, tag, env) {
-  const options = { env: { ...env, CODEX_HOME: place.place } };
-  // Codex resolves all equivalent TOML forms. Only its explicit absence
-  // response is safe to ignore when bootstrapping a profile.
-  try { run('codex', ['plugin', 'marketplace', 'remove', marketplace], options); }
-  catch (error) {
-    if (error.status !== 1 || error.stderr?.trim() !== 'Error: marketplace `mono-marketplace` is not configured or installed') throw error;
-  }
-  run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', tag], options);
-}
 function put(place, expected, env, original, pinHooks) {
-  if (place.kind === 'claude') {
-    env = { ...env, CLAUDE_CONFIG_DIR: place.place };
-    // Register clean profiles before the dual-file pin; registration never installs.
-    if (!fs.existsSync(path.join(place.place, 'plugins/known_marketplaces.json'))) run('claude', ['plugin', 'marketplace', 'add', 'darkdepot/mono'], { env });
-    pinClaude(place, expected.tag, env, original, pinHooks);
+  env = { ...env, CLAUDE_CONFIG_DIR: place.place };
+  // Register clean profiles before the dual-file pin; registration never installs.
+  if (!fs.existsSync(path.join(place.place, 'plugins/known_marketplaces.json'))) run('claude', ['plugin', 'marketplace', 'add', 'darkdepot/mono'], { env });
+  pinClaude(place, expected.tag, env, original, pinHooks);
+  run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
+  const user = installed(place, env).length ? 'update' : 'install';
+  run('claude', ['plugin', user, plugin, ...(place.workbenchProject ? ['--scope', 'user'] : [])], { env });
+  if (!place.workbenchProject) return;
+  // A previous project copy can be older than the user copy. Use
+  // the registry command for each scope and restore the user pin last.
+  const split = expected.project && expected.project.tag !== expected.tag;
+  const select = tag => {
+    pinClaude(place, tag, env, original, pinHooks);
     run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
-    const user = installed(place, env).length ? 'update' : 'install';
-    run('claude', ['plugin', user, plugin, ...(place.workbenchProject ? ['--scope', 'user'] : [])], { env });
-    if (place.workbenchProject) {
-      // A previous project copy can be older than the user copy. Use
-      // the registry command for each scope and restore the user pin last.
-      const split = expected.project && expected.project.tag !== expected.tag;
-      const select = tag => {
-        pinClaude(place, tag, env, original, pinHooks);
-        run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
-      };
-      if (split) select(expected.project.tag);
-      run('claude', ['plugin', 'update', plugin, '--scope', 'project'], { env, cwd: place.workbenchProject });
-      if (split) select(expected.tag);
-    }
-  } else {
-    pinCodex(place, expected.tag, env);
-    run('codex', ['plugin', 'add', plugin, '--json'], { env: { ...env, CODEX_HOME: place.place } });
-  }
+  };
+  if (split) select(expected.project.tag);
+  run('claude', ['plugin', 'update', plugin, '--scope', 'project'], { env, cwd: place.workbenchProject });
+  if (split) select(expected.tag);
 }
 // The Claude profiles of this home that carry a plugin registry (~/.claude, ~/.claude-*).
 export function claudeProfiles(home) {
@@ -620,33 +601,21 @@ export function shouldSkipFreshCalls(options = {}) {
   if (options.skipFresh === false) return false;
   return Boolean(options.sideBySide === true || hasActiveSideBySidePointer(options.home, options.releasesRoot));
 }
-// desired: the release this place must hold now (the previous one during rollback).
-function fresh(place, verified, env, cwd, home, desired, { skipFresh = false } = {}) {
+function fresh(place, verified, env, cwd, home, { skipFresh = false } = {}) {
   if (skipFresh) return;
-  if (place.kind === 'claude') {
-    // The standard profile keeps its login only when Claude finds ~/.claude by default.
-    const claudeEnv = { ...env, CLAUDE_CONFIG_DIR: place.place };
-    if (resolvedLocation(place.place) === resolvedLocation(path.join(home, '.claude'))) delete claudeEnv.CLAUDE_CONFIG_DIR;
-    // A short prompt: a large profile overflows the context of a search task. The init event lists what loaded.
-    const rows = run('claude', ['-p', 'Reply with the single word OK. Do not use tools.', '--output-format', 'stream-json', '--verbose',
-      '--strict-mcp-config', '--tools', 'Read', '--permission-mode', 'dontAsk'], { cwd, env: claudeEnv, timeout: FRESH_TIMEOUT })
-      .trim().split('\n').map(line => JSON.parse(line));
-    const init = rows.filter(row => row.type === 'system' && row.subtype === 'init'), reply = rows.filter(row => row.type === 'result');
-    const mono = init[0]?.plugins?.filter(row => row.name === 'mono') ?? [];
-    if (init.length !== 1 || mono.length !== 1 || mono[0].source !== plugin || !verified.folders.includes(mono[0].path) ||
-        !init[0].skills?.includes('mono:ship') || reply.length !== 1 || reply[0].is_error !== false ||
-        !fs.statSync(path.join(mono[0].path, 'skills/ship/SKILL.md'), { throwIfNoEntry: false })?.isFile())
-      throw new Error(`fresh session did not load mono:ship from the verified folder at ${place.place}`);
-    return;
-  }
-  const prompt = 'Find the installed mono:ship skill in this fresh session. Do not invoke it or change files. Return only JSON {"skill":"mono:ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
-  const rows = run('codex', ['exec', '--json', '--sandbox', 'read-only', '--skip-git-repo-check', '--cd', cwd, prompt], { cwd, env: { ...env, CODEX_HOME: place.place }, timeout: FRESH_TIMEOUT })
+  // The standard profile keeps its login only when Claude finds ~/.claude by default.
+  const claudeEnv = { ...env, CLAUDE_CONFIG_DIR: place.place };
+  if (resolvedLocation(place.place) === resolvedLocation(path.join(home, '.claude'))) delete claudeEnv.CLAUDE_CONFIG_DIR;
+  // A short prompt: a large profile overflows the context of a search task. The init event lists what loaded.
+  const rows = run('claude', ['-p', 'Reply with the single word OK. Do not use tools.', '--output-format', 'stream-json', '--verbose',
+    '--strict-mcp-config', '--tools', 'Read', '--permission-mode', 'dontAsk'], { cwd, env: claudeEnv, timeout: FRESH_TIMEOUT })
     .trim().split('\n').map(line => JSON.parse(line));
-  const result = JSON.parse(rows.filter(row => row.type === 'item.completed' && row.item?.type === 'agent_message').at(-1)?.item.text);
-  // Codex loads skills from its version cache, not from the marketplace clone it lists.
-  const cache = desired?.version ? path.join(place.place, 'plugins/cache/mono-marketplace/mono', desired.version) : null;
-  if (cache && result.skill === 'mono:ship' && result.path === path.join(cache, 'skills/ship/SKILL.md')) { verifyTree(cache, desired, 'codex'); return; }
-  if (result.skill !== 'mono:ship' || !verified.folders.some(folder => result.path === path.join(folder, 'skills/ship/SKILL.md'))) throw new Error(`fresh session cannot find mono:ship at ${place.place}`);
+  const init = rows.filter(row => row.type === 'system' && row.subtype === 'init'), reply = rows.filter(row => row.type === 'result');
+  const mono = init[0]?.plugins?.filter(row => row.name === 'mono') ?? [];
+  if (init.length !== 1 || mono.length !== 1 || mono[0].source !== plugin || !verified.folders.includes(mono[0].path) ||
+      !init[0].skills?.includes('mono:ship') || reply.length !== 1 || reply[0].is_error !== false ||
+      !fs.statSync(path.join(mono[0].path, 'skills/ship/SKILL.md'), { throwIfNoEntry: false })?.isFile())
+    throw new Error(`fresh session did not load mono:ship from the verified folder at ${place.place}`);
 }
 // T7 (Stand Row 8 & Probe 22): Default CLI login check run after place reconciliation and BEFORE fresh().
 // Skips under `node --test` or MONO_CLAUDE_LOGIN_CHECK=off (matching scripts/claude-login.mjs), unless overridden.
@@ -681,21 +650,6 @@ export function defaultCheckLogin({ place, kind, env = process.env, home = os.ho
     }
     const detail = stderr || stdout || `exit ${res.status ?? 'timeout'}`;
     return { ok: false, reason: `нужен вход Claude (${targetPlace}): ${detail}` };
-  }
-  if (targetKind === 'codex') {
-    const res = spawnSync('codex', ['login', 'status'], {
-      env: { ...env, CODEX_HOME: targetPlace },
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
-    if (res.error) {
-      return { ok: false, reason: `нужен вход Codex (${targetPlace}): ${res.error.message}` };
-    }
-    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
-    if (/not logged in/i.test(combined) || res.status !== 0) {
-      return { ok: false, reason: `нужен вход Codex (${targetPlace})${combined ? ': ' + combined : ''}` };
-    }
-    return { ok: true };
   }
   return { ok: true };
 }
@@ -829,18 +783,24 @@ const oldPluginInToml = new RegExp(`^(?:[^#\\n]*[[.{,])?\\s*["']?(?:mono@)?${mar
 // never fails the update, and the next one tries again.
 export function removeOldCodexPlugin(place, options) {
   try {
-    const cache = path.join(place, 'plugins/cache', marketplace, 'mono'), config = path.join(place, 'config.toml');
+    const cache = path.join(place, 'plugins/cache', marketplace), config = path.join(place, 'config.toml');
     const toml = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
-    if (![cache, path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) && !oldPluginInToml.test(toml)) return null;
+    const registered = [path.join(cache, 'mono'), path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) || oldPluginInToml.test(toml);
+    // Codex leaves its interrupted `plugin-install-*` copies of Mono here and never removes them.
+    const leftovers = fs.existsSync(cache) ? fs.readdirSync(cache).filter(name => name.startsWith('plugin-install-')) : [];
+    if (!registered && !leftovers.length) return null;
     // `codex plugin remove` (0.179.0) turns an inline table into a header that Codex itself cannot read.
-    if (/^\s*(["']?)plugins\1\s*=\s*\{/m.test(toml))
+    if (registered && /^\s*(["']?)plugins\1\s*=\s*\{/m.test(toml))
       return `старый плагин Mono в Codex оставлен: список плагинов в config.toml записан как plugins = {…}, и Codex портит его при удалении; перепишите его разделами [plugins."имя"] без ${plugin}, остальное удалит следующее обновление`;
     const task = taskUsingCodexCache(place, cache, options);
     if (task) return `старый плагин Mono в Codex оставлен до следующего обновления: его использует задача ${task}`;
-    const env = { ...options.env, CODEX_HOME: place };
-    run('codex', ['plugin', 'remove', plugin], { env });
-    try { run('codex', ['plugin', 'marketplace', 'remove', marketplace], { env }); }
-    catch (error) { if (!/is not configured or installed/.test(error.stderr ?? '')) throw error; }
+    if (registered) {
+      const env = { ...options.env, CODEX_HOME: place };
+      run('codex', ['plugin', 'remove', plugin], { env });
+      try { run('codex', ['plugin', 'marketplace', 'remove', marketplace], { env }); }
+      catch (error) { if (!/is not configured or installed/.test(error.stderr ?? '')) throw error; }
+    }
+    for (const name of leftovers) fs.rmSync(path.join(cache, name), { recursive: true, force: true });
     return null;
   } catch (error) {
     return `старый плагин Mono в Codex не удалён, повтор при следующем обновлении: ${String(error.stderr || error.message).trim().split('\n')[0]}`;
@@ -1206,7 +1166,7 @@ async function installMultiPlace(input, overrides = {}) {
     if (typeof options.onBeforeInspect === 'function') {
       options.onBeforeInspect({ phase: 'entries', place, activeOp });
     }
-    return installedEntries(place, options.env, options.wave);
+    return installedEntries(place, options.env);
   };
   const inspectPlace = (place, desired, pins = true) => {
     if (typeof options.onBeforeInspect === 'function') {
@@ -1290,16 +1250,9 @@ async function installMultiPlace(input, overrides = {}) {
     const verifiedInstallerParent = actualParentStart && (!parentStartEnv || actualParentStart === parentStartEnv)
       ? { pid: parentPidEnv, procStart: actualParentStart }
       : null;
-    // Codex is served by current.json + mono-entry. Only an explicit --include-codex or a disabled
-    // release store still installs the old plugin.
-    const codexStorePath = options.disableReleaseStore !== true && options.codexOutsideWorkbench !== false;
-    let codexOutsideWorkbench = Boolean(
-      wb && (
-        codexStorePath ||
-        options.codexOutsideWorkbench === true ||
-        options.env?.MONO_WB_CODEX_OUTSIDE === '1'
-      ),
-    );
+    // Codex is served by current.json + mono-entry, outside the replaced plugin copies. The journal
+    // and the operation keep saying so for readers of this and older releases.
+    const codexOutsideWorkbench = Boolean(wb);
     let codexIncompatibleWithPrior = Boolean(options.codexIncompatibleWithPrior === true);
     let resumedIncompleteRollback = false;
     let resumedPostDecision = false;
@@ -1419,9 +1372,8 @@ async function installMultiPlace(input, overrides = {}) {
           });
         } catch { /* best effort */ }
       }
-      // T7 (П4/П5): Resuming via --operation-id or dead-op recovery MUST inherit the operation's П4/П5 mode
+      // T7 (П5): Resuming via --operation-id or dead-op recovery MUST inherit the operation's П5 mode
       // even when the resuming caller (e.g. temporary launchd agent) did not repeat CLI flags.
-      if (activeOp.codexOutsideWorkbench === true) codexOutsideWorkbench = true;
       if (activeOp.codexIncompatibleWithPrior === true) codexIncompatibleWithPrior = true;
       if (codexOutsideWorkbench && (!activeOp.codexOutsideWorkbench || (codexIncompatibleWithPrior && !activeOp.codexIncompatibleWithPrior))) {
         activeOp = updateOperation(wb.root, activeOp.id, op => {
@@ -1887,13 +1839,8 @@ async function installMultiPlace(input, overrides = {}) {
         throw new Error('Workbench: every Claude profile of this machine is required');
       if (wb && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
         throw new Error('Workbench: active Codex directory does not match installation record');
-      // Keep Codex outside legacy plugin-cache replacement whenever the side-by-side store path
-      // or П4 (codexOutsideWorkbench) is active: zero codex CLI calls, install mono-entry only.
-      const codexSeparate = Boolean(codexOutsideWorkbench || codexStorePath);
-      const deferredCodexPlaces = codexSeparate ? places.filter(p => p.kind === 'codex') : [];
-      if (codexSeparate) {
-        places = places.filter(p => p.kind !== 'codex');
-      }
+      const deferredCodexPlaces = places.filter(p => p.kind === 'codex');
+      places = places.filter(p => p.kind !== 'codex');
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = wb.productRoot ? claudeEntries(place).filter(row => row.projectPath === wb.productRoot) : [];
@@ -1913,8 +1860,7 @@ async function installMultiPlace(input, overrides = {}) {
           !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
-      const localCopies = () => pluginCopies([...profiles.filter(dir => !isRemoved(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
-        places.filter(place => place.kind === 'codex'), options.env);
+      const localCopies = () => pluginCopies([...profiles.filter(dir => !isRemoved(dir)), ...places.map(place => place.place)], [], options.env);
       result.localCopies = localCopies();
       const before = places.map(place => ({ ...place, entries: readPlaceEntries(place) }));
       // Protect the rollback targets too, including after a partial installation
@@ -1925,7 +1871,7 @@ async function installMultiPlace(input, overrides = {}) {
         const cache = path.join(place.place, 'plugins/cache/mono-marketplace/mono');
         const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
         return [...place.entries.map(row => row.installPath), ...project.map(row => row.installPath), savedPlace?.project?.folder, ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
-          place.kind === 'codex' ? cache : path.join(cache, expected.version)];
+          path.join(cache, expected.version)];
       }).filter(Boolean))];
       // MONO-1090: No holder polling or launch bans during install; old copies remain intact for running sessions.
       if (activeOp) {
@@ -2130,20 +2076,12 @@ async function installMultiPlace(input, overrides = {}) {
         try {
           if (versions.length > 1) throw new Error('multiple previous versions');
           if (versions.length) prior = target('v' + versions[0]);
-          if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) {
-            // Only a previously verified Workbench cache can recover a lost proof.
-            // A fallback Git HEAD is not a recorded Codex revision.
-            const known = progress.places?.find(p => p.verified === true && p.place === place.place && p.actual === prior.version);
-            if (!wb || place.kind !== 'codex' || !Array.isArray(known?.folders) ||
-                place.entries.some(row => !known.folders.includes(row.installPath)) ||
-                prior.sha !== expected.sha || place.entries.some(row => row.revision !== null))
-              throw new Error(`previous commit differs from release tag: found ${place.entries.map(row => row.gitCommitSha).join(',')}, expected ${prior.sha}`);
-            for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
-          }
+          if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha))
+            throw new Error(`previous commit differs from release tag: found ${place.entries.map(row => row.gitCommitSha).join(',')}, expected ${prior.sha}`);
         } catch (error) {
           throw new Error(`${versionContext(place, expected, versions.join(','))}: ${error.message}`, { cause: error });
         }
-        const profileRecords = place.kind === 'claude' ? profilePins(place) : undefined;
+        const profileRecords = profilePins(place);
         const projectScope = place.workbenchProject ? { workbenchProject: place.workbenchProject } : {};
         if (place.workbenchProject) {
           const row = claudeEntries(place).find(entry => entry.projectPath === place.workbenchProject);
@@ -2151,7 +2089,7 @@ async function installMultiPlace(input, overrides = {}) {
           if (row.gitCommitSha !== sha || !path.isAbsolute(row.installPath)) throw new Error('Workbench: неверная версия проекта');
           projectScope.project = { tag, version, sha, folder: row.installPath };
         }
-        return { ...projectScope, kind: place.kind, place: place.place, existed: fs.existsSync(place.place), previous: prior ? { tag: prior.tag, version: prior.version, sha: prior.sha, folders: place.entries.map(row => row.installPath) } : null, ...(profileRecords ? { profileRecords } : {}) };
+        return { ...projectScope, kind: place.kind, place: place.place, existed: fs.existsSync(place.place), previous: prior ? { tag: prior.tag, version: prior.version, sha: prior.sha, folders: place.entries.map(row => row.installPath) } : null, profileRecords };
       };
       let priorStates = null;
       if (!baseline) {
@@ -2202,7 +2140,7 @@ async function installMultiPlace(input, overrides = {}) {
       if (wb && !progress.outcome && progress.workbench) {
         withInstallerSettings(options, installLock, () => retireWorkbenchPlaces(wb, progress.workbench, isRemoved, persist));
       }
-      const recovery = progress.workbench?.places ?? baseline.places;
+      const recovery = (progress.workbench?.places ?? baseline.places).filter(place => place.kind !== 'codex');
       const rollbackRelease = place => {
         const { previous: prior, project } = recovery.find(row => row.place === place.place);
         // A new user copy may share the project's cache. Keep it at the
@@ -2262,16 +2200,10 @@ async function installMultiPlace(input, overrides = {}) {
       delete progress.outcome;
       progress.pauseActive = false;
       persist();
-      let completed = false, admissionRefused = false;
-      const apply = (place, desired, firstReplacement) => {
+      let completed = false;
+      const apply = (place, desired) => {
         if (rolesOnly) throw new Error('Workbench: plugin changed during role preparation');
-        const { verified: pinOnly, actual } = inspectPlace(place, desired, false);
-        if (firstReplacement && place.kind === 'codex') {
-          // Earlier profiles may have taken time. A changed proof stops
-          // before either installation or rollback can overwrite this copy.
-          try { previousState({ ...place, entries: readPlaceEntries(place) }); }
-          catch (error) { admissionRefused = true; throw error; }
-        }
+        const { verified: pinOnly } = inspectPlace(place, desired, false);
         const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, phase: progress.phase, tag: desired.tag, pinning: false, pinnedTags: [], at: new Date().toISOString() };
         progress.intents.push(intent); persist();
         const pinHooks = {
@@ -2294,41 +2226,21 @@ async function installMultiPlace(input, overrides = {}) {
         };
         try {
           const original = recovery.find(row => row.place === place.place).profileRecords;
-          if (!pinOnly) {
-            if (progress.phase === 'rollback' && options.breaking) quiescence();
-            if (activeOp && !activeOp.startedReplacement) {
-              activeOp = updateOperation(wb.root, activeOp.id, op => {
-                op.startedReplacement = true;
-                op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
-              });
-            }
-            put(place, desired, options.env, original, pinHooks);
+          if (!pinOnly && progress.phase === 'rollback' && options.breaking) quiescence();
+          if (activeOp && !activeOp.startedReplacement) {
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.startedReplacement = true;
+              op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
+            });
           }
-          else if (place.kind === 'claude') {
-            if (activeOp && !activeOp.startedReplacement) {
-              activeOp = updateOperation(wb.root, activeOp.id, op => {
-                op.startedReplacement = true;
-                op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
-              });
-            }
+          if (!pinOnly) put(place, desired, options.env, original, pinHooks);
+          else {
             const env = { ...options.env, CLAUDE_CONFIG_DIR: place.place };
             pinClaude(place, desired.tag, env, original, pinHooks);
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
-          } else {
-            if (activeOp && !activeOp.startedReplacement) {
-              activeOp = updateOperation(wb.root, activeOp.id, op => {
-                op.startedReplacement = true;
-                op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
-              });
-            }
-            pinCodex(place, desired.tag, options.env);
           }
         }
-        catch (error) {
-          const failure = place.kind === 'codex' && !error.waiting && !error.rollbackIncomplete
-            ? new Error(`${versionContext(place, desired, actual)}: ${error.message}`, { cause: error }) : error;
-          intent.error = failure.message; persist(); throw failure;
-        }
+        catch (error) { intent.error = error.message; persist(); throw error; }
         return intent;
       };
       function reconcile(rollback) {
@@ -2394,7 +2306,7 @@ async function installMultiPlace(input, overrides = {}) {
               preRollback = progress.workbench.rollbackPins[place.place];
             }
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
-              const intent = apply(place, desired, !rollback && attempt === 0);
+              const intent = apply(place, desired);
               item.inspected = observe(place, desired);
               intent.result = item.inspected; persist();
             }
@@ -2413,12 +2325,6 @@ async function installMultiPlace(input, overrides = {}) {
         if (errors.length) throw new Error(errors.join('; '));
         const failed = result.places.find(place => !place.verified && place.expected !== null);
         if (failed) throw new Error('final all-place verification differs: ' + failed.error);
-        // A Workbench pointer must select exactly one active Codex cache, as in checkReady (unless П4 = «да»).
-        if (wb && !rollback && !codexOutsideWorkbench && expected.tree.has('scripts/workbench-install.mjs')) {
-          const active = result.places.find(place => place.place === activeCodex);
-          if (active.folders.length !== 1)
-            throw new Error(`${versionContext(active, expected, active.actual)}: expected one active Codex copy`);
-        }
         // T7 (Stand Row 9 & Probe 23): on rollback, every retained profile (in prior ready.json but absent
         // from this install's active set) MUST exist, match the prior release, and pass fresh-session check BEFORE unhalt!
         const retainedChecks = [];
@@ -2438,7 +2344,7 @@ async function installMultiPlace(input, overrides = {}) {
                 if (activeOp) markRollbackIncomplete(incReason);
                 throw Object.assign(new Error(incReason), { rollbackIncomplete: Boolean(activeOp) });
               }
-              retainedChecks.push({ place: retPlace, inspected: retObs, desired: priorTarget });
+              retainedChecks.push({ place: retPlace, inspected: retObs });
             }
           }
         }
@@ -2480,15 +2386,15 @@ async function installMultiPlace(input, overrides = {}) {
                 if (typeof options.onBeforeFresh === 'function') {
                   options.onBeforeFresh({ place, activeOp });
                 }
-                fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired, { skipFresh });
+                fresh(place, place, options.env, cwd, options.home, { skipFresh });
               }
             }
-            for (const { place: retPlace, inspected: retInspected, desired: retDesired } of retainedChecks) {
+            for (const { place: retPlace, inspected: retInspected } of retainedChecks) {
               if (typeof options.onBeforeFresh === 'function') {
                 options.onBeforeFresh({ place: retInspected, activeOp, retained: true });
               }
               try {
-                fresh(retPlace, retInspected, options.env, cwd, options.home, retDesired, { skipFresh });
+                fresh(retPlace, retInspected, options.env, cwd, options.home, { skipFresh });
               } catch (err) {
                 const incReason = `возврат не завершён: свежая сессия сохранённого профиля ${retPlace.place}: ${err.message}`;
                 if (activeOp) markRollbackIncomplete(incReason);
@@ -2588,9 +2494,6 @@ async function installMultiPlace(input, overrides = {}) {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
               if (wb) checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
-              // Neither the saved rollback plan nor a pre-drain snapshot
-              // proves the copies that we are about to replace.
-              for (const place of current) if (place.kind === 'codex') previousState(place);
               admitted = true;
               if (wb && progress.workbench.repairReset) {
                 for (const row of progress.workbench.places) {
@@ -2674,8 +2577,7 @@ async function installMultiPlace(input, overrides = {}) {
             }
           }
           catch (error) {
-            if (!admitted || admissionRefused) {
-              admissionRefused = true;
+            if (!admitted) {
               if (activeOp) {
                 try { closeOperation(wb.root, activeOp.id, { outcome: 'not-installed', exitKind: 'stopped', reason: error.message, removeActiveFile: true }); }
                 catch { /* best effort on pre-admission refusal */ }
@@ -2919,14 +2821,12 @@ async function installMultiPlace(input, overrides = {}) {
         if (activeOp && typeof options.onAfterBanStep === 'function') {
           await options.onAfterBanStep({ step: 'write-progress-outcome' });
         }
-        // MONO-1090: With side-by-side release store (`current.json` + stable `mono-entry`),
-        // install Codex immediately (for BOTH Workbench and non-Workbench direct updates!) with ZERO codex CLI calls,
-        // regardless of running ChatGPT/Codex processes. Keep deferral ONLY for legacy plugin-cache path when store is unavailable.
+        // MONO-1090: Codex reads the release store (`current.json` + stable `mono-entry`), so running
+        // ChatGPT/Codex processes never hold it back.
         const hasPendingSessions = false;
         let codexUpdateMeta = {};
-        let codexBrokenReason = null;
-        if (codexSeparate) {
-          if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && releaseStorePublished?.releaseDir) {
+        if (deferredCodexPlaces.length) {
+          if (!hasPendingSessions && result.outcome === 'installed' && releaseStorePublished?.releaseDir) {
             try {
               const updatedCodexResults = installCodexViaReleaseStore(deferredCodexPlaces, {
                 options, expected, releaseStore: releaseStorePublished,
@@ -2975,133 +2875,16 @@ async function installMultiPlace(input, overrides = {}) {
               };
             }
           } else if (codexOutsideWorkbench && activeOp) {
-            const liveCodexRunning = () => {
-              try {
-                const rows = host.processes();
-                return Array.isArray(rows) && rows.some(r =>
-                  r && !r.state?.startsWith('Z') && isChatGptOrCodexProcess(r.command),
-                );
-              } catch {
-                return true; // fail closed: do not touch legacy plugin cache if process table unreadable
-              }
-            };
-            const deferredLoginChecker = options.checkLogin === false ? null : (options.checkLogin ?? host.checkLogin);
-            if (!codexStorePath && !hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
-              let allCodexUpdated = true;
-              const updatedCodexResults = [];
-              const cwdCodex = mkdtempNoIndex(os.tmpdir(), 'mono-codex-fresh-');
-              try {
-                for (const cp of deferredCodexPlaces) {
-                  const priorTag = (() => { try { return codexRef(cp); } catch { return null; } })();
-                  const priorTarget = priorTag ? (() => { try { return target(priorTag); } catch { return null; } })() : null;
-                  const configPath = path.join(cp.place, 'config.toml');
-                  const priorConfigRaw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
-                  const hadPriorRegistration = Boolean(priorTag || priorConfigRaw !== null);
-                  let obs = inspectPlace(cp, expected, true);
-                  let touched = false;
-                  let failErr = null;
-                  try {
-                    if (typeof deferredLoginChecker === 'function') {
-                      const lRes = deferredLoginChecker({ place: cp, kind: 'codex', env: options.env, home: options.home });
-                      if (lRes && lRes.ok === false) {
-                        throw new Error(lRes.reason || 'нужен вход Codex');
-                      }
-                    }
-                    if (!obs.verified) {
-                      touched = true;
-                      put(cp, expected, options.env, null);
-                      obs = inspectPlace(cp, expected, true);
-                    }
-                    if (!obs.verified) throw new Error(obs.error ?? 'Codex verification failed');
-                    fresh(cp, obs, options.env, cwdCodex, options.home, expected, { skipFresh: shouldSkipFreshCalls(options) });
-                    updatedCodexResults.push(obs);
-                  } catch (err) {
-                    failErr = err;
-                    allCodexUpdated = false;
-                    // Restore prior Codex registration/version whenever we mutated an existing Codex setup,
-                    // even if an earlier `plugin list` check failed transiently, and verify restoration!
-                    if (touched && hadPriorRegistration) {
-                      let restored = false;
-                      if (priorTarget) {
-                        try {
-                          put(cp, priorTarget, options.env, null);
-                          restored = inspectPlace(cp, priorTarget, true).verified;
-                        } catch { restored = false; }
-                      }
-                      if (!restored && priorConfigRaw !== null) {
-                        try {
-                          const tmpCfg = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-                          fs.writeFileSync(tmpCfg, priorConfigRaw, 'utf8');
-                          fs.renameSync(tmpCfg, configPath);
-                          restored = priorTarget
-                            ? inspectPlace(cp, priorTarget, true).verified
-                            : (fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === priorConfigRaw);
-                        } catch { restored = false; }
-                      }
-                      if (!restored) {
-                        codexBrokenReason = `обновление Codex не завершено, прежняя регистрация ${cp.place} не восстановлена: ${failErr?.message ?? 'ошибка'}`;
-                      }
-                    }
-                    break;
-                  }
-                }
-              } finally {
-                fs.rmSync(cwdCodex, { recursive: true, force: true });
-              }
-              if (allCodexUpdated && updatedCodexResults.length === deferredCodexPlaces.length) {
-                result.places = [...result.places, ...updatedCodexResults];
-                result.codexDeferred = false;
-                result.codexStatus = 'updated';
-                progress.places = result.places;
-                progress.workbench.codexDeferred = false;
-                delete progress.workbench.codexDeferredReason;
-                persist();
-                try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
-                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: false, codexStatus: 'updated', places: result.places };
-              } else if (codexBrokenReason) {
-                result.code = 1;
-                result.outcome = 'stopped';
-                result.reason = codexBrokenReason;
-                result.codexDeferred = true;
-                result.codexStatus = 'broken';
-                result.codexRestoreFailed = true;
-                result.codexDeferredReason = codexBrokenReason;
-                progress.workbench.codexDeferred = true;
-                progress.workbench.codexStatus = 'broken';
-                progress.workbench.codexDeferredReason = codexBrokenReason;
-                persist();
-                codexUpdateMeta = {
-                  codexOutsideWorkbench: true,
-                  codexDeferred: true,
-                  codexStatus: 'broken',
-                  codexRestoreFailed: true,
-                  codexDeferredReason: codexBrokenReason,
-                  places: result.places,
-                };
-              } else {
-                const codexLocal = inspectCodexLocalState(activeCodex);
-                result.codexDeferred = true;
-                result.codexStatus = 'deferred';
-                result.codexDeferredReason = 'Codex отложен';
-                if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
-                progress.workbench.codexDeferred = true;
-                progress.workbench.codexDeferredReason = 'Codex отложен';
-                if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
-                persist();
-                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
-              }
-            } else {
-              const codexLocal = inspectCodexLocalState(activeCodex);
-              result.codexDeferred = true;
-              result.codexStatus = 'deferred';
-              result.codexDeferredReason = 'Codex отложен';
-              if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
-              progress.workbench.codexDeferred = true;
-              progress.workbench.codexDeferredReason = 'Codex отложен';
-              if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
-              persist();
-              codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
-            }
+            const codexLocal = inspectCodexLocalState(activeCodex);
+            result.codexDeferred = true;
+            result.codexStatus = 'deferred';
+            result.codexDeferredReason = 'Codex отложен';
+            if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
+            progress.workbench.codexDeferred = true;
+            progress.workbench.codexDeferredReason = 'Codex отложен';
+            if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
+            persist();
+            codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
           }
         }
         if (activeOp) {
@@ -3113,10 +2896,9 @@ async function installMultiPlace(input, overrides = {}) {
               if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
             });
             closeOperation(wb.root, activeOp.id, {
-              outcome: codexBrokenReason ? 'stopped' : result.outcome,
+              outcome: result.outcome,
               exitKind: 'handedOver',
               collected: true,
-              ...(codexBrokenReason ? { reason: codexBrokenReason } : {}),
               removeActiveFile: true,
             });
           } else {
@@ -4167,7 +3949,6 @@ export function parsePackCliArgs(args) {
   const options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
-    if (flag === '--include-codex') { options.codexOutsideWorkbench = false; continue; }
     if (flag === '--no-skip-fresh') { options.skipFresh = false; continue; }
     if (PACK_BOOL_FLAGS.has(flag)) { options[PACK_BOOL_FLAGS.get(flag)] = true; continue; }
     if ((flag !== '--profile' && flag !== '--remove-place' && flag !== '--watcher-config' && !PACK_VALUE_FLAGS.has(flag)) || !args[i + 1] || args[i + 1].startsWith('--')) {
@@ -4197,7 +3978,7 @@ async function runPackInstallCli() {
   let resolvedRoot = null;
   let shouldCleanOneShot = false;
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--include-codex] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       options = parsePackCliArgs(args);
       resolvedRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
@@ -4237,7 +4018,6 @@ async function runPackInstallCli() {
         const queued = await enqueueUpdateEverywhere({
           ...options,
           root: opRoot,
-          codexOutsideWorkbench: options.codexOutsideWorkbench !== false,
         });
         console.log(JSON.stringify(queued));
         process.exitCode = queued.code;

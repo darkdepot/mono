@@ -61,7 +61,6 @@ function deliveryScript(machine, request, { commit, tree, url, record }, copy) {
     '--tag', request.tag, '--commit', commit,
     ...(request.issue ? ['--issue', request.issue] : []),
     ...['antigravity', 'breaking', 'wave'].filter(name => request[name]).map(name => `--${name}`),
-    ...(request.codexOutsideWorkbench === false ? ['--include-codex'] : []),
     ...(machine.args ?? []),
   ];
   return `

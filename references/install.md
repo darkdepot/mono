@@ -173,13 +173,13 @@ status. Codex is updated in the same run through the release store and its
 `mono-entry` entrypoint, also on a first install and without closing ChatGPT
 or Codex: open tasks stay on their release, new ones read the new one. Then the
 old plugin leaves: `codex plugin remove mono@mono-marketplace` and
-`codex plugin marketplace remove mono-marketplace`. If a started task still reads
+`codex plugin marketplace remove mono-marketplace`, and the `plugin-install-*`
+folders Codex left in that plugin's cache are deleted. If a started task still reads
 the plugin folder, `config.toml` lists plugins as `plugins = {…}` (Codex breaks
 such a file) or the removal fails, the plugin stays until the next update, the
 update succeeds and its summary and `codexDeferredReason` name the cause. Codex
 is deferred (`codexDeferred: true` with the reason) only if the release store or
-its entrypoint cannot be installed. Only an explicit `--include-codex` still
-installs the old plugin, and the next ordinary update removes it; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
+its entrypoint cannot be installed; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
 reports it.
 
 With `--antigravity`, live Antigravity work can keep its plugin busy. The

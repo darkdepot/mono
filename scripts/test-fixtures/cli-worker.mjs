@@ -34,9 +34,9 @@ if (workerData?.fixtureSocket) {
       try {
         let reply;
         if (workerData.mode === 'pack') {
-          const [key, script, ppid, cwd, claudeConfigDir, home, codexHome, listFault, ...args] = request.split('\0');
+          const [key, script, ppid, cwd, claudeConfigDir, home, codexHome, ...args] = request.split('\0');
           reply = packReply({
-            tmp: registeredFile(key), cwd, tool: path.basename(script), ppid, claudeConfigDir, home, codexHome, listFault,
+            tmp: registeredFile(key), cwd, tool: path.basename(script), ppid, claudeConfigDir, home, codexHome,
           }, args);
         } else {
           const [key, script, ...args] = request.split('\0');
@@ -71,7 +71,6 @@ import(${JSON.stringify(module.href)}).then(({ packReply }) => {
     claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? '',
     home: process.env.HOME ?? '',
     codexHome: process.env.CODEX_HOME ?? '',
-    listFault: process.env.PACK_CODEX_LIST_FAULT ?? '',
   }, process.argv.slice(2));
   process.stdout.write(out);
   process.stderr.write(err);
@@ -154,7 +153,7 @@ async function startCli(shipFile, mode = 'deploy') {
   // NUL separates arguments without shell parsing or losing empty strings.
   // The socket lives in this process's private (0700) temp directory.
   const payload = mode === 'pack'
-    ? 'my $cwd = (@ARGV && $ARGV[-1] eq "project") ? do { require Cwd; Cwd::getcwd() } : "";\nmy $input = join("\\0", $ENV{PACK_FIXTURE} // "", $0, getppid, $cwd, $ENV{CLAUDE_CONFIG_DIR} // "", $ENV{HOME} // "", $ENV{CODEX_HOME} // "", $ENV{PACK_CODEX_LIST_FAULT} // "", @ARGV);'
+    ? 'my $cwd = (@ARGV && $ARGV[-1] eq "project") ? do { require Cwd; Cwd::getcwd() } : "";\nmy $input = join("\\0", $ENV{PACK_FIXTURE} // "", $0, getppid, $cwd, $ENV{CLAUDE_CONFIG_DIR} // "", $ENV{HOME} // "", $ENV{CODEX_HOME} // "", @ARGV);'
     : 'my $input = join("\\0", $ENV{MONO_DEPLOY_FIXTURE}, $0, @ARGV);';
   const script = `#!/usr/bin/perl
 socket(my $s, ${family}, ${type}, 0) or die $!;

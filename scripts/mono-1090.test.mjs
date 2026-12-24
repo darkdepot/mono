@@ -828,6 +828,11 @@ test('MONO-1221: a marketplace folder left after a half-done removal is retried'
   assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'the leftover marketplace folder is retried');
   assert.equal(fs.existsSync(folder), false);
   assert.deepEqual(remove().calls, []);
+  const copy = path.join(place, 'plugins/cache/mono-marketplace/plugin-install-P5WWR2');
+  const foreign = path.join(place, 'plugins/cache/other-marketplace/plugin-install-X5pc8M');
+  for (const dir of [copy, foreign]) fs.mkdirSync(path.join(dir, 'mono/0.75.0'), { recursive: true });
+  assert.deepEqual(remove(), { reason: null, calls: [] }, 'an interrupted Codex copy needs no codex command');
+  assert.deepEqual([copy, foreign].map(dir => fs.existsSync(dir)), [false, true], 'only the Mono copy is removed');
   for (const other of ['[marketplaces.mono-marketplace-dev]', '[plugins."mono@mono-marketplace-dev"]', '[marketplaces.my-mono-marketplace]', '# [marketplaces.mono-marketplace]', 'model = "x" # mono-marketplace']) {
     fs.writeFileSync(config, `${other}\n`);
     assert.deepEqual(remove(), { reason: null, calls: [] }, other);
