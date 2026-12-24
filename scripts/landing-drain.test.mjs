@@ -10,7 +10,8 @@ import { after, test, atomicFixtureJson as atomicJson } from "./test-fixtures/sh
 import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { digest, processStart, withLock } from "./runtime.mjs";
 import * as state from "./orchestrator/command-state.mjs";
-import { checkSpawnAvailability, resumeWorker } from "./orchestrator/launch.mjs";
+import { checkSpawnAvailability, isLiveRegisteredWorker, resumeWorker } from "./orchestrator/launch.mjs";
+import { stopWorker } from "./orchestrator/stop.mjs";
 import { updateBlockers } from './verify-pack-state.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 
@@ -242,7 +243,7 @@ for (const [name, value, reason] of [
   });
 }
 
-test("landing U7 attempt state: conservative order and stopped landed identity", t => {
+test("landing U7 attempt state: conservative order and stopped landed identity", async t => {
   const f = fixture(t);
   const priorPath = process.env.PATH; process.env.PATH = f.env.PATH; t.after(() => { process.env.PATH = priorPath; });
   assert.equal(typeof state.attemptState, "function", "shared attempt classification is required");
@@ -254,8 +255,13 @@ test("landing U7 attempt state: conservative order and stopped landed identity",
   f.entry.pid = null; assert.equal(classify().state, "active", "unfinished start is active");
   const { pid, thread_id, procStart, ...session } = f.entry, visible = { ...session, visible: true };
   assert.equal(state.attemptState(f.root, visible).state, "active", "MONO-1215: a merged but unstopped visible session is active");
-  visible.stopRequested = { at: "2026-12-25T00:00:00.000Z", reason: "merged", by: "orchestrator" };
-  assert.equal(state.attemptState(f.root, visible).state, "landed", "a stopped visible session is landed");
+  const workersFile = path.join(f.root, "workers.json"); atomicJson(workersFile, { [f.issue]: visible });
+  assert.equal(isLiveRegisteredWorker(visible), true);
+  await stopWorker({ root: f.root, issue: f.issue, reason: "merged", kill: () => assert.fail("no process to signal") });
+  const stopped = JSON.parse(fs.readFileSync(workersFile, "utf8"))[f.issue];
+  assert.equal(isLiveRegisteredWorker(stopped), false);
+  assert.equal(state.attemptState(f.root, stopped).state, "landed", "a stopped visible session is landed");
+  f.registry();
   f.entry.pid = 99999999;
   f.report.attempt = 2; f.publish(); assert.equal(classify().state, "active", "foreign report is active");
   fs.writeFileSync(f.reportFile, "unreadable JSON"); assert.equal(classify().state, "active");

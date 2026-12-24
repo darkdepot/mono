@@ -749,7 +749,8 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         const prepared = dispatch("--visible-session", title);
         assert.equal(prepared.status, 0, prepared.stderr);
         const { spawnAgent, dispatchFile, collector } = JSON.parse(prepared.stdout), entry = registry()[issue];
-        if (collector.pid) process.kill(collector.pid, "SIGTERM");
+        assert.equal(collector.status, "running", collector.reason);
+        process.kill(collector.pid, "SIGTERM");
         assert.equal(entry.visible, true);
         for (const field of ["pid", "thread_id", "procStart"]) assert.equal(field in entry, false, `${field}: no process`);
         assert.equal(entry.transport, expected);

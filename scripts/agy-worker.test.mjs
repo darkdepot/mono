@@ -928,6 +928,7 @@ for (const transport of ["codex-cli", "claude-cli", "agy-cli"]) test(`MONO-1215 
   const resumed = await resumeWorker({ root, issue: "AGY-15", resumeFile, taskChange: changeUrl });
   assert.match(resumed.message, /Keep the header\./);
   assert.equal("pid" in resumed, false);
+  assert.equal(resumed.collector.status, "running", "review rounds need the collector");
   const changes = JSON.parse(fs.readFileSync(path.join(root, "dispatch/AGY-15-a1/task-changes.json"), "utf8"));
   assert.deepEqual(changes.map(({ url, status }) => [url, status]), [[changeUrl, undefined]]);
   const entry = read();
