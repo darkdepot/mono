@@ -982,6 +982,10 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
       await resumeWorker({ root: state, issue: "MONO-996", resumeFile: dispatchFile });
       assert.deepEqual(json(path.join(state, "workers.json"))["MONO-996"].workerWritableRoots, regularExpected);
     }
+    // Both starts above must be recorded before the refusals below are counted.
+    const settled = siblings.length ? 4 : 3;
+    for (let i = 0; i < 1000 && starts().length < settled; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(starts().length, settled);
 
     const guarded = [
       [path.join(root, "evidence/git"), /evidenceRoot must be outside/],

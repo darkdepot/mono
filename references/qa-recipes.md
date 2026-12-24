@@ -246,15 +246,16 @@ asciinema rec --headless --overwrite \
 работает без TTY; asciinema 3.2.1 создала asciicast v3: JSON-заголовок, события
 `o`, завершающее `x` с кодом `0`. В записи были cwd копии, её head и
 `Read budget: 99770 bytes / ~24942.5 tokens; 25 files; ceiling 99882 bytes; PASS`.
-Это исторический замер пробы, не требуемое значение будущей версии.
-Выведенный `exit` после конвейера относится к его последней команде; полную
-проверку пака выполнять отдельно и сохранять её настоящий код выхода:
+Это замер пробы, не требуемое значение.
+`exit` относится к последней команде конвейера.
+Полный набор тестов QA не запускает, а читает запись `verify` своего дерева:
 
 ```bash
-node scripts/verify.mjs
+node scripts/pack-release.mjs check-record --root <корень оркестратора>
 ```
 
-На копии пробы она завершилась зелёной, rc=0, за 2317 с на нагруженном хосте.
+Отказ (записи нет, она чужая, красная, неполная): тесты «не проверено»
+либо сначала `verify` ([причины повтора](install.md#release-verification-and-publication-releaseverification)).
 Не запускать команды публикации, изменения Linear или настоящих данных.
 
 Проверить воспроизведение и получить текст:
@@ -456,7 +457,6 @@ MP4 проверяли через AVFoundation.
 | Установить asciinema 3.2.1 | `brew install asciinema` | 27 с |
 | Живая запись | `asciinema rec --headless -c "<cmd>" file.cast` | длительность команды |
 | Проигрывание | `script -q <file> asciinema play file.cast` | длительность записи |
-| Проверка пака | `node scripts/verify.mjs` | 2317 с (38,6 мин), rc=0, нагруженный хост |
 | Зависимости продукта | `pnpm install --frozen-lockfile` | 22 с, кеш |
 | Веб-сборка с пустым `.env` | `pnpm build` | 153 с |
 | Одноразовый стенд | `stand.mjs --investment-subledger --port=<p>` | 56–64 с до READY, около минуты |

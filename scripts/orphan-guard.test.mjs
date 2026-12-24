@@ -56,8 +56,7 @@ async function realRunner(t, victim) {
   const testFile = path.join(dir, 'blocked.test.mjs');
   const pidFile = path.join(dir, 'pids');
   fs.writeFileSync(testFile, `import { test } from ${JSON.stringify(shard)};
-import fs from 'node:fs';
-test('blocks', async () => {
+import fs from 'node:fs'; test('blocks', async () => {
   fs.writeFileSync(${JSON.stringify(pidFile)}, process.ppid + ' ' + process.pid);
   const wait = new Int32Array(new SharedArrayBuffer(4));
   for (;;) Atomics.wait(wait, 0, 0, 1000);

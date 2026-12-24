@@ -24,6 +24,7 @@ import {
   releaseVerificationRequired,
   verifyPackRelease,
 } from "./pack-release.mjs";
+import { MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS } from "./gate.mjs";
 
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
 
@@ -755,13 +756,16 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
     return { sha: f.git(f.repo, "rev-parse", "HEAD"), tree: f.git(f.repo, "rev-parse", "HEAD^{tree}") };
   };
 
-  const r1 = writeMonoCommit("1.0.0", { extraFiles: { "scripts/verify.mjs": "console.log('full');\n" } });
+  const macFiles = Object.fromEntries([MAC_TESTS, ...RELEASE_MAC_RUNS].flat().filter(arg => arg.endsWith(".test.mjs")).map(file => [file, ""]));
+  macFiles["scripts/host-verification-sandbox.test.mjs"] = 'test("SwiftPM builds", () => {});\n';
+  const macTests = [...MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|"), ...RELEASE_MAC_PATTERNS, "SwiftPM builds"];
+  const r1 = writeMonoCommit("1.0.0", { extraFiles: { "scripts/verify.mjs": "console.log('full');\n", ...macFiles } });
   const stubHost = () => {
     const seen = [];
     const runHost = async (spec, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
       seen.push(spec);
       openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-      return { command: spec.command, args: spec.args, host: true, head, exitCode: 0 };
+      return { command: spec.command, args: spec.args, host: true, head, exitCode: 0, ...(spec.releaseMac ? { tests: macTests } : {}) };
     };
     return { seen, runHost };
   };
@@ -842,6 +846,8 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   assert.equal(h1.seen[0].macOnly, true);
   assert.equal(h1.seen[0].mono, true);
   assert.equal(h1.seen[0].noSlot, true);
+  assert.equal(h1.seen[0].releaseMac, true);
+  assert.deepEqual(res1.record.host.tests, macTests);
   assert.equal(res1.record.ci.repo, "example/mono");
   assert.equal(res1.record.ci.commit, r1.sha);
   assert.equal(res1.record.ci.tree, r1.tree);
@@ -1034,7 +1040,47 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   const res6 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, githubRepo: "example/mono", full: true, runHost: h6.runHost, gh: gh1.gh, env: f.env });
   assert.equal(res6.ok, true);
   assert.equal(h6.seen[0].macOnly, undefined, "--full must run full verification");
+  assert.equal(h6.seen[0].unsandboxed, true, "the full suite cannot pass inside the sandbox");
+  assert.equal(h6.seen[0].releaseMac, true, "--full proves the macOS tests too");
   assert.equal(res6.record.ci, undefined);
+  assert.deepEqual([res6.record.host.args, res6.record.host.tests], [stdCmd.args, macTests]);
+
+  // 6b. QA reads the record of its own tree; another tree's record, a missing or a red one is refused.
+  const checkRecord = commit => spawnSync(process.execPath, [new URL("./pack-release.mjs", import.meta.url).pathname,
+    "check-record", "--root", f.root, "--repo", f.repo, "--commit", commit], { env: f.env, encoding: "utf8" });
+  const own = checkRecord(r1.sha);
+  assert.equal(own.status, 0, own.stderr);
+  assert.equal(JSON.parse(own.stdout).tree, r1.tree);
+  // A green record that does not prove every required macOS test, or the full suite, is no answer for QA.
+  const file1 = releaseVerificationFile(f.root, r1.tree), { history: _, ...fullRecord } = res6.record;
+  const { history: __, ...ciRecord } = res1.record;
+  for (const [record, expected] of [
+    [ciRecord, null],
+    [{ ...ciRecord, host: undefined }, /нет Mac-теста/],
+    [{ ...fullRecord, host: undefined }, /нет Mac-теста/],
+    ...[undefined, [], ["macOS test"], macTests.filter(name => name !== "SwiftPM builds"), "SwiftPM builds"]
+      .map(tests => [{ ...ciRecord, host: { ...ciRecord.host, tests } }, /нет Mac-теста/]),
+    [{ ...ciRecord, ci: undefined }, /нет ни CI, ни полного прогона/],
+  ]) {
+    atomicJson(file1, { ...JSON.parse(JSON.stringify(record)), history: [] });
+    const read = checkRecord(r1.sha);
+    assert.equal(read.status, expected ? 1 : 0, read.stderr + read.stdout);
+    if (expected) assert.match(read.stderr, expected);
+  }
+  const r6 = writeMonoCommit("1.0.45"), file6 = releaseVerificationFile(f.root, r6.tree);
+  assert.match(checkRecord(r6.sha).stderr, /нет записи проверки выпуска для дерева/);
+  fs.copyFileSync(releaseVerificationFile(f.root, r1.tree), file6);
+  assert.match(checkRecord(r6.sha).stderr, /дерево записи .* не совпадает/);
+  fs.rmSync(file6);
+  const h6b = stubHost();
+  const red6 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r6.sha, githubRepo: "example/mono", runHost: h6b.runHost, env: f.env,
+    gh: makeCiGh({ checkRuns: new Map([[r6.sha, [{ id: 601, name: "validate", status: "completed", conclusion: "failure", head_sha: r6.sha,
+      completed_at: "2026-12-22T05:05:00Z", app: { slug: "github-actions" }, details_url: "https://github.com/example/mono/actions/runs/9006/job/601" }]]]) }).gh });
+  assert.equal(red6.ok, false);
+  assert.equal(h6b.seen.length, 0);
+  const redRead = checkRecord(r6.sha);
+  assert.equal(redRead.status, 1);
+  assert.match(redRead.stderr, /проверка выпуска красная \(CI validate: failure\)/);
 
   // 7. Consumer validation rejects abbreviated (docs-only), cancelled, or red-host provenance records,
   //    and clearly marks separate ownerOverride records on publish.

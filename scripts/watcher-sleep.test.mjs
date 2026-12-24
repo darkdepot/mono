@@ -14,6 +14,7 @@ import {
   sleepDuration,
   awakeWindow,
   sleepEpisodes,
+  readPmsetLog,
   detectSleep,
   detectClockJump,
   powerEvents,
@@ -278,7 +279,8 @@ test("MONO-849: sleep mid-wait does not advance wait deadline, emits one EVENT:w
 });
 
 test("MONO-849: live macOS pmset -g log and pmset -g batt smoke check", { skip: process.platform !== "darwin" }, () => {
-  const events = powerEvents();
+  // Without the watcher's 10 s limit: on a busy Mac the log alone can take longer.
+  const events = powerEvents({ readLog: () => readPmsetLog() });
   assert.ok(Array.isArray(events), "darwin powerEvents() must parse pmset -g log");
   const now = Date.now();
   const weekAgo = now - 7 * 24 * 3600 * 1000;
