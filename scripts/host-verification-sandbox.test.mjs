@@ -936,6 +936,39 @@ test("release recognizes /var vs /private/var and /System/Volumes/Data image spe
   }
 });
 
+// Real images: hdiutil keeps the path an image was attached with, even after its folder is renamed or deleted.
+test("release ignores an attached image from a deleted folder and still finds its own image after its folder is renamed", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, t => {
+  const { checkout } = layout(t);
+  // A unique name: other checkouts on this Mac compare their images by file name first.
+  const parent = fs.realpathSync(path.dirname(checkout)), volume = "stale-" + process.pid;
+  const name = volume + ".sparseimage";
+  const hdiutil = (...args) => childProcess.execFileSync("/usr/bin/hdiutil", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const attach = folder => {
+    fs.mkdirSync(folder);
+    hdiutil("create", "-type", "SPARSE", "-layout", "NONE", "-size", "10m", path.join(folder, name));
+    const device = hdiutil("attach", "-nomount", path.join(folder, name)).trim().split(/\s+/)[0];
+    t.after(() => { if (listed(device)) hdiutil("detach", "-force", device); });
+    return device;
+  };
+  const listed = device => new RegExp(`^${device}\\s`, "m").test(hdiutil("info"));
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+
+  const foreign = attach(path.join(parent, "deleted"));
+  fs.rmSync(path.join(parent, "deleted"), { recursive: true });
+  const own = attach(path.join(parent, "before"));
+  fs.renameSync(path.join(parent, "before"), path.join(parent, "after"));
+  const base = path.join(parent, "after", volume);
+  const mount = fs.mkdtempSync(path.join(parent, ".mv"));
+  fs.writeFileSync(base + ".mount", mount, { mode: 0o600 });
+
+  releaseVerificationVolume(base);
+  assert.equal(listed(own), false, "the own image is detached under its old folder name");
+  assert.equal(listed(foreign), true, "the image of another checkout stays attached");
+  for (const file of [mount, base + ".sparseimage", base + ".mount"]) assert.equal(fs.existsSync(file), false, file);
+});
+
 test("release keeps the image and its record when hdiutil lists an unresolvable spelling or invalid device", {
   skip: process.platform !== "darwin" && "macOS only",
 }, t => {
