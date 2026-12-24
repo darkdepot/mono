@@ -199,7 +199,7 @@ test('MONO-1088: launchd plist, env hygiene, no stale queued overwrite after kic
   assert.throws(() => buildUpdatePlist({ label: 'x', nodeBin: 'rel/node', updateScript: PACK_UPDATE_SCRIPT, root: f.root, requestId: 'upd-1', workingDir: f.tmp, logFile: path.join(f.tmp, 'a.log') }), /абсолютным/);
 });
 
-test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly (1.1.0 -> 1.2.0) and never disables temporaryAgent', async t => {
+test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly (1.1.0 -> 1.2.0)', async t => {
   const f = makeWorkspace(t, 'mono-1088-recover-');
   const chatGptProcs = () => [{ pid: 44444, ppid: 1, group: 44444, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' }];
   const commonOverrides = {
@@ -207,13 +207,12 @@ test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly 
     installInputExtra: { jqBin: f.jqBin },
     installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
   };
-  // 1. Verify runBackgroundUpdate never forces temporaryAgent: false.
+  // 1. Verify runBackgroundUpdate sets skipCollection: true so open sessions never block next update.
   let seenInput = null;
   const rProbe = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, home: f.home, env: f.env }, { launchMode: 'none' });
   await runBackgroundUpdate({ root: f.root, requestId: rProbe.requestId, home: f.home, env: f.env }, {
     installPack: async input => { seenInput = input; return { code: 0, outcome: 'stopped', reason: 'probe' }; },
   });
-  assert.notEqual(seenInput.temporaryAgent, false, 'must never disable pack-install temporaryAgent recovery');
   assert.equal(seenInput.skipCollection, true);
 
   // 2. Install v1.1.0 cleanly first.

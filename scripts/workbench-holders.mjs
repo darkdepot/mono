@@ -1,5 +1,5 @@
-// T6 (MONO-993): Final verification under locks, atomic decision, ordered ban release
-// and post-outcome crash/mismatch recovery (temporary until workbench-operation removal).
+// Final integrity verification, atomic operation decision, and post-decision
+// crash finalization for pack-install.mjs (MONO-1090: no global product bans/locks).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,14 +7,7 @@ import path from 'node:path';
 import {
   atomicJson,
   canonical,
-  createLockFileAtomically,
-  currentBootUuid,
-  lockTreeDead,
-  processGroupOf,
-  processStart,
   readJson,
-  reclaimLock,
-  syncDir,
 } from './runtime.mjs';
 import {
   computePlaceSnapshotSha256,
@@ -96,7 +89,6 @@ export function assertSameGeneration({
 export function verifyBeforeDecision({
   root,
   opId,
-  home = os.homedir(),
   expectedPubNumber = null,
   expectedAttempt = 0,
   expectedPlacesSha256 = null,
@@ -104,13 +96,8 @@ export function verifyBeforeDecision({
   hasPublication = true,
   progressFile = null,
   expectedProgressPhase = null,
-  controlFile = path.join(root, 'control.json'),
-  expectedControl = null,
-  expectedLocks = [], // [{ file, kind, product, lockId }]
-  releasedBans = null, // { monoControl?: boolean, locks?: Record<file, boolean> } — skip already-released bans on post-decision resume
   installLock = null,
   expectedInstallLockId = null,
-  checkHolders = null, // () => Array<holder>
   verifyPlace = null,
 }) {
   const gen = assertSameGeneration({ root, opId, expectedPubNumber, expectedAttempt, installLock, expectedInstallLockId });
@@ -223,58 +210,6 @@ export function verifyBeforeDecision({
     progressSha256 = sha(progRaw);
   }
 
-  // 1e. Verify Mono halt ONLY when the caller explicitly set an installer halt on control.json.
-  // MONO-1090: installers do not set halt on control.json; owner halt is left untouched.
-  if (controlFile && expectedControl && !releasedBans?.monoControl) {
-    const ctrlRaw = readRegularFile(controlFile);
-    if (ctrlRaw === null) {
-      return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'отсутствует control.json Mono' };
-    }
-    let ctrl;
-    try { ctrl = JSON.parse(ctrlRaw); }
-    catch {
-      return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'не читается control.json Mono' };
-    }
-    if (expectedControl.halt === true && ctrl.halt !== true) {
-      return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'снят halt в control.json Mono до исхода' };
-    }
-    if (canonical(ctrl) !== canonical(expectedControl)) {
-      return { ok: false, mismatch: true, mismatchTarget: 'control', reason: 'control.json Mono изменился до исхода' };
-    }
-  }
-
-  // 1f. Verify every standing product lock by exact lockId (lost/foreign lock -> recheck holders & re-lock).
-  const lostLocks = [];
-  for (const item of expectedLocks) {
-    if (releasedBans?.locks?.[item.file]) continue;
-    let held = null;
-    try { held = stat(item.file) ? readJson(item.file) : null; } catch { held = null; }
-    if (!held || held.lockId !== item.lockId || held.operationId !== opId) {
-      lostLocks.push({ ...item, actual: held });
-    }
-  }
-  if (lostLocks.length > 0) {
-    return {
-      ok: false,
-      lostLocks,
-      reason: `пропал или сменился замок запуска: ${lostLocks.map(l => path.basename(path.dirname(l.file)) + '/' + path.basename(l.file)).join(', ')}`,
-    };
-  }
-
-  // 1g. Holders LAST (right before recording outcome).
-  if (typeof checkHolders === 'function') {
-    const rawHolders = checkHolders() ?? [];
-    const activeHolders = rawHolders.filter(h => h && h.state !== 'dead').map(sanitizeHolder);
-    if (activeHolders.length > 0) {
-      return {
-        ok: false,
-        holderBlocked: true,
-        holders: activeHolders,
-        reason: 'обнаружен держатель на последней сверке',
-      };
-    }
-  }
-
   return {
     ok: true,
     op,
@@ -351,246 +286,8 @@ export function recordOperationDecision({
   return updated;
 }
 
-// Step 3: Ordered ban release with generation verification before EVERY step:
-// 1) Mono halt FIRST (under standing product locks; never clobbers owner-edited control.json)
-// 2) Per product: launch.lock FIRST, then dispatch.lock (ignores foreign locks already taken after release)
-async function releaseBansInOrder({
-  root,
-  opId,
-  expectedPubNumber = null,
-  expectedAttempt = 0,
-  installLock = null,
-  expectedInstallLockId = null,
-  controlFile = path.join(root, 'control.json'),
-  savedControl = null,
-  expectedPausedControl = null,
-  locksToRelease = [], // [{ file, kind, product, lockId }]
-  onBeforeStep = null,
-  onAfterStep = null,
-}) {
-  const checkGen = () => assertSameGeneration({
-    root, opId, expectedPubNumber, expectedAttempt, installLock, expectedInstallLockId,
-  });
-
-  const released = { monoControl: false, locks: {} };
-  const curOp = (() => { try { return readOperation(root); } catch { return null; } })();
-  if (curOp?.releasedBans) {
-    released.monoControl = Boolean(curOp.releasedBans.monoControl);
-    released.locks = { ...(curOp.releasedBans.locks ?? {}) };
-  }
-
-  // 1. Release Mono halt FIRST (while product locks are still held!).
-  if (controlFile && savedControl !== null && !released.monoControl) {
-    const gen = checkGen();
-    if (!gen.ok) return { ok: false, generationChanged: true, reason: gen.reason, released };
-    if (typeof onBeforeStep === 'function') await onBeforeStep({ step: 'release-mono-halt', file: controlFile });
-    const curRaw = readRegularFile(controlFile);
-    if (curRaw === null) {
-      return { ok: false, controlModified: true, reason: 'control.json отсутствует перед снятием паузы', released };
-    }
-    let cur;
-    try { cur = JSON.parse(curRaw); }
-    catch {
-      return { ok: false, controlModified: true, reason: 'control.json не читается перед снятием паузы', released };
-    }
-    const alreadySaved = canonical(cur) === canonical(savedControl);
-    const matchesPaused = expectedPausedControl
-      ? canonical(cur) === canonical(expectedPausedControl)
-      : (cur.operationId === opId || (savedControl.halt === true && cur.halt === true && !cur.operationId));
-
-    if (!alreadySaved && !matchesPaused) {
-      // Never clobber owner-modified control.json!
-      return {
-        ok: false,
-        controlModified: true,
-        reason: 'control.json изменён вне установщика, не затираем',
-        released,
-      };
-    }
-    if (!alreadySaved && cur.operationId === opId) {
-      atomicJson(controlFile, savedControl);
-      const readBack = readJson(controlFile);
-      if (canonical(readBack) !== canonical(savedControl)) {
-        return { ok: false, reason: 'не подтверждено обратное чтение снятия паузы control.json', released };
-      }
-    }
-    released.monoControl = true;
-    updateOperation(root, opId, op => {
-      op.releasedBans = op.releasedBans ?? { monoControl: false, locks: {} };
-      op.releasedBans.monoControl = true;
-    });
-    if (typeof onAfterStep === 'function') await onAfterStep({ step: 'release-mono-halt', file: controlFile });
-  }
-
-  // 2. Release product locks ONE BY ONE: for each product, launch.lock FIRST, then dispatch.lock.
-  const byProduct = new Map();
-  for (const item of locksToRelease) {
-    const prod = item.product ?? path.basename(path.dirname(item.file));
-    const list = byProduct.get(prod) ?? [];
-    list.push(item);
-    byProduct.set(prod, list);
-  }
-  const orderedLocks = [];
-  for (const prod of [...byProduct.keys()].sort()) {
-    const items = byProduct.get(prod);
-    const launch = items.filter(i => (i.kind ?? path.basename(i.file)) === 'launch.lock');
-    const dispatch = items.filter(i => (i.kind ?? path.basename(i.file)) === 'dispatch.lock');
-    const other = items.filter(i => !['launch.lock', 'dispatch.lock'].includes(i.kind ?? path.basename(i.file)));
-    orderedLocks.push(...launch, ...dispatch, ...other);
-  }
-
-  for (const item of orderedLocks) {
-    if (released.locks[item.file]) continue;
-    const gen = checkGen();
-    if (!gen.ok) return { ok: false, generationChanged: true, reason: gen.reason, released };
-    const stepName = `release-lock:${item.product ?? path.basename(path.dirname(item.file))}/${item.kind ?? path.basename(item.file)}`;
-    if (typeof onBeforeStep === 'function') await onBeforeStep({ step: stepName, file: item.file, item });
-
-    if (stat(item.file)) {
-      let held = null;
-      try { held = readJson(item.file); } catch { held = null; }
-      if (held && held.lockId === item.lockId && held.operationId === opId) {
-        fs.unlinkSync(item.file);
-        syncDir(path.dirname(item.file));
-        // Read-back checks ONLY that our own lockId is no longer there (a foreign product may immediately acquire it!).
-        if (stat(item.file)) {
-          let afterHeld = null;
-          try { afterHeld = readJson(item.file); } catch { afterHeld = null; }
-          if (afterHeld?.lockId === item.lockId) {
-            return { ok: false, reason: `не подтверждено снятие замка ${item.file}`, released };
-          }
-        }
-      }
-      // If held.lockId !== item.lockId: another product legitimately acquired the lock after release -> do NOT touch or wait!
-    }
-    released.locks[item.file] = true;
-    updateOperation(root, opId, op => {
-      op.releasedBans = op.releasedBans ?? { monoControl: false, locks: {} };
-      op.releasedBans.locks = op.releasedBans.locks ?? {};
-      op.releasedBans.locks[item.file] = true;
-    });
-    if (typeof onAfterStep === 'function') await onAfterStep({ step: stepName, file: item.file, item });
-  }
-
-  return { ok: true, released };
-}
-
-// Post-outcome mismatch recovery: if ANY ban was already released before a mismatch was detected,
-// keep all standing bans untouched and RESTORE every released ban FIRST!
-// If a live holder occupies a released lock -> fail with «паузу вернуть не удалось».
-function restoreReleasedBansOnMismatch({
-  root,
-  opId,
-  controlFile = path.join(root, 'control.json'),
-  savedControl = null,
-  locks = [], // [{ file, kind, product, lockId }]
-  releasedBans = { monoControl: false, locks: {} },
-  bootUuid = currentBootUuid(),
-  isLockTreeDead = lockTreeDead,
-  reclaimOptions = {},
-}) {
-  // Immediately mark bansRestored + launchesClosed in operation.json so M1 blocks new direct launches.
-  updateOperation(root, opId, op => {
-    op.bansRestored = true;
-    op.launchesClosed = true;
-  });
-
-  const restoredLocks = [];
-  const updatedLockSpecs = locks.map(l => ({ ...l }));
-
-  // Re-acquire released locks in canonical order (dispatch.lock before launch.lock per product).
-  const byProduct = new Map();
-  for (const item of updatedLockSpecs) {
-    const prod = item.product ?? path.basename(path.dirname(item.file));
-    const list = byProduct.get(prod) ?? [];
-    list.push(item);
-    byProduct.set(prod, list);
-  }
-  const toRestore = [];
-  for (const prod of [...byProduct.keys()].sort()) {
-    const items = byProduct.get(prod);
-    const dispatch = items.filter(i => (i.kind ?? path.basename(i.file)) === 'dispatch.lock');
-    const launch = items.filter(i => (i.kind ?? path.basename(i.file)) === 'launch.lock');
-    const other = items.filter(i => !['dispatch.lock', 'launch.lock'].includes(i.kind ?? path.basename(i.file)));
-    toRestore.push(...dispatch, ...launch, ...other);
-  }
-
-  for (const item of toRestore) {
-    if (!releasedBans?.locks?.[item.file]) continue;
-    const newHolder = {
-      pid: process.pid,
-      procStart: processStart(process.pid),
-      processGroup: processGroupOf(process.pid),
-      lockId: crypto.randomUUID(),
-      operationId: opId,
-      bootUuid,
-      createdAt: new Date().toISOString(),
-    };
-    try {
-      if (stat(item.file)) {
-        const taken = reclaimLock(item.file, {
-          ...reclaimOptions,
-          callerOperationId: opId,
-          isLockTreeDead,
-          replaceWith: newHolder,
-        });
-        if (taken?.fd !== undefined) { try { fs.closeSync(taken.fd); } catch {} }
-        if (!taken?.replaced) {
-          const created = createLockFileAtomically(item.file, newHolder);
-          try { fs.closeSync(created.fd); } catch {}
-        }
-      } else {
-        const created = createLockFileAtomically(item.file, newHolder);
-        try { fs.closeSync(created.fd); } catch {}
-      }
-      item.lockId = newHolder.lockId;
-      restoredLocks.push(item.file);
-    } catch (error) {
-      return {
-        ok: false,
-        reason: `паузу вернуть не удалось: не удалось вернуть замок ${item.file}: ${error.message}`,
-        restoredLocks,
-      };
-    }
-  }
-
-  // Restore Mono halt if it had been released.
-  if (releasedBans?.monoControl && controlFile) {
-    const curRaw = readRegularFile(controlFile);
-    if (curRaw === null) {
-      return { ok: false, reason: 'паузу вернуть не удалось: отсутствует control.json Mono', restoredLocks };
-    }
-    let cur;
-    try { cur = JSON.parse(curRaw); }
-    catch {
-      return { ok: false, reason: 'паузу вернуть не удалось: не читается control.json Mono', restoredLocks };
-    }
-    if (savedControl && canonical(cur) !== canonical(savedControl) && cur.halt !== true) {
-      return { ok: false, reason: 'паузу вернуть не удалось: control.json Mono изменён владельцем', restoredLocks };
-    }
-    if (cur.halt !== true) {
-      const paused = { ...cur, halt: true, operationId: opId };
-      atomicJson(controlFile, paused);
-      if (readJson(controlFile)?.halt !== true) {
-        return { ok: false, reason: 'паузу вернуть не удалось: не подтверждён halt в control.json', restoredLocks };
-      }
-    }
-  }
-
-  updateOperation(root, opId, op => {
-    op.bansRestored = true;
-    op.launchesClosed = true;
-    if (op.decision?.bans) {
-      op.decision.bans.locks = updatedLockSpecs;
-    }
-    op.releasedBans = { monoControl: false, locks: {} };
-  });
-
-  return { ok: true, restoredLocks, locks: updatedLockSpecs };
-}
-
-// Crash recovery after decision (used by temporary agent Mode 3 `finish-finalization`
-// and resumed installer when op.outcome is 'installed'|'rolled-back' and !op.readyAt).
+// Crash recovery after decision when a resumed installer sees
+// op.outcome in ('installed', 'rolled-back') and !op.readyAt.
 export async function finishPostDecisionFinalization({
   root,
   opId,
@@ -598,14 +295,11 @@ export async function finishPostDecisionFinalization({
   installLock = null,
   expectedInstallLockId = null,
   progressFile = null,
-  checkHolders = null,
   verifyPlace = null,
-  isLockTreeDead = lockTreeDead,
   readClock = null,
   sessionIds = [],
   onBeforeStep = null,
   onAfterStep = null,
-  reclaimOptions = {},
 }) {
   const op = (() => { try { return readOperation(root); } catch { return null; } })();
   if (!op || op.id !== opId) {
@@ -620,75 +314,19 @@ export async function finishPostDecisionFinalization({
   });
   if (!gen.ok) return { ok: false, generationChanged: true, reason: gen.reason };
 
-  const bootUuid = (() => {
-    const clk = readMonotonicClock({ readClock });
-    return clk.ok ? clk.reading.bootUuid : currentBootUuid();
-  })();
-
-  const releasedBans = op.releasedBans ?? { monoControl: false, locks: {} };
-  const decisionLocks = Array.isArray(decision?.bans?.locks) ? decision.bans.locks.map(l => ({ ...l })) : [];
-
-  // Take over any remaining standing (unreleased) dead own product locks atomically IN PLACE
-  // under .reclaim so there is zero lockless gap! Never touch already-released locks!
-  for (const item of decisionLocks) {
-    if (releasedBans.locks?.[item.file]) continue;
-    if (!stat(item.file)) continue;
-    let held = null;
-    try { held = readJson(item.file); } catch { held = null; }
-    if (!held || held.operationId !== opId) continue;
-    if (held.pid === process.pid && held.lockId === item.lockId) continue;
-    const newHolder = {
-      pid: process.pid,
-      procStart: processStart(process.pid),
-      processGroup: processGroupOf(process.pid),
-      lockId: crypto.randomUUID(),
-      operationId: opId,
-      bootUuid,
-      createdAt: new Date().toISOString(),
-    };
-    const taken = reclaimLock(item.file, {
-      ...reclaimOptions,
-      callerOperationId: opId,
-      operation: op,
-      isLockTreeDead,
-      replaceWith: newHolder,
-    });
-    if (taken?.fd !== undefined) { try { fs.closeSync(taken.fd); } catch {} }
-    if (taken?.replaced) {
-      item.lockId = newHolder.lockId;
-    }
-  }
-  if (decision?.bans) {
-    updateOperation(root, opId, draft => {
-      if (draft.decision?.bans) draft.decision.bans.locks = decisionLocks;
-    });
-  }
-
-  const savedControl = op.previousControl?.[root] ?? null;
-  const controlFile = path.join(root, 'control.json');
-  const installerSetHalt = decision?.bans?.monoControl?.setByInstaller === true;
-  const anyBanReleased = (installerSetHalt && Boolean(releasedBans.monoControl)) || Object.values(releasedBans.locks ?? {}).some(Boolean);
-
-  // Re-verify files & records (and any legacy standing bans) against recorded decision!
-  // Note: MONO-1090 installers set no halt or product locks; only legacy pre-MONO-1090 operations carry them.
+  // Re-verify files & records against recorded decision.
   const expectedProgressFile = progressFile ?? (op.tag ? path.join(root, 'landing/install', `${op.tag}.progress.json`) : null);
   const verifyRes = verifyBeforeDecision({
     root,
     opId,
-    home,
     expectedPubNumber,
     expectedAttempt,
     expectedPlacesSha256: decision?.verifiedPlacesSha256 ?? null,
     expectedReadySha256: decision?.verifiedReadySha256 ?? null,
     hasPublication: Boolean(decision?.publicationSha256 || stat(publicationPath(root))),
     progressFile: expectedProgressFile,
-    controlFile: installerSetHalt && savedControl ? controlFile : null,
-    expectedControl: installerSetHalt && savedControl ? { ...savedControl, halt: true, operationId: opId } : null,
-    expectedLocks: decisionLocks,
-    releasedBans,
     installLock,
     expectedInstallLockId,
-    checkHolders: null,
     verifyPlace,
   });
 
@@ -697,61 +335,12 @@ export async function finishPostDecisionFinalization({
   }
 
   if (!verifyRes.ok) {
-    // Mismatch or lost standing ban after decision!
-    if (anyBanReleased) {
-      // MUST keep standing bans and restore released bans FIRST before rollback / rollback-incomplete!
-      const restored = restoreReleasedBansOnMismatch({
-        root,
-        opId,
-        controlFile,
-        savedControl,
-        locks: decisionLocks,
-        releasedBans,
-        bootUuid,
-        isLockTreeDead,
-        reclaimOptions,
-      });
-      if (!restored.ok) {
-        return { ok: false, mismatch: true, pauseRestoreFailed: true, reason: restored.reason };
-      }
-      // After bans are restored, check any newly appeared workers/processes as holders!
-      const postRestoreHolders = typeof checkHolders === 'function'
-        ? (checkHolders() ?? []).filter(h => h && h.state !== 'dead').map(sanitizeHolder)
-        : [];
-      return {
-        ok: false,
-        mismatch: true,
-        bansRestored: true,
-        holders: postRestoreHolders,
-        reason: verifyRes.reason,
-      };
-    }
     return {
       ok: false,
       mismatch: true,
       allBansStanding: true,
       reason: verifyRes.reason,
     };
-  }
-
-  // Release ONLY legacy standing bans if present (MONO-1090 operations have neither halt nor product locks).
-  if (installerSetHalt || decisionLocks.length > 0) {
-    const relRes = await releaseBansInOrder({
-      root,
-      opId,
-      expectedPubNumber,
-      expectedAttempt,
-      installLock,
-      expectedInstallLockId,
-      controlFile: installerSetHalt ? controlFile : null,
-      savedControl: installerSetHalt ? savedControl : null,
-      locksToRelease: decisionLocks,
-      onBeforeStep,
-      onAfterStep,
-    });
-    if (!relRes.ok) {
-      return { ...relRes, ok: false };
-    }
   }
 
   // Clear pauseActive on progress journal before markPublicationReady (still keeping outcome empty until after readyAt!).

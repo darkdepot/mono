@@ -1,11 +1,10 @@
 // Operation record, U6 pub-0 atomic RENAME_SWAP / verified-copy fallback,
-// rollback as publication N+1, and read-only dead-operation checks.
+// and rollback as publication N+1.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { evaluateClock, LIMIT_SECONDS, parseClock, sha } from './workbench-transition-proof.mjs';
 import {
   atomicJson,
   canonical,
@@ -23,7 +22,25 @@ import {
 } from './workbench-publication.mjs';
 
 export const OPERATION_SCHEMA = 1;
+const UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+const sha = text => crypto.createHash('sha256').update(text).digest('hex');
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+
+function parseClock(stdout) {
+  if (typeof stdout !== 'string') throw new Error('неверный вывод часов');
+  const raw = stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
+  const lines = raw.split('\n');
+  if (lines.length !== 3) throw new Error('неверное число строк вывода часов');
+  const first = /^(\d+) (\d+)$/.exec(lines[0]);
+  if (!first) throw new Error('неверная первая строка вывода часов');
+  const second = /^(\d+)$/.exec(lines[1]);
+  if (!second) throw new Error('неверная частота часов');
+  const freq = BigInt(second[1]);
+  if (freq <= 0n) throw new Error('нулевая частота часов');
+  const bootUuid = lines[2];
+  if (!UUID_RE.test(bootUuid)) throw new Error('неверный UUID загрузки часов');
+  return { ticks: BigInt(first[2]).toString(), freq: freq.toString(), bootUuid };
+}
 
 export function pidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -76,55 +93,6 @@ export function readMonotonicClock({ readClock = null, retries = 0 } = {}) {
     if (last.ok) return last;
   }
   return last;
-}
-
-// Compute active elapsed ticks strictly on U2 clock.
-// Sleep never consumes active time (monotonicclock_usecs pauses in sleep).
-// Unload intervals pause active time ONLY when recorded by a live collector BEFORE
-// the deadline (recordedByCollector === true && leftBeforeDeadline === true);
-// without that collector record, unload consumes active time.
-export function evaluateActiveWindow({
-  baseClock,
-  lastClock = null,
-  currentClock,
-  unloadIntervals = [],
-  limitSeconds = LIMIT_SECONDS,
-}) {
-  const raw = evaluateClock(baseClock, lastClock ?? baseClock, currentClock, limitSeconds);
-  if (raw.status !== 'ok') {
-    return { ...raw, activeTicks: null, activeSec: null, expired: false };
-  }
-  const baseFreq = BigInt(baseClock.freq);
-  const baseTicks = BigInt(baseClock.ticks);
-  const curTicks = BigInt(currentClock.ticks);
-  let pausedTicks = 0n;
-  for (const interval of unloadIntervals) {
-    if (!interval || interval.recordedByCollector !== true || interval.leftBeforeDeadline !== true) continue;
-    if (!interval.leftClock || interval.leftClock.bootUuid !== baseClock.bootUuid) continue;
-    if (BigInt(interval.leftClock.freq) !== baseFreq) continue;
-    const leftTicks = BigInt(interval.leftClock.ticks);
-    if (leftTicks < baseTicks || leftTicks > curTicks) continue;
-    let endTicks = curTicks;
-    if (interval.returnedClock) {
-      if (interval.returnedClock.bootUuid !== baseClock.bootUuid || BigInt(interval.returnedClock.freq) !== baseFreq) continue;
-      const retTicks = BigInt(interval.returnedClock.ticks);
-      if (retTicks < leftTicks) continue;
-      endTicks = retTicks < curTicks ? retTicks : curTicks;
-    }
-    pausedTicks += (endTicks - leftTicks);
-  }
-  const totalDelta = BigInt(raw.deltaTicks);
-  const activeTicks = totalDelta > pausedTicks ? totalDelta - pausedTicks : 0n;
-  const limitTicks = BigInt(limitSeconds) * baseFreq;
-  return {
-    status: 'ok',
-    deltaTicks: totalDelta.toString(),
-    pausedTicks: pausedTicks.toString(),
-    activeTicks: activeTicks.toString(),
-    limitTicks: limitTicks.toString(),
-    activeSec: Number(activeTicks) / Number(baseFreq),
-    expired: activeTicks >= limitTicks,
-  };
 }
 
 // --- Single Machine Operation Record (linkSync atomic create, single writer) ---
@@ -707,70 +675,6 @@ export function recordRollbackIntent(root, opId, {
   }, options);
 }
 
-// Crash recovery decision table («Фаза отката в файле» + «Не сошлось после исхода»).
-export function resolveCrashRecoveryAction({
-  operation,
-  progress = null,
-  placesMatchPreOp = false,
-  pointerMatchesPreOp = false,
-  placesMatchTarget = false,
-  pointerMatchesTarget = false,
-}) {
-  if (!operation) {
-    if (progress?.phase === 'rollback' && progress?.outcome !== 'rolled-back') {
-      return { action: 'rollback', needsReplacement: true, syncTagPhase: false, publicationNumber: null };
-    }
-    return { action: 'fresh-install', needsReplacement: true };
-  }
-  if (operation.readyAt) {
-    return {
-      action: 'finish-tag-outcome',
-      needsReplacement: false,
-      outcome: operation.outcome,
-      writeTagOutcome: !progress?.outcome,
-    };
-  }
-  if (operation.outcome === 'installed' || operation.outcome === 'rolled-back') {
-    if (placesMatchTarget && pointerMatchesTarget) {
-      return {
-        action: 'finish-finalization',
-        needsReplacement: false,
-        outcome: operation.outcome,
-      };
-    }
-    return {
-      action: 'mismatch-after-outcome',
-      needsReplacement: false,
-      restorePauseFirst: true,
-      nextAfterPause: operation.outcome === 'installed' ? 'rollback' : 'rollback-incomplete',
-    };
-  }
-  if (operation.rollbackIntent) {
-    return {
-      action: 'rollback',
-      needsReplacement: true,
-      publicationNumber: operation.rollbackIntent.publicationNumber,
-      syncTagPhase: Boolean(progress && progress.phase !== 'rollback'),
-    };
-  }
-  if (progress?.phase === 'rollback' && progress?.outcome !== 'rolled-back') {
-    return {
-      action: 'rollback',
-      needsReplacement: true,
-      publicationNumber: (operation.publicationNumber ?? 0) + 1,
-      syncTagPhase: false,
-    };
-  }
-  if (!operation.startedReplacement && placesMatchPreOp && pointerMatchesPreOp) {
-    return { action: 'close-not-installed', needsReplacement: false };
-  }
-  return {
-    action: 'record-rollback-intent-and-rollback',
-    needsReplacement: true,
-    publicationNumber: (operation.publicationNumber ?? 0) + 1,
-  };
-}
-
 // U11 new entry gate: blocks entering orchestrator role from first lock until readyAt,
 // closing both windows where legacy closedInstall(.progress.json) stayed open.
 // MONO-1090: Unfinished update journals and open operations never lock Workbench role entry;
@@ -1061,199 +965,6 @@ export function publishRollbackPublication({
     return { publication: finalized, u4Bundles };
   }
   return { publication: verified, u4Bundles: [] };
-}
-
-
-const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
-
-export function currentBootUuidReadOnly({ readClock = null } = {}) {
-  if (typeof readClock === 'function') {
-    const sample = readMonotonicClock({ readClock });
-    return sample.ok ? sample.reading.bootUuid : null;
-  }
-  try {
-    if (process.platform === 'darwin') {
-      const res = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
-        encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      const out = res.stdout?.trim() ?? '';
-      return res.status === 0 && BOOT_UUID_RE.test(out) ? out : null;
-    }
-    if (process.platform === 'linux') {
-      const out = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-      return BOOT_UUID_RE.test(out) ? out : null;
-    }
-  } catch { /* fail closed */ }
-  return null;
-}
-
-// Read-only lockTreeDead check self-contained in workbench-operation.mjs so hooks/ needs no runtime.mjs.
-export function isProcessTreeDeadReadOnly(holder, { processes = null } = {}) {
-  if (!holder || !Number.isInteger(holder.pid) || holder.pid <= 0 ||
-      typeof holder.procStart !== 'string' || !holder.procStart.trim() ||
-      !Number.isInteger(holder.processGroup) || holder.processGroup <= 0) {
-    return false;
-  }
-  let rows = processes;
-  if (!rows) {
-    const res = spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,uid=,lstart='], {
-      encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    if (res.error || res.status !== 0) return false;
-    rows = [];
-    for (const line of (res.stdout ?? '').split('\n')) {
-      if (!line.trim()) continue;
-      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
-      if (!m) return false;
-      rows.push({ pid: Number(m[1]), ppid: Number(m[2]), group: Number(m[3]), state: m[4], uid: Number(m[5]), procStart: m[6].trim() });
-    }
-  }
-  const active = rows.filter(r => !String(r.state ?? '').startsWith('Z'));
-  return !active.some(r =>
-    (r.pid === holder.pid && r.procStart === holder.procStart) ||
-    (r.group === holder.processGroup && r.pid !== holder.pid));
-}
-
-// Read-only `launchctl print gui/<uid>/<label>`: returns { ok, registered }.
-// Only explicit non-existence ("Could not find service") proves absence; errors fail closed (ok: false).
-export function checkLaunchdJobReadOnly(label, { uid = process.getuid?.() ?? 0 } = {}) {
-  if (typeof label !== 'string' || !/^[\w.-]+$/u.test(label)) {
-    return { ok: false, registered: true, reason: 'неверное имя задания агента' };
-  }
-  if (process.platform !== 'darwin') {
-    return { ok: false, registered: true, reason: 'launchctl доступен только на macOS' };
-  }
-  const target = `gui/${uid}/${label}`;
-  const res = spawnSync('/bin/launchctl', ['print', target], {
-    encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (res.error) return { ok: false, registered: true, reason: res.error.message };
-  if (res.status === 0) return { ok: true, registered: true };
-  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
-  if (/Could not find service|service not found/i.test(combined) || res.status === 113) {
-    return { ok: true, registered: false };
-  }
-  return { ok: false, registered: true, reason: combined.trim() || `launchctl exit ${res.status}` };
-}
-
-// Read-only dead-operation predicate per T5 «Возврат процесса»:
-// - Unreadable/corrupt operation.json => NOT dead (fail closed).
-// - Boot UUID changed => dead.
-// - Same boot => installer & agent trees dead by lockTreeDead AND
-//   (no agent registered OR agent wrote terminal exit OR launchctl print confirms job absent).
-// - Registered launchd job without terminal exit => NOT dead (launchd will restart it).
-export function isOperationDeadReadOnly(root, {
-  currentBootUuid = undefined,
-  readClock = null,
-  isLockTreeDead = null,
-  checkLaunchdJob = null,
-  processes = null,
-  uid = process.getuid?.() ?? 0,
-} = {}) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
-  const file = operationPath(realRoot);
-  if (!stat(file)) return { exists: false, dead: false, hasReadyAt: false, operation: null };
-  let op;
-  try { op = readOperation(realRoot); }
-  catch (error) {
-    return { exists: true, dead: false, unreadable: true, hasReadyAt: false, reason: error.message, operation: null };
-  }
-  if (!op) return { exists: false, dead: false, hasReadyAt: false, operation: null };
-  if (op.open === false) {
-    return { exists: true, dead: false, closed: true, hasReadyAt: Boolean(op.readyAt), operation: op };
-  }
-
-  const curBoot = currentBootUuid !== undefined ? currentBootUuid : currentBootUuidReadOnly({ readClock });
-  if (op.bootUuid && curBoot && op.bootUuid !== curBoot) {
-    return {
-      exists: true,
-      dead: true,
-      bootChanged: true,
-      hasReadyAt: Boolean(op.readyAt),
-      reason: 'загрузка Mac изменилась',
-      operation: op,
-    };
-  }
-
-  const treeDead = holder => typeof isLockTreeDead === 'function'
-    ? Boolean(isLockTreeDead(holder))
-    : isProcessTreeDeadReadOnly(holder, { processes });
-
-  const installerCleanExited = op.exitKind === 'handedOver' || op.exitKind === 'stopped' || op.exitKind === 'waiting';
-  const installerDead = !op.installer || (installerCleanExited
-    ? (!op.installer.procStart || !op.installer.processGroup || treeDead(op.installer))
-    : treeDead(op.installer));
-  if (!installerDead) {
-    return {
-      exists: true,
-      dead: false,
-      bootChanged: false,
-      hasReadyAt: Boolean(op.readyAt),
-      reason: 'процесс установщика или его группа живы',
-      operation: op,
-    };
-  }
-
-  if (!op.agent) {
-    return {
-      exists: true,
-      dead: true,
-      bootChanged: false,
-      hasReadyAt: Boolean(op.readyAt),
-      reason: 'установщик погиб до регистрации агента',
-      operation: op,
-    };
-  }
-
-  const agentTreeDead = treeDead(op.agent);
-  if (!agentTreeDead) {
-    return {
-      exists: true,
-      dead: false,
-      bootChanged: false,
-      hasReadyAt: Boolean(op.readyAt),
-      reason: 'процесс агента или его группа живы',
-      operation: op,
-    };
-  }
-
-  const terminal = op.agentTerminal === true ||
-    op.outcome === 'rollback-incomplete' ||
-    (Number.isInteger(op.failures) && op.failures >= 3);
-  if (terminal) {
-    return {
-      exists: true,
-      dead: true,
-      bootChanged: false,
-      hasReadyAt: Boolean(op.readyAt),
-      reason: op.agentExitReason ?? op.reason ?? 'агент записал конечный выход',
-      operation: op,
-    };
-  }
-
-  const checkJob = typeof checkLaunchdJob === 'function'
-    ? checkLaunchdJob
-    : (label => checkLaunchdJobReadOnly(label, { uid }));
-  const job = op.agent.label ? checkJob(op.agent.label) : { ok: false, registered: true };
-  if (job?.ok === true && job.registered === false) {
-    return {
-      exists: true,
-      dead: true,
-      bootChanged: false,
-      hasReadyAt: Boolean(op.readyAt),
-      reason: 'задания агента нет в gui/<uid>',
-      operation: op,
-    };
-  }
-
-  return {
-    exists: true,
-    dead: false,
-    bootChanged: false,
-    hasReadyAt: Boolean(op.readyAt),
-    reason: 'задание агента ещё зарегистрировано в launchd',
-    operation: op,
-  };
 }
 
 function hashDirectoryTree(dir, base = dir, acc = {}) {

@@ -11,10 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   atomicJson,
   currentBootUuid,
-  processGroupOf,
-  processStart,
   readJson,
-  withLock,
 } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
 import { runDeploy } from './deploy.mjs';
@@ -30,10 +27,8 @@ import {
   updateOperation,
 } from './workbench-operation.mjs';
 import {
-  hasValidAdoption,
   operationPath,
   readPublication,
-  recordAdoption,
 } from './workbench-publication.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { checkCodexCompatibility } from './orchestrator/launch.mjs';
@@ -294,7 +289,6 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
     env,
     profiles: [depot],
     checkLiveClaudeAlive: false,
-    temporaryAgent: false,
     readClock: () => makeClock(100),
     ...extra,
   }, {

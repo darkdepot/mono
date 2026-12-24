@@ -568,11 +568,9 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
       const installEnv = { ...env };
       if (request.codexHome) installEnv.CODEX_HOME = request.codexHome;
 
-      // Keep pack-install's temporary recovery agent active on real macOS runs (never force temporaryAgent: false),
-      // and set skipCollection: true so open sessions never block the next update with EOPOPEN.
+      // Set skipCollection: true so open sessions never block the next update with EOPOPEN.
       const installOverrides = overrides.installOverrides ?? {};
       const extra = overrides.installInputExtra ?? {};
-      const useTemporaryAgent = process.platform === 'darwin' && installEnv.MONO_DISABLE_TEMP_AGENT !== '1' && Object.keys(installOverrides).length === 0 && extra.temporaryAgent === undefined;
       const installInput = {
         root: request.root, productsRoot: request.productsRoot, tag: request.tag,
         ...(request.commit ? { commit: request.commit } : {}),
@@ -585,7 +583,6 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         antigravity: request.antigravity, codexOutsideWorkbench: request.codexOutsideWorkbench,
         codexIncompatibleWithPrior: request.codexIncompatibleWithPrior, breaking: request.breaking, wave: request.wave,
         home: resolvedHome, env: installEnv, skipCollection: true, _fromPackUpdate: true,
-        ...(useTemporaryAgent ? { useTemporaryAgent: true } : {}),
         ...extra,
       };
 
