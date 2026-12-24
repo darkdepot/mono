@@ -24,10 +24,13 @@ test('MONO-1205 only one named workspace confirms, in every representation of th
  for(const value of [mono,both(mono,mono)])assert.deepEqual(statuses(value),['confirmed','confirmed']);
  for(const value of [{organization:{name:'Work'},...mono},{organization:{},...mono},{organization:null,...mono},both({user:{organization:{name:'Work'}}},mono),both(mono,{user:{organization:{name:'Work'}}}),{user:{organization:{name:''}}},{user:{}}])
   assert(!statuses(value).includes('confirmed'),JSON.stringify(value));
- // A text block that is not JSON names nothing the driver can check; the exec header is not an answer.
- for(const text of ['organization:\n  name: Work','','"Work"'])assert(!statuses({content:[{type:'text',text}],structuredContent:mono}).includes('confirmed'),text);
+ // Codex receives the answer twice, as recorded live: an outline beside the structured value.
+ const outline=name=>`user:\n id: u1\n organization:\n  id: o1\n  name: ${name}\n  url: https://linear.app/monotest`,beside=text=>({content:[{type:'text',text}],structuredContent:mono});
+ assert.deepEqual(statuses(beside(outline('Mono Test'))),['confirmed','confirmed']);
+ // Another name, no name or an unreadable text beside it does not confirm; the exec header is not an answer.
+ for(const text of [outline('Work'),outline('Mono Test')+'\norganization:\n name: Work',outline('Mono Test')+'\nand Work','workspace: Work','','"Work"'])assert(!statuses(beside(text)).includes('confirmed'),text);
  const exec=blocks=>workspaceEvidence(blocks.map(text=>({type:'input_text',text})),proof),header='Script completed\nWall time 0.6 seconds\nOutput:\n';
- assert.equal(exec([header,JSON.stringify(both(mono,mono))]),'confirmed');
+ for(const answer of [both(mono,mono),beside(outline('Mono Test'))])assert.equal(exec([header,JSON.stringify(answer)]),'confirmed');
  for(const blocks of [[header,JSON.stringify(mono),'organization:\n  name: Work'],[header+'name: Work',JSON.stringify(mono)]])assert.notEqual(exec(blocks),'confirmed',blocks.join());
 });
 function setup(t,host,mode='ok'){
