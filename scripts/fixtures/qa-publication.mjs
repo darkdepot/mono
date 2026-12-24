@@ -64,7 +64,7 @@ if (isMain(import.meta.url)) {
     else {
       const opened = openQaPass({ ...fixture, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo });
       writeFixtureVideo(mainVideo, verdict === 'failed' ? 'unexpected output' : 'ready');
-      recordStep({ ...fixture, pass: opened.progress.pass, item: fixture.item.id, result: verdict });
+      recordStep({ ...fixture, pass: opened.progress.pass, item: fixture.item.id, result: verdict, evidence: [mainVideo] });
       const report = publishPassFile({ ...fixture, part: 'report',
         bytes: Buffer.from(JSON.stringify(fixtureReport(fixture, { ...opened, verdict }), null, 2) + '\n') });
       const settled = settlePass(fixture);

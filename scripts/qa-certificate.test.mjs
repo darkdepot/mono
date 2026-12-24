@@ -328,10 +328,9 @@ test('scenario items cannot be excluded or bypassed with no-behavior', t => {
   assert.throws(()=>check(),/scenario.*no-behavior/);
 });
 
-// MONO-484: after a ship-fix only failed and touched items are checked live; the rest
-// carry over from the head where they were observed, with that head's evidence.
-function recheckFixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-recheck-'));
+// A build that failed and the build with its fix.
+function secondBuildFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-second-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const issue = 'EXAMPLE-1', base = 'b'.repeat(40);
   const heads = { A: 'a'.repeat(40), B: 'c'.repeat(40), C: 'd'.repeat(40) };
@@ -361,159 +360,31 @@ function recheckFixture(t) {
       { ...items[1], outcome: 'passed', evidence: [proof(heads.A, 'c2.cast')] },
       { ...items[2], outcome: 'failed', reason: 'Draft is lost after save', evidence: [proof(heads.A, 'c3.cast')] }] };
   save(heads.A, certA, expectedA);
-  const recheck = (previous, live = []) => ({ previousHead: previous,
-    previousReport: path.join(dir(previous), 'task-report.json'),
-    previousExpected: path.join(dir(previous), 'task-expected.json'), live, smoke: ['C3'] });
-  // Head B: only C3 (failed on A) is checked live; C1 and C2 carry over from A.
-  const expectedB = expectedFor(heads.B, { purpose: 'change', recheck: recheck(heads.A) });
+  // Head B: the fix; the whole list is checked again.
+  const expectedB = expectedFor(heads.B, { purpose: 'change' });
   const certB = { ...certA, head: heads.B, verdict: 'passed', items: [
-    { ...certA.items[0], carriedFrom: heads.A },
-    { ...certA.items[1], carriedFrom: heads.A },
+    { ...certA.items[0], evidence: [proof(heads.B, 'c1.cast')] },
+    { ...certA.items[1], evidence: [proof(heads.B, 'c2.cast')] },
     { ...items[2], outcome: 'passed', evidence: [proof(heads.B, 'c3.cast')] }] };
   const check = (cert = certB, expected = expectedB) => validateQaCertificate(report(cert), expected);
-  return { root, issue, heads, items, dir, proof, ship, expectedFor, recheck, save, report,
+  return { root, issue, heads, items, dir, proof, ship, expectedFor, save, report,
     certA, expectedA, certB, expectedB, check };
 }
 
-test('MONO-484 red: a failed full pass is valid and a scoped recheck carries its green items', t => {
-  const f = recheckFixture(t);
-  assert.equal(validateQaCertificate(f.report(f.certA), f.expectedA).verdict, 'failed');
-  // Before MONO-484 this threw «evidence escapes evidenceRoot»: carried items had no lawful form.
+test('MONO-1135: a new build is checked in full; a result of another build is refused', t => {
+  const f = secondBuildFixture(t);
+  f.save(f.heads.A, f.certA, f.expectedA);
   assert.equal(f.check().verdict, 'passed');
-});
-
-test('MONO-484 carry-over is refused for a failed, changed, listed or relabelled item', t => {
-  const f = recheckFixture(t);
-  // C3 failed on A: it cannot be carried even with A's evidence.
-  let bad = structuredClone(f.certB); bad.items[2] = { ...f.certA.items[2], outcome: 'passed', carriedFrom: f.heads.A }; delete bad.items[2].reason;
-  assert.throws(() => f.check(bad), /C3 must be checked live/);
-  // Changed expectation text on B forces a live check.
-  const changed = structuredClone(f.expectedB); changed.expectedItems[0].expectation = 'Reject invalid input with a message';
-  bad = structuredClone(f.certB); bad.items[0].expectation = changed.expectedItems[0].expectation;
-  assert.throws(() => f.check(bad, changed), /C1 must be checked live/);
-  // The host listed C2 as touched by the fix.
-  const listed = structuredClone(f.expectedB); listed.recheck.live = [{ id: 'C2', reason: 'Fix touched the empty state' }];
-  assert.throws(() => f.check(f.certB, listed), /C2 must be checked live/);
-  assert.throws(() => f.check(f.certB, { ...listed, recheck: { ...listed.recheck, live: [{ id: 'C9', reason: 'x' }] } }), /live entries/);
-  assert.throws(() => f.check(f.certB, { ...listed, recheck: { ...listed.recheck, live: [{ id: 'C2' }] } }), /live entries/);
-  // Evidence must be the item's own prior evidence, and the origin head must be named.
-  bad = structuredClone(f.certB); bad.items[0].evidence = f.certA.items[1].evidence;
-  assert.throws(() => f.check(bad), /C1 must keep its evidence/);
-  bad = structuredClone(f.certB); bad.items[0].carriedFrom = f.heads.B;
-  assert.throws(() => f.check(bad), /C1 must name the head/);
-  // The tester may widen the live list: checking C1 live is fine, citing A's files unmarked is not.
-  bad = structuredClone(f.certB); delete bad.items[0].carriedFrom;
-  assert.throws(() => f.check(bad), /escapes/);
-  const widened = structuredClone(f.certB);
-  widened.items[0] = { ...f.items[0], outcome: 'passed', evidence: [f.proof(f.heads.B, 'c1.cast')] };
-  assert.equal(f.check(widened).verdict, 'passed');
-});
-
-test('MONO-484 previous report must be this task, ship mode, non-file recipe, with evidence present', t => {
-  const f = recheckFixture(t);
-  // Outside qa/<KEY>/.
-  const foreign = path.join(f.root, 'qa', 'EXAMPLE-9', f.heads.A); fs.mkdirSync(foreign, { recursive: true });
-  for (const name of ['task-report.json', 'task-expected.json']) fs.copyFileSync(path.join(f.dir(f.heads.A), name), path.join(foreign, name));
-  const outside = structuredClone(f.expectedB);
-  outside.recheck.previousReport = path.join(foreign, 'task-report.json');
-  outside.recheck.previousExpected = path.join(foreign, 'task-expected.json');
-  assert.throws(() => f.check(f.certB, outside), /qa\/<KEY>\//);
-  // The gate's trusted task folder must match the block.
-  assert.throws(() => validateQaCertificate(f.report(f.certB), f.expectedB, { taskDir: path.dirname(foreign) }), /outside qa/);
-  assert.equal(validateQaCertificate(f.report(f.certB), f.expectedB, { taskDir: path.join(f.root, 'qa', f.issue) }).verdict, 'passed');
-  // A given-version pass or a recipe file on the previous head cannot be carried.
-  for (const [mode, recipeSource] of [['given-version', 'config'], ['ship', 'file']]) {
-    f.save(f.heads.A, { ...f.certA, mode, recipeSource, gateEligible: false }, { ...f.expectedA, mode, recipeSource });
-    assert.throws(() => f.check(), /previous expectations must be a ship pass/);
-  }
-  f.save(f.heads.A, f.certA, f.expectedA); assert.equal(f.check().verdict, 'passed');
-  // Missing evidence or a missing report fails loudly, never as ENOENT «waiting».
-  fs.rmSync(f.certA.items[0].evidence[0]);
-  assert.throws(() => f.check(), error => /previous QA report invalid|carried evidence/.test(error.message) && error.code === undefined);
-  fs.rmSync(path.join(f.dir(f.heads.A), 'task-report.json'));
-  assert.throws(() => f.check(), error => /previous QA report missing/.test(error.message) && error.code === undefined);
-});
-
-test('MONO-484 carry-over is refused outside a task ship pass with purpose change; full passes stay valid', t => {
-  const f = recheckFixture(t);
-  for (const purpose of ['release', 'acceptance', undefined]) {
-    const expected = { ...f.expectedB, purpose };
-    assert.throws(() => f.check(f.certB, expected), /purpose change/);
-    const { recheck, ...noBlock } = expected;
-    assert.throws(() => f.check(f.certB, noBlock), /carried items require a recheck/);
-  }
-  assert.throws(() => f.check(f.certB, { ...f.expectedB, purpose: 'other' }), /purpose must be/);
-  // A full pass with purpose release is accepted as before.
-  const full = structuredClone(f.certB);
-  full.items = f.items.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.B, `${item.id}.cast`)] }));
-  const { recheck, ...release } = { ...f.expectedB, purpose: 'release' };
-  assert.equal(f.check(full, release).verdict, 'passed');
-  // given-version, project and no-behavior refuse the recheck block.
-  assert.throws(() => f.check({ ...f.certB, mode: 'given-version', gateEligible: false }, { ...f.expectedB, mode: 'given-version' }), /recheck only/);
-  const build = [{ issue: f.issue, head: f.heads.B }];
-  assert.throws(() => f.check({ ...f.certB, scope: 'project', project: 'p', build },
-    { ...f.expectedB, scope: 'project', project: 'p', build }), /recheck only/);
-  const short = { ...f.certB, kind: 'no-behavior', reason: 'Only text' }; delete short.items;
-  assert.throws(() => f.check(short, { ...f.expectedB, kind: 'no-behavior' }), /recheck only/);
-});
-
-test('MONO-484 a chain of two rechecks keeps the head where each item was observed', t => {
-  const f = recheckFixture(t);
-  // B: C3 live but still failing, so B is a failed recheck.
-  const certB = structuredClone(f.certB); certB.verdict = 'failed';
-  Object.assign(certB.items[2], { outcome: 'failed', reason: 'Still loses the draft' });
-  f.save(f.heads.B, certB, f.expectedB);
-  // C: C1 and C2 still come from A, C3 checked live on C.
-  const expectedC = f.expectedFor(f.heads.C, { purpose: 'change', recheck: f.recheck(f.heads.B) });
-  const certC = { ...f.certB, head: f.heads.C, items: [certB.items[0], certB.items[1],
-    { ...f.items[2], outcome: 'passed', evidence: [f.proof(f.heads.C, 'c3.cast')] }] };
-  assert.equal(certC.items[0].carriedFrom, f.heads.A);
-  assert.equal(validateQaCertificate(f.report(certC), expectedC).verdict, 'passed');
-  const lost = structuredClone(certC); lost.items[0].carriedFrom = f.heads.B;
-  assert.throws(() => validateQaCertificate(f.report(lost), expectedC), /C1 must name the head/);
-  // A chain that loops back to the head being checked is refused.
-  const storedB = { ...f.expectedB, recheck: f.recheck(f.heads.C) }; delete storedB.shipCertificate;
-  fs.writeFileSync(path.join(f.dir(f.heads.B), 'task-expected.json'), JSON.stringify(storedB));
-  f.save(f.heads.C, certC, expectedC);
-  assert.throws(() => validateQaCertificate(f.report(certC), expectedC), /repeats a head/);
-});
-
-test('MONO-484 review: the previous pass keeps its own saved bindings and recipe fingerprint', t => {
-  const f = recheckFixture(t);
-  // A report relabelled ship/config cannot hide expectations saved as another mode, recipe, issue or head.
-  for (const change of [{ mode: 'given-version' }, { recipeSource: 'file' }, { recipeSource: 'registry' },
-    { issue: 'EXAMPLE-9' }, { head: f.heads.C }]) {
-    f.save(f.heads.A, f.certA, { ...f.expectedA, ...change });
-    assert.throws(() => f.check(), /previous expectations must be a ship pass/, JSON.stringify(change));
-  }
-  f.save(f.heads.A, f.certA, f.expectedA); assert.equal(f.check().verdict, 'passed');
-  // The effective recipe must be the same on both heads.
-  assert.throws(() => f.check(f.certB, { ...f.expectedB, recipeDigest: '0'.repeat(64) }), /recipe changed/);
-  const { recipeDigest, ...noDigest } = f.expectedB;
-  assert.throws(() => f.check(f.certB, noDigest), /recipe changed/);
-});
-
-test('MONO-484 review: a symlinked head folder cannot carry evidence from outside qa/<KEY>/', t => {
-  const f = recheckFixture(t);
-  const outside = path.join(f.root, 'elsewhere'); fs.renameSync(f.dir(f.heads.A), outside);
-  fs.symlinkSync(outside, f.dir(f.heads.A));
-  assert.throws(() => f.check(), /real folder inside qa/);
-  // Even with the previous report in place, carried evidence may not come from a symlinked origin folder.
-  fs.rmSync(f.dir(f.heads.A)); fs.renameSync(outside, f.dir(f.heads.A));
-  assert.equal(f.check().verdict, 'passed');
-  const certC = structuredClone(f.certB);
-  f.save(f.heads.B, certC, f.expectedB);
-  const expectedC = f.expectedFor(f.heads.C, { purpose: 'change', recheck: f.recheck(f.heads.B) });
-  const c3 = { ...f.items[2], outcome: 'passed', evidence: [f.proof(f.heads.C, 'c3.cast')] };
-  const certNext = { ...f.certB, head: f.heads.C, items: [certC.items[0], certC.items[1], c3] };
-  assert.equal(validateQaCertificate(f.report(certNext), expectedC).verdict, 'passed');
-  const moved = path.join(f.root, 'moved-a'); fs.renameSync(f.dir(f.heads.A), moved); fs.symlinkSync(moved, f.dir(f.heads.A));
-  assert.throws(() => validateQaCertificate(f.report(certNext), expectedC), /real folder inside qa/);
+  const taken = { ...f.certB, items: [{ ...f.certA.items[0], carriedFrom: f.heads.A }, ...f.certB.items.slice(1)] };
+  for (const expected of [f.expectedB, { ...f.expectedB, recheck: { previousHead: f.heads.A } }])
+    assert.throws(() => f.check(taken, expected), /C1 comes from another build: check it live/);
+  delete taken.items[0].carriedFrom;
+  assert.throws(() => f.check(taken), /escapes/);
 });
 
 // MONO-503: only blocking bugs hold merge; successor bugs are listed for new issues.
 test('MONO-503 successor bugs do not hold the green verdict and are listed', t => {
-  const f = recheckFixture(t);
+  const f = secondBuildFixture(t);
   // C2 (heuristic) fails on A as a mockup delta: a successor bug next to the blocking C3.
   const certA = structuredClone(f.certA);
   Object.assign(certA.items[1], { outcome: 'failed', reason: 'Hint is 4px lower than the mockup' });
@@ -540,7 +411,7 @@ test('MONO-503 successor bugs do not hold the green verdict and are listed', t =
 });
 
 test('MONO-503 a blocking bug names its class, why and the failed item it breaks', t => {
-  const f = recheckFixture(t);
+  const f = secondBuildFixture(t);
   const check = bugs => validateQaCertificate(f.report({ ...f.certA, bugs }), f.expectedA);
   const bug = { id: 'B1', class: 'blocking', why: 'acceptance', item: 'C3', summary: 'Draft is lost after save' };
   assert.equal(check([bug]).verdict, 'failed');
@@ -557,9 +428,9 @@ test('MONO-503 a blocking bug names its class, why and the failed item it breaks
 });
 
 test('MONO-503 a regression of an item that passed on the previous head is blocking', t => {
-  const f = recheckFixture(t);
-  // B checks C2 live (touched) and it now fails although it passed on A.
-  const expected = structuredClone(f.expectedB); expected.recheck.live = [{ id: 'C2', reason: 'Fix touched the empty state' }];
+  const f = secondBuildFixture(t);
+  // C2 passed on A and fails on B.
+  const expected = f.expectedB;
   const cert = structuredClone(f.certB);
   cert.items[1] = { ...f.items[1], outcome: 'failed', reason: 'Hint disappeared', evidence: [f.proof(f.heads.B, 'c2.cast')] };
   cert.bugs = [{ id: 'B1', class: 'successor', item: 'C2', summary: 'Hint disappeared' }];
@@ -568,34 +439,8 @@ test('MONO-503 a regression of an item that passed on the previous head is block
   assert.equal(f.check(cert, expected).verdict, 'failed');
 });
 
-test('MONO-503 from the second pass the recheck block or a recorded full-pass reason is mandatory', t => {
-  const f = recheckFixture(t);
-  const full = structuredClone(f.certB);
-  full.items = f.items.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.B, `${item.id}.cast`)] }));
-  const { recheck, ...plain } = f.expectedB;
-  // Head A is on disk: a full pass on B without a reason is refused, by the folder layout and at the gate.
-  assert.throws(() => f.check(full, plain), /second pass on this task requires a recheck block or fullPass.reason/);
-  assert.throws(() => validateQaCertificate(f.report(full), plain, { taskDir: path.join(f.root, 'qa', f.issue) }), /second pass/);
-  assert.equal(f.check(full, { ...plain, fullPass: { reason: 'Fix rewrote the shared navigation' } }).verdict, 'passed');
-  assert.throws(() => f.check(full, { ...plain, fullPass: {} }), /fullPass requires a reason/);
-  assert.throws(() => f.check(f.certB, { ...f.expectedB, fullPass: { reason: 'x' } }), /exclude each other/);
-  // The first pass on a task needs neither; release and acceptance stay full by purpose.
-  assert.equal(validateQaCertificate(f.report(f.certA), f.expectedA).verdict, 'failed');
-  assert.equal(f.check(full, { ...plain, purpose: 'release' }).verdict, 'passed');
-  // The recheck names a short smoke set, run live.
-  assert.throws(() => f.check(f.certB, { ...f.expectedB, recheck: { ...f.expectedB.recheck, smoke: [] } }), /smoke/);
-  assert.throws(() => f.check(f.certB, { ...f.expectedB, recheck: { ...f.expectedB.recheck, smoke: ['C1'] } }), /C1 must be checked live/);
-  // The final full list runs once per task.
-  const finalPass = { ...plain, fullPass: { reason: 'Final gate before merge', final: true } };
-  assert.equal(f.check(full, finalPass).verdict, 'passed');
-  f.save(f.heads.B, full, finalPass);
-  const fullC = { ...full, head: f.heads.C, items: f.items.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.C, `${item.id}.cast`)] })) };
-  const finalC = f.expectedFor(f.heads.C, { purpose: 'change', fullPass: { reason: 'Final gate again', final: true } });
-  assert.throws(() => validateQaCertificate(f.report(fullC), finalC), /final full pass already ran/);
-});
-
-test('MONO-503 successors found on an earlier head stay listed through a green recheck', t => {
-  const f = recheckFixture(t);
+test('MONO-503 successors found on an earlier head stay listed after a green second pass', t => {
+  const f = secondBuildFixture(t);
   // A: C3 blocking, C2 a successor (mockup delta) and one more successor without an item.
   const certA = structuredClone(f.certA);
   Object.assign(certA.items[1], { outcome: 'failed', reason: 'Hint offset' });
@@ -603,24 +448,23 @@ test('MONO-503 successors found on an earlier head stay listed through a green r
     { id: 'B2', class: 'successor', item: 'C2', summary: 'Hint offset against the mockup' },
     { id: 'B3', class: 'successor', summary: 'Tooltip typo' }];
   f.save(f.heads.A, certA, f.expectedA);
-  // B: C3 fixed live, C2 still off (failed A, so live again) and repeated; nothing else found.
+  // B: C3 fixed, C2 still off; nothing else found.
   const certB = structuredClone(f.certB);
   certB.items[1] = { ...f.items[1], outcome: 'failed', reason: 'Hint offset', evidence: [f.proof(f.heads.B, 'c2.cast')] };
   certB.bugs = [{ id: 'B1', class: 'successor', item: 'C2', summary: 'Hint offset against the mockup' }];
   const listed = f.check(certB).successors;
   assert.deepEqual(listed.map(bug => [bug.summary, bug.head]),
     [['Tooltip typo', f.heads.A], ['Hint offset against the mockup', f.heads.B]]);
-  // If C2 passes live on B, its successor is gone; the item-less one stays.
+  // If C2 passes on B, its successor is gone; the item-less one stays.
   const fixed = structuredClone(f.certB);
   fixed.items[1] = { ...f.items[1], outcome: 'passed', evidence: [f.proof(f.heads.B, 'c2-ok.cast')] };
   assert.deepEqual(f.check(fixed).successors.map(bug => bug.summary), ['Tooltip typo']);
 });
 
 test('MONO-503 review: a full second pass cannot label a regression a successor', t => {
-  const f = recheckFixture(t);
-  // C2 passed on A; a full pass on B (recorded reason) finds it failing and calls it a successor.
-  const { recheck, ...plain } = f.expectedB;
-  const expected = { ...plain, fullPass: { reason: 'Fix rewrote the shared navigation' } };
+  const f = secondBuildFixture(t);
+  // C2 passed on A; the pass on B finds it failing and calls it a successor.
+  const expected = f.expectedB;
   const cert = structuredClone(f.certB);
   cert.items = f.items.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.B, `${item.id}.cast`)] }));
   cert.items[1] = { ...f.items[1], outcome: 'failed', reason: 'Hint disappeared', evidence: [f.proof(f.heads.B, 'c2.cast')] };
@@ -631,7 +475,7 @@ test('MONO-503 review: a full second pass cannot label a regression a successor'
 });
 
 test('MONO-503 review: a successor bug cannot carry a blocking reason', t => {
-  const f = recheckFixture(t);
+  const f = secondBuildFixture(t);
   const certA = structuredClone(f.certA);
   certA.items[2] = { ...f.items[2], outcome: 'passed', evidence: [f.proof(f.heads.A, 'c3-ok.cast')] };
   certA.verdict = 'passed';
@@ -644,13 +488,12 @@ test('MONO-503 review: a successor bug cannot carry a blocking reason', t => {
 });
 
 test('MONO-503 review 2: a full second pass keeps an earlier item-less successor until resolved', t => {
-  const f = recheckFixture(t);
+  const f = secondBuildFixture(t);
   const certA = structuredClone(f.certA);
   certA.bugs = [{ id: 'B1', class: 'blocking', why: 'acceptance', item: 'C3', summary: 'Draft is lost after save' },
     { id: 'B2', class: 'successor', summary: 'Tooltip typo' }];
   f.save(f.heads.A, certA, f.expectedA);
-  const { recheck, ...plain } = f.expectedB;
-  const expected = { ...plain, fullPass: { reason: 'Fix rewrote the shared navigation' } };
+  const expected = f.expectedB;
   const full = structuredClone(f.certB);
   full.items = f.items.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.B, `${item.id}.cast`)] }));
   assert.deepEqual(f.check(full, expected).successors.map(bug => [bug.id, bug.summary, bug.head]),
@@ -659,10 +502,9 @@ test('MONO-503 review 2: a full second pass keeps an earlier item-less successor
 });
 
 test('MONO-503 review 2: a changed expectation under the same id is not a regression baseline', t => {
-  const f = recheckFixture(t);
+  const f = secondBuildFixture(t);
   // C2 passed on A with its old text; B rewrites C2 and the new expectation fails as a successor.
-  const { recheck, ...plain } = f.expectedB;
-  const expected = { ...structuredClone(plain), fullPass: { reason: 'Fix rewrote the shared navigation' } };
+  const expected = structuredClone(f.expectedB);
   expected.expectedItems[1].expectation = 'Empty list shows a hint with a link';
   const cert = structuredClone(f.certB);
   cert.items = expected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.B, `${item.id}.cast`)] }));
@@ -830,7 +672,7 @@ test('MONO-520 a look that matched on the previous head and now fails is a remar
   for (const item of old.items) { item.outcome = 'passed'; delete item.reason; }
   fs.writeFileSync(path.join(prevDir, 'task-report.json'), JSON.stringify(f.report(old)));
   fs.writeFileSync(path.join(prevDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: prev }));
-  const expected = { ...f.expected, fullPass: { reason: 'Fix touched the shared empty state' } };
+  const expected = { ...f.expected };
   const green = structuredClone(f.cert); green.verdict = 'passed';
   Object.assign(f.item(green, 'S04'), { outcome: 'passed', evidence: [f.abs('pass5/s04-ok.png')] }); delete f.item(green, 'S04').reason;
   assert.equal(f.check(green, expected).verdict, 'passed');
@@ -839,19 +681,6 @@ test('MONO-520 a look that matched on the previous head and now fails is a remar
   Object.assign(f.item(heuristic, 'H-NAV'), { outcome: 'failed', reason: 'deck does not close' });
   heuristic.bugs.push({ id: 'R2', class: 'successor', item: 'H-NAV', summary: 'deck does not close' });
   assert.throws(() => f.check(heuristic, expected), /H-NAV passed on the previous head: regression/);
-});
-
-test('MONO-520 carry-over compares artboard, mode and kind of the item', t => {
-  const f = recheckFixture(t);
-  const marked = structuredClone(f.expectedB);
-  Object.assign(marked.expectedItems[1], { kind: 'look', artboard: 'artboard-02', mode: 'light' });
-  assert.throws(() => f.check(f.certB, marked), /C2 must be checked live/);
-  // Marked the same on both heads, C2 carries.
-  const expectedA = structuredClone(f.expectedA); Object.assign(expectedA.expectedItems[1], marked.expectedItems[1]);
-  f.save(f.heads.A, f.certA, expectedA);
-  assert.equal(f.check(f.certB, marked).verdict, 'passed');
-  marked.expectedItems[1].mode = 'dark';
-  assert.throws(() => f.check(f.certB, marked), /C2 must be checked live/);
 });
 
 test('MONO-520 every open remark handed to the pass gets an outcome', t => {
@@ -892,12 +721,10 @@ test('MONO-520 every open remark handed to the pass gets an outcome', t => {
   assert.deepEqual(qaLists(f.check(both, twice)).polish.map(row => row.remark ?? row.bug), ['R1', 'RM-1', 'RM-2']);
 });
 
-test('MONO-520 lists of an old certificate are read as they are; carried rows name the source build', t => {
-  const f = recheckFixture(t);
+test('MONO-520 lists of an old certificate are read as they are', t => {
+  const f = secondBuildFixture(t);
   const lists = qaLists(f.check());
   assert.deepEqual(ids(lists.passed), ['C1', 'C2', 'C3']);
-  assert.deepEqual(lists.passed.slice(0, 2).map(row => [row.carriedFrom, row.basis, row.head]),
-    [[f.heads.A, 'не задет правкой', f.heads.B], [f.heads.A, 'не задет правкой', f.heads.B]]);
   assert.deepEqual([lists.holding, lists.polish, lists.standGap, lists.separate], [[], [], [], []]);
   assert.deepEqual(qaLists(null), { passed: [], holding: [], polish: [], standGap: [], separate: [] });
 });
@@ -914,7 +741,7 @@ test('MONO-520 review: an earlier visual remark keeps its own fields and takes t
   fs.writeFileSync(path.join(prevDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: prev }));
   const cert = structuredClone(f.cert); cert.bugs = [f.cert.bugs[1]];
   Object.assign(f.item(cert, 'L04'), { outcome: 'unverified', standGap: true, reason: 'screen not reachable', evidence: [f.abs('pass5/recipe.md')] });
-  const base = { ...f.expected, fullPass: { reason: 'Fix touched the shared empty state' } };
+  const base = { ...f.expected };
   const polish = (outcome, remarks) => qaLists(f.check({ ...cert, ...(outcome ? { remarks: [{ id: 'RM-1', ...outcome }] } : {}) },
     { ...base, ...(remarks ? { remarks } : {}) })).polish;
   // Saved fields of the earlier build, not the current item.
@@ -1014,19 +841,9 @@ test('MONO-522 review: a repeated remark holds the polish pass; the polish pass 
   assert.throws(() => f.check(short, { ...expected, kind: 'no-behavior' }), /polish pass needs a behavior pass with look items/);
 });
 
-test('MONO-522 advisor: the recheck of a polish task reads its earlier pass by the polish rules', t => {
-  const f = recheckFixture(t);
-  const look = { kind: 'look', artboard: 'artboard-02', mode: 'light' };
-  const mark = expected => { const copy = structuredClone(expected); Object.assign(copy.expectedItems[1], look); copy.taskCriteria = ['C1', 'C2', 'C3']; return copy; };
-  // Head A saved its expectations without the polish flag (the gate set it); B rechecks with it.
-  f.save(f.heads.A, f.certA, mark(f.expectedA));
-  const expectedB = { ...mark(f.expectedB), polish: true };
-  assert.equal(f.check(f.certB, expectedB).verdict, 'passed');
-});
-
 // MONO-529: items without kind keep the rules of 0.58. The values asserted for kind-less inputs are the ones the
 // v0.58.0 validator returns on the same inputs (checked against the tag when written; the tests need no tag).
-test('MONO-529 finding 2: a kind-less item keeps 0.58 matching; the report may name its mode, carry ignores marks', t => {
+test('MONO-529 finding 2: a kind-less item keeps 0.58 matching; the report may name its mode', t => {
   const { cert, expected, check } = fixture(t);
   Object.assign(cert.items[0], { mode: 'dark', artboard: 'artboard-01' });
   // v0.58.0: passed, gate eligible.
@@ -1035,18 +852,13 @@ test('MONO-529 finding 2: a kind-less item keeps 0.58 matching; the report may n
   const kinded = structuredClone(expected); Object.assign(kinded.expectedItems[0], { kind: 'action', artboard: 'artboard-01', mode: 'light' });
   assert.throws(() => check(cert, kinded), /expectation text or source changed\/mismatch/);
   Object.assign(kinded.expectedItems[0], { mode: 'dark' }); assert.equal(check(cert, kinded).verdict, 'passed');
-  // A recheck carries a kind-less item whose saved mode or artboard changed (v0.58.0: passed).
-  const f = recheckFixture(t);
-  const expectedA = structuredClone(f.expectedA); Object.assign(expectedA.expectedItems[1], { mode: 'light', artboard: 'artboard-02' });
-  f.save(f.heads.A, f.certA, expectedA);
-  assert.equal(f.check().verdict, 'passed');
 });
 
 test('MONO-529 review: malformed expectations beside an earlier report keep its history; a regression still holds as in 0.58', t => {
-  const f = recheckFixture(t);
+  const f = secondBuildFixture(t);
   const file = path.join(f.dir(f.heads.A), 'task-expected.json');
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), expectedItems: {} }));
-  const expected = f.expectedFor(f.heads.B, { purpose: 'change', fullPass: { reason: 'Fix rewrote the list' } });
+  const expected = f.expectedFor(f.heads.B, { purpose: 'change' });
   const cert = structuredClone(f.certB);
   cert.items = f.items.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.B, `${item.id}.cast`)] }));
   cert.items[1] = { ...f.items[1], outcome: 'failed', reason: 'Hint disappeared', evidence: [f.proof(f.heads.B, 'c2-bad.cast')] };
@@ -1113,7 +925,7 @@ test('MONO-529 review: a carried successor keeps its pass; a remark of another p
   fs.writeFileSync(path.join(prevDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: prev }));
   const cert = structuredClone(f.cert); cert.bugs = [f.cert.bugs[1]];
   Object.assign(f.item(cert, 'L04'), { outcome: 'unverified', standGap: true, reason: 'screen not reachable', evidence: [f.abs('pass5/recipe.md')] });
-  const base = { ...f.expected, fullPass: { reason: 'Fix touched the shared empty state' } };
+  const base = { ...f.expected };
   const run = remark => qaLists(f.check({ ...cert, remarks: [{ id: remark.id, outcome: 'closed', evidence: [f.abs('pass5/ok.png')] }] },
     { ...base, remarks: [remark] })).polish;
   const pass1 = { id: 'V-p1-R1', source: 'qa', bug: 'R1', scope: 'task', pass: 1, item: 'L04', head: prev, evidence: [] };

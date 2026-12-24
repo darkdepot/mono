@@ -25,6 +25,16 @@ const requireInput = (condition, message) => { if (!condition) throw new Error(m
 const tempEnv = temp => ({ TMPDIR: temp, TMP: temp, TEMP: temp });
 const recipePollMs = 25;
 const recipeStopGraceMs = 500;
+// MONO-1135: no limit on the whole check. This one ends a single hung process: the recipe, then the tester.
+const processLimitMs = 120 * 60 * 1000;
+const hangGuard = () => {
+  const deadline = Date.now() + processLimitMs;
+  return () => {
+    const left = deadline - Date.now();
+    requireInput(left > 0, 'рецепт не завершился за 120 минут');
+    return left;
+  };
+};
 
 function recipeConfigAt(repo, head) {
   return withQaChoices(readBaseConfig(repo, head), readBaseConfig(repo, head, CHOICES_FILE, null));
@@ -193,7 +203,7 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft,
     ...(assignedPort !== undefined ? { qaPort: assignedPort } : {}) };
 }
 
-function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody, timing }) {
+function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody, timing, refusal }) {
   return [
     `mono-qa launch: ${launch.id}`,
     timing,
@@ -206,6 +216,8 @@ function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFil
     'Никаких тестовых записей на боевом: ничего не создавай, не меняй, не удаляй и не отправляй в боевых данных, аккаунтах и рабочем пространстве Linear, даже если сразу вернёшь как было. Если входы показывают боевой адрес или аккаунт либо это неясно, пишущий пункт получает unverified с причиной.',
     'Читай только материал разрешённой версии. Помощники, сеть, MCP, приложения и веб недоступны.',
     'Если входы и копия не подтверждают ожидание, выставь пункту unverified с причиной. Не превращай отсутствие подтверждения в passed или failed.',
+    ...(progress && !refusal ? [`Решив пункт, сразу допиши его строкой JSON {"id","outcome","evidence":[пути],"reason"} в ${path.join(output, 'items.jsonl')}: при обрыве следующий запуск возьмёт эти результаты.`] : []),
+    ...(progress?.proved ? [`Уже проверены, не повторяй: ${progress.proved.join(', ')}. Их исход и доказательства перенеси в сертификат из ${progress.file}`] : []),
     'Сценарии qa.skills вживую ведёт оркестратор. Покрытие подтверждается только предоставленными результатами.',
     `Запиши в ${path.join(output, 'report.json')} отчёт с текстом в поле report, launchId, family: "gpt", mainVideo и certificate по шаблону mono:qa.`,
     'Для полного прохода укажи выданный pass в сертификате. Для no-behavior укажи согласованную причину пропуска видео. Верни файлы хосту.',
@@ -218,9 +230,9 @@ function refusedVerdict(report, reason, evidence) {
   const cert = reportCertificate(report);
   cert.verdict = 'unverified';
   if (cert.kind === 'behavior') {
-    cert.items = cert.items.map(item => item.carriedFrom ? item : {
+    cert.items = cert.items.map(item => ({
       id: item.id, source: item.source, expectation: item.expectation, outcome: 'unverified', reason, evidence: [evidence],
-    });
+    }));
     delete cert.bugs;
   }
   return { ...report, report: `Вердикт хоста unverified. ${reason} Доказательства: ${evidence}`,
@@ -284,17 +296,10 @@ export async function launchGptQa(identity, options, budget) {
   const stateRoot = findMonoStateRoot(identity?.root);
   if (stateRoot) ensureNoIndexMarker(stateRoot);
   const started = Date.now();
-  let deadline = started + 120 * 60 * 1000;
-  const timeLeft = (now = Date.now()) => {
-    const left = deadline - now;
-    requireInput(left > 0, 'исчерпан лимит полного прохода');
-    return left;
-  };
   try {
     const { root, issue, head, scope } = identity;
     const dir = qaPassFolder(root, issue, head);
     const input = readJson(options.expected);
-    if (input.recheck) deadline = started + 60 * 60 * 1000;
     const issueBody = fs.readFileSync(options['issue-file'], 'utf8');
     requireInput(issueBody.trim(), 'нужно полное тело задачи');
     requireInput(input.head === head && input.scope === scope && (scope === 'project' ? input.project : input.issue === issue) &&
@@ -346,7 +351,7 @@ export async function launchGptQa(identity, options, budget) {
       const checkedHead = makeQaCopy({ repo, copy, expected, temp: hostTemp });
       const recipeChanged = [head, checkedHead].some(sha => changedQaBlock(copy, sha, mainConfig.qa));
       const recipe = short ? null : await collectRecipe({
-        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: opened.launch.mainVideo, timeLeft,
+        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: opened.launch.mainVideo, timeLeft: hangGuard(),
       });
       const inputsFile = path.join(host, 'inputs.json');
       atomicJson(inputsFile, { launchId: opened.launch.id, pass: opened.progress?.pass ?? null,
@@ -358,12 +363,12 @@ export async function launchGptQa(identity, options, budget) {
       const delivery = scope === 'task' ? deliveryTiming(root, issue) : undefined;
       const prepared = prepareCodexQa(route, { workspace, temp });
       const now = Date.now();
-      const timeout = timeLeft(now);
+      const timeout = processLimitMs;
       const timing = helperTiming({ now, start: started, seconds: timeout / 1000, delivery });
-      const session = runCodexQa(route, { ...prepared, output, temp, log, timeout,
-        prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing }) });
       const refusal = recipeChanged ? { recipeChanged, reason: 'Блок qa проверенной версии отличается от origin/main.' }
         : recipe?.record ? { reason: 'Терминальный рецепт завершился с ненулевым кодом.' } : null;
+      const session = runCodexQa(route, { ...prepared, output, temp, log, timeout,
+        prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing, refusal }) });
       const finished = finishQa({ identity, config, opened, expected, expectedFile, output,
         ship: boundShip, refusal, inputsFile });
       return { ...opened, ...finished, session, inputsFile };

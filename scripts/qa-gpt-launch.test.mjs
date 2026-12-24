@@ -201,6 +201,11 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
       setInterval(() => {}, 1000);
       return;
     }
+    if (tester === 'cut') {
+      fs.writeFileSync(path.join(path.join(state, 'gpt-' + launch.id), 'items.jsonl'),
+        JSON.stringify({ id: 'C1', outcome: 'passed', evidence: [launch.mainVideo] }) + '\\n{"id":"C');
+      process.exit(7);
+    }
     const thread = '12345678-9012-3456-7890-123456789012', turn = 'fixture-turn';
     const rollout = [
       { type: 'session_meta', payload: { id: thread } },
@@ -403,9 +408,9 @@ const success = run => {
   return JSON.parse(run.stdout);
 };
 
-test('GPT QA uses the remaining time after the recipe for both prompt and process', async t => {
+test('MONO-1135: a long recipe takes no time from the GPT tester; only a hung recipe is stopped', async t => {
   for (const { recipeMinutes, remaining } of [
-    { recipeMinutes: 90, remaining: 30 },
+    { recipeMinutes: 90, remaining: 120 },
     { recipeMinutes: 120, remaining: 0 },
   ]) {
     await t.test(`full pass after a ${recipeMinutes}-minute recipe`, t => {
@@ -431,7 +436,7 @@ test('GPT QA uses the remaining time after the recipe for both prompt and proces
       const run = f.launch({}, [], ['--import', clock]);
       if (remaining === 0) {
         assert.notEqual(run.status, 0);
-        assert.match(run.stderr, /исчерпан лимит полного прохода/u);
+        assert.match(run.stderr, /рецепт не завершился за 120 минут/u);
         assert.equal(fs.existsSync(observed), false);
         return;
       }
@@ -443,6 +448,16 @@ test('GPT QA uses the remaining time after the recipe for both prompt and proces
       assert.equal(timeout, Number(seconds) * 1000);
     });
   }
+});
+
+test('MONO-1135: a GPT tester cut before its report keeps the items it decided', t => {
+  const f = fixture(t, { tester: 'cut' });
+  const file = () => f.read(path.join(f.dir, 'task-progress.json'));
+  assert.notEqual(f.launch().status, 0);
+  assert.equal(file().closedAt, null);
+  assert.notEqual(f.launch().status, 0);
+  assert.deepEqual([file().pass, file().results.C1.result, file().results.C1.inherited], [2, 'passed', true]);
+  assert.match(f.read(f.modelCalls).prompt, /Уже проверены, не повторяй: C1/u);
 });
 
 test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex session and publishes through existing gate', t => {

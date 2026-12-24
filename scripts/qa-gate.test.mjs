@@ -7,7 +7,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate, testerMode, ungatedTester, TESTER_LINES } from './qa-gate.mjs';
-import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
+import { openQaPass, startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap, awakeWindow } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks, addRemarks, applyRemarkOutcomes, acceptScreenRemark, screenRoundStatus } from './qa-remarks.mjs';
@@ -692,8 +692,8 @@ test('scenario × host failures, missing items and unavailable windows hold the 
  assert.match(qaDeliveryState(f.input).reason,/scenario.*no-behavior/);
 });
 
-// MONO-484: a scoped recheck after a ship-fix opens the gate only with its prior pass intact.
-function recheckGate(t) {
+// A build that failed QA and the build with its fix, checked in full.
+function secondBuildGate(t) {
   const f = fixture(t), prevHead = 'e'.repeat(40), base = 'b'.repeat(40);
   const ship = sha => `mono-ship green certificate\nShip: green\nIssue(s): ${f.issue}\nHead SHA: ${sha}\nPR: #1`;
   const items = [{ id: 'C1', source: 'task', expectation: 'Observable behavior' },
@@ -711,30 +711,17 @@ function recheckGate(t) {
     { ...items[0], outcome: 'passed', evidence: [proof(prevHead, 'c1.cast')] },
     { ...items[1], outcome: 'failed', reason: 'Hint missing', evidence: [proof(prevHead, 'c2.cast')] }] };
   write(prevHead, { ...common, head: prevHead, evidenceRoot: dir(prevHead) }, prevCert);
-  const expected = { ...common, head: f.head, evidenceRoot: dir(f.head), recheck: { previousHead: prevHead,
-    previousReport: path.join(dir(prevHead), 'task-report.json'), previousExpected: path.join(dir(prevHead), 'task-expected.json'), live: [], smoke: ['C2'] } };
+  const expected = { ...common, head: f.head, evidenceRoot: dir(f.head) };
   const cert = { ...common, head: f.head, verdict: 'passed', gateEligible: true, items: [
-    { ...prevCert.items[0], carriedFrom: prevHead },
+    { ...items[0], outcome: 'passed', evidence: [proof(f.head, 'c1.cast')] },
     { ...items[1], outcome: 'passed', evidence: [proof(f.head, 'c2.cast')] }] };
   delete cert.expectedItems; delete cert.taskCriteria; delete cert.purpose; delete cert.recipeDigest;
   write(f.head, expected, cert); f.saveState();
   return { ...f, prevHead, dir, ship, prevCert };
 }
 
-test('MONO-484 gate opens on a valid scoped recheck and fails clearly when the prior pass is gone', t => {
-  const f = recheckGate(t);
-  assert.deepEqual(core(qaDeliveryState(f.input)), { state: 'passed', reason: 'task QA passed' });
-  fs.rmSync(f.prevCert.items[0].evidence[0]);
-  let result = qaDeliveryState(f.input);
-  assert.equal(result.state, 'failed'); assert.match(result.reason, /previous QA report invalid|carried evidence/);
-  fs.rmSync(path.join(f.dir(f.prevHead), 'task-report.json'));
-  result = qaDeliveryState(f.input);
-  assert.equal(result.state, 'failed'); assert.match(result.reason, /previous QA report missing/);
-  assert.throws(() => requireQaPassed(f.input), /QA: failed: .*previous QA report missing/);
-});
-
-test('MONO-484 deploy preparation needs the green ship of the rechecked head itself', async t => {
-  const f = recheckGate(t);
+test('MONO-484 deploy preparation needs the green ship of the checked head itself', async t => {
+  const f = secondBuildGate(t);
   pinLegacyQaFixtureReports(f.root);
   const { prepareQa } = await import('./orchestrator/qa.mjs');
   const configFile = path.join(f.root, 'config.json'); fs.writeFileSync(configFile, JSON.stringify(f.config));
@@ -750,7 +737,7 @@ test('MONO-484 deploy preparation needs the green ship of the rechecked head its
 });
 
 test('MONO-484 qa.earlyStart is an optional boolean and never changes the merge gate', t => {
-  const f = recheckGate(t);
+  const f = secondBuildGate(t);
   for (const earlyStart of [undefined, true, false]) {
     const config = { ...f.config, qa: { ...f.config.qa, ...(earlyStart === undefined ? {} : { earlyStart }) } };
     assert.equal(qaDeliveryState({ ...f.input, config }).state, 'passed');
@@ -763,7 +750,7 @@ test('MONO-484 qa.earlyStart is an optional boolean and never changes the merge 
 });
 
 test('MONO-481 qa.screenCheck is an optional boolean and not part of the recipe fingerprint', t => {
-  const f = recheckGate(t);
+  const f = secondBuildGate(t);
   for (const screenCheck of [true, false]) {
     const config = { ...f.config, qa: { ...f.config.qa, screenCheck } };
     assert.equal(qaRecipeSource(config), 'config');
@@ -781,7 +768,7 @@ test('MONO-481 qa.screenCheck is an optional boolean and not part of the recipe 
 });
 
 test('MONO-528 qa.seats: a whole number of seats only for mobile, not part of the recipe fingerprint', t => {
-  const f = recheckGate(t);
+  const f = secondBuildGate(t);
   const mobile = { ...f.config, qa: { ...f.config.qa, mode: 'mobile', start: 'run --port $QA_PORT' } };
   const seats = { ...mobile, qa: { ...mobile.qa, seats: 3 } };
   assert.equal(qaRecipeSource(seats), 'config', 'qa.seats: 3 with mode mobile is valid');
@@ -798,8 +785,8 @@ test('MONO-528 qa.seats: a whole number of seats only for mobile, not part of th
   assert.notEqual(qaRecipeDigest({ ...seats, qa: { ...seats.qa, forbiddenActions: [...seats.qa.forbiddenActions, 'Do not stop a neighbour run'] } }), qaRecipeDigest(seats));
 });
 
-test('MONO-484 review: switching the product recipe refuses carried items', t => {
-  const f = recheckGate(t);
+test('MONO-484 review: switching the product recipe refuses the saved pass', t => {
+  const f = secondBuildGate(t);
   assert.equal(qaDeliveryState(f.input).state, 'passed');
   const mobile = { ...f.config, qa: { ...f.config.qa, mode: 'mobile', start: 'run --port $QA_PORT' } };
   const result = qaDeliveryState({ ...f.input, config: mobile });
@@ -810,24 +797,20 @@ test('MONO-484 review: switching the product recipe refuses carried items', t =>
 });
 
 test('MONO-484 review 2: the saved current fingerprint must match the live recipe, not be replaced by it', t => {
-  const f = recheckGate(t);
+  const f = secondBuildGate(t);
   const r1 = qaRecipeDigest(f.config), r2 = '0'.repeat(64);
   const file = path.join(f.dir(f.head), 'task-expected.json'), saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   // Prior R1, current saved R2, live config R1: refused at the gate as at the certificate check.
   fs.writeFileSync(file, JSON.stringify({ ...saved, recipeDigest: r2 }));
   let result = qaDeliveryState(f.input);
   assert.equal(result.state, 'failed'); assert.match(result.reason, /recipe changed/);
-  // Missing current fingerprint on a recheck is refused too.
-  const { recipeDigest, ...missing } = saved; fs.writeFileSync(file, JSON.stringify(missing));
-  result = qaDeliveryState(f.input);
-  assert.equal(result.state, 'failed'); assert.match(result.reason, /recipe changed/);
   fs.writeFileSync(file, JSON.stringify({ ...saved, recipeDigest: r1 }));
   assert.equal(qaDeliveryState(f.input).state, 'passed');
 });
 
-test('MONO-484 review: an early pass on a head that never got green Ship carries but never opens the gate', t => {
-  const f = recheckGate(t);
-  // Head A was tested early, failed, and was replaced by B before its Ship went green: B carries from it.
+test('MONO-484 review: an early pass on a head that never got green Ship never opens the gate', t => {
+  const f = secondBuildGate(t);
+  // Head A was tested early, failed, and was replaced by B before its Ship went green.
   assert.equal(qaDeliveryState(f.input).state, 'passed');
   // A alone never opens merge: without A's own green ship certificate the gate refuses.
   f.state.tasks[f.issue].head = f.prevHead; f.saveState();
@@ -836,12 +819,11 @@ test('MONO-484 review: an early pass on a head that never got green Ship carries
     assert.equal(result.state, 'failed'); assert.match(result.reason, /ship (?:report|certificate)|Head SHA|head/i);
   }
   // Even with A's ship certificate, A's own verdict is failed.
-  // MONO-503: with B on disk, A also reads as a pass without a recheck block, refused before its verdict.
-  assert.match(qaDeliveryState({ ...f.input, head: f.prevHead, shipCertificate: f.ship(f.prevHead) }).reason, /second pass/);
+  assert.match(qaDeliveryState({ ...f.input, head: f.prevHead, shipCertificate: f.ship(f.prevHead) }).reason, /failed/);
 });
 
-test('MONO-503 the gate opens with successor bugs, lists them, and refuses a second pass without recheck', t => {
-  const f = recheckGate(t);
+test('MONO-503 the gate opens with successor bugs, and lists them', t => {
+  const f = secondBuildGate(t);
   const file = path.join(f.dir(f.head), 'task-report.json');
   const cert = JSON.parse(JSON.parse(fs.readFileSync(file, 'utf8')).certificate.replace(/^mono-qa certificate\n/, ''));
   cert.items[1] = { ...cert.items[1], outcome: 'failed', reason: 'Hint offset' };
@@ -849,15 +831,6 @@ test('MONO-503 the gate opens with successor bugs, lists them, and refuses a sec
   fs.writeFileSync(file, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }));
   assert.deepEqual(core({ ...qaDeliveryState(f.input), successors: qaDeliveryState(f.input).successors.map(({ found, ...bug }) => bug) }), { state: 'passed', reason: 'task QA passed',
     successors: [{ ...cert.bugs[0], head: f.head, scope: 'task' }] });
-  const expectedFile = path.join(f.dir(f.head), 'task-expected.json');
-  const { recheck, ...plain } = JSON.parse(fs.readFileSync(expectedFile, 'utf8'));
-  fs.writeFileSync(expectedFile, JSON.stringify(plain));
-  // A full pass: C1 is checked live on this head too.
-  const live = path.join(f.dir(f.head), 'c1.cast'); fs.writeFileSync(live, 'scratch recording');
-  const { carriedFrom, ...c1 } = cert.items[0]; cert.items[0] = { ...c1, evidence: [live] };
-  fs.writeFileSync(file, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }));
-  const result = qaDeliveryState(f.input);
-  assert.equal(result.state, 'failed'); assert.match(result.reason, /second pass/);
 });
 
 // MONO-520: the gate reads the four lists before the verdict and hands them out in every connected state.
@@ -959,9 +932,10 @@ const at = minutes => new Date(Date.parse('2026-11-29T17:51:00Z') + minutes * 60
 function passGate(t) {
   const f = kindGate(t, structuredClone(passData));
   // Steps and pauses name their pass (MONO-529 review 3); every pass of these tests is pass 1 when it steps.
-  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task', pass: 1, shipCertificate: f.input.shipCertificate };
+  const proof = path.join(f.root, 'proof.txt'); fs.writeFileSync(proof, 'seen');
+  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task', pass: 1, shipCertificate: f.input.shipCertificate, evidence: [proof] };
   const publish = pass => { f.cert.pass = pass; f.save(); };
-  return { ...f, base, publish, progress: () => JSON.parse(fs.readFileSync(progressFile(f.root, f.issue, f.head, 'task'), 'utf8')) };
+  return { ...f, proof, base, publish, progress: () => JSON.parse(fs.readFileSync(progressFile(f.root, f.issue, f.head, 'task'), 'utf8')) };
 }
 
 test('MONO-521 AE3: a pass cut by the request limit waits, resumes from the first item without a result and closes on its own certificate', t => {
@@ -1010,6 +984,70 @@ test('MONO-521 another key (recipe, expectations) starts a full pass with a new 
   f.publish(2);
   assert.match(settlePass({ ...f.base, config, now: at(30) }).reason, /not of pass 3/);
   assert.equal(qaDeliveryState({ ...f.input, config }).state, 'waiting');
+});
+
+test('MONO-1135: a continued pass keeps only passed items with their evidence in place; the rest is checked again', t => {
+  const f = passGate(t), gone = path.join(f.root, 'gone.txt');
+  const launch = now => openQaPass({ ...f.base, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
+    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.cast'), now }).progress;
+  const step = (item, result, evidence = [f.proof], pass = 1) => recordStep({ ...f.base, pass, item, result, evidence, now: at(1) });
+  const resume = pass => startPass({ ...f.base, pass, config: f.config, now: at(5) });
+  launch(at(0));
+  assert.throws(() => step('A1', 'passed', [f.proof + '.none']), /evidence is missing or empty/);
+  assert.throws(() => step('A1', 'passed', []), /passed needs its evidence/);
+  for (const result of ['failed', 'unverified']) {
+    step('A1', result);
+    assert.deepEqual(resume().pending, ['A1', 'L1', 'V2'], `${result} is not a proof`);
+  }
+  step('A1', 'passed'); step('L1', 'failed');
+  fs.writeFileSync(gone, 'seen'); step('V2', 'passed', [gone]); fs.rmSync(gone);
+  assert.deepEqual(resume().pending, ['L1', 'V2'], 'the evidence of V2 is gone');
+  step('L1', 'failed');
+  const second = launch(at(10));
+  assert.deepEqual([second.action, second.pass, second.proved, second.pending], ['start', 2, ['A1'], ['L1', 'V2']]);
+  assert.deepEqual(f.progress().results, { A1: { result: 'passed', at: at(1), evidence: [f.proof], inherited: true } });
+  pausePass({ ...f.base, pass: 2, reason: 'invalid', now: at(11), journal: null });
+  const dead = { ...f.base, pass: 2, now: at(11), journal: null };
+  assert.throws(() => pausePass({ ...dead, reason: 'limit' }), /no open pass/, 'nothing brings an invalid pass back');
+  f.publish(2);
+  assert.throws(() => settlePass({ ...dead, config: f.config }), /no open pass/);
+  assert.match(qaDeliveryState(f.input).reason, /declared invalid/);
+  assert.deepEqual(launch(at(12)).pending, ['A1', 'L1', 'V2']);
+});
+
+test('MONO-1135: a GPT line `passed` without evidence is no result: it neither proves an item nor lifts a failure', t => {
+  const f = passGate(t);
+  const launch = now => openQaPass({ ...f.base, config: f.config, family: 'gpt', model: 'fixture-model', effort: 'high',
+    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.cast'), now }).progress;
+  const write = (...lines) => { const file = f.progress().itemsFile; fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, lines.map(line => JSON.stringify(line)).join('\n')); };
+  const line = (id, outcome, evidence) => ({ id, outcome, evidence });
+  launch(at(0));
+  write(line('A1', 'failed', [f.proof]), line('A1', 'passed', []), line('V2', 'passed', [f.proof]));
+  assert.deepEqual(launch(at(1)).pending, ['A1', 'L1']);
+  // The second launch fails the kept item: an empty `passed` after it does not make the certificate green.
+  write(line('V2', 'failed', [f.proof]), line('V2', 'passed', []));
+  f.publish(2);
+  assert.match(settlePass({ ...f.base, pass: 2, config: f.config, now: at(2) }).reason, /other results than the pass recorded for V2/);
+});
+
+test('MONO-1135: a pass closed with a certificate is never continued, and another build starts from nothing', t => {
+  const f = passGate(t);
+  const launch = (now, head = f.head) => openQaPass({ ...f.base, head, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
+    mainVideo: path.join(f.root, 'qa', f.issue, head, 'pass.cast'), now }).progress;
+  launch(at(0));
+  for (const [n, item] of ['A1', 'L1', 'V2'].entries())
+    recordStep({ ...f.base, item, result: item === 'L1' ? 'failed' : 'passed', now: at(n + 1) });
+  // The interrupted pass has proved items; a new build does not take them.
+  const next = 'c'.repeat(40), nextDir = path.join(f.root, 'qa', f.issue, next);
+  fs.mkdirSync(nextDir, { recursive: true });
+  fs.writeFileSync(path.join(nextDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: next, evidenceRoot: nextDir }));
+  assert.deepEqual(launch(at(5), next).pending, ['A1', 'L1', 'V2']);
+  f.publish(1);
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(6) }).action, 'closed');
+  const again = launch(at(7));
+  assert.deepEqual([again.pass, again.pending, again.proved], [2, ['A1', 'L1', 'V2'], undefined]);
+  assert.deepEqual(f.progress().results, {});
 });
 
 test('MONO-1135: a release check lists every change since the previous release, risky and unrecorded first', t => {
@@ -1157,7 +1195,7 @@ test('MONO-521 settle refuses a report of another build or without outcomes; an 
   assert.deepEqual([held.state, /not the certificate pass 1 was closed with/.test(held.reason)], ['waiting', true]);
 });
 
-test('MONO-521 a recheck and a release pass over the same items have different keys', t => {
+test('MONO-521 a change and a release pass over the same items have different keys', t => {
   const f = passGate(t);
   f.expected.purpose = 'change'; f.save();
   startPass({ ...f.base, config: f.config, now: at(0) });
@@ -1790,11 +1828,11 @@ test('MONO-529 review 3: publish writes a kind-less report under the task mutex 
 });
 
 // MONO-529 finding 1: expectations without kind keep 0.58 (v0.58.0 returns `passed`, «task QA passed» for this green
-// report whatever lies beside it): no progress file starts, and an open one left by a host never holds the gate.
-test('MONO-529 finding 1: a kind-less build has no progress file; an open one beside a green report keeps it passed as in 0.58', t => {
+// report whatever lies beside it): an open progress file left by a host never holds the gate.
+test('MONO-529 finding 1: on a kind-less build an open progress file beside a green report keeps it passed as in 0.58', t => {
   const f = fixture(t); f.save(); f.saveState();
   const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task' };
-  assert.throws(() => startPass({ ...base, config: f.config }), /expectations without kind keep the old rules/);
+  assert.equal(startPass({ ...base, config: f.config }).action, 'start');
   fs.writeFileSync(progressFile(f.root, f.issue, f.head, 'task'), JSON.stringify({ issue: f.issue, head: f.head, scope: 'task', pass: 2,
     results: {}, steps: [{ at: '2026-12-01T00:00:00.000Z', stand: 'failed' }], pauses: [{ at: '2026-12-01T00:01:00.000Z', reason: 'stand' }], closedAt: null }));
   assert.deepEqual(core(qaDeliveryState(f.input)), { state: 'passed', reason: 'task QA passed' });

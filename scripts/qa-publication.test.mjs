@@ -371,11 +371,10 @@ test('a replacement run on the same head cannot confirm the previous run', t => 
   assert.equal(f.gate().state, 'passed', 'a late retry of the first launch does not revoke the second receipt');
 });
 
-test('opening a behavior pass with kind-less items still creates a launch', t => {
+test('MONO-1135: a behavior pass with kind-less items saves its results and settles like any other', t => {
   const f = fixture(t, { kinded: false });
   const opened = f.open();
-  assert.equal(opened.progress, null);
-  assert.equal(fs.existsSync(f.files.progress), false);
+  assert.deepEqual([opened.progress.action, opened.progress.pending], ['start', ['C1']]);
   assert.equal(JSON.parse(fs.readFileSync(f.files.launch)).id, opened.launch.id);
   save(f, opened);
   assert.match(f.gate().reason, /не опубликовано/);
