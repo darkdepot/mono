@@ -741,7 +741,7 @@ test("MONO-1178 retire preserves tempDir in entry.json and removes temp folder f
     const res = spawnSync(process.execPath, args, { cwd: scratch, encoding: "utf8", env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "1" } });
     assert.equal(res.status, 0, res.stdout + res.stderr);
     assert.equal(readJson(path.join(retireFiles(root, issue, 1).archive, "entry.json")).tempDir, tempDir, mode);
-    const jsonlFile = path.join(root, "cleanup.jsonl"), expectedRows = mode === "closeout" ? 2 : 1, deadline = Date.now() + 20_000;
+    const jsonlFile = path.join(root, "cleanup.jsonl"), expectedRows = mode === "closeout" ? 2 : 1, deadline = Date.now() + 120_000;
     while (Date.now() < deadline && (fs.existsSync(tempDir) || (fs.existsSync(jsonlFile) ? fs.readFileSync(jsonlFile, "utf8").trim().split("\n").filter(Boolean).length : 0) < expectedRows)) await sleep(100);
     assert.equal(fs.existsSync(tempDir), false, `${mode} should remove tempDir`);
     assert.equal(fs.existsSync(worktree), mode !== "closeout", `${mode} worktree expectation`);

@@ -1541,7 +1541,10 @@ function watcherProcessFixture(root) {
   const bin = path.join(root, 'bin');
   write(path.join(bin, 'ps'), '#!/usr/bin/env node\nconsole.log("fixture-start");\n');
   fs.chmodSync(path.join(bin, 'ps'), 0o700);
-  return { ...process.env, PATH: bin + path.delimiter + process.env.PATH };
+  // A real sleep of this Mac during the run would hold the watcher's events back.
+  const powerLog = path.join(root, 'no-sleep-pmset.log');
+  write(powerLog, '2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n');
+  return { ...process.env, MONO_POWER_LOG_FILE: powerLog, PATH: bin + path.delimiter + process.env.PATH };
 }
 
 test('watcher wakes the orchestrator on a parked or green attempt and repeats while it stands', async () => {
