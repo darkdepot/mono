@@ -53,9 +53,10 @@ node scripts/codex-entry.mjs inspect --codex-home "$CODEX_HOME"
 
 Normal Mono releases switch `current.json` without restarting ChatGPT: already
 running CLI, Desktop/ChatGPT, and Linear (`MONO_BOUND_PACK_ROOT`) tasks stay on
-their bound release while new tasks read the active pointer. Updating the
-entrypoint wrapper itself requires explicit `--update-entrypoint`, which defers
-cleanly while ChatGPT or Codex is running.
+their bound release while new tasks read the active pointer. An
+ordinary update also refreshes an older entrypoint wrapper. Rewriting a current
+one requires explicit `--update-entrypoint`, which defers while ChatGPT or Codex
+is running.
 
 ### Side-by-side release store (`scripts/pack-releases.mjs`)
 

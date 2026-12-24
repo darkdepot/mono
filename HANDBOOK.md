@@ -1959,8 +1959,8 @@ are decoupled from bundle `VERSION` (`scripts/validate-plugin.mjs`,
 `scripts/pack-release.mjs`, `scripts/release-notes.mjs`). `scripts/codex-entry.mjs`
 connects Codex CLI, Desktop/ChatGPT, and Linear workers to side-by-side releases
 via `~/.mono-agent-workflow/releases/current.json` and `MONO_BOUND_PACK_ROOT`
-without restarting ChatGPT; explicit entrypoint
-updates (`--update-entrypoint`) defer while ChatGPT runs. Verified by
+without restarting ChatGPT; ordinary updates refresh an older entrypoint, a forced
+rewrite (`--update-entrypoint`) defers while ChatGPT runs. Verified by
 `scripts/codex-entry.test.mjs`.
 
 `scripts/host-entry.mjs` connects Claude profiles (`~/.claude`, `~/.claude-depot`,
