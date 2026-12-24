@@ -46,9 +46,9 @@ const FAIL_CMD = { command: process.execPath, args: ["-e", "process.exit(42)"] }
 const CI_PIN = { check: "validate", waitSec: 900 };
 const REPO_SLUG = "owner/repo";
 
-// Regexes from .claude/skills/session-audit/scripts/measure.mjs (U7/U1 contract).
-const MEASURE_CI_START = /ci wait start ([0-9a-f]{40})\b/;
-const MEASURE_CI_END = /ci wait end ([0-9a-f]{40})\s+(\S+)/;
+// Collector log lines around the CI wait (HANDBOOK.md).
+const CI_WAIT_START = /ci wait start ([0-9a-f]{40})\b/;
+const CI_WAIT_END = /ci wait end ([0-9a-f]{40})\s+(\S+)/;
 
 function makeCollectorEnv(t, {
   issue = "MONO-885",
@@ -507,7 +507,7 @@ test("MONO-1085 / MONO-885 U9: ship-pr.mjs ready evaluates latest HEAD checks on
   assert.equal(greptileIgnored.ok, true);
 });
 
-test("MONO-1102 e2e: non-Mono ciVerification repo overlaps gh check-runs with review CLI and emits measure.mjs ci wait start/end lines", async t => {
+test("MONO-1102 e2e: non-Mono ciVerification repo overlaps gh check-runs with review CLI and logs ci wait start/end lines", async t => {
   const env = makeCollectorEnv(t, {
     issue: "APP-1102",
     hostVerification: true,
@@ -624,12 +624,12 @@ process.exit(1);
     `CI (${ciEv.start}-${ciEv.end}) and review (${revEv.start}-${revEv.end}) must overlap concurrently`);
 
   const logLines = env.readLog().trim().split("\n");
-  const starts = logLines.filter(line => MEASURE_CI_START.test(line));
-  const ends = logLines.filter(line => MEASURE_CI_END.test(line));
+  const starts = logLines.filter(line => CI_WAIT_START.test(line));
+  const ends = logLines.filter(line => CI_WAIT_END.test(line));
   assert.equal(starts.length, 1, "parallel CI watch logs ci wait start");
   assert.equal(ends.length, 1, "parallel CI watch logs ci wait end");
-  assert.equal(MEASURE_CI_START.exec(starts[0])[1], head);
-  assert.deepEqual(MEASURE_CI_END.exec(ends[0]).slice(1, 3), [head, "success"]);
+  assert.equal(CI_WAIT_START.exec(starts[0])[1], head);
+  assert.deepEqual(CI_WAIT_END.exec(ends[0]).slice(1, 3), [head, "success"]);
 });
 
 function makeMonoParallelEnv(t, { issue = "MONO-1078", waitSec = 3600, hostVerification = true } = {}) {
