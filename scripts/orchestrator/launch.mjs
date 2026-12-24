@@ -49,12 +49,8 @@ export function checkCodexCompatibility() {
 }
 
 const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
-const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
 export const attemptLockFile = (root, issue) => path.join(root, "locks", `${issue}.lock`);
-export function attemptTempDirName(issue, attempt) {
-  if (!ISSUE_KEY_RE.test(issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1) return null;
-  return `mono-${issue}-a${attempt}`;
-}
+export const TEMP_DIR_RE = /^mono-[A-Za-z0-9]{6}$/u;
 export function isOwnedCanonicalDir(target) {
   if (typeof target !== "string" || !path.isAbsolute(target)) return false;
   let st;
@@ -64,25 +60,19 @@ export function isOwnedCanonicalDir(target) {
   try { return fs.realpathSync(target) === target; } catch { return false; }
 }
 function prepareAttemptTempDir(entry) {
-  const name = attemptTempDirName(entry?.issue, entry?.attempt);
-  if (!name) return { tempDir: null, created: false };
-  const recorded = typeof entry.tempDir === "string" && entry.tempDir.length > 0;
-  let dir;
-  if (recorded) {
-    if (!path.isAbsolute(entry.tempDir) || path.basename(entry.tempDir) !== name) return { tempDir: null, created: false };
-    dir = entry.tempDir;
-  } else {
-    try { dir = path.join(fs.realpathSync(os.tmpdir()), name); }
-    catch { return { tempDir: null, created: false }; }
+  const existing = entry?.tempDir;
+  if (typeof existing === "string" && TEMP_DIR_RE.test(path.basename(existing)) && isOwnedCanonicalDir(existing)) {
+    return { tempDir: existing, created: false };
   }
-  let created = false;
-  try { fs.mkdirSync(dir, { mode: 0o700 }); created = true; }
-  catch (error) { if (!recorded || error?.code !== "EEXIST") return { tempDir: null, created: false }; }
-  if (!isOwnedCanonicalDir(dir)) {
-    if (created) { try { fs.rmdirSync(dir); } catch {} }
-    return { tempDir: null, created: false };
+  let dir = null;
+  try {
+    dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "mono-"));
+    if (TEMP_DIR_RE.test(path.basename(dir)) && isOwnedCanonicalDir(dir)) return { tempDir: dir, created: true };
+    fs.rmdirSync(dir);
+  } catch {
+    if (dir) { try { fs.rmdirSync(dir); } catch {} }
   }
-  return { tempDir: dir, created };
+  return { tempDir: null, created: false };
 }
 export const workersLockFile = root => path.join(root, "workers.lock");
 export function readRegistrySafe(root) {

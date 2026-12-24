@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain, withLock } from "./runtime.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
-import { attemptLockFile, attemptTempDirName, isOwnedCanonicalDir } from "./orchestrator/launch.mjs";
+import { attemptLockFile, isOwnedCanonicalDir, TEMP_DIR_RE } from "./orchestrator/launch.mjs";
 import { reviewSessionsDirectory } from "./review-rounds.mjs";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -294,13 +294,11 @@ function checkWorkersAbsent(root, issue, attempt = null, tempDir = null) {
   const res = readPlainJson(path.join(root, "workers.json"));
   if (res.status === "missing") return { ok: true };
   if (res.status !== "ok" || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) return { ok: false, reason: "workers.json unreadable" };
-  if (attempt !== null && tempDir !== null) {
-    const targetNorm = normPath(safeRealpath(tempDir) ?? path.resolve(tempDir));
-    for (const cur of Object.values(res.data)) {
-      if (typeof cur?.tempDir === "string" && path.isAbsolute(cur.tempDir)) {
-        const curNorm = normPath(safeRealpath(cur.tempDir) ?? path.resolve(cur.tempDir));
-        if (curNorm === targetNorm) return { ok: false, reason: "tempDir is registered in workers.json" };
-      }
+  if (tempDir !== null) {
+    const target = normPath(safeRealpath(tempDir) ?? path.resolve(tempDir));
+    if (Object.values(res.data).some(cur => typeof cur?.tempDir === "string" && path.isAbsolute(cur.tempDir) &&
+        normPath(safeRealpath(cur.tempDir) ?? path.resolve(cur.tempDir)) === target)) {
+      return { ok: false, reason: "tempDir is registered in workers.json" };
     }
   }
   if (!Object.hasOwn(res.data, issue)) return { ok: true };
@@ -522,18 +520,17 @@ function repoWorktreesFor(worktree) {
   return mainSt && !mainSt.isSymbolicLink() && mainSt.isDirectory() && safeLstat(path.join(mainRepo, ".git")) ? listWorktrees(mainRepo) : null;
 }
 
-function removeTempDir({ root, issue, attempt, entry, getBusy, dryRun = false }) {
+function removeTempDir({ root, issue, attempt, entry, busy, dryRun = false }) {
   const tempDir = entry.tempDir;
   const out = (action, reason, extra = {}) => ({ action, reason, path: typeof tempDir === "string" ? tempDir : null, files: 0, bytes: 0, ...extra });
   try {
-    const expectedName = attemptTempDirName(issue, attempt);
-    if (!expectedName || typeof tempDir !== "string" || !path.isAbsolute(tempDir)) return out("keep", "invalid tempDir path");
-    if (path.basename(tempDir) !== expectedName) return out("keep", `tempDir basename is not ${expectedName}`);
+    if (typeof tempDir !== "string" || !path.isAbsolute(tempDir)) return out("keep", "invalid tempDir path");
+    if (!TEMP_DIR_RE.test(path.basename(tempDir))) return out("keep", "tempDir basename does not match mono-XXXXXX");
     const workers = checkWorkersAbsent(root, issue, attempt, tempDir);
     if (!workers.ok) return out("keep", workers.reason);
     if (!safeLstat(tempDir)) return out("keep", "tempDir absent");
     if (!isOwnedCanonicalDir(tempDir)) return out("keep", "not a real canonical directory of current user");
-    const busyCheck = checkBusy(tempDir, getBusy(), "tempDir");
+    const busyCheck = checkBusy(tempDir, busy === undefined ? readBusySnapshot() : busy, "tempDir");
     if (!busyCheck.ok) return out("keep", busyCheck.reason);
     const entries = repoWorktreesFor(entry.worktree);
     if (!entries) return out("keep", "git worktree list failed");
@@ -562,12 +559,9 @@ export async function cleanAttempt(root, issue, attempt, { dryRun = false, busy 
     const entry = readPlainJson(path.join(files.archive, "entry.json")).data;
     if (!entry || entry.issue !== issue || entry.attempt !== attempt) return record({ action: "keep", reason: "missing or mismatched retired/entry.json" });
 
-    let snapshot;
-    const getBusy = () => (snapshot === undefined ? (snapshot = busy === undefined ? readBusySnapshot() : busy) : snapshot);
-
     let tempRow = null;
     if (entry.tempDir !== undefined && entry.tempDir !== null) {
-      tempRow = record(removeTempDir({ root, issue, attempt, entry, getBusy, dryRun }));
+      tempRow = record(removeTempDir({ root, issue, attempt, entry, busy, dryRun }));
     }
 
     if (receipt.mode !== "closeout") {
@@ -589,7 +583,7 @@ export async function cleanAttempt(root, issue, attempt, { dryRun = false, busy 
     const wtList = listWorktrees(probe === trimDir ? path.dirname(path.dirname(trimDir)) : probe), mainWorktree = wtList ? safeRealpath(wtList[0].path) : null;
     if (!mainWorktree) return withTemp(record({ path: probe, action: "keep", reason: "git worktree list failed" }));
     if (worktree !== path.join(mainWorktree, ".worktrees", issue)) return withTemp(record({ path: worktree, action: "keep", reason: "worktree path is not <main>/.worktrees/<ISSUE>" }));
-    return withTemp(record(await removeWorktree({ root, issue, worktree, mergedHead, busy: getBusy(), dryRun })));
+    return withTemp(record(await removeWorktree({ root, issue, worktree, mergedHead, busy, dryRun })));
   } catch (error) { return record({ action: "keep", reason: `error: ${oneLine(error)}` }); }
 }
 
