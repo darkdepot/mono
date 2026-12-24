@@ -165,7 +165,7 @@ async function runClaude(live,argv){
 // does not reach Codex, so every reply opens the same thread through resume.
 async function runCodex(live,argv){
   const files=()=>rolloutFiles(process.env.CODEX_HOME),before=files(),read=reader(before),started=Date.now();
-  let thread=argv[1]==='resume'?argv.at(-2):null,file=before.find(name=>thread&&name.includes(thread));
+  let thread=argv.includes('resume')?argv.at(-2):null,file=before.find(name=>thread&&name.includes(thread));
   launch(live,argv);
   for(;;){
     checkHost(live,file?0:started);

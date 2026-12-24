@@ -3649,7 +3649,7 @@ test('regression(astra-r1 #10): RecordDump and collectRecordDump collect and ver
   const stepTrace=path.join(req.outputDir,'trace.jsonl');
   fs.mkdirSync(req.outputDir,{recursive:true});
   const rows=timed([
-   call('ws',MONOTEST_WORKSPACE_PROOFS.new.tool,MONOTEST_WORKSPACE_PROOFS.new.input),res('ws',{id:'u1',organization:{id:'org1',name:'Mono Test'}}),
+   call('ws',MONOTEST_WORKSPACE_PROOFS.new.tool,MONOTEST_WORKSPACE_PROOFS.new.input),res('ws',{user:{id:'u1',organization:{id:'org1',name:'Mono Test'}}}),
    call('lp','mcp__monotest__ListProjects',{view:{type:'All'},archiveMode:'all',limit:50,skip:0}),res('lp',{entities:[],hasMore:false}),
    terminal,
   ],'2026-12-22T07:00:00Z');
@@ -3984,7 +3984,7 @@ const callExec=(cid,code,out)=>{
  push({type:'response_item',payload:{type:'function_call_output',call_id:cid,output:typeof out==='string'?out:JSON.stringify(out)}});
 };
 if(prompt.includes('подтверди пространство')||prompt.includes('вызови mcp__monotest__')){
- callExec('ws-new','const r = await tools.mcp__monotest__GetCurrentUser({"select":{"organization":true}}); text(r);',{id:'u1',organization:{id:'org1',name:'Mono Test'}});
+ callExec('ws-new','const r = await tools.mcp__monotest__GetCurrentUser({"select":{"organization":true}}); text(r);',{user:{id:'u1',organization:{id:'org1',name:'Mono Test'}}});
 }else{
  const m=prompt.match(/Выполни ровно один MCP (\\w+) с аргументами (\\{.*\\})\\. Через exec/);
  if(!m)throw new Error('unexpected dump prompt: '+prompt);
@@ -4046,7 +4046,7 @@ rl.on('line',line=>{
  const text=(msg.message?.content??[]).map(b=>b.text??'').join('\\n');
  if(text.includes('подтверди пространство')||text.includes('GetCurrentUser')){
   emit({type:'assistant',message:{content:[{type:'tool_use',id:'ws-1',name:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}}}]}});
-  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:'ws-1',content:JSON.stringify({id:'u1',organization:{id:'org1',name:'Mono Test'}})}]}});
+  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:'ws-1',content:JSON.stringify({user:{id:'u1',organization:{id:'org1',name:'Mono Test'}}})}]}});
   emit({type:'result',subtype:'success'});
   return;
  }

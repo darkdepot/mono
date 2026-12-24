@@ -475,7 +475,7 @@ test('regression(astra-r1 #10): runSuite accepts pinned new-set GetCurrentUser w
   const baseSel=f.select();
   const selection={...baseSel,hosts:['codex'],expectedItems:baseSel.expectedItems.filter(i=>i.host==='codex')};
   const baseReq=suiteRequest(f,selection);
-  const newProof={tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Mono Test'};
+  const newProof={tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['user','organization','name'],equals:'Mono Test'};
   const seenProofs=[];
   const ok=await runSuite({...baseReq,workspaceProof:newProof},async r=>{
     seenProofs.push(r.workspaceProof);
@@ -486,10 +486,10 @@ test('regression(astra-r1 #10): runSuite accepts pinned new-set GetCurrentUser w
   assert(seenProofs.length>0&&seenProofs.every(p=>p.tool==='mcp__monotest__GetCurrentUser'&&p.input?.select?.organization===true));
   // Missing select.organization or wrong path/equals MUST be rejected before launching any host.
   for(const badProof of [
-    {tool:'mcp__monotest__GetCurrentUser',input:{},path:['organization','name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{},path:['user','organization','name'],equals:'Mono Test'},
     {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['name'],equals:'Mono Test'},
-    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Prod Space'},
-    {tool:'mcp__monotest__SearchEntities',input:{},path:['organization','name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['user','organization','name'],equals:'Prod Space'},
+    {tool:'mcp__monotest__SearchEntities',input:{},path:['user','organization','name'],equals:'Mono Test'},
   ]){
     await assert.rejects(()=>runSuite({...baseReq,workspaceProof:badProof},()=>{throw new Error('must not run');}),/workspace proof/);
   }
@@ -1116,7 +1116,7 @@ test('regression(astra-r2 #10): runSuite defaults to pinned GetCurrentUser works
   for(const proof of seen){
     assert.equal(proof.tool,'mcp__monotest__GetCurrentUser');
     assert.deepEqual(proof.input,{select:{organization:true}});
-    assert.deepEqual(proof.path,['organization','name']);
+    assert.deepEqual(proof.path,['user','organization','name']);
     assert.equal(proof.equals,'Mono Test');
   }
 });
