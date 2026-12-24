@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { qaDeliveryState, qaRecipeDigest } from './qa-gate.mjs';
 import { qaRecipeSource, validateQaConfig, qaBeforeMerge, qaEarlyStart } from './qa-recipe.mjs';
 import { setupStatus, askOwner, recordAnswer, writeRecipe, recordFailure, SETUP_LOG } from './qa-setup.mjs';
@@ -61,6 +61,13 @@ test('a product without the owner answer never starts QA: it is asked once, rele
   assert.throws(() => askOwner({ ...f, ...question }), /already asked/);
   assert.deepEqual(gate(f), unanswered, 'no answer: the merge goes on without QA');
   assert.deepEqual(snapshot(f.repo), before, 'asking writes nothing into the product');
+});
+
+test('two orchestrators asking at once give the owner one question', async t => {
+  const f = product(t, oldShape());
+  const ask = () => new Promise(done => execFile(process.execPath, [path.join(import.meta.dirname, 'qa-setup.mjs'), 'ask', '--root', f.root, '--repo', f.repo,
+    ...Object.entries(question).flatMap(([key, value]) => ['--' + key, value])], error => done(error ? 1 : 0)));
+  assert.deepEqual((await Promise.all([ask(), ask(), ask()])).sort(), [0, 1, 1]);
 });
 
 test('the owner says no: QA is off with or without a recipe, even for a risky task', t => {

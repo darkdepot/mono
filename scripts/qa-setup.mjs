@@ -8,6 +8,7 @@ import path from 'node:path';
 import { atomicJson, readJson, isMain } from './runtime.mjs';
 import { CONFIG_FILE, readGateConfig, writeChoice } from './settings.mjs';
 import { QA_SWITCHES, hasQaRecipe, qaRecipeSource, validateQaConfig } from './qa-recipe.mjs';
+import { withStateMutex } from './qa-mutex.mjs';
 import { TESTER_LINES, testerMode } from './qa-gate.mjs';
 
 export const SETUP_LOG = 'qa/setup.json';
@@ -66,13 +67,16 @@ export function writeRecipe({ root, repo, recipe, at = new Date().toISOString() 
 
 // MONO-1135: the one question to the owner. It needs a safe place to test in, so without one there is nothing to ask.
 export function askOwner({ root, repo, checks, place, data, at = new Date().toISOString() }) {
-  const status = setupStatus({ root, repo });
-  need(status.tester === 'ask', `no question needed: ${status.line}`);
-  need(!status.asked, `already asked on ${status.asked}; a release does not wait for the answer`);
-  for (const [key, value] of Object.entries({ checks, place, data }))
-    need(typeof value === 'string' && value.trim() && !/[\r\n]/.test(value), `--${key} needs one line; without a safe test place QA stays off: record it with \`fail\``);
-  append(root, { at, outcome: 'asked', checks: checks.trim(), place: place.trim(), data: data.trim() });
-  return { question: `Включить независимую проверку (QA) для этого продукта? Что проверяется: ${checks.trim()}. Где: ${place.trim()}. На каких данных: ${data.trim()}. Боевые данные и аккаунты QA не меняет. Без ответа QA не запускается, выпуски его не ждут.` };
+  checkPaths({ root, repo });
+  return withStateMutex(root, () => {
+    const status = setupStatus({ root, repo });
+    need(status.tester === 'ask', `no question needed: ${status.line}`);
+    need(!status.asked, `already asked on ${status.asked}; a release does not wait for the answer`);
+    for (const [key, value] of Object.entries({ checks, place, data }))
+      need(typeof value === 'string' && value.trim() && !/[\r\n]/.test(value), `--${key} needs one line; without a safe test place QA stays off: record it with \`fail\``);
+    append(root, { at, outcome: 'asked', checks: checks.trim(), place: place.trim(), data: data.trim() });
+    return { question: `Включить независимую проверку (QA) для этого продукта? Что проверяется: ${checks.trim()}. Где: ${place.trim()}. На каких данных: ${data.trim()}. Боевые данные и аккаунты QA не меняет. Без ответа QA не запускается, выпуски его не ждут.` };
+  });
 }
 export function recordAnswer({ root, repo, enabled, at = new Date().toISOString() }) {
   checkPaths({ root, repo });

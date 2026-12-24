@@ -5124,4 +5124,13 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   registerRisk(failed.root, 'MONO-423', 'standard');
   fs.renameSync(aside, certificate);
   assert.equal((await failed.call('merge', { afk: true })).state, 'merged');
+
+  // The owner's refusal of QA does lift it.
+  const declined = fixture(t);
+  const declinedGate = qaGate(declined, 'MONO-423', H, { green: true });
+  fs.unlinkSync(path.join(path.dirname(declinedGate), 'task-report.json'));
+  atomicJson(declinedGate, { issue: 'MONO-423', head: H, state: 'failed', reason: 'QA: crash', lists: null });
+  const own = JSON.parse(fs.readFileSync(declined.config, 'utf8'));
+  fs.writeFileSync(declined.config, JSON.stringify({ ...own, qa: { ...own.qa, enabled: false } }));
+  assert.equal((await declined.call('merge', { afk: true })).state, 'merged');
 });

@@ -675,8 +675,8 @@ export async function runDeploy(command, request, clock = {}) {
           catch { /* the polish input then asks for it */ }
         }
         // MONO-1135: unattended, a failure recorded on this head holds any task, and stays recorded, until a pass on it is
-        // green; settings and risk changed since do not lift it. A fresh failure replaces it below.
-        const prior = request.afk && !merged ? gateOf() : null;
+        // green; risk changed since does not lift it, only the owner's `qa.enabled: false` does. A fresh failure replaces it below.
+        const prior = request.afk && !merged && config?.qa?.enabled !== false ? gateOf() : null;
         if (prior?.state === 'failed' && !['passed', 'failed'].includes(qa.state) && seen?.tester?.state !== 'passed') return { state: 'blocked', outcome: null, qa: 'failed',
           reason: prior.reason, lists: prior.lists ?? undefined, lines: ['Не вливаю: тестировщик держит задачу.'] };
         if (qa.state === 'not-connected') {

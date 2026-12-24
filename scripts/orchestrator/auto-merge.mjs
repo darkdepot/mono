@@ -374,7 +374,8 @@ export function verifyQaForAutoMerge(
   if (!productConfig) return { ok: true, state: 'not-configured', reason: null };
 
   const effectiveRoot = root ?? (() => { try { return stateRoot(productConfig); } catch { return null; } })();
-  if (effectiveRoot && issue) {
+  // The owner's refusal also lifts a failure recorded before it.
+  if (effectiveRoot && issue && productConfig.qa?.enabled !== false) {
     const gatePath = path.join(effectiveRoot, 'qa', issue, head, 'gate.json');
     if (fs.existsSync(gatePath)) {
       try {
