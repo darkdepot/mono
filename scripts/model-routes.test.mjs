@@ -163,14 +163,14 @@ test('the review round runs the reviewer the attempt pinned, not the one a later
   const pins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
   // A later main moves the reviewer; the attempt keeps its own.
   fs.writeFileSync(path.join(p.repo, 'change.mjs'), 'export const value = 1;\n');
-  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: 'gpt-fixture-later' } } } } });
+  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: 'claude-fixture-later' } } } } });
   const later = attemptModelConfig(p.repo, head).config;
   const seenWith = async roles => {
     const seen = new Set();
     await runReviewRound({ worktree: p.repo, base, head, contract: 'Export value.', config: later, packRoot: OWN, ...(roles ? { roles } : {}) },
-      { runRole: async ({ route }) => { seen.add(route.model); throw new Error('fixture stop'); } });
+      { ensureLogin: async () => ({ status: 'fresh' }), runRole: async ({ route }) => { seen.add(route.model); throw new Error('fixture stop'); } });
     return [...seen];
   };
   assert.deepEqual(await seenWith(pins.roles), [pins.roles['code-review'].model]);
-  assert.deepEqual(await seenWith(null), ['gpt-fixture-later']);
+  assert.deepEqual(await seenWith(null), ['claude-fixture-later']);
 });
