@@ -30,8 +30,8 @@ test("extractIssueKey, formatDuration, and parseLedger (incl. timezone offsets)"
   assert.equal(extractIssueKey("P-MONO-434"), null);
   assert.equal(extractIssueKey("I-30"), null);
   assert.equal(extractIssueKey("P-MONO-434 MONO-1143 fix"), "MONO-1143");
-  assert.equal(extractIssueKey("sasha/MONO-1141-agent-time-report"), "MONO-1141");
-  assert.equal(extractIssueKey("sasha/fix-W-240-check"), "W-240");
+  assert.equal(extractIssueKey("owner/MONO-1141-agent-time-report"), "MONO-1141");
+  assert.equal(extractIssueKey("owner/fix-W-240-check"), "W-240");
 
   assert.equal(formatDuration(null), "нет данных");
   assert.equal(formatDuration(-5), "нет данных");
@@ -162,11 +162,11 @@ test("tasks take earliest of DISPATCHED and Linear startedAt, show unmeasured as
   );
 
   const mockGh = () => [
-    { number: 101, title: "MONO-201 (1/2)", head: { ref: "sasha/MONO-201-a" }, updated_at: "2026-12-23T10:20:00Z", merged_at: "2026-12-23T10:20:00Z" },
-    { number: 102, title: "MONO-201 (2/2)", head: { ref: "sasha/MONO-201-b" }, updated_at: "2026-12-23T10:30:00Z", merged_at: "2026-12-23T10:30:00Z" },
-    { number: 821, title: "MONO-1143: simple", head: { ref: "sasha/mono-1143" }, updated_at: "2026-12-23T18:19:08Z", merged_at: "2026-12-23T18:19:08Z" },
-    { number: 824, title: "MONO-1144: review", head: { ref: "sasha/mono-1144" }, updated_at: "2026-12-23T18:32:32Z", merged_at: "2026-12-23T18:32:32Z" },
-    { number: 825, title: "MONO-1149: unstarted", head: { ref: "sasha/mono-1149" }, updated_at: "2026-12-23T18:40:00Z", merged_at: "2026-12-23T18:40:00Z" },
+    { number: 101, title: "MONO-201 (1/2)", head: { ref: "owner/MONO-201-a" }, updated_at: "2026-12-23T10:20:00Z", merged_at: "2026-12-23T10:20:00Z" },
+    { number: 102, title: "MONO-201 (2/2)", head: { ref: "owner/MONO-201-b" }, updated_at: "2026-12-23T10:30:00Z", merged_at: "2026-12-23T10:30:00Z" },
+    { number: 821, title: "MONO-1143: simple", head: { ref: "owner/mono-1143" }, updated_at: "2026-12-23T18:19:08Z", merged_at: "2026-12-23T18:19:08Z" },
+    { number: 824, title: "MONO-1144: review", head: { ref: "owner/mono-1144" }, updated_at: "2026-12-23T18:32:32Z", merged_at: "2026-12-23T18:32:32Z" },
+    { number: 825, title: "MONO-1149: unstarted", head: { ref: "owner/mono-1149" }, updated_at: "2026-12-23T18:40:00Z", merged_at: "2026-12-23T18:40:00Z" },
   ];
 
   const full = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", linearJson: linearJsonPath, env: {}, ghJson: mockGh });
@@ -210,7 +210,7 @@ test("GraphQL response without identifier works with --project P-KEY (via projec
     id: "e54cc826-a96d-4719-95c1-a794c6c437ed",
     slugId: "4dd6786b546d",
     name: "Простые решения по умолчанию",
-    url: "https://linear.app/darkdepot/project/prostye-resheniya-po-umolchaniyu-4dd6786b546d",
+    url: "https://linear.app/example/project/prostye-resheniya-po-umolchaniyu-4dd6786b546d",
     teams: { nodes: [{ id: "5042d156-099a-4bcd-8880-447b1dea2ebe", key: "MONO", name: "Mono" }] },
     comments: {
       nodes: [
@@ -233,8 +233,8 @@ test("GraphQL response without identifier works with --project P-KEY (via projec
     issues: { nodes: [] },
   };
   const prs = [
-    { number: 821, title: "MONO-1143", head: { ref: "sasha/mono-1143" }, updated_at: "2026-12-23T18:19:08Z", merged_at: "2026-12-23T18:19:08Z" },
-    { number: 824, title: "MONO-1144", head: { ref: "sasha/mono-1144" }, updated_at: "2026-12-23T18:32:32Z", merged_at: "2026-12-23T18:32:32Z" },
+    { number: 821, title: "MONO-1143", head: { ref: "owner/mono-1143" }, updated_at: "2026-12-23T18:19:08Z", merged_at: "2026-12-23T18:19:08Z" },
+    { number: 824, title: "MONO-1144", head: { ref: "owner/mono-1144" }, updated_at: "2026-12-23T18:32:32Z", merged_at: "2026-12-23T18:32:32Z" },
   ];
 
   // 1. Live Linear API with --project P-MONO-434 resolves via project(id: $id) even without identifier in response
@@ -295,7 +295,7 @@ test("CLI --help, invalid LINEAR_API_KEY redaction, and fetchMergedPrs page-shif
   assert.equal(serialized.includes("SUPERSECRET"), false);
   assert.equal(serialized.includes("lin_api_"), false);
 
-  const makePr = (num) => ({ number: num, title: `PR #${num}`, head: { ref: `sasha/pr-${num}` }, updated_at: "2026-12-23T09:00:00Z", merged_at: "2026-12-23T09:00:00Z" });
+  const makePr = (num) => ({ number: num, title: `PR #${num}`, head: { ref: `owner/pr-${num}` }, updated_at: "2026-12-23T09:00:00Z", merged_at: "2026-12-23T09:00:00Z" });
   const merged = fetchMergedPrs("darkdepot/mono", Date.parse("2026-12-22T00:00:00Z"), Date.parse("2026-12-24T23:59:59Z"), (args) => {
     const ep = args[1] || "";
     if (ep.endsWith("&page=1")) return Array.from({ length: 100 }, (_, i) => makePr(200 - i));

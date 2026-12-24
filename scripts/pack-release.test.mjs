@@ -887,7 +887,7 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
       }]],
     ]),
     workflowRuns: new Map([[9002, {
-      id: 9002, path: ".github/workflows/validate.yml", event: "pull_request", head_branch: "sasha/release",
+      id: 9002, path: ".github/workflows/validate.yml", event: "pull_request", head_branch: "owner/release",
       head_sha: sameTreeCommit, status: "completed", conclusion: "success", run_attempt: 1,
       html_url: "https://github.com/example/mono/actions/runs/9002",
       head_repository: { full_name: "example/mono" },
@@ -919,7 +919,7 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
         details_url: "https://github.com/example/mono/actions/runs/51008023925/job/205",
       }]]]),
       workflowRuns: new Map([[51008023925, {
-        id: 51008023925, path: ".github/workflows/validate.yml", event: "pull_request", head_branch: "sasha/pr",
+        id: 51008023925, path: ".github/workflows/validate.yml", event: "pull_request", head_branch: "owner/pr",
         head_sha: r2.sha, status: "completed", conclusion: "success", run_attempt: 1,
         html_url: "https://github.com/example/mono/actions/runs/51008023925",
         head_repository: { full_name: "example/mono" },

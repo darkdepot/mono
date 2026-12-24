@@ -25,7 +25,7 @@
       "hostVerification": true
     },
     "preapply": {
-      "mandate": "https://linear.app/darkdepot/project/deshyovye-volny-melkaya-zadacha-prohodit-pak-bez-lishnih-krugov-7568245cece3#comment-bffb2598-8fc2-4c90-8ac7-51d61442efdb"
+      "mandate": "https://linear.app/example/project/deshyovye-volny-melkaya-zadacha-prohodit-pak-bez-lishnih-krugov-7568245cece3#comment-bffb2598-8fc2-4c90-8ac7-51d61442efdb"
     }
   },
   "landing": {
@@ -43,7 +43,7 @@
   },
   "issueOnlyLane": {
     "enabled": true,
-    "ownerPrincipal": "c7fe3bbe-1fbc-4f33-8758-6743528076f3"
+    "ownerPrincipal": "00000000-0000-4000-8000-000000000001"
   },
   "models": {
     "roles": {
@@ -110,7 +110,7 @@
           "risky",
           "riskyCritical"
         ],
-        "linearDecision": "https://linear.app/darkdepot/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
+        "linearDecision": "https://linear.app/example/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
         "by": "orchestrator",
         "date": "2026-11-27"
       },
@@ -149,7 +149,7 @@
           "risky",
           "riskyCritical"
         ],
-        "linearDecision": "https://linear.app/darkdepot/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
+        "linearDecision": "https://linear.app/example/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
         "by": "orchestrator",
         "date": "2026-11-27"
       },
@@ -188,7 +188,7 @@
           "risky",
           "riskyCritical"
         ],
-        "linearDecision": "https://linear.app/darkdepot/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
+        "linearDecision": "https://linear.app/example/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
         "by": "orchestrator",
         "date": "2026-11-27"
       }

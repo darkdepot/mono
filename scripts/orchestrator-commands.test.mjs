@@ -1267,12 +1267,12 @@ test("installed command workflow on scratch: refusals, dispatch, sessions, round
     try {
       await t.test("task-change-resume: an «Изменение задачи» link resumes the same session and reaches the reviewer; grants and risk never change", async () => {
         const resume = path.join(runtime, "orchestrator/resume.mjs"), resumeFile = path.join(scratch, "task-change.md"), requestFile = path.join(scratch, "resume-request.json");
-        const url = "https://linear.app/darkdepot/issue/MONO-999/fixture#comment-1";
+        const url = "https://linear.app/example/issue/MONO-999/fixture#comment-1";
         write(resumeFile, `Изменение задачи: ${url}\nRead the comment and follow it.\n`);
         write(requestFile, { root, issue: "MONO-999", resumeFile, workerWritableRoots: [...entry.workerWritableRoots, scratch] });
         const widened = run(process.execPath, [resume, "--request", requestFile]);
         assert.notEqual(widened.status, 0); assert.match(widened.stderr, /a risk or grant change is a new attempt on the same branch/u);
-        write(requestFile, { root, issue: "MONO-999", resumeFile, taskChange: "https://linear.app/darkdepot/issue/MONO-999/fixture#comment-2" });
+        write(requestFile, { root, issue: "MONO-999", resumeFile, taskChange: "https://linear.app/example/issue/MONO-999/fixture#comment-2" });
         const unquoted = run(process.execPath, [resume, "--request", requestFile]);
         assert.notEqual(unquoted.status, 0); assert.match(unquoted.stderr, /quoted in the resume file/u);
         write(requestFile, { root, issue: "MONO-999", resumeFile, taskChange: url });
@@ -2697,7 +2697,7 @@ else await withLock(path.join(q.evidenceRoot,q.head+'.collect.lock'),async()=>{
  }
  const envelope=${JSON.stringify(envelope)};
  atomicJson(${JSON.stringify(template.receipt)},envelope);
- if(mode==='task-change')atomicJson(path.join(path.dirname(q.pins.file),'task-changes.json'),[{number:1,url:'https://linear.app/darkdepot/issue/MONO-999/x#comment-tc',text:'Изменение задачи: scope narrowed',recordedAt:new Date().toISOString()}]);
+ if(mode==='task-change')atomicJson(path.join(path.dirname(q.pins.file),'task-changes.json'),[{number:1,url:'https://linear.app/example/issue/MONO-999/x#comment-tc',text:'Изменение задачи: scope narrowed',recordedAt:new Date().toISOString()}]);
  if(mode==='crash-after-receipt')process.exit(78);
  console.log('gate preflight: '+(mode==='signed-failure'?'fail: provider unavailable':'pass: collected'));
 });
@@ -3610,8 +3610,8 @@ test("MONO-690: standing-permission release verifies composition, owner approval
   const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args],
     { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main");
-  const permission = "https://linear.app/darkdepot/initiative/I-30#comment-fef16e23-af8f-4e53-9f29-9c9a7a8bee4f";
-  const smallFixPerm = "https://linear.app/darkdepot/project/probe#comment-small-fix";
+  const permission = "https://linear.app/example/initiative/I-30#comment-fef16e23-af8f-4e53-9f29-9c9a7a8bee4f";
+  const smallFixPerm = "https://linear.app/example/project/probe#comment-small-fix";
   const configFile = path.join(repo, ".agents", "mono-workflow.config.json");
   const writeConfig = ({ releases = { permission }, smallFixes = { permission: smallFixPerm } } = {}) => write(configFile, {
     schemaVersion: 1,

@@ -1491,8 +1491,8 @@ test("pending task-changes.json settlement guards against tampering while accept
   const rawActive = JSON.parse(fs.readFileSync(f.activeFile, "utf8"));
   rawActive.push({
     number: rawActive.length + 1,
-    url: `https://linear.app/darkdepot/issue/${f.mark.issue}/x#comment-pending`,
-    text: `https://linear.app/darkdepot/issue/${f.mark.issue}/x#comment-pending\nPending change.`,
+    url: `https://linear.app/example/issue/${f.mark.issue}/x#comment-pending`,
+    text: `https://linear.app/example/issue/${f.mark.issue}/x#comment-pending\nPending change.`,
     recordedAt: new Date().toISOString(),
     status: "pending",
     pending: { attempt: f.mark.attempt, thread_id: "cid-mark", pid: 55555, procStart: "start-mark", logOffset: 64 },

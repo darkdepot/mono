@@ -255,7 +255,7 @@ test('helper uses host scout defaults and role overrides without changing idea-h
   assert.equal(cli(['helper', '--host', 'unknown']).status, 1);
 }));
 
-for (const [host, manifestHash] of [['claude-code', '5f321ff06fcc9151fd09fead13f7bf9b28b675f56f2f6011141adfec7fde8534'], ['codex', '5b4edb3d5c2f1345932c1e91c7ebb51cb65b07556ccefc0b8c1ba4d637da78f5']]) {
+for (const [host, manifestHash] of [['claude-code', '01c8fc4b6542cafcc6d5262ac8f5cd14d953210922f254969a5ab62c4fc6746a'], ['codex', '997606c7cf26bf2c28e143d8a32fd3c998e5dfe70622238d980ff2140540ff4a']]) {
   test(`${host}: captured probe bytes retain the approved manifest`, () => {
     const directory = new URL(`./fixtures/idea-gate/probe/${host}/`, import.meta.url);
     const manifest = fs.readFileSync(new URL('MANIFEST.sha256', directory));

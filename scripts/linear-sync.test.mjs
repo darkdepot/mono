@@ -545,7 +545,7 @@ test("Round 2 #4: tryAutoMergeAttempt delegates issue-merged to runDeploy withou
     ghJson: () => ({
       merge_commit_sha: mergeSha,
       html_url: "https://github.com/acme/app/pull/88",
-      head: { ref: "sasha/ACME-88-feature" },
+      head: { ref: "owner/ACME-88-feature" },
       title: "ACME-88: Ship feature",
     }),
   });
