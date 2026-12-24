@@ -70,7 +70,7 @@ async function start(t,host,mode='normal'){
  const auth=path.join(root,'auth.json');fs.writeFileSync(auth,'{}');
  const saved=process.env.CLAUDE_CONFIG_DIR;process.env.CLAUDE_CONFIG_DIR=path.join(root,'claude');t.after(()=>{if(saved===undefined)delete process.env.CLAUDE_CONFIG_DIR;else process.env.CLAUDE_CONFIG_DIR=saved;});
  const recording=await startRecording(path.join(root,'recording'));t.after(recording.close);
- const request={host,cwd:root,packRoot:process.cwd(),authFile:auth,live:{dir:recording.dir,socket:recording.socket},testedVersion:'0.89.0',timeoutMs:60_000,idleMs:100,
+ const request={host,cwd:root,packRoot:process.cwd(),authFile:auth,live:{dir:recording.dir,socket:recording.socket},testedVersion:fs.readFileSync('VERSION','utf8').trim(),timeoutMs:60_000,idleMs:100,
   mcpServers:{monotest:{url:'https://example.invalid/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-live-host.mjs'),mode]},scenario:{prompt:'Начни idea',allowedTools:['*'],expectedReplies:[step]}};
  return {root,recording,run:name=>runScenario({...request,outputDir:path.join(root,name)}),writable:()=>{const file=path.join(root,'run/codex-home/writable-turns');return fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n'):[];}};
