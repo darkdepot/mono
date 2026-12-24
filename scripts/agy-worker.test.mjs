@@ -641,7 +641,7 @@ async function setupLaunchFixture(t, issue = "AGY-FIX", { withPins = false } = {
   let pins;
   if (withPins) {
     const pinsFile = path.join(root, "dispatch", `${issue}-a1`, "pins.json");
-    write(pinsFile, { risk: "standard", idea: { path: path.join(scratch, "idea") }, packVersion: installed.packVersion, evidenceRoot: evidence });
+    write(pinsFile, { risk: "standard", idea: { path: path.join(scratch, "idea") }, packVersion: installed.packVersion, evidenceRoot: evidence, workerWritableRoots: roots });
     pins = { file: pinsFile, digest: crypto.createHash("sha256").update(fs.readFileSync(pinsFile)).digest("hex") };
   }
   const request = {
@@ -913,6 +913,29 @@ test("regression(7): refused resume with taskChange leaves task-changes.json unt
   assert.equal(recorded.length, 1);
   assert.equal(recorded[0].number, 1);
   assert.equal(recorded[0].url, changeUrl);
+});
+
+for (const transport of ["codex-cli", "claude-cli", "agy-cli"]) test(`MONO-1215 resume of a visible ${transport} attempt records the task change and returns the message without a process`, async t => {
+  const { scratch, root, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-15", { withPins: true });
+  const spawned = await spawnWorker({ ...request, visibleSession: "Visible" });
+  t.after(() => { try { process.kill(spawned.collector.pid, "SIGTERM"); } catch {} });
+  const workersFile = path.join(root, "workers.json"), read = () => JSON.parse(fs.readFileSync(workersFile, "utf8"))["AGY-15"];
+  const launchEntry = read(), role = transport === "claude-cli" ? "worker-claude" : "worker-default";
+  const stopped = { ...launchEntry, transport, model_policy: { ...launchEntry.model_policy, role }, last_activity_at: "2026-12-01T00:00:00.000Z", stopRequested: { at: new Date().toISOString(), reason: "pause", by: "orchestrator" } };
+  write(workersFile, { "AGY-15": stopped });
+  const changeUrl = "https://linear.app/fixture/issue/AGY-15/x#comment-1", resumeFile = path.join(scratch, "change.md");
+  write(resumeFile, `Изменение задачи: ${changeUrl}\nKeep the header.\n`);
+  const resumed = await resumeWorker({ root, issue: "AGY-15", resumeFile, taskChange: changeUrl });
+  assert.match(resumed.message, /Keep the header\./);
+  assert.equal("pid" in resumed, false);
+  const changes = JSON.parse(fs.readFileSync(path.join(root, "dispatch/AGY-15-a1/task-changes.json"), "utf8"));
+  assert.deepEqual(changes.map(({ url, status }) => [url, status]), [[changeUrl, undefined]]);
+  const entry = read();
+  assert.equal("stopRequested" in entry || "pid" in entry || "thread_id" in entry, false);
+  assert.ok(Date.parse(entry.last_activity_at) > Date.parse(stopped.last_activity_at));
+  const retried = await resumeWorker({ root, issue: "AGY-15", resumeFile, reviewRetry: true });
+  assert.ok(retried.message, "a live visible attempt is resumable");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "dispatch/AGY-15-a1/review-retries.json"), "utf8")).length, 1);
 });
 
 test("regression(8): null and non-object JSON lines after init do not throw or crash watch-workers", t => {

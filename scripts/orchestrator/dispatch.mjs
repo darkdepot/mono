@@ -64,7 +64,8 @@ function defaultVerificationAtBase(repo, base, baseConfig) {
 export function renderDispatch(template, values) {
   let source = template.replace(/<!-- generator:start -->[\s\S]*?<!-- generator:end -->\s*/u, "");
   if (values.landing_paths === undefined) source = source.replace(/<!-- landing:start -->[\s\S]*?<!-- landing:end -->\s*/u, "");
-  if (values.transport !== "claude-cli") source = source.replace(/<!-- claude-delivery:start -->[\s\S]*?<!-- claude-delivery:end -->\s*/u, "");
+  if (values.transport !== "claude-cli" || values.visible_session === true) source = source.replace(/<!-- claude-delivery:start -->[\s\S]*?<!-- claude-delivery:end -->\s*/u, "");
+  if (values.visible_session !== true) source = source.replace(/<!-- visible-session:start -->[\s\S]*?<!-- visible-session:end -->\s*/u, "");
   if (values.host_verification !== true) source = source.replace(/<!-- host-verification:start -->[\s\S]*?<!-- host-verification:end -->\s*/u, "");
   if (values.ci_verification !== true) source = source.replace(/<!-- ci-verification:start -->[\s\S]*?<!-- ci-verification:end -->\s*/u, "");
   if (values.live_run !== true) source = source.replace(/<!-- live-run:start -->[\s\S]*?<!-- live-run:end -->\s*/u, "");
@@ -107,7 +108,8 @@ export async function dispatch(args) {
     checkSnapshot = checkWorkbenchState(args, 'dispatch', undefined, budget);
   }
   allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "role", "reason", "full-snapshot", "preapply",
-    "skills-root", "moves", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast"]);
+    "skills-root", "moves", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast", "visible-session"]);
+  if (args["visible-session"] !== undefined && !String(args["visible-session"]).trim()) throw new Error("--visible-session requires the Issue title");
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
   approachChange(approach);
@@ -350,7 +352,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
         delivery_skill: layout.skill("delivery"),
         writable_roots: lockedGrants.extras, workerWritableRoots: roots, lifecycle_moves: moves, config: args.config, product_name: product, profile,
-        pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
+        pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}),
+        ...(args["visible-session"] ? { visibleSession: String(args["visible-session"]).trim() } : {}) };
       const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;
       const collectionRequest = { product, root: pins.root, worktree, head: "HEAD", collectionId: "preflight-collect:HEAD:1", packRoot, skillsRoot,
         baseRef: pins.baseRef, evidenceRoot, modelRoutes: pins.modelRoutes, verification: pins.verification, risk: pins.risk, critical: pins.critical,
@@ -362,7 +365,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, profile, pins_file: pinsFile, pins_digest: pinsDigest,
         collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true,
         ci_verification: Boolean(pins.ciVerification), ...(pins.ciVerification ? { ci_verification_check: pins.ciVerification.check } : {}),
-        live_run: pins.liveRun === true, screen_check: pins.screenCheck === true, issue_only: issueOnly, include_brief: includeBrief,
+        live_run: pins.liveRun === true, visible_session: Boolean(request.visibleSession), screen_check: pins.screenCheck === true, issue_only: issueOnly, include_brief: includeBrief,
         gate_request: gateFile, runtime_scripts: path.resolve(directory, ".."), product, evidence_root: evidenceRoot,
         writable_roots: JSON.stringify(roots),
         round_request: path.join(args.root, "reports", `${issue}-round-a${attempt}.json`),
@@ -478,7 +481,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
 if (isMain(import.meta.url)) {
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse or control.state admission; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--visible-session TITLE] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse or control.state admission; explicit owner control.halt still stops launch. --visible-session registers the attempt without a process and returns spawnAgent, the ready parameters of the Workbench spawn_agent tool. Only per-attempt local writes are locked (no network calls under lock).");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

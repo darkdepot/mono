@@ -252,6 +252,10 @@ test("landing U7 attempt state: conservative order and stopped landed identity",
   f.entry.pid = process.pid; f.entry.procStart = processStart(process.pid); assert.equal(classify().state, "active", "live pid wins over landing");
   f.entry.procStart = "different start"; assert.equal(classify().state, "landed", "reused pid is stopped");
   f.entry.pid = null; assert.equal(classify().state, "active", "unfinished start is active");
+  const { pid, thread_id, procStart, ...session } = f.entry, visible = { ...session, visible: true };
+  assert.equal(state.attemptState(f.root, visible).state, "active", "MONO-1215: a merged but unstopped visible session is active");
+  visible.stopRequested = { at: "2026-12-25T00:00:00.000Z", reason: "merged", by: "orchestrator" };
+  assert.equal(state.attemptState(f.root, visible).state, "landed", "a stopped visible session is landed");
   f.entry.pid = 99999999;
   f.report.attempt = 2; f.publish(); assert.equal(classify().state, "active", "foreign report is active");
   fs.writeFileSync(f.reportFile, "unreadable JSON"); assert.equal(classify().state, "active");

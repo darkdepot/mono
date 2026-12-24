@@ -67,7 +67,7 @@ import { issuePasses, progressStop } from "./gate.mjs";
 import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
 import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
 
-import { workerTransport } from "./worker-transport.mjs";
+import { visibleState, workerTransport } from "./worker-transport.mjs";
 import {
   DEFAULT_NOTIFY_INTERVAL_SEC,
   DEFAULT_RECONCILE_INTERVAL_SEC,
@@ -559,6 +559,8 @@ function loadControlSnapshot(controlPath) {
 
 // "alive" / "dead" when the registry records a writer pid (verified by start time when recorded), "unknown" otherwise.
 function writerPidState(registryEntry) {
+  const visible = visibleState(registryEntry);
+  if (visible) return visible === "live" ? "alive" : "dead";
   const pid = registryEntry && Number.isInteger(registryEntry.pid) ? registryEntry.pid : null;
   if (!pid || pid <= 0) return "unknown";
   let alive = false;
@@ -821,7 +823,8 @@ function isDecisionWaitPhase(latestPhase, log, entry) {
 // keeps writing cannot hide the silence of the current one.
 function checkLog(log, report, registry, nowMs, phasePending = false, latestPhase = null, getPower = powerEvents) {
   const registryEntry = registry[log.issue];
-  if (isStopRequested(registryEntry)) {
+  // A visible session writes no journal here: its silence says nothing, its reports and phases are checked elsewhere.
+  if (isStopRequested(registryEntry) || visibleState(registryEntry)) {
     commandObservations.delete(log.filePath);
     progressObservations.delete(log.filePath);
     return;
@@ -987,7 +990,7 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
 
 function checkRegistry(registry, nowMs) {
   for (const [issueKey, entry] of Object.entries(registry)) {
-    if (isStopRequested(entry)) continue;
+    if (isStopRequested(entry) || visibleState(entry)) continue;
     // Log-based liveness applies to managed CLI workers: desktop and
     // fallback transports have no JSONL log by design and are monitored
     // through their own runtime signals.

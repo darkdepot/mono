@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import { extractCommentsPayload } from "../linear-tools.mjs";
 import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES, resolvedLocation } from "../runtime.mjs";
+import { visibleState } from "../worker-transport.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { attemptReportFiles, findShipReportFile, validatePhase, requirePredecessors } from "../delivery-state.mjs";
@@ -371,9 +372,11 @@ export function attemptState(root, entry, config) {
       qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, ship });
       if (!['passed', 'not-connected'].includes(qa.state)) return active(qa.reason);
     }
-    if (!Number.isInteger(entry.pid) || entry.pid <= 0 || !entry.thread_id) return active("unfinished start or suspended attempt");
-    let stopped = false;
-    try { process.kill(entry.pid, 0); }
+    const visible = visibleState(entry);
+    if (visible === "live") return active("visible session is live");
+    if (!visible && (!Number.isInteger(entry.pid) || entry.pid <= 0 || !entry.thread_id)) return active("unfinished start or suspended attempt");
+    let stopped = visible === "stopped";
+    if (!stopped) try { process.kill(entry.pid, 0); }
     catch (error) { if (error.code === "ESRCH") stopped = true; else return active("process state unreadable"); }
     if (!stopped) {
       const start = processStart(entry.pid);

@@ -718,7 +718,9 @@ test("MONO-1176 retire still exits 0 and removes entry when review folder cleanu
 test("MONO-1178 retire preserves tempDir in entry.json and removes temp folder for retry, cancel and closeout while keeping worktree for retry/cancel", { skip }, async t => {
   const gitEnv = disableGitAutoMaintenance({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" });
   const git = (cwd, ...args) => { const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { env: gitEnv, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr + r.stdout); return r.stdout.trim(); };
-  for (const [mode, issue] of [["retry", "MONO-171"], ["cancel", "MONO-172"], ["closeout", "MONO-173"]]) {
+  // MONO-1215: a visible Workbench attempt has no process fields and is retired the same way.
+  for (const [mode, issue, fields = { pid: null }] of [["retry", "MONO-171"], ["cancel", "MONO-172"], ["closeout", "MONO-173"],
+    ["retry", "MONO-174", { visible: true }], ["closeout", "MONO-175", { visible: true }]]) {
     const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-tmp-")));
     t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
     const root = path.join(scratch, "root"), repo = path.join(scratch, "repo"), worktree = path.join(repo, ".worktrees", issue);
@@ -728,7 +730,7 @@ test("MONO-1178 retire preserves tempDir in entry.json and removes temp folder f
     git(repo, "init", "-q"); git(repo, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init");
     git(repo, "worktree", "add", "-q", "-b", `sasha/${issue.toLowerCase()}`, worktree, "HEAD");
     const head = git(worktree, "rev-parse", "HEAD"), id = { packVersion: "fixture", surfaceRevision: SURFACE_REVISION };
-    atomicJson(path.join(root, "workers.json"), { [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree, tempDir, pid: null, spawned_at: "2026-12-01T00:00:00Z", ...id } });
+    atomicJson(path.join(root, "workers.json"), { [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree, tempDir, ...fields, spawned_at: "2026-12-01T00:00:00Z", ...id } });
     atomicJson(path.join(root, "attempts.json"), { [issue]: 1 });
     if (mode === "closeout") {
       const base = { ...id, issue, attempt: 1, stage: "mono-deliver", sequence: 1, kind: "phase", head, publishedAt: "2026-12-01T00:01:00Z" };

@@ -1,6 +1,6 @@
 import { codexCli } from "./transports/codex-cli.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
-import { agyCli } from "./transports/agy-cli.mjs";
+import { agyCli, resolveAgyModel } from "./transports/agy-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
 import { workerTransportConflict, workerTransportName } from "./runtime.mjs";
 
@@ -9,6 +9,57 @@ export const workerTransports = Object.freeze({ "codex-cli": codexCli, "claude-c
 
 export function workerTransport(transport) {
   return Object.hasOwn(workerTransports, transport) ? workerTransports[transport] : null;
+}
+
+export function sameStart(a, b) {
+  return typeof a === "string" && typeof b === "string" &&
+    a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+}
+// An intentional stop recorded by stop.mjs.
+export function isStopRequested(entry) {
+  const mark = entry?.stopRequested;
+  if (
+    !mark ||
+    typeof mark !== "object" ||
+    Array.isArray(mark) ||
+    typeof mark.at !== "string" ||
+    !mark.at.trim()
+  ) {
+    return false;
+  }
+  if (mark.pid != null && entry?.pid != null && mark.pid !== entry.pid) return false;
+  if (mark.bootUuid != null && entry?.bootUuid != null && mark.bootUuid !== entry.bootUuid) return false;
+  if (
+    Number.isFinite(mark.procStartEpoch) &&
+    Number.isFinite(entry?.procStartEpoch) &&
+    Math.abs(mark.procStartEpoch - entry.procStartEpoch) > 1
+  ) {
+    return false;
+  }
+  if (mark.procStart != null && entry?.procStart != null && !sameStart(mark.procStart, entry.procStart)) {
+    return false;
+  }
+  return true;
+}
+
+// MONO-1215: a visible attempt is a Linear Workbench session, not a process of this machine: its entry has no pid and
+// no thread_id. It is live until stop.mjs marks it. null means an ordinary background attempt.
+export function visibleState(entry) {
+  if (entry?.visible !== true) return null;
+  return isStopRequested(entry) ? "stopped" : "live";
+}
+
+const WORKBENCH_TARGETS = Object.freeze({ "codex-cli": "codex", "claude-cli": "claude", "agy-cli": "antigravity" });
+// The ready parameters of the Workbench spawn_agent tool. The orchestrator calls it; scripts never do.
+export function spawnAgentParams(entry, { title, timing }) {
+  const heading = `${entry.issue} · ${title}`;
+  const { baseModel: model, effort } = entry.transport === "agy-cli" ? resolveAgyModel(entry.model, entry.effort) : { baseModel: entry.model, effort: entry.effort };
+  return { relation: "child", worktree: "shared", name: [...heading].slice(0, 64).join("").trim(), target: WORKBENCH_TARGETS[entry.transport], model, effort,
+    task: [`Владелец просит: назови эту сессию «${heading}» инструментом \`rename_session\`.`,
+      `Затем прочитай задание целиком и выполни его: ${entry.dispatchFile}`,
+      `Рабочая папка задачи: ${entry.worktree}. Работай только в ней, по абсолютным путям: сессия открыта в другой папке.`,
+      "Правила `mono:delivery` из задания важнее общих правил Workbench о ветках, PR и отчётах.",
+      timing].join("\n\n") };
 }
 
 export function selectWorkerAttempt(config, requestedRole, { allowPinnedConflict = false, ...options } = {}) {

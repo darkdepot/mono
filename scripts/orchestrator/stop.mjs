@@ -9,41 +9,13 @@ import { atomicJson, isMain, processGroupOf, processTable, readJson, withLock } 
 import { commandFlags, allowedFlags } from "./command-state.mjs";
 import { updateRegistryFiles } from "./launch.mjs";
 import { groupState, probeGroupState } from "./retire.mjs";
+import { isStopRequested, sameStart } from "../worker-transport.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 
 export class StopError extends Error {}
 
-export function sameStart(a, b) {
-  return typeof a === "string" && typeof b === "string" &&
-    a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
-}
-
-export function isStopRequested(entry) {
-  const mark = entry?.stopRequested;
-  if (
-    !mark ||
-    typeof mark !== "object" ||
-    Array.isArray(mark) ||
-    typeof mark.at !== "string" ||
-    !mark.at.trim()
-  ) {
-    return false;
-  }
-  if (mark.pid != null && entry?.pid != null && mark.pid !== entry.pid) return false;
-  if (mark.bootUuid != null && entry?.bootUuid != null && mark.bootUuid !== entry.bootUuid) return false;
-  if (
-    Number.isFinite(mark.procStartEpoch) &&
-    Number.isFinite(entry?.procStartEpoch) &&
-    Math.abs(mark.procStartEpoch - entry.procStartEpoch) > 1
-  ) {
-    return false;
-  }
-  if (mark.procStart != null && entry?.procStart != null && !sameStart(mark.procStart, entry.procStart)) {
-    return false;
-  }
-  return true;
-}
+export { isStopRequested, sameStart };
 
 function stopWaits(options = {}) {
   const envMs = Number(process.env.MONO_STOP_WAIT_MS);

@@ -1282,6 +1282,10 @@ Launch and resume derive the worktree-specific and common Git directories from t
 
 Run `node --test scripts/worktree-sandbox.test.mjs` on the orchestrator host at deploy for the paired Git permission proof. It reports `deferred` inside a nested sandbox; outside one, missing Codex or sandbox startup failure fails the probe. This host check runs separately from the portable `verify.mjs` suite.
 
+### Visible workers in Linear Workbench
+
+`dispatch.mjs --visible-session "<Issue title>"` prepares an attempt as usual (checks, worktree, pins, registry, log, collector) but starts no process. It returns `spawnAgent`, the ready parameters of the Workbench `spawn_agent` tool, and the orchestrator opens the session. The registry entry carries `visible: true` instead of `pid` and `thread_id`: the attempt is live until `stop.mjs` marks it stopped. Reports, review rounds, merge and `retire.mjs` work the same way. The watcher skips log silence for such an attempt, and `resume.mjs` makes its usual records and returns `message` for `message_agent`. Without the flag nothing changes. Steps: [Dispatch and launch](skills/orchestrator/references/dispatch.md#видимая-сессия-linear-workbench).
+
 ### Choosing the delivery worker
 
 Mono reads the worker's settings from the Issue's immutable base commit.
