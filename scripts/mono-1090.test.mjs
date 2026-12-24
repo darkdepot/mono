@@ -17,7 +17,6 @@ import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { createOperation, readOperation } from './workbench-operation.mjs';
 import { checkCodexCompatibility, guard } from './orchestrator/launch.mjs';
-import { recordLegacyQaPublications, legacyPublicationsAtAdmission } from './qa-setup.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -204,8 +203,6 @@ test('MONO-1090: install runs without global product locks, installer halt, hold
 
   // Verify removed runtime gates always allow:
   assert.equal(checkCodexCompatibility({ root: f.root, home: f.home }).allowed, true);
-  assert.deepEqual(recordLegacyQaPublications([{ root: f.root, config: f.config }]), { written: [], errors: [] });
-  assert.equal(legacyPublicationsAtAdmission(f.root, ['MONO-1'], 'config', { tasks: {} }), undefined);
 
   // Verify upgrade 1.1.0 -> 1.2.0 also succeeds with live holder & leaves old 1.1.0 cache intact!
   const r2 = await runInst(f.v12.tag, f.v12.sha);

@@ -277,11 +277,6 @@ For manual plugin updates outside that path follow these steps.
    return the cached old version; live workers stay on their bound version); in
    Codex and Antigravity in-session reload is unverified, so running sessions keep
    old rules until restarted.
-6. For each product with an orchestrator state root: `node <new version
-   folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
-   settings file>`. It records once when the tester before merge became the
-   default, whether the product had a recipe and which attempts had a confirmed
-   green Ship then; those keep the earlier order. A repeat or later install leaves the record intact.
 
 A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place

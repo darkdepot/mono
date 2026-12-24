@@ -56,7 +56,7 @@ export async function effectiveSummary(pack, raw, file = null) {
       merge: attempt(() => {
         if (!gate.testerMode) return !source(config) ? 'not-connected' : config.qa?.beforeMerge === false ? 'on-request' : 'gate';
         const mode = gate.testerMode(config);
-        return gate.TESTER_LINES?.release && !['on-request', 'setup'].includes(mode) ? 'risky-only' : mode;
+        return gate.TESTER_LINES?.release && ['release', 'no-risk'].includes(mode) ? 'risky-only' : mode;
       }),
     },
     reviewBots: attempt(() => runtime.shipBotChecks(config)),
