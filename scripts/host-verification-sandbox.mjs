@@ -200,19 +200,26 @@ export function mountVerificationVolume(checkout, mount, { minFreeBytes = MIN_VO
 // attached even when its mount point is already gone.
 // hdiutil may name the file through another spelling of the same folder
 // (/private/var, /var, or /System/Volumes/Data): compare physical folders.
-// A file of the same name whose folder cannot be resolved may still be this
-// image: refuse, so the caller keeps the image and its recovery record.
-function samePath(listed, image) {
+// It keeps the path used at attach even after that folder is renamed or
+// deleted. Then ask whether the image's own process holds this exact file open.
+// Without an answer refuse, so the caller keeps the image and its record.
+function samePath({ 'image-path': listed, 'hdid-pid': pid }, image) {
   if (listed === image) return true;
   if (typeof listed !== 'string' || path.basename(listed).toLowerCase() !== path.basename(image).toLowerCase()) return false;
   const realDir = file => { try { return fs.realpathSync(path.dirname(file)); } catch { return null; } };
   const left = realDir(listed), right = realDir(image);
-  if (!left || !right) throw new Error('verification image identity unknown: ' + listed);
-  return samePhysicalPath(left, right, 'darwin');
+  if (left && right) return samePhysicalPath(left, right, 'darwin');
+  if (right && Number.isSafeInteger(pid)) {
+    if (!fs.existsSync(image)) return false;
+    const held = spawnSync('/usr/sbin/lsof', ['-nPwt', '-a', '-p', String(pid), '--', image], { encoding: 'utf8' });
+    if (held.stdout?.trim() === String(pid)) return true;
+    if (held.status === 1 && !held.stdout && !held.stderr) return false;
+  }
+  throw new Error('verification image identity unknown: ' + listed);
 }
 function attachedImage(image) {
   const info = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: disk('info', '-plist') });
-  return JSON.parse(info).images.filter(item => samePath(item['image-path'], image));
+  return JSON.parse(info).images.filter(item => samePath(item, image));
 }
 
 // A busy eject can unmount the volume and leave this image attached. Follow
