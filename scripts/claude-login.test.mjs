@@ -1,14 +1,7 @@
 import './test-fixtures/orphan-guard.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { claudeLoginFailure, keychainService } from './claude-login.mjs';
-
-test('keychainService isolates CLAUDE_CONFIG_DIR profiles with NFC normalization', () => {
-  assert.equal(keychainService({}), 'Claude Code-credentials');
-  assert.equal(keychainService({ CLAUDE_CONFIG_DIR: '/x' }), 'Claude Code-credentials-' + 'b3d1db318671a024a7e4b433389f8820d6ca466e2cf700afc29f37ed64f2fa0d'.slice(0, 8));
-  assert.equal(keychainService({ CLAUDE_CONFIG_DIR: '/profiles/café' }), keychainService({ CLAUDE_CONFIG_DIR: '/profiles/café' }));
-  assert.notEqual(keychainService({ CLAUDE_CONFIG_DIR: '/profiles/x/' }), keychainService({ CLAUDE_CONFIG_DIR: '/profiles/x' }), 'no other normalization');
-});
+import { claudeLoginFailure } from './claude-login.mjs';
 
 test('login failure signs come from CLI errors, never from the model answer', () => {
   const event = value => JSON.stringify(value);

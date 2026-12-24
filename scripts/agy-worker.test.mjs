@@ -15,7 +15,7 @@ import { resolveAgyModel } from "./transports/agy-cli.mjs";
 import { confirmedLinearWrites, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
 import { packDefaults, readSettings } from "./settings.mjs";
 import { resolveModelRoutes, resolveRole, resolveWorkerRole, streamFailureCause, validateModels, workerDeathCause, workerTransportConflict, workerTransportName } from "./runtime.mjs";
-import { checkModels, checkSettingsModels, loginTargets, probeLoginStatus } from "./login-preflight.mjs";
+import { checkSettingsModels, probeLoginStatus } from "./login-preflight.mjs";
 import { settingsCheck } from "./settings-check.mjs";
 
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -413,27 +413,13 @@ test("config validation, route resolution, transport selection, and conflict det
 });
 
 test("MONO-1081: antigravity routes pass through without pre-launch model/login/MCP refusals", async () => {
-  const validRoute = resolveRole("worker-default", {
-    models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" } } },
-  });
   const unknownModelRoute = resolveRole("worker-default", {
     models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-99-unknown", effort: "high" } } },
   });
 
   assert.deepEqual(deliveryCapability("agy-cli"), { ok: true });
   assert.deepEqual(deliveryReadiness("agy-cli"), { ok: true });
-  assert.equal(checkModels({ roles: { "worker-default": unknownModelRoute } }).refusal, null);
   assert.deepEqual(await checkSettingsModels([["worker-default", unknownModelRoute]]), { errors: [], warnings: [] });
-
-  const targets = loginTargets({
-    workerTransport: "agy-cli",
-    roles: {
-      "worker-default": validRoute,
-      "code-review": resolveRole("code-review", { models: { roles: { "code-review": { engine: "codex", model: codexReviewModel, effort: "high" } } } }),
-      "code-review-checker": resolveRole("code-review-checker", {}),
-    },
-  }, "worker-default", { HOME: "/home/owner" });
-  assert.ok(targets.some(item => item.engine === "antigravity" && item.uses.includes("worker-default")));
 
   const okProbe = await probeLoginStatus("antigravity", { PATH: process.env.PATH, MONO_LOGIN_PROBE_BIN: fakeLoginBin, MONO_FAKE_LOGIN: "{}" });
   assert.equal(okProbe, true);

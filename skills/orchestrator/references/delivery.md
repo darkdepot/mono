@@ -12,7 +12,7 @@
 Фоновый сторож:
 `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product> --config <конфиг>`
 Формат событий:
-`<ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`
+`<ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>`
 
 Сторож без модели сам не перезапускает исполнителей, не повторяет неизменное состояние, исключает сон Mac, отличает падение от штатного финала (`stop.mjs`/`retire.mjs`) и не блокирует `dispatch.mjs`, но будит по `waits.json` и `workers.json`.
 
@@ -29,7 +29,6 @@
 | `report`, `phase`, `parked`, `green` | Сверь привязку к попытке и `verification_items`. Для `parked` перечитай комментарий в Linear (за погибшего напиши сам в том же ходе) и реши или эскалируй. Для `green` проверь независимый Ship и иди к QA/выкладке. |
 | `gate-ack` | Только для старого пути `--gates`: при повторе проверь `consumed/` и `last_resume`. Закрытый ACK пропусти. Если продолжение для этого ACK уже зарегистрировано, не повторяй переходы Linear и `resume.mjs`, закрой ACK по сохранённому плану с `--readback`. Для нового вызови `accept.mjs ack --root <root> --issue <KEY> --attempt <N>`: при `blocked` остановись с причиной; при `applied` выполни переходы из `ack-plan.json`, собери обратное чтение с `planDigest` (для `handshake=resume` сначала `resume.mjs`), закрой `accept.mjs ack ... --readback <файл>`. |
 | `screen-check`, `live-run` | Проведи хостовую сверку экранов или живой прогон и запиши результат через `qa.mjs`. |
-| `login-expiring`, `login-expired` | Сообщи владельцу, какой движок и профиль требуют входа. |
 | `idle` | При простое >5 мин без активных задач запиши интервал и причину в `ledger.md`. |
 | `warning`, `phase-rejected`, `halt` | Проверь состояние; предупреждение само не отменяет ожидание и не паркует задачу. |
 
