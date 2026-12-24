@@ -1949,10 +1949,8 @@ When `orchestration.delivery.releaseVerification` is `true` on the release commi
 unfinished attempt in `workers.json` carries a `ciVerification` pin, or release
 verification was enabled on the previous published release (highest semver version below the tag with
 `draft: false`), pack releases go through `scripts/pack-release.mjs` (`verify`
-checks green full GitHub CI with repository/workflow provenance for the exact
-same Git tree on `ciVerification.check` / `landing.validation.check` when
-running Mono's `node scripts/verify.mjs`—failing closed on red or absent CI
-without re-running the full suite, running each macOS-only test once (`MAC_TESTS`
+checks green full GitHub CI for the exact same Git tree on `ciVerification.check` / `landing.validation.check` when
+running Mono's `node scripts/verify.mjs`, refusing red or absent CI, running each macOS-only test once (`MAC_TESTS`
 in the sandbox, `RELEASE_MAC_RUNS` outside; `gate.test.mjs` fails on a missing
 one); `--full` runs `verify.mjs` unsandboxed; QA reads
 `landing/release-verification/<tree>.json` via `check-record`;
