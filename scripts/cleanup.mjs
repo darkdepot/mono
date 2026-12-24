@@ -158,7 +158,7 @@ function targetVariants(realPath) {
   }
   return [...set];
 }
-function checkBusy(realWorktree, busy, label = "worktree") {
+export function checkBusy(realWorktree, busy, label = "worktree") {
   if (!busy || !Array.isArray(busy.cwds) || !Array.isArray(busy.commands)) return { ok: false, reason: "process list unavailable" };
   const smallList = busy.cwds.length <= 64;
   for (const raw of busy.cwds) {
@@ -268,7 +268,7 @@ export function worktreeVerdict({ worktree, mergedHead, busy } = {}) {
   } catch (error) { return keepVerdict(`error: ${oneLine(error)}`); }
 }
 
-function measureTree(rootPath) {
+export function measureTree(rootPath) {
   let files = 0, bytes = 0;
   const seen = new Set(), stack = [rootPath];
   while (stack.length) {

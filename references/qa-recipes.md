@@ -9,24 +9,21 @@
 
 ## Копия и данные
 
-Создай копию вне worktree исполнителя и размести её в папке с суффиксом `.noindex`
-(например, `~/.mono-agent-workflow/qa-copies.noindex/<KEY>-<short-head>`), чтобы
-macOS Spotlight не индексировал копию и её зависимости. В `ship`: для пака detached worktree;
-для продукта, в чей репозиторий писать нельзя, независимый клон без remote.
-После `git -C <copy> remote remove origin` проверь `git -C <copy> remote -v`:
-вывод пуст, сохрани его в доказательства. Проверка до удаления не считается.
-В `given-version` для продукта и пака копия не получает объектов новее head:
-`git init <copy>`, затем `git -C <copy> fetch --no-tags <source> <head>` и
-`git -C <copy> checkout --detach <head>`; remote не добавляй. Сохрани проверки:
-множество `git -C <copy> rev-list --all --reflog` совпадает с
-`git -C <copy> rev-list <head>`, `git -C <copy> remote -v` пуст,
-`git -C <copy> merge-base --is-ancestor <base> <head>` успешен.
+Создай копию вне worktree исполнителя одной командой:
+
+```bash
+node <корень>/scripts/orchestrator/qa.mjs copy --root <корень оркестратора> --issue <KEY> --head <head> [--scope task|project] --launch-id <launch.id> --source <исходная копия> [--name <имя>] [--version <SHA>]
+```
+
+Команда создаёт одну рабочую папку `workspace` на запуск (`<stateRoot>/qa-copies.noindex/<KEY>-XXXXXX`, права `0700`, без индексации Spotlight), записывает `qa/<KEY>/<head>/workspace-<launch.id>.json`, собирает копию по режиму `<scope>-expected.json` (`ship` — тестовое слияние `base`+`head`, `given-version` — только `head` с предками; `--version <SHA>` — ровно эта версия без более новых коммитов, например `--name base --version <base>`) и пишет `copy-<launch.id>-<name>.json` в папку доказательств (SHA, пустой remote, сверка истории). Ещё одна копия с тем же `launch.id` и новым `--name` попадает в ту же `workspace` (пауза её сохраняет); занятое имя и закрытый проход отклоняются.
+
+Всё, что не доказательство (копии, черновые репозитории, сборки, `DerivedData`), храни только в `workspace`; доказательства пиши сразу в `qa/<KEY>/<head>/`. При `progress settle`, `confirm-publication` или новом запуске того же прохода `workspace` удаляется автоматически; останови все свои серверы и процессы в `workspace` до закрытия прохода, иначе папка останется.
+
 Оркестратор сам вне сессии тестировщика проверяет/сохраняет отказ
 `git -C <copy> cat-file -e <коммит исправления>`; коммит тестировщику не передавай.
-До скриптов проверь точный head. Выполняй только рецепт: установка, сборка,
-заглушки. Запиши начальный статус/разрешённые изменения; в конце сверь дерево,
-включая новые/игнорируемые файлы. Иная правка — недействительный вердикт и чистый
-проход. Продукт ради запуска не исправляй.
+Выполняй только рецепт: установка, сборка, заглушки; запиши начальный статус и
+разрешённые изменения, в конце сверь дерево (включая новые/игнорируемые файлы).
+Иная правка — недействительный вердикт и чистый проход. Продукт ради запуска не исправляй.
 
 Исключение из «Выполняй только рецепт» и запрета отправлять формы: досев на
 одноразовом стенде с синтетикой, лишь когда пункт ожиданий нельзя проверить
@@ -91,28 +88,13 @@ remote/ссылок на общие настройки, OTA выключены; 
 
 ### Установка и старт
 
-1. В `ship` создать независимый клон, а не worktree репозитория, в который нельзя писать:
-
-   ```bash
-   git clone --no-hardlinks <source-repository> <copy>
-   git -C <copy> remote remove origin
-   git -C <copy> remote -v > <evidence>/copy-remotes.txt
-   test ! -s <evidence>/copy-remotes.txt
-   git -C <copy> checkout --detach <head>
-   git -C <copy> rev-parse HEAD > <evidence>/checked-head.txt
-   ```
-
-   До установки зависимостей полный SHA должен совпасть с запрошенным `<head>`;
-   при несовпадении остановить проход, пункты «не проверено». PID, cwd и маркер
-   сборки ниже подтверждают сервер этой копии, но не заменяют привязку к коммиту.
-
-   В пробе основной checkout и его `.git` не менялись, статус до и после
-   совпал. Удаление remote защищает от случайного push из копии. Вывод
-   `git -C <copy> remote -v` после удаления должен быть пуст и сохранён в
-   доказательства; проверка до удаления не считается.
-   В `given-version` вместо клона используй изолированную копию через
-   `git init` и fetch точного head, с проверками из терминального рецепта ниже.
-   Это правило действует и для мобильной копии.
+1. Подготовить копию командой `qa.mjs copy` из раздела «Копия и данные» (в `ship`
+   она собирает тестовое слияние без remote, в `given-version` — только `head` с
+   предками; для сравнения с `base` — повторный вызов с `--name base --version
+   <base>`). Команда сама сверяет SHA, пустой remote и историю и пишет
+   `copy-<launch.id>-<name>.json` в папку доказательств; всё временное держи в
+   `workspace`. В пробе основной checkout и его `.git` не менялись. Это правило
+   действует и для мобильной копии.
 2. **До первого скрипта** создать пустой обычный `.env` внутри копии. В
    проверенном продукте скрипты build/dev иначе создавали симлинк на общие
    настройки с настоящим адресом базы. После каждой смены версии снова
@@ -221,7 +203,8 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 Остановка стенда: `kill -INT <launcher-pid>`. Проверенный лаунчер сам удалил
 контейнер и хранилище; после остановки контейнера не было, порт был свободен.
-Останавливать только свои процессы по сохранённым PID.
+Останавливай только свои процессы по сохранённым PID и завершай все серверы в
+`workspace` до закрытия прохода, иначе рабочая папка останется.
 
 ## terminal: полный рецепт пака Mono
 
@@ -235,38 +218,16 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 `unverified`, пока у тестировщика нет подтверждённых результатов.
 
 Источник — проверяемая версия пака, данные — его локальные скрипты и fixtures.
-Сеть, настоящий продукт и порт серверу не нужны. В `ship` создать detached
-worktree, сохранив основной checkout и его ветку:
-
-```bash
-git -C <pack-repository> worktree add --detach <qa-copy> <sha>
-```
-
-В `given-version` для пака, как и для продукта, worktree и полный клон не
-использовать: они открывают объекты после заданной версии. Создать новую копию
-без remote и получить только head с его предками:
-
-```bash
-git init <qa-copy>
-git -C <qa-copy> fetch --no-tags <pack-repository> <head>
-git -C <qa-copy> checkout --detach <head>
-git -C <qa-copy> rev-parse HEAD > <evidence>/checked-head.txt
-git -C <qa-copy> merge-base --is-ancestor <base> <head>
-git -C <qa-copy> rev-list --all --reflog | sort > <evidence>/copy-all-reflog.txt
-git -C <qa-copy> rev-list <head> | sort > <evidence>/copy-head-ancestors.txt
-diff -u <evidence>/copy-head-ancestors.txt <evidence>/copy-all-reflog.txt > <evidence>/copy-history-diff.txt
-git -C <qa-copy> remote -v > <evidence>/copy-remotes.txt
-test ! -s <evidence>/copy-remotes.txt
-```
-
-Все команды должны завершиться успешно; base равен head или его предок,
-иначе проход недействителен. Сохранить вывод и коды проверок. История после
-head и исправление закрыты для тестировщика в любом репозитории хоста: нельзя
-читать непредковые коммиты, PR, ветки, комментарии, описание исправления и
-изменения файлов после версии. Разрешены дерево/история до head включительно,
-текст задачи из задания, даже с желаемым поведением, и рецепт. Оркестратор сам
-вне сессии тестировщика проверяет отказ
-`git -C <qa-copy> cat-file -e <коммит исправления>` и сохраняет его вывод/код.
+Сеть, настоящий продукт и порт серверу не нужны. Копию для `ship` и
+`given-version` создаёт `qa.mjs copy` (раздел «Копия и данные»): она сама
+проверяет SHA, пустой remote и историю и сохраняет
+`copy-<launch.id>-<name>.json`. В `given-version` история после `head` и
+исправление закрыты для тестировщика в любом репозитории хоста: нельзя читать
+непредковые коммиты, PR, ветки, комментарии, описание исправления и изменения
+файлов после версии. Разрешены дерево/история до `head` включительно, текст
+задачи из задания, даже с желаемым поведением, и рецепт. Оркестратор сам вне
+сессии тестировщика проверяет отказ
+`git -C <copy> cat-file -e <коммит исправления>` и сохраняет его вывод/код.
 Тестировщик пишет в отчёте: «История после версии и исправление не
 просматривались». Если увидел их, фиксирует нарушение: проход недействителен,
 вердикт не `passed`, нужен новый проход в чистой сессии.
@@ -309,13 +270,12 @@ asciinema convert --overwrite <evidence>/mono-pack-session.cast <evidence>/mono-
 Считать файл typescript: если вывод `script` пустить трубой в инструмент агента,
 часть теряется. `convert` дал чистый текст; `asciinema cat` в версии 3 склеивает
 минимум две записи и для одной не подходит. После сохранения доказательств
-в `ship` удалить только созданный worktree:
-`git -C <pack-repository> worktree remove <qa-copy>`. В `given-version` убрать
-только созданную независимую копию, сохранив доказательства.
+останови свои процессы в `workspace`; рабочую папку Mono удалит автоматически
+при закрытии прохода или подтверждении публикации.
 
 ## mobile: локальная Release-сборка и управление
 
-Использовать независимый клон с защитой настроек из `web`, тот же одноразовый
+Использовать копию из `qa.mjs copy` с защитой настроек из `web`, тот же одноразовый
 стенд и его синтетику. Настоящие данные и облачные сборки не использовать:
 ни EAS, ни CI, ни TestFlight. Release содержит JS-бандл, Metro и порт 8081 не
 нужны; порт API — выданный порт проверенного стенда.
@@ -345,10 +305,10 @@ asciinema convert --overwrite <evidence>/mono-pack-session.cast <evidence>/mono-
    xcrun simctl boot <udid>
    ```
 
-4. Из `ios/` собрать, указав API только на стенд и DerivedData вне репозитория:
+4. Из `ios/` собрать, указав API только на стенд и `DerivedData` внутри `workspace`:
 
    ```bash
-   LANG=en_US.UTF-8 EXPO_NO_TELEMETRY=1 EXPO_PUBLIC_API_URL=http://127.0.0.1:<port> xcodebuild -workspace ExampleLedger.xcworkspace -scheme ExampleLedger -configuration Release -destination "platform=iOS Simulator,id=<udid>" -derivedDataPath <derived-data> build
+   LANG=en_US.UTF-8 EXPO_NO_TELEMETRY=1 EXPO_PUBLIC_API_URL=http://127.0.0.1:<port> xcodebuild -workspace ExampleLedger.xcworkspace -scheme ExampleLedger -configuration Release -destination "platform=iOS Simulator,id=<udid>" -derivedDataPath <workspace>/DerivedData build
    xcrun simctl install <udid> <built-app>
    xcrun simctl launch <udid> com.example.ledger
    ```
@@ -381,8 +341,9 @@ xcrun simctl io <udid> recordVideo --codec h264 --force <evidence>/mobile-sim.mp
 «Recording completed. Writing to disk.». Полученный MP4: H.264, 61 с,
 1206×2622, 990 610 байт. Через AVFoundation (Swift) извлечены кадры на
 3,1 / 30,6 / 58,1 с; встроенный ffmpeg Playwright MP4 не читает.
-После прохода выключить и удалить только свой симулятор, убрать свою копию и
-DerivedData, сохранив доказательства в постоянной папке.
+После прохода останови свои серверы, выключи и удали только свой симулятор;
+копию и `DerivedData` в `workspace` Mono удалит при закрытии прохода, сохранив
+доказательства в постоянной папке.
 
 R10: сборка, видео и тапы подтверждены **на iOS 26.5**. На iOS 27.0 приложение
 сразу падало с `EXC_BREAKPOINT`: UIKit сообщал
@@ -493,11 +454,9 @@ MP4 проверяли через AVFoundation.
 | Шаг | Команда / способ | Наблюдённое время |
 |---|---|---|
 | Установить asciinema 3.2.1 | `brew install asciinema` | 27 с |
-| Копия пака | `git worktree add --detach <path> <sha>` | < 1 с |
 | Живая запись | `asciinema rec --headless -c "<cmd>" file.cast` | длительность команды |
 | Проигрывание | `script -q <file> asciinema play file.cast` | длительность записи |
 | Проверка пака | `node scripts/verify.mjs` | 2317 с (38,6 мин), rc=0, нагруженный хост |
-| Независимая копия продукта | `git clone --no-hardlinks` + `remote remove origin` | 6 с |
 | Зависимости продукта | `pnpm install --frozen-lockfile` | 22 с, кеш |
 | Веб-сборка с пустым `.env` | `pnpm build` | 153 с |
 | Одноразовый стенд | `stand.mjs --investment-subledger --port=<p>` | 56–64 с до READY, около минуты |
