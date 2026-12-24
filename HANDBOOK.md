@@ -452,8 +452,7 @@ Design обновляет запись тех же картинок без по�
 Полная проверка остаётся FAIL до успешной проверки новой записи и цепи.
 Контракт PRD не меняется; PC-001 и его отпечаток изменены явно.
 Откат возможен до первой записи нового формата, дальше только исправление вперёд.
-Design и Tech Evaluation выпущены вместе в 0.36.0. Приёмка трёх идей по PRD
-описана в [обновлении до 0.37.0](UPGRADING.md#обновление-до-0370).
+Design и Tech Evaluation выпущены вместе в 0.36.0.
 [evals/design](evals/design/README.md) проверяются при изменении описаний или evals;
 обязательное чтение Discovery и Handoff — до 20 480 байт каждый.
 
@@ -666,7 +665,7 @@ QA автоматически сверяет состав версии U7. Дл�
 `qa/<KEY>/host-mutex.db` (SQLite `BEGIN IMMEDIATE`), который снимается со смертью хоста.
 Шаг и пауза прохода называют его номер: шаг прохода, заменённого новым, отклоняется.
 Перед откатом на 0.58 `qa.mjs rollback-check` перечисляет проходы, которые ещё держат
-ворота, и открытые замечания журналов для заведения задачами; порядок отката в [UPGRADING](UPGRADING.md). Исполнитель экраны не снимает, новых стоянок у него нет; видимость
+ворота, и открытые замечания журналов для заведения задачами. Исполнитель экраны не снимает, новых стоянок у него нет; видимость
 у него `unverified`, пока нет отчёта хоста о той же голове. QA после Ship остаётся
 полным: [Сверка экранов до ревью](skills/orchestrator/references/delivery.md#сверка-экранов-до-ревью).
 
@@ -2022,122 +2021,6 @@ To try unreleased code without installation, launch Claude from the checkout wit
 `claude --plugin-dir "$PWD"`, or open `skills/<skill>/SKILL.md` from Codex in that
 checkout. These sessions do not change the installed pack.
 
-## Migrate From the Local Installer
-
-Migration is one machine-wide installation shared by all products. The product
-performing it installs a wave that ends with the approved migration release;
-the owner authorizes the migration in that release task. The first migration release `v0.23.0` contains the former installer for rollback. Do not install intervening pack changes
-between this migration and the project's final release.
-After migration, the pack's deploy live pass uses [plugin installation proof](references/landing.md#доказательство-установки-плагина) and any other machine state blocks closeout.
-
-1. **Halt launches in every product.** Each product's own orchestrator pauses
-   dispatch/resume and keeps it paused through migration and installation
-   verification. The installing orchestrator does not edit another product's
-   configuration, control files or registry.
-2. **Check each product's conditions.** In the installing product, all attempts
-   in the wave must be landed and stopped under
-   [wave installation](references/landing.md#установка); retain their records until
-   the wave is closed. Each **other** product's orchestrator confirms its current
-   quiescence: `control.state` is `idle` and `workers.json` is empty. That
-   orchestrator runs the existing read-only check and reports its result:
-
-   ```bash
-   node /path/to/current/mono/scripts/verify-pack-state.mjs quiescence --root /path/to/own/product-state
-   ```
-
-   A paused or unfinished attempt in another product prevents migration. Its
-   own orchestrator finishes it or resolves it before confirming quiescence.
-3. **Verify the released landing tip T.** From the main repository checkout,
-   complete `landing-drain record/status/verify` under halt. The release task
-   must have landed; HEAD must equal GitHub's current landing tip T, all recorded
-   merges must be ancestors of T, and T's validation must pass. Confirm the tag
-   `v<VERSION>` points to T. The main checkout verifies the tip and ancestry;
-   the plugin installation source is the GitHub marketplace repository.
-4. **Remove the exact legacy footprint and install the plugin in both tools.**
-   In each skills root (`~/.claude/skills`, `~/.codex/skills`, and any additional
-   root recorded by the legacy installation), remove only these eleven
-   directories and two private paths:
-
-   ```text
-   mono-idea/        mono-handoff/    mono-issue/      mono-implement/
-   mono-preflight/   mono-ship/       mono-deploy/     mono-orchestrate/
-   mono-deliver/     mono-check/      mono-review/
-   .mono-agent-workflow/
-   .mono-agent-workflow.lock.json
-   ```
-
-   Preserve other skills and all
-   product state. Do not use a wildcard deletion to remove an unexplained
-   lookalike. The installing orchestrator registers the GitHub repository as
-   the marketplace in both tools and installs using
-   [Plugin Installation](#plugin-installation), with Codex pinned to `v<VERSION>`.
-   Before any command that replaces a version folder, run `before-update` against
-   that actual folder across **all** products, even for a same-version reinstall;
-   keep launches halted and wait for any named attempts. Immediately after
-   installation:
-
-   Compare each tool's version cache with T's Git tree: paths, types, executable
-   modes, content object hashes and symlink targets must match. Only extra service
-   objects at these exact paths relative to the version-folder root are allowed:
-   Codex directory `.git/` and regular file `.codex-marketplace-install.json`;
-   Claude Code directory `.in_use/`. These tool-specific exceptions never exclude
-   released files from comparison. The Codex file must be valid JSON with `revision`
-   equal to the full tag commit; invalid JSON, absent/different revision or another
-   object type fails. Every other extra, missing or changed object fails. Do not
-   substitute clone proof.
-   Follow
-   [Plugin Updates](references/install.md#plugin-updates) for later releases.
-5. **Verify installation before closing the wave.** Check every legacy skills
-   root for any name beginning with `mono-`, plus the private directory and
-   lockfile. The following read-only check fails and prints every remaining
-   path; include all additional roots from step 4 in its arguments:
-
-   ```bash
-   python3 - "$HOME/.claude/skills" "$HOME/.codex/skills" <<'PY'
-   import sys
-   from pathlib import Path
-   remaining = []
-   for root in map(Path, sys.argv[1:]):
-       if root.exists():
-           remaining.extend(str(p) for p in root.iterdir()
-                            if p.name.startswith('mono-') or p.name in
-                            {'.mono-agent-workflow', '.mono-agent-workflow.lock.json'})
-   for item in sorted(remaining):
-       print(item)
-   raise SystemExit(1 if remaining else 0)
-   PY
-   ```
-
-   Locate both installed plugin folders with `claude plugin list --json` and
-   the JSON output captured during the guarded Codex installation (add `--json`
-   to its installation command). Run each installed folder's
-   `scripts/verify-pack-state.mjs version`: both versions must equal `VERSION`
-   at T, and the version tag must resolve to T. Accept that proof only with
-   matching cache-tree comparisons from step 4. A leftover copy or mismatch
-   blocks wave close, releasing launch halts and starting tasks from the new
-   installation. The installing orchestrator records any mismatch, corrects
-   the source and repeats the full verification of both tools before continuing.
-   Restart the orchestrator sessions and their collector and
-   watcher from the plugin, preserving the launch halts; each other product's
-   own orchestrator reads this section, confirms its plugin paths and unchanged
-   product policy/state, and starts a skill from the plugin. Start a plugin skill
-   in each tool with a read-only project-config check: use `/mono:review project-config` in Claude Code; in Codex, run `/skills`, select the Mono `review` skill and request `project-config`. This checks the repository configuration without changing files or Linear state.
-6. **Close the wave, then resume launches.** The installing orchestrator runs
-   `landing-drain close` from the installed plugin only after both tools' proof
-   and the no-old-copies check pass. It records each task's delivery proof,
-   closes its Issues and retires its attempts through the deploy owner. Each
-   product's own orchestrator then removes its launch halt; other products'
-   state is never edited by the installing orchestrator.
-
-If migration stops after removing legacy copies, keep launches halted. The
-release's rollback is to reinstall with the legacy installer from the main
-repository checkout set to the **first migration release commit**, resolved from tag `v0.23.0`, where it
-still exists: the installer requires a Git checkout, so do not run it from the
-plugin cache. Restore the previous
-`workflows.deploy` value through its config owner. Restart sessions and verify
-that installation before resuming. The other product's config and state remain
-its own orchestrator's responsibility.
-
 ## Deploy targets
 
 The product session owns `.agents/mono-workflow.config.json`. Configure `deploy`
@@ -2548,8 +2431,7 @@ not block retirement. Each release installs by plugin update with cache and
 fresh-run checks ([Plugin Updates](references/install.md#plugin-updates)), and
 nothing closes these records. Collecting a wave (`landing-drain verify/close`,
 `pack-install --wave`) is optional and not used now. See
-[install and recovery](references/landing.md#установка) and
-[one-time migration](#migrate-from-the-local-installer).
+[install and recovery](references/landing.md#установка).
 
 ## Owner Rules
 
