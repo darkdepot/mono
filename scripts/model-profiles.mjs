@@ -4,9 +4,10 @@
 // Product settings checks and the Workbench build never read it.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CONFIG_FILE, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { isMain, providerFor, stateRoot, withLockSync } from './runtime.mjs';
+import { providerFor, stateRoot, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -228,7 +229,6 @@ async function main([command, ...args]) {
   if (roles.length && command !== 'show') console.log('Начатые задачи доживают на своих моделях');
 }
 
-// runtime.mjs imports this module, so its isMain is ready only after this top level.
-setImmediate(() => {
-  if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
-});
+// runtime.mjs imports this module, so its isMain is not ready here; the command runs after this top level, as in settings.mjs.
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)))
+  setImmediate(() => main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; }));
