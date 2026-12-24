@@ -18,6 +18,7 @@ import {
   reclaimLock,
   redactSecrets,
   sanitizeUrlCredentials,
+  withLock,
 } from './runtime.mjs';
 import { probeLoginStatus } from './login-preflight.mjs';
 import { guard } from './orchestrator/launch.mjs';
@@ -276,6 +277,15 @@ test('T5.1: Proven-death lock creation/reclaim (every table row + Probe 24) and 
   atomicJson(opLock, { pid: 999997, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999997, lockId: 'op-l1', operationId: 'op-A' });
   assert.throws(() => reclaimLock(opLock, { callerOperationId: 'op-B', isLockTreeDead: () => true }), /belongs to operation op-A/u);
   assert.equal(reclaimLock(opLock, { callerOperationId: 'op-B', allowDeadOperationReclaim: true, isLockTreeDead: () => true }).reclaimed, true);
+
+  // A lock that 0.86.0 handed to its installer child (transferredFrom) is an ordinary lock of a dead process.
+  const handedLock = path.join(dir, 'pack-install.lock');
+  const handed = { pid: 999998, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999998, lockId: 'child-1', operationId: 'op-A', bootUuid: BOOT_A, transferredFrom: 'agent-1' };
+  atomicJson(handedLock, handed);
+  await assert.rejects(withLock(handedLock, () => {}, { reclaim: true, operationId: 'op-B' }), /belongs to operation op-A/u);
+  assert.deepEqual(readJson(handedLock), handed);
+  await withLock(handedLock, holder => assert.equal(readJson(handedLock).lockId, holder.lockId), { reclaim: true, operationId: 'op-A' });
+  assert.equal(fs.existsSync(handedLock), false);
 
   // 8. probeLoginStatus kills entire process group (child + grandchild) on timeout!
   const probeBin = path.join(dir, 'hang-probe.sh');
