@@ -1123,7 +1123,7 @@ test('MONO-650 manual and automatic installs read the current publication on eve
   const f = await releaseQa(t);
   f.confirm();
   f.revoke();
-  stoppedBeforeReplacing(f.manual(), /не опубликовано/);
+  stoppedBeforeReplacing(f.manual(), /не опубликовано/, ['1.0.0', '1.0.0']);
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
   assert.ok(!fs.existsSync(f.installProgress) && !fs.existsSync(f.snapshotFile));
   assert.deepEqual(read(f.recordFile), f.record);
@@ -1268,7 +1268,7 @@ test('MONO-650 verified tag checkout can also hold the tracked product settings'
   atomicJson(f.recordFile, { ...f.record, merge: f.git('rev-parse', 'HEAD') });
   assert.equal(f.manual('--config', config).outcome, 'admitted');
   fs.appendFileSync(path.join(f.repo, 'scripts/qa-gate.mjs'), '\n// A local change\n');
-  stoppedBeforeReplacing(f.manual('--config', config), /qa-gate\.mjs: content differs/);
+  stoppedBeforeReplacing(f.manual('--config', config), /qa-gate\.mjs: content differs/, ['1.0.0', '1.0.0']);
 });
 
 test('MONO-650 retry recovers a dead installer settings lock and rechecks publication', async t => {
@@ -1276,7 +1276,7 @@ test('MONO-650 retry recovers a dead installer settings lock and rechecks public
   const lock = path.join(path.dirname(f.config), 'mono-workflow.settings.lock');
   atomicJson(lock, { packInstall: true, pid: 1_900_000_000, processGroup: 1_900_000_000,
     procStart: 'Mon Jan  1 00:00:00 2024', lockId: 'interrupted-installer' });
-  stoppedBeforeReplacing(f.manual(), /не опубликовано/);
+  stoppedBeforeReplacing(f.manual(), /не опубликовано/, ['1.0.0', '1.0.0']);
   assert.ok(!fs.existsSync(lock));
   f.confirm();
   assert.equal(f.manual().outcome, 'admitted');
