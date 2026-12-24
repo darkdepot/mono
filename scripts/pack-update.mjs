@@ -2,6 +2,7 @@
 // Background Mono pack update runner via macOS user-domain launchd (gui/<uid>) (MONO-1088).
 // Structured requests only (no shell commands, chat env or secrets); reuses pack-install.mjs
 // serialization/recovery and workbench-agent.mjs launchd helpers; defers Codex while ChatGPT runs.
+import { machineStatuses, updateMachines } from './pack-machines.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -778,6 +779,31 @@ export function readBackgroundUpdateStatus(root, requestId = null) {
   return { code: 0, found: true, requestId: status.requestId, state: status.state, summary: formatUpdateSummary(status), status };
 }
 
+const updateMachinesPath = (root, id) => path.join(updateRequestDir(root, id), 'machines.json');
+
+// The release step: update this machine in the background and send the release to the user's other machines.
+export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
+  const local = enqueueBackgroundUpdate(input, overrides);
+  const home = resolvedLocation(path.resolve(input.home ?? overrides.home ?? os.homedir()));
+  const request = readRegularJson(updateRequestPath(input.root, local.requestId));
+  const machines = await updateMachines(request, { home, env: input.env ?? process.env });
+  if (!machines.length) return local;
+  writePrivateJson(updateMachinesPath(input.root, local.requestId), machines);
+  return { ...local, code: machines.every(row => row.ok) ? local.code : 1, machines };
+}
+
+export async function readUpdateStatusEverywhere(root, requestId = null, { home = os.homedir(), env = process.env } = {}) {
+  const local = readBackgroundUpdateStatus(root, requestId);
+  const sent = local.found ? readRegularJson(updateMachinesPath(root, local.requestId)) : null;
+  if (!sent) return local;
+  const machines = await machineStatuses(sent, { home: resolvedLocation(path.resolve(home)), env });
+  return {
+    ...local, machines,
+    installedEverywhere: local.state === 'active' && machines.every(row => row.state === 'active'),
+    summary: [local.summary, ...machines.map(row => `${row.machine ?? 'другие машины'}: ${row.summary}`)].join('; '),
+  };
+}
+
 export { isChatGptOrCodexProcess, inspectCodexLocalState };
 
 async function runPackUpdateCli() {
@@ -794,11 +820,11 @@ async function runPackUpdateCli() {
       resolvedRoot = root;
       resolvedRequestId = options.requestId ?? null;
       const res = command === 'enqueue'
-        ? enqueueBackgroundUpdate({ ...options, root })
+        ? await enqueueUpdateEverywhere({ ...options, root })
         : command === 'run'
           ? (options.requestId ? await runBackgroundUpdate({ root, requestId: options.requestId }) : (() => { throw new Error('run требует --request-id'); })())
           : command === 'status'
-            ? readBackgroundUpdateStatus(root, options.requestId ?? null)
+            ? await readUpdateStatusEverywhere(root, options.requestId ?? null)
             : (() => { throw new Error(`неизвестная команда: ${command}`); })();
       if (!resolvedRequestId && res?.requestId) resolvedRequestId = res.requestId;
       shouldCleanOneShot = command === 'run' && res?.state !== 'waiting';

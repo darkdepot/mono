@@ -1909,7 +1909,10 @@ side-by-side release store (`current.json` + stable `mono-entry`, zero `codex`
 CLI calls) on both background and direct updates once the store is active
 (keeping deferral only as a fallback for the legacy plugin-cache path when the
 store is unavailable). Also accessible via `pack-install.mjs --background`.
-Verified by `scripts/pack-update.test.mjs` and `scripts/mono-1090.test.mjs`.
+With a user list in `~/.mono-agent-workflow/machines.json`, `scripts/pack-machines.mjs`
+sends the same update to those machines over ssh and `status` covers them.
+Verified by `scripts/pack-update.test.mjs`, `scripts/pack-machines.test.mjs` and
+`scripts/mono-1090.test.mjs`.
 
 `scripts/pack-releases.mjs` manages side-by-side immutable Mono releases under
 `~/.mono-agent-workflow/releases/<commit>/` with a single relative-path

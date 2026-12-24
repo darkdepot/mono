@@ -287,6 +287,30 @@ Run the following from the verified tag copy:
 `node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
 (`--wave`, `--profile`, `--remove-place`, `--watcher-config`, `--breaking`, `--antigravity`, `--antigravity-only`; see `--help`).
 
+### Other machines
+
+To install every release on more machines, list them on the machine that runs the
+release, in `~/.mono-agent-workflow/machines.json`. Without this file the step
+does not exist:
+
+```json
+[{ "ssh": "HOST", "args": ["--config", "/absolute/path/on/that/machine.json"], "path": "/extra/bin" }]
+```
+
+`ssh` is a host that opens without a password prompt. Optional `args` are
+`enqueue` options for that machine (its own `--config`, `--root`, `--profile`,
+`--watcher-config`), with that machine's absolute paths. Optional `path` is added
+to `PATH` there when a login shell does not find `node` or `git`.
+
+`enqueue` (and `pack-install.mjs --background`) then sends the release to all
+listed machines at once: it clones the tag from GitHub into
+`~/.mono-agent-workflow/release-copies/<commit>`, checks the commit, copies the
+release verification record of this machine and starts the same background update
+there. An unreachable machine does not affect the others: `enqueue` exits with 1
+and names it in `machines`; repeat the same `enqueue` to send again. `status`
+asks every machine and sets `installedEverywhere: true` only when all of them run
+the new version; until then the release is not finished.
+
 ### Mono in Linear Workbench
 
 Use one installation for all connected products. Before upgrading from
