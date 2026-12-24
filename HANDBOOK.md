@@ -2660,7 +2660,7 @@ Reject a neighboring project, an old role and a foreign helper. Verify the
 actual child and nested model and effort before acting and at completion.
 Never issue live writes during the check.
 
-Only native Claude subscription routes can run in Claude Workbench; a role configured with another engine or non-native provider emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
+In Claude Workbench a stage runs on any native subscription route (Claude, Codex or Antigravity), while scouts and QA need a native Claude route; a role configured otherwise emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
 The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research`,
