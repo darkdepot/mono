@@ -1024,10 +1024,20 @@ test('MONO-1135: a release check lists every change since the previous release, 
   fs.mkdirSync(path.join(root, 'dispatch/APP-4-a1'), { recursive: true });
   fs.writeFileSync(path.join(root, 'dispatch/APP-4-a1/pins.json'), JSON.stringify({ risk: 'standard' }));
   const scope = releaseScope({ root, repo: root, from: 'v1', to: 'main' });
-  assert.deepEqual(scope.changes.map(change => [change.issue, change.risk]), [['APP-3', 'risky'], [null, null], ['APP-2', 'tiny'], ['APP-4', 'standard']]);
+  const list = value => value.changes.map(change => [change.issue, change.risk]);
+  assert.deepEqual(list(scope), [['APP-3', 'risky'], [null, null], ['APP-2', 'tiny'], ['APP-4', 'standard']]);
   assert.deepEqual([scope.base, scope.head], [git('rev-parse', 'v1'), git('rev-parse', 'main')]);
   assert.throws(() => releaseScope({ root, repo: root, from: 'main', to: 'v1' }), /not an ancestor/);
-  const cli = execFileSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'release-scope', '--root', root, '--repo', root, '--from', 'v1', '--to', 'main'], { encoding: 'utf8' });
+  // A task on a merged side branch, two tasks in one title, and a later ordinary attempt of a risky task.
+  git('tag', 'v2'); git('switch', '-q', '-c', 'side'); commit('APP-5: migrate'); git('switch', '-q', 'main');
+  git('merge', '-q', '--no-ff', '-m', 'Merge feature', 'side'); commit('APP-6 and APP-7: copy and auth'); commit('APP-5: copy');
+  for (const [attempt, risk] of [['APP-5-a1', 'risky'], ['APP-5-a2', 'tiny'], ['APP-6-a1', 'tiny'], ['APP-7-a1', 'risky']]) {
+    fs.mkdirSync(path.join(root, 'dispatch', attempt)); fs.writeFileSync(path.join(root, 'dispatch', attempt, 'pins.json'), JSON.stringify({ risk }));
+  }
+  const next = releaseScope({ root, repo: root, from: 'v2', to: 'main' });
+  assert.deepEqual(list(next), [['APP-5', 'risky'], ['APP-7', 'risky'], [null, null], ['APP-6', 'tiny']]);
+  assert.deepEqual(next.changes[0].commits.map(row => row.title), ['APP-5: migrate', 'APP-5: copy']);
+  const cli = execFileSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'release-scope', '--root', root, '--repo', root, '--from', 'v1', '--to', 'v2'], { encoding: 'utf8' });
   assert.equal(JSON.parse(cli).changes.length, 4);
 });
 

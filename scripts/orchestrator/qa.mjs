@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
-import { extractIssueKey } from '../speed-report.mjs';
+import { extractIssueKeys } from '../speed-report.mjs';
 import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
 import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
 
@@ -31,19 +31,29 @@ export function prepareQa({ root, config, issue, head, shipReport }) {
   return requireQaPassed({ root, config, issue, head, ship });
 }
 
-// MONO-1135: what a release check starts from: every change since the previous release with the risk the host recorded.
-// Risky tasks come first, then those whose risk nobody recorded.
+// MONO-1135: what a release check starts from: every task and every commit without a task since the previous release.
+// A task is risky when any of its attempts was. Risky ones come first, then those whose risk nobody recorded.
 export function releaseScope({ root, repo, from, to }) {
-  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8' }).trim();
+  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
   const sha = name => git('rev-parse', '--verify', '--end-of-options', `${name}^{commit}`);
   const base = sha(from), head = sha(to);
   try { git('merge-base', '--is-ancestor', base, head); } catch { throw new Error(`release-scope: ${from} is not an ancestor of ${to}`); }
+  const changes = new Map();
+  for (const line of git('log', '--reverse', '--format=%H%x09%s', `${base}..${head}`).split('\n').filter(Boolean)) {
+    const commit = line.slice(0, 40), title = line.slice(41), keys = extractIssueKeys(title);
+    for (const issue of keys.length ? keys : [null]) {
+      const id = issue ?? commit;
+      if (!changes.has(id)) changes.set(id, { issue, risk: issue && highestRisk(root, issue), commits: [] });
+      changes.get(id).commits.push({ commit, title });
+    }
+  }
   const order = change => change.risk === 'risky' ? 0 : change.risk === null ? 1 : 2;
-  const changes = git('log', '--first-parent', '--reverse', '--format=%H%x09%s', `${base}..${head}`).split('\n').filter(Boolean).map(line => {
-    const [commit, title] = line.split('\t'), issue = extractIssueKey(title);
-    return { issue, commit, title, risk: issue ? recordedRisk(root, issue).risk : null };
-  }).sort((a, b) => order(a) - order(b));
-  return { base, head, changes };
+  return { base, head, changes: [...changes.values()].sort((a, b) => order(a) - order(b)) };
+}
+function highestRisk(root, issue) {
+  const { risk } = recordedRisk(root, issue), dir = path.join(root, 'dispatch');
+  const attempts = fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.startsWith(`${issue}-a`)) : [];
+  return attempts.some(name => { try { return readJson(path.join(dir, name, 'pins.json')).risk === 'risky'; } catch { return false; } }) ? 'risky' : risk;
 }
 
 function launchPins(pins) {
