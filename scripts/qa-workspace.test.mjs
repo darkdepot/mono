@@ -1,0 +1,139 @@
+import './test-fixtures/orphan-guard.mjs';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { verificationEnvironment } from './runtime.mjs';
+import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
+import { openQaPass, pausePass, publishPassFile, startPass } from './qa-progress.mjs';
+import { formatQaPublication } from './qa-publication.mjs';
+import { cleanQaWorkspace, cleanQaWorkspaces, ensureQaWorkspace, recordQaWorkspace, spawnQaWorkspaceCleanup, workspaceRecordFile } from './qa-workspace.mjs';
+
+const QA_CLI = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
+const BG_ENV = { ...verificationEnvironment(process.env), MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+const qaCli = (args, env = BG_ENV) => spawnSync(process.execPath, [QA_CLI, ...args], { encoding: 'utf8', env });
+const git = (cwd, ...args) => { const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+const waitFor = async (fn, ms = 15_000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await delay(25); } return Boolean(fn()); };
+const readCleanup = root => { const f = path.join(root, 'cleanup.jsonl'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []; };
+
+function makeFixture(t, { mode = 'ship', conflict = false, extraCommits = false } = {}) {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-ws-test-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const stateRoot = path.join(scratch, '.mono-agent-workflow'), root = path.join(stateRoot, 'orchestrator', 'demo'), repo = path.join(scratch, 'repo');
+  fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(repo, { recursive: true });
+  git(repo, 'init', '-b', 'main');
+  const commit = (file, body, msg) => { fs.writeFileSync(path.join(repo, file), body); git(repo, 'add', '.'); git(repo, 'commit', '-m', msg); return git(repo, 'rev-parse', 'HEAD'); };
+  const common = commit('file.txt', 'common\n', 'common');
+  let base = common, head, newer, side;
+  if (conflict) { base = commit('file.txt', 'base-edit\n', 'base'); git(repo, 'checkout', '-b', 'feat', common); head = commit('file.txt', 'head-edit\n', 'head'); }
+  else {
+    head = commit('file.txt', 'head-edit\n', 'head');
+    if (extraCommits) { newer = commit('future.txt', 'after-head\n', 'newer'); git(repo, 'checkout', '-b', 'side', common); side = commit('side.txt', 'side\n', 'side'); }
+  }
+  const f = writeQaFixtureInputs({ root, issue: 'TEST-1', base, head, mode });
+  const configFile = path.join(scratch, 'config.json'); fs.writeFileSync(configFile, JSON.stringify(f.config));
+  const opened = openQaPass({ ...f, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: f.mainVideo });
+  const commonArgs = ['--root', root, '--issue', f.issue, '--head', head];
+  return { ...f, scratch, stateRoot, repo, base, head, newer, side, configFile, opened, commonArgs,
+    copy: (...extra) => qaCli(['copy', ...commonArgs, '--launch-id', opened.launch.id, '--repo', repo, ...extra]) };
+}
+
+test('1 & 8: qa.mjs copy creates workspace, settle removes it while keeping evidence, repeat finds nothing', async t => {
+  const f = makeFixture(t), res = f.copy();
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout), recFile = workspaceRecordFile(f.root, f.issue, f.head, f.opened.launch.id);
+  assert.ok(out.workspace.startsWith(path.join(f.stateRoot, 'qa-copies.noindex', 'TEST-1-')));
+  assert.equal(fs.statSync(out.workspace).mode & 0o777, 0o700);
+  assert.equal(out.copy, path.join(out.workspace, 'copy'));
+  assert.equal(out.evidence, path.join(f.dir, `copy-${f.opened.launch.id}-copy.json`));
+  const ev = JSON.parse(fs.readFileSync(out.evidence, 'utf8'));
+  assert.deepEqual(ev.remotes, []); assert.equal(ev.checkedHead, out.checkedHead); assert.equal(ev.history.ok, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(recFile, 'utf8')), { path: out.workspace, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id });
+  assert.equal(f.copy().status, 1); assert.equal(f.copy('--name', '../bad').status, 1); assert.equal(fs.existsSync(out.copy), true);
+  writeFixtureVideo(f.mainVideo);
+  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(f, f.opened)) + '\n') });
+  const settled = qaCli(['progress', 'settle', ...f.commonArgs, '--config', f.configFile, '--ship-report', f.shipReport]);
+  assert.equal(settled.status, 0, settled.stderr); assert.equal(JSON.parse(settled.stdout).action, 'closed');
+  assert.equal(await waitFor(() => !fs.existsSync(out.workspace) && !fs.existsSync(recFile) && readCleanup(f.root).length > 0), true);
+  assert.equal(fs.existsSync(f.mainVideo), true); assert.equal(fs.existsSync(path.join(f.dir, 'task-report.json')), true); assert.equal(fs.existsSync(out.evidence), true);
+  const rows = readCleanup(f.root); assert.equal(rows.at(-1).action, 'remove'); assert.equal(rows.at(-1).path, out.workspace);
+  assert.deepEqual(cleanQaWorkspaces({ root: f.root, issue: f.issue, head: f.head, scope: 'task' }), []);
+  assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id }), null);
+  assert.equal(spawnQaWorkspaceCleanup({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id, env: BG_ENV }).reason, 'none');
+  assert.equal(readCleanup(f.root).length, rows.length);
+  const gone = path.join(f.stateRoot, 'qa-copies.noindex', 'TEST-1-absent'); fs.mkdirSync(gone, { recursive: true, mode: 0o700 });
+  const goneRec = recordQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id, workspace: gone });
+  fs.rmSync(gone, { recursive: true, force: true });
+  assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id, busy: { cwds: [], commands: [] } }).action, 'remove');
+  assert.equal(fs.existsSync(goneRec), false);
+});
+
+test('2: creation error removes unfinished copy without leaving artifacts', t => {
+  const f = makeFixture(t, { conflict: true });
+  assert.equal(f.copy().status, 1);
+  const rec = JSON.parse(fs.readFileSync(workspaceRecordFile(f.root, f.issue, f.head, f.opened.launch.id), 'utf8'));
+  assert.equal(fs.existsSync(path.join(rec.path, 'copy')), false); assert.equal(fs.existsSync(path.join(f.dir, `copy-${f.opened.launch.id}-copy.json`)), false);
+  assert.equal(f.copy('--name', 'missing', '--version', 'f'.repeat(40)).status, 1); assert.equal(fs.existsSync(path.join(rec.path, 'missing')), false);
+});
+
+test('4: pause and resume preserve workspace and contents; second copy reuses same workspace', t => {
+  const f = makeFixture(t), first = JSON.parse(f.copy().stdout);
+  const buildNote = path.join(first.workspace, 'DerivedData', 'build.marker');
+  fs.mkdirSync(path.dirname(buildNote), { recursive: true }); fs.writeFileSync(buildNote, 'keep-me\n');
+  pausePass({ ...f, pass: f.opened.progress.pass, reason: 'limit', journal: '' });
+  assert.equal(fs.existsSync(buildNote), true); assert.equal(startPass(f).action, 'resume');
+  const second = JSON.parse(f.copy('--name', 'base', '--version', f.base).stdout);
+  assert.equal(second.workspace, first.workspace); assert.equal(second.checkedHead, f.base);
+  assert.equal(fs.readFileSync(buildNote, 'utf8'), 'keep-me\n'); assert.equal(fs.existsSync(first.copy), true);
+});
+
+test('5: live process in copy blocks settle cleanup; confirm-publication removes workspace after stop', async t => {
+  const f = makeFixture(t), out = JSON.parse(f.copy().stdout), recFile = workspaceRecordFile(f.root, f.issue, f.head, f.opened.launch.id);
+  const holder = spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000);"], { cwd: out.copy, stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
+  await new Promise((resolve, reject) => { holder.once('error', reject); holder.stdout.once('data', resolve); });
+  writeFixtureVideo(f.mainVideo);
+  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(f, f.opened)) + '\n') });
+  assert.equal(qaCli(['progress', 'settle', ...f.commonArgs, '--config', f.configFile, '--ship-report', f.shipReport]).status, 0);
+  assert.equal(await waitFor(() => readCleanup(f.root).some(r => r.path === out.workspace && r.action === 'keep')), true);
+  assert.equal(fs.existsSync(out.workspace), true); assert.equal(fs.existsSync(recFile), true);
+  const stopped = once(holder, 'close'); holder.kill('SIGKILL'); await stopped;
+  const bodyFile = path.join(f.scratch, 'body.md'), dlFile = path.join(f.scratch, 'dl.cast');
+  fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: f.opened.launch.id })); fs.copyFileSync(f.mainVideo, dlFile);
+  assert.equal(qaCli(['confirm-publication', ...f.commonArgs, '--launch-id', f.opened.launch.id, '--comment-id', 'c1', '--body-file', bodyFile, '--attachment-id', 'a1', '--downloaded-file', dlFile]).status, 0);
+  assert.equal(await waitFor(() => !fs.existsSync(out.workspace) && !fs.existsSync(recFile)), true);
+  assert.equal(readCleanup(f.root).at(-1).action, 'remove');
+});
+
+test('6: given-version isolates history to head and rejects --version outside head ancestors', t => {
+  const f = makeFixture(t, { mode: 'given-version', extraCommits: true }), mainCopy = JSON.parse(f.copy().stdout);
+  assert.equal(mainCopy.checkedHead, f.head);
+  assert.deepEqual(git(mainCopy.copy, 'rev-list', '--all', '--reflog').split('\n').sort(), git(mainCopy.copy, 'rev-list', f.head).split('\n').sort());
+  assert.notEqual(spawnSync('git', ['-C', mainCopy.copy, 'cat-file', '-e', f.newer]).status, 0);
+  assert.equal(JSON.parse(f.copy('--name', 'base', '--version', f.base).stdout).checkedHead, f.base);
+  for (const [name, sha] of [['future', f.newer], ['side', f.side]]) {
+    assert.equal(f.copy('--name', name, '--version', sha).status, 1); assert.equal(fs.existsSync(path.join(mainCopy.workspace, name)), false);
+  }
+});
+
+test('7: tampered workspace records (evidence path, symlink, mismatched owner) delete nothing', t => {
+  const f = makeFixture(t), ws = ensureQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id });
+  const victim = path.join(f.scratch, 'victim-dir'), link = path.join(f.scratch, 'link-dir'), foreign = path.join(f.scratch, 'foreign-dir');
+  fs.mkdirSync(victim); fs.writeFileSync(path.join(victim, 'keep.txt'), 'v'); fs.symlinkSync(victim, link);
+  fs.mkdirSync(foreign); fs.writeFileSync(path.join(foreign, 'keep.txt'), 'f');
+  for (const [id, payload] of [
+    ['11111111-1111-4111-8111-111111111111', { path: f.dir, issue: f.issue, head: f.head, scope: 'task', launchId: '11111111-1111-4111-8111-111111111111' }],
+    ['22222222-2222-4222-8222-222222222222', { path: link, issue: f.issue, head: f.head, scope: 'task', launchId: '22222222-2222-4222-8222-222222222222' }],
+    ['33333333-3333-4333-8333-333333333333', { path: foreign, issue: 'OTHER-9', head: f.head, scope: 'task', launchId: '33333333-3333-4333-8333-333333333333' }],
+  ]) {
+    const rec = path.join(f.dir, `workspace-${id}.json`); fs.writeFileSync(rec, JSON.stringify(payload));
+    assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: id, busy: { cwds: [], commands: [] } }).action, 'keep');
+    assert.equal(fs.existsSync(rec), true);
+  }
+  for (const keepPath of [f.dir, victim, foreign, ws]) assert.equal(fs.existsSync(keepPath), true);
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+});

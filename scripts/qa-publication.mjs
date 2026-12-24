@@ -10,6 +10,7 @@ import { root as installerState, wbName, beforeStateChange, home } from './workb
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
+import { spawnQaWorkspaceCleanup } from './qa-workspace.mjs';
 
 export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 export const QA_HEAD = /^[a-f0-9]{40}$/;
@@ -470,7 +471,7 @@ function mainVideoDigest(launch, dir) {
 export function confirmQaPublication(input, budget) {
   const { root, issue, head, scope, launchId, commentId, bodyFile, attachmentId, downloadedFile, shipReport } = input;
   const paths = files(root, issue, head, scope);
-  return withTaskMutex(root, issue, () => {
+  const confirmed = withTaskMutex(root, issue, () => {
     try {
       const launch = readOptional(paths.launch);
       need(launch && launchId === launch.id, 'confirmation request names a different launch');
@@ -525,6 +526,8 @@ export function confirmQaPublication(input, budget) {
       throw new Error(`не опубликовано: ${error.message}`);
     }
   });
+  try { spawnQaWorkspaceCleanup({ root, issue, head, scope, launchId }); } catch {}
+  return confirmed;
 }
 
 function requireConfirmedClaudeVerification(identity, launch, dir, confirmation) {

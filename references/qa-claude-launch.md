@@ -21,7 +21,8 @@
    Для web и mobile укажи формат записи рецепта (`webm` или `mp4`). Для
    `no-behavior` передай `--video-omission-reason <reason>` вместо `--recording`.
    Команда проверит роль и доступность, откроет проход и до вызова `Agent`
-   запишет `<scope>-launch.json`. Из результата возьми `launch.agent`, `launch.id`,
+   запишет `<scope>-launch.json`. Из результата возьми `launch.agent`, `launch.id`
+   (его же передавай в `--launch-id` команды `qa.mjs copy`),
    `launch.mainVideo` или `launch.videoOmissionReason` и, если есть, `progress.pass`.
 2. Вызови `mono:qa` через `Agent` в переднем плане (передай `model` и/или `effort` из `agentParams`, если настройки продукта отличаются от шапки `agents/qa.md`). Первой строкой первого задания поставь `mono-qa launch: <launch.id>`.
    Попроси только ответить, что помощник готов. Узнай id из вызова `Agent` и
@@ -79,7 +80,8 @@
 `--model` и `--effort`. Если наблюдение недоступно, пропусти этот параметр.
 При расхождении или пропуске `open` назовёт роль, ожидаемую модель и усилие
 и предложит открыть подходящую сессию или изменить роль в настройках. До этого
-не запускай рецепт. При продолжении открытого прохода сначала выполни
+не запускай рецепт. Из вывода `qa.mjs open` возьми `launch.id` для `--launch-id`
+команды `qa.mjs copy`. При продолжении открытого прохода сначала выполни
 `qa.mjs check-owner --root <state> --issue <KEY> --head <SHA> [--scope task|project]
 --launch-id <id> --config <config> --family <family> --model <model> --effort <effort>`
 с текущими наблюдениями. При смене маршрута начни новый проход.

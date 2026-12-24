@@ -17,6 +17,7 @@ import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { qaRecipeDigest } from './qa-gate.mjs';
 import { normalizeShipBinding } from './ship-certificate.mjs';
+import { hostGit, makeQaCopy, recordQaWorkspace } from './qa-workspace.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -24,36 +25,6 @@ const requireInput = (condition, message) => { if (!condition) throw new Error(m
 const tempEnv = temp => ({ TMPDIR: temp, TMP: temp, TEMP: temp });
 const recipePollMs = 25;
 const recipeStopGraceMs = 500;
-
-function hostGit(cwd, args, temp) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  Object.assign(env, tempEnv(temp), { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
-  const result = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
-    '-c', 'commit.gpgsign=false', '-c', 'user.name=Mono QA', '-c', 'user.email=qa@mono.invalid', ...args],
-  { cwd, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
-  requireInput(result.status === 0, `git ${args[0]}: ${result.error?.code ?? result.stderr.trim()}`);
-  return result.stdout.trim();
-}
-
-function makeQaCopy({ repo, copy, expected, temp }) {
-  const { head, base, mode } = expected;
-  const git = (...args) => hostGit(copy, args, temp);
-  fs.mkdirSync(copy);
-  git('init', '--template=');
-  git('fetch', '--no-tags', '--', repo, ...(mode === 'ship' && base !== head ? [base, head] : [head]));
-  git('checkout', '--detach', mode === 'ship' ? base : head);
-  if (mode === 'ship') git('merge', '--no-edit', '--', head);
-  const checkedHead = git('rev-parse', 'HEAD');
-  git('merge-base', '--is-ancestor', base, checkedHead);
-  git('merge-base', '--is-ancestor', head, checkedHead);
-  requireInput(git('remote', '-v') === '', 'QA copy has a remote');
-  if (mode === 'given-version') {
-    const history = (...args) => git('rev-list', ...args).split('\n').sort();
-    requireInput(isDeepStrictEqual(history('--all', '--reflog'), history(head)), 'QA copy contains history beyond the given version');
-  }
-  return checkedHead;
-}
 
 function recipeConfigAt(repo, head) {
   return withQaChoices(readBaseConfig(repo, head), readBaseConfig(repo, head, CHOICES_FILE, null));
@@ -270,7 +241,7 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
   }
   const expectedDigest = digest(expected);
   if (opened.progress) {
-    const settled = settlePass({ ...identity, config, ...(ship ? { ship } : {}), reportBytes: bytes, launchId: opened.launch.id, expectedDigest });
+    const settled = settlePass({ ...identity, config, ...(ship ? { ship } : {}), reportBytes: bytes, launchId: opened.launch.id, expectedDigest, cleanWorkspace: false });
     requireInput(settled.action === 'closed', settled.reason);
   } else {
     withTaskMutex(root, issue, () => {
@@ -309,6 +280,7 @@ export async function launchGptQa(identity, options, budget) {
   const route = await prepareAgentLaunch(launchOptions, {}, budget);
   const repo = fs.realpathSync(options.repo);
   const workspace = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-');
+  let workspaceRecord = null;
   const stateRoot = findMonoStateRoot(identity?.root);
   if (stateRoot) ensureNoIndexMarker(stateRoot);
   const started = Date.now();
@@ -362,6 +334,7 @@ export async function launchGptQa(identity, options, budget) {
     const completed = await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
         ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'cast' }) });
+      workspaceRecord = recordQaWorkspace({ ...identity, launchId: opened.launch.id, workspace });
       const expected = readJson(expectedFile);
       const output = path.join(dir, `gpt-${opened.launch.id}`);
       const host = path.join(dir, `host-${opened.launch.id}`);
@@ -399,5 +372,6 @@ export async function launchGptQa(identity, options, budget) {
     throw new Error(`qa (${route.model}): ${error.message}`, { cause: error });
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
+    if (workspaceRecord && !fs.lstatSync(workspace, { throwIfNoEntry: false })) fs.rmSync(workspaceRecord, { force: true });
   }
 }

@@ -18,6 +18,7 @@ import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
 import { checkReportForLaunch, publicationDigest, qaPassFolder, readQaLaunch, recordQaLaunch } from "./qa-publication.mjs";
 import { qaEarlyStart, readQaRecipeFile } from "./qa-recipe.mjs";
+import { spawnQaWorkspaceCleanup } from "./qa-workspace.mjs";
 
 const SCOPES = ["task", "project"];
 const RESULTS = ["passed", "failed", "unverified", "excluded"];
@@ -142,7 +143,7 @@ export function openQaPass(input) {
   const file = progressFile(root, issue, head, scope);
   const screenLocks = input.expectedInput?.screenDesigns !== undefined
     ? screenPassIssues(issue, scope, input.expectedInput.build, input.expectedInput.screenDesigns) : [issue];
-  return withTaskMutexes(root, screenLocks, () => {
+  const result = withTaskMutexes(root, screenLocks, () => {
     if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput });
     const expected = expectedOf(root, issue, head, scope);
     input.checkExpected?.(expected);
@@ -159,6 +160,8 @@ export function openQaPass(input) {
     }
     return { ...opened, progress };
   });
+  try { spawnQaWorkspaceCleanup({ root, issue, head, scope, exceptLaunchId: result.launch.id }); } catch {}
+  return result;
 }
 
 // Starts a pass or continues the open one. Same key: resume from the first item without a result. Another key
@@ -264,13 +267,18 @@ function pauseLocked({ root, issue, head, scope, pass, resumeLaunch, reason, now
 // The next host step after the certificate is published (and recovery after a crash in between): a report with
 // the same pass number and a result for every item first moves its visual remarks (by id, no duplicates), then closes
 // the file. A report of another pass, a missing item or a changed key keeps the file open and the gate waiting.
-export function settlePass({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now = new Date().toISOString() }) {
+export function settlePass({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, cleanWorkspace = true, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
   const saved = readFile(path.join(path.dirname(file), `${scope}-expected.json`));
   const screenLocks = saved?.screenDesigns !== undefined ? screenPassIssues(issue, scope, saved.build, saved.screenDesigns) : [issue];
-  return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }));
+  const closed = {};
+  const result = withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks, closed }));
+  if (cleanWorkspace && result.action === "closed" && closed.launchId) {
+    try { spawnQaWorkspaceCleanup({ root, issue, head, scope, launchId: closed.launchId }); } catch {}
+  }
+  return result;
 }
-function settleLocked({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }) {
+function settleLocked({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks, closed }) {
   const { file, progress } = openProgress(root, issue, head, scope, "any", resumeLaunch);
   const expected = expectedOf(root, issue, head, scope);
   if (expectedDigest !== undefined && digest(expected) !== expectedDigest)
@@ -293,9 +301,10 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
   if (missing.length) return { action: "waiting", reason: `report of pass ${progress.pass} has no result for ${missing.join(", ")}` };
   // The certificate passes the validator the gate uses, on the gate's inputs, before anything is written: an invalid
   // report is never bound to the closed pass and its remark outcomes never reach remarks.json.
-  let validated, accepted;
+  let validated, accepted, reportLaunchId;
   try {
     const value = JSON.parse(report);
+    reportLaunchId = value.launchId;
     if (resumeLaunch) need(value.launchId === resumeLaunch, 'Workbench: отчёт другого запуска QA');
     if (reportBytes !== undefined) {
       need(value.launchId === launchId, "the report does not name this launch");
@@ -328,6 +337,7 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
     .map(item => marks.get(item.id)?.artboard).filter(Boolean))].sort();
   Object.assign(progress, { closedAt: now, closedBy: "certificate", certificate: crypto.createHash("sha256").update(report).digest("hex"), artboards });
   atomicJson(file, progress);
+  if (closed) closed.launchId = launchId ?? reportLaunchId ?? progress.launchId ?? null;
   return { action: "closed", pass: progress.pass, artboards, ...(screenDecisions ? { screenDecisions } : {}) };
 }
 
