@@ -1283,7 +1283,9 @@ refuses.
   attempt token (a word `a<number>`) equals N, or there is none and the report inside names this issue and attempt;
   the others stay and are named. The receipt `consumed/KEY-aN/retired.json` keeps mode, time, what was stopped,
   moved and left, the deploy head and run, the repair key and the closeout link. `attempts.json` and `logs/` stay;
-  the ledger gets one `RETIRED` line; the command prints one line.
+  the ledger gets one `RETIRED` line; the command prints one line. After releasing locks on a completed retirement,
+  `retire.mjs` removes the attempt's `evidenceRoot/review-sessions/*` folders matched by `pinsFile` (`scripts/cleanup.mjs`)
+  and appends the removed count or any cleanup failure to that summary line without changing the exit code.
 
 Deploy merges a managed Issue (its key in `attempts.json`) only when the request carries `workerAttempt` equal to
 the registered attempt, the attempt is neither retired nor in an unfinished plan, and its confirmed green Ship

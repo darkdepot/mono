@@ -14,6 +14,7 @@ import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
 import { spawnHousekeepBackground } from "../housekeep.mjs";
+import { removeReviewSessions } from "../cleanup.mjs";
 import { enqueueIssueCanceled } from "../linear-sync.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
@@ -608,6 +609,20 @@ function checkRetirement(owner, options, files, entry, plan) {
   }
 }
 
+const readJsonIfExists = file => {
+  try { return fs.existsSync(file) ? readJson(file) : null; }
+  catch { return null; }
+};
+const absPath = value => (typeof value === "string" && path.isAbsolute(value) ? value : null);
+function reviewSessionTarget(root, issue, attempt, files, entry, planEntry) {
+  const archivedEntry = readJsonIfExists(path.join(files.archive, "entry.json"));
+  const defaultPins = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
+  const pinsFile = absPath(entry?.pins?.file) ?? absPath(planEntry?.pins?.file) ?? absPath(archivedEntry?.pins?.file) ?? defaultPins;
+  const evidenceRoot = absPath(entry?.evidenceRoot) ?? absPath(planEntry?.evidenceRoot) ?? absPath(archivedEntry?.evidenceRoot) ??
+    absPath(readJsonIfExists(pinsFile)?.evidenceRoot);
+  return { evidenceRoot, pinsFile };
+}
+
 export async function retire(options, runtimeOptions = {}) {
   const { hostKind, processBudget } = await import('../workbench-host.mjs');
   let owner;
@@ -619,11 +634,15 @@ export async function retire(options, runtimeOptions = {}) {
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   let retiredConfigPath = null;
   let retiredReason = options.reason ?? null;
+  let retiredEntry = null;
+  let retiredPlanEntry = null;
   let didRetire = false;
   let shouldCancelLinear = false;
   const result = await underLocks(root, async () => {
     const entry = readRegistrySafe(root)[issue];
     const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+    if (entry?.attempt === attempt) retiredEntry = entry;
+    if (plan?.issue === issue && plan?.attempt === attempt) retiredPlanEntry = plan.entry ?? null;
     retiredConfigPath = entry?.config ?? plan?.entry?.config ?? null;
     if (!retiredReason && plan?.reason) retiredReason = plan.reason;
     const attemptsFile = path.join(root, "attempts.json");
@@ -682,6 +701,16 @@ export async function retire(options, runtimeOptions = {}) {
     shouldCancelLinear = options.mode === "cancel" && isCurrentUnfinishedAttempt;
     return finish(options, next, runtimeOptions);
   });
+  let summaryText = result;
+  if (didRetire) {
+    try {
+      const cleanup = removeReviewSessions(reviewSessionTarget(root, issue, attempt, files, retiredEntry, retiredPlanEntry));
+      if (cleanup.removed > 0) summaryText += `; review folders removed: ${cleanup.removed}`;
+      if (cleanup.failed.length > 0) summaryText += `; review folder cleanup failed: ${cleanup.failed.join(", ")}`;
+    } catch (error) {
+      summaryText += `; review folder cleanup failed: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`;
+    }
+  }
   if (didRetire && runtimeOptions.housekeep !== false) {
     try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
   }
@@ -706,7 +735,7 @@ export async function retire(options, runtimeOptions = {}) {
       console.error(`linear-sync: warning: issueCanceled(${issue}) failed: ${error?.message ?? error}`);
     }
   }
-  return result;
+  return summaryText;
 }
 
 const self = fileURLToPath(import.meta.url);
