@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
-import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
+import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, requireCompatiblePack, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
 import { findShipReportFile } from "../delivery-state.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, dispatchEvidenceRoots, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
@@ -197,7 +197,11 @@ async function stopGate(gate) {
 async function runGate(options, request, running, heldLock = null, startedFile = null, observed = null) {
   const file = path.join(options.root, "reports", `${options.issue}-collector-a${options.attempt}-request.json`);
   atomicJson(file, request);
-  const script = packLayout(request.packRoot ?? request.skillsRoot).script("gate.mjs");
+  // Only the exact request selected on the host uses this collector's corrected gate.
+  // Leave the launch pins (including the review models and verification command) intact.
+  const fix = options.fix?.request === requestDigest(request) ? options.fix : null;
+  const script = packLayout(fix ? runtimePackRoot() : request.packRoot ?? request.skillsRoot).script("gate.mjs");
+  const args = fix && request.collect ? ["--fix-scope", fix.scope] : [];
   // Release the isolated gate only after its incarnation is durably registered.
   // Parent death before release closes stdin, so no unregistered gate can run.
   // Each reviewer role has its own time limit, so a hung CLI ends the gate. The gate also
@@ -214,7 +218,7 @@ async function runGate(options, request, running, heldLock = null, startedFile =
   const runner = `let token=""; for await (const chunk of process.stdin) token += chunk;
 if (token !== "go\\n") process.exit(1);
 setInterval(() => { if (Date.now() >= ${ceilingAt} + (globalThis.monoHostSlotWaitMs?.() ?? 0)) { try { process.kill(-process.pid, 'SIGKILL'); } catch { process.exit(1); } } }, 1000).unref();
-process.argv = ${JSON.stringify([process.execPath, script, "preflight", "--request", file])};
+process.argv = ${JSON.stringify([process.execPath, script, "preflight", "--request", file, ...args])};
 if (process.send && ${!!observed}) {
   process.channel.unref();
   globalThis.monoHostRunCheckpoint = markerState => new Promise((resolve, reject) => {
@@ -609,14 +613,35 @@ export function collectorScript({ root, issue, attempt }) {
   return packLayout(pins.packRoot).script("orchestrator/collector.mjs");
 }
 export async function collectorStart(options) {
-  const script = collectorScript(options);
+  let script = collectorScript(options);
   const lock = lockPath(options);
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   if (fs.existsSync(lock)) {
     if (!lockTreeDead(readJson(lock))) throw new Error("collector locked: holder or gate descendants live/unverified");
     reclaimLock(lock);
   }
-  const child = spawn(process.execPath, [script, "start", "--root", options.root, "--issue", options.issue, "--attempt", String(options.attempt), "--foreground"],
+  const args = [];
+  if (options.confirmedFix) {
+    const { root, issue, attempt } = options;
+    const entry = registryEntry(root, issue, attempt);
+    requireCompatiblePack(packLayout().identity(), entry);
+    const request = readJson(options.confirmedFix);
+    if (request.collect !== false || request.pins?.file !== entry.pins?.file)
+      throw new Error("expected this attempt's preflight request with collect:false");
+    const { verifyPreflight } = await import('../gate.mjs');
+    const { fixScope } = await verifyPreflight(request, null, true, { confirmFix: true });
+    if (!fixScope) throw new Error("collection already has a receipt");
+    const previous = admissionFor(readLedger(root, issue, attempt), request.collectionId);
+    if (previous?.result) throw new CollectionAdmissionRefusal("collection already finished, use a new collectionId");
+    const { admission } = await admitCollection(root, { issue, attempt, request });
+    if (admission.refusal) {
+      recordResult(root, issue, attempt, admission, { status: "refused", reason: admission.refusal });
+      throw new CollectionAdmissionRefusal(admission.refusal);
+    }
+    script = fileURLToPath(import.meta.url);
+    args.push("--confirmed-fix", admission.requestDigest + ":" + fixScope);
+  }
+  const child = spawn(process.execPath, [script, "start", "--root", options.root, "--issue", options.issue, "--attempt", String(options.attempt), "--foreground", ...args],
     { detached: true, stdio: "ignore" });
   const holder = await awaitCollectorReady(child, lock);
   child.unref();
@@ -682,11 +707,15 @@ if (isMain(import.meta.url)) {
   (async () => {
     try {
       const [command, ...rest] = process.argv.slice(2), args = commandFlags(rest, ["foreground"]);
-      allowedFlags(args, ["root", "issue", "attempt", ...(command === "decide" ? ["repo", "pr", "head", "decision", "reason"] : ["foreground"])]);
-      if (command === "--help" || args.help) console.log("Usage: collector.mjs start|stop|status --root DIR --issue KEY --attempt N\n       collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO --pr N --head SHA --decision call|skip --reason TEXT\nOrchestrator side, outside worker sandboxes. Attempt launch and resume start it; start here only restarts a stopped collector. It waits for the worker's round request reports/KEY-round-aN.json, admits it into consumed/KEY-aN/rounds/ (a new collectionId only after every earlier round has a result; the same collectionId never with another request) and records one result per round: done, refused or failed. Recovery uses receipt history and dead isolated process trees; unknown/live locks refuse. It exits when the attempt leaves the registry.");
+      allowedFlags(args, ["root", "issue", "attempt", ...(command === "decide" ? ["repo", "pr", "head", "decision", "reason"] : command === "start" ? ["foreground", "confirmed-fix"] : ["foreground"])]);
+      if (command === "--help" || args.help) console.log("Usage: collector.mjs start|stop|status --root DIR --issue KEY --attempt N\n       collector.mjs start --root DIR --issue KEY --attempt N --confirmed-fix PREFLIGHT.json (one verified fix after the final recheck)\n       collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO --pr N --head SHA --decision call|skip --reason TEXT\nOrchestrator side, outside worker sandboxes. Attempt launch and resume start it; start here only restarts a stopped collector. It waits for the worker's round request reports/KEY-round-aN.json, admits it into consumed/KEY-aN/rounds/ (a new collectionId only after every earlier round has a result; the same collectionId never with another request) and records one result per round: done, refused or failed. Recovery uses receipt history and dead isolated process trees; unknown/live locks refuse. It exits when the attempt leaves the registry.");
       else {
         const options = { root: args.root, issue: args.issue, attempt: Number(args.attempt) };
         if (command === "start" && args.foreground) {
+          if (args["confirmed-fix"]) {
+            const [request, scope] = args["confirmed-fix"].split(":");
+            options.fix = { request, scope };
+          }
           registryEntry(options.root, options.issue, options.attempt);
           let stopping = false;
           let wakeSleep = null;
@@ -762,7 +791,7 @@ if (isMain(import.meta.url)) {
             }
             log(options, "stopped");
           });
-        } else if (command === "start") console.log(JSON.stringify(await collectorStart(options)));
+        } else if (command === "start") console.log(JSON.stringify(await collectorStart({ ...options, confirmedFix: args["confirmed-fix"] })));
         else if (command === "stop") console.log(JSON.stringify(collectorStop(options)));
         else if (command === "status") console.log(JSON.stringify(collectorStatus(options)));
         else if (command === "decide") console.log(JSON.stringify(await decideGreptile({ ...options, repo: args.repo, number: Number(args.pr),
