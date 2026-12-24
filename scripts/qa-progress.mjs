@@ -194,17 +194,19 @@ function startLocked({ file, expected, key, issue, head, scope, now, fresh = fal
     return { action: "resume", pass: current.pass, next: pending[0] ?? null, pending, file };
   }
   if (current) archiveProgress(file, scope, now, current);
-  const results = { ...(expected.recheck === undefined ? {} : carriedResults(expected, path.dirname(path.dirname(file)), now)),
-    ...(unfinished ? provedResults(current) : {}) };
+  // Carrying happens once, when the first pass on this key is created. A restart reads only the pass's own file.
+  const results = unfinished ? keptResults(current)
+    : expected.recheck === undefined ? {} : carriedResults(expected, path.dirname(path.dirname(file)), now);
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
   const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), ...(itemsFile && { itemsFile, items: expected.expectedItems }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
   const pending = nextItems(progress, expected), carried = Object.keys(results);
   return { action: "start", pass, next: pending[0] ?? null, pending, file, ...(carried.length ? { carried } : {}) };
 }
-// `inherited` results come from another pass: the certificate may still state what this pass saw live.
-const provedResults = progress => Object.fromEntries(Object.entries(savedResults(progress))
-  .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length && !entry.carriedFrom)
+// What a restart keeps. An own record of any status has replaced the carried one, so an item left without proof goes live.
+// `inherited` marks a result of the interrupted launch: the certificate may lower it, never raise it.
+const keptResults = progress => Object.fromEntries(Object.entries(savedResults(progress))
+  .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length)
   .map(([id, entry]) => [id, { ...entry, inherited: true }]));
 const carriedResults = (expected, taskDir, now) => Object.fromEntries(carriedItems(expected, taskDir)
   .map(({ id, evidence, carriedFrom }) => [id, { result: "passed", at: now, evidence, carriedFrom, inherited: true,
@@ -331,8 +333,15 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
       earlyShip: !hasShip && qaEarlyStart(config),
     });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
-  // Every result the pass recorded is the one its certificate states.
-  const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => !entry.inherited && items.get(id)?.outcome !== entry.result).map(([id]) => id);
+  // Every result the pass recorded is the one its certificate states, and only what this pass still holds as carried is
+  // stated as carried.
+  const own = savedResults(progress);
+  const taken = [...items.values()].filter(item => item.carriedFrom !== undefined && own[item.id]?.carriedFrom !== item.carriedFrom).map(item => item.id);
+  if (taken.length) return { action: "waiting", reason: `pass ${progress.pass} did not carry ${taken.join(", ")}; check live` };
+  const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => {
+    const { outcome } = items.get(id) ?? {};
+    return entry.inherited ? !["failed", "unverified"].includes(outcome) && outcome !== own[id].result : outcome !== entry.result;
+  }).map(([id]) => id);
   if (differs.length) return { action: "waiting", reason: `report of pass ${progress.pass} states other results than the pass recorded for ${differs.join(", ")}` };
   if (reportBytes !== undefined) publishPassFile({ root, issue, head, scope, part: "report", bytes: reportBytes });
   const screenDecisions = validated.screens ? screenPassRoundStatus(root, head, validated.screens, {

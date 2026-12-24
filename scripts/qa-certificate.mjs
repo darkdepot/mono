@@ -109,8 +109,8 @@ function priorPass(expected, ctx) {
     need(object(entry) && text(entry.id) && text(entry.reason) && expected.expectedItems.some(item => item.id === entry.id), 'recheck live entries need an expected id and reason');
     live.add(entry.id);
   }
-  const invalid = hasInvalidPass(prevDir);
-  for (const item of prev.items) if (invalid || item.carriedFrom !== undefined || ['failed', 'unverified'].includes(item.outcome)) live.add(item.id);
+  const nothing = hasInvalidPass(prevDir) || !interrupted && !isLatestPass(prevDir);
+  for (const item of prev.items) if (nothing || item.carriedFrom !== undefined || ['failed', 'unverified'].includes(item.outcome)) live.add(item.id);
   for (const item of expected.expectedItems) {
     const old = prev.expectations.get(item.id);
     if (!old || old.source !== item.source || old.expectation !== item.expectation || !sameMarks(old, item)) live.add(item.id);
@@ -176,6 +176,14 @@ function hasInvalidPass(dir) {
   return fs.readdirSync(dir).filter(name => /^task-progress(-\d+)?\.json$/.test(name)).some(name => {
     try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')).closedBy === 'invalid'; } catch { return true; }
   });
+}
+
+// A report speaks for its build only while no later pass was started there.
+function isLatestPass(dir) {
+  let progress;
+  try { progress = JSON.parse(fs.readFileSync(path.join(dir, 'task-progress.json'), 'utf8')); } catch (error) { return error.code === 'ENOENT'; }
+  return progress.closedBy === 'certificate'
+    && progress.certificate === crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, 'task-report.json'))).digest('hex');
 }
 
 // What a pass with a recheck block takes over at its start, by the rules its certificate is checked with.

@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { QA_MARKER, carriedItems, qaCaptureBindingsFile, qaLists, validateQaCertificate } from './qa-certificate.mjs';
-import { openQaPass } from './qa-progress.mjs';
+import { openQaPass, recordStep, settlePass } from './qa-progress.mjs';
 import { normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
@@ -518,6 +518,27 @@ test('MONO-1135: a release check of the next build carries a finished or an inte
     assert.throws(() => f.check(live, expected), /C1 must be checked live/, result);
   }
   fs.rmSync(archived); write();
+  // A restart on B keeps the pass's own record of any status over the carried one and never opens A again.
+  const input = { root: f.root, issue: f.issue, head: f.heads.B, scope: 'task', config: { projectName: 'Example', qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'copy' },
+    data: { source: 'synthetic', description: 'test' }, forbiddenActions: ['external writes'] } } };
+  const open = () => openQaPass({ ...input, expectedInput: expected, family: 'claude', model: 'fixture-model',
+    effort: 'high', mainVideo: path.join(f.dir(f.heads.B), 'pass.cast') });
+  const proofB = [f.proof(f.heads.B, 'c1-again.cast')];
+  for (const [result, evidence, kept] of [['unverified', proofB, false], ['unverified', [], false], ['failed', [], false], ['failed', proofB, true]]) {
+    fs.rmSync(fileB, { force: true });
+    const first = open().progress; assert.deepEqual(first.carried, ['C1']);
+    recordStep({ ...input, pass: first.pass, item: 'C1', result, evidence, reason: 'seen again' });
+    const second = open(), label = `${result} ${evidence.length}`;
+    assert.deepEqual([second.progress.carried ?? [], second.progress.pending], kept ? [['C1'], ['C2', 'C3']] : [[], ['C1', 'C2', 'C3']], label);
+    const settle = items => { fs.writeFileSync(path.join(f.dir(f.heads.B), 'task-report.json'), JSON.stringify({ ...f.report({ ...live, pass: second.progress.pass, items }), launchId: second.launch.id }));
+      return settlePass(input); };
+    const stale = settle(live.items);
+    assert.equal(stale.action, 'waiting', label); assert.match(stale.reason, /did not carry C1/, label);
+    const again = settle([{ ...f.items[0], outcome: 'passed', evidence: proofB }, live.items[1], live.items[2]]);
+    if (kept) assert.match(again.reason, /other results than the pass recorded for C1/, label);
+    else assert.equal(again.action, 'closed', JSON.stringify(again));
+  }
+  fs.rmSync(path.join(f.dir(f.heads.B), 'task-report.json'));
   const touched = { ...expected, recheck: { ...expected.recheck, live: [{ id: 'C1', reason: 'the fix touched it' }] } };
   assert.throws(() => f.check(live, touched), /C1 must be checked live/);
   for (const [extra, message] of [[{ closedBy: 'invalid' }, /C1 must be checked live/], [{ closedBy: 'certificate' }, /carry from its report/],
@@ -541,6 +562,11 @@ test('MONO-1135: a recheck carries only what the previous build checked itself',
   assert.equal(check(certC).verdict, 'passed');
   for (const head of [f.heads.A, f.heads.B])
     assert.throws(() => check({ ...certC, items: [{ ...f.certA.items[0], carriedFrom: head }, certC.items[1], c3] }), /C1 must be checked live/);
+  // A pass started on B after its report leaves nothing to carry from that report.
+  const laterB = path.join(f.dir(f.heads.B), 'task-progress.json');
+  fs.writeFileSync(laterB, JSON.stringify({ pass: 2, closedAt: null }));
+  assert.throws(() => check(certC), /C2 must be checked live/);
+  fs.rmSync(laterB);
   // What B checked itself does not depend on A.
   fs.writeFileSync(path.join(f.dir(f.heads.A), 'task-progress.json'), JSON.stringify({ pass: 1, closedBy: 'invalid' }));
   assert.equal(check(certC).verdict, 'passed');
