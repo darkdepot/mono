@@ -18,6 +18,8 @@ import { validateWorktreeDelivery } from "./preapply.mjs";
 import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
 import { enqueueIssueStarted } from "../linear-sync.mjs";
+import { modelMismatch } from "../login-preflight.mjs";
+import { attemptPersonalRoles } from "../model-profiles.mjs";
 
 function deliverySkillNote(record, packRoot, dispatchText) {
   let saved = typeof record?.delivery_skill === "string" ? record.delivery_skill.trim() : "";
@@ -164,13 +166,16 @@ function deliveryLaunch(request) {
   if (pins === null && profile === "short") throw new Error("dispatch pins required for short");
   return { profile, pins };
 }
-// Recorded routes carry their own personal roles; only a new dispatch names them beside the request.
+// Recorded routes carry their own personal roles; only a new attempt names them beside the request.
 const personalRoles = request => (request.modelRoutes ?? request).personalRoles;
+// A request without recorded routes is a new attempt: it reads the live profile here, as dispatch does.
+export const withLiveProfile = request => request.modelRoutes ? request : { ...request, personalRoles: attemptPersonalRoles(request.role) };
 function selectedTransport(request, allowPinnedConflict = false) {
   const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
-  const { config, transport } = attemptModelConfig(request.worktree, request.base, { choices, personalRoles: personalRoles(request), packRoot: request.packRoot });
-  const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot, allowPinnedConflict, transport });
-  if (request.transport !== undefined && request.transport !== attempt.transport.transport)
+  const { config, transport, personalWorker } = attemptModelConfig(request.worktree, request.base, { choices, personalRoles: personalRoles(request), packRoot: request.packRoot });
+  const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot, allowPinnedConflict, transport, personalWorker });
+  // A new attempt's request may still name the product's transport, which yields to the profile's family.
+  if (request.transport !== undefined && (request.modelRoutes || !personalWorker) && request.transport !== attempt.transport.transport)
     throw new Error('request transport conflicts with immutable BASE config');
   return attempt;
 }
@@ -189,6 +194,11 @@ function workerPins(request, { transport, role }, pinnedRoles) {
     packRoot: request.packRoot, legacyReviewer, choices, workerTransport, personalRoles: personalRoles(request), pinnedRoute: pinnedRoles?.[role],
   });
   const route = modelRoutes.roles[role];
+  if (!request.modelRoutes) for (const [name, chosen] of Object.entries(modelRoutes.roles)) {
+    const policyRole = name === 'worker-claude' ? 'worker-default' : name;
+    const mismatch = Object.hasOwn(personalRoles(request) ?? {}, policyRole) && modelMismatch(policyRole, chosen);
+    if (mismatch) throw new Error(mismatch);
+  }
   if (transport.transport === 'codex-cli' && route.engine !== 'codex')
     throw new Error(`${role} (${route.model}): codex-cli requires a Codex route`);
   if (request.modelRoutes && canonical(request.modelRoutes) !== canonical(modelRoutes)) throw new Error('dispatch model route fingerprint mismatch');
@@ -528,6 +538,7 @@ export async function spawnWorker(request, preparation = {}) {
   if (!path.isAbsolute(request.root ?? "") || !/^[A-Z][A-Z0-9]*-\d+$/.test(request.issue)) throw new Error("root/issue required");
   checkWorkerVolumes(request, request.root);
   await checkWorkerRequest(request, 'spawn', preparation.budget);
+  request = withLiveProfile(request);
   const attemptRoute = selectedTransport(request), { transport, role } = attemptRoute;
   request = { ...request, role };
   checkWorkerVolumes({ ...request, transport: transport.transport }, request.root);

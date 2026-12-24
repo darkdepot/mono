@@ -258,8 +258,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
   // MONO-822: the only read of the personal profile; the attempt records the entries it uses.
   const personalRoles = attemptPersonalRoles(args.role);
-  const { config: attemptConfig, transport: pinnedTransport } = attemptModelConfig(repo, base, { personalRoles, packRoot });
-  const { transport, role } = selectWorkerAttempt(attemptConfig, args.role, { transport: pinnedTransport, packRoot });
+  const { config: attemptConfig, transport: pinnedTransport, personalWorker } = attemptModelConfig(repo, base, { personalRoles, packRoot });
+  const { transport, role } = selectWorkerAttempt(attemptConfig, args.role, { transport: pinnedTransport, personalWorker, packRoot });
   const reason = args.reason ?? null;
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
   const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability

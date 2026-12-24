@@ -255,7 +255,7 @@ test('settings-show marks the personal profile, and the product check does not s
   const file = f.product('one', { qa: { effort: 'low' } }), repo = path.join(f.dir, 'one');
   f.profile({ qa: { model: claude(3) }, 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' }, 'worker-default': { model: claude(3) } });
   const text = ok(f.node('settings-show.mjs', '--repo', repo));
-  assert.match(text, /Личный профиль: «astra»/);
+  assert.match(text, /Личный профиль: «astra»\.$/m);
   assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
   assert.match(text, /Этап Idea: ошибка: .*unsupported engine/);
   assert.match(text, new RegExp(`Основной исполнитель: .*${claude(3)}`));

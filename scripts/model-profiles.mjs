@@ -81,16 +81,26 @@ function entryEngine({ engine, transport, model } = {}) {
   return undefined;
 }
 
+// The product's own settings of a worker role as its launch uses them: a pinned transport of another family than the
+// role's default runs that family, and the ordinary Claude worker takes the legacy `worker-claude` fields.
+export function productWorker(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+  const own = config.models?.roles?.[role] ?? {}, engine = TRANSPORT_ENGINES[transport];
+  if (!engine || ['model', 'engine', 'transport'].some(field => own[field] !== undefined)) return own;
+  try { if (roleRoute(role, config, { packRoot }).engine === engine) return own; } catch { return own; }
+  const { transport: _transport, ...legacy } = (role === 'worker-default' && engine === 'claude' && config.models?.roles?.['worker-claude']) || {};
+  return { ...legacy, ...own, engine };
+}
+
 // Lays one role of the profile over the product's config. `sources` names only the fields the profile decided;
 // every other field keeps the product's own source. Nothing to lay returns the same config object.
-export function withProfile(config, role, { host, packRoot, active = activeProfile() }) {
+export function withProfile(config, role, { host, packRoot, active = activeProfile(), transport = config.orchestration?.transport }) {
   if (!takesProfile(role) || !Object.hasOwn(active.roles, role)) return { config, sources: {} };
   const { transport: _transport, ...entry } = active.roles[role];
   const engine = entryEngine(active.roles[role]);
-  const product = config.models?.roles?.[role] ?? {};
-  let productEngine;
+  const worker = /^worker-/u.test(role);
+  const product = worker ? productWorker(config, role, { packRoot, transport }) : config.models?.roles?.[role] ?? {};
   // A worker runs on the product's pinned transport, whatever family its role would resolve to.
-  if (/^worker-/u.test(role)) productEngine = TRANSPORT_ENGINES[config.orchestration?.transport];
+  let productEngine = worker ? TRANSPORT_ENGINES[transport] : undefined;
   try { productEngine ??= roleRoute(role, config, { host, packRoot }).engine; } catch { /* the launch names the reason */ }
   // Another family drops the product's engine, transport, model, provider and effort.
   const switched = engine !== undefined && engine !== productEngine;

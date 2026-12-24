@@ -60,16 +60,17 @@ export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS 
   });
 }
 
-export async function checkSettingsModels(routes = []) {
-  const errors = [];
-  for (const [role, route] of routes) {
-    if (!['claude', 'codex', 'antigravity'].includes(route?.engine)) continue;
-    const engine = route.engine, model = String(route.model ?? ''), name = HOST_NAMES[engine];
-    if ((engine === 'claude' && (/^gpt-/u.test(model) || /^gemini-/u.test(model))) ||
-        (engine === 'codex' && (/^(claude-|opus|sonnet|haiku)/u.test(model) || /^gemini-/u.test(model))) ||
-        (engine === 'antigravity' && (/^gpt-/u.test(model) || /^(claude-|opus|sonnet|haiku)/u.test(model)))) {
-      errors.push(`${role} (${model}): модель другой семьи, выбран ${name}`);
-    }
+// A model name of another family than the engine that would run it; null when they fit.
+export function modelMismatch(role, route) {
+  if (!['claude', 'codex', 'antigravity'].includes(route?.engine)) return null;
+  const engine = route.engine, model = String(route.model ?? ''), name = HOST_NAMES[engine];
+  if ((engine === 'claude' && (/^gpt-/u.test(model) || /^gemini-/u.test(model))) ||
+      (engine === 'codex' && (/^(claude-|opus|sonnet|haiku)/u.test(model) || /^gemini-/u.test(model))) ||
+      (engine === 'antigravity' && (/^gpt-/u.test(model) || /^(claude-|opus|sonnet|haiku)/u.test(model)))) {
+    return `${role} (${model}): модель другой семьи, выбран ${name}`;
   }
-  return { errors, warnings: [] };
+  return null;
+}
+export async function checkSettingsModels(routes = []) {
+  return { errors: routes.map(([role, route]) => modelMismatch(role, route)).filter(Boolean), warnings: [] };
 }

@@ -1868,18 +1868,22 @@ export function baseModelConfig(worktree, base) {
 // Pins built this way say so (`modelRoutes.choices: true`); pins without it were built from the main file alone and keep
 // that rule (`choices: false`) until their attempt ends.
 // MONO-822: `personalRoles` are the personal profile's entries the attempt started with, laid over last; the live profile
-// file is never read here. `transport` is the product's pinned one, or null when the profile names the worker's family.
+// file is never read here.
 export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot } = {}) {
   const raw = readBaseConfig(worktree, base);
-  let config = choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw;
-  let transport = raw.orchestration?.transport ?? null;
+  const merged = choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw;
+  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root) };
+}
+// `transport` is the product's pinned one, or null when the profile names the worker's family (`personalWorker`).
+export function layPersonalRoles({ raw, merged }, personalRoles, packRoot) {
+  const pinned = raw.orchestration?.transport ?? null, sources = {};
+  let config = merged, personalWorker = false;
   for (const role of Object.keys(personalRoles)) {
     if (role === 'qa') continue; // Recorded for the attempt's QA pass only.
-    const laid = withProfile(config, role, { packRoot: packRoot && packLayout(packRoot).root, active: { roles: personalRoles } });
-    config = laid.config;
-    if (WORKER_ROLES.includes(role) && laid.sources.engine) transport = null;
+    ({ config, sources: sources[role] } = withProfile(config, role, { packRoot, active: { roles: personalRoles }, transport: pinned }));
+    if (WORKER_ROLES.includes(role) && sources[role].engine) personalWorker = true;
   }
-  return { raw, config, configDigest: digest(raw), transport };
+  return { config, sources, transport: personalWorker ? null : pinned, personalWorker };
 }
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.

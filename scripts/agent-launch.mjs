@@ -11,9 +11,10 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
+import { launchConfig, launchProfile } from './model-profiles.mjs';
+import { workerLaunch } from './worker-transport.mjs';
 import { checkSettingsModels, isNativeRoute } from './login-preflight.mjs';
-import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed, resolveWorkerRole, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
+import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
@@ -248,15 +249,11 @@ function pluginRoleOverrides(pluginRole, route) {
   return params;
 }
 
-// A worker or review role as a new attempt resolves it (attemptModelConfig), from the settings file here.
+// A worker or review role as a new attempt resolves it, from the settings file here.
 function workerRoute(role, file) {
-  const settings = file ? readSettings({ file }).merged : {};
-  const { config, sources } = withProfile(settings, role, { packRoot, active: launchProfile() });
-  if (!WORKER_ROLES.includes(role)) return roleRoute(role, config, { packRoot });
-  const options = { packRoot, transport: sources.engine ? null : settings.orchestration?.transport ?? null };
-  const conflict = workerTransportConflict(config, role, options);
-  if (conflict) throw new Error(conflict);
-  return resolveWorkerRole(role, config, workerTransportName(config, role, options), { packRoot });
+  const settings = file ? readSettings({ file }) : { raw: {}, merged: {} };
+  return role.startsWith('worker-') ? workerLaunch(settings, role, launchProfile(), packRoot).route
+    : roleRoute(role, launchConfig(settings.merged, role, { packRoot }), { packRoot });
 }
 
 // The role's route here and, for the personal profile's answer, why it cannot run; `problem` is null when it can.

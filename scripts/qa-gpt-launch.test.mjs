@@ -636,7 +636,7 @@ test('MONO-585: a short no-behavior run closes with the agreed reason and no att
 });
 
 test('MONO-822: QA of a started attempt launches on its recorded model while the live profile names another family', t => {
-  const f = fixture(t, { kind: 'no-behavior' });
+  const f = fixture(t, { kind: 'no-behavior', qaModel: 'gpt-fixture-product' });
   const live = f.write('model-profiles.json', { active: 'b', previous: null, profiles: { b: { roles: { qa: { model: 'claude-latest' } } } } });
   f.env.MONO_MODEL_PROFILES_FILE = live;
   const launch = () => f.launch({}, ['--video-omission-reason', 'Comments only']);
