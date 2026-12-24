@@ -7,9 +7,22 @@ import process from "node:process";
 
 import { workerTransport, workerLog } from "./worker-transport.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "./token-usage.mjs";
-import { canonical, REVIEW_PRODUCER } from "./runtime.mjs";
+import { canonical, packLayout, REVIEW_PRODUCER } from "./runtime.mjs";
 
 const PHASE_USAGE_NOTE = "по фазам недоступно";
+const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/;
+const LEDGER_LINE_RE = /^[-*]?\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))\s+(.*)$/i;
+const DISPATCHED_RE = /\bDISPATCHED\s+([A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*)\b/i;
+const PACK_DOC_REL = "(?:AGENTS\\.md|skills/[^/]+/(?:SKILL\\.md|(?:references|templates)/(?:[^/]+/)*[^/]+\\.md)|(?:references|templates|agents)/(?:[^/]+/)*[^/]+\\.md)";
+const PACK_DOC_REL_RE = new RegExp(`^${PACK_DOC_REL}$`);
+const INSTALLED_PACK_FILE_RE = new RegExp(
+  `/(?:` +
+    `\\.mono-agent-workflow/releases/[^/]+/${PACK_DOC_REL}` +
+    `|(?:\\.claude[^/]*|\\.codex)/plugins/(?:cache/mono-marketplace/mono/[^/]+|marketplaces/mono-marketplace)/${PACK_DOC_REL}` +
+    `|\\.gemini/config/plugins/mono/${PACK_DOC_REL}` +
+    `|(?:\\.codex|\\.claude[^/]*)/skills/mono-[^/]+/(?:SKILL\\.md|AGENTS\\.md|(?:references|templates)/(?:[^/]+/)*[^/]+\\.md)` +
+  `)$`
+);
 
 function usage(exitCode = 2) {
   console.error(
@@ -129,11 +142,46 @@ function stringsIn(value, collected = []) {
   return collected;
 }
 
-function looksLikeInstalledPackFile(filename) {
+function pinnedPackRoots(root, issue) {
+  const roots = new Set();
+  const add = (candidate, worktree = null) => {
+    if (typeof candidate !== "string" || !path.isAbsolute(candidate)) return;
+    try {
+      const layout = packLayout(candidate);
+      if (worktree && fs.existsSync(worktree) && fs.realpathSync(worktree) === layout.root) return;
+      if (fs.existsSync(path.join(layout.root, "VERSION"))) roots.add(layout.root.split(path.sep).join("/"));
+    } catch {}
+  };
+  const registryPath = path.join(root, "workers.json");
+  if (fs.existsSync(registryPath)) {
+    try {
+      const entry = JSON.parse(fs.readFileSync(registryPath, "utf8"))?.[issue];
+      add(entry?.packRoot, entry?.worktree);
+    } catch {}
+  }
+  const dispatchDir = path.join(root, "dispatch");
+  if (isDirectory(dispatchDir)) {
+    const prefix = `${issue}-a`;
+    for (const name of fs.readdirSync(dispatchDir)) {
+      if (!name.startsWith(prefix)) continue;
+      try {
+        const pins = JSON.parse(fs.readFileSync(path.join(dispatchDir, name, "pins.json"), "utf8"));
+        add(pins?.packRoot, pins?.worktree);
+      } catch {}
+    }
+  }
+  return [...roots];
+}
+
+function looksLikeInstalledPackFile(filename, extraRoots = []) {
   const normalized = filename.split(path.sep).join("/");
-  return /\/(?:\.codex|\.claude)\/skills\/mono-[^/]+\/(?:SKILL\.md|AGENTS\.md|references\/[^/]+\.md|templates\/[^/]+\.md)$/.test(
-    normalized
-  );
+  if (INSTALLED_PACK_FILE_RE.test(normalized)) return true;
+  for (const packRoot of extraRoots) {
+    if (normalized.startsWith(`${packRoot}/`) && PACK_DOC_REL_RE.test(normalized.slice(packRoot.length + 1))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function candidatePaths(text) {
@@ -142,7 +190,7 @@ function candidatePaths(text) {
   return matches.map((candidate) => candidate.replace(/[:),\]}]+$/, ""));
 }
 
-function collectPackReading(logResults) {
+function collectPackReading(logResults, extraRoots = []) {
   const readCounts = new Map();
   for (const log of logResults) {
     for (const { value } of log.events) {
@@ -151,15 +199,24 @@ function collectPackReading(logResults) {
       const pathsInCommand = new Set();
       for (const text of inputs) {
         for (const candidate of candidatePaths(text)) {
-          if (!looksLikeInstalledPackFile(candidate)) continue;
-          let canonical;
+          let canonicalPath = null;
+          let matched = looksLikeInstalledPackFile(candidate, extraRoots);
+          if (!matched && extraRoots.length > 0) {
+            try {
+              canonicalPath = fs.realpathSync(candidate);
+              matched = looksLikeInstalledPackFile(canonicalPath, extraRoots);
+            } catch {
+              continue;
+            }
+          }
+          if (!matched) continue;
           try {
-            canonical = fs.realpathSync(candidate);
-            if (!fs.statSync(canonical).isFile()) continue;
+            canonicalPath ??= fs.realpathSync(candidate);
+            if (!fs.statSync(canonicalPath).isFile()) continue;
           } catch {
             continue;
           }
-          pathsInCommand.add(canonical);
+          pathsInCommand.add(canonicalPath);
         }
       }
       for (const canonical of pathsInCommand) {
@@ -384,8 +441,23 @@ function parseTranscriptUsage(filename, issue) {
 function ledgerEntryIssue(line) {
   const legacy = /^-\s+\d{2}:\d{2}\s+\(\d{2}\.\d{2}\)\s+([A-Z][A-Z0-9]*-[1-9][0-9]*)\b/.exec(line);
   if (legacy) return legacy[1];
-  const iso = /^-\s+\d{4}-\d{2}-\d{2}T\S+\s+([A-Z][A-Z0-9]*-[1-9][0-9]*)\b/.exec(line);
-  return iso?.[1] ?? null;
+  const iso = LEDGER_LINE_RE.exec(line);
+  if (iso) {
+    const rest = iso[2];
+    const leading = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)\b/.exec(rest);
+    if (leading) return leading[1];
+    const dispatched = DISPATCHED_RE.exec(rest);
+    if (dispatched) return dispatched[1].toUpperCase();
+    if (rest.startsWith("AUTO-MERGED ")) {
+      try {
+        const payload = JSON.parse(rest.slice("AUTO-MERGED ".length));
+        if (typeof payload?.issue === "string" && ISSUE_KEY_RE.test(payload.issue)) return payload.issue;
+      } catch {}
+    }
+    return null;
+  }
+  const bareIso = /^-\s+\d{4}-\d{2}-\d{2}T\S+\s+([A-Z][A-Z0-9]*-[1-9][0-9]*)\b/.exec(line);
+  return bareIso?.[1] ?? null;
 }
 
 function ledgerEntries(root, issue) {
@@ -401,7 +473,7 @@ function ledgerEntries(root, issue) {
     allIssueLines.push(line);
     let timestamp = null;
     const legacy = /^-\s+(\d{2}):(\d{2})\s+\((\d{2})\.(\d{2})\)/.exec(line);
-    const iso = /^-\s+(\d{4}-\d{2}-\d{2}T\S+)/.exec(line);
+    const iso = LEDGER_LINE_RE.exec(line) ?? /^-\s+(\d{4}-\d{2}-\d{2}T\S+)/.exec(line);
     if (legacy) {
       timestamp = new Date(
         Date.UTC(sectionYear, Number(legacy[4]) - 1, Number(legacy[3]), Number(legacy[1]), Number(legacy[2]))
@@ -471,7 +543,7 @@ function collectIntervals(ledger, reports, issue) {
     /\bDISPATCHED\b|GATE-PHASE SPAWN/i.test(entry.text)
   );
   const isoDispatchEntries = dispatchEntries.filter((entry) =>
-    /^-\s+\d{4}-\d{2}-\d{2}T\S+/.test(entry.text)
+    LEDGER_LINE_RE.test(entry.text) || /^-\s+\d{4}-\d{2}-\d{2}T\S+/.test(entry.text)
   );
   const dispatchEntry = firstByTimestamp(
     isoDispatchEntries.length > 0 ? isoDispatchEntries : dispatchEntries,
@@ -749,7 +821,7 @@ async function main() {
     measurable_total: worker.usage || typeof autoreview.usage !== "string" || typeof orchestratorUsage !== "string"
       ? finalizeUsage(measuredUsage) : null,
     measurable_total_status: worker.usage_status,
-    pack_reading: collectPackReading(logResults),
+    pack_reading: collectPackReading(logResults, pinnedPackRoots(root, args.issue)),
     intervals: collectIntervals(ledger, reports, args.issue),
     review_rounds: reviewRounds,
     review_rounds_source: deliveryRoundsValid

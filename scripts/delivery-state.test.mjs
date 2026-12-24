@@ -1122,3 +1122,9 @@ test('MONO-1125: stale phase-preflight.json from attempt 1 does not block publis
     assert.throws(() => confirmedShip(root, entry2), /phase preflight report is foreign or conflicts between mailboxes/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MONO-1168: delivery-state --help lists qa-status', () => {
+  const res = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), '--help'], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /\bqa-status\b/);
+});

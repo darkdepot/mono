@@ -141,7 +141,7 @@ function usage(exitCode = 2) {
   console.error(`  --linear-sync-interval-sec <n> Awake interval for batched EVENT:linear-sync notifications (default ${DEFAULT_NOTIFY_INTERVAL_SEC})`);
   console.error(`  --linear-sync-remind-sec <n> Awake reminder interval while outbox is non-empty (default ${DEFAULT_REMIND_INTERVAL_SEC})`);
   console.error(`  --reconcile-interval-sec <n> Awake interval to enqueue daily Linear reconcile (default ${DEFAULT_RECONCILE_INTERVAL_SEC})`);
-  console.error(`  --repeat-sec <n>    Do not repeat the same event more often than this (default ${DEFAULT_REPEAT_SEC})`);
+  console.error("  --repeat-sec <n>    Repeat an unchanged active event every <n>s (omitted: emit once per state)");
   console.error(`  --interval-sec <n>  Scan interval in seconds (default ${DEFAULT_INTERVAL_SEC})`);
   console.error(`  --idle-sec <n>      Emit idle after no active workers for this long (default ${DEFAULT_IDLE_SEC})`);
   console.error("  --once              Run a single scan and exit");
@@ -577,13 +577,16 @@ function loadRegistry(registryPath) {
 function loadControlSnapshot(controlPath) {
   try {
     const parsed = JSON.parse(fs.readFileSync(controlPath, "utf8"));
-    const state = ["active", "draining", "idle"].includes(parsed?.state) ? parsed.state : null;
-    if (state === null) warnOnce(`control.json state is not active, draining, or idle: ${controlPath}`);
-    return { state, halt: parsed?.halt === true };
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const state = ["active", "draining", "idle"].includes(parsed.state) ? parsed.state : null;
+      if (state === null) warnOnce(`control.json state is not active, draining, or idle: ${controlPath}`);
+      return { state, halt: parsed.halt === true, valid: true };
+    }
+    warnOnce(`control.json is not an object: ${controlPath}`);
   } catch {
     warnOnce(`control.json could not be parsed: ${controlPath}`);
   }
-  return { state: null, halt: false };
+  return { state: null, halt: false, valid: false };
 }
 
 // "alive" / "dead" when the registry records a writer pid (verified by start time when recorded), "unknown" otherwise.
@@ -1728,7 +1731,11 @@ function checkLinearSync(nowMs, getPower) {
 }
 
 function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {
-  if (!registrySnapshot.valid || Object.keys(registrySnapshot.entries).length !== 0) return;
+  if (!registrySnapshot.valid) return;
+  if (Object.keys(registrySnapshot.entries).length !== 0) {
+    emittedAt.delete("idle:root");
+    return;
+  }
   const idleSinceMs = Math.max(registrySnapshot.mtimeMs ?? 0, lastEventAtMs ?? 0);
   const wallIdleMs = Math.max(0, nowMs - idleSinceMs);
   if (wallIdleMs < args.idleSec * 1000) return;
@@ -1921,6 +1928,8 @@ function scan() {
   const controlState = control.state;
   if (control.halt) {
     emitEvent("halt", "-", "new spawns and resumes disabled; running workers untouched", "halt", nowMs);
+  } else if (control.valid) {
+    emittedAt.delete("halt");
   }
   const latestLogs = collectLatestLogs(path.join(args.root, "logs"), registry);
   const reportsDir = path.join(args.root, "reports");
