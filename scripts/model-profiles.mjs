@@ -4,9 +4,10 @@
 // Product settings checks and the Workbench build never read it.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CONFIG_FILE, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { isMain, providerFor, stateRoot, withLockSync } from './runtime.mjs';
+import { providerFor, stateRoot, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -14,8 +15,9 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 
 // MONO_MODEL_PROFILES_FILE keeps the pack's tests away from the owner's file.
 export const profilesFile = () => process.env.MONO_MODEL_PROFILES_FILE || path.join(stateRoot(), 'model-profiles.json');
-// The launches that take the profile; workers and review follow in MONO-822.
-export const takesProfile = role => /^stage-/u.test(role) || ['scout', 'second-voice', 'qa'].includes(role);
+// The launches that take the profile.
+export const takesProfile = role => /^stage-/u.test(role) ||
+  ['scout', 'second-voice', 'qa', 'worker-default', 'worker-complex', 'code-review', 'code-review-checker'].includes(role);
 
 function readProfiles() {
   let data;
@@ -79,15 +81,27 @@ function entryEngine({ engine, transport, model } = {}) {
   return undefined;
 }
 
+// The product's own settings of a worker role as its launch uses them: a pinned transport of another family than the
+// role's default runs that family, and the ordinary Claude worker takes the legacy `worker-claude` fields.
+export function productWorker(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+  const own = config.models?.roles?.[role] ?? {}, engine = TRANSPORT_ENGINES[transport];
+  if (!engine || ['model', 'engine', 'transport'].some(field => own[field] !== undefined)) return own;
+  try { if (roleRoute(role, config, { packRoot }).engine === engine) return own; } catch { return own; }
+  const { transport: _transport, ...legacy } = (role === 'worker-default' && engine === 'claude' && config.models?.roles?.['worker-claude']) || {};
+  return { ...legacy, ...own, engine };
+}
+
 // Lays one role of the profile over the product's config. `sources` names only the fields the profile decided;
 // every other field keeps the product's own source. Nothing to lay returns the same config object.
-export function withProfile(config, role, { host, packRoot, active = activeProfile() }) {
+export function withProfile(config, role, { host, packRoot, active = activeProfile(), transport = config.orchestration?.transport }) {
   if (!takesProfile(role) || !Object.hasOwn(active.roles, role)) return { config, sources: {} };
   const { transport: _transport, ...entry } = active.roles[role];
   const engine = entryEngine(active.roles[role]);
-  const product = config.models?.roles?.[role] ?? {};
-  let productEngine;
-  try { productEngine = roleRoute(role, config, { host, packRoot }).engine; } catch { /* the launch names the reason */ }
+  const worker = /^worker-/u.test(role);
+  const product = worker ? productWorker(config, role, { packRoot, transport }) : config.models?.roles?.[role] ?? {};
+  // A worker runs on the product's pinned transport, whatever family its role would resolve to.
+  let productEngine = worker ? TRANSPORT_ENGINES[transport] : undefined;
+  try { productEngine ??= roleRoute(role, config, { host, packRoot }).engine; } catch { /* the launch names the reason */ }
   // Another family drops the product's engine, transport, model, provider and effort.
   const switched = engine !== undefined && engine !== productEngine;
   const next = switched ? { ...entry, engine } : { ...product, ...entry };
@@ -108,11 +122,20 @@ export function withProfile(config, role, { host, packRoot, active = activeProfi
 }
 
 let warned = false;
-// The config a launch resolves its role from; a broken file is reported once per process on stderr.
-export function launchConfig(config, role, options) {
+// The active profile for a launch; a broken file is reported once per process on stderr.
+export function launchProfile() {
   const active = activeProfile();
   if (active.problem && !warned) { warned = true; console.error(active.problem); }
-  return withProfile(config, role, { ...options, active }).config;
+  return active;
+}
+// The config a launch resolves its role from. `active` replaces the live profile with an attempt's own record.
+export const launchConfig = (config, role, { active = launchProfile(), ...options }) => withProfile(config, role, { ...options, active }).config;
+
+// MONO-822: the profile's entries a new worker attempt records as `modelRoutes.personalRoles`; undefined when none apply.
+export function attemptPersonalRoles(role) {
+  const { roles } = launchProfile();
+  const used = [role === 'worker-complex' ? role : 'worker-default', 'code-review', 'code-review-checker', 'qa'].filter(name => Object.hasOwn(roles, name));
+  return used.length ? Object.fromEntries(used.map(name => [name, roles[name]])) : undefined;
 }
 
 function change(edit) {
@@ -142,7 +165,7 @@ function activate(data, name) {
 function editRoles(data, command, options) {
   const { roles: known } = packDefaults().models;
   const names = options.role?.split(',') ?? [];
-  const allowed = Object.keys(known).filter(role => !known[role].legacyFor && !['orchestrator', 'autoreview', 'idea-helper'].includes(role));
+  const allowed = Object.keys(known).filter(takesProfile);
   const unknown = names.filter(role => !allowed.includes(role));
   if (!names.length || unknown.length) throw new Error(`Укажите --role из списка: ${allowed.join(', ')}`);
   const { model, effort } = options;
@@ -184,7 +207,7 @@ async function report(roles, options, active) {
   if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
   if (blocked.length) console.log([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n'));
   const saved = roles.filter(role => !takesProfile(role) && Object.hasOwn(active.roles, role)).map(label);
-  if (saved.length) console.log(`Сохранено, но пока не действует: ${saved.join(', ')}`);
+  if (saved.length) console.log(`Сохранено, но не действует: ${saved.join(', ')}`);
 }
 
 async function main([command, ...args]) {
@@ -213,8 +236,9 @@ async function main([command, ...args]) {
     .filter(role => command === 'show' || JSON.stringify(before.roles[role]) !== JSON.stringify(active.roles[role]));
   if (options.profile && options.profile.normalize('NFC') !== active.name) console.log(`Профиль «${options.profile}» сохранён, но не включён`);
   await report(roles, options, active);
-  if (active.name) console.log('Исполнители и ревью личный профиль пока не берут');
+  if (roles.length && command !== 'show') console.log('Начатые задачи доживают на своих моделях');
 }
 
-// Not awaited: the report imports modules that import this one.
-if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
+// runtime.mjs imports this module, so its isMain is not ready here; the command runs after this top level, as in settings.mjs.
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)))
+  setImmediate(() => main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; }));

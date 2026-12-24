@@ -635,6 +635,18 @@ test('MONO-585: a short no-behavior run closes with the agreed reason and no att
   assert.equal(f.gate().state, 'passed');
 });
 
+test('MONO-822: QA of a started attempt launches on its recorded model while the live profile names another family', t => {
+  const f = fixture(t, { kind: 'no-behavior', qaModel: 'gpt-fixture-product' });
+  const live = f.write('model-profiles.json', { active: 'b', previous: null, profiles: { b: { roles: { qa: { model: 'claude-latest' } } } } });
+  f.env.MONO_MODEL_PROFILES_FILE = live;
+  const launch = () => f.launch({}, ['--video-omission-reason', 'Comments only']);
+  const refused = launch();
+  assert.equal(refused.status, 1, 'without an attempt the live profile decides');
+  assert.match(refused.stderr, /claude/);
+  f.write('workers.json', { 'TEST-585': { risk: 'standard', modelRoutes: { roles: {}, personalRoles: { qa: { model: 'gpt-latest' } } } } });
+  assert.equal(success(launch()).launch.model, model);
+});
+
 test('MONO-585: given-version checks only the assigned history and cannot supply a ship certificate', t => {
   const f = fixture(t, { qaMode: 'given-version' });
   const outcome = success(f.launch());

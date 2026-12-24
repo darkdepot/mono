@@ -10,7 +10,8 @@ import { agentRoute, checkOwnerQaSession } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
-import { selectWorkbenchRole } from './workbench-roles.mjs';
+import { qaProfile } from './orchestrator/qa.mjs';
+import { currentRoute, selectWorkbenchRole } from './workbench-roles.mjs';
 import { inspect } from './workbench.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -161,8 +162,8 @@ test('the first edit creates and turns on the profile, and back restores the sta
   const out = ok(f.cli('set', '--role', 'worker-default,stage-idea', '--model', 'opus', '--effort', 'xhigh'));
   assert.match(out, /Включён профиль «личный»/);
   assert.match(out, /Этап Idea: opus, глубина xhigh/);
-  assert.match(out, /пока не действует: Основной исполнитель/);
-  assert.match(out, /Исполнители и ревью личный профиль пока не берут/);
+  assert.match(out, /Основной исполнитель: opus, глубина xhigh/);
+  assert.match(out, /Начатые задачи доживают на своих моделях/);
   const entry = { engine: 'claude', model: 'opus', effort: 'xhigh' };
   assert.deepEqual(f.saved(), { active: 'личный', previous: null, profiles: { личный: { roles: { 'worker-default': entry, 'stage-idea': entry } } } });
   assert.match(ok(f.cli('back')), /не включён, действуют обычные настройки/);
@@ -196,6 +197,38 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   assert.match(ok(f.cli('set', '--role', 'stage-idea', '--model', 'gemini-fixture')), /не запустятся:\n- Этап Idea: .*unsupported engine/);
 });
 
+test('the answer covers workers and review, and names the ones that cannot run', t => {
+  const f = workspace(t);
+  const out = ok(f.cli('set', '--role', 'worker-default,code-review', '--model', claude(9)));
+  assert.match(out, new RegExp(`Действует на новые запуски:\n- Основной исполнитель: ${claude(9)}.*\n- .*${claude(9)}`));
+  assert.doesNotMatch(out, /не запустятся|не действует/);
+  assert.match(ok(f.cli('set', '--role', 'code-review', '--model', 'gemini-fixture')), /не запустятся:\n- .*gemini-fixture|не запустятся:\n- .*unsupported engine/);
+});
+
+test('MONO-822: QA of a started attempt runs on the attempt record, everything else on the live profile', t => {
+  const f = workspace(t);
+  const file = f.product('one'), state = path.join(f.dir, 'state');
+  const attempt = modelRoutes => f.write(path.join(state, 'workers.json'), { 'TEST-1': { risk: 'standard', modelRoutes } });
+  const engine = (issue, scope) => agentRoute({ role: 'qa', host, file, profile: qaProfile({ root: state, issue, scope }) }).engine;
+  const productRoot = path.join(f.dir, 'one');
+  const workbench = profile => currentRoute({ productRoot }, 'qa', profile).model;
+  attempt({ roles: {}, personalRoles: { qa: { model: claude(1) } } });
+  const setups = [() => f.profile({ qa: { model: 'gpt-fixture' } }), () => f.write(f.file, { active: null, profiles: {} }), () => f.write(f.file, '{'), () => fs.rmSync(f.file)];
+  for (const setup of setups) {
+    setup();
+    const profile = qaProfile({ root: state, issue: 'TEST-1', scope: 'task' });
+    assert.equal(agentRoute({ role: 'qa', host, file, profile }).model, claude(1));
+    assert.equal(workbench(profile), claude(1), 'Workbench checks the same record');
+    checkOwnerQaSession({ file, family: 'claude', model: claude(1), effort: defaults.qa.claude.effort, profile });
+  }
+  f.profile({ qa: { model: 'gpt-fixture' } });
+  assert.throws(() => workbench(), /native Claude/);
+  assert.equal(engine('TEST-1', 'project'), 'codex');
+  assert.equal(engine('TEST-2', 'task'), 'codex', 'no attempt');
+  attempt({ roles: {} });
+  assert.equal(engine('TEST-1', 'task'), roleRoute('qa', {}, { host }).engine, 'an attempt started without a profile');
+});
+
 test('a broken or unknown file prints one line, launches go on, and no command overwrites it', t => {
   const f = workspace(t);
   const file = f.product('one');
@@ -222,10 +255,10 @@ test('settings-show marks the personal profile, and the product check does not s
   const file = f.product('one', { qa: { effort: 'low' } }), repo = path.join(f.dir, 'one');
   f.profile({ qa: { model: claude(3) }, 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' }, 'worker-default': { model: claude(3) } });
   const text = ok(f.node('settings-show.mjs', '--repo', repo));
-  assert.match(text, /Личный профиль: «astra»/);
+  assert.match(text, /Личный профиль: «astra»\.$/m);
   assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
   assert.match(text, /Этап Idea: ошибка: .*unsupported engine/);
-  assert.match(text, new RegExp(`Основной исполнитель: ${defaults['worker-default'].gpt.model}`));
+  assert.match(text, new RegExp(`Основной исполнитель: .*${claude(3)}`));
   const checked = f.node('settings-check.mjs', '--repo', repo);
   assert.equal(checked.status, 0, checked.stderr);
   assert.doesNotMatch(checked.stdout + checked.stderr, /fixture|antigravity|[Лл]ичный профиль/);

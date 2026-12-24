@@ -39,7 +39,7 @@
 
 ## Транспорты и модели исполнителей
 
-Приоритет транспорта из базового `<конфиг>`: 1) явный `orchestration.transport`; 2) семейство выбранной роли (`worker-default` / `worker-complex`: GPT -> `codex-cli`, Claude -> `claude-cli`, Antigravity -> `agy-cli`, при конфликте с `orchestration.transport` запуск отклоняется); 3) `codex-cli`. Активная попытка сохраняет исходные транспорт, `packVersion`, `surfaceRevision` и привязки. Сообщи выбранный транспорт в первом статусе; не блокируйся из-за функции, которой нет в клиенте.
+Семья исполнителя из [личного профиля](<корень>/references/model-policy.md#личный-профиль) сильнее настроек продукта. Иначе приоритет транспорта из базового `<конфиг>`: 1) явный `orchestration.transport`; 2) семейство выбранной роли (`worker-default` / `worker-complex`: GPT -> `codex-cli`, Claude -> `claude-cli`, Antigravity -> `agy-cli`, при конфликте с `orchestration.transport` запуск отклоняется); 3) `codex-cli`. Активная попытка сохраняет исходные транспорт, `packVersion`, `surfaceRevision` и привязки. Сообщи выбранный транспорт в первом статусе; не блокируйся из-за функции, которой нет в клиенте.
 
 ### Выбор модели исполнителя
 

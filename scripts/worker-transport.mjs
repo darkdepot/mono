@@ -2,7 +2,7 @@ import { codexCli } from "./transports/codex-cli.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
 import { agyCli, resolveAgyModel } from "./transports/agy-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
-import { workerTransportConflict, workerTransportName } from "./runtime.mjs";
+import { layPersonalRoles, resolveWorkerRole, workerTransportConflict, workerTransportName } from "./runtime.mjs";
 
 // Consumers use capabilities; journal events and CLI options belong to implementations.
 export const workerTransports = Object.freeze({ "codex-cli": codexCli, "claude-cli": claudeCli, "agy-cli": agyCli });
@@ -62,13 +62,24 @@ export function spawnAgentParams(entry, { title, timing }) {
       timing].join("\n\n") };
 }
 
-export function selectWorkerAttempt(config, requestedRole, { allowPinnedConflict = false, ...options } = {}) {
+// `personalWorker`: the personal profile chose the family, so an ordinary role becomes the new transport's own.
+export function selectWorkerAttempt(config, requestedRole, { allowPinnedConflict = false, personalWorker = false, ...options } = {}) {
   const conflict = !allowPinnedConflict && workerTransportConflict(config, requestedRole, options);
   if (conflict) throw new Error(conflict + ". Чтобы продолжить, исправь настройки исполнителя.");
   const transport = workerTransport(workerTransportName(config, requestedRole, options));
-  const role = requestedRole === undefined ? transport?.workerRoles[0] : requestedRole;
+  const ordinary = requestedRole === undefined || (personalWorker && requestedRole !== transport?.complexRole);
+  const role = ordinary ? transport?.workerRoles[0] : requestedRole;
   if (!transport?.workerRoles.includes(role)) throw new Error("unsupported managed worker role/transport on BASE");
   return { transport, role };
+}
+
+// What a new attempt of `worker-default` or `worker-complex` would run on, for the profile's answer and settings-show.
+// `settings` comes from readSettings; the profile's part is laid over it exactly as in dispatch.
+export function workerLaunch(settings, role, active, packRoot) {
+  const personalRoles = Object.hasOwn(active.roles, role) ? { [role]: active.roles[role] } : {};
+  const { config, sources, ...options } = layPersonalRoles(settings, personalRoles, packRoot);
+  const attempt = selectWorkerAttempt(config, role === "worker-complex" ? role : undefined, { ...options, packRoot });
+  return { config, sources: sources[role] ?? {}, route: resolveWorkerRole(attempt.role, config, attempt.transport.transport, { packRoot }) };
 }
 
 export function workerLog(filename) {

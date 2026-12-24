@@ -699,7 +699,14 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     { name: "MONO-1215 visible Codex", ordinary: "gpt", expected: "codex-cli", visible: "codex" },
     { name: "MONO-1215 visible Claude", ordinary: "claude", expected: "claude-cli", visible: "claude" },
     { name: "MONO-1215 visible Antigravity", worker: { engine: "antigravity", model: "gemini-4-neon-high", effort: "high" }, expected: "agy-cli", visible: "antigravity", model: "gemini-4-neon" },
+    { name: "MONO-822 the personal profile puts a Codex product on Claude", transport: "codex-cli", expected: "claude-cli", visible: "claude",
+      profile: { "worker-default": { model: "sonnet", effort: "low" }, "code-review": { model: "sonnet" }, qa: { effort: "low" }, scout: { effort: "low" } } },
+    { name: "MONO-822 a broken profile file leaves the product settings", transport: "codex-cli", expected: "codex-cli", visible: "codex", broken: '{"active":' },
   ];
+  const profiles = path.join(os.tmpdir(), `mono-822-${process.pid}.json`), previousProfiles = process.env.MONO_MODEL_PROFILES_FILE;
+  process.env.MONO_MODEL_PROFILES_FILE = profiles;
+  t.after(() => { process.env.MONO_MODEL_PROFILES_FILE = previousProfiles; fs.rmSync(profiles, { force: true }); });
+  const useProfile = roles => fs.writeFileSync(profiles, JSON.stringify({ active: "a", previous: null, profiles: { a: { roles } } }));
   await fixture(async ({ scratch, repo, bin, root, pack, request, registry, runtime, git }) => {
     const codex = path.join(bin, "codex");
     write(codex, '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"routing-fixture"}));setInterval(()=>{},1000);\n');
@@ -718,6 +725,9 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     for (const [index, scenario] of cases.entries()) await t.test(scenario.name, async () => {
       const { transport, ordinary, complex, complexAttempt, expected, choices, legacy, conflict, visible } = scenario;
       const issue = `MONO-${1000 + index}`;
+      fs.rmSync(profiles, { force: true });
+      if (scenario.profile) useProfile(scenario.profile);
+      if (scenario.broken) fs.writeFileSync(profiles, scenario.broken);
       const roles = {
         ...(ordinary && { "worker-default": choices ? { engine: "claude", model: "sonnet", effort: "medium" } : { model: ordinary + "-latest" } }),
         ...(scenario.worker && { "worker-default": scenario.worker }),
@@ -745,10 +755,22 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         assert.match(refused.stderr, /complex worker requires --reason/);
       }
       if (visible) {
+        const flags = scenario.profile ? ["--role", "worker-default"] : []; // the role's old name still means the ordinary worker
         const title = "Название задачи, которое длиннее шестидесяти четырёх знаков, доступных имени сессии";
-        const prepared = dispatch("--visible-session", title);
+        const prepared = dispatch(...flags, "--visible-session", title);
         assert.equal(prepared.status, 0, prepared.stderr);
         const { spawnAgent, dispatchFile, collector } = JSON.parse(prepared.stdout), entry = registry()[issue];
+        assert.equal(prepared.stderr.split("Личный профиль моделей:").length - 1, scenario.broken ? 1 : 0);
+        if (scenario.broken) assert.equal(fs.readFileSync(profiles, "utf8"), scenario.broken);
+        const { scout: _scout, ...recorded } = scenario.profile ?? {};
+        assert.deepEqual(entry.modelRoutes.personalRoles, scenario.profile && recorded);
+        if (scenario.profile) assert.deepEqual([entry.model, entry.effort], ["sonnet", "low"]);
+        const pinned = JSON.parse(fs.readFileSync(entry.pins.file, "utf8")).modelRoutes;
+        assert.deepEqual(pinned, entry.modelRoutes);
+        useProfile({ "worker-default": { model: "gpt-latest", effort: "low" }, "code-review": { model: "gpt-latest" } });
+        const saved = JSON.parse(fs.readFileSync(path.join(root, "dispatch", `${issue}-a1`, "spawn.json"), "utf8"));
+        assert.deepEqual(runtime.resolveWorkerPins({ ...saved, transport: undefined }), pinned, "a later profile does not reach a continued attempt");
+        assert.doesNotThrow(() => verifyModelPins(saved, saved.base));
         assert.equal(collector.status, "running", collector.reason);
         process.kill(collector.pid, "SIGTERM");
         assert.equal(entry.visible, true);
@@ -809,8 +831,9 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     const changed = JSON.parse(fs.readFileSync(request.config, "utf8"));
     changed.orchestration.transport = "codex-cli";
     write(request.config, changed);
-    git("add", "."); git("commit", "-m", "select Codex for the next attempt"); git("push", "origin", "HEAD:main");
+    git("add", "."); git("commit", "--allow-empty", "-m", "select Codex for the next attempt"); git("push", "origin", "HEAD:main");
     const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
+    useProfile({ "worker-complex": { model: "gpt-latest", effort: "low" }, "code-review": { model: "gpt-latest" } }); // MONO-822: turned on mid-attempt
     await runtime.resumeWorker({ root, issue, resumeFile });
     const resumed = registry()[issue];
     assert.equal(resumed.transport, "claude-cli");
@@ -819,6 +842,40 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     assert.deepEqual(resumed.model_launch, entry.model_launch);
     assert.equal(fs.readFileSync(resumed.pins.file, "utf8"), pinBytes);
   });
+});
+
+for (const twoSteps of [false, true]) test(`MONO-822: a direct launch ${twoSteps ? "from spawn.mjs --pins" : "without recorded routes"} takes the live profile once, and its resume keeps it`, async t => {
+  const previous = process.env.MONO_MODEL_PROFILES_FILE;
+  t.after(() => { process.env.MONO_MODEL_PROFILES_FILE = previous; });
+  await fixture(async ({ scratch, root, pack, request, registry, runtime, start }) => {
+    const live = process.env.MONO_MODEL_PROFILES_FILE = path.join(scratch, "model-profiles.json");
+    const useProfile = roles => write(live, { active: "a", previous: null, profiles: { a: { roles } } });
+    const roles = { "worker-default": { model: "sonnet", effort: "low" }, "code-review": { model: "sonnet" } };
+    useProfile(roles);
+    Object.assign(request, { role: "worker-default", transport: "codex-cli" }); // as the product's settings name them
+    await assert.rejects(runtime.spawnWorker({ ...request, transport: "agy-cli" }), /request transport conflicts/, "only the product's own transport yields");
+    if (twoSteps) {
+      const pinsRequest = path.join(scratch, "pins-request.json"); write(pinsRequest, request);
+      const pins = spawnSync(process.execPath, [path.join(pack, "scripts/orchestrator/spawn.mjs"), "--pins", pinsRequest], { encoding: "utf8" });
+      assert.equal(pins.status, 0, pins.stderr);
+      request.modelRoutes = JSON.parse(pins.stdout);
+      useProfile({ "worker-default": { model: "gpt-latest" } });
+      await assert.rejects(runtime.spawnWorker({ ...request, transport: "agy-cli" }), /request transport conflicts/);
+    }
+    await start("success");
+    const launched = registry()[request.issue];
+    assert.deepEqual([launched.transport, launched.model, launched.effort], ["claude-cli", "sonnet", "low"]);
+    assert.deepEqual(launched.modelRoutes.personalRoles, roles);
+    assert.equal(launched.modelRoutes.roles["code-review"].model, "sonnet");
+    const { personalRoles: _roles, ...before } = launched.modelRoutes;
+    assert.throws(() => runtime.resolveWorkerPins(runtime.withLiveProfile({ ...request, modelRoutes: before })), /transport|fingerprint/, "recorded routes are never filled in");
+    while (true) { try { process.kill(launched.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
+    useProfile({ "worker-default": { model: "gpt-latest" }, "code-review": { model: "gpt-latest" } });
+    const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
+    await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
+    const resumed = registry()[request.issue];
+    assert.deepEqual([resumed.thread_id, resumed.transport, resumed.model, resumed.modelRoutes], [launched.thread_id, "claude-cli", "sonnet", launched.modelRoutes]);
+  }, { config: { orchestration: { transport: "codex-cli", delivery: {} } } });
 });
 
 test("Claude attempt stops, then a same-session resume registers its new writer", async () => {

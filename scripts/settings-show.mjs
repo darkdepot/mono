@@ -10,7 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { CONFIG_FILE, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel } from './settings.mjs';
-import { activeProfile, withProfile } from './model-profiles.mjs';
+import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
+import { modelMismatch } from './login-preflight.mjs';
+import { workerLaunch, workerTransport } from './worker-transport.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -65,6 +67,30 @@ function profileSettings(settings, role, host, packRoot, active) {
   catch (error) { route = { error: error.message }; }
   return { merged, aliases, effective: { models: { [host]: { [role]: route } } },
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries(sources).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
+}
+
+// A worker role as a new attempt runs it: the product's transport and legacy fields count, then the profile.
+function workerSettings(settings, role, host, packRoot, active) {
+  const transport = settings.raw.orchestration?.transport;
+  if (transport != null && !workerTransport(transport)) return profileSettings(settings, role, host, packRoot, active);
+  const own = settings.merged.models?.roles?.[role] ?? {}, product = productWorker(settings.merged, role, { packRoot, transport });
+  // The pinned transport of another family brought its engine and the legacy fields.
+  const inherited = product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
+  let launch;
+  try {
+    launch = workerLaunch(settings, role, active, packRoot);
+    const mismatch = personal && modelMismatch(role, launch.route);
+    if (mismatch) throw new Error(mismatch);
+  }
+  catch (error) { launch = { config: settings.merged, sources: {}, route: { error: error.message } }; }
+  const { models } = launch.config;
+  const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
+  let aliases = [];
+  try { ({ aliases } = resolveAliases(merged, packRoot)); } catch { /* the route names the reason */ }
+  const named = { ...(transport != null && { engine: 'product' }), ...(inherited && Object.fromEntries(['model', 'effort', 'provider']
+    .map(field => [field, product[field] !== undefined && !(field === 'model' && Object.hasOwn(packDefaults(packRoot).models.aliases, product.model)) ? 'product' : 'pack']))) };
+  return { merged, aliases, effective: { models: { [host]: { [role]: launch.route } } },
+    sources: { ...settings.sources, ...Object.fromEntries(Object.entries({ ...named, ...launch.sources }).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
 
 // Values other than roles: [key, label, product field].
@@ -138,7 +164,8 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   for (const role of Object.keys(defaults.models.roles)) {
     roles[role] = {};
     for (const host of HOSTS) {
-      const view = roleView(role, host, profile ? profileSettings(settings, role, host, packRoot, profile) : settings, defaults);
+      const view = roleView(role, host, !profile ? settings
+        : (['worker-default', 'worker-complex'].includes(role) ? workerSettings : profileSettings)(settings, role, host, packRoot, profile), defaults);
       const other = next?.roles[role]?.[host];
       if (other && !view.error) for (const part of ['family', 'model', 'effort', 'provider'])
         if (view[part].source === 'pack' && !other.error && other[part] && !same(view[part].resolved, other[part].resolved)) view[part].change = { from: view[part].resolved, to: other[part].resolved };
@@ -204,7 +231,7 @@ function valueText(row) {
 
 export function renderText(view) {
   const lines = [`Настройки продукта: ${view.file ?? 'переданный файл'} (пак ${view.pack.version ?? 'без версии'})`];
-  if (view.profile?.name) lines.push(`Личный профиль: «${view.profile.name}». Исполнители и ревью его пока не берут.`);
+  if (view.profile?.name) lines.push(`Личный профиль: «${view.profile.name}».`);
   if (view.profile?.problem) lines.push(view.profile.problem);
   if (view.shape === 'old') lines.push('Файл старого вида: работает, устаревшие поля перечислены ниже.');
   if (view.comparison?.available) lines.push(`Сравнение с паком ${view.comparison.version ?? view.comparison.to}.`);

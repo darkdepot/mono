@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, baseModelConfig, validateLanding, attemptModelConfig, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commentsPath, decisionRoots, evidenceStorage, localGrantStamp, outsideUserTemp, protectedInput, protectedLocation, workerGrants } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section, extractSizeForecast, countOpenPrdQuestions } from "./snapshot.mjs";
@@ -21,7 +21,8 @@ import { settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, isDirectIdeaApproval, parsePackageStart } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { attemptPersonalRoles } from '../model-profiles.mjs';
+import { orchestrationTools, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
 
@@ -255,16 +256,18 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
   const landing = validateLanding(baseConfig);
   const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
-  const { transport, role } = selectWorkerAttempt(overlayChoices(baseConfig, baseChoices), args.role,
-    { transport: baseConfig.orchestration?.transport ?? null, packRoot });
+  // MONO-822: the only read of the personal profile; the attempt records the entries it uses.
+  const personalRoles = attemptPersonalRoles(args.role);
+  const { config: attemptConfig, transport: pinnedTransport, personalWorker } = attemptModelConfig(repo, base, { personalRoles, packRoot });
+  const { transport, role } = selectWorkerAttempt(attemptConfig, args.role, { transport: pinnedTransport, personalWorker, packRoot });
   const reason = args.reason ?? null;
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
   const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability
   if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli, claude-cli or agy-cli on BASE");
-  const configuredTools = orchestrationTools(overlayChoices(baseConfig, baseChoices), packRoot);
+  const configuredTools = orchestrationTools(attemptConfig, packRoot);
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
   const gateBase = { worktree: repo, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };
-  const modelRoutes = resolveWorkerPins({ ...gateBase, role, transport: transport.transport, modelReason: reason });
+  const modelRoutes = resolveWorkerPins({ ...gateBase, role, transport: transport.transport, modelReason: reason, personalRoles });
   const mode = shipBotMode(baseConfig);
   const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
