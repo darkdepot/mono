@@ -162,6 +162,10 @@ export function packReply(meta, args) {
     out.push(JSON.stringify({ installed: list }) + '\n');
     return finish(0);
   }
+  if (args[1] === 'remove') {
+    fs.rmSync(path.join(profile, 'plugins/cache/mono-marketplace/mono'), { recursive: true, force: true });
+    return finish(0);
+  }
   if (args[1] !== 'add') return finish(13);
   const folder = installed();
   const v = path.basename(folder);

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexRef, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexRef, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, isChatGptOrCodexProcess, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
@@ -542,6 +542,16 @@ function pinClaude(place, tag, env, original, hooks) {
     throw new Error(`Claude pin/catalog refused at ${place.place}: ${error.message}`);
   }
 }
+function pinCodex(place, tag, env) {
+  const options = { env: { ...env, CODEX_HOME: place.place } };
+  // Codex resolves all equivalent TOML forms. Only its explicit absence
+  // response is safe to ignore when bootstrapping a profile.
+  try { run('codex', ['plugin', 'marketplace', 'remove', marketplace], options); }
+  catch (error) {
+    if (error.status !== 1 || error.stderr?.trim() !== 'Error: marketplace `mono-marketplace` is not configured or installed') throw error;
+  }
+  run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', tag], options);
+}
 function put(place, expected, env, original, pinHooks) {
   if (place.kind === 'claude') {
     env = { ...env, CLAUDE_CONFIG_DIR: place.place };
@@ -563,6 +573,9 @@ function put(place, expected, env, original, pinHooks) {
       run('claude', ['plugin', 'update', plugin, '--scope', 'project'], { env, cwd: place.workbenchProject });
       if (split) select(expected.tag);
     }
+  } else {
+    pinCodex(place, expected.tag, env);
+    run('codex', ['plugin', 'add', plugin, '--json'], { env: { ...env, CODEX_HOME: place.place } });
   }
 }
 // The Claude profiles of this home that carry a plugin registry (~/.claude, ~/.claude-*).
@@ -1268,8 +1281,16 @@ async function installMultiPlace(input, overrides = {}) {
     const verifiedInstallerParent = actualParentStart && (!parentStartEnv || actualParentStart === parentStartEnv)
       ? { pid: parentPidEnv, procStart: actualParentStart }
       : null;
-    // Codex is served only by current.json + mono-entry; the old plugin is never installed.
-    let codexOutsideWorkbench = Boolean(wb);
+    // Codex is served by current.json + mono-entry. Only an explicit --include-codex or a disabled
+    // release store still installs the old plugin.
+    const codexStorePath = options.disableReleaseStore !== true && options.codexOutsideWorkbench !== false;
+    let codexOutsideWorkbench = Boolean(
+      wb && (
+        codexStorePath ||
+        options.codexOutsideWorkbench === true ||
+        options.env?.MONO_WB_CODEX_OUTSIDE === '1'
+      ),
+    );
     let codexIncompatibleWithPrior = Boolean(options.codexIncompatibleWithPrior === true);
     let resumedIncompleteRollback = false;
     let resumedPostDecision = false;
@@ -1857,8 +1878,13 @@ async function installMultiPlace(input, overrides = {}) {
         throw new Error('Workbench: every Claude profile of this machine is required');
       if (wb && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
         throw new Error('Workbench: active Codex directory does not match installation record');
-      const deferredCodexPlaces = places.filter(p => p.kind === 'codex');
-      places = places.filter(p => p.kind !== 'codex');
+      // Keep Codex outside legacy plugin-cache replacement whenever the side-by-side store path
+      // or П4 (codexOutsideWorkbench) is active: zero codex CLI calls, install mono-entry only.
+      const codexSeparate = Boolean(codexOutsideWorkbench || codexStorePath);
+      const deferredCodexPlaces = codexSeparate ? places.filter(p => p.kind === 'codex') : [];
+      if (codexSeparate) {
+        places = places.filter(p => p.kind !== 'codex');
+      }
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = wb.productRoot ? claudeEntries(place).filter(row => row.projectPath === wb.productRoot) : [];
@@ -2279,6 +2305,14 @@ async function installMultiPlace(input, overrides = {}) {
             const env = { ...options.env, CLAUDE_CONFIG_DIR: place.place };
             pinClaude(place, desired.tag, env, original, pinHooks);
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
+          } else {
+            if (activeOp && !activeOp.startedReplacement) {
+              activeOp = updateOperation(wb.root, activeOp.id, op => {
+                op.startedReplacement = true;
+                op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
+              });
+            }
+            pinCodex(place, desired.tag, options.env);
           }
         }
         catch (error) {
@@ -2881,10 +2915,10 @@ async function installMultiPlace(input, overrides = {}) {
         // regardless of running ChatGPT/Codex processes. Keep deferral ONLY for legacy plugin-cache path when store is unavailable.
         const hasPendingSessions = false;
         let codexUpdateMeta = {};
-        if (deferredCodexPlaces.length) {
-          if (result.outcome === 'installed' || activeOp) {
+        let codexBrokenReason = null;
+        if (codexSeparate) {
+          if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && releaseStorePublished?.releaseDir) {
             try {
-              if (result.outcome !== 'installed' || !releaseStorePublished?.releaseDir) throw new Error('Codex отложен');
               const updatedCodexResults = installCodexViaReleaseStore(deferredCodexPlaces, {
                 options, expected, releaseStore: releaseStorePublished,
               });
@@ -2931,6 +2965,134 @@ async function installMultiPlace(input, overrides = {}) {
                 places: result.places,
               };
             }
+          } else if (codexOutsideWorkbench && activeOp) {
+            const liveCodexRunning = () => {
+              try {
+                const rows = host.processes();
+                return Array.isArray(rows) && rows.some(r =>
+                  r && !r.state?.startsWith('Z') && isChatGptOrCodexProcess(r.command),
+                );
+              } catch {
+                return true; // fail closed: do not touch legacy plugin cache if process table unreadable
+              }
+            };
+            const deferredLoginChecker = options.checkLogin === false ? null : (options.checkLogin ?? host.checkLogin);
+            if (!codexStorePath && !hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
+              let allCodexUpdated = true;
+              const updatedCodexResults = [];
+              const cwdCodex = mkdtempNoIndex(os.tmpdir(), 'mono-codex-fresh-');
+              try {
+                for (const cp of deferredCodexPlaces) {
+                  const priorTag = (() => { try { return codexRef(cp); } catch { return null; } })();
+                  const priorTarget = priorTag ? (() => { try { return target(priorTag); } catch { return null; } })() : null;
+                  const configPath = path.join(cp.place, 'config.toml');
+                  const priorConfigRaw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
+                  const hadPriorRegistration = Boolean(priorTag || priorConfigRaw !== null);
+                  let obs = inspectPlace(cp, expected, true);
+                  let touched = false;
+                  let failErr = null;
+                  try {
+                    if (typeof deferredLoginChecker === 'function') {
+                      const lRes = deferredLoginChecker({ place: cp, kind: 'codex', env: options.env, home: options.home });
+                      if (lRes && lRes.ok === false) {
+                        throw new Error(lRes.reason || 'нужен вход Codex');
+                      }
+                    }
+                    if (!obs.verified) {
+                      touched = true;
+                      put(cp, expected, options.env, null);
+                      obs = inspectPlace(cp, expected, true);
+                    }
+                    if (!obs.verified) throw new Error(obs.error ?? 'Codex verification failed');
+                    fresh(cp, obs, options.env, cwdCodex, options.home, expected, { skipFresh: shouldSkipFreshCalls(options) });
+                    updatedCodexResults.push(obs);
+                  } catch (err) {
+                    failErr = err;
+                    allCodexUpdated = false;
+                    // Restore prior Codex registration/version whenever we mutated an existing Codex setup,
+                    // even if an earlier `plugin list` check failed transiently, and verify restoration!
+                    if (touched && hadPriorRegistration) {
+                      let restored = false;
+                      if (priorTarget) {
+                        try {
+                          put(cp, priorTarget, options.env, null);
+                          restored = inspectPlace(cp, priorTarget, true).verified;
+                        } catch { restored = false; }
+                      }
+                      if (!restored && priorConfigRaw !== null) {
+                        try {
+                          const tmpCfg = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+                          fs.writeFileSync(tmpCfg, priorConfigRaw, 'utf8');
+                          fs.renameSync(tmpCfg, configPath);
+                          restored = priorTarget
+                            ? inspectPlace(cp, priorTarget, true).verified
+                            : (fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === priorConfigRaw);
+                        } catch { restored = false; }
+                      }
+                      if (!restored) {
+                        codexBrokenReason = `обновление Codex не завершено, прежняя регистрация ${cp.place} не восстановлена: ${failErr?.message ?? 'ошибка'}`;
+                      }
+                    }
+                    break;
+                  }
+                }
+              } finally {
+                fs.rmSync(cwdCodex, { recursive: true, force: true });
+              }
+              if (allCodexUpdated && updatedCodexResults.length === deferredCodexPlaces.length) {
+                result.places = [...result.places, ...updatedCodexResults];
+                result.codexDeferred = false;
+                result.codexStatus = 'updated';
+                progress.places = result.places;
+                progress.workbench.codexDeferred = false;
+                delete progress.workbench.codexDeferredReason;
+                persist();
+                try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
+                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: false, codexStatus: 'updated', places: result.places };
+              } else if (codexBrokenReason) {
+                result.code = 1;
+                result.outcome = 'stopped';
+                result.reason = codexBrokenReason;
+                result.codexDeferred = true;
+                result.codexStatus = 'broken';
+                result.codexRestoreFailed = true;
+                result.codexDeferredReason = codexBrokenReason;
+                progress.workbench.codexDeferred = true;
+                progress.workbench.codexStatus = 'broken';
+                progress.workbench.codexDeferredReason = codexBrokenReason;
+                persist();
+                codexUpdateMeta = {
+                  codexOutsideWorkbench: true,
+                  codexDeferred: true,
+                  codexStatus: 'broken',
+                  codexRestoreFailed: true,
+                  codexDeferredReason: codexBrokenReason,
+                  places: result.places,
+                };
+              } else {
+                const codexLocal = inspectCodexLocalState(activeCodex);
+                result.codexDeferred = true;
+                result.codexStatus = 'deferred';
+                result.codexDeferredReason = 'Codex отложен';
+                if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
+                progress.workbench.codexDeferred = true;
+                progress.workbench.codexDeferredReason = 'Codex отложен';
+                if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
+                persist();
+                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
+              }
+            } else {
+              const codexLocal = inspectCodexLocalState(activeCodex);
+              result.codexDeferred = true;
+              result.codexStatus = 'deferred';
+              result.codexDeferredReason = 'Codex отложен';
+              if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
+              progress.workbench.codexDeferred = true;
+              progress.workbench.codexDeferredReason = 'Codex отложен';
+              if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
+              persist();
+              codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
+            }
           }
         }
         if (activeOp) {
@@ -2942,9 +3104,10 @@ async function installMultiPlace(input, overrides = {}) {
               if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
             });
             closeOperation(wb.root, activeOp.id, {
-              outcome: result.outcome,
+              outcome: codexBrokenReason ? 'stopped' : result.outcome,
               exitKind: 'handedOver',
               collected: true,
+              ...(codexBrokenReason ? { reason: codexBrokenReason } : {}),
               removeActiveFile: true,
             });
           } else {

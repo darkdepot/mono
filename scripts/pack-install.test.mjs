@@ -2387,6 +2387,25 @@ test('Workbench reuses a full tree check only for unchanged files and the same e
   } finally { fs.readFileSync = read; }
 });
 
+test('MONO-1221: only an explicit --include-codex puts the old Codex plugin back; ordinary updates remove it once and stay quiet', async t => {
+  const f = workbenchFixture(t), cache = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono');
+  addRelease(f, '1.3.0');
+  const step = async (tag, includeCodex) => {
+    const offset = f.calls().length, result = await f.run({ tag, codexOutsideWorkbench: includeCodex ? false : undefined });
+    assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
+    assert.equal(fs.existsSync(cache), includeCodex);
+    return f.calls().slice(offset).filter(row => row.tool === 'codex' && row.args[0] === 'plugin' && row.args[1] !== 'list')
+      .map(row => row.args.slice(1, row.args[1] === 'marketplace' ? 3 : 2).join(' '));
+  };
+  const added = ['marketplace remove', 'marketplace add', 'add'], removed = ['remove', 'marketplace remove'];
+  assert.deepEqual(await step('v1.2.0', true), added);
+  assert.deepEqual(await step('v1.3.0', false), removed);
+  assert.deepEqual(await step('v1.3.0', false), []);
+  assert.deepEqual(await step('v1.3.0', true), added);
+  assert.deepEqual(await step('v1.3.0', false), removed);
+  assert.deepEqual(await step('v1.3.0', false), []);
+});
+
 test('Workbench release rereads all installed trees and the active Codex place', async t => {
   const f = workbenchFixture(t);
   const result = await f.run();

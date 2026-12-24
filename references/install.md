@@ -175,7 +175,8 @@ old plugin leaves: `codex plugin remove mono@mono-marketplace` and
 the plugin folder or the removal fails, the plugin stays until the next update,
 the update succeeds and `codexDeferredReason` names the cause. Codex
 is deferred (`codexDeferred: true` with the reason) only if the release store or
-its entrypoint cannot be installed; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
+its entrypoint cannot be installed. Only an explicit `--include-codex` still
+installs the old plugin, and the next ordinary update removes it; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
 reports it.
 
 With `--antigravity`, live Antigravity work can keep its plugin busy. The

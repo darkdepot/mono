@@ -700,6 +700,60 @@ test('MONO-1090 Round 2 #3: rollback restores current.json to previous version o
   assert.equal(readCurrentRelease(releasesRoot)?.version, '1.1.0', 'rollback MUST restore current.json to previous 1.1.0');
 });
 
+// The only codex commands on the release-store path remove the old plugin (MONO-1221); these fakes ignore them.
+const removals = log => fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line).join(' '));
+const OLD_PLUGIN_REMOVAL = ['plugin remove mono@mono-marketplace', 'plugin marketplace remove mono-marketplace'];
+
+test('MONO-1090 Round 2 #4: direct update with existing current.json and running ChatGPT/codex app-server only removes the old plugin and installs mono-entry', async t => {
+  const f = makeFixture(t, 'mono-1090-direct-store-codex-');
+  const oldCacheDir = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  fs.mkdirSync(path.dirname(oldCacheDir), { recursive: true });
+  cloneTree(f.v11.dir, oldCacheDir);
+  atomicJson(path.join(oldCacheDir, '.codex-marketplace-install.json'), { revision: f.v11.sha });
+  const origToml = '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n';
+  fs.writeFileSync(path.join(f.codex, 'config.toml'), origToml);
+
+  const codexLog = path.join(f.tmp, 'codex-direct-calls.jsonl');
+  fs.writeFileSync(path.join(f.bin, 'codex'), `#!${process.execPath}
+require('fs').appendFileSync(${JSON.stringify(codexLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.exit(0);
+`, { mode: 0o755 });
+
+  const runningCodexProcs = () => [
+    { pid: 88811, ppid: 1, group: 88811, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' },
+    { pid: 88812, ppid: 990, group: 88812, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/sasha/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
+  ];
+  const overrides = { processes: runningCodexProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+
+  // Seed v1.1.0 into store (`current.json` now exists!).
+  const r1 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, sideBySide: true, readClock: () => makeClock(100),
+  }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  assert.deepEqual(removals(codexLog), OLD_PLUGIN_REMOVAL);
+  assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.1.0');
+
+  // Remove mono-entry so we prove the direct update (WITHOUT codexOutsideWorkbench / sideBySide flags!) re-installs it!
+  fs.rmSync(path.join(f.codex, 'skills/mono-entry'), { recursive: true, force: true });
+
+  // Direct update to v1.2.0 WITHOUT passing codexOutsideWorkbench or sideBySide, while ChatGPT + codex app-server run!
+  const rDirect = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, readClock: () => makeClock(200),
+  }, overrides);
+  assert.equal(rDirect.code, 0, JSON.stringify(rDirect));
+  assert.equal(rDirect.outcome, 'installed');
+  assert.equal(rDirect.codexDeferred, false);
+  assert.equal(rDirect.codexStatus, 'updated');
+  assert.equal(rDirect.codexActualVersion, '1.2.0');
+  assert.deepEqual(removals(codexLog), [...OLD_PLUGIN_REMOVAL, ...OLD_PLUGIN_REMOVAL], 'never plugin add');
+  assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true, 'direct update MUST install mono-entry');
+  assert.equal(fs.readFileSync(path.join(f.codex, 'config.toml'), 'utf8'), origToml, 'legacy config.toml stays untouched');
+  assert.equal(fs.readFileSync(path.join(oldCacheDir, 'VERSION'), 'utf8').trim(), '1.1.0', 'legacy 1.1.0 cache stays untouched');
+  assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.2.0');
+});
+
 // An old plugin plus a fake `codex` that removes it like the real CLI and records what Mono served at that moment.
 function seedOldCodexPlugin(f) {
   const cache = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0'), config = path.join(f.codex, 'config.toml');
@@ -801,6 +855,13 @@ test('MONO-1221: a started task or a broken codex keeps the old plugin until the
 
 test('MONO-1090 Codex via release store: installs Codex immediately even while ChatGPT and Linear codex app-server run (no deferral, 0 codex CLI calls), keeping deferral only when store is unavailable', async t => {
   const f = makeFixture(t, 'mono-1090-codex-store-');
+  // Seed an older 1.1.0 Codex plugin cache to prove it stays 100% untouched for running sessions.
+  const oldCacheDir = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  fs.mkdirSync(path.dirname(oldCacheDir), { recursive: true });
+  cloneTree(f.v11.dir, oldCacheDir);
+  atomicJson(path.join(oldCacheDir, '.codex-marketplace-install.json'), { revision: f.v11.sha });
+  fs.writeFileSync(path.join(f.codex, 'config.toml'), '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n');
+
   // Record any codex CLI call — MUST remain 0 on the release-store path!
   const codexLog = path.join(f.tmp, 'codex-calls.jsonl');
   fs.writeFileSync(path.join(f.bin, 'codex'), `#!${process.execPath}
@@ -831,7 +892,7 @@ process.exit(0);
   assert.equal(codexPlace1?.actual, '1.1.0');
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true);
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/resolve.mjs')), true);
-  assert.equal(fs.existsSync(codexLog), false, 'ZERO codex CLI commands may run on the release-store path');
+  assert.deepEqual(removals(codexLog), OLD_PLUGIN_REMOVAL);
 
   // Bind task A on v1.1.0 through mono-entry/codex-entry, then upgrade to v1.2.0 while ChatGPT + codex app-server keep running!
   const taskA = resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-a', env: {} });
@@ -845,7 +906,8 @@ process.exit(0);
   assert.equal(r2.codexDeferred, false);
   assert.equal(r2.codexStatus, 'updated');
   assert.equal(r2.codexActualVersion, '1.2.0');
-  assert.equal(fs.existsSync(codexLog), false, 'still ZERO codex CLI commands on upgrade');
+  assert.deepEqual(removals(codexLog), [...OLD_PLUGIN_REMOVAL, ...OLD_PLUGIN_REMOVAL]);
+  assert.equal(fs.readFileSync(path.join(oldCacheDir, 'VERSION'), 'utf8').trim(), '1.1.0', 'legacy 1.1.0 cache stays intact');
 
   // Verify release-side checkReady / verifyWorkbenchRelease accepts side-by-side Codex with 0 codex CLI calls!
   const pack12 = fs.realpathSync(r2.workbench.packRoots.claude);
@@ -854,20 +916,20 @@ process.exit(0);
     { home: f.home, root: f.root, config: f.config, env: f.env, required: true },
     r2, f.v12.version, f.v12.sha,
   ));
-  assert.equal(fs.existsSync(codexLog), false, 'verifyWorkbenchRelease must not run codex CLI for side-by-side Codex');
+  assert.equal(removals(codexLog).length, 4, 'verifyWorkbenchRelease must not run codex CLI for side-by-side Codex');
 
   // Task A stays pinned on 1.1.0; new task B resolves immediately to 1.2.0!
   assert.equal(resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-a', env: {} }).version, '1.1.0');
   assert.equal(resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-b', env: {} }).version, '1.2.0');
 
-  // 2. Without the release store Codex is deferred.
+  // 2. Legacy plugin-cache path (only when release store is unavailable): deferral still applies while ChatGPT/codex runs!
   const rLegacy = await installPack({
     root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
     tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env,
     codexOutsideWorkbench: true, disableReleaseStore: true, readClock: () => makeClock(300),
   }, overrides);
   assert.equal(rLegacy.code, 0, JSON.stringify(rLegacy));
-  assert.equal(rLegacy.codexDeferred, true, 'without the store Codex is deferred');
+  assert.equal(rLegacy.codexDeferred, true, 'legacy plugin-cache path without store keeps deferral when ChatGPT/codex runs');
   assert.equal(rLegacy.codexStatus, 'deferred');
 });
 
