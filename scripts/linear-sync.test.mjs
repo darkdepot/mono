@@ -416,18 +416,14 @@ test("Round 2 #1 (blocker): launch outbox dir creation failure warns only and ne
   const writable = path.join(scratch, "writable.json");
   atomicJson(writable, []);
 
-  t.after(() => {
-    try {
-      const workers = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"));
-      if (workers?.[issue]?.pid) process.kill(workers[issue].pid, "SIGKILL");
-    } catch {}
-  });
-
   const disp = spawnSync(
     process.execPath,
     [path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root, "--config", config, "--snapshot", snapshot, "--skills-root", pack, "--worker-writable-roots", writable],
     { cwd: repo, env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
   );
+  // Read the pid now: the scratch folder is already gone when the after hooks reach the worker.
+  const pid = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))[issue]?.pid;
+  t.after(() => { try { if (pid) process.kill(pid, "SIGKILL"); } catch {} });
   assert.equal(disp.status, 0, `dispatch must succeed despite blocked linear-outbox: ${disp.stderr}\n${disp.stdout}`);
   assert.match(disp.stderr, /linear-sync: warning: outbox dir\(MONO-998\) failed/);
   assert.match(disp.stderr, /linear-sync: warning: outbox write failed/);
