@@ -319,7 +319,8 @@ minutes). An unreachable machine does not affect the others: `enqueue` exits wit
 and names it in `machines`; repeat the same `enqueue` to send again. `status`
 asks every machine and sets `installedEverywhere: true` only when the version
 selected now on every machine, this one included, is the new one; until then the
-release is not finished.
+release is not finished. The regular Mono cleanup on that machine removes copies
+older than its current and previous versions once no update needs them.
 
 ### Mono in Linear Workbench
 
