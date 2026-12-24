@@ -262,6 +262,23 @@ test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly 
   assert.equal(readOperation(f.root), null);
 });
 
+test('MONO-1221: a background update serves the Codex home chosen by CODEX_HOME and says why the old plugin stayed', async t => {
+  const f = makeWorkspace(t, 'mono-1221-home-'), chosen = path.join(f.home, '.codex-other');
+  fs.mkdirSync(chosen);
+  fs.copyFileSync(path.join(f.codex, 'config.toml'), path.join(chosen, 'config.toml'));
+  fs.writeFileSync(path.join(f.binDir, 'codex'), '#!/bin/sh\necho "Error: codex is broken" >&2\nexit 1\n', { mode: 0o755 });
+  const { requestId } = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: { ...f.env, CODEX_HOME: chosen } }, { launchMode: 'none' });
+  // launchd starts the update with a clean environment.
+  const run = await runBackgroundUpdate({ root: f.root, requestId, home: f.home, env: f.env }, {
+    readClock: () => makeClock(100), installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  });
+  assert.equal(run.state, 'active', JSON.stringify(run));
+  assert.equal(fs.existsSync(path.join(chosen, 'skills/mono-entry/SKILL.md')), true);
+  assert.equal(fs.existsSync(path.join(f.codex, 'skills')), false, 'the default profile is not touched');
+  assert.match(run.summary, /^Mono обновлён до 1\.2\.0 \(старый плагин Mono в Codex не удалён.*codex is broken\)$/);
+});
+
 test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT defers Codex with 0 CLI calls, no new locks/sleeps', async t => {
   const f = makeWorkspace(t, 'mono-1088-chatgpt-');
   const launchCalls = [];
@@ -400,6 +417,7 @@ test('MONO-1088: --commit validated for --source and --repo, monotonic sequence,
   assert.throws(() => normalizeUpdateRequest({ tag: 'bad', root: f.root }, { home: f.home }), /тег/);
   assert.throws(() => normalizeUpdateRequest({ tag: 'v1.0.0', commit: 'short', root: f.root }, { home: f.home }), /SHA/);
   assert.equal(formatUpdateSummary({ state: 'active', version: '0.76.0', codexDeferred: false }), 'Mono обновлён до 0.76.0');
+  assert.equal(formatUpdateSummary({ state: 'active', version: '0.76.0', codexDeferred: false, codexDeferredReason: 'старый плагин оставлен' }), 'Mono обновлён до 0.76.0 (старый плагин оставлен)');
   assert.ok(updateLabelFor(f.root, 'upd-1').startsWith('com.darkdepot.mono.update.'));
 });
 

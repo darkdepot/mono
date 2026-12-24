@@ -498,6 +498,16 @@ test('Round 2 regression: symlinked CODEX_HOME (/tmp vs /private/tmp) canonicali
   }
 });
 
+test('MONO-1221: without a release the restore command can be pasted into a shell', t => {
+  const f = makeIsolatedCodexHome(t, 'mono-codex-1221-');
+  assert.throws(() => resolveCodexTaskPack({ home: f.home, codexHome: path.join(f.tmp, 'empty'), env: {} }), error => {
+    const command = error.message.slice(error.message.indexOf('node scripts/'));
+    const parsed = spawnSync('bash', ['-n', '-c', command], { encoding: 'utf8' });
+    assert.equal(parsed.status, 0, `${command}: ${parsed.stderr}`);
+    return true;
+  });
+});
+
 test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across 0.81.0 and new packs and refreshes only verified Mono-owned resolvers', t => {
   const f = makeIsolatedCodexHome(t, 'mono-codex-1133-');
   const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };

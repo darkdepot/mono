@@ -814,18 +814,24 @@ function taskUsingCodexCache(place, cache, options) {
   const bindings = bindingsRootDir(options.home), sessions = path.join(place, 'sessions');
   if (!fs.existsSync(bindings) || !fs.existsSync(sessions)) return null;
   const chats = fs.readdirSync(sessions, { recursive: true });
+  // mono-entry writes host and sessionId at the top level, the release store inside `key`.
   return fs.readdirSync(bindings).filter(name => name.endsWith('.json')).map(name => readJson(path.join(bindings, name)))
-    .find(row => row?.host === 'codex' && path.isAbsolute(row.packRoot ?? '') &&
+    .map(row => ({ ...(row?.key ?? row), packRoot: row?.packRoot }))
+    .find(row => row.host === 'codex' && path.isAbsolute(row.packRoot ?? '') &&
       resolvedLocation(row.packRoot).startsWith(resolvedLocation(cache) + path.sep) &&
       chats.some(file => file.endsWith(`-${row.sessionId}.jsonl`)))?.sessionId ?? null;
 }
 
 // Runs only after mono-entry and current.json serve the release. Returns the reason the plugin stays, or null;
 // never fails the update, and the next one tries again.
-function removeOldCodexPlugin(place, options) {
+export function removeOldCodexPlugin(place, options) {
   try {
     const cache = path.join(place, 'plugins/cache', marketplace, 'mono'), config = path.join(place, 'config.toml');
-    if (!fs.existsSync(cache) && !(fs.existsSync(config) && fs.readFileSync(config, 'utf8').includes(marketplace))) return null;
+    const toml = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
+    if (![cache, path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) && !toml.includes(marketplace)) return null;
+    // `codex plugin remove` (0.179.0) turns an inline table into a header that Codex itself cannot read.
+    if (toml.includes(plugin) && /^\s*(["']?)plugins\1\s*=/m.test(toml))
+      return `старый плагин Mono в Codex оставлен: список плагинов в config.toml записан как plugins = {…}, и Codex портит его при удалении; уберите оттуда ${plugin}, остальное удалит следующее обновление`;
     const task = taskUsingCodexCache(place, cache, options);
     if (task) return `старый плагин Mono в Codex оставлен до следующего обновления: его использует задача ${task}`;
     const env = { ...options.env, CODEX_HOME: place };

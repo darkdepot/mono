@@ -159,7 +159,8 @@ node "$TAG_COPY/scripts/pack-install.mjs" --background --tag "v$RELEASE_VERSION"
 
 `pack-update.mjs enqueue` writes a structured request under
 `<root>/workbench/updates/requests/<requestId>/request.json` (no shell
-commands, no chat environment variables, no secrets), coalesces repeated
+commands, no secrets; from the environment only a `CODEX_HOME` other than
+`~/.codex`), coalesces repeated
 requests for the same target onto the same `requestId`, registers a temporary
 user-domain `launchd` plist (`gui/<uid>`, mode `0600` in the request folder,
 never `~/Library/LaunchAgents`) with `RunAtLoad=false` and
@@ -173,8 +174,9 @@ status. Codex is updated in the same run through the release store and its
 or Codex: open tasks stay on their release, new ones read the new one. Then the
 old plugin leaves: `codex plugin remove mono@mono-marketplace` and
 `codex plugin marketplace remove mono-marketplace`. If a started task still reads
-the plugin folder or the removal fails, the plugin stays until the next update,
-the update succeeds and `codexDeferredReason` names the cause. Codex
+the plugin folder, `config.toml` lists plugins as `plugins = {…}` (Codex breaks
+such a file) or the removal fails, the plugin stays until the next update, the
+update succeeds and its summary and `codexDeferredReason` name the cause. Codex
 is deferred (`codexDeferred: true` with the reason) only if the release store or
 its entrypoint cannot be installed. Only an explicit `--include-codex` still
 installs the old plugin, and the next ordinary update removes it; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`

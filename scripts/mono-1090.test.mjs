@@ -9,8 +9,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, BOUND_PACK_ENV, processStart, readJson } from './runtime.mjs';
-import { installPack } from './pack-install.mjs';
-import { currentPointerPath, defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
+import { installPack, removeOldCodexPlugin } from './pack-install.mjs';
+import { currentPointerPath, defaultReleasesRoot, readCurrentRelease, resolveOrBindPackRoot } from './pack-releases.mjs';
 import { CODEX_ENTRY_VERSION, resolveCodexTaskPack } from './codex-entry.mjs';
 import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, entryFileDigests, installClaudeStableEntry, resolveHostTaskPack } from './host-entry.mjs';
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
@@ -775,6 +775,56 @@ if (args === 'plugin marketplace remove mono-marketplace') fs.writeFileSync(${JS
   }, { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false });
   return { cache, config, entry, install, calls: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [] };
 }
+
+function oldPluginPlace(t) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1221-remove-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const place = path.join(home, '.codex'), config = path.join(place, 'config.toml'), log = path.join(home, 'calls');
+  const pack = path.join(place, 'plugins/cache/mono-marketplace/mono/1.1.0'), folder = path.join(place, '.tmp/marketplaces/mono-marketplace');
+  const seed = text => { fs.mkdirSync(pack, { recursive: true }); fs.writeFileSync(path.join(pack, 'VERSION'), '1.1.0\n'); fs.writeFileSync(config, text); };
+  fs.mkdirSync(path.join(home, 'bin'));
+  fs.writeFileSync(path.join(home, 'bin/codex'), `#!/bin/sh\necho "$*" >> "${log}"\n[ "$2" = marketplace ] && rm -rf "${folder}"\nexit 0\n`, { mode: 0o755 });
+  const remove = () => {
+    fs.rmSync(log, { force: true });
+    const reason = removeOldCodexPlugin(place, { home, root: path.join(home, 'products/mono'), env: { PATH: `${home}/bin:/usr/bin:/bin` } });
+    return { reason, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
+  };
+  return { home, place, config, pack, folder, seed, remove };
+}
+
+test('MONO-1221: a plugin list written as an inline table keeps the old plugin, because Codex breaks the file', t => {
+  const { config, seed, remove } = oldPluginPlace(t);
+  const inline = '# mine\nplugins = { "xyz@other" = {enabled=true}, "mono@mono-marketplace" = {enabled=true} }\n';
+  seed(inline);
+  const spared = remove();
+  assert.match(spared.reason, /оставлен.*plugins = \{/);
+  assert.deepEqual(spared.calls, []);
+  assert.equal(fs.readFileSync(config, 'utf8'), inline);
+  seed('plugins = { "xyz@other" = {enabled=true} }\n');
+  assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'a list without Mono is not rewritten');
+});
+
+test('MONO-1221: an open chat bound through the release store keeps the old plugin', t => {
+  const { home, place, pack, seed, remove } = oldPluginPlace(t);
+  seed('[plugins."mono@mono-marketplace"]\nenabled = true\n');
+  const chat = path.join(place, 'sessions/2026/12/25/rollout-2026-12-25T10-00-00-chat-9.jsonl');
+  fs.mkdirSync(path.dirname(chat), { recursive: true });
+  fs.writeFileSync(chat, '');
+  resolveOrBindPackRoot({ releasesRoot: defaultReleasesRoot(home), host: 'codex', profile: place, product: 'mono', sessionId: 'chat-9', env: {}, legacyFallbackPackRoot: pack });
+  const bound = remove();
+  assert.match(bound.reason ?? '', /его использует задача chat-9$/);
+  assert.deepEqual(bound.calls, []);
+});
+
+test('MONO-1221: a marketplace folder left after a half-done removal is retried', t => {
+  const { place, config, folder, remove } = oldPluginPlace(t);
+  fs.mkdirSync(place, { recursive: true });
+  fs.writeFileSync(config, '');
+  fs.mkdirSync(folder, { recursive: true });
+  assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'the leftover marketplace folder is retried');
+  assert.equal(fs.existsSync(folder), false);
+  assert.deepEqual(remove().calls, []);
+});
 
 test('MONO-1221: the first install without current.json or flags gives Codex only mono-entry', async t => {
   const f = makeFixture(t, 'mono-1221-clean-');

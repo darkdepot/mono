@@ -41,7 +41,7 @@ export const CODEX_THREAD_ENV = 'CODEX_THREAD_ID';
 export const DEFAULT_BINDING_PRODUCT = 'default';
 const LEGACY_ENTRY_DESCRIPTION = 'Stable Mono entrypoint for Codex and ChatGPT; resolves active release from current.json or task binding without restarting the app.';
 const ENTRY_DESCRIPTION = '"Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, issue, initiative, implementation, delivery, review, ship, qa, deploy and orchestrator."';
-const NO_RELEASE_REASON = 'активный релиз Mono не найден: нет ~/.mono-agent-workflow/releases/current.json. Установите Mono заново из копии репозитория: node scripts/pack-releases.mjs publish --repo "$PWD" --tag v<VERSION>';
+const NO_RELEASE_REASON = 'активный релиз Mono не найден: нет ~/.mono-agent-workflow/releases/current.json. Установите Mono заново из копии репозитория: node scripts/pack-releases.mjs publish --repo "$PWD" --tag "v$(cat VERSION)"';
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
