@@ -10,7 +10,7 @@ import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
-import { isBenchRoot, inspectBenchRoot, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
+import { isBenchRoot, inspectBenchRoot, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { readConfigFile, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
@@ -30,7 +30,7 @@ import {
   createRedactedStderrCollector,
 } from './workbench-agent.mjs';
 import { currentPointerPath, defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease, removeReleasePointer, rollbackRelease as rollbackSideBySideRelease, withPointerLock } from './pack-releases.mjs';
-import { codexEntryDir, installCodexStableEntry, isVerifiedCodexEntryDir } from './codex-entry.mjs';
+import { bindingsRootDir, codexEntryDir, installCodexStableEntry, isVerifiedCodexEntryDir } from './codex-entry.mjs';
 import {
   agyEntryDir,
   claudeEntryDir,
@@ -807,6 +807,46 @@ function publishToReleaseStore(options, expectedRelease, entryTargets = {}) {
   };
 }
 
+// A started task keeps reading its pack folder: a registered worker, or a Codex chat that is not archived.
+function taskUsingCodexCache(place, cache, options) {
+  const { blockers } = updateBlockers(cache, options.productsRoot ?? path.dirname(options.root));
+  if (blockers.length) return blockers[0].issue;
+  const bindings = bindingsRootDir(options.home), sessions = path.join(place, 'sessions');
+  if (!fs.existsSync(bindings) || !fs.existsSync(sessions)) return null;
+  const chats = fs.readdirSync(sessions, { recursive: true });
+  // mono-entry writes host and sessionId at the top level, the release store inside `key`.
+  return fs.readdirSync(bindings).filter(name => name.endsWith('.json')).map(name => readJson(path.join(bindings, name)))
+    .map(row => ({ ...(row?.key ?? row), packRoot: row?.packRoot }))
+    .find(row => row.host === 'codex' && path.isAbsolute(row.packRoot ?? '') &&
+      resolvedLocation(row.packRoot).startsWith(resolvedLocation(cache) + path.sep) &&
+      chats.some(file => file.endsWith(`-${row.sessionId}.jsonl`)))?.sessionId ?? null;
+}
+
+// The exact name as a config.toml header or key, not a longer name, a value or a comment.
+const oldPluginInToml = new RegExp(`^(?:[^#\\n]*[[.{,])?\\s*["']?(?:mono@)?${marketplace}["']?\\s*[\\].=]`, 'm');
+
+// Runs only after mono-entry and current.json serve the release. Returns the reason the plugin stays, or null;
+// never fails the update, and the next one tries again.
+export function removeOldCodexPlugin(place, options) {
+  try {
+    const cache = path.join(place, 'plugins/cache', marketplace, 'mono'), config = path.join(place, 'config.toml');
+    const toml = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
+    if (![cache, path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) && !oldPluginInToml.test(toml)) return null;
+    // `codex plugin remove` (0.179.0) turns an inline table into a header that Codex itself cannot read.
+    if (/^\s*(["']?)plugins\1\s*=\s*\{/m.test(toml))
+      return `старый плагин Mono в Codex оставлен: список плагинов в config.toml записан как plugins = {…}, и Codex портит его при удалении; перепишите его разделами [plugins."имя"] без ${plugin}, остальное удалит следующее обновление`;
+    const task = taskUsingCodexCache(place, cache, options);
+    if (task) return `старый плагин Mono в Codex оставлен до следующего обновления: его использует задача ${task}`;
+    const env = { ...options.env, CODEX_HOME: place };
+    run('codex', ['plugin', 'remove', plugin], { env });
+    try { run('codex', ['plugin', 'marketplace', 'remove', marketplace], { env }); }
+    catch (error) { if (!/is not configured or installed/.test(error.stderr ?? '')) throw error; }
+    return null;
+  } catch (error) {
+    return `старый плагин Mono в Codex не удалён, повтор при следующем обновлении: ${String(error.stderr || error.message).trim().split('\n')[0]}`;
+  }
+}
+
 function installCodexViaReleaseStore(codexPlaces, { options, expected, releaseStore }) {
   const updated = [];
   for (const cp of codexPlaces) {
@@ -823,6 +863,7 @@ function installCodexViaReleaseStore(codexPlaces, { options, expected, releaseSt
     if (!ptr || ptr.commit?.toLowerCase() !== expected.sha.toLowerCase()) {
       throw new Error(`указатель ${releaseStore.pointerPath} не указывает на ${expected.tag}`);
     }
+    const oldPluginKept = removeOldCodexPlugin(cp.place, options);
     updated.push({
       kind: 'codex',
       place: cp.place,
@@ -834,6 +875,7 @@ function installCodexViaReleaseStore(codexPlaces, { options, expected, releaseSt
       entryDir: entry.entryDir,
       entryOutcome: entry.outcome,
       pointerPath: releaseStore.pointerPath,
+      ...(oldPluginKept ? { oldPluginKept } : {}),
     });
   }
   return updated;
@@ -1248,18 +1290,9 @@ async function installMultiPlace(input, overrides = {}) {
     const verifiedInstallerParent = actualParentStart && (!parentStartEnv || actualParentStart === parentStartEnv)
       ? { pid: parentPidEnv, procStart: actualParentStart }
       : null;
-    // When the side-by-side release store is active (existing current.json, --side-by-side, or codexOutsideWorkbench),
-    // install Codex solely via current.json + mono-entry with ZERO codex CLI calls (never touch legacy plugin cache).
-    const codexStorePath = Boolean(
-      options.disableReleaseStore !== true &&
-      options.codexOutsideWorkbench !== false &&
-      (
-        options.codexOutsideWorkbench === true ||
-        options.sideBySide === true ||
-        options.env?.MONO_WB_CODEX_OUTSIDE === '1' ||
-        hasActiveSideBySidePointer(options.home, options.releasesRoot)
-      ),
-    );
+    // Codex is served by current.json + mono-entry. Only an explicit --include-codex or a disabled
+    // release store still installs the old plugin.
+    const codexStorePath = options.disableReleaseStore !== true && options.codexOutsideWorkbench !== false;
     let codexOutsideWorkbench = Boolean(
       wb && (
         codexStorePath ||
@@ -1480,7 +1513,8 @@ async function installMultiPlace(input, overrides = {}) {
         try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
         return {
           places: nextPlaces,
-          codexMeta: { codexDeferred: false, codexStatus: 'updated', codexActualVersion: expected.version },
+          codexMeta: { codexDeferred: false, codexStatus: 'updated', codexActualVersion: expected.version,
+            ...(added[0].oldPluginKept ? { codexDeferredReason: added[0].oldPluginKept } : {}) },
         };
       } catch (error) {
         const { activeVersion } = inspectCodexLocalState(codexDir);
@@ -2901,6 +2935,8 @@ async function installMultiPlace(input, overrides = {}) {
               result.codexDeferred = false;
               result.codexStatus = 'updated';
               result.codexActualVersion = expected.version;
+              const kept = updatedCodexResults.find(row => row.oldPluginKept)?.oldPluginKept;
+              if (kept) result.codexDeferredReason = kept;
               progress.places = result.places;
               if (progress.workbench) {
                 progress.workbench.codexDeferred = false;
@@ -2914,6 +2950,7 @@ async function installMultiPlace(input, overrides = {}) {
                 codexDeferred: false,
                 codexStatus: 'updated',
                 codexActualVersion: expected.version,
+                ...(kept ? { codexDeferredReason: kept } : {}),
                 places: result.places,
               };
             } catch (err) {
@@ -2949,7 +2986,7 @@ async function installMultiPlace(input, overrides = {}) {
               }
             };
             const deferredLoginChecker = options.checkLogin === false ? null : (options.checkLogin ?? host.checkLogin);
-            if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
+            if (!codexStorePath && !hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
               let allCodexUpdated = true;
               const updatedCodexResults = [];
               const cwdCodex = mkdtempNoIndex(os.tmpdir(), 'mono-codex-fresh-');

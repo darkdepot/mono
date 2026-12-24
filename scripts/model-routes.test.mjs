@@ -194,8 +194,14 @@ test('MONO-822: a profile that names the worker family outranks the product tran
   assert.deepEqual(worker({ effort: 'low' }), ['codex-cli', gpt.model, 'low']);
   assert.deepEqual(worker({ model: 'gpt-fixture-own' }).slice(0, 2), ['codex-cli', 'gpt-fixture-own']);
   // A review role the round cannot run refuses the new task by name; it is not swapped for another model.
-  live({ a: { roles: { 'code-review': { engine: 'antigravity', model: 'gemini-fixture' } } } });
-  assert.throws(() => newAttempt(p.repo, base, own), /code-review: unsupported engine/);
+  live({ a: { roles: { 'code-review': { engine: 'claude', model: 'gemini-fixture' } } } });
+  assert.throws(() => newAttempt(p.repo, base, own), /code-review: model gemini-fixture does not run on engine claude/);
+  // MONO-1222: the review roles run on Antigravity, Claude inside it included, and the attempt keeps that record.
+  for (const model of ['gemini-fixture', 'claude-fixture-own']) {
+    live({ a: { roles: { 'code-review': { engine: 'antigravity', model } } } });
+    const { engine, model: pinned } = newAttempt(p.repo, base, own).roles['code-review'];
+    assert.deepEqual([engine, pinned], ['antigravity', model]);
+  }
   // An engine without a model is that family's standard model, not the product's legacy one.
   assert.deepEqual(worker({ engine: 'claude' }).slice(0, 2), ['claude-cli', defaults.models.roles['worker-default'].claude.model]);
   const onClaude = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });

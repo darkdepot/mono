@@ -1546,7 +1546,7 @@ absent or temporarily unavailable, and preserves running/finished review finding
 and `reviewGroupStore` on red CI (`spent: false`) so the worker fixes CI and
 review findings in one turn. Between rounds of the same base and contract,
 `code-review.mjs` reuses the reviewer session (`codex exec resume` /
-`claude --resume`) with a delta-only prompt and transparent fallback to fresh on
+`claude --resume` / `agy --conversation`) with a delta-only prompt and transparent fallback to fresh on
 resume failure, raises `GROUP_DIFF_BYTES` to `700_000` and `GROUP_CONCURRENCY`
 to `8`, drops the serial `code-review-checker` pass, and batches diff/GraphQL
 reads. `ship-pr.mjs check` records structured remark dispositions directly,
@@ -1907,8 +1907,7 @@ With a QA recipe and `qa.beforeMerge` enabled, supply the release Issue key.
 In tester mode `gate`, admission runs before replacing any place.
 The Mono session installs each tagged release by plugin update in every place:
 each Claude Code profile (`claude plugin marketplace update`, then
-`claude plugin update`) and Codex (re-add the marketplace on `v<VERSION>`, then
-`codex plugin add`). An optional separate Antigravity step (`--antigravity` or
+`claude plugin update`) and Codex (`current.json` plus the `mono-entry` skill). An optional separate Antigravity step (`--antigravity` or
 `--antigravity-only`, outside the Claude/Codex transaction and Workbench launch
 check) installs into `~/.gemini/config/plugins/mono` with `agy plugin install`
 from a staged `git archive v<VERSION>` (skipped cleanly on machines without
@@ -1941,10 +1940,9 @@ drains queued requests after any direct or detached install, validates
 before the install with their original argv (ignoring `--once`), cleans up only
 agents recorded by the installer for the current run (never touching
 `~/Library/LaunchAgents`), and installs Codex immediately through the
-side-by-side release store (`current.json` + stable `mono-entry`, zero `codex`
-CLI calls) on both background and direct updates once the store is active
-(keeping deferral only as a fallback for the legacy plugin-cache path when the
-store is unavailable). Also accessible via `pack-install.mjs --background`.
+side-by-side release store (`current.json` + stable `mono-entry`) on both
+background and direct updates, first installs included, then removes the old
+Codex plugin; a plugin still read by a started task stays until the next update. Also accessible via `pack-install.mjs --background`.
 With a user list in `~/.mono-agent-workflow/machines.json`, `scripts/pack-machines.mjs`
 sends the same update to those machines over ssh and `status` covers them.
 Verified by `scripts/pack-update.test.mjs`, `scripts/pack-machines.test.mjs` and
@@ -1965,8 +1963,8 @@ are decoupled from bundle `VERSION` (`scripts/validate-plugin.mjs`,
 `scripts/pack-release.mjs`, `scripts/release-notes.mjs`). `scripts/codex-entry.mjs`
 connects Codex CLI, Desktop/ChatGPT, and Linear workers to side-by-side releases
 via `~/.mono-agent-workflow/releases/current.json` and `MONO_BOUND_PACK_ROOT`
-without touching Codex plugin caches or restarting ChatGPT; explicit entrypoint
-updates (`--update-entrypoint`) defer while ChatGPT runs. Verified by
+without restarting ChatGPT; ordinary updates refresh an older entrypoint, a forced
+rewrite (`--update-entrypoint`) defers while ChatGPT runs. Verified by
 `scripts/codex-entry.test.mjs`.
 
 `scripts/host-entry.mjs` connects Claude profiles (`~/.claude`, `~/.claude-depot`,
@@ -2616,7 +2614,8 @@ Roles [code-review](references/model-policy.md#roles) and
 native subscription auth and a known model family for each role. The pack checks
 both before launch and again at the round, which uses the roles pinned for the
 attempt. The roles default to different families. Saving a same-family pair
-triggers a warning and the review report marks it «одна семья». Either role moves by
+triggers a warning and the review report marks it «одна семья». The family is
+the model's own: Claude run by Antigravity is still Claude, Gemini is a separate one. Either role moves by
 the product file alone, without pair records. Each launch has its own read-only permissions and a
 neutral working directory, with user/project configuration, hooks and connectors
 excluded. Codex gets a temporary auth-only CODEX_HOME and a native catalog with
@@ -2934,7 +2933,7 @@ A test file of a sharded check imports `test` from that helper instead of `node:
 `--handbook-only` run whole. In PR CI, a lightweight `scope` pre-job decides once (`--pr-scope`) whether the diff stays strictly inside `docs/` (`*.md`, `sources.lock.json`), `plans/*.md`, or `changelog.d/*.md` (paths no non-doc test reads; any `skills/`, `references/`, `templates/`, `agents/`, `examples/`, `AGENTS.md`, `HANDBOOK.md`, `README.md`, `UPGRADING.md`, `CHANGELOG.md`, code, schema or hook change selects `full`) and passes an explicit `--scope` to downstream jobs so runners never re-decide. If `scope` succeeds with `docs-only`, `validate` skips the 24-machine matrix and runs the doc/changelog checks plus `validate-workflow --fast` on a single runner; if `scope` fails, is cancelled, or returns an invalid output, `part` runs the full suite and `validate` (`if: always()`) fails rather than passing or being skipped. `scripts/gate.mjs` verifies the reported CI scope against the PR diff and refuses `docs-only` runs for non-doc diffs. `validate.yml` uses shallow checkouts (`fetch-depth: 1` on `push`, `2` on `pull_request` for merge-parent PR diffs) and unshallows only the single runner assigned to `code-review-real` (which checks out 20 historical commits from `evals/code-review/real-changes.json`), while `release.yml` keeps `fetch-depth: 0` for tag/history inspection; CodeQL runs weekly on schedule and via `workflow_dispatch`.
 A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
 It also runs the recorded code-review round and evaluation fixtures:
-`node --test scripts/code-review.test.mjs scripts/code-review-eval.test.mjs scripts/code-review-real.test.mjs scripts/code-review-login.test.mjs scripts/code-review-cause.test.mjs scripts/claude-login.test.mjs scripts/login-preflight.test.mjs`.
+`node --test scripts/code-review.test.mjs scripts/code-review-eval.test.mjs scripts/code-review-real.test.mjs scripts/code-review-login.test.mjs scripts/code-review-agy.test.mjs scripts/code-review-cause.test.mjs scripts/claude-login.test.mjs scripts/login-preflight.test.mjs`.
 These prove parsing, coverage, launch boundaries and result calculation; host
 isolation and live model quality remain host checks, as described in the
 [review dataset](evals/code-review/README.md).

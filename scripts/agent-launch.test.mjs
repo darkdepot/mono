@@ -465,6 +465,7 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.deepEqual(params(run({ engine: 'antigravity' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'high' });
   assert.deepEqual(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'low' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'low' });
   assert.equal(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low' })).effort, 'low', 'the name carries the effort');
+  assert.deepEqual(params(run({ engine: 'antigravity', model: claude })), { ...session, target: 'antigravity', model: claude, effort: 'high' }, 'the same Claude model in another program');
   assert.equal(params(run({ model: other }, { openTarget: 'claude-depot' })).target, 'claude-depot', 'the open session keeps its account');
   assert.equal([...params(run({ engine: 'codex' }, { title: 'я'.repeat(90) })).name].length, 64);
 

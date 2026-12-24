@@ -276,7 +276,10 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
 
   // Only a checkout that the sending machine made for this very call in `release-copies` belongs to the request.
   const ownCopy = Boolean(input.repo) && env[OWN_COPY_ENV] === input.repo && resolvedLocation(path.dirname(input.repo)) === releaseCopiesDir(home);
-  const normalized = normalizeUpdateRequest({ ...input, ownCopy }, { home });
+  // The background run has a clean environment, so the request keeps the Codex home chosen here.
+  const envCodexHome = env.CODEX_HOME ? resolvedLocation(path.resolve(env.CODEX_HOME)) : null;
+  const codexHome = input.codexHome ?? (envCodexHome === resolvedLocation(path.join(home, '.codex')) ? null : envCodexHome);
+  const normalized = normalizeUpdateRequest({ ...input, codexHome, ownCopy }, { home });
   const root = normalized.root;
   const copyOf = id => readRegularJson(updateRequestPath(root, id))?.repo;
   durableDirectory(path.join(updatesRootDir(root), 'requests'));
@@ -417,7 +420,7 @@ export function formatUpdateSummary(status) {
     if (status.codexDeferred === true) {
       const codexVer = status.codexActualVersion ?? status.hosts?.codex?.version;
       notes.push(`Codex отложен${codexVer ? `, остаётся на ${codexVer}` : ''}`);
-    }
+    } else if (status.codexDeferredReason) notes.push(status.codexDeferredReason);
     return `Mono обновлён до ${ver}${notes.length ? ` (${notes.join('; ')})` : ''}`;
   }
   if (status.state === 'rolled-back') return `Обновление Mono до ${ver} откатилось${status.reason ? `: ${status.reason}` : ''}`;

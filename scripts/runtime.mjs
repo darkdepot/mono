@@ -1448,8 +1448,10 @@ export const INFRA_CAUSES = Object.freeze(["capacity", "rate-limit", "network"])
 // 529 and 429 count only as an HTTP status or the provider's own error type or message, never as a bare number in prose;
 // a tool's own limit (search, files) is not the model's.
 const httpStatus = code => new RegExp(`(?:\\bstatus(?: code)?[:=]?\\s*|"status"\\s*:\\s*|\\bHTTP(?:/[\\d.]+)?\\s+)${code}\\b`, "i");
-const CAPACITY = [httpStatus(529), /\bmodel is (?:currently )?at capacity\b|\boverloaded_error\b|\b529 overloaded\b/i];
-const RATE_LIMIT = [httpStatus(429), /\brate_limit_error\b|\b429 too many requests\b|\brate limit reached for \S+ in organization\b|\byou've hit your usage limit\b|\bclaude ai usage limit reached\b/i];
+const CAPACITY = [httpStatus(529), /\bmodel is (?:currently )?at capacity\b|\boverloaded_error\b|\b529 overloaded\b/i,
+  /\bMODEL_CAPACITY_EXHAUSTED\b|\bservers are (?:overloaded|experiencing high traffic)\b|\bmodel API is currently overloaded\b/i];
+const RATE_LIMIT = [httpStatus(429), /\brate_limit_error\b|\b429 too many requests\b|\brate limit reached for \S+ in organization\b|\byou've hit your usage limit\b|\bclaude ai usage limit reached\b/i,
+  /\bRESOURCE_EXHAUSTED\b|\b(?:individual|third-party|model) quota reached\b/i];
 // MONO-548 (U5): the installed CLI did not run the pinned model (Claude Code does not know it, or the provider has no such
 // model). An environmental cause too, but not an outage: resuming repeats it. The attempt after it does not count; the
 // owner updates the CLI or pins an earlier model. `[claude-code:unrecognized_model]` is Claude Code's own stderr line.
@@ -1757,7 +1759,9 @@ function modelState(config, skillsRoot, host = 'codex') {
       route.effortByRisk = { ...efforts };
     } else {
       need(override.effortByRisk === undefined, `${role}: effortByRisk is reviewer-only`);
-      route.effort = override.effort ?? pack?.effort ?? defaults[role].effort;
+      // Antigravity sells Claude without xhigh, so a Claude model there never inherits the role's Gemini effort.
+      const inherited = engine === 'antigravity' && /^claude-/u.test(model) ? 'high' : pack?.effort ?? defaults[role].effort;
+      route.effort = override.effort ?? inherited;
       need(EFFORTS[engine].includes(route.effort), `${role}: unsupported effort`);
     }
     const native = NATIVE_PROVIDERS[engine];
@@ -1787,16 +1791,23 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
 }
 // Pairing records do not change the native-subscription requirement.
 export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude', antigravity: 'antigravity' })[engine] ?? null;
-// The engine that runs a review model; null for a name of neither family.
+// The engine a review model belongs to; null for a name of no known family.
 function reviewEngine(model, claudeModels = {}) {
   if (/^gpt-/.test(model)) return 'codex';
+  if (/^gemini-/.test(model)) return 'antigravity';
   return /^claude-/.test(model) || Object.hasOwn(claudeModels, model) ? 'claude' : null;
 }
+// A model's own family whatever engine runs it: Claude inside Antigravity is still Claude.
+const modelEngine = (route, packRoot) => reviewEngine(route.model, modelPolicy(packRoot).claudeModels) ?? route.engine;
+export const modelFamily = (route, packRoot = runtimePackRoot()) => route ? engineFamily(modelEngine(route, packRoot)) : null;
+export const modelProvider = (route, packRoot = runtimePackRoot()) => NATIVE_PROVIDERS[modelEngine(route, packRoot)];
 export function reviewFamilies(roles, packRoot) {
   const { claudeModels } = modelPolicy(packRoot);
   for (const role of REVIEW_ROUND_ROLES) {
-    const { engine, model, provider, credentialEnv } = roles[role], expected = reviewEngine(model, claudeModels);
-    need(expected, `${role}: model ${model} on engine ${engine} is of no known review family; name a gpt-… model, a claude-… model or a Claude alias`);
+    const { engine, model, provider, credentialEnv } = roles[role];
+    // Antigravity runs models of several families and names an unknown one itself.
+    const expected = engine === 'antigravity' ? engine : reviewEngine(model, claudeModels);
+    need(expected, `${role}: model ${model} on engine ${engine} is of no known review family; name a gpt-… model, a claude-… model, a Claude alias or a gemini-… model`);
     need(engine === expected, `${role}: model ${model} does not run on engine ${engine}; set engine to ${expected}, or name a model for ${engine}`);
     need(provider.id === NATIVE_PROVIDERS[engine] && provider.endpoint === null && credentialEnv === null,
       `${role}: model ${model} on engine ${engine} requires the native subscription; remove provider`);

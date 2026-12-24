@@ -100,7 +100,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
       assert.doesNotMatch(second.id, /^(?:delivery-runtime|code-review|skills|idea-gates)-\d+$/);
     }
   }
-  for (const [step, count, files] of [["agent-launch", 4, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 8],
+  for (const [step, count, files] of [["agent-launch", 4, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 9],
     ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 5], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1],
     ["validate-workflow", 3, 1], ["fast-review-auto-merge", 2, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);

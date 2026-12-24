@@ -39,9 +39,12 @@ claude plugin install mono@mono-marketplace
 **Codex**
 
 ```sh
-codex plugin marketplace add darkdepot/mono --ref v<VERSION>
-codex plugin add mono@mono-marketplace
+git clone --branch v<VERSION> https://github.com/darkdepot/mono.git mono
+node mono/scripts/pack-releases.mjs publish --repo "$PWD/mono" --tag v<VERSION>
+node mono/scripts/codex-entry.mjs install
 ```
+
+В Codex появится один скилл `mono-entry`: он открывает действующую версию Mono.
 
 Вместо `<VERSION>` подставьте номер из файла [`VERSION`](../VERSION).
 

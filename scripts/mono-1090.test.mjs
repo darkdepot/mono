@@ -9,10 +9,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, BOUND_PACK_ENV, processStart, readJson } from './runtime.mjs';
-import { installPack } from './pack-install.mjs';
-import { currentPointerPath, defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
-import { resolveCodexTaskPack } from './codex-entry.mjs';
-import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, installClaudeStableEntry, resolveHostTaskPack } from './host-entry.mjs';
+import { installPack, removeOldCodexPlugin } from './pack-install.mjs';
+import { currentPointerPath, defaultReleasesRoot, readCurrentRelease, resolveOrBindPackRoot } from './pack-releases.mjs';
+import { CODEX_ENTRY_VERSION, resolveCodexTaskPack } from './codex-entry.mjs';
+import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, entryFileDigests, installClaudeStableEntry, resolveHostTaskPack } from './host-entry.mjs';
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { createOperation, readOperation } from './workbench-operation.mjs';
@@ -700,7 +700,11 @@ test('MONO-1090 Round 2 #3: rollback restores current.json to previous version o
   assert.equal(readCurrentRelease(releasesRoot)?.version, '1.1.0', 'rollback MUST restore current.json to previous 1.1.0');
 });
 
-test('MONO-1090 Round 2 #4: direct update with existing current.json and running ChatGPT/codex app-server makes ZERO codex CLI calls and installs mono-entry only', async t => {
+// The only codex commands on the release-store path remove the old plugin (MONO-1221); these fakes ignore them.
+const removals = log => fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line).join(' '));
+const OLD_PLUGIN_REMOVAL = ['plugin remove mono@mono-marketplace', 'plugin marketplace remove mono-marketplace'];
+
+test('MONO-1090 Round 2 #4: direct update with existing current.json and running ChatGPT/codex app-server only removes the old plugin and installs mono-entry', async t => {
   const f = makeFixture(t, 'mono-1090-direct-store-codex-');
   const oldCacheDir = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
   fs.mkdirSync(path.dirname(oldCacheDir), { recursive: true });
@@ -727,7 +731,7 @@ process.exit(0);
     tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, sideBySide: true, readClock: () => makeClock(100),
   }, overrides);
   assert.equal(r1.code, 0, JSON.stringify(r1));
-  assert.equal(fs.existsSync(codexLog), false, 'initial --side-by-side install must make ZERO codex CLI calls');
+  assert.deepEqual(removals(codexLog), OLD_PLUGIN_REMOVAL);
   assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.1.0');
 
   // Remove mono-entry so we prove the direct update (WITHOUT codexOutsideWorkbench / sideBySide flags!) re-installs it!
@@ -743,11 +747,172 @@ process.exit(0);
   assert.equal(rDirect.codexDeferred, false);
   assert.equal(rDirect.codexStatus, 'updated');
   assert.equal(rDirect.codexActualVersion, '1.2.0');
-  assert.equal(fs.existsSync(codexLog), false, 'direct update with existing current.json MUST make ZERO codex CLI calls (no marketplace remove / plugin add)');
+  assert.deepEqual(removals(codexLog), [...OLD_PLUGIN_REMOVAL, ...OLD_PLUGIN_REMOVAL], 'never plugin add');
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true, 'direct update MUST install mono-entry');
   assert.equal(fs.readFileSync(path.join(f.codex, 'config.toml'), 'utf8'), origToml, 'legacy config.toml stays untouched');
   assert.equal(fs.readFileSync(path.join(oldCacheDir, 'VERSION'), 'utf8').trim(), '1.1.0', 'legacy 1.1.0 cache stays untouched');
   assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.2.0');
+});
+
+// An old plugin plus a fake `codex` that removes it like the real CLI and records what Mono served at that moment.
+function seedOldCodexPlugin(f) {
+  const cache = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0'), config = path.join(f.codex, 'config.toml');
+  const log = path.join(f.tmp, 'codex-calls.jsonl'), entry = path.join(f.codex, 'skills/mono-entry');
+  fs.mkdirSync(path.dirname(cache), { recursive: true });
+  cloneTree(f.v11.dir, cache);
+  fs.writeFileSync(config, 'model = "owner"\n[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n');
+  fs.writeFileSync(path.join(f.bin, 'codex'), `#!${process.execPath}
+const fs = require('fs'), read = file => JSON.parse(fs.readFileSync(file, 'utf8')), args = process.argv.slice(2).join(' ');
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, home: process.env.CODEX_HOME,
+  entry: read(${JSON.stringify(path.join(entry, 'entry.json'))}).entryVersion, current: read(${JSON.stringify(currentPointerPath(defaultReleasesRoot(f.home)))}).version }) + '\\n');
+if (fs.existsSync(${JSON.stringify(path.join(f.tmp, 'codex-broken'))})) { console.error('Error: codex is broken'); process.exit(1); }
+if (args === 'plugin remove mono@mono-marketplace') fs.rmSync(${JSON.stringify(path.dirname(cache))}, { recursive: true, force: true });
+if (args === 'plugin marketplace remove mono-marketplace') fs.writeFileSync(${JSON.stringify(config)}, 'model = "owner"\\n');
+`, { mode: 0o755 });
+  const install = (release, sec, extra = {}) => installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config, tag: release.tag, commit: release.sha,
+    home: f.home, env: f.env, readClock: () => makeClock(sec), ...extra,
+  }, { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false });
+  return { cache, config, entry, install, calls: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [] };
+}
+
+function oldPluginPlace(t) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1221-remove-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const place = path.join(home, '.codex'), config = path.join(place, 'config.toml'), log = path.join(home, 'calls');
+  const pack = path.join(place, 'plugins/cache/mono-marketplace/mono/1.1.0'), folder = path.join(place, '.tmp/marketplaces/mono-marketplace');
+  const seed = text => { fs.mkdirSync(pack, { recursive: true }); fs.writeFileSync(path.join(pack, 'VERSION'), '1.1.0\n'); fs.writeFileSync(config, text); };
+  fs.mkdirSync(path.join(home, 'bin'));
+  fs.writeFileSync(path.join(home, 'bin/codex'), `#!/bin/sh\necho "$*" >> "${log}"\n[ "$2" = marketplace ] && rm -rf "${folder}"\nexit 0\n`, { mode: 0o755 });
+  const remove = () => {
+    fs.rmSync(log, { force: true });
+    const reason = removeOldCodexPlugin(place, { home, root: path.join(home, 'products/mono'), env: { PATH: `${home}/bin:/usr/bin:/bin` } });
+    return { reason, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
+  };
+  return { home, place, config, pack, folder, seed, remove };
+}
+
+test('MONO-1221: a plugin list written as an inline table keeps the old plugin, because Codex breaks the file', t => {
+  const { config, seed, remove } = oldPluginPlace(t);
+  const inline = '# mine\nplugins = { "xyz@other" = {enabled=true}, "mono@mono-marketplace" = {enabled=true} }\n';
+  seed(inline);
+  const spared = remove();
+  assert.match(spared.reason, /оставлен.*plugins = \{/);
+  assert.deepEqual(spared.calls, []);
+  assert.equal(fs.readFileSync(config, 'utf8'), inline);
+  const escaped = '# mine\nplugins = { "mono\\u0040mono-marketplace" = {enabled=true} }\n';
+  seed(escaped);
+  assert.match(remove().reason ?? '', /оставлен.*plugins = \{/, 'an escaped name is protected too');
+  assert.equal(fs.readFileSync(config, 'utf8'), escaped);
+  seed('[features]\nplugins = true\n[plugins."mono@mono-marketplace"]\nenabled = true\n');
+  assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'the plugins feature flag is not a plugin list');
+});
+
+test('MONO-1221: an open chat bound through the release store keeps the old plugin', t => {
+  const { home, place, pack, seed, remove } = oldPluginPlace(t);
+  seed('[plugins."mono@mono-marketplace"]\nenabled = true\n');
+  const chat = path.join(place, 'sessions/2026/12/25/rollout-2026-12-25T10-00-00-chat-9.jsonl');
+  fs.mkdirSync(path.dirname(chat), { recursive: true });
+  fs.writeFileSync(chat, '');
+  resolveOrBindPackRoot({ releasesRoot: defaultReleasesRoot(home), host: 'codex', profile: place, product: 'mono', sessionId: 'chat-9', env: {}, legacyFallbackPackRoot: pack });
+  const bound = remove();
+  assert.match(bound.reason ?? '', /его использует задача chat-9$/);
+  assert.deepEqual(bound.calls, []);
+});
+
+test('MONO-1221: a marketplace folder left after a half-done removal is retried', t => {
+  const { place, config, folder, remove } = oldPluginPlace(t);
+  fs.mkdirSync(place, { recursive: true });
+  fs.writeFileSync(config, '');
+  fs.mkdirSync(folder, { recursive: true });
+  assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'the leftover marketplace folder is retried');
+  assert.equal(fs.existsSync(folder), false);
+  assert.deepEqual(remove().calls, []);
+  for (const other of ['[marketplaces.mono-marketplace-dev]', '[plugins."mono@mono-marketplace-dev"]', '[marketplaces.my-mono-marketplace]', '# [marketplaces.mono-marketplace]', 'model = "x" # mono-marketplace']) {
+    fs.writeFileSync(config, `${other}\n`);
+    assert.deepEqual(remove(), { reason: null, calls: [] }, other);
+  }
+  for (const own of ['[marketplaces.mono-marketplace]', '[marketplaces."mono-marketplace"]', '[plugins."mono@mono-marketplace"]', 'marketplaces.mono-marketplace.ref = "v1"', 'marketplaces = { mono-marketplace = { ref = "v1" } }']) {
+    fs.writeFileSync(config, `${own}\n`);
+    assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, own);
+  }
+});
+
+test('MONO-1221: the first install without current.json or flags gives Codex only mono-entry', async t => {
+  const f = makeFixture(t, 'mono-1221-clean-');
+  const log = path.join(f.tmp, 'codex-calls');
+  fs.writeFileSync(path.join(f.bin, 'codex'), `#!/bin/sh\necho "$@" >> "${log}"\n`, { mode: 0o755 });
+  const result = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha,
+    home: f.home, env: f.env, readClock: () => makeClock(100),
+  }, { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false });
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.codexStatus, 'updated');
+  assert.deepEqual(fs.readdirSync(f.codex), ['skills']);
+  assert.deepEqual(fs.readdirSync(path.join(f.codex, 'skills')), ['mono-entry']);
+  assert.equal(fs.existsSync(log), false, 'no codex command runs when there is no old plugin');
+});
+
+test('MONO-1221: an update refreshes the previous entry and current.json first, then removes the old Codex plugin; a repeat changes nothing', async t => {
+  const f = makeFixture(t, 'mono-1221-migrate-'), old = seedOldCodexPlugin(f);
+  const files = { 'SKILL.md': '# previous entry\n', 'resolve.mjs': '// previous resolver\n' };
+  fs.mkdirSync(old.entry, { recursive: true });
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(old.entry, name), text);
+  atomicJson(path.join(old.entry, 'entry.json'), {
+    schema: 1, name: 'mono-entry', source: 'darkdepot/mono', entryVersion: '1.1.0', files: entryFileDigests(files),
+    pointerPath: currentPointerPath(defaultReleasesRoot(f.home)), resolverScript: path.join(old.entry, 'resolve.mjs'),
+  });
+  const result = await old.install(f.v12, 100);
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.codexDeferredReason, undefined);
+  const served = { home: f.codex, entry: CODEX_ENTRY_VERSION, current: '1.2.0' };
+  assert.deepEqual(old.calls(), [
+    { args: 'plugin remove mono@mono-marketplace', ...served }, { args: 'plugin marketplace remove mono-marketplace', ...served },
+  ]);
+  assert.equal(fs.existsSync(old.cache), false);
+  assert.equal(fs.readFileSync(old.config, 'utf8'), 'model = "owner"\n');
+  const skill = fs.readFileSync(path.join(old.entry, 'SKILL.md'), 'utf8');
+  assert.match(skill, /description: .*tech-evaluation.*orchestrator/);
+  assert.deepEqual(fs.readdirSync(path.join(f.codex, 'skills')), ['mono-entry'], 'the previous entry is recognized as ours, no backup copy');
+
+  const before = fs.readFileSync(path.join(old.entry, 'entry.json'), 'utf8');
+  assert.equal((await old.install(f.v12, 200)).code, 0);
+  assert.equal(old.calls().length, 2);
+  assert.equal(fs.readFileSync(path.join(old.entry, 'entry.json'), 'utf8'), before);
+});
+
+test('MONO-1221: a started task or a broken codex keeps the old plugin until the next update, and the update still succeeds', async t => {
+  const f = makeFixture(t, 'mono-1221-live-'), old = seedOldCodexPlugin(f);
+  const resolve = sessionId => resolveCodexTaskPack({ home: f.home, codexHome: f.codex, sessionId, env: {} });
+  assert.equal(resolve('chat-1').packRoot, old.cache);
+  const chat = path.join(f.codex, 'sessions/2026/12/25/rollout-2026-12-25T10-00-00-chat-1.jsonl');
+  fs.mkdirSync(path.dirname(chat), { recursive: true });
+  fs.writeFileSync(chat, '');
+  const kept = async (release, sec, reason, extra) => {
+    const result = await old.install(release, sec, extra);
+    assert.equal(result.code, 0, JSON.stringify(result));
+    assert.equal(result.outcome, 'installed');
+    assert.equal(result.codexStatus, 'updated');
+    assert.match(result.codexDeferredReason, reason);
+    assert.equal(fs.existsSync(old.cache), true);
+  };
+  await kept(f.v11, 100, /оставлен до следующего обновления: его использует задача chat-1$/);
+  assert.deepEqual(old.calls(), []);
+  assert.equal(resolve('chat-1').packRoot, old.cache, 'the started task keeps its version');
+  assert.notEqual(resolve('chat-2').packRoot, old.cache, 'a new task takes the active release');
+
+  fs.rmSync(chat);
+  // Registered after the catalog check: a worker may write to the temporary folder that holds this fixture.
+  const onAfterDecision = () => atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, packRoot: old.cache } });
+  await kept(f.v12, 200, /его использует задача MONO-7$/, { onAfterDecision });
+  assert.deepEqual(old.calls(), []);
+
+  atomicJson(path.join(f.root, 'workers.json'), {});
+  fs.writeFileSync(path.join(f.tmp, 'codex-broken'), '');
+  await kept(f.v12, 300, /не удалён, повтор при следующем обновлении: Error: codex is broken$/);
+  fs.rmSync(path.join(f.tmp, 'codex-broken'));
+  assert.equal((await old.install(f.v12, 400)).codexDeferredReason, undefined);
+  assert.equal(fs.existsSync(old.cache), false);
 });
 
 test('MONO-1090 Codex via release store: installs Codex immediately even while ChatGPT and Linear codex app-server run (no deferral, 0 codex CLI calls), keeping deferral only when store is unavailable', async t => {
@@ -789,7 +954,7 @@ process.exit(0);
   assert.equal(codexPlace1?.actual, '1.1.0');
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true);
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/resolve.mjs')), true);
-  assert.equal(fs.existsSync(codexLog), false, 'ZERO codex CLI commands may run on the release-store path');
+  assert.deepEqual(removals(codexLog), OLD_PLUGIN_REMOVAL);
 
   // Bind task A on v1.1.0 through mono-entry/codex-entry, then upgrade to v1.2.0 while ChatGPT + codex app-server keep running!
   const taskA = resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-a', env: {} });
@@ -803,7 +968,7 @@ process.exit(0);
   assert.equal(r2.codexDeferred, false);
   assert.equal(r2.codexStatus, 'updated');
   assert.equal(r2.codexActualVersion, '1.2.0');
-  assert.equal(fs.existsSync(codexLog), false, 'still ZERO codex CLI commands on upgrade');
+  assert.deepEqual(removals(codexLog), [...OLD_PLUGIN_REMOVAL, ...OLD_PLUGIN_REMOVAL]);
   assert.equal(fs.readFileSync(path.join(oldCacheDir, 'VERSION'), 'utf8').trim(), '1.1.0', 'legacy 1.1.0 cache stays intact');
 
   // Verify release-side checkReady / verifyWorkbenchRelease accepts side-by-side Codex with 0 codex CLI calls!
@@ -813,7 +978,7 @@ process.exit(0);
     { home: f.home, root: f.root, config: f.config, env: f.env, required: true },
     r2, f.v12.version, f.v12.sha,
   ));
-  assert.equal(fs.existsSync(codexLog), false, 'verifyWorkbenchRelease must not run codex CLI for side-by-side Codex');
+  assert.equal(removals(codexLog).length, 4, 'verifyWorkbenchRelease must not run codex CLI for side-by-side Codex');
 
   // Task A stays pinned on 1.1.0; new task B resolves immediately to 1.2.0!
   assert.equal(resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-a', env: {} }).version, '1.1.0');

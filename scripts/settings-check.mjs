@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, engineFamily, explicitWorkerRoute, isMain, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
+import { atomicJson, engineFamily, explicitWorkerRoute, isMain, modelFamily, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, modelRolesInChoice, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
@@ -332,7 +332,7 @@ function reviewWarnings(config, packRoot, hosts = HOSTS) {
       catch { return null; } // Malformed routes are reported by the existing model checks.
     };
     const reviewer = role('code-review'), checker = role('code-review-checker');
-    if (reviewer && checker && reviewer.engine === checker.engine) {
+    if (reviewer && checker && modelFamily(reviewer, packRoot) === modelFamily(checker, packRoot)) {
       warnings.add(`code-review (${reviewer.model}) и code-review-checker (${checker.model}): одна семья`);
     }
     const voice = role('second-voice');
