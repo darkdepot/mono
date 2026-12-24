@@ -12,9 +12,9 @@ const raw = name => JSON.parse(fs.readFileSync(new URL(name, samples), 'utf8'));
 // Independent expected read-back bodies: issue/project tags become their stable IDs.
 // The link title is significant; only the URL's angle brackets are serialization.
 const brief = 'Тестовая инициатива для пробы записи (18754a6a-f035-4808-b77c-ef632740ad9e). Будет отменена.\n\n## Цель\n\nПроверить запись в инициативу.';
-const decision = '## Карта проектов\n\n* К1. Проект один; ценность: проба; зависит от: нет\n  Есть проект: [ТЕСТ Mono: проект карты К1](https://linear.app/darkdepot/project/test-mono-proekt-karty-k1-f205c01efd11)\n* К2. Проект два; ценность: проба; зависит от: К1\n\n```text\nзабор в документе\n```';
+const decision = '## Карта проектов\n\n* К1. Проект один; ценность: проба; зависит от: нет\n  Есть проект: [ТЕСТ Mono: проект карты К1](https://linear.app/example/project/test-mono-proekt-karty-k1-f205c01efd11)\n* К2. Проект два; ценность: проба; зависит от: К1\n\n```text\nзабор в документе\n```';
 const linkBrief = 'Тестовая инициатива для образца ссылок. Будет отменена.\n\n## Цель\n\nПроект голым идентификатором: db8f0260-fcfc-4218-8a87-9595769b0190\n\nЗадача голым идентификатором: 18754a6a-f035-4808-b77c-ef632740ad9e';
-const linkDecision = '## Карта проектов\n\n* К1. Проект один; ценность: образец; зависит от: нет\n  Есть проект: db8f0260-fcfc-4218-8a87-9595769b0190\n* К2. Проект два; ценность: образец; зависит от: К1\n\nЗадача: 18754a6a-f035-4808-b77c-ef632740ad9e\n\nСсылка с названием: [ТЕСТ Mono: проект карты К1](https://linear.app/darkdepot/project/test-mono-proekt-karty-k1-f205c01efd11)';
+const linkDecision = '## Карта проектов\n\n* К1. Проект один; ценность: образец; зависит от: нет\n  Есть проект: db8f0260-fcfc-4218-8a87-9595769b0190\n* К2. Проект два; ценность: образец; зависит от: К1\n\nЗадача: 18754a6a-f035-4808-b77c-ef632740ad9e\n\nСсылка с названием: [ТЕСТ Mono: проект карты К1](https://linear.app/example/project/test-mono-proekt-karty-k1-f205c01efd11)';
 
 function fixture(run, links = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-initiative-gate-'));

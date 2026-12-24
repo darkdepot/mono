@@ -728,7 +728,7 @@ test("MONO-1178 retire preserves tempDir in entry.json and removes temp folder f
     for (const d of [repo, path.join(root, "reports"), path.join(root, "logs")]) fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(path.join(tempDir, "build.tmp"), "temp-data\n");
     git(repo, "init", "-q"); git(repo, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init");
-    git(repo, "worktree", "add", "-q", "-b", `sasha/${issue.toLowerCase()}`, worktree, "HEAD");
+    git(repo, "worktree", "add", "-q", "-b", `owner/${issue.toLowerCase()}`, worktree, "HEAD");
     const head = git(worktree, "rev-parse", "HEAD"), id = { packVersion: "fixture", surfaceRevision: SURFACE_REVISION };
     atomicJson(path.join(root, "workers.json"), { [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree, tempDir, ...fields, spawned_at: "2026-12-01T00:00:00Z", ...id } });
     atomicJson(path.join(root, "attempts.json"), { [issue]: 1 });
@@ -739,7 +739,7 @@ test("MONO-1178 retire preserves tempDir in entry.json and removes temp folder f
       atomicJson(path.join(root, "reports", `${issue}-phase-ship.json`), { ...base, phase: "ship", status: "green", certificate: `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`, capsule: cap("ship") });
       atomicJson(path.join(root, "landing/deploy", `${head}.json`), { issue, repo: "test/product", pr: 1, head, merge: "b".repeat(40), closedAt: "2026-12-01T00:02:00Z", outcome: { outcome: "без выкладки", targets: [] }, targets: [] });
     }
-    const args = [script, "--root", root, "--issue", issue, "--attempt", "1", "--mode", mode, ...(mode === "closeout" ? ["--closeout", `https://linear.app/darkdepot/issue/${issue}#comment-1`] : [])];
+    const args = [script, "--root", root, "--issue", issue, "--attempt", "1", "--mode", mode, ...(mode === "closeout" ? ["--closeout", `https://linear.app/example/issue/${issue}#comment-1`] : [])];
     const res = spawnSync(process.execPath, args, { cwd: scratch, encoding: "utf8", env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "1" } });
     assert.equal(res.status, 0, res.stdout + res.stderr);
     assert.equal(readJson(path.join(retireFiles(root, issue, 1).archive, "entry.json")).tempDir, tempDir, mode);

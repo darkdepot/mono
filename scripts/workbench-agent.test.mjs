@@ -315,7 +315,7 @@ test('Launchd plist/env hygiene, bootout leftovers, and redacted rolling operati
   fs.mkdirSync(root, { recursive: true });
 
   // Clean env strips test hooks and provider API keys.
-  const cleanEnv = buildAgentEnv({ home: dir, user: 'sasha', logname: 'sasha', tmpdir: dir, binDirs: ['/opt/bin'] });
+  const cleanEnv = buildAgentEnv({ home: dir, user: 'owner', logname: 'owner', tmpdir: dir, binDirs: ['/opt/bin'] });
   assert.deepEqual(Object.keys(cleanEnv).sort(), ['HOME', 'LOGNAME', 'PATH', 'TMPDIR', 'USER']);
   assert.equal(cleanEnv.MONO_LOGIN_PROBE_BIN, undefined);
   assert.equal(cleanEnv.MONO_FAKE_LOGIN, undefined);

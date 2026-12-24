@@ -492,7 +492,7 @@ test('MONO-690: project-config validates orchestration.releases permission and i
     const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
-    const url = 'https://linear.app/darkdepot/initiative/I-30#comment-fef16e23-af8f-4e53-9f29-9c9a7a8bee4f';
+    const url = 'https://linear.app/example/initiative/I-30#comment-fef16e23-af8f-4e53-9f29-9c9a7a8bee4f';
     for (const [releases, valid, pattern] of [
       [undefined, true],
       [{}, true],

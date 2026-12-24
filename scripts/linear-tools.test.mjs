@@ -43,7 +43,7 @@ const LIVE_RETRIEVE_PROJECT = {
     priority: 'No priority',
     initiatives: [],
     labels: [],
-    lead: { id: 'c7fe3bbe-0000-4000-8000-000000000001', name: 'Lead' },
+    lead: { id: '00000000-0000-4000-8000-000000000001', name: 'Lead' },
     leadTeam: { id: '801d9954-5226-41a1-af36-0f0969eef1dd', name: 'Mono Dev', key: 'MDEV' },
     trashed: false,
     progressRatio: 0,
@@ -102,7 +102,7 @@ test('entity unwrapping and normalizers handle live RetrieveEntities shapes and 
   // Selected shape with explicit teams, url, and content keeps every state distinct.
   const selectedProj = normalizeProjectEntity({
     ...entities[0],
-    url: 'https://linear.app/darkdepot/project/e2e-1',
+    url: 'https://linear.app/example/project/e2e-1',
     teams: [{ id: '801d9954-5226-41a1-af36-0f0969eef1dd', key: 'MDEV' }],
     content: '# Full markdown',
   });

@@ -218,8 +218,7 @@ Idea называет найденную связь с инициативой и
 ## Инициатива перед проектами
 
 [mono:initiative](skills/initiative/SKILL.md) ведёт владелец в своей сессии;
-оркестратор этап не запускает и не утверждает. Основа —
-[ресерч 20.11.2026](https://linear.app/darkdepot/document/reserch-iniciativy-dlya-etapa-monoinitiative-20112026-cf41dabb60eb):
+оркестратор этап не запускает и не утверждает. Основа — ресерч 20.11.2026:
 Linear Method, Shape Up, Rumelt, Seiden, OKR, Amazon PR/FAQ, нарезка срезами
 (Wake, Adzic, Patton, Kniberg) и опыт практиков.
 

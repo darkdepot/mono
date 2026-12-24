@@ -53,6 +53,7 @@ Applied by a small Python script on the raw text with targeted regexes (the orig
 - `"name"` inside person objects (`author`, `user`, `createdBy`, `lead`, `creator`, `onBehalfOf`, `assignee`, `actor`, matched as `"<key>":{"id":"…","name":"…"}`) replaced with `REDACTED`. Hits: 1 in `project.json` (`lead.name`), 9 in `comments.page-1.json` (`author.name`), 4 + 4 + 1 in `comments.limit4.page-1..3.json` (`author.name`).
 - `"displayName"` values replaced with `REDACTED`: 0 hits.
 - Email addresses replaced with `redacted@example.com`: 0 hits.
+- MONO-338: the owner user ID became `00000000-0000-4000-8000-000000000001`, the workspace in Linear URLs became `example`.
 - Team, status and initiative names were left as is. Comment bodies contained no person names.
 
 ## Anomalies
