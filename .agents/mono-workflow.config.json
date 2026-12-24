@@ -67,9 +67,6 @@
     },
     "install": "wave-drain"
   },
-  "issueOnlyLane": {
-    "ownerPrincipal": "c7fe3bbe-1fbc-4f33-8758-6743528076f3"
-  },
   "models": {
     "roles": {
       "worker-default": {

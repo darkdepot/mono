@@ -130,7 +130,7 @@ function makeWorktreeFixture(t, { issue = "MONO-1", attempt = 1, mode = "closeou
   writeFile(path.join(repo, ".gitignore"), "node_modules\n.next/\n.build/\ndist/\n.env\nlinked-dir\nplans/\nnext-env.d.ts\n*.tsbuildinfo\n.DS_Store\n");
   writeFile(path.join(repo, "tracked.txt"), "initial\n");
   git(repo, "add", "."); git(repo, "commit", "-q", "-m", "init");
-  const branch = `sasha/${issue.toLowerCase()}`, worktree = worktreePath ?? path.join(repo, ".worktrees", issue);
+  const branch = `owner/${issue.toLowerCase()}`, worktree = worktreePath ?? path.join(repo, ".worktrees", issue);
   fs.mkdirSync(path.dirname(worktree), { recursive: true });
   git(repo, "worktree", "add", "-q", "-b", branch, worktree, "HEAD");
   writeFile(path.join(worktree, "feature.txt"), "done\n");
@@ -214,7 +214,7 @@ test("MONO-1177 keeps worktree untouched on every safety guard and separates MON
   await expectKeep(f); assert.equal(fs.existsSync(f.repo), true);
   f = makeWorktreeFixture(t, { issue: "MONO-1" });
   const wt10 = path.join(f.repo, ".worktrees", "MONO-10");
-  git(f.repo, "worktree", "add", "-q", "-b", "sasha/mono-10", wt10, "HEAD");
+  git(f.repo, "worktree", "add", "-q", "-b", "owner/mono-10", wt10, "HEAD");
   await spawnWaiter(t, { cwd: wt10 }); await spawnWaiter(t, { cwd: f.scratch, args: ["--", wt10] });
   assert.equal((await cleanAttempt(f.root, "MONO-1", 1)).action, "remove");
   assert.equal(fs.existsSync(f.worktree), false); assert.equal(fs.existsSync(wt10), true);
@@ -246,7 +246,7 @@ test("MONO-1177 trims only known cache dirs, protects dist, nested worktrees, di
 
   const fNest = makeWorktreeFixture(t, { issue: "MONO-22" }), innerWt = path.join(fNest.worktree, "dist");
   writeFile(path.join(fNest.worktree, "node_modules/a/index.js"), "x\n");
-  git(fNest.repo, "worktree", "add", "-q", "-b", "sasha/inner-22", innerWt, "HEAD"); git(fNest.repo, "worktree", "lock", innerWt);
+  git(fNest.repo, "worktree", "add", "-q", "-b", "owner/inner-22", innerWt, "HEAD"); git(fNest.repo, "worktree", "lock", innerWt);
   assert.equal((await cleanAttempt(fNest.root, "MONO-22", 1, { busy })).action, "keep");
   assert.equal(fs.existsSync(innerWt), true); assert.equal(fs.existsSync(path.join(fNest.worktree, "node_modules/a/index.js")), true);
 
@@ -371,7 +371,7 @@ test("MONO-1186 a locked leftover or one with another worktree inside is kept be
     git(f.repo, "worktree", "move", f.worktree, trash);
     // dist/ is ignored, so git status alone does not show the inner copy.
     if (issue === "MONO-45") git(f.repo, "worktree", "lock", trash);
-    else git(f.repo, "worktree", "add", "-q", "-b", "sasha/inner-46", path.join(trash, "dist"), "HEAD");
+    else git(f.repo, "worktree", "add", "-q", "-b", "owner/inner-46", path.join(trash, "dist"), "HEAD");
     fs.rmSync(path.join(trash, "tracked.txt"));
     const res = await cleanAttempt(f.root, issue, 1, { busy: { cwds: [], commands: [] } });
     assert.equal(res.action, "keep"); assert.match(res.reason, reason);
@@ -469,7 +469,7 @@ test("MONO-1177 retire closeout starts background cleanup and never fails if cle
     const cert = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${f.head}\nPR: https://github.com/test/product/pull/1`;
     writeJson(path.join(f.root, "reports", `${issue}-phase-ship.json`), { ...base, phase: "ship", status: "green", certificate: cert, capsule: cap("ship") });
     if (mode === "closeout") writeJson(path.join(f.root, "landing/deploy", `${f.head}.json`), { issue, repo: "test/product", pr: 1, head: f.head, merge: "b".repeat(40), closedAt: "2026-12-01T00:02:00Z", outcome: { outcome: "без выкладки", targets: [] }, targets: [] });
-    const args = [RETIRE_SCRIPT, "--root", f.root, "--issue", issue, "--attempt", "1", "--mode", mode, ...(mode === "closeout" ? ["--closeout", `https://linear.app/darkdepot/issue/${issue}#comment-1`] : [])];
+    const args = [RETIRE_SCRIPT, "--root", f.root, "--issue", issue, "--attempt", "1", "--mode", mode, ...(mode === "closeout" ? ["--closeout", `https://linear.app/example/issue/${issue}#comment-1`] : [])];
     return { ...f, run: (env = {}) => spawnSync(process.execPath, args, { cwd: f.scratch, encoding: "utf8", env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "1", ...env } }) };
   };
   // The sweep prints its result last, so after that nothing writes into the folder this test deletes.
@@ -554,7 +554,7 @@ test("MONO-1178 cleanAttempt keeps tempDir on every safety guard", async t => {
   assert.equal(rNoProc.action, "keep"); assert.match(rNoProc.reason, /unavailable/u); assert.equal(fs.existsSync(fNoProc.dir), true);
 
   const fNest = mk("MONO-193"), innerWt = path.join(fNest.dir, "inner-wt");
-  git(fNest.repo, "worktree", "add", "-q", "-b", "sasha/inner-193", innerWt, "HEAD");
+  git(fNest.repo, "worktree", "add", "-q", "-b", "owner/inner-193", innerWt, "HEAD");
   assert.match((await cleanAttempt(fNest.root, "MONO-193", 1, { busy })).reason, /worktree/u);
   git(fNest.repo, "worktree", "remove", "--force", fNest.worktree);
   assert.match((await cleanAttempt(fNest.root, "MONO-193", 1, { busy })).reason, /worktree/u); assert.equal(fs.existsSync(innerWt), true);

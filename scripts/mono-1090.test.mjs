@@ -717,7 +717,7 @@ process.exit(0);
 
   const runningCodexProcs = () => [
     { pid: 88811, ppid: 1, group: 88811, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' },
-    { pid: 88812, ppid: 990, group: 88812, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/sasha/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
+    { pid: 88812, ppid: 990, group: 88812, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/owner/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
   ];
   const overrides = { processes: runningCodexProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
 
@@ -769,7 +769,7 @@ process.exit(0);
   // Both ChatGPT Desktop AND Linear worker's `codex app-server` are actively running!
   const runningCodexProcs = () => [
     { pid: 88801, ppid: 1, group: 88801, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' },
-    { pid: 88802, ppid: 990, group: 88802, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/sasha/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
+    { pid: 88802, ppid: 990, group: 88802, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/owner/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
   ];
   const overrides = { processes: runningCodexProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
 

@@ -407,7 +407,7 @@ test('shared review context refreshes the remote base, uses HEAD while dirty, an
     fs.mkdirSync(path.join(attempt, 'snapshot'), { recursive: true });
     fs.writeFileSync(path.join(attempt, 'snapshot/issue-MONO-999.md'), 'Approved task.');
     const pins = { file: path.join(attempt, 'pins.json'), digest: 'a'.repeat(64) };
-    const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-1';
+    const url = 'https://linear.app/example/issue/MONO-999/x#comment-1';
     recordTaskChange(attempt, url, `Изменение задачи: ${url}\nNarrow to input.mjs.`);
     assert.throws(() => recordTaskChange(attempt, url, 'no link in the text'), /quoted in the resume file/);
     const undelivered = recordTaskChange(attempt, url + '0', `Undelivered: ${url}0`);
@@ -851,7 +851,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(ciFixReceipt.head, ciFixHead);
         assert.equal(ciFixReceipt.review.spent, false, 'CI-only fix after final recheck spends no new review round');
         assert.equal(reviewCalls(bin).length, callsBeforeCiFix, 'CI-only fix after final recheck invokes zero reviewer LLM calls');
-        const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-2';
+        const url = 'https://linear.app/example/issue/MONO-999/x#comment-2';
         recordTaskChange(path.dirname(pinsFile), url, `Изменение задачи: ${url}\nNarrow: only input.mjs.`);
         const fifth = commit('export const five = 5;\n'), callsAtCap = reviewCalls(bin).length;
         const refusedFourth = call(at(fifth));
@@ -1060,7 +1060,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         };
         const screen = (tip, outcome) => {
           const r = spawnSync(process.execPath, ['scripts/orchestrator/qa.mjs', 'screen-check', '--pins', pinsFile, '--head', tip, '--outcome', outcome,
-            '--report', `https://linear.app/darkdepot/issue/MONO-999/x#comment-screen-${outcome}`], { env, encoding: 'utf8' });
+            '--report', `https://linear.app/example/issue/MONO-999/x#comment-screen-${outcome}`], { env, encoding: 'utf8' });
           assert.equal(r.status, 0, r.stdout + r.stderr);
         };
         const waiting = /fail: screen check on the host has no result for this head yet; no round spent/;
@@ -1112,12 +1112,12 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
           { id: 'L1', source: 'design', kind: 'look', artboard: '01', mode: 'light', expectation: 'Artboard 01 in light mode.' }] }));
         assert.equal(qaCli('screen-items', '--pins', pinsFile, '--head', second, '--items', path.join(scratch, 'screen-items.json')).status, 0);
         const findings = (name, items) => { write(path.join(scratch, name), JSON.stringify({ items })); return path.join(scratch, name); };
-        let checked = qaCli('screen-check', '--pins', pinsFile, '--head', second, '--report', 'https://linear.app/darkdepot/issue/MONO-999/x#comment-screen-1',
+        let checked = qaCli('screen-check', '--pins', pinsFile, '--head', second, '--report', 'https://linear.app/example/issue/MONO-999/x#comment-screen-1',
           '--findings', findings('f1.json', [{ id: 'A1', outcome: 'passed', evidence: [shot] }, { id: 'L1', outcome: 'transient', reason: 'The stand answered 500.' }]));
         assert.equal(JSON.parse(checked.stdout).outcome, 'continue', checked.stderr);
         await round(at(second, 4), 1, /fail: screen check on the host needs a continuation on this head \(1 items without a result\); no round spent/);
         assert.match(qaCli('screen-check', '--pins', pinsFile, '--head', second, '--outcome', 'passed', '--report', 'x').stderr, /record the check with --findings/);
-        checked = qaCli('screen-check', '--pins', pinsFile, '--head', second, '--report', 'https://linear.app/darkdepot/issue/MONO-999/x#comment-screen-passed',
+        checked = qaCli('screen-check', '--pins', pinsFile, '--head', second, '--report', 'https://linear.app/example/issue/MONO-999/x#comment-screen-passed',
           '--findings', findings('f2.json', [{ id: 'L1', outcome: 'remark', actual: 'The title font is smaller.', evidence: [shot] }]));
         assert.deepEqual([JSON.parse(checked.stdout).outcome, JSON.parse(checked.stdout).remarks], ['passed', ['SC-L1']], checked.stderr);
         assert.equal(reviewCalls(bin).length, 0, 'waiting for the continuation ran no reviewer');
@@ -1132,7 +1132,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const third = commit('export const third = 3;\n');
         await round(at(third), 0, /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification/);
         // A task change after the spent round gets its round without a screen check either.
-        const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-7';
+        const url = 'https://linear.app/example/issue/MONO-999/x#comment-7';
         recordTaskChange(path.dirname(pinsFile), url, `Изменение задачи: ${url}\nRound the result.`);
         setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
         await round(at(third, 2), 0, /pass: review clean \(round 2\) and verification verified on head/);
@@ -1167,7 +1167,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // A task change («Изменение задачи» plus resume) after the spent round: the reviewer gets exactly one round on the
         // new contract, on the same head, reading the fixes since the last reviewed head (none) and the open findings
         // (MONO-502); the next requests pass on the worker's verification again.
-        const changeTask = n => { const url = `https://linear.app/darkdepot/issue/MONO-999/x#comment-${n}`;
+        const changeTask = n => { const url = `https://linear.app/example/issue/MONO-999/x#comment-${n}`;
           recordTaskChange(path.dirname(pinsFile), url, `Изменение задачи: ${url}\nRound ${n}: round the result.`); };
         const reviewers = () => reviewCalls(bin).filter(role => role === 'reviewer').length;
         changeTask(1); setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
@@ -1177,7 +1177,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(reviewers() - before, 1, 'the task change gets one review round on the unchanged head');
         assert.deepEqual([receipt.review.spent, receipt.review.round, receipt.review.record.rounds.length, receipt.review.record.rounds.at(-1).scope, receipt.review.record.rounds.at(-1).reviewedFiles],
           [true, 2, 2, 'fixes-and-open-findings', ['input.mjs']], 'MONO-502: the round after a task change stays narrow (the stub reviewer lists input.mjs)');
-        assert.equal(receipt.review.contractDigest, digest(`# MONO-999\n\nFixture task contract.\n\n\n## Изменение задачи 1 (https://linear.app/darkdepot/issue/MONO-999/x#comment-1)\nИзменение задачи: https://linear.app/darkdepot/issue/MONO-999/x#comment-1\nRound 1: round the result.`));
+        assert.equal(receipt.review.contractDigest, digest(`# MONO-999\n\nFixture task contract.\n\n\n## Изменение задачи 1 (https://linear.app/example/issue/MONO-999/x#comment-1)\nИзменение задачи: https://linear.app/example/issue/MONO-999/x#comment-1\nRound 1: round the result.`));
         before = reviewers();
         await round(at(fixed, 3), 0, /pass: review clean \(round 2\)/);
         const afterChange = commit('export const afterChange = 1;\n');
@@ -1589,7 +1589,7 @@ test('review bot identities exclude CI apps and ordinary users', async () => {
   assert.equal(isReviewBot({ login: 'greptile-apps[bot]' }), true);
   const status = { __typename: 'StatusContext', context: 'Custom Review', head, state: 'PENDING', creator: { __typename: 'Bot', login: 'custom-review' } };
   assert.equal(isReviewBot({ login: 'custom-review[bot]' }, ['Custom Review'], [status]), true);
-  assert.equal(isReviewBot({ login: 'sasha' }, ['Custom Review'], [{ ...status, creator: { __typename: 'User', login: 'sasha' } }]), false);
+  assert.equal(isReviewBot({ login: 'owner' }, ['Custom Review'], [{ ...status, creator: { __typename: 'User', login: 'owner' } }]), false);
 });
 
 test('Greptile Apps security checks are bot checks even when their name is outside the configured list', async () => {
@@ -1928,7 +1928,7 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
   const head6 = commit("v6");
   const id6 = `preflight-collect:${head6}:1`;
   const marker6 = hostRunMarker(evidence, id6), log6 = marker6.replace(/\.running$/, ".log");
-  const taskChangeUrl = "https://linear.app/darkdepot/issue/MONO-999/x#comment-late-ci";
+  const taskChangeUrl = "https://linear.app/example/issue/MONO-999/x#comment-late-ci";
   const taskChangeText = `Изменение задачи: ${taskChangeUrl}\nKeep app.mjs strictly scoped.`;
   atomicJson(ghModeFile, { mode: "pass", head: head6, runId: 780, waitForMacSettle: {
     logFile: log6, markerFile: marker6, taskChangesFile: path.join(pinsDir, "task-changes.json"),
@@ -1978,8 +1978,8 @@ test("preflight refuses before writing a passing receipt when a task change arri
 const fs = require('node:fs'), { spawnSync } = require('node:child_process');
 if ((process.argv.includes('exec') || process.argv.includes('-p')) && !fs.existsSync(${JSON.stringify(taskChangesPath)})) {
   fs.writeFileSync(${JSON.stringify(taskChangesPath)}, JSON.stringify([{
-    number: 1, url: 'https://linear.app/darkdepot/issue/MONO-999/x#comment-mid',
-    text: 'Изменение задачи: https://linear.app/darkdepot/issue/MONO-999/x#comment-mid\\nNarrow scope.',
+    number: 1, url: 'https://linear.app/example/issue/MONO-999/x#comment-mid',
+    text: 'Изменение задачи: https://linear.app/example/issue/MONO-999/x#comment-mid\\nNarrow scope.',
     recordedAt: new Date().toISOString(),
   }], null, 2));
 }

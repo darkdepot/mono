@@ -495,12 +495,12 @@ if (qArg) {
   }
   console.log(JSON.stringify({ data: { repository: { pullRequest: {
     headRefOid: ${JSON.stringify(head)}, createdAt: '2026-12-22T00:00:00Z', updatedAt: '2026-12-22T00:05:00Z',
-    state: 'OPEN', isDraft: false, author: { login: 'sasha' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
+    state: 'OPEN', isDraft: false, author: { login: 'owner' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
     baseRefName: 'main', baseRefOid: ${JSON.stringify(base)}, baseRef: { branchProtectionRule: null },
   } } } }));
   process.exit(0);
 }
-if (args[1] === 'user') { console.log(JSON.stringify({ login: 'sasha' })); process.exit(0); }
+if (args[1] === 'user') { console.log(JSON.stringify({ login: 'owner' })); process.exit(0); }
 console.log('[]');
 `;
   fs.writeFileSync(path.join(scratch, 'gh'), fakeGh, { mode: 0o700 });
@@ -678,7 +678,7 @@ test('MONO-1101: autoMergePr merges approved green head, never arms GitHub --aut
     isDraft: false,
     mergeable,
     mergeStateStatus,
-    viewer: 'sasha',
+    viewer: 'owner',
     requiredChecks: ['validate'],
     checks: checks ?? [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
     reviews,
@@ -935,7 +935,7 @@ test('Astra #768 blocker 1: autoMergePr refuses stale approval for SHA A after S
     isDraft: false,
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
-    viewer: 'sasha',
+    viewer: 'owner',
     requiredChecks: ['validate'],
     checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
     reviews,
@@ -996,7 +996,7 @@ test('Astra #768 blocker 2: evaluateShip and autoMergePr pass real judgment and 
     isDraft: false,
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
-    viewer: 'sasha',
+    viewer: 'owner',
     requiredChecks: ['validate'],
     checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
     reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-23T00:00:00Z', user: { login: 'reviewer' } }],
@@ -1048,7 +1048,7 @@ test('Astra #768 blocker 2: evaluateShip and autoMergePr pass real judgment and 
     isResolved: true,
     comments: [
       { id: 'C1', body: 'Fix edge case', author: { login: 'reviewer' } },
-      { id: 'C2', body: 'Fixed', publishedAt: '2026-12-23T00:01:00Z', pullRequestReview: { state: 'COMMENTED' }, author: { login: 'sasha' } },
+      { id: 'C2', body: 'Fixed', publishedAt: '2026-12-23T00:01:00Z', pullRequestReview: { state: 'COMMENTED' }, author: { login: 'owner' } },
     ],
   };
   const validJudgmentFile = path.join(dir, 'valid-judgment.json');
@@ -1100,7 +1100,7 @@ test('Astra #768 blocker 3: ship-pr.mjs ready --auto-merge and autoMergePr refus
     isDraft: false,
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
-    viewer: 'sasha',
+    viewer: 'owner',
     requiredChecks: ['validate'],
     checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
     reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-23T00:00:00Z', user: { login: 'reviewer' } }],
@@ -1140,10 +1140,10 @@ if (args[0] === 'api' && args[1] === 'graphql') {
   } else if (q.includes('reviewThreads')) {
     console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } }));
   } else {
-    console.log(JSON.stringify({ data: { repository: { pullRequest: { headRefOid: head, createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T00:01:00Z', state: 'OPEN', isDraft: false, author: { login: 'sasha' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRefName: 'main', baseRefOid: head, baseRef: { branchProtectionRule: { requiredStatusCheckContexts: ['validate'] } } } } } }));
+    console.log(JSON.stringify({ data: { repository: { pullRequest: { headRefOid: head, createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T00:01:00Z', state: 'OPEN', isDraft: false, author: { login: 'owner' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRefName: 'main', baseRefOid: head, baseRef: { branchProtectionRule: { requiredStatusCheckContexts: ['validate'] } } } } } }));
   }
 } else if (args[0] === 'api' && args.includes('user')) {
-  console.log(JSON.stringify({ login: 'sasha' }));
+  console.log(JSON.stringify({ login: 'owner' }));
 } else if (args[0] === 'api' && args.some(a => a.includes('/rules/branches/'))) {
   console.log(JSON.stringify([]));
 } else if (args[0] === 'api' && args.some(a => a.endsWith('/reviews'))) {
@@ -1202,7 +1202,7 @@ test('Astra #768 blocker 4: pending CI never enables GitHub native --auto and a 
     isDraft: false,
     mergeable: 'MERGEABLE',
     mergeStateStatus,
-    viewer: 'sasha',
+    viewer: 'owner',
     requiredChecks: ['validate'],
     checks: [{ __typename: 'CheckRun', name: 'validate', head, status: ciStatus, conclusion: ciStatus === 'COMPLETED' ? 'SUCCESS' : null }],
     reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-23T00:00:00Z', user: { login: 'reviewer' } }],
@@ -1417,7 +1417,7 @@ test('MONO-1101 solo-owner flow: zero GitHub reviews + passing Mono receipt merg
     isDraft: false,
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
-    viewer: 'sasha',
+    viewer: 'owner',
     requiredChecks: ['validate'],
     checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
     reviews: [],
@@ -2032,7 +2032,7 @@ test('MONO-1132 round 2: auto-merge accepts mixed-case repo in QA binding and re
   };
   const greenSnap = () => ({
     head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
-    viewer: 'sasha', requiredChecks: ['validate'],
+    viewer: 'owner', requiredChecks: ['validate'],
     checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
     reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-23T00:00:00Z', user: { login: 'reviewer' } }],
     threads: [], botComments: [],
@@ -2155,7 +2155,7 @@ test('MONO-1165 B: tryAutoMergeAttempt waits with nextAt on PR file list unavail
 });
 
 const makePrSnap = (head, extra = {}) => ({
-  head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', viewer: 'sasha', requiredChecks: ['validate'],
+  head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', viewer: 'owner', requiredChecks: ['validate'],
   checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
   reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-24T00:00:00Z', user: { login: 'reviewer' } }], threads: [], botComments: [], ...extra,
 });
@@ -2303,7 +2303,7 @@ test('MONO-1165 r1 #1: bot-started thread with published human reply blocks auto
   const head = 'c'.repeat(40);
   const botRoot = { id: 'B1', body: 'P2: style nit', author: { login: 'greptile-apps[bot]' }, pullRequestReview: { state: 'COMMENTED' } };
   const humanReply = { id: 'H2', body: 'Не вливай, здесь гонка при рестарте', author: { login: 'owner' }, pullRequestReview: { state: 'COMMENTED' } };
-  const shipReply = { id: 'S2', body: '<!-- mono:ship --> deferred', author: { login: 'sasha' }, pullRequestReview: { state: 'COMMENTED' } };
+  const shipReply = { id: 'S2', body: '<!-- mono:ship --> deferred', author: { login: 'owner' }, pullRequestReview: { state: 'COMMENTED' } };
   const pendingHuman = { id: 'H3', body: 'draft note', author: { login: 'owner' }, pullRequestReview: { state: 'PENDING' } };
 
   const blockedCalls = [];

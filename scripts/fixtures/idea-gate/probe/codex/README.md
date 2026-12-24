@@ -22,6 +22,8 @@ Redaction uses targeted text-span replacement: user display-name string values (
 - Comments are objects at `comments[]`. Their `id`, `body`, and `createdAt` fields live directly on each comment.
 - Comment keys, in returned order: `id`, `body`, `attachments`, `createdAt`, `updatedAt`, `parentId`, `resolvedAt`, `quotedText`, `author`, `onBehalfOf`. Each author contains `id` and `name`; `onBehalfOf` is null in every returned comment.
 
+MONO-338 also replaced the owner user ID with `00000000-0000-4000-8000-000000000001` and the workspace in Linear URLs with `example`.
+
 `calls.json` records the exact tool names and arguments used. `MANIFEST.sha256` covers both response fixtures, the call log, and this README.
 
 ## Small-page run

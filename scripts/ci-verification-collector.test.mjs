@@ -1576,7 +1576,7 @@ test("MONO-1119 Astra #7: CI polling uses 3s for first 2 minutes after push and 
     const rTip = rcommit();
     const monoPins = {
       shipRepo: "darkdepot/mono",
-      branch: "sasha/mono-1121",
+      branch: "owner/mono-1121",
       verification: { command: "node", args: ["scripts/verify.mjs"] },
       release: false,
       base: rBase,

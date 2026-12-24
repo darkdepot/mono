@@ -5,7 +5,7 @@ These are raw responses from the authorized Mono test-initiative probe on
 17.11.2026 UTC, 18.11 locally (`probe-u1-links/`). Inputs were supplied read-only
 by the orchestrator for MONO-259, under S6/U1 of the approved package record.
 Only personal names, email addresses and user IDs are replaced by `<owner>`,
-`<email>` and `<user-id>`; all other bytes, entity IDs, text and timestamps stay
+`<email>` and `<user-id>`, and the workspace in Linear URLs by `example`; all other bytes, entity IDs, text and timestamps stay
 as received. `MANIFEST.sha256` binds the redacted files. This follows
 `scripts/fixtures/idea-gate/README.md`; no real initiative is written by tests.
 
