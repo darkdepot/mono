@@ -772,8 +772,8 @@ test('MONO-1221: a started task or a broken codex keeps the old plugin until the
   const chat = path.join(f.codex, 'sessions/2026/12/25/rollout-2026-12-25T10-00-00-chat-1.jsonl');
   fs.mkdirSync(path.dirname(chat), { recursive: true });
   fs.writeFileSync(chat, '');
-  const kept = async (release, sec, reason) => {
-    const result = await old.install(release, sec);
+  const kept = async (release, sec, reason, extra) => {
+    const result = await old.install(release, sec, extra);
     assert.equal(result.code, 0, JSON.stringify(result));
     assert.equal(result.outcome, 'installed');
     assert.equal(result.codexStatus, 'updated');
@@ -786,8 +786,9 @@ test('MONO-1221: a started task or a broken codex keeps the old plugin until the
   assert.notEqual(resolve('chat-2').packRoot, old.cache, 'a new task takes the active release');
 
   fs.rmSync(chat);
-  atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, worktree: path.join(f.tmp, 'worktree'), packRoot: old.cache } });
-  await kept(f.v12, 200, /его использует задача MONO-7$/);
+  // Registered after the catalog check: a worker may write to the temporary folder that holds this fixture.
+  const onAfterDecision = () => atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, packRoot: old.cache } });
+  await kept(f.v12, 200, /его использует задача MONO-7$/, { onAfterDecision });
   assert.deepEqual(old.calls(), []);
 
   atomicJson(path.join(f.root, 'workers.json'), {});
