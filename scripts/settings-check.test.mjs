@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape, settingsLockFile } from './settings.mjs';
@@ -1070,12 +1071,20 @@ process.stdout.write(JSON.stringify({ installed: filtered }) + '\\n');
   assert.equal(readCalls().length, 1);
 
   // 5. Timed-out Codex in settingsCheck does not retry, does not fail, and emits a warning.
-  fs.rmSync(log, { force: true });
-  const timedOut = await settingsCheck({ ...f.options, env: { ...env, CODEX_MODE: 'timeout' }, host: { ...host, codexTimeoutMs: 120 } });
+  // Count the calls where they are made: on a loaded machine the fake is stopped before it can log anything.
+  const calls = [], execFile = childProcess.execFileSync;
+  const spy = t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === 'codex') calls.push(args.join(' '));
+    return execFile(command, args, options);
+  });
+  syncBuiltinESMExports();
+  let timedOut;
+  try { timedOut = await settingsCheck({ ...f.options, env: { ...env, CODEX_MODE: 'timeout' }, host: { ...host, codexTimeoutMs: 120 } }); }
+  finally { spy.mock.restore(); syncBuiltinESMExports(); }
   assert.deepEqual(timedOut.errors, []);
   assert.equal(rewriteOffer(timedOut)?.waiting, true);
   assert.ok(timedOut.warnings.some(line => /список плагинов Codex .* не ответил вовремя/.test(line)), timedOut.warnings.join('\n'));
-  assert.deepEqual(readCalls(), ['plugin list --marketplace mono-marketplace --json']);
+  assert.deepEqual(calls, ['plugin list --marketplace mono-marketplace --json']);
 
   // 6. When mono@mono-dev is visible only via CLI (no config/cache trace), settingsCheck stays 1 call
   // while settingsApply queries mono-dev, responds WAIT, and leaves the config file untouched.
