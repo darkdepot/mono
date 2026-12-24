@@ -1341,7 +1341,7 @@ function manage(f, attempt, { head = H, certificate = cert(head), ship = true, o
   return entry;
 }
 const retire = (f, attempt, mode, more = []) => spawnSync(process.execPath, [retireScript, '--root', f.root, '--issue', f.request.issue, '--attempt', String(attempt), '--mode', mode,
-  ...(mode === 'closeout' ? ['--closeout', 'https://linear.app/darkdepot/issue/MONO-423#comment-x'] : []), ...more], { encoding: 'utf8', env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: '0' } });
+  ...(mode === 'closeout' ? ['--closeout', 'https://linear.app/example/issue/MONO-423#comment-x'] : []), ...more], { encoding: 'utf8', env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: '0' } });
 const merges = f => f.read().calls.filter(c => c[1] === 'pr' && c[2] === 'merge').length;
 
 test('AE3 managed Issue: no workerAttempt, a retired attempt and a foreign certificate never merge; a2 with its own Ship merges', async t => {
@@ -1435,7 +1435,7 @@ test('AE4 closeout: only the closed run of the confirmed Ship head, with --close
   r = retire(f, 1, 'closeout');
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const receipt = readJson(path.join(f.root, 'consumed/MONO-423-a1/retired.json'));
-  assert.equal(receipt.deployHead, H); assert.equal(receipt.links.closeout, 'https://linear.app/darkdepot/issue/MONO-423#comment-x');
+  assert.equal(receipt.deployHead, H); assert.equal(receipt.links.closeout, 'https://linear.app/example/issue/MONO-423#comment-x');
   assert.ok(receipt.deployRun.closedAt);
 });
 
@@ -1592,7 +1592,7 @@ test('MONO-603 checkMode + deploy.mjs CLI end-to-end (including space in root pa
 
   // 1. Direct merge with different head -> checkMode hints ready commands, deploy refuses with reason and writes no run.
   f.mutate(s => { s.merged = true; s.head = F; s.merge = M; });
-  const closeoutOpts = { root: spacedRoot, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+  const closeoutOpts = { root: spacedRoot, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/example/issue/MONO-423#comment-x', repair: null };
   let hintError;
   assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { hintError = error.message; return true; });
   assert.match(hintError, /the deploy run of the Ship head a{40} is absent/u);
@@ -1678,7 +1678,7 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
     atomicJson(path.join(f.root, 'workers.json'), { 'MONO-423': updatedEntry });
     f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
 
-    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/example/issue/MONO-423#comment-x', repair: null };
     assert.throws(() => checkMode(closeoutOpts, updatedEntry), /ship report repository mismatch/u);
     const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--already-merged'], {
       encoding: 'utf8',
@@ -1703,7 +1703,7 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
     assert.equal(readJson(runPath).pr, 2);
     assert.equal(readJson(runPath).closedAt, undefined);
 
-    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/example/issue/MONO-423#comment-x', repair: null };
     let mismatchMsg = '';
     assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { mismatchMsg = error.message; return true; });
     assert.match(mismatchMsg, /belongs to test\/product PR #2, not Ship certificate test\/product PR #1/u);
@@ -1736,7 +1736,7 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
     assert.equal(stoppedWb.state, 'stopped');
     assert.equal(f.savedRun().closedAt, undefined);
 
-    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/example/issue/MONO-423#comment-x', repair: null };
     let releaseMsg = '';
     assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { releaseMsg = error.message; return true; });
     assert.match(releaseMsg, /релизного PR/u);

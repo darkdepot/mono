@@ -3840,7 +3840,7 @@ test('Antigravity: login precheck, fresh-session mismatch, own-copy rollback (up
   f.fault({});
   const liveHost = {
     ...f.host,
-    processes: () => [{ pid: 4321, command: '/Users/sasha/.local/bin/agy -p work', procStartEpoch: 200, state: 'S' }],
+    processes: () => [{ pid: 4321, command: '/Users/owner/.local/bin/agy -p work', procStartEpoch: 200, state: 'S' }],
     cwdOf: () => '/product',
   };
   const waiting = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, liveHost);

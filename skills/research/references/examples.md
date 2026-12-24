@@ -91,7 +91,7 @@
 > Тебе решить: прежнее «без Tech Spec» требует поменять правило для сложных работ.
 > Не берём: обещание меньше вопросов, этого факты не доказали; проверим на первом проекте.
 > Дальше: Discovery решит, когда нужен Tech Spec и когда спрашивать тебя;
-> [исследование](https://linear.app/darkdepot/document/issledovanie-handoff).
+> [исследование](https://linear.app/example/document/issledovanie-handoff).
 
 ## Финал: не делать
 
@@ -99,7 +99,7 @@
 > Онлайн-запись уже напоминает за два часа, неявки после запуска остались около 9%.
 > Не берём: ещё одно такое сообщение, снижения неявок не нашли.
 > Дальше: Discovery решит, искать ли другую причину пустых часов;
-> [исследование](https://linear.app/darkdepot/document/issledovanie-napominaniya).
+> [исследование](https://linear.app/example/document/issledovanie-napominaniya).
 
 ## Финал: фактов не хватило
 
@@ -107,13 +107,13 @@
 > Не берём: обязательный порог по догадке, измерений нет ни у нас, ни у других.
 > Совет: провести один проект через новый Handoff и посчитать остановки исполнителя.
 > Дальше: Discovery решит, делать ли эту проверку первым шагом;
-> [исследование](https://linear.app/darkdepot/document/issledovanie-handoff).
+> [исследование](https://linear.app/example/document/issledovanie-handoff).
 
 ## Не требуется
 
 > Исследование не требуется: меняем текст одной кнопки, вернуть можно одной правкой.
 > Не берём: новый поиск, неизвестные решения не меняют.
-> Дальше: Discovery уточнит текст; [исследование](https://linear.app/darkdepot/document/issledovanie-knopka).
+> Дальше: Discovery уточнит текст; [исследование](https://linear.app/example/document/issledovanie-knopka).
 
 ## Дальше
 

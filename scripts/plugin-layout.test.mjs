@@ -292,7 +292,7 @@ test('MONO-1133: compatibility with pinned 0.81.0 packs and delivery records cre
       sourceCommit,
       surfaceRevision: currentProtocol,
       worktree,
-      branch: 'sasha/MONO-900-legacy',
+      branch: 'owner/MONO-900-legacy',
       delivery_skill: path.join(pack081, 'skills/deliver/SKILL.md'),
       log: path.join(stateRoot, 'logs/MONO-900-mono-deliver-a1.jsonl'),
       pid: null,
@@ -511,7 +511,7 @@ Keep roots
     workersWarm['MONO-991'].thread_id = 'existing-thread-1';
     workersWarm['MONO-991'].delivery_skill = oldSkillPath;
     write(path.join(root, 'workers.json'), workersWarm);
-    const taskChangeUrl = 'https://linear.app/darkdepot/issue/MONO-991#comment-11330001';
+    const taskChangeUrl = 'https://linear.app/example/issue/MONO-991#comment-11330001';
     const taskChangeText = `Изменение задачи: ${taskChangeUrl}\nKeep ${oldSkillPath} and ${bakPath} verbatim.`;
     write(resumeFile, taskChangeText);
     write(resumeReq, { root, issue: 'MONO-991', resumeFile, taskChange: taskChangeUrl });

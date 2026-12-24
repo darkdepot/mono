@@ -757,7 +757,7 @@ test('MONO-1125: single mono-deliver.json report evolves code -> ship, carries f
     // 1. Code exit writes the single attempt report.
     const codeReport = publishPhase({
       ...id, issue, stage: 'mono-deliver', attempt: 1, phase: 'code', sequence: 1, kind: 'phase', head: head1,
-      phase_result: 'implemented-needs-preflight', branch: 'sasha/mono-1125',
+      phase_result: 'implemented-needs-preflight', branch: 'owner/mono-1125',
       summary: 'Один отчёт на попытку.',
       criteria: [{ criterion: 'Работает один отчёт', done: true, outcome: 'confirmed', proof: 'test', result: 'pass', head: head1, worktree_fingerprint: fp }],
       not_built: [], not_verified: [], changed_files: ['scripts/delivery-state.mjs'],

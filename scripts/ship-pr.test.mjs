@@ -170,7 +170,7 @@ test('the read-only pass result sits next to the attempt state file, per head', 
   assert.equal(u6File('/s/ship.json', head), `/s/ship.json.u6-${head}.json`);
 });
 
-const author = (extra = '') => `Ship пишет описание для людей.\n\n## Что изменилось\n\n- описание на русском\n\n## Зачем\n\nТак его читают.\n\n## Как проверить\n\n1. Открой PR, увидишь разделы.${extra}\n\nЗадача: [MONO-324](https://linear.app/darkdepot/issue/MONO-324)`;
+const author = (extra = '') => `Ship пишет описание для людей.\n\n## Что изменилось\n\n- описание на русском\n\n## Зачем\n\nТак его читают.\n\n## Как проверить\n\n1. Открой PR, увидишь разделы.${extra}\n\nЗадача: [MONO-324](https://linear.app/example/issue/MONO-324)`;
 const passedCheck = (name, conclusion = 'SUCCESS', at = head) => ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, head: at });
 test('the «Проверки» line names only finished successful checks as passed', () => {
   const checks = [passedCheck('validate'), passedCheck('docs', 'SKIPPED'), passedCheck('codeql', 'NEUTRAL'), passedCheck('lint', 'FAILURE'),
@@ -613,7 +613,7 @@ test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGE
   const greenCheck = { __typename: 'CheckRun', name: 'validate/validate', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:01:00Z', checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } }, head };
   const queuedReadyCheck = { __typename: 'CheckRun', name: 'deploy-preview', status: 'QUEUED', conclusion: null, startedAt: '2026-12-23T10:02:00Z', completedAt: null, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } }, head };
   const baseSnap = (overrides = {}) => ({
-    head, headRefOid: head, headRefName: 'sasha/MONO-1125', title: 'MONO-1125 test', state: 'OPEN', isDraft: false,
+    head, headRefOid: head, headRefName: 'owner/MONO-1125', title: 'MONO-1125 test', state: 'OPEN', isDraft: false,
     mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRefName: 'main', baseRefOid: baseOid,
     updatedAt: '2026-12-23T10:01:00Z', viewer: 'owner', requiredChecks: ['validate/validate'],
     checks: [greenCheck], threads: [], reviews: [], botComments: [], rules: { available: true, reason: null },
