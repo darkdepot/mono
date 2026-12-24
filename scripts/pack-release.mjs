@@ -674,7 +674,7 @@ export async function verifyPackRelease({
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
   const home = typeof env?.HOME === "string" && path.isAbsolute(env.HOME) ? env.HOME : os.homedir();
-  if (!fs.lstatSync(productCatalogsFile(home), { throwIfNoEntry: false })) {
+  if (!fs.lstatSync(productCatalogsFile(home, env), { throwIfNoEntry: false })) {
     recordProductCatalog(path.dirname(realRoot), { home, env });
   }
   const evidenceRoot = path.join(realRoot, RELEASE_VERIFICATION_DIR);

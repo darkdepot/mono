@@ -1612,7 +1612,8 @@ uses `~/.mono-review-trees` so Claude can read it with its existing deny rules.
 Keep both directories and permanent evidence outside every worker grant, including
 implicit Codex `/private/tmp` grants on macOS and `agy-cli` grants (`~/.gemini`
 and `ANTIGRAVITY_CLI_HOME`). `pack-install.mjs` maintains
-`~/.mono-agent-workflow/product-catalogs.json` (and `pack-release.mjs verify` /
+`~/.mono-agent-workflow/product-catalogs.json`, or the same file in
+`MONO_WORKFLOW_STATE_ROOT` when it is set (and `pack-release.mjs verify` /
 `runHostVerification` bootstrap a missing catalog with the same validation on
 verification-only hosts); missing or damaged catalogs elsewhere fail
 closed, `--root`/`--delivery-root`/`--products-root` outside the registered list

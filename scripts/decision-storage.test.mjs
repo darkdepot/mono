@@ -187,6 +187,24 @@ test('S9 #2: missing, symlinked, hard-linked, or grant-overlapping product-catal
   );
 });
 
+test('MONO-1236: the product catalog lives in the state root, and without the variable in the home folder', t => {
+  const dir = makeScratch(t);
+  const home = path.join(dir, 'home'), state = path.join(dir, 'state'), catalog = path.join(state, 'orchestrator');
+  const product = path.join(catalog, 'prod-a');
+  fs.mkdirSync(product, { recursive: true });
+  fs.mkdirSync(home);
+  const env = { MONO_WORKFLOW_STATE_ROOT: state };
+  recordProductCatalog(catalog, { home, env });
+  assert.equal(fs.existsSync(path.join(state, 'product-catalogs.json')), true);
+  assert.equal(fs.existsSync(path.join(home, '.mono-agent-workflow')), false);
+  assert.doesNotThrow(() => workerGrants(product, { home, env }));
+  assert.throws(() => workerGrants(product, { home, env: {} }), /product catalog file missing/);
+  const stamp = localGrantStamp(product, { home, env });
+  recordProductCatalog(path.join(dir, 'other'), { home, env });
+  assert.notEqual(localGrantStamp(product, { home, env }), stamp, 'the launch notices a changed catalog');
+  assert.equal(productCatalogsFile(home, {}), path.join(home, '.mono-agent-workflow', 'product-catalogs.json'));
+});
+
 test('S9 #3: unregistered --root, --delivery-root, and --products-root are rejected immediately', t => {
   const dir = makeScratch(t);
   const home = path.join(dir, 'home');
@@ -430,7 +448,8 @@ process.exit(12);`;
   }
   const host = { processes: () => [], cwdOf: () => tmp, restartWatcher: async () => {} };
   const baseOptions = { root, repo, config, home, env, productsRoot: products, tag: 'v1.0.0' };
-  const catFile = productCatalogsFile(home);
+  const catFile = productCatalogsFile(home, env);
+  assert.equal(catFile, path.join(customState, 'product-catalogs.json'));
 
   // --check-admission does NOT create product-catalogs.json.
   const admitted = await installPack({ ...baseOptions, checkAdmission: true }, host);
@@ -441,7 +460,7 @@ process.exit(12);`;
   const installed = await installPack(baseOptions, host);
   assert.equal(installed.outcome, 'installed', installed.reason);
   assert.equal(fs.existsSync(catFile), true);
-  assert.deepEqual(readProductCatalogs([], { home }).catalogs, [
+  assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [
     path.join(customState, 'orchestrator'),
     path.join(home, '.mono-agent-workflow', 'orchestrator'),
     products,
@@ -451,7 +470,7 @@ process.exit(12);`;
   atomicJson(path.join(tmp, 'fault.json'), { skill: true });
   const rolledBack = await installPack({ ...baseOptions, tag: 'v1.1.0', skipFresh: false }, host);
   assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason);
-  assert.deepEqual(readProductCatalogs([], { home }).catalogs, [
+  assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [
     path.join(customState, 'orchestrator'),
     path.join(home, '.mono-agent-workflow', 'orchestrator'),
     products,

@@ -11,6 +11,7 @@ import {
   mkdtempNoIndex,
   readJson,
   resolvedLocation,
+  stateRoot,
   validateEvidenceGrants,
   withLockSync,
 } from './runtime.mjs';
@@ -55,10 +56,10 @@ function livePinsFile(root, key, entry) {
   return null;
 }
 
-export function localGrantStamp(root, { home = os.homedir(), extraFiles = [] } = {}) {
+export function localGrantStamp(root, { home = os.homedir(), env = process.env, extraFiles = [] } = {}) {
   const registry = path.join(root, 'workers.json');
   const parts = [
-    `cat:${statToken(productCatalogsFile(home))}`,
+    `cat:${statToken(productCatalogsFile(home, env))}`,
     `parent:${pathIdentityToken(path.dirname(root))}`,
     `root:${pathIdentityToken(root)}`,
     `reg:${statToken(registry)}`,
@@ -173,10 +174,10 @@ function stringGrants(value, label) {
   return value;
 }
 
-export function productCatalogsFile(home = os.homedir()) {
+export function productCatalogsFile(home = os.homedir(), env = process.env) {
   if (typeof home !== 'string' || !path.isAbsolute(home) || home.includes('\0'))
     throw new Error('absolute home directory required');
-  return path.join(path.resolve(home), '.mono-agent-workflow', PRODUCT_CATALOGS_FILENAME);
+  return path.join(stateRoot(env, home), PRODUCT_CATALOGS_FILENAME);
 }
 
 export function outsideUserTemp(file, label, { platform = process.platform, cache } = {}) {
@@ -234,9 +235,9 @@ export function protectedInput(file, label, grants, directory = false, options =
   return real;
 }
 
-export function readProductCatalogs(grants = [], { home = os.homedir(), platform = process.platform, cache, grantIndex } = {}) {
+export function readProductCatalogs(grants = [], { home = os.homedir(), env = process.env, platform = process.platform, cache, grantIndex } = {}) {
   const pathCache = cache ?? grantIndex?.cache ?? createPathCache(platform);
-  const file = productCatalogsFile(home);
+  const file = productCatalogsFile(home, env);
   if (!pathCache.lstat(file))
     throw new Error(`product catalog file missing: ${file}; run pack-install.mjs to create it`);
   const index = grantIndex ?? (grants.length > 0 ? createGrantIndex(grants, { platform, cache: pathCache }) : null);
@@ -364,7 +365,7 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
     throw new Error('absolute products root required');
   if (typeof home !== 'string' || !path.isAbsolute(home) || home.includes('\0'))
     throw new Error('absolute home directory required');
-  const file = productCatalogsFile(home);
+  const file = productCatalogsFile(home, env);
   protectedLocation(file, 'product catalogs', [], { platform });
   const homeCatalog = path.join(path.resolve(home), '.mono-agent-workflow', 'orchestrator');
   const candidates = [
@@ -382,7 +383,7 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
   return withLockSync(lock, () => {
     const cache = createPathCache(platform);
     const existing = cache.lstat(file)
-      ? readProductCatalogs([], { home, platform, cache }).catalogs
+      ? readProductCatalogs([], { home, env, platform, cache }).catalogs
       : [];
     const catalogs = [...existing];
     for (const dir of candidates) {
@@ -403,7 +404,7 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
     const next = { version: 1, catalogs };
     atomicJson(file, next);
     // Fresh cache on read-back because atomicJson replaced file's inode on disk.
-    const reread = readProductCatalogs(grants, { home, platform });
+    const reread = readProductCatalogs(grants, { home, env, platform });
     if (canonical(reread) !== canonical(next)) throw new Error('product catalogs read-back differs');
     return reread;
   });
@@ -418,8 +419,8 @@ export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], 
   const proposedImplicit = proposed.length ? implicitWorkerGrants(transport, grantOpts) : [];
   const proposedAll = [...proposed, ...proposedImplicit];
   validateVerificationGrants(proposedAll, { platform, cache });
-  const catalogFile = productCatalogsFile(home);
-  const { catalogs } = readProductCatalogs([], { home, platform, cache });
+  const catalogFile = productCatalogsFile(home, env);
+  const { catalogs } = readProductCatalogs([], { home, env, platform, cache });
   const inCatalogs = dir => catalogs.some(catalog => cache.samePhysicalPath(dir, catalog));
   const extraRoots = [];
 

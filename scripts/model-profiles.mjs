@@ -138,7 +138,8 @@ export function attemptPersonalRoles(role) {
   return used.length ? Object.fromEntries(used.map(name => [name, roles[name]])) : undefined;
 }
 
-function change(edit) {
+// `checkRoles` is off for the commands that only switch or remove: a wrong role must not keep its profile on.
+function change(edit, { checkRoles = true } = {}) {
   const file = profilesFile();
   return withLockSync(file + '.lock', () => {
     let data;
@@ -147,7 +148,7 @@ function change(edit) {
       // A damaged file is the owner's to repair: nothing in it is written over.
       if (data.active != null) rolesOf(data, data.active);
       for (const name of Object.keys(data.profiles)) for (const [role, entry] of Object.entries(rolesOf(data, name))) {
-        const problem = entryProblem(role, entry);
+        const problem = checkRoles && entryProblem(role, entry);
         if (problem) throw new Error(`Исправьте в файле роль ${role} профиля «${name}»: ${problem}`);
       }
       for (const key of ['active', 'previous']) if (!Object.hasOwn(data.profiles, data[key])) data[key] = null;
@@ -215,18 +216,18 @@ async function main([command, ...args]) {
   const { values: options } = parseArgs({ args, options: Object.fromEntries(
     ['profile', 'role', 'model', 'engine', 'effort', 'host', 'config'].map(name => [name, { type: 'string' }])) });
   const before = activeProfile();
-  if (command === 'set' || command === 'unset') change(data => editRoles(data, command, options));
+  if (command === 'set' || command === 'unset') change(data => editRoles(data, command, options), { checkRoles: command === 'set' });
   else if (command === 'on') change(data => {
     const name = options.profile?.normalize('NFC');
     if (!name) throw new Error('Укажите --profile');
     rolesOf(data, name);
     activate(data, name);
   });
-  else if (command === 'off') change(data => activate(data, null));
+  else if (command === 'off') change(data => activate(data, null), { checkRoles: false });
   else if (command === 'back') change(data => {
     if (data.active === null && data.previous === null) throw new Error('Возвращать нечего: профиль ещё не включали');
     activate(data, data.previous);
-  });
+  }, { checkRoles: false });
   else if (command !== 'show') throw new Error('Usage: model-profiles.mjs show | set --role ROLE[,ROLE] [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile NAME]\n' +
     '  | unset --role ROLE[,ROLE] [--profile NAME] | on --profile NAME | off | back   [--host claude-code|codex] [--config FILE]');
   const active = activeProfile();

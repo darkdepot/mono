@@ -1525,8 +1525,8 @@ export function workerDeathCause(logFile, bytes = 64 * 1024, { logOffset = 0, st
   return "other";
 }
 // The orchestrator state root of this host: MONO_WORKFLOW_STATE_ROOT, otherwise ~/.mono-agent-workflow.
-export function stateRoot(env = process.env) {
-  return path.resolve(env.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), '.mono-agent-workflow'));
+export function stateRoot(env = process.env, home = os.homedir()) {
+  return path.resolve(env.MONO_WORKFLOW_STATE_ROOT || path.join(home, '.mono-agent-workflow'));
 }
 // Verification gets its own workspace and temp. Drop live orchestration paths
 // and attempt identity at both the gate and the pack's verification runner.
