@@ -27,7 +27,7 @@ export function stripLinearPrefix(name) {
 }
 
 // Complete inventories of read-only and mutating Linear MCP tools.
-// Anything outside ALL_LINEAR_READ_TOOLS fails closed as non-read.
+// Anything outside NEW_LINEAR_READ_TOOLS fails closed as non-read.
 export const NEW_LINEAR_READ_TOOLS = Object.freeze([
   'AggregateInitiatives',
   'AggregateProjects',
@@ -220,13 +220,6 @@ export function isLinearWriteTool(name) {
 export function isNewLinearTool(name) {
   const bare = stripLinearPrefix(name);
   return READ_SET.has(bare) || WRITE_SET.has(bare);
-}
-
-// Initial / required read tool names for a given logical read operation.
-export function readToolsForInitial(initialOp) {
-  if (initialOp === 'read_team') return Object.freeze(['RetrieveEntities', 'ListTeams']);
-  if (['read_project', 'read_issue', 'read_document'].includes(initialOp)) return Object.freeze(['RetrieveEntities']);
-  return Object.freeze([initialOp]);
 }
 
 // --- Payload & entity normalizers ---
@@ -593,26 +586,6 @@ export function normalizeDocumentEntity(raw) {
   };
 }
 
-export function normalizeTeamEntity(raw) {
-  if (!isObj(raw)) return null;
-  const idField = classifyStringField(raw, 'id');
-  const keyField = classifyStringField(raw, 'key');
-  const urlField = classifyStringField(raw, 'url');
-  return {
-    raw,
-    type: entityTypeOf(raw) ?? 'Team',
-    idField,
-    keyField,
-    urlField,
-    id: idField.state === 'present' ? idField.value : null,
-    key: keyField.state === 'present' ? keyField.value : null,
-    name: raw.name,
-    url: urlField.state === 'present' ? urlField.value : (urlField.state === 'null' ? null : undefined),
-    retired: raw.retired === true,
-    issueStates: raw.issueStates,
-  };
-}
-
 export function normalizeInitiativeEntity(raw) {
   if (!isObj(raw)) return null;
   const isNew = isNewEntityShape(raw) || (isAnyUuid(raw.id) && !has(raw, 'uuid')) ||
@@ -638,22 +611,6 @@ export function normalizeInitiativeEntity(raw) {
     trashed: raw.trashed === true,
     comments: raw.comments,
   };
-}
-
-// Extract attachments from either an old Issue object or a new RetrieveEntities Issue.
-// Supports both plain arrays and windowed { page, items } lists.
-export function extractAttachmentsField(entity) {
-  if (!isObj(entity) || !has(entity, 'attachments')) return { present: false, complete: false, items: null };
-  const field = entity.attachments;
-  if (Array.isArray(field)) return { present: true, complete: true, items: field };
-  if (isObj(field) && Array.isArray(field.items) && isObj(field.page) && typeof field.page.hasMore === 'boolean') {
-    const offset = field.page.offset ?? 0;
-    const total = field.page.totalCount;
-    const complete = offset === 0 && field.page.hasMore === false &&
-      (total === undefined || field.items.length === total);
-    return { present: true, complete, items: field.items, page: field.page };
-  }
-  return { present: true, complete: false, items: null };
 }
 
 function flattenCommentItems(list, flattenReplies) {

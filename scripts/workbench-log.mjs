@@ -29,12 +29,6 @@ const resultText = value => {
   return '';
 };
 
-export function persistedOutput(event) {
-  if (!event || event.is_error) return false;
-  const trimmed = resultText(event.content).trim();
-  return trimmed.startsWith('<persisted-output>') && trimmed.endsWith('</persisted-output>');
-}
-
 // Native tool results can be plain text. Do not treat an explicit
 // delivery refusal in a structured receipt as a successful handback.
 export function successfulHandback(reply, requireDelivery = false) {
@@ -349,45 +343,6 @@ export function timeline(rows, session, cwd, agentId, role) {
   return state.finish().main;
 }
 
-export function exactCall(log, id, input) {
-  const index = log.events.findIndex(event => event.type === 'tool_use' && event.id === id);
-  if (index === -1) throw Object.assign(new Error('текущий вызов ещё не появился в журнале'), { pending: true });
-  const call = log.events[index];
-  if (input) {
-    const implicit = call.name === 'ToolSearch' && !Object.hasOwn(call.input ?? {}, 'max_results') &&
-      input.tool_input?.max_results === 5;
-    const expected = implicit ? { ...call.input, max_results: 5 } : call.input;
-    need(call.name === input.tool_name && isDeepStrictEqual(expected, input.tool_input) &&
-      !log.events.some(event => event.tool_use_id === id), 'аргументы или имя текущего вызова изменились');
-  }
-  return { call, prior: log.events.slice(0, index) };
-}
-
-// MONO-1082: tool catalogs and helper launches are owned by the host, not gated by Mono.
-export function available() {}
-export function requireTools() {}
-export function helper() {}
-export function qaHistory(events) { return events; }
-
-export function parentReads(events, read, instructions = []) {
-  const callsById = new Map(), turns = [];
-  let started = read === null || read === undefined, observations = [];
-  for (const event of events) {
-    if (event === instructions[turns.length]) {
-      turns.push(observations);
-      observations = [];
-    }
-    if (event.id === read) started = true;
-    if (event.type === 'tool_use' && event.name?.startsWith(linear)) callsById.set(event.id, event);
-    if (event.type !== 'tool_result') continue;
-    const call = callsById.get(event.tool_use_id);
-    if (!started || !call) continue;
-    const data = event.is_error ? null : unwrapMcpPayload(event.content);
-    observations.push([call.name.slice(linear.length), call.input, !data || failedResponse(data) ? null : data]);
-  }
-  return { turns, concurrent: observations };
-}
-
 // MONO-1082 / MONO-1076: never block continuation on history replay, schema order,
 // new tools, or prior failed calls. Only extract a created target if creation succeeded.
 export function replay(events = [], { target } = {}) {
@@ -428,6 +383,3 @@ export function replay(events = [], { target } = {}) {
   }
   return target;
 }
-
-// MONO-1082: mandatory readback ordering is removed.
-export function verifyReadback() {}

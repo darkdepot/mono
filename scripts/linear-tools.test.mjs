@@ -6,7 +6,6 @@ import {
   NEW_LINEAR_READ_TOOLS,
   NEW_LINEAR_WRITE_TOOLS,
   entityTypeOf,
-  extractAttachmentsField,
   extractCommentsPayload,
   extractEntities,
   extractRichTextWrite,
@@ -21,8 +20,6 @@ import {
   normalizeIssueEntity,
   normalizeLinearCall,
   normalizeProjectEntity,
-  normalizeTeamEntity,
-  readToolsForInitial,
   selectionTruncatesComments,
   selectionTruncatesField,
   splitMcpTool,
@@ -73,16 +70,12 @@ test('registry partitions read and write tools cleanly', () => {
   }
 });
 
-test('splitMcpTool, stripLinearPrefix, and readToolsForInitial parse Linear MCP names', () => {
+test('splitMcpTool and stripLinearPrefix parse Linear MCP names', () => {
   assert.deepEqual(splitMcpTool('mcp__linear__RetrieveEntities'), { server: 'linear', tool: 'RetrieveEntities' });
   assert.deepEqual(splitMcpTool('mcp__claude_ai_Linear__UpdateIssue'), { server: 'claude_ai_Linear', tool: 'UpdateIssue' });
   assert.equal(stripLinearPrefix('mcp__linear__PostComment'), 'PostComment');
   assert.equal(stripLinearPrefix('linear.UpdateIssue'), 'UpdateIssue');
   assert.equal(stripLinearPrefix('linear_PostComment'), 'PostComment');
-
-  assert.deepEqual(readToolsForInitial('read_project'), ['RetrieveEntities']);
-  assert.deepEqual(readToolsForInitial('read_issue'), ['RetrieveEntities']);
-  assert.deepEqual(readToolsForInitial('read_team'), ['RetrieveEntities', 'ListTeams']);
 });
 
 test('entity unwrapping and normalizers handle live RetrieveEntities shapes and keep nested relations intact', () => {
@@ -165,24 +158,17 @@ test('entity unwrapping and normalizers handle live RetrieveEntities shapes and 
   assert.equal(syntheticIss.key, 'AGY-11');
   assert.equal(syntheticIss.uuid, 'uuid-11');
 
-  // normalizeDocumentEntity, normalizeTeamEntity, normalizeInitiativeEntity.
+  // normalizeDocumentEntity, normalizeInitiativeEntity.
   const newDoc = normalizeDocumentEntity({ id: '00000000-0000-4000-b000-000000000050', entityName: 'Document', title: 'PRD', body: '# PRD', parent: { type: 'Project', id: '00000000-0000-4000-b000-000000000001' } });
   assert.equal(newDoc.projectId, '00000000-0000-4000-b000-000000000001');
   assert.equal(newDoc.body, '# PRD');
   assert.equal(newDoc.content, '# PRD');
-  const team = normalizeTeamEntity({ id: '801d9954-5226-41a1-af36-0f0969eef1dd', key: 'MDEV', name: 'Mono Dev', entityName: 'Team' });
-  assert.equal(team.key, 'MDEV');
   const init = normalizeInitiativeEntity({ id: '00000000-0000-4000-b000-000000000060', entityName: 'Initiative', name: 'Init', content: '# Init', status: { name: 'Active' } });
   assert.equal(init.body, '# Init');
   assert.equal(init.status, 'Active');
 });
 
-test('attachments, comments, rich-text writes, field selection, and call normalizer enforce strict proofs', () => {
-  assert.equal(extractAttachmentsField({ attachments: [{ id: 'a1' }] }).complete, true);
-  assert.equal(extractAttachmentsField({ attachments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'a1' }] } }).complete, true);
-  assert.equal(extractAttachmentsField({ attachments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: 'a1' }] } }).complete, false);
-  assert.equal(extractAttachmentsField({ attachments: { page: { offset: 1, hasMore: false, totalCount: 2 }, items: [{ id: 'a2' }] } }).complete, false);
-
+test('comments, rich-text writes, field selection, and call normalizer enforce strict proofs', () => {
   // Comments extraction: plain array, windowed, truncated replies.
   const plainArr = extractCommentsPayload([{ id: 'c1', body: 'hi' }]);
   assert.equal(plainArr.complete, true);

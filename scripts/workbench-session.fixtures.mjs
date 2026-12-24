@@ -3,10 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { once } from 'node:events';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -21,9 +19,7 @@ import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWork
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
-import { qaHistory, replay, timeline } from './workbench-log.mjs';
 import { NEW_LINEAR_READ_TOOLS, NEW_LINEAR_WRITE_TOOLS } from './linear-tools.mjs';
-import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
@@ -65,7 +61,6 @@ const releaseStamps = Object.fromEntries([pack, depot].map(folder => {
 const wb = path.join(pack, 'scripts/workbench.mjs');
 const team = '00000000-0000-4000-a000-000000000010';
 const project = '00000000-0000-4000-b000-000000000001';
-const binding = { teamId: team, teamKey: 'Q', workspace: 'test-space' };
 const issue = '00000000-0000-4000-b000-000000000002';
 const other = '00000000-0000-4000-b000-000000000003';
 const record = { id: 'P-Q-23', uuid: project, url: 'https://linear.app/test-space/project/demo', teams: [{ id: team }] };
@@ -334,83 +329,6 @@ test('any profile name: claude-work with agents linked to ~/.claude launches, a 
   cloneTree(pack, extra);
   refused(g.run([path.join(extra, 'scripts/workbench-install.mjs')]), /не подготовлен для Workbench/, 1);
 });
-
-function publicationSample(upload, key) {
-  const assetUrl = 'https://uploads.linear.app/sample/recording';
-  const title = upload.filename;
-  const issueId = typeof upload.issue === 'string' ? upload.issue : upload.issue?.id;
-  const headers = { 'content-type': upload.contentType, 'x-goog-content-length-range': upload.size + ',' + upload.size,
-    'cache-control': 'public, max-age=31536000', 'Content-Disposition': 'attachment; filename="' + title + '"' };
-  const prepared = { issueId, assetUrl, expiresInSeconds: 60, nextAction: 'PUT',
-    uploadRequest: { method: 'PUT', url: 'https://storage.googleapis.com/uploads.linear.app/sample/recording?test=put', headers },
-    finalize: { tool: 'CreateAttachmentFromUpload', input: { issue: { id: key }, assetUrl, title } } };
-  const created = { id: '00000000-0000-4000-b000-000000000006', title, url: assetUrl + '?test=1' };
-  const resource = { ...created, subtitle: null, url: assetUrl + '?test=2' };
-  return { prepared, created, resource };
-}
-
-test('observed QA response shapes allow a rotating query only for the exact Linear resource', () => {
-  const s = linearScope(binding, { projectId: project, issue: task.id, issueId: issue }, 'qa');
-  for (const id of [task.id, issue]) s.result('RetrieveEntities', reIssue(id, { attachments: true }), { entities: [{ ...taskEnt, attachments: [] }] });
-  const upload = { issue: { id: issue }, filename: 'recording', size: 100, contentType: 'video/mp4' };
-  const { prepared, created, resource } = publicationSample(upload, task.id);
-  const { assetUrl, finalize, uploadRequest } = prepared;
-  const prepare = data => s.result('PrepareFileUpload', upload, data);
-  const create = { issue: { id: issue }, title: upload.filename, assetUrl };
-  const attach = data => s.result('CreateAttachmentFromUpload', create, data);
-  const missing = { ...prepared };
-  delete missing.assetUrl;
-  assert.throws(() => prepare(missing));
-  for (const wrong of [{ issueId: other }, { uploadRequest: { ...uploadRequest, method: 'GET' } },
-    { uploadRequest: { ...uploadRequest, headers: { data: 1 } } },
-    ...[{ issue: { id: other } }, { title: 'other' }, { assetUrl: created.url }].map(input =>
-      ({ finalize: { ...finalize, input: { ...finalize.input, ...input } } }))]) {
-    assert.throws(() => prepare({ ...prepared, ...wrong }));
-  }
-  for (const url of ['https://example.invalid/put', 'http://storage.googleapis.com/uploads.linear.app/sample/recording',
-    'https://storage.googleapis.com/foreign/sample/recording', 'https://storage.googleapis.com/uploads.linear.app/other',
-    uploadRequest.url.split('?')[0] + '?', uploadRequest.url + '#other', uploadRequest.url.replace('storage', 'other@storage')]) {
-    assert.throws(() => prepare({ ...prepared, uploadRequest: { ...uploadRequest, url } }));
-  }
-  const substitute = ['https://uploads.linear.app.evil.invalid/sample/recording', 'https://user@uploads.linear.app/sample/recording',
-    'http://uploads.linear.app/sample/recording', assetUrl + '?test=1', assetUrl + '#other', assetUrl + '/../recording'];
-  for (const url of substitute) {
-    assert.throws(() => prepare({ ...prepared, assetUrl: url, finalize: { ...finalize, input: { ...finalize.input, assetUrl: url } } }));
-    if (!url.includes('?')) assert.throws(() => attach({ ...created, url }));
-  }
-  assert.throws(() => attach({ ...created, url: assetUrl + '2' }));
-  prepare(prepared);
-  assert.throws(() => s.check('CreateAttachmentFromUpload', { ...create, assetUrl: created.url }));
-  s.check('CreateAttachmentFromUpload', create);
-  attach(created);
-  assert.notEqual(resource.url, created.url);
-  s.result('RetrieveEntities', reIssue(issue, { attachments: true }), { entities: [{ ...taskEnt, attachments: [resource] }] });
-});
-
-// The test recording never leaves loopback. No live URL or credential.
-async function attachmentService(t, upload) {
-  const { prepared, created, resource } = publicationSample(upload, upload.issue);
-  const { headers } = prepared.uploadRequest;
-  let stored;
-  const service = createServer(async (req, res) => {
-    if (req.url === '/file' && req.method === 'GET' && stored) return res.end(stored);
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const bytes = Buffer.concat(chunks);
-    if (req.method !== 'PUT' || req.url !== '/put' || bytes.length !== upload.size ||
-        !Object.entries(headers).every(([key, value]) => req.rawHeaders[req.rawHeaders.indexOf(key) + 1] === value)) {
-      res.writeHead(403).end();
-      return;
-    }
-    stored = bytes;
-    res.writeHead(201).end();
-  });
-  service.listen(0, '127.0.0.1');
-  t.after(() => service.close());
-  await once(service, 'listening');
-  const base = 'http://127.0.0.1:' + service.address().port;
-  return { prepared, put: base + '/put', download: base + '/file', resource, link() { assert.ok(stored); return created; } };
-}
 
 test('stale worktree entries and legacy gitfile productRoots do not mark unrelated directories as registered', t => {
   const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { outside: true });
