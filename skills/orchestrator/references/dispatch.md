@@ -62,7 +62,7 @@
 
 ### Рабочие копии, остановка и снятие
 
-Для `codex-cli`, `claude-cli`, `agy-cli` и `fallback` рабочая копия (`git worktree add <repo>/.worktrees/<ISSUE-KEY> -b <branch>`) живёт через все фазы и удаляется после закрытия выкладки.
+Для `codex-cli`, `claude-cli`, `agy-cli` и `fallback` рабочая копия (`git worktree add <repo>/.worktrees/<ISSUE-KEY> -b <branch>`) живёт через все фазы; после `closeout` Mono удаляет её сам в фоне, агенты не удаляют копию вручную. Копия остаётся при несохранённых правках, другом HEAD, блокировке, живом процессе или неизвестных игнорируемых файлах (например, обычный файл `.env`, тогда чистятся только известные кэши и зависимости; игнорируемые симлинки удалению не мешают).
 - **Намеренная остановка**: только через `scripts/orchestrator/stop.mjs <ISSUE> --root <DIR> --reason <TEXT>` (ставит `stopRequested` в `workers.json`, перечитывает и останавливает группу процессов).
 - **Снятие из `workers.json`**: только через `scripts/orchestrator/retire.mjs --root <DIR> --issue <KEY> --attempt <N> --mode retry|closeout|cancel [--closeout <Linear link>] [--repair <KEY>] [--reason <TEXT>]` (никогда вручную; `closeout` после подтверждённой выкладки и закрытия задачи, `retry` до открытого или влитого `deploy`, `cancel` тогда же, если задача больше не нужна: он же поставит отмену в Linear в очередь с причиной из `--reason`; при exit 2 повтор доводит план). `attempts.json` и `logs/` не удаляй; новую попытку в счётчике учитывает только `--approach-changed <причина>` (предупреждение на третьей, `attempt-cap.mjs`).
 

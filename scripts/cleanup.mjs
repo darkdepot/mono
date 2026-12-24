@@ -1,9 +1,33 @@
+#!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { isMain, withLock } from "./runtime.mjs";
+import { retireFiles } from "./orchestrator/command-state.mjs";
+import { attemptLockFile } from "./orchestrator/launch.mjs";
 import { reviewSessionsDirectory } from "./review-rounds.mjs";
 
+const SELF_PATH = fileURLToPath(import.meta.url);
+const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
+const HEX40_RE = /^[0-9a-f]{40}$/u;
+const TRASH_SUFFIX = ".mono-trash.noindex";
+const TRIM_SUFFIX = ".mono-trim.noindex";
+const WORKTREE_REMOVE_TIMEOUT_MS = 30 * 60 * 1000;
+const GIT_FLAGS = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+const KNOWN_DIRS = new Set([
+  "node_modules", ".next", ".next-stand", ".pnpm-store", ".expo", ".turbo", ".build",
+  "DerivedData", "Pods", ".gradle", ".dart_tool", ".parcel-cache", "__pycache__", ".pytest_cache",
+]);
+
+const isKnownFile = base => base === "next-env.d.ts" || base === ".DS_Store" || base.endsWith(".tsbuildinfo");
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
 const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
+const safeRealpath = target => { try { return fs.realpathSync(target); } catch { return null; } };
+const isCanonicalDir = target => { const st = safeLstat(target); return Boolean(st && !st.isSymbolicLink() && st.isDirectory() && safeRealpath(target) === target); };
+const statBytes = st => (Number.isFinite(st.blocks) ? st.blocks * 512 : (st.size || 0));
+const keepVerdict = reason => ({ action: "keep", reason, trim: [] });
 
 export function removeReviewSessions(target) {
   const result = { removed: 0, failed: [] };
@@ -43,4 +67,498 @@ export function removeReviewSessions(target) {
     }
   }
   return result;
+}
+
+const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_"))), GIT_TERMINAL_PROMPT: "0" });
+const procEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
+const runGit = (cwd, args, timeout = 60_000) => spawnSync("git", [...GIT_FLAGS, "-C", cwd, ...args], {
+  encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"], timeout, maxBuffer: 64 * 1024 * 1024,
+});
+function listWorktrees(cwd) {
+  const res = runGit(cwd, ["worktree", "list", "--porcelain"]);
+  if (res.error || res.status !== 0) return null;
+  const entries = res.stdout.split(/\r?\n\r?\n/).map(b => b.split(/\r?\n/).filter(Boolean)).filter(ls => ls[0]?.startsWith("worktree ")).map(ls => ({
+    path: ls[0].slice(9),
+    locked: ls.some(l => l === "locked" || l.startsWith("locked ")),
+    prunable: ls.some(l => l === "prunable" || l.startsWith("prunable ")),
+  }));
+  return entries.length ? entries : null;
+}
+
+export function parseLsofCwds(stdout, selfPid = process.pid) {
+  const paths = new Set();
+  let pid = null, fd = null, seenSelf = false;
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (line[0] === "p") { const n = Number.parseInt(line.slice(1), 10); pid = Number.isSafeInteger(n) ? n : null; fd = null; }
+    else if (line[0] === "f") fd = line.slice(1);
+    else if (line[0] === "n" && pid !== null && line[1] === "/") {
+      if (pid === selfPid) { if (fd === "cwd") seenSelf = true; } else paths.add(line.slice(1));
+    }
+  }
+  return seenSelf ? [...paths] : null;
+}
+export function parsePsCommands(stdout, selfPid = process.pid) {
+  const commands = [];
+  let seenSelf = false;
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    if (Number.parseInt(m[1], 10) === selfPid) { seenSelf = true; continue; }
+    if (!m[2].startsWith("Z") && m[3].trim()) commands.push(m[3].trim());
+  }
+  return seenSelf ? commands : null;
+}
+function readProcessPaths() {
+  if (process.platform === "linux") {
+    try {
+      const paths = new Set();
+      let seenSelf = false;
+      for (const entry of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number.parseInt(entry, 10);
+        try { const cwd = fs.readlinkSync(`/proc/${entry}/cwd`); if (cwd.startsWith("/")) { if (pid === process.pid) seenSelf = true; else paths.add(cwd); } } catch {}
+        if (pid === process.pid) continue;
+        try {
+          for (const fd of fs.readdirSync(`/proc/${entry}/fd`)) {
+            try { const link = fs.readlinkSync(`/proc/${entry}/fd/${fd}`); if (link.startsWith("/")) paths.add(link); } catch {}
+          }
+        } catch {}
+      }
+      return seenSelf ? [...paths] : null;
+    } catch { return null; }
+  }
+  const opts = { cwd: "/", encoding: "utf8", env: procEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, maxBuffer: 128 * 1024 * 1024 };
+  let res = spawnSync("lsof", ["-w", "-Fpfn"], opts);
+  if (res.error?.code === "ENOENT" && process.platform === "darwin") res = spawnSync("/usr/sbin/lsof", ["-w", "-Fpfn"], opts);
+  return res.error || (res.status !== 0 && !(res.stdout ?? "").includes("\nn/")) ? null : parseLsofCwds(res.stdout, process.pid);
+}
+function readProcessCommands() {
+  const res = spawnSync("ps", ["-ww", "-axo", "pid=,stat=,command="], {
+    cwd: "/", encoding: "utf8", env: procEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
+  });
+  return res.error || res.status !== 0 || typeof res.stdout !== "string" ? null : parsePsCommands(res.stdout, process.pid);
+}
+export function readBusySnapshot() {
+  const cwds = readProcessPaths(), commands = cwds === null ? null : readProcessCommands();
+  return cwds === null || commands === null ? null : { cwds, commands };
+}
+
+const DATA_PREFIX = "/System/Volumes/Data";
+const stripData = p => (process.platform === "darwin" && p.startsWith(`${DATA_PREFIX}/`) ? p.slice(DATA_PREFIX.length) : p);
+const normPath = p => (process.platform === "darwin" ? stripData(p).toLowerCase() : p);
+const isSameOrInside = (parent, candidate) => { const p = normPath(parent), c = normPath(candidate); return c === p || c.startsWith(p.endsWith(path.sep) ? p : p + path.sep); };
+function targetVariants(realPath) {
+  const base = stripData(realPath), set = new Set([realPath, base]);
+  if (process.platform === "darwin") {
+    if (base.startsWith("/") && base !== "/") set.add(DATA_PREFIX + base);
+    for (const prefix of ["/private/tmp/", "/private/var/"]) {
+      const alias = base.startsWith(prefix) ? base.slice("/private".length) : null;
+      if (alias && safeRealpath(alias) === realPath) set.add(alias);
+    }
+  }
+  return [...set];
+}
+function checkBusy(realWorktree, busy) {
+  if (!busy || !Array.isArray(busy.cwds) || !Array.isArray(busy.commands)) return { ok: false, reason: "process list unavailable" };
+  const smallList = busy.cwds.length <= 64;
+  for (const raw of busy.cwds) {
+    if (typeof raw !== "string" || !raw.startsWith("/")) continue;
+    if (isSameOrInside(realWorktree, raw)) return { ok: false, reason: "process has cwd or open file inside worktree" };
+    if (smallList || raw.startsWith("/tmp/") || raw.startsWith("/var/")) {
+      const resolved = safeRealpath(raw);
+      if (resolved && isSameOrInside(realWorktree, resolved)) return { ok: false, reason: "process has cwd or open file inside worktree" };
+    }
+  }
+  const needles = targetVariants(realWorktree).map(v => (process.platform === "darwin" ? v.toLowerCase() : v));
+  for (const rawCmd of busy.commands) {
+    const cmd = Array.isArray(rawCmd) ? rawCmd.join(" ") : rawCmd;
+    if (typeof cmd !== "string" || !cmd) continue;
+    const hay = process.platform === "darwin" ? cmd.toLowerCase() : cmd;
+    for (const needle of needles) {
+      for (let pos = 0, idx; (idx = hay.indexOf(needle, pos)) !== -1; pos = idx + 1) {
+        const before = idx === 0 ? "" : hay[idx - 1], after = idx + needle.length >= hay.length ? "" : hay[idx + needle.length];
+        if ((!before || /[\s=:'"(,;`]/.test(before) || (before === "/" && hay.slice(0, idx).endsWith("://"))) &&
+            (!after || after === "/" || /[\s:'"),;`]/.test(after))) return { ok: false, reason: "process command line references worktree" };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+const hasNestedWorktree = (wt, entries) => entries.some(e => {
+  const p = safeRealpath(e.path) ?? path.resolve(e.path);
+  return normPath(p) !== normPath(wt) && isSameOrInside(wt, p);
+});
+function isBuildCheckoutsClean(buildDir) {
+  const dir = path.join(buildDir, "checkouts"), st = safeLstat(dir);
+  if (!st) return true;
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return false; }
+  for (const name of names) {
+    const child = path.join(dir, name), cst = safeLstat(child);
+    if (!cst) return false;
+    if (cst.isSymbolicLink() || !cst.isDirectory() || !safeLstat(path.join(child, ".git"))) continue;
+    const res = runGit(child, ["status", "--porcelain", "--untracked-files=all"]);
+    if (res.error || res.status !== 0 || res.stdout.length > 0) return false;
+  }
+  return true;
+}
+
+function checkTreeClean(worktree, mergedHead) {
+  const headRes = runGit(worktree, ["rev-parse", "--verify", "HEAD"]);
+  if (headRes.error || headRes.status !== 0) return { ok: false, reason: "git rev-parse HEAD failed" };
+  if (headRes.stdout.trim() !== mergedHead) return { ok: false, reason: "HEAD differs from mergedHead" };
+  const statusRes = runGit(worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]);
+  if (statusRes.error || statusRes.status !== 0) return { ok: false, reason: "git status failed" };
+  if (statusRes.stdout.length > 0) return { ok: false, reason: "worktree has uncommitted or untracked changes" };
+  const lsRes = runGit(worktree, ["ls-files", "-v", "-z"]);
+  if (lsRes.error || lsRes.status !== 0) return { ok: false, reason: "git ls-files -v failed" };
+  for (const entry of lsRes.stdout.split("\0")) {
+    if (!entry) continue;
+    const tag = entry[0];
+    if (tag === "S" || (tag >= "a" && tag <= "z")) return { ok: false, reason: "skip-worktree or assume-unchanged files present" };
+    if (tag !== "H") return { ok: false, reason: `unexpected tracked file state (${tag})` };
+  }
+  return { ok: true };
+}
+function classifyIgnored(worktree) {
+  const res = runGit(worktree, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+  if (res.error || res.status !== 0) return { ok: false, reason: "git ls-files --ignored failed" };
+  const knownDirs = [], unknown = [];
+  for (const raw of res.stdout.split("\0")) {
+    if (!raw) continue;
+    const isDir = raw.endsWith("/"), rel = raw.replace(/\/+$/u, ""), base = path.posix.basename(rel);
+    if (!rel) continue;
+    const full = path.join(worktree, rel), st = safeLstat(full);
+    if (!st) { unknown.push(rel); continue; }
+    if (st.isSymbolicLink()) { if (KNOWN_DIRS.has(base)) knownDirs.push(rel); continue; }
+    if (base === ".env") { unknown.push(rel); continue; }
+    if (KNOWN_DIRS.has(base) && (isDir || st.isDirectory())) {
+      if (base === ".build" && !isBuildCheckoutsClean(full)) unknown.push(rel); else knownDirs.push(rel);
+      continue;
+    }
+    if (!isDir && isKnownFile(base) && !st.isDirectory()) continue;
+    unknown.push(rel);
+  }
+  return { ok: true, knownDirs, unknown };
+}
+
+export function worktreeVerdict({ worktree, mergedHead, busy } = {}) {
+  try {
+    if (typeof worktree !== "string" || !path.isAbsolute(worktree) || !isCanonicalDir(worktree)) return keepVerdict("not a real canonical directory");
+    const entries = listWorktrees(worktree);
+    if (!entries) return keepVerdict("git worktree list failed");
+    if (safeRealpath(entries[0].path) === worktree) return keepVerdict("main worktree");
+    const linked = entries.slice(1).find(e => safeRealpath(e.path) === worktree);
+    if (!linked) return keepVerdict("not a linked worktree");
+    if (linked.locked) return keepVerdict("worktree is locked");
+    if (linked.prunable) return keepVerdict("worktree is prunable");
+    if (hasNestedWorktree(worktree, entries)) return keepVerdict("contains another registered worktree");
+    if (typeof mergedHead !== "string" || !HEX40_RE.test(mergedHead)) return keepVerdict("invalid mergedHead");
+    const clean = checkTreeClean(worktree, mergedHead);
+    if (!clean.ok) return keepVerdict(clean.reason);
+    const busyCheck = checkBusy(worktree, busy);
+    if (!busyCheck.ok) return keepVerdict(busyCheck.reason);
+    const ignored = classifyIgnored(worktree);
+    if (!ignored.ok) return keepVerdict(ignored.reason);
+    if (!ignored.unknown.length) return { action: "remove", reason: "clean merged worktree", trim: [] };
+    const sample = ignored.unknown.slice(0, 4).join(", ") + (ignored.unknown.length > 4 ? ` (+${ignored.unknown.length - 4} more)` : "");
+    return ignored.knownDirs.length ? { action: "trim", reason: `unknown ignored: ${sample}`, trim: ignored.knownDirs } : keepVerdict(`unknown ignored: ${sample}`);
+  } catch (error) { return keepVerdict(`error: ${oneLine(error)}`); }
+}
+
+function measureTree(rootPath) {
+  let files = 0, bytes = 0;
+  const seen = new Set(), stack = [rootPath];
+  while (stack.length) {
+    const cur = stack.pop(), st = safeLstat(cur);
+    if (!st) continue;
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      files += 1;
+      if (st.nlink > 1) { const k = `${st.dev}:${st.ino}`; if (seen.has(k)) continue; seen.add(k); }
+      bytes += statBytes(st);
+    } else { try { for (const name of fs.readdirSync(cur)) stack.push(path.join(cur, name)); } catch {} }
+  }
+  return { files, bytes };
+}
+
+function readPlainJson(file) {
+  let st;
+  try { st = fs.lstatSync(file, { throwIfNoEntry: false }); } catch { return { status: "error" }; }
+  if (!st) return { status: "missing" };
+  if (st.isSymbolicLink() || !st.isFile()) return { status: "error" };
+  try { return { status: "ok", data: JSON.parse(fs.readFileSync(file, "utf8")) }; } catch { return { status: "error" }; }
+}
+function checkWorkersAbsent(root, issue) {
+  const res = readPlainJson(path.join(root, "workers.json"));
+  if (res.status === "missing") return { ok: true };
+  if (res.status !== "ok" || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) return { ok: false, reason: "workers.json unreadable" };
+  return Object.hasOwn(res.data, issue) ? { ok: false, reason: "issue is registered in workers.json" } : { ok: true };
+}
+async function tryWithAttemptLock(root, issue, fn) {
+  let acquired = false;
+  try { await withLock(attemptLockFile(root, issue), async () => { acquired = true; await fn(); }); return true; }
+  catch (error) { if (!acquired) return false; throw error; }
+}
+function safeTrimTarget(worktree, rel) {
+  const parts = rel.split("/");
+  if (!parts.length || parts.some(p => !p || p === "." || p === "..") || !KNOWN_DIRS.has(parts.at(-1))) return null;
+  let cur = worktree;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = path.join(cur, parts[i]);
+    const st = safeLstat(cur);
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) return null;
+  }
+  const target = path.join(cur, parts.at(-1));
+  return target.startsWith(worktree + path.sep) ? target : null;
+}
+
+function deleteKnownFolder(target, baseName) {
+  const st = safeLstat(target);
+  if (!st) return { deleted: false, skipped: false, files: 0, bytes: 0 };
+  if (st.isSymbolicLink()) {
+    try { fs.unlinkSync(target); return { deleted: true, skipped: false, files: 1, bytes: statBytes(st) }; }
+    catch { return { deleted: false, skipped: true, files: 0, bytes: 0 }; }
+  }
+  if (!st.isDirectory() || safeRealpath(target) !== target || (baseName === ".build" && !isBuildCheckoutsClean(target))) return { deleted: false, skipped: true, files: 0, bytes: 0 };
+  const stats = measureTree(target);
+  try { fs.rmSync(target, { recursive: true, force: true }); return { deleted: true, skipped: false, ...stats }; }
+  catch { return { deleted: false, skipped: true, files: 0, bytes: 0 }; }
+}
+function drainTrimDir(trimDir) {
+  let files = 0, bytes = 0, names;
+  const skipped = [];
+  try { names = fs.readdirSync(trimDir).sort(); } catch { return { files: 0, bytes: 0, skipped: [trimDir] }; }
+  for (const name of names) {
+    const child = path.join(trimDir, name), res = deleteKnownFolder(child, name.replace(/^\d+-/u, ""));
+    if (res.deleted) { files += res.files; bytes += res.bytes; } else if (res.skipped) skipped.push(child);
+  }
+  if (!skipped.length) { try { fs.rmdirSync(trimDir); } catch { skipped.push(trimDir); } }
+  return { files, bytes, skipped };
+}
+function cleanLeftoverTrimDir(trimDir, busy, dryRun) {
+  if (!isCanonicalDir(trimDir)) return { cleaned: false };
+  const busyCheck = checkBusy(trimDir, busy);
+  if (!busyCheck.ok) return { cleaned: false, reason: busyCheck.reason };
+  if (dryRun) return { cleaned: false, dryRunReady: true };
+  const { files, bytes, skipped } = drainTrimDir(trimDir);
+  return { cleaned: files > 0 || bytes > 0 || !skipped.length, files, bytes, skipped, reason: skipped.length ? `leftover trim skipped dirty: ${skipped.join(", ")}` : "leftover trim folder" };
+}
+function isOnlyTrackedDeletions(worktree, mergedHead) {
+  const headRes = runGit(worktree, ["rev-parse", "--verify", "HEAD"]);
+  if (headRes.error || headRes.status !== 0 || headRes.stdout.trim() !== mergedHead) return false;
+  const lsRes = runGit(worktree, ["ls-files", "-v", "-z"]);
+  if (lsRes.error || lsRes.status !== 0 || lsRes.stdout.split("\0").some(e => e && e[0] !== "H")) return false;
+  const stRes = runGit(worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]);
+  if (stRes.error || stRes.status !== 0 || !stRes.stdout.length) return false;
+  const entries = stRes.stdout.split("\0").filter(Boolean);
+  return entries.length > 0 && entries.every(e => e.startsWith(" D "));
+}
+
+async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason, canMoveBack }) {
+  const out = (action, msg, extra = {}) => ({ action, reason: msg, path: canMoveBack ? worktree : trash, files: 0, bytes: 0, trim: [], ...extra });
+  const abort = async (msg, extra = {}) => {
+    if (canMoveBack) await tryWithAttemptLock(root, issue, () => { if (!safeLstat(worktree)) runGit(mainWorktree, ["worktree", "move", trash, worktree]); });
+    return out("keep", msg, extra);
+  };
+  const entries = listWorktrees(trash), linked = entries?.slice(1).find(e => safeRealpath(e.path) === trash);
+  if (!entries || !linked || linked.locked || linked.prunable || hasNestedWorktree(trash, entries)) return abort("worktree changed during move");
+  const postClean = checkTreeClean(trash, mergedHead), postIgnored = postClean.ok ? classifyIgnored(trash) : { ok: false };
+  if (!postClean.ok || !postIgnored.ok || postIgnored.unknown.length) return abort("worktree changed during move");
+  let files = 0, bytes = 0;
+  for (const rel of postIgnored.knownDirs) {
+    const target = safeTrimTarget(trash, rel);
+    const res = target ? deleteKnownFolder(target, path.posix.basename(rel)) : null;
+    if (res?.deleted) { files += res.files; bytes += res.bytes; }
+  }
+  const afterClean = checkTreeClean(trash, mergedHead), afterIgnored = afterClean.ok ? classifyIgnored(trash) : { ok: false };
+  if (!afterClean.ok || !afterIgnored.ok || afterIgnored.unknown.length) {
+    return abort(!afterClean.ok ? afterClean.reason : "unknown ignored files appeared before remove", { files, bytes });
+  }
+  const rest = measureTree(trash);
+  const rm = runGit(mainWorktree, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", trash], WORKTREE_REMOVE_TIMEOUT_MS);
+  if (rm.error || rm.status !== 0) return abort(`git worktree remove refused: ${oneLine(rm.stderr || rm.error || rm.status)}`, { files, bytes });
+  return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
+}
+
+async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, verdict }) {
+  const out = (action, reason, extra = {}) => ({ action, reason, path: targetWorktree, files: 0, bytes: 0, trim: [], ...extra });
+  if (safeLstat(trimDir)) return out("keep", "trim staging path already exists");
+  let abortReason = null, files = 0, bytes = 0, movedDirs = 0;
+  const trimmed = [];
+  const locked = await tryWithAttemptLock(root, issue, () => {
+    const workers = checkWorkersAbsent(root, issue);
+    if (!workers.ok) { abortReason = workers.reason; return; }
+    if (!isCanonicalDir(targetWorktree)) { abortReason = "worktree changed before trim"; return; }
+    const clean = checkTreeClean(targetWorktree, mergedHead);
+    if (!clean.ok) { abortReason = clean.reason; return; }
+    const ignored = classifyIgnored(targetWorktree);
+    if (!ignored.ok) { abortReason = ignored.reason; return; }
+    const allowed = new Set(ignored.knownDirs);
+    for (const rel of verdict.trim) {
+      if (!allowed.has(rel)) continue;
+      const target = safeTrimTarget(targetWorktree, rel), st = target ? safeLstat(target) : null;
+      if (!st) continue;
+      try {
+        if (st.isSymbolicLink()) { files += 1; bytes += statBytes(st); fs.unlinkSync(target); trimmed.push(rel); }
+        else if (st.isDirectory() && safeRealpath(target) === target) {
+          if (!movedDirs) fs.mkdirSync(trimDir, { recursive: true });
+          fs.renameSync(target, path.join(trimDir, `${movedDirs}-${path.basename(rel)}`));
+          movedDirs += 1; trimmed.push(rel);
+        }
+      } catch {}
+    }
+  });
+  if (!locked) return out("keep", "attempt lock held");
+  if (abortReason) return out("keep", abortReason);
+  const drained = movedDirs > 0 ? drainTrimDir(trimDir) : { files: 0, bytes: 0, skipped: [] };
+  files += drained.files; bytes += drained.bytes;
+  if (!files && !bytes && drained.skipped.length) return out("keep", `skipped dirty: ${drained.skipped.join(", ")}`);
+  const note = drained.skipped.length ? `; skipped dirty: ${drained.skipped.join(", ")}` : "";
+  return trimmed.length ? out("trim", `${verdict.reason}${note}`, { files, bytes, trim: trimmed }) : out("keep", "nothing trimmed");
+}
+
+export async function removeWorktree({ root, issue, worktree, mergedHead, busy, dryRun = false } = {}) {
+  const out = (action, reason, extra = {}) => ({ action, reason, path: worktree ?? null, files: 0, bytes: 0, trim: [], ...extra });
+  try {
+    if (typeof worktree !== "string" || !path.isAbsolute(worktree)) return out("keep", "invalid worktree path");
+    const snapshot = busy === undefined ? readBusySnapshot() : busy;
+    const trash = `${worktree}${TRASH_SUFFIX}`, trimDir = `${worktree}${TRIM_SUFFIX}`;
+    const leftoverTrim = safeLstat(trimDir) ? cleanLeftoverTrimDir(trimDir, snapshot, dryRun) : { cleaned: false };
+    const wtStat = safeLstat(worktree), trashStat = safeLstat(trash);
+
+    if (!wtStat && !trashStat) {
+      if (leftoverTrim.cleaned) return { action: "trim", reason: leftoverTrim.reason, path: trimDir, files: leftoverTrim.files, bytes: leftoverTrim.bytes, trim: [] };
+      if (leftoverTrim.dryRunReady) return { action: "trim", reason: "leftover trim folder", path: trimDir, files: 0, bytes: 0, trim: [] };
+      return out("keep", leftoverTrim.reason ?? "worktree absent");
+    }
+    if (!wtStat && trashStat) {
+      if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "")) return out("keep", "invalid root or issue", { path: trash });
+      if (!isCanonicalDir(trash) || !safeLstat(path.join(trash, ".git"))) return out("keep", "trash .git missing or invalid", { path: trash });
+      const busyTrash = checkBusy(trash, snapshot);
+      if (!busyTrash.ok) return out("keep", busyTrash.reason, { path: trash });
+      const entries = listWorktrees(trash), mainWorktree = entries ? safeRealpath(entries[0].path) : null;
+      if (!mainWorktree) return out("keep", "git worktree list failed", { path: trash });
+      if (!dryRun) {
+        let abortReason = null;
+        const locked = await tryWithAttemptLock(root, issue, () => {
+          const w = checkWorkersAbsent(root, issue);
+          if (!w.ok) { abortReason = w.reason; return; }
+          if (isOnlyTrackedDeletions(trash, mergedHead)) runGit(trash, ["checkout-index", "-a"]);
+        });
+        if (!locked) return out("keep", "attempt lock held", { path: trash });
+        if (abortReason) return out("keep", abortReason, { path: trash });
+      }
+      const verdict = worktreeVerdict({ worktree: trash, mergedHead, busy: snapshot });
+      if (verdict.action === "keep" || dryRun) return out(verdict.action, verdict.reason, { path: trash, trim: verdict.trim });
+      if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: trash, trimDir, mergedHead, verdict });
+      let abortReason = null;
+      const locked = await tryWithAttemptLock(root, issue, () => {
+        const w = checkWorkersAbsent(root, issue);
+        if (!w.ok) { abortReason = w.reason; return; }
+        const c = checkTreeClean(trash, mergedHead);
+        if (!c.ok) abortReason = c.reason;
+      });
+      if (!locked) return out("keep", "attempt lock held", { path: trash });
+      if (abortReason) return out("keep", abortReason, { path: trash });
+      return finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason: "leftover trash worktree", canMoveBack: false });
+    }
+
+    const verdict = worktreeVerdict({ worktree, mergedHead, busy: snapshot });
+    if (verdict.action === "keep") {
+      if (leftoverTrim.cleaned) return { action: "trim", reason: leftoverTrim.reason, path: trimDir, files: leftoverTrim.files, bytes: leftoverTrim.bytes, trim: [] };
+      return out("keep", leftoverTrim.skipped?.length ? leftoverTrim.reason : verdict.reason);
+    }
+    if (dryRun) return out(verdict.action, verdict.reason, { trim: verdict.trim });
+    if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "")) return out("keep", "invalid root or issue");
+    if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: worktree, trimDir, mergedHead, verdict });
+
+    const entries = listWorktrees(worktree), mainWorktree = entries ? safeRealpath(entries[0].path) : null;
+    if (!mainWorktree) return out("keep", "git worktree list failed");
+    if (safeLstat(trash)) return out("keep", "trash path already exists");
+    let abortReason = null, moved = false;
+    const locked = await tryWithAttemptLock(root, issue, () => {
+      const workers = checkWorkersAbsent(root, issue);
+      if (!workers.ok) { abortReason = workers.reason; return; }
+      if (!isCanonicalDir(worktree)) { abortReason = "worktree changed before action"; return; }
+      const clean = checkTreeClean(worktree, mergedHead);
+      if (!clean.ok) { abortReason = clean.reason; return; }
+      const ignored = classifyIgnored(worktree);
+      if (!ignored.ok || ignored.unknown.length) { abortReason = ignored.ok ? "unknown ignored files appeared" : ignored.reason; return; }
+      const mv = runGit(mainWorktree, ["worktree", "move", worktree, trash]);
+      if (mv.error || mv.status !== 0) { abortReason = `git worktree move failed: ${oneLine(mv.stderr || mv.error || mv.status)}`; return; }
+      moved = true;
+    });
+    if (!locked) return out("keep", "attempt lock held");
+    if (abortReason || !moved) return out("keep", abortReason ?? "aborted before move");
+    return finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason: verdict.reason, canMoveBack: true });
+  } catch (error) { return out("keep", `error: ${oneLine(error)}`); }
+}
+
+export async function cleanAttempt(root, issue, attempt, { dryRun = false, busy } = {}) {
+  const record = ({ path: targetPath = null, action, reason, files = 0, bytes = 0, trim = [] }) => {
+    const row = { at: new Date().toISOString(), issue: issue ?? null, attempt: attempt ?? null, path: targetPath, action, reason, files, bytes };
+    if (!dryRun && typeof root === "string" && path.isAbsolute(root) && safeLstat(root)?.isDirectory()) {
+      try { fs.appendFileSync(path.join(root, "cleanup.jsonl"), `${JSON.stringify(row)}\n`, { mode: 0o600 }); } catch {}
+    }
+    return { ...row, trim };
+  };
+  try {
+    if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1) return record({ action: "keep", reason: "invalid arguments" });
+    const files = retireFiles(root, issue, attempt), receipt = readPlainJson(files.receipt).data;
+    if (!receipt || receipt.issue !== issue || receipt.attempt !== attempt) return record({ action: "keep", reason: "missing or mismatched retired.json" });
+    if (receipt.mode !== "closeout") return record({ action: "keep", reason: `mode is ${receipt.mode ?? "missing"}, not closeout` });
+    if (!receipt.deployRun?.merge) return record({ action: "keep", reason: "receipt has no deployRun.merge" });
+    const mergedHead = receipt.deployRun.head;
+    if (typeof mergedHead !== "string" || !HEX40_RE.test(mergedHead)) return record({ action: "keep", reason: "invalid deployRun.head" });
+    const entry = readPlainJson(path.join(files.archive, "entry.json")).data;
+    if (!entry || entry.issue !== issue || entry.attempt !== attempt) return record({ action: "keep", reason: "missing or mismatched retired/entry.json" });
+    const worktree = entry.worktree;
+    if (typeof worktree !== "string" || !path.isAbsolute(worktree)) return record({ action: "keep", reason: "entry has no absolute worktree" });
+    const workers = checkWorkersAbsent(root, issue);
+    if (!workers.ok) return record({ path: worktree, action: "keep", reason: workers.reason });
+
+    const trash = `${worktree}${TRASH_SUFFIX}`, trimDir = `${worktree}${TRIM_SUFFIX}`;
+    const probe = safeLstat(worktree) ? worktree : (safeLstat(trash) ? trash : (safeLstat(trimDir) ? trimDir : null));
+    if (!probe) return record({ path: worktree, action: "keep", reason: "worktree absent" });
+    if (!isCanonicalDir(probe)) return record({ path: probe, action: "keep", reason: "not a real canonical directory" });
+    const wtList = listWorktrees(probe === trimDir ? path.dirname(path.dirname(trimDir)) : probe), mainWorktree = wtList ? safeRealpath(wtList[0].path) : null;
+    if (!mainWorktree) return record({ path: probe, action: "keep", reason: "git worktree list failed" });
+    if (worktree !== path.join(mainWorktree, ".worktrees", issue)) return record({ path: worktree, action: "keep", reason: "worktree path is not <main>/.worktrees/<ISSUE>" });
+    return record(await removeWorktree({ root, issue, worktree, mergedHead, busy, dryRun }));
+  } catch (error) { return record({ action: "keep", reason: `error: ${oneLine(error)}` }); }
+}
+
+export function spawnWorktreeCleanup({ root, issue, attempt, env = process.env, spawnFn = spawn, scriptPath = SELF_PATH } = {}) {
+  if (env?.MONO_HOUSEKEEP_BACKGROUND === "0") return { spawned: false, reason: "disabled" };
+  try {
+    if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1) return { spawned: false, reason: "invalid-args" };
+    const logFile = path.join(root, "cleanup.log"), logFd = fs.openSync(logFile, "a", 0o600);
+    try {
+      const child = spawnFn(process.execPath, [scriptPath, "--root", root, "--issue", issue, "--attempt", String(attempt)], { detached: true, stdio: ["ignore", logFd, logFd], env });
+      if (child && typeof child.on === "function") child.on("error", () => {});
+      try { child?.unref?.(); } catch {}
+      return { spawned: true, pid: child?.pid ?? null, logFile };
+    } finally { try { fs.closeSync(logFd); } catch {} }
+  } catch (error) { return { spawned: false, reason: error?.code || oneLine(error) }; }
+}
+
+if (isMain(import.meta.url)) {
+  try {
+    const argv = process.argv.slice(2);
+    if (argv.includes("--help")) console.log("Usage: cleanup.mjs --root DIR --issue KEY --attempt N [--dry-run]");
+    else {
+      const args = { root: null, issue: null, attempt: null, dryRun: false };
+      for (let i = 0; i < argv.length; i += 1) {
+        if (argv[i] === "--dry-run") args.dryRun = true;
+        else if (["--root", "--issue", "--attempt"].includes(argv[i]) && i + 1 < argv.length) args[argv[i].slice(2)] = argv[++i];
+        else throw new Error(`invalid argument ${argv[i]}`);
+      }
+      const attempt = Number(args.attempt);
+      if (!path.isAbsolute(args.root ?? "") || !KEY_RE.test(args.issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error("absolute --root, --issue KEY and positive --attempt N required");
+      if (!args.dryRun) { try { os.setPriority(0, 19); } catch {} }
+      console.log(JSON.stringify(await cleanAttempt(args.root, args.issue, attempt, { dryRun: args.dryRun })));
+    }
+  } catch (error) { console.error(`cleanup: ${oneLine(error)}`); process.exitCode = 1; }
 }

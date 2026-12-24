@@ -14,7 +14,7 @@ import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
 import { spawnHousekeepBackground } from "../housekeep.mjs";
-import { removeReviewSessions } from "../cleanup.mjs";
+import { removeReviewSessions, spawnWorktreeCleanup } from "../cleanup.mjs";
 import { enqueueIssueCanceled } from "../linear-sync.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
@@ -710,6 +710,9 @@ export async function retire(options, runtimeOptions = {}) {
     } catch (error) {
       summaryText += `; review folder cleanup failed: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`;
     }
+  }
+  if (didRetire && options.mode === "closeout" && runtimeOptions.cleanupWorktree !== false) {
+    try { spawnWorktreeCleanup({ root, issue, attempt, ...(runtimeOptions.cleanupOptions ?? {}) }); } catch {}
   }
   if (didRetire && runtimeOptions.housekeep !== false) {
     try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
