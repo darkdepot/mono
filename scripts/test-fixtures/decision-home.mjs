@@ -9,13 +9,12 @@ import { productCatalogsFile, readProductCatalogs, recordProductCatalog, verific
 // Keep their evidence, home and registry outside Darwin's shared user temp.
 // The default macOS /tmp is also writable by Codex. In a real outer
 // verification prefer its private temp root. Else use the ignored fixture area.
-let createdParent = null;
 function fixtureRoot() {
   const inherited = fs.realpathSync(process.env.TMPDIR || '/tmp');
   if (process.platform !== 'darwin' || verificationMount(inherited) || verificationTemp(inherited))
     return createHostVerificationTemp();
   const parent = path.resolve(import.meta.dirname, '../../.worktrees');
-  if (fs.mkdirSync(parent, { recursive: true })) createdParent = parent;
+  fs.mkdirSync(parent, { recursive: true });
   // Spotlight never indexes a folder named *.noindex or anything inside it, so
   // the HOME, TMPDIR and fixture churn of a test run cost it no indexing work.
   const unique = fs.mkdtempSync(path.join(parent, 'v'));
@@ -35,10 +34,7 @@ export function fixturePack() {
 // per-test cleanup nor process exit may recursively remove an unreleased disk.
 const pending = new Set();
 process.on('exit', () => {
-  if (pending.size) return;
-  fs.rmSync(root, { recursive: true, force: true });
-  // Not recursive: real task copies and other test runs may live here by now.
-  if (createdParent) try { fs.rmdirSync(createdParent); } catch {}
+  if (!pending.size) fs.rmSync(root, { recursive: true, force: true });
 });
 export function guardVerificationRoot(directory) {
   pending.add(directory);

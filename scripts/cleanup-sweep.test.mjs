@@ -59,7 +59,7 @@ test("MONO-1180 sweep takes merged copies, keeps the rest, only counts foreign o
   const live = f.task("MONO-4"), dirty = f.task("MONO-5"), env = f.task("MONO-6"), pytest = f.task("MONO-7"), handmade = path.join(f.repo, ".worktrees/hostcheck");
   writeJson(path.join(f.root, "workers.json"), { "MONO-4": { issue: "MONO-4", attempt: 1 } });
   writeFile(path.join(dirty.worktree, "note.txt"));
-  // Mono's own tests used to leave this empty folder in every copy they ran in (MONO-1234).
+  // Mono's own tests leave this empty folder in every copy they run in (MONO-1234).
   fs.mkdirSync(path.join(old.worktree, ".worktrees"));
   writeFile(path.join(env.worktree, ".env")); writeFile(path.join(env.worktree, "node_modules/a/index.js"));
   // Python tools ignore their own folder from the inside, so git lists its files too.
