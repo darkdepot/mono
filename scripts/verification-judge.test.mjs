@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import test, { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { digest, packLayout, REVIEW_PRODUCER } from "./runtime.mjs";
-import { effectivePins, sha256File } from "./orchestrator/command-state.mjs";
+import { dispatchIdea, effectivePins, ideaBinding, sha256File } from "./orchestrator/command-state.mjs";
 import { admitRound, readCiFallback, recordResult, writeCiFallback } from "./review-rounds.mjs";
 import {
   judgeHeadVerification,
@@ -27,7 +27,7 @@ const FIXTURE_IDENTITY = { packVersion: "fixture", sourceCommit: "b".repeat(40),
 const VERIFY_CMD = { command: process.execPath, args: ["-e", "process.exit(0)"] };
 const CI_PIN = { check: "validate", waitSec: 900 };
 
-function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVerification = null, risk = "standard" } = {}) {
+function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVerification = null, risk = "standard", launch = FIXTURE_IDENTITY } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-judge-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   registerFixtureCatalog(scratch, { t });
@@ -87,7 +87,7 @@ function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVer
     baseRef: "review-base",
     packRoot: PACK_ROOT,
     skillsRoot,
-    ...FIXTURE_IDENTITY,
+    ...launch,
     evidenceRoot,
     verification: VERIFY_CMD,
     risk,
@@ -96,6 +96,16 @@ function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVer
     ...(hostVerification ? { hostVerification: true } : {}),
     ...(ciVerification ? { ciVerification } : {}),
   };
+  if (launch.packVersion !== "fixture") {
+    const lane = { marker: "fixture", label: "issue-only", config: "fixture enabled",
+      fingerprint: sha256File(path.join(snapshotDir, `issue-${issue}.md`)), ownerApproval: { id: "issue-only-approval" },
+      seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", approval_status: "approved-fresh" } };
+    atomicJson(path.join(snapshotDir, "issue-only.json"), lane);
+    atomicJson(path.join(snapshotDir, "idea/gate-config.json"), {});
+    atomicJson(path.join(snapshotDir, "idea/selected-record.json"), null);
+    fs.writeFileSync(path.join(snapshotDir, "approval.md"), "Approved fixture fingerprint.");
+    pins.idea = ideaBinding(snapshotDir, dispatchIdea(snapshotDir, {}, issue, lane));
+  }
   atomicJson(pinsFile, pins);
   const binding = { file: pinsFile, digest: sha256File(pinsFile) };
   atomicJson(path.join(root, "workers.json"), {
@@ -107,7 +117,7 @@ function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVer
       branch: pins.branch,
       packRoot: PACK_ROOT,
       skillsRoot,
-      ...FIXTURE_IDENTITY,
+      ...launch,
       workerWritableRoots: [repo],
       pins: binding,
       pinsVersion: 0,
@@ -116,6 +126,7 @@ function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVer
 
   const makeReceipt = ({ head, verification, workerVerification, outcome = "clean", round = 1, spent = true, collectionId = `preflight-collect:${head}:1`, runId = "11111111-1111-4111-8111-111111111111", reviewExtra = {} }) => ({
     producer: REVIEW_PRODUCER,
+    ...(pins.idea ? { idea: pins.idea } : {}),
     recordedAt: "2026-12-21T00:00:00.000Z",
     product: pins.product,
     collectionId,
@@ -154,6 +165,7 @@ function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVer
 
   const makeRequest = (head, { n = 1, workerVerification, collect = false } = {}) => ({
     product: pins.product,
+    ...(pins.idea ? { idea: pins.idea } : {}),
     collectionId: `preflight-collect:${head}:${n}`,
     root,
     worktree: repo,
@@ -736,4 +748,155 @@ test("MONO-1027: fast-path workerFixed preserves must-file separateIssues P2 aft
     line: "must-file P2 feature.mjs:1 Exotic serializer edge",
   }]);
   assert.deepEqual(saved.review.simplifications, [simplification]);
+});
+
+const priorLaunch = { ...FIXTURE_IDENTITY, packVersion: '0.87.0' };
+function afterRecheck(t) {
+  const env = makeAttemptEnv(t, { risk: 'risky', launch: priorLaunch });
+  const receipts = [];
+  for (const round of [1, 2, 3]) {
+    const head = env.commit('edit.txt', 'round ' + round);
+    const receipt = env.makeReceipt({
+      head, round, runId: '11111111-1111-4111-8111-11111111111' + round,
+      outcome: round === 3 ? 'clean-with-successors' : 'not-converged',
+      verification: { ...VERIFY_CMD, exitCode: null }, workerVerification: { head, exitCode: 0 },
+      reviewExtra: {
+        record: { findings: [], round: { number: round, head, scope: round === 3 ? 'recheck-only' : 'full' } },
+        successors: [{ key: 't', line: 'must-file P2 follow-up' }],
+      },
+    });
+    receipt.recordedAt = '2026-12-21T00:00:0' + round + '.000Z';
+    env.writeReceipt(receipt);
+    receipts.push(receipt);
+  }
+  const source = receipts.at(-1);
+  const request = head => ({
+    ...env.makeRequest(head, { workerVerification: { head, exitCode: 0 } }),
+    prRemarks: [{ id: 'IC_fix', source: 'owner', file: 'edit.txt', line: 1,
+      title: 'Stale position', body: 'Reject edits after undo', urgent: false, head: source.head }],
+  });
+  return { ...env, request, source };
+}
+
+test('MONO-1209: a confirmed owner fix after the recheck binds one verified request, never a fourth review', async t => {
+  const env = afterRecheck(t);
+  const head = env.commit('edit.txt', 'fix');
+  const request = env.request(head);
+  await assert.rejects(verifyPreflight(request, null, true), /clean head .* is final/);
+  const { fixScope } = await verifyPreflight(request, null, true, { confirmFix: true });
+  assert.ok(fixScope);
+  const collect = async (r, scope) => {
+    const admission = admitRound(env.root, 'MONO-884', 1, r);
+    await verifyPreflight({ ...r, collect: true }, null, false, {
+      fixScope: scope, runReviewRound: () => assert.fail('no extra round'),
+    });
+    recordResult(env.root, 'MONO-884', 1, admission, { status: 'done' });
+    return JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, r.head + '.json'))).receipt;
+  };
+  const receipt = await collect(request, fixScope);
+  assert.equal(receipt.review.fixOf, env.source.runId);
+  assert.equal(receipt.review.spent, false);
+  assert.equal(receipt.review.round, 3);
+  assert.deepEqual(receipt.review.successors, env.source.review.successors);
+  assert.deepEqual(receipt.review.record, env.source.review.record);
+  assert.equal(receipt.review.outcome, 'clean-with-successors');
+  assert.equal((await verifyPreflight(request)).receipt.runId, receipt.runId);
+  const another = env.request(env.commit('edit.txt', 'other change'));
+  await assert.rejects(verifyPreflight(another, null, true), /clean head .* is final/);
+  await assert.rejects(collect(another, fixScope), /confirmation|confirmed fix/);
+});
+
+test('MONO-1209: stale or failed verification and an unaccepted recheck cannot certify a fix', async t => {
+  const env = afterRecheck(t);
+  const request = env.request(env.commit('edit.txt', 'change'));
+  const prepare = r => verifyPreflight(r, null, true, { confirmFix: true });
+  for (const workerVerification of [undefined, { head: request.head, exitCode: 1 }, { head: env.source.head, exitCode: 0 }]) {
+    await assert.rejects(prepare({ ...request, workerVerification }), /verification|review round limit/);
+  }
+  env.source.review.outcome = 'not-converged';
+  env.writeReceipt(env.source);
+  await assert.rejects(prepare(request), /recheck|not-converged/);
+});
+
+test('MONO-1209: moving the target branch or changing the task invalidates confirmation on the same head', async t => {
+  const { recordTaskChange } = await import('./orchestrator/command-state.mjs');
+  const env = afterRecheck(t);
+  const request = env.request(env.commit('edit.txt', 'fix'));
+  const confirm = async () => (await verifyPreflight(request, null, true, { confirmFix: true })).fixScope;
+  const original = await confirm();
+  const git = (...args) => execFileSync('git', args, { cwd: env.repo, encoding: 'utf8' }).trim();
+  const branch = git('branch', '--show-current');
+  git('checkout', '-q', 'review-base');
+  env.commit('elsewhere.txt', 'unrelated');
+  git('checkout', '-q', branch);
+  assert.equal(git('merge-base', 'review-base', request.head), env.base);
+  const updated = await confirm();
+  assert.notEqual(original, updated);
+  const url = 'https://linear.app/example/issue/MONO-884/test#comment-1';
+  recordTaskChange(path.dirname(env.binding.file), url, 'Изменение задачи. ' + url + '\nDifferent requirement.');
+  admitRound(env.root, 'MONO-884', 1, request);
+  await assert.rejects(verifyPreflight({ ...request, collect: true }, null, false, { fixScope: updated }), /stale fix confirmation/);
+  assert.equal(fs.existsSync(path.join(env.evidenceRoot, request.head + '.json')), false);
+});
+
+test('MONO-1209: a compatible collector handles the old attempt after a main conflict and task change', async t => {
+  const { collectorStop, collectorScript } = await import('./orchestrator/collector.mjs');
+  const { recordTaskChange } = await import('./orchestrator/command-state.mjs');
+  const { readLedger } = await import('./review-rounds.mjs');
+  const { lockTreeDead } = await import('./runtime.mjs');
+  const env = afterRecheck(t);
+  const git = (...args) => execFileSync('git', args, { cwd: env.repo, encoding: 'utf8' }).trim();
+  const options = { root: env.root, issue: 'MONO-884', attempt: 1 };
+  const branch = git('branch', '--show-current');
+  git('checkout', '-q', 'review-base');
+  const base = env.commit('edit.txt', 'main');
+  git('checkout', '-q', branch);
+  assert.throws(() => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'merge', '--no-edit', 'review-base'));
+  assert.equal(git('diff', '--name-only', '--diff-filter=U'), 'edit.txt');
+  const head = env.commit('edit.txt', 'main + fix');
+  const url = 'https://linear.app/example/issue/MONO-884/test#comment-1';
+  recordTaskChange(path.dirname(env.binding.file), url, 'Изменение задачи. ' + url + '\nFix stale edit.');
+  const request = env.request(head);
+  const before = fs.readFileSync(env.binding.file);
+  const pathToReport = path.join(env.root, 'reports', options.issue + '-mono-deliver.json');
+  atomicJson(pathToReport, {
+    ...priorLaunch, issue: options.issue, attempt: 1, stage: 'mono-deliver', kind: 'phase',
+    phase: 'preflight', status: 'parked', sequence: 2, head,
+    capsule: { phase: 'preflight', head, decisions: [], writable_roots: [env.repo] },
+  });
+  const input = path.join(env.scratch, 'confirmed.json');
+  atomicJson(input, request);
+  const current = packLayout().script('orchestrator/collector.mjs');
+  assert.notEqual(current, collectorScript(options));
+  const holder = JSON.parse(execFileSync(process.execPath, [current, 'start', '--root', env.root, '--issue',
+    options.issue, '--attempt', '1', '--confirmed-fix', input], { encoding: 'utf8' }));
+  try {
+    const until = Date.now() + 90_000;
+    const result = () => readLedger(env.root, options.issue, 1).at(-1)?.result;
+    while (!result() && Date.now() < until && !lockTreeDead(holder)) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(result()?.status, 'done', JSON.stringify(result()));
+    assert.match(result().gate, /^gate preflight: pass:/);
+    const readback = execFileSync(process.execPath, [packLayout(env.pins.packRoot).script('gate.mjs'),
+      'preflight', '--request', input], { encoding: 'utf8' });
+    assert.match(readback, /^gate preflight: pass:/);
+    const file = (await verifyPreflight(request)).receipt.path;
+    const { receipt } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(receipt.head, head);
+    assert.equal(receipt.base, base);
+    assert.equal(receipt.review.fixBaseTip, base);
+    assert.equal(receipt.packRoot, env.pins.packRoot);
+    assert.deepEqual(fs.readFileSync(env.binding.file), before);
+    assert.equal(receipt.review.fixOf, env.source.runId);
+    assert.equal(receipt.review.taskChanges[0].url, url);
+    assert.notEqual(receipt.review.contractDigest, env.contractDigest);
+    assert.deepEqual(receipt.review.successors, env.source.review.successors);
+    assert.equal(receipt.review.spent, false);
+    assert.equal(fs.readdirSync(path.join(env.evidenceRoot, 'history')).length, 4);
+    assert.ok(await isCleanCollectedReceipt(receipt, request, env.pins));
+  } finally {
+    if (!lockTreeDead(holder)) collectorStop(options, 'SIGTERM', { expect: holder });
+    const until = Date.now() + 15_000;
+    while (!lockTreeDead(holder) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(lockTreeDead(holder));
+  }
 });

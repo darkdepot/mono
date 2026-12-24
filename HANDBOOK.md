@@ -29,8 +29,9 @@ one round, after which the worker fixes and the final head passes on its full
 verification (urgent managed on-demand bot remarks get a review round within
 the same hard cap). First `clean`/`clean-with-successors` is final for its head
 on the current base and contract: within the hard cap, only an unsettled urgent
-remark, a red CI check, or an owner remark opens another round; at the cap clean
-is final with no exceptions. Run a behavior change's main scenario before the
+remark, a red CI check, or an owner remark opens another round. After the last
+accepted recheck the collector can [verify confirmed fixes](#confirmed-fixes-after-recheck)
+without spending another round. Run a behavior change's main scenario before the
 first round. For pack skills and stages run by the orchestrator in the test
 Linear workspace, `dispatch.mjs --live-run` lets review start with the host run
 pending. [The run goes in parallel and does not hold the merge](skills/orchestrator/references/delivery.md#живой-прогон).
@@ -1394,6 +1395,26 @@ one slot per four available cores, rounded down with a minimum of one (4 on 18 c
 reclaiming dead owners; its wait is outside the gate's stuck ceiling, Ctrl-C
 ends it without launching, and a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge the task's Linear writer files all `must-file` entries in Triage as one Issue per PR (serious findings first, each row keeping its finding key and place): [review rounds](skills/orchestrator/references/delivery.md#круги-ревью-и-доработка),
 worker [round rule](references/review-admission.md).
+
+### Confirmed fixes after recheck
+
+When an owner remark, a conflict with main or a task correction requires a new
+commit after an accepted final recheck, inspect the changes since that recheck.
+Confirm only the fixes you checked. Keep the attempt, branch history and pins.
+Use the normal preflight JSON (`collect: false`, fresh `collectionId`, exact
+`head`, fixed `prRemarks` where applicable) in a host file outside the worker
+mailboxes. Include the actual full `workerVerification` on that commit when the
+worker supplies verification. Pinned host and CI checks still apply.
+
+With the attempt's collector idle, use its `status` and `stop` commands and wait
+for it to stop. From the current compatible pack run
+`node scripts/orchestrator/collector.mjs start --root DIR --issue KEY --attempt N --confirmed-fix PREFLIGHT.json`.
+The collector admits that request directly. Check for `done` and
+`gate preflight: pass:` in its round result. The pinned pack can read the same
+request with `gate.mjs preflight --request PREFLIGHT.json`. The new receipt links
+to the accepted recheck through `review.fixOf` and preserves its outstanding
+items. A changed request, target tip or task needs fresh confirmation. No
+reviewer runs and the usual Ship and Deploy decisions remain separate.
 
 ### Host verification
 

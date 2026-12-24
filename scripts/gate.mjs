@@ -1815,14 +1815,14 @@ function regularEvidence(file) {
   const stat = fs.lstatSync(file);
   requireThat(stat.isFile() && stat.nlink === 1, "evidence file must be a regular file in evidenceRoot");
 }
-export async function preflightGate(request) {
+export async function preflightGate(request, io = {}) {
   if (request.collect !== true) {
     const proof = await verifyPreflight(request, null, true);
     return proof.publishRequest ? proof : proof.reason;
   }
   requireThat(/^[a-f0-9]{40}$/.test(request.head), "dispatch head required");
   const root = preflightEvidenceRoot(request);
-  return withLock(path.join(root, `${request.head}.collect.lock`), async () => (await verifyPreflight(request)).reason);
+  return withLock(path.join(root, `${request.head}.collect.lock`), async () => (await verifyPreflight(request, null, false, io)).reason);
 }
 function reviewBaseTip(repo, baseRef, liveTip) {
   const ref = git(repo, "rev-parse", "--symbolic-full-name", baseRef);
@@ -2082,6 +2082,24 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   const repo = fs.realpathSync(request.worktree);
   requireCleanTree(repo);
   let { head, base, contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = reviewContext(request, pins, live?.baseRefOid);
+  // An orchestrator can confirm the fixes in one request after the final recheck.
+  // Neither the worker JSON nor a manual review report supplies that decision.
+  const lastSpent = receipts => receipts.filter(r => r.producer === REVIEW_PRODUCER && r.review?.spent === true)
+    .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
+  let fixOf = null, fixScope = null, fixBaseTip = null;
+  if (io.confirmFix || io.fixScope) {
+    const source = lastSpent(attemptReceipts);
+    requireThat(history?.spent === RECHECK_ROUND && source?.review.round === RECHECK_ROUND &&
+      source.review.record?.round?.scope === 'recheck-only' && canonical(source.pins) === canonical(request.pins),
+      'confirmed fix needs this attempt’s final recheck');
+    validatePreflight(source, source.head, source.base, { pins, binding: request.pins, expectedVerification: request.verification });
+    requireThat(source.head !== head && git(repo, 'merge-base', source.head, head) === source.head &&
+      git(repo, 'merge-base', source.base, base) === source.base, 'confirmed fix must follow the accepted recheck');
+    fixOf = source.runId;
+    fixBaseTip = git(repo, 'rev-parse', live?.baseRefOid ?? request.baseRef);
+    fixScope = digest({ request: { ...request, collect: false }, base, fixBaseTip, contractDigest, fixOf });
+    requireThat(request.collect ? io.fixScope === fixScope : io.confirmFix, 'stale fix confirmation');
+  }
   const postCleanOf = (prior, receipts = attemptReceipts) => postCleanReason({
     receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record, pins, binding: request.pins,
   });
@@ -2196,7 +2214,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
       // Refuse here, before the worker publishes a request that could only be refused.
       const prior = history;
-      if (prior) {
+      if (prior && !fixOf) {
         const freeze = postCleanFreeze({
           receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
           pins, binding: request.pins,
@@ -2212,7 +2230,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           (!ciPinned && workerVerified);
         requireThat(roundOpen(prior, attemptReceipts) || workerFixed(prior, canFastVerify), closedRefusal(prior));
       }
-      return { publishRequest: { ...request, collect: false } };
+      return { publishRequest: { ...request, collect: false }, ...(fixOf ? { fixScope } : {}) };
     }
     if (!request.pins && receipt.pins) throw new Error(`collection request mismatch: pins; expected ${canonical(receipt.pins)}`);
     requireThat(canonical(receipt.idea ?? null) === canonical(idea), 'receipt idea differs from dispatch pins');
@@ -2244,18 +2262,18 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   function workerFixed(prior, verified = workerVerified, dropCi = false) {
     const verdict = typeof verified === "object" && verified !== null ? verified : null;
     const passed = verdict ? verdict.ok === true : Boolean(verified);
-    if (prior.onContract < 1 || !passed) return null;
-    // Never issue an unreviewed clean receipt for a new head once a clean head already exists,
-    // except for a verified CI-only fix after the final recheck round (no 4th review round).
+    if (!passed || (!fixOf && prior.onContract < 1)) return null;
+    // Only a confirmed fix or the existing CI-only path can follow a final recheck.
     const postClean = postCleanOf(prior, attemptReceipts);
     const ciOnlyAfterCap = prior.spent >= RECHECK_ROUND && postClean.reason === 'red-ci' &&
       Boolean(request.prRemarks?.length) && request.prRemarks.every(item => item?.source === 'ci');
-    if (strict && !ciOnlyAfterCap) return null;
-    if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head) && !ciOnlyAfterCap) return null;
+    if (!fixOf && !ciOnlyAfterCap && (strict ||
+        (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head)))) return null;
     // The attempt's last completed round, on any base: a newer base does not clear its blockers or successors.
     const sourceReceipts = request.pins ? receiptHistory(request.evidenceRoot, request.pins.file) : attemptReceipts;
-    const last = sourceReceipts.filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
-      .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
+    const source = lastSpent(sourceReceipts);
+    if (fixOf && source?.runId !== fixOf) return null;
+    const last = source?.review;
     const lastRecord = dropCi && hasOpenCi(last?.record) ? dropGreenCiFindings(last.record, loadHeadChecks(), head) : (last?.record ?? null);
     const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract || isSeparateIssue(finding));
     const successors = last?.successors?.length ? last.successors : roundOutcome({ outcome: 'clean', findings: older }, ROUND_LIMIT).successors;
@@ -2265,18 +2283,20 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
       ...(last?.simplifications?.length ? { simplifications: last.simplifications } : {}),
       ...(last?.startedAt ? { startedAt: last.startedAt } : {}),
-      record: lastRecord, ...proof };
+      record: lastRecord, ...proof, ...(fixOf ? { fixOf, fixBaseTip } : {}) };
   }
   const unchanged = () => {
     if (idea) verifyIdeaArtifact(idea, pinnedIssue ?? request.issue);
     requireCleanTree(repo);
-    requireThat(git(repo, "rev-parse", "HEAD") === head && git(repo, "merge-base", head, live?.baseRefOid ?? request.baseRef) === base,
+    requireThat(git(repo, "rev-parse", "HEAD") === head && git(repo, "merge-base", head, live?.baseRefOid ?? request.baseRef) === base &&
+      (!fixOf || git(repo, "rev-parse", live?.baseRefOid ?? request.baseRef) === fixBaseTip),
       "head or base changed during verification");
   };
   if (request.collect === true) {
     const recordedAt = new Date().toISOString();
     let prior = history;
     requireThat(prior, "review contract missing in the pinned dispatch snapshot (issue-<KEY>.md)");
+    const confirmedContract = fixOf && contractDigest;
     const consistency = { passed: true, error: null };
     const checkConsistency = () => {
       try { unchanged(); } catch (error) { consistency.passed = false; consistency.error ??= error.message; }
@@ -2293,7 +2313,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           postCleanOf(prior, attemptReceipts).reason !== 'frozen')
         prior.reuse = null;
     };
-    const cleanFreeze = () => postCleanFreeze({
+    const cleanFreeze = () => fixOf ? null : postCleanFreeze({
       receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
       pins, binding: request.pins,
     });
@@ -2599,6 +2619,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     }
     else if (redCiAfterHost) review = refuse(redCiAfterHost.reason);
     else if (ciPinned && !hostVerify && !verificationVerdict.ok) review = refuse(verificationVerdict.reason);
+    else if (fixOf && confirmedContract !== contractDigest) review = refuse('the task changed after fix confirmation');
     else if (prior.reuse) {
       const reusedRecord = hasOpenCi(prior.reuse.review.record) ? dropGreenCiFindings(prior.reuse.review.record, effectiveHeadChecks(), head) : prior.reuse.review.record;
       review = { ...prior.reuse.review, record: reusedRecord, ...roundOutcome(reusedRecord, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
@@ -2667,7 +2688,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     }
     // A task change keeps the attempt count and records the reviewed additions.
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;
-    if (review.spent && taskChangeRecords?.length) review.taskChanges = taskChangeRecords;
+    if ((review.spent || review.fixOf) && taskChangeRecords?.length) review.taskChanges = taskChangeRecords;
     checkConsistency();
     receipt = { producer: REVIEW_PRODUCER, recordedAt, ...binding, runId: crypto.randomUUID(), head, base, review,
       // Without host verification the worker runs the full verification; the collection records the pinned command unrun.
@@ -3183,7 +3204,7 @@ ship request: {repo:"owner/repo", number:123, head:"<sha>", preflight?:<prefligh
       requireThat(["start", "preflight", "ship"].includes(name), "unknown gate");
       const request = readJson(args.request);
       const reason = name === "start" ? startGate(request, { beforeSpawn: args['before-spawn'] === 'true' })
-        : name === "preflight" ? await preflightGate(request) : await shipGateResult(request);
+        : name === "preflight" ? await preflightGate(request, { fixScope: args["fix-scope"] }) : await shipGateResult(request);
       if (name === "preflight" && reason.publishRequest) {
         console.log(`gate preflight: pending: ${reason.publishRequest.collectionId}`);
         console.log(JSON.stringify(reason)); process.exitCode = 2;
