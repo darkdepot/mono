@@ -136,7 +136,7 @@ process.exit(0);
   fs.writeFileSync(claudeBin, fakeCli, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
   const cleanEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !k.startsWith('ANTIGRAVITY_') && k !== BOUND_PACK_ENV && k !== 'MONO_WORKBENCH_CLIENT' && k !== 'CLAUDE_SESSION_ID'),
+    Object.entries(process.env).filter(([k]) => !k.startsWith('ANTIGRAVITY_') && k !== BOUND_PACK_ENV && k !== 'MONO_WORKBENCH_CLIENT' && k !== 'CLAUDE_SESSION_ID' && k !== 'CLAUDE_CODE_SESSION_ID'),
   );
   const env = {
     ...cleanEnv, HOME: home, CODEX_HOME: codex, PATH: `${bin}:${cleanEnv.PATH ?? ''}`,

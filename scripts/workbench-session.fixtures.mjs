@@ -201,7 +201,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
     "if (process.argv.includes('--foreground')) " + ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT'));
+    !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT' && key !== 'CLAUDE_CODE_SESSION_ID'));
   const env = { ...clean, MONO_HOUSEKEEP_BACKGROUND: '0', HOME: home, PATH: binDir + path.delimiter + (clean.PATH ?? ''), CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
@@ -458,6 +458,7 @@ test('MONO-1079: host selection uses passed context without ps/lsof/codesign and
   delete baseEnv.NODE_OPTIONS;
   delete baseEnv.MONO_HOST;
   delete baseEnv.CLAUDE_SESSION_ID;
+  delete baseEnv.CLAUDE_CODE_SESSION_ID;
   delete baseEnv.ANTIGRAVITY_AGENT;
   delete baseEnv.ANTIGRAVITY_CONVERSATION_ID;
   delete baseEnv.CLAUDE_DESKTOP;
@@ -488,6 +489,7 @@ test('MONO-1079: host selection uses passed context without ps/lsof/codesign and
 test('MONO-1079 regression 1: two Claude chats in the same folder without CLAUDE_SESSION_ID respect explicit --session', t => {
   const f = fixture(t, 'claude', 'handoff', 'work', false, 'demo');
   delete f.env.CLAUDE_SESSION_ID;
+  delete f.env.CLAUDE_CODE_SESSION_ID;
   // Write a second, newer live Claude chat registration in the exact same folder.
   const newerSession = 'chat-newer-same-folder';
   write(path.join(f.env.CLAUDE_CONFIG_DIR, 'sessions/98765099.json'), {

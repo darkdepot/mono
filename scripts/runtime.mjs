@@ -1564,6 +1564,7 @@ export function verificationEnvironment(env = process.env) {
     "ANTIGRAVITY_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
     "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
   ]) delete isolated[key];
   return isolated;
 }

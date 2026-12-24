@@ -71,10 +71,15 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const agentFiles = Object.fromEntries(Object.values(PLUGIN_ROLES).map(entry => [entry.file, sha256(read(entry.file))]));
   const workRights = { handoff: { revokedRights: [...revoked] } };
   const routes = {};
+  const routeErrors = {};
+  const warnings = [];
   for (const role of routeRoles) {
     const route = agentRoute({ role, host: 'claude-code' }, merged);
     if (route.engine !== 'claude' || !isNativeRoute(route)) {
-      throw new Error(`${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`);
+      const reason = `${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`;
+      routeErrors[role] = reason;
+      warnings.push({ product, role, reason });
+      continue;
     }
     routes[role] = route;
   }
@@ -85,29 +90,36 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   };
   const checks = ['linear-tools', 'workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
-  const fingerprint = digest({ ...identity, hookRoot, checks, agentFiles, workRights, routes,
-    settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });
+  const fingerprint = digest({ ...identity, hookRoot, checks, agentFiles, workRights,
+    renderer: sha256(fs.readFileSync(import.meta.filename)) });
 
   const roles = {};
   for (const [id, role] of Object.entries(PLUGIN_WORKBENCH_ROLES)) {
-    const { model, effort } = routes[role];
+    const unavailable = routeErrors[role] ?? null;
+    const { model = null, effort = null } = routes[role] ?? {};
     roles[id] = {
       name: 'mono:' + id,
       role,
       model,
       effort,
+      ...(unavailable ? { unavailable } : {}),
       helpers: PLUGIN_STAGE_IDS.includes(id) ? [...PLUGIN_SCOUTS] : [],
       plugin: true,
       file: path.join(pack, 'agents', id + '.md'),
     };
   }
   const summary = { stages: [...PLUGIN_STAGE_IDS], roleCount: Object.keys(roles).length, linear: 'mcp__linear__' };
-  return { ...identity, fingerprint, summary, workRights, hook: null, roles };
+  return {
+    ...identity, fingerprint, summary, workRights, hook: null, roles,
+    ...(warnings.length ? { warnings, routeErrors } : {}),
+  };
 }
 
 export function selectWorkbenchRole(bundle, requestedRole) {
   if (!Object.hasOwn(bundle.roles, requestedRole)) throw new Error('неизвестная роль');
-  return { id: requestedRole, role: bundle.roles[requestedRole] };
+  const role = bundle.roles[requestedRole];
+  if (role.unavailable) throw new Error(role.unavailable);
+  return { id: requestedRole, role };
 }
 
 // Legacy file-based role verification (used only when verifying/rolling back older releases).

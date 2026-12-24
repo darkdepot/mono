@@ -14,20 +14,17 @@ The product commits it its usual way. Missing selected tool stops with a reason 
 The stage reads only the selected instrument's reference, uses its sandbox file
 and a page per task, and stores sandbox links as service lines in product design
 memory. Switching either way redraws from screenshots and preserves old versions;
-a switch after approval needs a new round and approval. Wonder feedback arrives
-in the stage session with consent before taste rules are stored. Its built-in
-chat may lead the stage only when Mono and Linear are visible there.
+a switch after approval needs a new round and approval. Taste rules are stored
+with consent. Wonder's built-in chat may lead the stage only when Mono and Linear
+are visible there.
 
 Figma PNGs come from `get_screenshot`: its `image_url` is short-lived and is
 downloaded at once with `curl -f -L`; the default long side is at most 1024 and
-`maxDimension` raises it. Figma remarks arrive as stage-session messages, as in
-Wonder. Page order, the «✓» mark and main-file assembly in Figma wait for the
-first live task. Approval records `tool=figma canvas=<page link with node-id>`.
+`maxDimension` raises it. Approval records `tool=figma canvas=<page link with node-id>`.
 
 Wonder PNGs come from the client-saved full screenshot or a locally rendered
 artboard with its context tokens, file fonts and root fill. The agent compares
-the rendering with the Wonder screenshot; mismatch stops approval. Whole screens,
-Codex file capture and built-in chat remain for the first live task after release.
+the rendering with the Wonder screenshot; mismatch stops approval.
 The scenario harness stays on Paper; `paper.fileIds` explicitly lists allowed test
 files, sandbox first. Do not use an owner file or add Wonder to this harness.
 
@@ -36,7 +33,7 @@ files, sandbox first. Do not use an owner file or add Wonder to this harness.
 Install from the GitHub marketplace repository `darkdepot/mono`, never a local
 folder. The version cache is `packRoot`; the marketplace clone is
 not. The plugin has the repository layout: `skills/`, `references/`, `templates/`,
-`scripts/`, `hooks/`, `AGENTS.md`, `VERSION`. Plugin manifest versions
+`scripts/`, `agents/`, `AGENTS.md`, `VERSION`. Plugin manifest versions
 (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) are validated as
 semver (`scripts/validate-plugin.mjs`) and may track the stable entrypoint
 independently from bundle `VERSION` (release tasks currently bump both).
@@ -171,11 +168,13 @@ never `~/Library/LaunchAgents`) with `RunAtLoad=false` and
 and crash recovery stay in `pack-install.mjs` (no extra locks, no waiting on
 session acks, `--commit` verified for both `--repo` and `--source`), and a
 monotonic sequence prevents a late older request from overwriting a newer active
-status. By default Codex stays separated (П4) so an open ChatGPT app keeps
-running undisturbed: when ChatGPT or Codex is running, Codex is deferred
-(`codexDeferred: true`, `codexActualVersion`, `codexCacheIntact: true`) without
-running Codex CLI commands and is clearly reported by `pack-update.mjs status
---root "$PRODUCT_STATE" --request-id <id>`.
+status. Codex is updated in the same run through the release store and its
+`mono-entry` entrypoint, without Codex CLI commands and without closing ChatGPT
+or Codex: open tasks stay on their release, new ones read the new one. Codex
+is deferred (`codexDeferred: true` with the reason) only for an old
+plugin-cache install without the release store or if installing its entrypoint
+fails; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
+reports it.
 
 ### QA admission before updating
 
@@ -212,11 +211,6 @@ key and a tester mode other than `gate`, the install proceeds without QA
 admission. A rollback proceeds without QA admission or a release key, including
 when every place that will change receives a strictly older version. During a
 manual rollback, leave places already verified at the target tag untouched.
-
-On first install, admission may consult the legacy report and certificate
-pairs eligible at that moment. A launch record still requires confirmed
-publication. The installation records the permanent snapshot after the
-successful replacements (step 6 for a manual update).
 
 Legacy non-side-by-side folder condition (only when manually overwriting an
 in-place cache without `current.json`): list the installed version folders each
@@ -287,14 +281,7 @@ For manual plugin updates outside that path follow these steps.
    folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
    settings file>`. It records once when the tester before merge became the
    default, whether the product had a recipe and which attempts had a confirmed
-   green Ship then; those keep the earlier order. On the first install with the
-   QA publication gate, run this step before starting any new QA. It records
-   `qa/legacy-publications.json` once with the fingerprints of existing reports
-   and their valid certificate strings. A pass with a progress file enters the
-   snapshot only if the certificate already closed that file. A repeat or
-   later install leaves both records intact. Passes missing from the snapshot
-   need a new launch and confirmed Linear publication. If the first scan fails
-   after its boundary was recorded, a retry seals an empty exception.
+   green Ship then; those keep the earlier order. A repeat or later install leaves the record intact.
 
 A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place
@@ -473,7 +460,7 @@ follow the same real-directory, `agents`-link and three-tier connector rules as
 checks the exact roles and hooks and switches that file once. Its `packRoots`
 keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in it, or a machine without that file, gets a clear refusal; repeat the install. Give Deploy the complete result as `packResult` and run its outcome check from the verified release with the same persistent config. Keep the release open until the [private checks](../HANDBOOK.md#workbench-role-validation) pass before release and again after installation. Live workers stay on their bound release without U3/U4/U5/U11 adoption hooks, history scans, or entry locks (in Claude, an open orchestrator chat checks `pack-releases.mjs current` at turn start and, on a version change, reads `<current.packRoot>/skills/orchestrator/SKILL.md` directly and switches `<pack-root>` to `current.packRoot` instead of re-invoking the skill; in Codex and Antigravity in-session reload is unverified), and an unfinished update journal never locks Workbench entry or blocks a newer tag (newer installs supersede older unfinished `.progress.json` records cleanly).
 
-Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes; if an install is interrupted mid-switch, `launchd` restart or the next `pack-install.mjs` / `pack-update.mjs` run finishes recovery or rollback cleanly, restoring the previous verified copies and pointer. Under `--codex-outside-workbench`, Codex stays outside Workbench updates and rollbacks and updates immediately when zero ChatGPT/Codex processes are running (otherwise `«Codex отложен»`, without blocking launches). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
+Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes; if an install is interrupted mid-switch, `launchd` restart or the next `pack-install.mjs` / `pack-update.mjs` run finishes recovery or rollback cleanly, restoring the previous verified copies and pointer. Under `--codex-outside-workbench`, Codex stays outside the Workbench transaction and its rollback, and is updated in the same run whether or not ChatGPT/Codex is open (`«Codex отложен»` only without the release store or if installing its entrypoint fails). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
 
 From each new Workbench chat run the [session checks](workbench.md) with the
 profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep
@@ -571,8 +558,6 @@ and the pinned model/effort, inheriting normal host session settings, subscripti
 login, and Linear MCP connectors without pre-launch login or MCP server refusals.
 If the Claude CLI, login, or Linear connector is unavailable, the host surfaces the
 error at launch or during worker execution.
-Codex remains required under every transport because review collection runs in its
-sandbox.
 
 ## Release Policy
 

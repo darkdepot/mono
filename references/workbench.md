@@ -43,7 +43,7 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$st
 ### Worker and QA assignments
 
 - **Цель для исполнителей и QA:** в `target` обязательно добавь `issue` и `issueId`, например `target='{"project":"P-Q-23","projectId":"<UUID>","issue":"Q-1","issueId":"<UUID>"}'` (для самостоятельной задачи без проекта: `projectId: null`). Без `issue`/`issueId` `qa.mjs launch-claude` вернёт «другая цель ожиданий QA».
-- **Общая команда Linear:** перед работой с существующим проектом или самостоятельной задачей убедись, что их UUID зарегистрированы в `targets` (`products.json`). После создания новой самостоятельной задачи через `mono:issue` передай ключ и UUID оператору для регистрации в `targets.standaloneIssueIds` до диспатча.
+- **Общая команда Linear:** перед работой с существующим проектом или самостоятельной задачей убедись, что их UUID зарегистрированы в `targets` (`products.json`). После создания новой самостоятельной задачи через `mono:issue` до диспатча добавь UUID в `targets.standaloneIssueIds` по [порядку регистрации](install.md#register-products-outside-chats): это делается вне чата Workbench.
 - **Диспатч и исполнители (`orchestrator/dispatch.mjs`):** передавай `target` с `issue` и `issueId` (`--target "$target"`), для самостоятельных задач — `--owner-comments` (`{issueId, issueKey, comments}`) во временный файл в `~/.mono-agent-workflow/decisions` (права `0700`, без симлинков, удалить после использования). Запускай команды с точными `config` и `root` из `product`.
 - **QA (`orchestrator/qa.mjs`):**
   - В `state-write` и в файле ожиданий QA копируй объект `workbench` из `product` и указывай `issue`, `issueId`, `projectId` (или `null`), `head`, `scope` и физический `evidenceRoot` (`<root>/qa/<issue>/<head>`).

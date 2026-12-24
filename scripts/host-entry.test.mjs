@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, digest, readJson } from './runtime.mjs';
+import { atomicJson, digest, readJson, verificationEnvironment } from './runtime.mjs';
 import { bindingFilePath, bindingKey, normalizeHostName, resolveOrBindPackRoot } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
@@ -695,4 +695,44 @@ test('MONO-1133: refreshInstalledEntrypoints leaves foreign mono-entry untouched
   assert.equal(explicit.outcome, 'installed');
   assert.ok(explicit.backupDir);
   assert.equal(fs.readFileSync(path.join(explicit.backupDir, 'notes.txt'), 'utf8'), 'keep me\n');
+});
+
+test('MONO-1170 #4: Claude entrypoint reads CLAUDE_CODE_SESSION_ID after CLAUDE_SESSION_ID, documents both, and runtime strips CLAUDE_CODE_SESSION_ID', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-1170-session-env-');
+  installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  const skillMd = fs.readFileSync(path.join(claudeEntryDir(f.claudeMain), 'SKILL.md'), 'utf8');
+  assert.match(skillMd, /CLAUDE_SESSION_ID/);
+  assert.match(skillMd, /CLAUDE_CODE_SESSION_ID/);
+
+  // 1. CLAUDE_CODE_SESSION_ID binds session on v1.1.0 and stays pinned after current.json moves to v1.2.0.
+  const first = resolveHostSkill({
+    host: 'claude', home: f.home, profile: f.claudeMain, product: 'Mono', skill: 'ship',
+    env: { CLAUDE_CODE_SESSION_ID: 'cc-sess-1' },
+  });
+  assert.equal(first.version, '1.1.0');
+  assert.ok(first.bindingFile);
+  assert.equal(first.sessionId, 'cc-sess-1');
+
+  // Standalone resolver also honors CLAUDE_CODE_SESSION_ID and prefers CLAUDE_SESSION_ID when both are set.
+  const resolver = claudeEntryResolverPath(f.claudeMain);
+  const cleanBase = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CLAUDE_') && k !== BOUND_PACK_ENV));
+  const bothRes = JSON.parse(spawnSync(process.execPath, [
+    resolver, 'resolve', '--home', f.home, '--profile', f.claudeMain, '--product', 'Mono', '--skill', 'ship',
+  ], { env: { ...cleanBase, HOME: f.home, CLAUDE_SESSION_ID: 'legacy-wins', CLAUDE_CODE_SESSION_ID: 'new-fallback' }, encoding: 'utf8' }).stdout);
+  assert.equal(bothRes.sessionId, 'legacy-wins');
+
+  // Switch active release to v1.2.0: cc-sess-1 must remain pinned on v1.1.0 via standalone resolver.
+  atomicJson(currentPointerPath(f.home), { schema: 1, version: '1.2.0', tag: 'v1.2.0', commit: f.r12.commit, packRoot: f.r12.dir });
+  const pinnedRes = JSON.parse(spawnSync(process.execPath, [
+    resolver, 'resolve', '--home', f.home, '--profile', f.claudeMain, '--product', 'Mono', '--skill', 'ship',
+  ], { env: { ...cleanBase, HOME: f.home, CLAUDE_CODE_SESSION_ID: 'cc-sess-1' }, encoding: 'utf8' }).stdout);
+  assert.equal(pinnedRes.version, '1.1.0');
+  assert.equal(pinnedRes.sessionId, 'cc-sess-1');
+
+  // 2. verificationEnvironment strips both CLAUDE_SESSION_ID and CLAUDE_CODE_SESSION_ID.
+  const scrubbed = verificationEnvironment({
+    PATH: '/usr/bin', CLAUDE_SESSION_ID: 'old-id', CLAUDE_CODE_SESSION_ID: 'new-id',
+  });
+  assert.equal('CLAUDE_SESSION_ID' in scrubbed, false);
+  assert.equal('CLAUDE_CODE_SESSION_ID' in scrubbed, false);
 });

@@ -352,6 +352,8 @@ function build(location, places, version, expected, restoring, previous, initial
     ? restoring.products.map(row => row.binding)
     : initialEntries ?? registrations(path.join(root, 'workbench/products.json'))) : [null];
   const products = entries.map(binding => ({ binding, profiles: {} }));
+  const warnings = [];
+  const seenWarnings = new Set();
   for (const { name: profile, dir } of profiles) {
     const pinned = location.profiles.find(p => p.dir === dir);
     const agents = pinned?.agents ?? agentsDir(dir, { home, allowedOwners });
@@ -375,6 +377,13 @@ function build(location, places, version, expected, restoring, previous, initial
         bundle.mode === 'work' && (!bundle.hook || bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs')) &&
         (!binding || canonical(bundle.binding) === canonical(binding)), 'не совпадает сборка ' + profile);
       row.profiles[profile] = bundle.fingerprint;
+      for (const item of bundle.warnings ?? []) {
+        const key = `${item.product}\0${item.role}\0${item.reason}`;
+        if (!seenWarnings.has(key)) {
+          seenWarnings.add(key);
+          warnings.push(item);
+        }
+      }
       bundles.push({ bundle, configDir: dir, cwd, agents, pinned, home, allowedOwners });
     }
   }
@@ -387,7 +396,7 @@ function build(location, places, version, expected, restoring, previous, initial
     packRoots[ANTIGRAVITY_PROFILE] = restoring.packRoots[ANTIGRAVITY_PROFILE];
   }
   const identity = multi ? { products, owners: stateOwners(location, entries, restoring ?? previous) } : { profiles: products[0].profiles };
-  return { bundles, ready: { productRoot: ownerRoot, packRoot: firstPack(readyBase, home), packRoots,
+  return { bundles, warnings, ready: { productRoot: ownerRoot, packRoot: firstPack(readyBase, home), packRoots,
     ...(hasCustomDirs ? { profileDirs } : {}), mode: 'work', version, ...identity,
     ...(named ? { connectors } : {}) } };
 }
@@ -739,7 +748,7 @@ export function publishWorkbench(location, journal, persist, places, expected, p
   const settings = () => readSettings().snapshot;
   const supported = expected.tree.has('scripts/workbench-install.mjs');
   journal.agents = location.profiles;
-  const { bundles, ready } = supported ? build(location, places, expected.version, expected, null, JSON.parse(journal.previous), initialEntries) : { bundles: [], ready: null };
+  const { bundles, warnings, ready } = supported ? build(location, places, expected.version, expected, null, JSON.parse(journal.previous), initialEntries) : { bundles: [], warnings: [], ready: null };
   if (Object.hasOwn(journal, 'target')) {
     requireState(canonical(journal.target) === canonical(ready), 'при продолжении изменилась сборка');
     for (const row of creations(location, journal)) removeOwned(row, row.temp);
@@ -828,6 +837,7 @@ export function publishWorkbench(location, journal, persist, places, expected, p
     return ready;
   };
   verifyFinal.hasFileRoles = hasFileRoles;
+  verifyFinal.warnings = warnings;
   return verifyFinal;
 }
 

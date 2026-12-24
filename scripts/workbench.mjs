@@ -675,6 +675,7 @@ function launch(ctx, options, route) {
   const id = roleFor(bundle, options.name);
   if (isPluginRole(options.name)) {
     const info = PLUGIN_ROLES[options.name];
+    if (bundle.routeErrors?.[info.role]) throw new Error(bundle.routeErrors[info.role]);
     need(info.role === options.role && (!options.kind || info.kind === options.kind) &&
       options.file === path.join(bundle.productRoot, CONFIG_FILE), 'не совпали роль, файл или настройки');
     return;

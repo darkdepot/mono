@@ -10,6 +10,7 @@ import { parseArgs } from 'node:util';
 export const HOST_ENTRY_SCHEMA = 1;
 export const BOUND_PACK_ENV = 'MONO_BOUND_PACK_ROOT';
 export const CLAUDE_SESSION_ENV = 'CLAUDE_SESSION_ID';
+export const CLAUDE_CODE_SESSION_ENV = 'CLAUDE_CODE_SESSION_ID';
 export const AGY_CONVERSATION_ENV = 'ANTIGRAVITY_CONVERSATION_ID';
 export const DEFAULT_BINDING_PRODUCT = 'default';
 
@@ -154,8 +155,10 @@ export function resolveClaudeProfileDir({ home = os.homedir(), profileDir = null
 export function effectiveSessionId(host, sessionId, env = process.env) {
   if (typeof sessionId === 'string' && sessionId.trim()) return sessionId.trim();
   const canonicalHost = assertSupportedEntryHost(host);
-  if (canonicalHost === 'claude-code' && typeof env?.[CLAUDE_SESSION_ENV] === 'string' && env[CLAUDE_SESSION_ENV].trim()) {
-    return env[CLAUDE_SESSION_ENV].trim();
+  if (canonicalHost === 'claude-code') {
+    for (const key of [CLAUDE_SESSION_ENV, CLAUDE_CODE_SESSION_ENV]) {
+      if (typeof env?.[key] === 'string' && env[key].trim()) return env[key].trim();
+    }
   }
   if (canonicalHost === 'antigravity' && typeof env?.[AGY_CONVERSATION_ENV] === 'string' && env[AGY_CONVERSATION_ENV].trim()) {
     return env[AGY_CONVERSATION_ENV].trim();
