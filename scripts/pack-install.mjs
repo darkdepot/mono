@@ -1477,8 +1477,20 @@ async function installMultiPlace(input, overrides = {}) {
           places: nextPlaces,
           codexMeta: { codexDeferred: false, codexStatus: 'updated', codexActualVersion: expected.version },
         };
-      } catch {
-        return { places: resolvedPlaces, codexMeta: null };
+      } catch (error) {
+        const { activeVersion } = inspectCodexLocalState(codexDir);
+        const codexMeta = {
+          codexDeferred: true,
+          codexStatus: 'deferred',
+          codexDeferredReason: error?.message ?? 'Codex отложен',
+          ...(activeVersion ? { codexActualVersion: activeVersion } : {}),
+        };
+        if (prog?.workbench) {
+          const { codexStatus, ...journal } = codexMeta;
+          Object.assign(prog.workbench, journal);
+          atomicJson(pf, prog);
+        }
+        return { places: resolvedPlaces, codexMeta };
       }
     };
 
