@@ -1413,8 +1413,9 @@ The collector admits that request directly. Check for `done` and
 `gate preflight: pass:` in its round result. The pinned pack can read the same
 request with `gate.mjs preflight --request PREFLIGHT.json`. The new receipt links
 to the accepted recheck through `review.fixOf` and preserves its outstanding
-items. A changed request, target tip or task needs fresh confirmation. No
-reviewer runs and the usual Ship and Deploy decisions remain separate.
+items. A changed head, merge base, task or request needs fresh confirmation.
+Unrelated commits on main leave the result valid while the merge base stays
+the same. No reviewer runs and Ship and Deploy remain separate decisions.
 
 ### Host verification
 

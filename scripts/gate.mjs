@@ -2086,7 +2086,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   // Neither the worker JSON nor a manual review report supplies that decision.
   const lastSpent = receipts => receipts.filter(r => r.producer === REVIEW_PRODUCER && r.review?.spent === true)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
-  let fixOf = null, fixScope = null, fixBaseTip = null;
+  let fixOf = null, fixScope = null;
   if (io.confirmFix || io.fixScope) {
     const source = lastSpent(attemptReceipts);
     requireThat(history?.spent === RECHECK_ROUND && source?.review.round === RECHECK_ROUND &&
@@ -2096,8 +2096,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     requireThat(source.head !== head && git(repo, 'merge-base', source.head, head) === source.head &&
       git(repo, 'merge-base', source.base, base) === source.base, 'confirmed fix must follow the accepted recheck');
     fixOf = source.runId;
-    fixBaseTip = git(repo, 'rev-parse', live?.baseRefOid ?? request.baseRef);
-    fixScope = digest({ request: { ...request, collect: false }, base, fixBaseTip, contractDigest, fixOf });
+    fixScope = digest({ request: { ...request, collect: false }, base, contractDigest, fixOf });
     requireThat(request.collect ? io.fixScope === fixScope : io.confirmFix, 'stale fix confirmation');
   }
   const postCleanOf = (prior, receipts = attemptReceipts) => postCleanReason({
@@ -2283,13 +2282,12 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
       ...(last?.simplifications?.length ? { simplifications: last.simplifications } : {}),
       ...(last?.startedAt ? { startedAt: last.startedAt } : {}),
-      record: lastRecord, ...proof, ...(fixOf ? { fixOf, fixBaseTip } : {}) };
+      record: lastRecord, ...proof, ...(fixOf ? { fixOf } : {}) };
   }
   const unchanged = () => {
     if (idea) verifyIdeaArtifact(idea, pinnedIssue ?? request.issue);
     requireCleanTree(repo);
-    requireThat(git(repo, "rev-parse", "HEAD") === head && git(repo, "merge-base", head, live?.baseRefOid ?? request.baseRef) === base &&
-      (!fixOf || git(repo, "rev-parse", live?.baseRefOid ?? request.baseRef) === fixBaseTip),
+    requireThat(git(repo, "rev-parse", "HEAD") === head && git(repo, "merge-base", head, live?.baseRefOid ?? request.baseRef) === base,
       "head or base changed during verification");
   };
   if (request.collect === true) {

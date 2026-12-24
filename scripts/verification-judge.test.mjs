@@ -750,6 +750,7 @@ test("MONO-1027: fast-path workerFixed preserves must-file separateIssues P2 aft
   assert.deepEqual(saved.review.simplifications, [simplification]);
 });
 
+// Simulate older launch metadata. The fixture pack is a separate copy of this checkout.
 const priorLaunch = { ...FIXTURE_IDENTITY, packVersion: '0.87.0' };
 function afterRecheck(t) {
   const env = makeAttemptEnv(t, { risk: 'risky', launch: priorLaunch });
@@ -818,7 +819,7 @@ test('MONO-1209: stale or failed verification and an unaccepted recheck cannot c
   await assert.rejects(prepare(request), /recheck|not-converged/);
 });
 
-test('MONO-1209: moving the target branch or changing the task invalidates confirmation on the same head', async t => {
+test('MONO-1209: confirmation follows the merge base and task on the same head', async t => {
   const { recordTaskChange } = await import('./orchestrator/command-state.mjs');
   const env = afterRecheck(t);
   const request = env.request(env.commit('edit.txt', 'fix'));
@@ -830,6 +831,11 @@ test('MONO-1209: moving the target branch or changing the task invalidates confi
   env.commit('elsewhere.txt', 'unrelated');
   git('checkout', '-q', branch);
   assert.equal(git('merge-base', 'review-base', request.head), env.base);
+  assert.equal(await confirm(), original);
+  git('checkout', '-q', 'review-base');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'merge', '--no-edit', env.source.head);
+  git('checkout', '-q', branch);
+  assert.equal(git('merge-base', 'review-base', request.head), env.source.head);
   const updated = await confirm();
   assert.notEqual(original, updated);
   const url = 'https://linear.app/example/issue/MONO-884/test#comment-1';
@@ -839,7 +845,7 @@ test('MONO-1209: moving the target branch or changing the task invalidates confi
   assert.equal(fs.existsSync(path.join(env.evidenceRoot, request.head + '.json')), false);
 });
 
-test('MONO-1209: a compatible collector handles the old attempt after a main conflict and task change', async t => {
+test('MONO-1209: the collector preserves launch pins after conflict resolution and the pinned copy reads the result after main advances', async t => {
   const { collectorStop, collectorScript } = await import('./orchestrator/collector.mjs');
   const { recordTaskChange } = await import('./orchestrator/command-state.mjs');
   const { readLedger } = await import('./review-rounds.mjs');
@@ -876,6 +882,10 @@ test('MONO-1209: a compatible collector handles the old attempt after a main con
     while (!result() && Date.now() < until && !lockTreeDead(holder)) await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(result()?.status, 'done', JSON.stringify(result()));
     assert.match(result().gate, /^gate preflight: pass:/);
+    git('checkout', '-q', 'review-base');
+    env.commit('elsewhere.txt', 'unrelated change after collection');
+    git('checkout', '-q', branch);
+    assert.equal(git('merge-base', 'review-base', head), base);
     const readback = execFileSync(process.execPath, [packLayout(env.pins.packRoot).script('gate.mjs'),
       'preflight', '--request', input], { encoding: 'utf8' });
     assert.match(readback, /^gate preflight: pass:/);
@@ -883,7 +893,6 @@ test('MONO-1209: a compatible collector handles the old attempt after a main con
     const { receipt } = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert.equal(receipt.head, head);
     assert.equal(receipt.base, base);
-    assert.equal(receipt.review.fixBaseTip, base);
     assert.equal(receipt.packRoot, env.pins.packRoot);
     assert.deepEqual(fs.readFileSync(env.binding.file), before);
     assert.equal(receipt.review.fixOf, env.source.runId);
