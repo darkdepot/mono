@@ -244,7 +244,7 @@ const steps = [
   { id: "codex-entry", weight: 2, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
   { id: "host-entry", weight: 2, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
   { id: "wiki-sync", weight: 8, label: "node --test wiki sync program", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync.test.mjs"] },
-  { id: "code-review", weight: [6, 8, 11, 5, 4, 7, 5], shards: 7, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
+  { id: "code-review", weight: [6, 8, 11, 5, 4, 7, 5], shards: 7, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-agy.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
   // Reads 20 historical commits from evals/code-review/real-changes.json; CI unshallows only this machine.
   { id: "code-review-real", weight: 18, label: "node --test code review real pack changes", cmd: "node", cmdArgs: ["--test", "scripts/code-review-real.test.mjs"] },
   // Kept whole until MONO-713 settles its timing fixes in this file.

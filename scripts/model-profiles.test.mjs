@@ -202,7 +202,8 @@ test('the answer covers workers and review, and names the ones that cannot run',
   const out = ok(f.cli('set', '--role', 'worker-default,code-review', '--model', claude(9)));
   assert.match(out, new RegExp(`Действует на новые запуски:\n- Основной исполнитель: ${claude(9)}.*\n- .*${claude(9)}`));
   assert.doesNotMatch(out, /не запустятся|не действует/);
-  assert.match(ok(f.cli('set', '--role', 'code-review', '--model', 'gemini-fixture')), /не запустятся:\n- .*gemini-fixture|не запустятся:\n- .*unsupported engine/);
+  assert.doesNotMatch(ok(f.cli('set', '--role', 'code-review', '--model', 'gemini-fixture')), /не запустятся/);
+  assert.match(ok(f.cli('set', '--role', 'code-review', '--model', 'gemini-fixture', '--engine', 'claude')), /не запустятся:\n- .*gemini-fixture/);
 });
 
 test('MONO-822: QA of a started attempt runs on the attempt record, everything else on the live profile', t => {

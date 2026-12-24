@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { resolvePackSkillPath } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
@@ -573,8 +573,8 @@ export async function spawnWorker(request, preparation = {}) {
   }
   guard(request.root);
   // U4: a worker and its code reviewer of one family are allowed and named in the launch record.
-  const family = engineFamily(modelRoutes.roles[request.role]?.engine);
-  const sameFamily = family && family === engineFamily(modelRoutes.roles["code-review"]?.engine) ? family : null;
+  const family = modelFamily(modelRoutes.roles[request.role], request.packRoot);
+  const sameFamily = family && family === modelFamily(modelRoutes.roles["code-review"], request.packRoot) ? family : null;
   // Read-only grant verification runs outside the per-attempt lock; under the lock we re-check only on stamp drift.
   const grantRequest = { ...request, transport: transport.transport };
   const stampFiles = [grantRequest.worktree, grantRequest.worktree && path.join(grantRequest.worktree, ".git"),

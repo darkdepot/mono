@@ -908,6 +908,9 @@ test('AE2: save a Claude review pair and second voice with warnings, even with a
   assert.match(check.warnings.join('\n'), /code-review.*одна семья/u);
   const swapped = await settingsChoose({ ...f.options, values: { 'models.roles.code-review.model': 'gpt-latest' } });
   assert.doesNotMatch(swapped.warnings.join('\n'), /code-review.*одна семья/u);
+  // MONO-1222: Claude run by Antigravity is no independent view beside the Claude checker.
+  const inside = await settingsChoose({ ...f.options, values: { 'models.roles.code-review.engine': 'antigravity', 'models.roles.code-review.model': 'claude-fixture-review' } });
+  assert.match(inside.warnings.join('\n'), /code-review.*одна семья/u);
 });
 
 test('MONO-581 ship: a scoped startup check still reports an invalid models section', async t => {

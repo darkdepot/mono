@@ -338,6 +338,12 @@ function normalizedUsage(raw, source, errors) {
   };
 }
 
+// The spend of one resumed turn: the conversation's new total less the total before it; null when either is unknown.
+export function turnUsage(total, before) {
+  if (!total || !before) return null;
+  return finalizeUsage(Object.fromEntries(Object.keys(zeroUsage()).map(field => [field, total[field] - before[field]])));
+}
+
 // Resumed agy conversations report cumulative usage across turns in each result event.
 function reportsThreadTotals(series) {
   const fields = ["input_tokens", "cached_input_tokens", "output_tokens"];

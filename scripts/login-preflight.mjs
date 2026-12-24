@@ -60,13 +60,13 @@ export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS 
   });
 }
 
-// A model name of another family than the engine that would run it; null when they fit.
+// A model name the engine cannot run; null when they fit. Antigravity runs Claude too, by its full name.
 export function modelMismatch(role, route) {
   if (!['claude', 'codex', 'antigravity'].includes(route?.engine)) return null;
   const engine = route.engine, model = String(route.model ?? ''), name = HOST_NAMES[engine];
   if ((engine === 'claude' && (/^gpt-/u.test(model) || /^gemini-/u.test(model))) ||
       (engine === 'codex' && (/^(claude-|opus|sonnet|haiku)/u.test(model) || /^gemini-/u.test(model))) ||
-      (engine === 'antigravity' && (/^gpt-/u.test(model) || /^(claude-|opus|sonnet|haiku)/u.test(model)))) {
+      (engine === 'antigravity' && (/^gpt-/u.test(model) || /^(opus|sonnet|haiku)/u.test(model)))) {
     return `${role} (${model}): модель другой семьи, выбран ${name}`;
   }
   return null;
