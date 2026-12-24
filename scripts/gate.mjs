@@ -1371,10 +1371,12 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
     let group = null, procStart = null, procStartEpoch = null, exited = false, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
       const confined = unsandboxed ? [] : [sandbox.command, ...sandbox.args];
-      const launches = [{ launch: [...confined, command, ...(macOnly ? MAC_TESTS : args)] }];
+      // Tests that see this run's private temp take themselves for nested ones, so outside the sandbox they get the usual temp.
+      const hostTemp = Object.fromEntries(["TMPDIR", "TMP", "TEMP"].map(key => [key, os.tmpdir()]));
+      const launches = [{ launch: [...confined, command, ...(macOnly ? MAC_TESTS : args)], ...(unsandboxed ? { env: hostTemp } : {}) }];
       // A skipped sandbox test would prove nothing here, and the tests must not take the host's live slots.
       if (releaseMac) for (const run of RELEASE_MAC_RUNS) launches.push({ launch: [command, ...run],
-        env: { MONO_REQUIRE_HOST_SANDBOX: "1", MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: path.join(tempRoot, "slots") } });
+        env: { ...hostTemp, MONO_REQUIRE_HOST_SANDBOX: "1", MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: path.join(tempRoot, "slots") } });
       const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launches)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});

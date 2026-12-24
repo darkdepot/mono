@@ -2079,6 +2079,33 @@ test("every test skipped outside macOS runs in the macOS part of the release che
   assert.deepEqual(missing("scripts/new.test.mjs", 'test("portable", () => {});'), []);
 });
 
+test("the release check runs its macOS tests outside the sandbox with the usual temp folder", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-release-mac-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo"), evidence = path.join(root, "evidence"), outside = path.join(root, "outside");
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  if (!usableHostVerificationSandbox(t, repo, fs.mkdtempSync(path.join(root, "probe-")))) return;
+  const names = MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|");
+  const files = run => run.filter(arg => arg.endsWith(".test.mjs"));
+  for (const file of files(MAC_TESTS)) fs.writeFileSync(path.join(repo, file), `import test from "node:test";\nfor (const name of ${JSON.stringify(names)}) test(name, () => {});\n`);
+  for (const file of files(RELEASE_MAC_RUNS.flat())) fs.writeFileSync(path.join(repo, file), `import test from "node:test"; import fs from "node:fs"; import os from "node:os"; import assert from "node:assert";
+for (const name of ${JSON.stringify(RELEASE_MAC_PATTERNS)}) test(name, () => { assert.equal(os.tmpdir(), ${JSON.stringify(os.tmpdir())}); fs.appendFileSync(${JSON.stringify(outside)}, "ran\\n"); });\n`);
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+  const head = git("rev-parse", "HEAD"), id = `release-verify:${head}:1`;
+  const pins = path.join(root, "dispatch", "MONO-1-a1", "pins.json");
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  try {
+    const proof = await runHostVerification({ command: process.execPath, args: [], macOnly: true, releaseMac: true }, repo, head, evidence, id, pins);
+    assert.equal(proof.exitCode, 0, proof.tail);
+    for (const name of [...names, ...RELEASE_MAC_PATTERNS]) assert.ok(proof.tests.includes(name), name);
+    assert.ok(fs.existsSync(outside));
+  } finally { settleHostRun(evidence, id, pins); }
+});
+
 test("macOS review fails when the selected files have no matching tests", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-empty-mac-tests-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
