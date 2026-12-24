@@ -18,7 +18,7 @@ import { remarkDigest, prRemarkFindings } from './code-review.mjs';
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  greptileAuthor, urgentBotReplies, threadEvidence, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  greptileAuthor, urgentBotReplies, threadEvidence, greptileRefusal, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 import { enqueueIssueInReview } from './linear-sync.mjs';
 import { extractIssueKey } from './speed-report.mjs';
 
@@ -392,9 +392,14 @@ export function leaveDraft({ repo, pr, head }, beforeReady = () => {}) {
   gh('pr', 'ready', String(pr), '--repo', repo);
 }
 
-export async function evaluateReadyShip(
+export async function evaluateReadyShip(input, io = {}) {
+  const refused = greptileRefusal(input.preflight, input.repo, input.number);
+  return { ...await readyShipOutcome(input, io), ...(refused ? { greptileRefused: refused } : {}) };
+}
+
+async function readyShipOutcome(
   { repo, number, head, issue = null, snapshot, wasDraft = false, deferred = [], preflight = null, proof = null, policy = {} },
-  io = {},
+  io,
 ) {
   const fallbackReport = snap => shipReportFromPr({ repo, number, issue, head: snap.head, snapshot: snap, preflight: proof?.receipt ?? null });
   let shipSnapshot;

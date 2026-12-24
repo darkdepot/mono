@@ -101,6 +101,25 @@ export function greptileDecisionBinding(preflight, repo, number) {
   return { attempt, pinsDigest, repo: repo.toLowerCase(), number, head: preflight.head };
 }
 
+function postFailure(error) {
+  let response;
+  try { response = JSON.parse(error?.stdout); } catch {}
+  const stderr = String(error?.stderr ?? '');
+  return { status: Number(response?.status ?? /\(HTTP (\d{3})\)/.exec(stderr)?.[1]), message: String(response?.message ?? stderr).trim(), stderr };
+}
+
+// A lasting refusal ends publication on this head. Rate limits use the same codes but pass on their own.
+function saveRefusal(file, error) {
+  const { status, message, stderr } = postFailure(error);
+  if (![403, 422].includes(status) || /rate limit|too quickly/i.test(`${message} ${stderr}`)) return;
+  atomicJson(file, { ...(fs.existsSync(file) ? readJson(file) : {}), refused: `HTTP ${status}: ${message.slice(0, 300)}` });
+}
+
+export function greptileRefusal(preflight, repo, number) {
+  try { return readJson(decisionFile(preflight.evidenceRoot, greptileDecisionBinding(preflight, repo, number))).refused ?? null; }
+  catch { return null; } // Greptile is optional: its evidence never blocks Ship.
+}
+
 export function decisionFile(evidenceRoot, binding) {
   const { attempt, pinsDigest, head, repo, number } = binding;
   need(/^[A-Z][A-Z0-9]*-\d+-a[1-9]\d*$/.test(attempt) && /^[a-f0-9]{64}$/.test(pinsDigest) && SHA.test(head) &&
@@ -400,7 +419,8 @@ export async function publishGreptileDecision({ repo, number, head, action, reas
   const scope = binding ? digest(binding) : 'manual';
   const run = () => {
     const pr = github.pr();
-    const intent = file && fs.existsSync(file) ? readJson(file) : null;
+    const saved = file && fs.existsSync(file) ? readJson(file) : null;
+    const intent = saved?.pending && saved.refused && !automatic ? null : saved;
     need(!intent || (automatic && intent.pending && digest(intent.binding) === scope),
       'Greptile decision already recorded on this head');
     const viewer = github.viewer();
@@ -426,7 +446,12 @@ export async function publishGreptileDecision({ repo, number, head, action, reas
     github.pr();
     const evidence = { ...decision, origin, firstCleanAt: intent?.firstCleanAt ?? firstCleanAt, binding };
     if (file && !existing.length) atomicJson(file, { ...evidence, pending: true, commentAuthorId: author });
-    const comment = existing[0]?.comment ?? github.post(body);
+    let comment = existing[0]?.comment;
+    try { comment ??= github.post(body); }
+    catch (error) {
+      if (file) saveRefusal(file, error);
+      throw error;
+    }
     need(Number.isSafeInteger(comment?.id) && comment.body === body, 'Greptile decision publication unconfirmed');
     if (file) {
       need(comment.user?.id === author, 'Greptile decision publication author unconfirmed');
@@ -478,13 +503,11 @@ export async function publishGreptileCall({ repo, number, head, reason, oncePerP
     let comment;
     try { comment = github.post(body); }
     catch (error) {
-      let response;
-      try { response = JSON.parse(error?.stdout); } catch {}
-      const stderr = String(error?.stderr ?? '');
-      const status = Number(response?.status ?? /\(HTTP (\d{3})\)/.exec(stderr)?.[1]);
+      const { status, stderr } = postFailure(error);
       const dnsFailure = !(status >= 100) && DNS_ERROR.test(stderr);
       if ((status >= 400 && status < 500 && ![408, 499].includes(status)) || (error?.pid === 0 && error?.syscall === 'spawnSync gh') || dnsFailure) {
         if (history) atomicJson(history.file, { calls: history.ownCalls });
+        if (binding && historySource.evidenceRoot) saveRefusal(decisionFile(historySource.evidenceRoot, binding), error);
         onRefused?.();
       }
       throw error;

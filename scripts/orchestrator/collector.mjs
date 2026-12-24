@@ -531,6 +531,12 @@ export async function collectOnce(options, io = {}) {
     if (!request) return idle();
     const binding = greptileDecisionBinding(request, repo, number);
     const signal = greptileRequestFile(root, binding);
+    const file = decisionFile(pins.evidenceRoot, binding);
+    if (fs.existsSync(file) && readJson(file).refused) {
+      fs.rmSync(signal, { force: true });
+      decided.set(options, { file, signal: null, latest, until: Date.now() + 30_000 });
+      return;
+    }
     if (!decisionMode) {
       if (fs.lstatSync(signal, { throwIfNoEntry: false })?.isFile()) {
         const result = await publishForCleanRound({ root, issue, attempt, repo, number, head }, io, 'publish-silence');
@@ -540,7 +546,6 @@ export async function collectOnce(options, io = {}) {
       decided.set(options, { file: null, signal, latest, until: Date.now() + 30_000 });
       return;
     }
-    const file = decisionFile(pins.evidenceRoot, binding);
     if (!fs.existsSync(file) || readJson(file).pending) {
       const result = await decideGreptile({ root, issue, attempt, repo, number, head }, io, true);
       log(options, `Greptile #${number} ${head}: ${result.action}`);

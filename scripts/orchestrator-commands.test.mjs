@@ -3376,6 +3376,55 @@ test('MONO-792: a commit made before a PR comment and pushed later is a later Sh
   assert.equal(verifiesGreptileFix(receiptFor(next), remarkObj, next), true, 'later observed head verifies fix even when commit date predated comment');
 });
 
+test('MONO-867: a lasting GitHub refusal stops the retries and Ship reports its reason', async t => {
+  const { collectOnce, decideGreptile } = await import('./orchestrator/collector.mjs');
+  const { admitRound } = await import('./review-rounds.mjs');
+  const { requestGreptileCall } = await import('./greptile-ship.mjs');
+  const { evaluateReadyShip } = await import('./ship-pr.mjs');
+  const { fixture, request, io, comments, pr, root, issue, attempt, head, base, repo, number, evidenceRoot } = decisionFixture(t, 867, worktree => {
+    write(path.join(worktree, 'VERSION'), '1');
+    const base = commitChange(worktree);
+    write(path.join(worktree, 'code.mjs'), 'change');
+    return { base, head: commitChange(worktree) };
+  });
+  atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base } });
+  recordResult(root, issue, attempt, admitRound(root, issue, attempt, request),
+    { status: 'done', gate: 'gate preflight: pass: reviewed', receipt: path.join(evidenceRoot, 'history/clean.json') });
+  let posts = 0;
+  const refusing = (status, message) => ({ ...io, json: (...args) => {
+    if (!args.includes('POST')) return io.json(...args);
+    posts++;
+    throw Object.assign(new Error('Command failed: gh api'), { status: 1,
+      stdout: JSON.stringify({ message, status: String(status) }), stderr: `gh: ${message} (HTTP ${status})` });
+  } });
+  const passes = async refusal => {
+    posts = 0;
+    // A fresh options object is a restarted collector.
+    const options = { root, issue, attempt };
+    for (const current of [options, options, { ...options }]) await collectOnce(current, refusal);
+    return posts;
+  };
+  const ship = async () => (await evaluateReadyShip({ repo, number, head, snapshot: { head }, preflight: request }, {
+    readSnapshot: () => ({ head }), shipGateResult: () => ({ line: 'pass', prReport: {} }) }));
+
+  assert.equal(await passes(refusing(403, 'You have exceeded a secondary rate limit')), 3, 'a rate limit is temporary');
+  assert.equal((await ship()).greptileRefused, undefined);
+  assert.equal(await passes(refusing(403, 'Resource not accessible')), 1, 'one refused decision POST');
+  const refused = await ship();
+  assert.equal(refused.ship, 'green', 'an optional bot never blocks Ship');
+  assert.equal(refused.greptileRefused, 'HTTP 403: Resource not accessible');
+
+  // The leader can still decide after access is restored; a refused call then stops the same way.
+  assert.equal((await decideGreptile(fixture, io)).action, 'call');
+  assert.equal((await ship()).greptileRefused, undefined);
+  pr.draft = false;
+  requestGreptileCall({ preflight: request, repo, number });
+  assert.equal(await passes(refusing(422, 'Validation Failed')), 1, 'one refused call POST');
+  assert.equal((await ship()).greptileRefused, 'HTTP 422: Validation Failed');
+  assert.equal(comments.length, 1);
+  assert.equal(fs.readdirSync(path.join(root, 'reports')).some(name => name.startsWith('greptile-request-')), false);
+});
+
 test('MONO-866: a new attempt with a different evidenceRoot sees earlier accepted and pending Greptile calls', async t => {
   const { collectOnce, decideGreptile } = await import('./orchestrator/collector.mjs');
   const { admitRound } = await import('./review-rounds.mjs');
