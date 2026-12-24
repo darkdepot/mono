@@ -7,7 +7,7 @@
 // is settled by the next host step. A closed file stays as the record of pauses, repeats and artboards checked.
 // MONO-1135: every behavior pass keeps this file, whatever its items carry. An item's result is saved with its evidence
 // at once; a new launch on the same key continues an unfinished pass by its own records. A closed pass is never continued
-// and a new build is checked in full.
+// and a new build starts from an empty result list.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
