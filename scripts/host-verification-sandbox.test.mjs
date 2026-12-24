@@ -1004,7 +1004,7 @@ for (const ownVolume of [true, false]) for (const outcome of ["success", "early 
         const parent = path.dirname(os.tmpdir());
         if (parent.startsWith("/Users/Shared/.mv") || parent.startsWith("/Users/Shared/.mt"))
           assert.match(path.relative(path.dirname(parent), paths[0]), /^[a-z0-9]{1,2}$/);
-        else assert.match(path.relative(path.dirname(parent), paths[0]), /^v[A-Za-z0-9]{6}$/);
+        else assert.match(path.relative(path.dirname(parent), paths[0]), /^v[A-Za-z0-9]{6}(?:\.noindex)?$/);
         assert.notEqual(paths[0], parent);
         fs.rmSync(paths[0], { recursive: true });
       }
