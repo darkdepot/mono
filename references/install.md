@@ -176,6 +176,14 @@ plugin-cache install without the release store or if installing its entrypoint
 fails; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
 reports it.
 
+With `--antigravity`, live Antigravity work can keep its plugin busy. The
+request then stays `waiting` with the reason, while Claude and Codex already use
+the new version. The same background job retries only Antigravity until the work
+ends and only then reports `active`; a newer version or a rollback replaces the
+wait. If the machine restarted meanwhile, repeat the same `enqueue` to continue.
+If that Antigravity step fails or its background job cannot start, the request is
+`failed` with the reason, never `active`; the same `enqueue` repeats only this step.
+
 ### QA admission before updating
 
 `--check-admission` remains available as an optional read-only dry-run; normal

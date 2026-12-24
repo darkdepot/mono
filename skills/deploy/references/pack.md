@@ -2,7 +2,7 @@
 
 Обычный PR пака даёт исход «влито, ждёт выпуска»; задача закрывается при слиянии. Открытая запись ожидания установки у зарегистрированной попытки не мешает снять исполнителя.
 
-Релизный PR: `<корень>/references/qa-claude-launch.md` или `qa.mjs launch-gpt` (`<корень>/references/qa-gpt-launch.md`). При включённой `releaseVerification` прогони `scripts/pack-release.mjs` (`verify`, `publish`). Обновляй через `scripts/pack-update.mjs enqueue` по `<корень>/references/install.md` (в фоне через launchd; Codex ждёт, пока открыт ChatGPT). После проверок кэша и свежих сессий профилей Claude и Codex передай полный `packResult`. Mono сверяет профили Workbench, приватные проверки, Plugin Updates и слияние тега → «выкатили и проверили». При `waiting` (`open: true`) повторяй `outcome` и не закрывай. Отказ или расхождение → `stopped` (задача открыта); `rolled-back` → «откатили».
+Релизный PR: `<корень>/references/qa-claude-launch.md` или `qa.mjs launch-gpt` (`<корень>/references/qa-gpt-launch.md`). При включённой `releaseVerification` прогони `scripts/pack-release.mjs` (`verify`, `publish`). Обновляй через `scripts/pack-update.mjs enqueue` по `<корень>/references/install.md` (в фоне через launchd; `waiting`: Antigravity занят и обновится сам, выпуск ещё не установлен). После проверок кэша и свежих сессий профилей Claude и Codex передай полный `packResult`. Mono сверяет профили Workbench, приватные проверки, Plugin Updates и слияние тега → «выкатили и проверили». При `waiting` (`open: true`) повторяй `outcome` и не закрывай. Отказ или расхождение → `stopped` (задача открыта); `rolled-back` → «откатили».
 
 ## Закрытие выпуска
 
