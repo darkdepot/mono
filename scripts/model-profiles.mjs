@@ -27,9 +27,19 @@ function readProfiles() {
   if (!object(data) || !object(data.profiles)) throw new Error('незнакомый формат файла');
   return data;
 }
+// What is wrong with one role's entry; null when it has the shape of a product override.
+function entryProblem(entry) {
+  if (!object(entry)) return 'это не объект';
+  for (const [key, value] of Object.entries(entry)) {
+    if (!['engine', 'transport', 'model', 'effort', 'provider'].includes(key)) return `неизвестное поле ${key}`;
+    if (key === 'provider' ? !object(value) : typeof value !== 'string' || !value.trim()) return `неверное значение ${key}`;
+    if (key === 'transport' && !Object.hasOwn(TRANSPORT_ENGINES, value)) return `неизвестный transport ${value}`;
+  }
+  return null;
+}
 function rolesOf(data, name) {
   const profile = Object.hasOwn(data.profiles, name) ? data.profiles[name] : null;
-  if (!object(profile) || !object(profile.roles)) throw new Error(`профиль «${name}» не найден или записан неверно`);
+  if (!object(profile) || !object(profile.roles)) throw new Error(`профиля «${name}» нет в profiles или у него нет объекта roles`);
   return profile.roles;
 }
 
@@ -41,9 +51,9 @@ export function activeProfile() {
     if (data.active != null) {
       const entries = Object.entries(rolesOf(data, data.active));
       name = data.active;
-      roles = Object.fromEntries(entries.filter(([, entry]) => object(entry)));
-      const bad = entries.filter(([, entry]) => !object(entry)).map(([role]) => role);
-      if (bad.length) reason = `неверно записаны роли ${bad.join(', ')}`;
+      roles = Object.fromEntries(entries.filter(([, entry]) => !entryProblem(entry)));
+      const bad = entries.map(([role, entry]) => [role, entryProblem(entry)]).filter(([, problem]) => problem);
+      if (bad.length) reason = `пропущены роли ${bad.map(([role, problem]) => `${role} (${problem})`).join(', ')}`;
     }
   } catch (error) { reason = error.message; }
   return { name, roles, problem: reason && `Личный профиль моделей: ${reason}. ${name ? 'Для них' : 'Сейчас'} действуют обычные настройки (${profilesFile()})` };
@@ -74,10 +84,17 @@ export function withProfile(config, role, { host, packRoot, active = activeProfi
   // Another family drops the product's engine, transport, model, provider and effort.
   const switched = engine !== undefined && engine !== productEngine;
   const next = switched ? { ...entry, engine } : { ...product, ...entry };
+  // An engine without a model means that family's standard model, not the product's or a legacy role's one.
+  const standard = engine !== undefined && entry.model === undefined;
+  if (standard) {
+    const { roles, families } = packDefaults(packRoot).models;
+    const model = roles[role]?.[Object.keys(families).find(name => families[name] === engine)]?.model;
+    if (model) next.model = model;
+  }
   if (!switched && product.transport !== undefined) delete next.engine;
   else if (engine !== undefined) next.engine = engine;
   const source = named => named ? 'profile' : switched ? 'pack' : undefined;
-  const sources = { engine: source(engine !== undefined), model: source(entry.model !== undefined),
+  const sources = { engine: source(engine !== undefined), model: standard ? 'pack' : source(entry.model !== undefined),
     effort: source(entry.effort !== undefined), provider: source(entry.provider !== undefined) };
   return { sources: Object.fromEntries(Object.entries(sources).filter(([, value]) => value)),
     config: { ...config, models: { ...config.models, roles: { ...config.models?.roles, [role]: next } } } };
@@ -97,6 +114,12 @@ function change(edit) {
     let data;
     try {
       data = readProfiles();
+      // A damaged file is the owner's to repair: nothing in it is written over.
+      if (data.active != null) rolesOf(data, data.active);
+      for (const name of Object.keys(data.profiles)) for (const [role, entry] of Object.entries(rolesOf(data, name))) {
+        const problem = entryProblem(entry);
+        if (problem) throw new Error(`Исправьте в файле роль ${role} профиля «${name}»: ${problem}`);
+      }
       for (const key of ['active', 'previous']) if (!Object.hasOwn(data.profiles, data[key])) data[key] = null;
       edit(data);
     } catch (error) { throw new Error(`${error.message}. Ничего не записано (${file})`); }
@@ -127,15 +150,16 @@ function editRoles(data, command, options) {
   const roles = rolesOf(data, name);
   for (const role of names) {
     if (command === 'unset') { delete roles[role]; continue; }
-    const { transport: _transport, ...old } = object(roles[role]) ? roles[role] : {};
-    const kept = engine && engine !== entryEngine(roles[role] ?? {}) ? { effort: old.effort } : old;
-    roles[role] = { ...kept, ...(engine && { engine }), ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) };
+    const old = roles[role] ?? {};
+    // Only another engine drops the fields tied to the old one.
+    const kept = engine && engine !== entryEngine(old) ? { effort: old.effort } : old;
+    roles[role] = { ...kept, ...(engine && !kept.transport && { engine }), ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) };
   }
   if (command === 'set' && options.profile === undefined) activate(data, name);
 }
 
 async function report(roles, options, active) {
-  const { agentRoute, launchProblem } = await import('./agent-launch.mjs');
+  const { launchView } = await import('./agent-launch.mjs');
   const { ROLE_LABELS } = await import('./settings-show.mjs');
   const { hostKind, workbenchClient } = await import('./workbench-host.mjs');
   const host = options.host ?? (process.env.CLAUDECODE || workbenchClient() === 'claude' ? 'claude-code' : 'codex');
@@ -144,9 +168,9 @@ async function report(roles, options, active) {
   const label = role => ROLE_LABELS[role] ?? role;
   const lines = [], blocked = [];
   for (const role of roles.filter(takesProfile)) {
-    const problem = await launchProblem({ role, host, file, workbench });
+    const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) blocked.push(`- ${label(role)}: ${problem}`);
-    else { const route = agentRoute({ role, host, file }); lines.push(`- ${label(role)}: ${route.model}, глубина ${route.effort}`); }
+    else lines.push(`- ${label(role)}: ${route.model}, глубина ${route.effort}`);
   }
   if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
   if (blocked.length) console.log([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n'));

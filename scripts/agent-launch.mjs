@@ -247,10 +247,11 @@ function pluginRoleOverrides(pluginRole, route) {
   return params;
 }
 
-// Why the chosen model cannot run this role here, for the personal profile's answer; null when it can.
-export async function launchProblem({ role, host, file, workbench }) {
-  try {
-    const route = agentRoute({ role, host, file });
+// The role's route here and, for the personal profile's answer, why it cannot run; `problem` is null when it can.
+export async function launchView({ role, host, file, workbench }) {
+  let route;
+  const problem = await (async () => {
+    route = agentRoute({ role, host, file });
     const { errors } = await checkSettingsModels([[role, route]]);
     if (errors.length) return errors[0];
     if (role === 'second-voice') return null;
@@ -259,7 +260,8 @@ export async function launchProblem({ role, host, file, workbench }) {
     const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
     return !model || /^(opus|sonnet|haiku|fable)$/u.test(model) ? null
       : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
-  } catch (error) { return error.message; }
+  })().catch(error => error.message);
+  return { route, problem };
 }
 
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
@@ -291,6 +293,14 @@ function observedClaudeModel(observed, requested) {
 }
 
 export function checkOwnerQaSession({ file, family, model, effort, launch }) {
+  if (launch) {
+    // An open pass answers to its own record: the settings and the personal profile may have changed since.
+    if (launch.agent) reject('qa', launch, 'возобновите помощника исходного запуска через оркестратора');
+    if (launch.family !== family || launch.model !== model || launch.effort !== effort)
+      reject('qa', launch, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
+        'Начните новый проход или вернитесь в сессию на этой модели и усилии');
+    return;
+  }
   const host = family === 'gpt' ? 'codex' : 'claude-code';
   const route = agentRoute({ role: 'qa', host, file });
   const routeFamily = engineFamily(route.engine);
@@ -304,11 +314,6 @@ export function checkOwnerQaSession({ file, family, model, effort, launch }) {
   if (!matches) stop(`модель сессии не совпадает (прочитано ${model})`);
   if (!effort) stop('усилие текущей сессии прочитать не удалось');
   if (effort !== route.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
-  if (launch?.agent) reject('qa', route, 'возобновите помощника исходного запуска через оркестратора');
-  if (launch && (launch.family !== family || launch.model !== model || launch.effort !== effort)) {
-    reject('qa', route, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
-      'Начните новый проход или верните настройки и сессию исходного запуска');
-  }
 }
 
 const sessionId = event => event?.session_id ?? event?.sessionId;
