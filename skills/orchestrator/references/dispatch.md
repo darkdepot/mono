@@ -14,7 +14,7 @@
 
 Команда: `node <корень>/scripts/orchestrator/dispatch.mjs --issue <KEY> --root <DIR> --config <FILE> --snapshot <DIR>`
 
-Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
+Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--visible-session "<название задачи>"`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
 
 Скрипт сам забирает `origin/main` вне блокировок, готовит `.worktrees/<KEY>` (сливает свежий `main` или передаёт конфликты исполнителю), собирает привязки, выжимки U12, промпт из `templates/orchestrator-dispatch.md`, запускает `spawn.mjs` и пишет строку в `ledger.md`. Отказ до запуска попытку не тратит.
 
@@ -55,6 +55,17 @@
 - `claude-cli`: управляемый запуск и продолжение через `spawn.mjs` и `resume.mjs` с наследованием среды хоста и MCP, `--add-dir <root>/reports` и внешним сбором кругов (`wait-round` на переднем плане). Запись `result` без отчёта это `completed-without-report`, не зелёный исход. Не печатай секреты.
 - `claude-code-desktop`: запуск через карточку задачи; модель выбирает владелец вручную (`manually selected, actual model unverified`, неизвестные параметры равны `null`).
 - `fallback` (CLI/headless): именованный фоновый субагент внутри сессии оркестратора; в `model_launch` фиксируется псевдоним и `effort_source: runtime-default`. При недоступности маршрута сообщи об этом, без молчаливой подмены.
+
+### Видимая сессия Linear Workbench
+
+В Workbench исполнитель может работать обычной сессией, которую владелец видит и куда может писать. Вне Workbench запускай без флага.
+
+1. **Модель**: найди модель исполнителя в `list_agent_models`. Если её нет, запусти без флага и скажи владельцу, что эта сессия не видна.
+2. **Запуск**: добавь `--visible-session "<название задачи в Linear>"`. Скрипт готовит попытку как обычно, но процесс не создаёт и возвращает `spawnAgent`. Из главной сессии передай эти поля в `spawn_agent` как есть; если имя модели отличается от `id` в списке, подставь этот `id`. При отказе `spawn_agent` сними попытку через `retire.mjs --mode retry` и запусти без флага.
+3. **Состояние**: готовность бери только из отчёта попытки и событий сторожа, не из ответа сессии. Сессия ищется в `list_agents` по ключу в названии. Если при `scope: workbench` её `attentionState` равен `ready` или `idle`, а отчёта нет, напомни сообщением. Остановлена ли она, смотри при `scope: tree`. Зависание внутри хода так не видно.
+4. **Продолжение**: простое сообщение отправь сразу через `message_agent`. Изменение задачи, повтор ревью или продолжение после остановки веди через `resume.mjs`: он сделает записи и вернёт `message`, передай этот текст в `message_agent`.
+5. **Остановка**: `stop.mjs`, затем `archive_agent` с `stop: true`. Так же закрой сессию после слияния и до установки релиза, иначе она считается активной и держит установку. После закрытия задачи сними попытку через `retire.mjs`.
+6. **Возобновление оркестратора**: для каждой видимой попытки (`visible: true` в `workers.json`) найди сессию в `list_agents` по ключу задачи, при `scope: tree` и `scope: workbench`, в том числе среди архивных: сообщение возвращает архивную сессию в работу. Если сессии точно нет (запуск оборвался между `dispatch.mjs` и `spawn_agent`), сними попытку через `retire.mjs --mode retry` и запусти заново.
 
 ### Песочница и проверка пака
 

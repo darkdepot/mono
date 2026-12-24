@@ -165,10 +165,12 @@ function verifyTrustedRoot(info, previous, report, output, baseGrants) {
     'workers.json entry pack identity mismatch');
   need(typeof entry.worktree === 'string' && path.isAbsolute(entry.worktree),
     'workers.json entry requires an absolute worktree');
-  need(typeof entry.thread_id === 'string' && entry.thread_id.trim().length > 0,
-    'workers.json entry requires a nonempty thread_id');
-  need(Number.isSafeInteger(entry.pid) && entry.pid > 0,
-    'workers.json entry requires a positive integer pid');
+  if (entry.visible !== true) {
+    need(typeof entry.thread_id === 'string' && entry.thread_id.trim().length > 0,
+      'workers.json entry requires a nonempty thread_id');
+    need(Number.isSafeInteger(entry.pid) && entry.pid > 0,
+      'workers.json entry requires a positive integer pid');
+  }
   need((entry.pinsVersion ?? 0) === 0,
     'workers.json entry has unsupported pinsVersion');
 

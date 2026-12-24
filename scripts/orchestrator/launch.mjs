@@ -9,7 +9,7 @@ import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, 
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
-import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
+import { selectWorkerAttempt, spawnAgentParams, visibleState, workerTransport } from "../worker-transport.mjs";
 import { effectivePins, attemptState, validateTaskChange, recordTaskChange, dropTaskChange, recordPendingTaskChange, confirmPendingTaskChange, dropPendingTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
@@ -111,6 +111,8 @@ export function isLiveRegisteredWorker(entry, {
   readStart = processStart,
   readBootUuid = currentBootUuid,
 } = {}) {
+  const visible = visibleState(entry);
+  if (visible) return visible === "live";
   if (!entry || !Number.isInteger(entry.pid) || entry.pid <= 0) return false;
   if (typeof entry.bootUuid === "string" && BOOT_UUID_RE.test(entry.bootUuid)) {
     const currentBoot = readBootUuid();
@@ -257,6 +259,13 @@ function worktreeGit(worktree, args) {
   }
 }
 async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
+  if (entry.visible) {
+    // The same registration, no process: the orchestrator delivers the text through Workbench.
+    entry.last_activity_at = new Date().toISOString();
+    try { lifecycle.beforeSpawn?.(); }
+    catch (error) { lifecycle.onRefusal?.(); throw error; }
+    return { message: prompt };
+  }
   const registryPath = path.join(root, "workers.json");
   const readRegistry = () => readRegistrySafe(root);
   const roots = lifecycle.validatedRoots ?? effectiveGrants(entry, root);
@@ -615,7 +624,7 @@ export async function spawnWorker(request, preparation = {}) {
         effort_source: transport.deliveryDifferences ? "requested" : "explicit", actual_model: null, evidence: "requested command parameters",
         ...(transport.deliveryDifferences ? { effort_observed: null, delivery_differences: transport.deliveryDifferences } : {}) };
       const entry = { issue: request.issue, transport: transport.transport, stage: "mono-deliver", attempt, ...launch,
-        thread_id: transport.startupEvent ? crypto.randomUUID() : null, pid: null, worktree: request.worktree, branch: request.branch, product_name: request.product_name,
+        ...(request.visibleSession ? { visible: true } : { thread_id: transport.startupEvent ? crypto.randomUUID() : null, pid: null }), worktree: request.worktree, branch: request.branch, product_name: request.product_name,
         ...(typeof request.config === 'string' ? { config: path.resolve(request.config) } : {}),
         packVersion: request.packVersion, sourceCommit: request.sourceCommit, surfaceRevision: request.surfaceRevision,
         packRoot: request.packRoot,
@@ -633,7 +642,7 @@ export async function spawnWorker(request, preparation = {}) {
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
       let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;
-      try { return { entry, ...await launchTransport(request.root, entry, [timing, skillNote, dispatch].filter(Boolean).join("\n\n"), false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
+      try { return { entry, ...await launchTransport(request.root, entry, (entry.visible ? [timing] : [timing, skillNote, dispatch]).filter(Boolean).join("\n\n"), false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
         let haltedAfterSpawn = null;
         updateRegistryFiles(request.root, () => {
           if (spawned) {
@@ -709,7 +718,9 @@ export async function spawnWorker(request, preparation = {}) {
   return finishSpawn(request, launched, sameFamily);
 }
 export async function finishSpawn(request, launched, sameFamily = null) {
-  const started = await confirmStartup(request.root, launched.entry, launched);
+  const started = launched.entry.visible
+    ? { spawnAgent: spawnAgentParams(launched.entry, { title: request.visibleSession, timing: launched.message }) }
+    : await confirmStartup(request.root, launched.entry, launched);
   const collector = await startCollector(request.root, launched.entry);
   let pins = null;
   try { pins = request.pins?.file ? readJson(request.pins.file) : null; } catch {}
@@ -790,11 +801,12 @@ export async function resumeWorker(request, options = {}) {
     checkEntry?.(entry);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
     checkCodexCompatibility({ root: request.root, transport: transport.transport, packVersion: entry.packVersion });
-    if (!entry.thread_id && transport.transport !== "codex-cli" && transport.transport !== "agy-cli") throw new Error("no resumable delivery thread");
+    const visible = entry.visible === true, verifiesIdentity = transport.verifyIdentity && !visible;
+    if (!visible && !entry.thread_id && transport.transport !== "codex-cli" && transport.transport !== "agy-cli") throw new Error("no resumable delivery thread");
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
     const retiring = retireState(request.root, entry.issue, entry.attempt);
     if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);
-    if (isLiveRegisteredWorker(entry)) throw new Error("worker process is still live; resume refused");
+    if (!visible && isLiveRegisteredWorker(entry)) throw new Error("worker process is still live; resume refused");
     const pins = entry.pins ? effectivePins(entry) : null;
     if (pins?.release === true)
       checkReleaseAvailability(request.root, readRegistrySafe(request.root), entry.issue);
@@ -807,11 +819,11 @@ export async function resumeWorker(request, options = {}) {
       return { waiting: true, cause: death.cause, retryAt: new Date(death.retryAt).toISOString() };
     const resumeText = fs.readFileSync(request.resumeFile, "utf8");
     // A dead writer may have emitted its thread id before the launcher registered it.
-    const threadId = entry.thread_id ?? await readCodexThread(entry, transport);
-    const dispatchText = threadId
+    const threadId = visible ? undefined : entry.thread_id ?? await readCodexThread(entry, transport);
+    const dispatchText = threadId || visible
       ? (!entry.delivery_skill && entry.dispatchFile && fs.existsSync(entry.dispatchFile) ? fs.readFileSync(entry.dispatchFile, "utf8") : null)
       : fs.readFileSync(entry.dispatchFile, "utf8");
-    const context = threadId ? resumeText : `${dispatchText}\n\n${resumeText}`;
+    const context = threadId || visible ? resumeText : `${dispatchText}\n\n${resumeText}`;
     const skillNote = deliverySkillNote(entry, entry.packRoot, dispatchText);
     const timing = deliveryTiming(request.root, entry.issue, { entry, next: true });
     const prompt = [timing && workerTiming(timing), skillNote, context, RESUME_RECONCILIATION].filter(Boolean).join('\n\n');
@@ -834,9 +846,9 @@ export async function resumeWorker(request, options = {}) {
       localGrantStamp(request.root, { extraFiles: stampFilesOf(entry) }) === precheckedGrants.stamp
       ? precheckedGrants.roots
       : effectiveGrants(entry, request.root);
-    transport.assertStopped?.(entry);
+    if (!visible) transport.assertStopped?.(entry);
     if (transport.startupEvent && !transport.workerRoles.includes(entry.model_policy.role)) throw new Error("registered worker role/transport mismatch");
-    const updated = { ...entry, thread_id: threadId,
+    const updated = { ...entry, ...(visible ? {} : { thread_id: threadId }),
       capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
     delete updated.stopRequested;
     if (pins?.tools !== undefined) updated.tools = pins.tools;
@@ -869,7 +881,7 @@ export async function resumeWorker(request, options = {}) {
       }
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
       if (request.taskChange !== undefined) {
-        if (transport.verifyIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
+        if (verifiesIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
         else change = recordTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
       }
       // A review retry is recorded at delivery too; the gate reads it only against an environmental streak.
@@ -889,7 +901,7 @@ export async function resumeWorker(request, options = {}) {
     } });
     // Record pending task change while still holding the per-attempt lock so concurrent host checks snapshot it
     // instead of flagging the later confirmation as a foreign write.
-    if (request.taskChange !== undefined && transport.verifyIdentity) {
+    if (request.taskChange !== undefined && verifiesIdentity) {
       try {
         pendingChange = recordPendingTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText, {
           attempt: updated.attempt,
@@ -915,6 +927,7 @@ export async function resumeWorker(request, options = {}) {
   });
   if (launched.waiting) return launched;
   const collector = await startCollector(request.root, launched.entry);
+  if (launched.entry.visible) return { attempt: launched.entry.attempt, message: launched.message, collector };
   const transport = workerTransport(launched.entry.transport);
   if (!launched.entry.thread_id || transport?.startupEvent || transport?.verifyIdentity) {
     let pendingDropped = false;

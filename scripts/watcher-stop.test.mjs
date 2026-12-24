@@ -140,6 +140,22 @@ test("MONO-847 (U1): finished Codex/Claude turns, decision waits, and stopReques
   assert.match(out, /EVENT:parked MONO-803\b/, "decision wait still surfaces EVENT:parked");
 });
 
+test("MONO-1215: the watcher reports a visible attempt and never calls its silence a death", t => {
+  const root = makeRoot(t), identity = { packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 4 };
+  const entry = (issue, fields = {}) => ({ issue, stage: "mono-deliver", transport: "claude-cli", attempt: 1, ...identity, visible: true,
+    worktree: root, log: path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`), ...fields });
+  const workers = { "MONO-821": entry("MONO-821"), "MONO-822": entry("MONO-822"), "MONO-823": entry("MONO-823", { log: path.join(root, "logs/absent.jsonl") }),
+    "MONO-824": entry("MONO-824", { visible: undefined, pid: 999_999_994, procStart: "old", thread_id: "background" }) };
+  for (const issue of ["MONO-821", "MONO-822", "MONO-824"]) writeJsonl(workers[issue].log, [{ type: "mono.launch", issue, attempt: 1, model_launch: { case: "claude-cli" } }], 7200);
+  atomicJson(path.join(root, "workers.json"), workers);
+  const report = path.join(root, "reports", "MONO-821-mono-deliver.json");
+  atomicJson(report, { ...identity, issue: "MONO-821", stage: "mono-deliver", attempt: 1, status: "parked", reason: "needs-decision", text: "Choose", head: "c".repeat(40) });
+  const out = watchOnce(root, ["--stall-sec", "90"]);
+  for (const event of ["report", "parked"]) assert.match(out, new RegExp(`EVENT:${event} MONO-821\\b`), out);
+  assert.doesNotMatch(out, /EVENT:(?:dead|stall|spawn-fail|deadline|completed-without-report) MONO-82[123]\b/, out);
+  assert.match(out, /EVENT:(?:dead|spawn-fail) MONO-824\b/, "a background attempt is still watched:\n" + out);
+});
+
 test("MONO-847 (U1): real crashes (abrupt exit, truncated turn, host reboot / reused PID) emit EVENT:dead and never restart", t => {
   const root = makeRoot(t);
   const identity = { packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 4 };

@@ -696,6 +696,9 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     { name: "Claude complex with GPT default", ordinary: "gpt", complex: "claude", complexAttempt: true, expected: "claude-cli" },
     { name: "Claude default with GPT complex", ordinary: "claude", complex: "gpt", expected: "claude-cli" },
     { name: "GPT complex with Claude default", ordinary: "claude", complex: "gpt", complexAttempt: true, expected: "codex-cli" },
+    { name: "MONO-1215 visible Codex", ordinary: "gpt", expected: "codex-cli", visible: "codex" },
+    { name: "MONO-1215 visible Claude", ordinary: "claude", expected: "claude-cli", visible: "claude" },
+    { name: "MONO-1215 visible Antigravity", worker: { engine: "antigravity", model: "gemini-4-neon-high", effort: "high" }, expected: "agy-cli", visible: "antigravity", model: "gemini-4-neon" },
   ];
   await fixture(async ({ scratch, repo, bin, root, pack, request, registry, runtime, git }) => {
     const codex = path.join(bin, "codex");
@@ -713,10 +716,11 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     const { packDefaults } = await import(pathToFileURL(path.join(pack, "scripts/settings.mjs")));
     const defaults = packDefaults(pack).models.roles;
     for (const [index, scenario] of cases.entries()) await t.test(scenario.name, async () => {
-      const { transport, ordinary, complex, complexAttempt, expected, choices, legacy, conflict } = scenario;
+      const { transport, ordinary, complex, complexAttempt, expected, choices, legacy, conflict, visible } = scenario;
       const issue = `MONO-${1000 + index}`;
       const roles = {
         ...(ordinary && { "worker-default": choices ? { engine: "claude", model: "sonnet", effort: "medium" } : { model: ordinary + "-latest" } }),
+        ...(scenario.worker && { "worker-default": scenario.worker }),
         ...(complex && { "worker-complex": complex === "claude" ? { engine: "claude", model: "sonnet", effort: "high" } : { model: "gpt-latest" } }),
         ...(legacy && { "worker-claude": { model: "sonnet", effort: "medium" } }),
       };
@@ -740,6 +744,32 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         assert.equal(refused.status, 1, refused.stderr);
         assert.match(refused.stderr, /complex worker requires --reason/);
       }
+      if (visible) {
+        const title = "Название задачи, которое длиннее шестидесяти четырёх знаков, доступных имени сессии";
+        const prepared = dispatch("--visible-session", title);
+        assert.equal(prepared.status, 0, prepared.stderr);
+        const { spawnAgent, dispatchFile, collector } = JSON.parse(prepared.stdout), entry = registry()[issue];
+        assert.equal(collector.status, "running", collector.reason);
+        process.kill(collector.pid, "SIGTERM");
+        assert.equal(entry.visible, true);
+        for (const field of ["pid", "thread_id", "procStart"]) assert.equal(field in entry, false, `${field}: no process`);
+        assert.equal(entry.transport, expected);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))[issue], 1);
+        assert.deepEqual(fs.readFileSync(entry.log, "utf8").trim().split("\n").map(line => JSON.parse(line).type), ["mono.launch"]);
+        const { task, ...params } = spawnAgent;
+        assert.deepEqual(params, { relation: "child", worktree: "shared", target: visible, model: scenario.model ?? entry.model,
+          effort: entry.effort, name: `${issue} · ${title}`.slice(0, 64).trim() });
+        assert.match(task.split("\n")[0], new RegExp(`«${issue} · ${title}».*rename_session`));
+        for (const part of [dispatchFile, entry.worktree, "mono:delivery"]) assert.ok(task.includes(part), part);
+        const prompt = fs.readFileSync(dispatchFile, "utf8");
+        assert.ok(prompt.includes("<!-- linear:status:waiting -->"));
+        assert.ok(!prompt.includes("Особенности доставки в Claude Code"));
+        for (const flags of [[], ["--visible-session", title]]) {
+          const twin = dispatch(...flags);
+          assert.equal(twin.status, 1); assert.match(twin.stderr, /live worker is still running/);
+        }
+        return;
+      }
       const launched = dispatch(...(complexAttempt ? ["--role", "worker-complex", "--reason", "Fixture reason"] : []));
       if (conflict) {
         const model = ordinary ? defaults[conflict].gpt.model : "sonnet";
@@ -756,6 +786,8 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
       const saved = JSON.parse(fs.readFileSync(path.join(root, "dispatch", `${issue}-a1`, "spawn.json"), "utf8"));
       assert.equal(saved.transport, expected, "dispatch transport");
       assert.equal(entry.transport, expected, "launched transport");
+      assert.ok(entry.pid > 0 && !("visible" in entry) && !("visibleSession" in saved) && !("spawnAgent" in JSON.parse(launched.stdout)), "no flag, no visible session");
+      assert.ok(!fs.readFileSync(entry.dispatchFile, "utf8").includes("linear:status:waiting"));
       const role = complexAttempt ? "worker-complex" : expected === "claude-cli" ? "worker-claude" : "worker-default";
       const family = expected === "claude-cli" ? "claude" : "gpt";
       assert.equal(entry.model_policy.role, role);

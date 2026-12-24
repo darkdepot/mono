@@ -270,6 +270,17 @@ test('MONO-725: repeat Ship publication via fallback .orchestrator without --roo
     } finally { f.cleanup(); }
   }
 
+  // 1a. MONO-1215: a visible Workbench attempt has neither pid nor thread_id; its repeat Ship passes without --root too.
+  {
+    const f = setup({ predecessorsInFallback: false });
+    try {
+      const { pid, thread_id, ...session } = f.entry, cert = certFor('MONO-725');
+      put(path.join(f.root, 'workers.json'), { 'MONO-725': { ...session, visible: true } });
+      recordGreenShip({ root: f.root, worktree: f.worktree }, publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }), f.fallbackShip));
+      assert.equal(publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip).sequence, 2);
+    } finally { f.cleanup(); }
+  }
+
   // 1b. Repeat Ship after resume in the same attempt (registry pid changes from 111 to 222) passes via both .orchestrator and reports/.
   for (const useFallback of [true, false]) {
     const f = setup({ predecessorsInFallback: useFallback });
