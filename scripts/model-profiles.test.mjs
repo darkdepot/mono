@@ -18,7 +18,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const defaults = packDefaults().models.roles;
 const host = 'claude-code';
 const claude = number => ['claude', 'fixture', number].join('-');
-const launchRoles = Object.keys(defaults).filter(role => role.startsWith('stage-') || ['scout', 'second-voice', 'qa'].includes(role));
+const launchRoles = Object.keys(defaults).filter(role => role.startsWith('stage-') || ['scout', 'idea-helper', 'second-voice', 'qa'].includes(role));
 
 function workspace(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-profiles-')));
@@ -134,9 +134,9 @@ test('a provider the launch would refuse skips the role and blocks writing', t =
 test('one unsuitable or malformed role leaves the other roles running', t => {
   const f = workspace(t);
   const file = f.product('one');
-  f.profile({ 'second-voice': { engine: 'antigravity', model: 'gemini-fixture' }, scout: 'broken', qa: { effort: 'max' },
+  f.profile({ 'second-voice': { effort: 'turbo' }, scout: 'broken', qa: { effort: 'max' },
     'stage-design': { model: null }, 'stage-research': { effort: 4 }, 'stage-discovery': { extra: true } });
-  assert.throws(() => agentRoute({ role: 'second-voice', host, file }), /second-voice.*unsupported engine/);
+  assert.throws(() => agentRoute({ role: 'second-voice', host, file }), /second-voice.*unsupported effort/);
   assert.equal(agentRoute({ role: 'qa', host, file }).effort, 'max');
   for (const role of ['scout', 'stage-design', 'stage-research', 'stage-discovery'])
     assert.deepEqual(agentRoute({ role, host, file }), roleRoute(role, {}, { host }));

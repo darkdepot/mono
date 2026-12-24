@@ -851,7 +851,7 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
     checkLaunch({ role: 'scout', kind: 'code', name: 'mono:code-scout', file: ${JSON.stringify(f.config)}, session: ${JSON.stringify(wbEnv.CLAUDE_SESSION_ID)} }, { engine: 'claude', model: 'sonnet', effort: 'medium' });
   `], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
   assert.equal(scoutCheck.status, 1, `custom-provider scout must refuse at launch: ${scoutCheck.stdout}`);
-  assert.match(scoutCheck.stderr, /scout.*native Claude/);
+  assert.match(scoutCheck.stderr, /scout.*native route/);
 
   // Normal upgrade from an existing ready.json (even when prior ready.json held a different legacy fingerprint) passes cleanly.
   const upgrade = await installPack({ ...installOpts, tag: f.v12.tag, commit: f.v12.sha }, overrides);

@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, engineFamily, explicitWorkerRoute, isMain, modelFamily, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
+import { atomicJson, explicitWorkerRoute, isMain, modelFamily, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, modelRolesInChoice, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
@@ -337,12 +337,12 @@ function reviewWarnings(config, packRoot, hosts = HOSTS) {
     }
     const voice = role('second-voice');
     if (!voice) continue;
-    const family = engineFamily(voice.engine);
+    const family = modelFamily(voice, packRoot);
     const authors = [];
     if (family === models.hostFamilies[host]) authors.push('сессия ' + host);
     if (host === 'claude-code') {
       for (const stage of Object.keys(models.roles).filter(name => name.startsWith('stage-'))) {
-        if (engineFamily(role(stage)?.engine) === family) authors.push(stage);
+        if (modelFamily(role(stage), packRoot) === family) authors.push(stage);
       }
     }
     if (authors.length) warnings.add(`second-voice (${voice.model}): противовес той же семьи (${authors.join(', ')})`);
