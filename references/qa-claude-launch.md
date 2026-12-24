@@ -9,7 +9,9 @@
 
 В обоих режимах (обычном Claude Code и Workbench) используется общая плагинная роль `mono:qa` (`agents/qa.md`): файлы в `~/.claude*/agents` не создаются, а продукт, конфиг, корень установленного пака, ожидания и рецепт передаются в задании запуска. По умолчанию `mono:qa` работает на модели и усилии из шапки `agents/qa.md`; если в настройках продукта для `qa` выбраны другая модель или усилие, передай отличающиеся параметры `model` и/или `effort` при вызове `Agent` (их возвращает `agentParams` команды `launch-claude`; совпадающие с шапкой не передавай). Для публикации в Linear используются инструменты текущего подключения оркестратора (`PostComment`, `RetrieveEntities`, `PrepareFileUpload`, `CreateAttachmentFromUpload`).
 
-В Workbench возьми `root` и `config` из [проверки сессии](workbench.md). До открытия прохода прочитай задачу через `RetrieveEntities` и сверь ключ, UUID, проект, команду и пространство. При наличии проекта сначала прочитай его. При подготовке ожиданий перенеси `workbench` из `product`, ключ и UUID задачи, UUID проекта или `null`, версию и область проверки по [правилам Workbench](workbench.md). Добавь к `launch-claude` те же `--session`, `--target` (с `issue` и `issueId`) и при наличии `--read`. После первой строки запуска добавь `mono-qa scope: <launch.scope> <launch.head>`, затем строку поручения. В этой же сессии передавай `--launch-id <launch.id>` всем командам `progress` и `publish --part report`. Продолжай открытый проход через `progress start`. Для нового прохода повтори `launch-claude`.
+В Workbench сначала попробуй [отдельную сессию QA](#отдельная-сессия-qa-в-workbench). Помощник ниже остаётся запасным путём.
+
+Для помощника в Workbench возьми `root` и `config` из [проверки сессии](workbench.md). До открытия прохода прочитай задачу через `RetrieveEntities` и сверь ключ, UUID, проект, команду и пространство. При наличии проекта сначала прочитай его. При подготовке ожиданий перенеси `workbench` из `product`, ключ и UUID задачи, UUID проекта или `null`, версию и область проверки по [правилам Workbench](workbench.md). Добавь к `launch-claude` те же `--session`, `--target` (с `issue` и `issueId`) и при наличии `--read`. После первой строки запуска добавь `mono-qa scope: <launch.scope> <launch.head>`, затем строку поручения. В этой же сессии передавай `--launch-id <launch.id>` всем командам `progress` и `publish --part report`. Продолжай открытый проход через `progress start`. Для нового прохода повтори `launch-claude`.
 
 ## Открытие и сверка сессии
 
@@ -73,6 +75,34 @@
    [QA publication](../skills/orchestrator/references/delivery.md#публикация-qa). Подтверждение
    требует совпавшей итоговой сверки того же помощника и сохранённого отчёта.
    Проверки `verify-claude` служат для сверки по ходу прохода.
+
+## Отдельная сессия QA в Workbench
+
+В Claude Workbench QA идёт обычной сессией, которую владелец видит и куда может писать.
+
+Открывает оркестратор из главной сессии:
+
+1. **Модель**: возьми `engine`, `model` и `effort` роли из `agent-launch.mjs check --host claude-code --role qa --config <config> --name mono:qa --session <session> --target <target>` (`target` с `issue` и `issueId`) и найди модель в `list_agent_models`.
+2. **Запасной путь**: модели нет в списке, роль не на Claude или `spawn_agent` отказал. Запусти QA прежним способом (для Claude помощник `mono:qa` выше) и скажи владельцу причину и что отдельной сессии не будет.
+3. **Запуск**: `spawn_agent` с `relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target` (программа) и `model` (`id`) из списка, `effort` роли. Свою копию продукта QA создаст сама через `qa.mjs copy`. В `task`:
+   - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
+   - прочитать целиком и выполнить `<корень>/skills/qa/SKILL.md` и этот раздел;
+   - корень пака, `root`, `config`, ссылка на задачу, её `issueId` и `projectId`, `head`, `base`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки, если она идёт;
+   - тестовый адрес, аккаунт и пространство из рецепта и строка «Никаких тестовых записей на боевом»;
+   - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
+4. **Архив**: после ответа сессии проверь результат `confirm-publication` и комментарий в Linear, затем вызови `archive_agent` с `stop: true`. Не опубликовано: напиши в ту же сессию через `message_agent`, в архив не убирай. Перепроверка новой сборки идёт новой сессией.
+
+Дальше работает сессия QA:
+
+1. Назови сессию, войди по [Mono в Linear Workbench](workbench.md) и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
+2. Подготовь ожидания по [правилам Workbench](workbench.md) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани через `qa.mjs publish --part expected`.
+3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](workbench.md#модель-этапа)) и открой проход: `qa.mjs open --config <config> --family claude --model <модель> --effort <усилие> --target <target> --main-video <evidenceRoot>/<scope>-main.mp4` (для `no-behavior` вместо видео `--video-omission-reason <причина>`). Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
+4. Проведи проход, передавая `--launch-id <launch.id>` в `copy`, `progress` и `publish --part report`. После паузы или остановки сначала выполни `check-owner`, как в разделе ниже, затем `progress start` (кроме короткой проверки).
+5. Сохрани отчёт через `publish --part report`, закрой и подтверди проход сам. Если есть отчёт Ship, добавь `--ship-report <file>` там, где он указан:
+   - **С видео**: `progress settle --config <config> --launch-id <launch.id> [--ship-report <file>]`, затем опубликуй комментарий с телом из `publication-body --launch-id <launch.id>` и главное видео в ресурсах задачи. Прочитай их обратно, скачай видео и выполни `confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <file> --attachment-id <id> --downloaded-file <path>`.
+   - **Короткая проверка (`no-behavior`)**: команд `progress` нет, проход закрывает сам отчёт. Опубликуй комментарий с телом из `publication-body --launch-id <launch.id>` без вложения, прочитай его обратно и выполни `confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <file> [--ship-report <file>]`.
+
+   `verify-claude` и `publication-claude-*` нужны только помощнику.
 
 ## Сессия владельца
 

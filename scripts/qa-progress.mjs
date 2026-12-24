@@ -153,7 +153,7 @@ export function openQaPass(input) {
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
     const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior',
       ...(expected.mode !== undefined ? { mode: expected.mode } : {}) });
-    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: input.workbench && opened.launch.id,
+    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: (input.workbench || input.checkExpected) && opened.launch.id,
       itemsFile: input.family === 'gpt' && path.join(path.dirname(file), `gpt-${opened.launch.id}`, 'items.jsonl') }) : null;
     if (!resumable && archiveProgress(file, scope, now)) {
       fs.unlinkSync(file);

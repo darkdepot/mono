@@ -499,19 +499,21 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       return { ...current, productRoot: binding.productRoot };
     }
     if (role === 'QA') {
-      need(!['open', 'check-owner', 'launch-gpt', 'publish-gpt'].includes(command),
-        'в Workbench используйте launch-claude с проверенным поручением');
-      if (ctx.client === 'antigravity' && (command === 'launch-claude' || command?.startsWith('progress ') ||
+      need(!['launch-gpt', 'publish-gpt'].includes(command),
+        'в Workbench используйте open или launch-claude с проверенным поручением');
+      // MONO-1216: `open` and `check-owner` belong to a QA session of its own, under the target check of `launch-claude`.
+      const opening = ['open', 'check-owner', 'launch-claude'].includes(command);
+      if (ctx.client === 'antigravity' && (opening || command?.startsWith('progress ') ||
           (command === 'publish' && args.part === 'report') ||
           ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command))) {
         need(false, 'в Antigravity Workbench недоступны проверки помощника QA Claude');
       }
-      if (command === 'launch-claude' || (command === 'publish' && args.part === 'expected')) {
+      if (opening || (command === 'publish' && args.part === 'expected')) {
         return expected => {
           try {
-            const value = command === 'launch-claude' ? expected : (expected ?? json(args.file));
-            const target = command === 'launch-claude' && args.target ? JSON.parse(args.target) : undefined;
+            const value = opening ? expected : (expected ?? json(args.file));
+            const target = opening && args.target ? JSON.parse(args.target) : undefined;
             checkExpected(ctx, args, value, target);
             return value;
           } catch (error) {
@@ -524,9 +526,10 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
           ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
-        need(launch.workbench?.session === ctx.session &&
+        const ownSession = launch.family === 'claude' && !launch.agent && !launch.workbench;
+        need(ownSession || launch.workbench?.session === ctx.session &&
           (launch.agent === ctx.bundle.roles.qa.name || launch.agent === 'mono:qa' || wbName(launch.agent)),
-          'нет текущего поручения QA. Используйте launch-claude');
+          'нет текущего поручения QA. Используйте open или launch-claude');
         return launch.id;
       }
       if (command === 'state-write') {
