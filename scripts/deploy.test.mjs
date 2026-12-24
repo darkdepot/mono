@@ -94,13 +94,17 @@ test('latest Ship marker on this head admits resolved replies and ignores earlie
 test('invalid deploy block refuses; QA beforeMerge without proof refuses',async t=>{
  const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));for(const bad of [null,{},{targets:[]},{targets:[{kind:'vercel'}]}]){cfg.deploy=bad;fs.writeFileSync(f.config,JSON.stringify(cfg));await assert.rejects(f.call('merge'),/deploy:/);}assert.equal(f.read().calls.length,0);cfg.deploy={targets:[web]};cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));assert.match((await f.call('merge')).reason,/QA:/);
 });
-for(const scenario of ['drop migration','no browser','stale browser','different browser deployment'])test(`night waits without merge: ${scenario}`,async t=>{
- const f=fixture(t);if(scenario==='drop migration')f.mutate(s=>s.files=[{filename:'migrations/one.sql',patch:'+DROP TABLE users;'}]);
- const mark=scenario==='stale browser'?{id:'old',at:T-600001}:scenario==='different browser deployment'?{id:'new',at:T}:{id:'old',at:T};
- const r=await f.call('merge',{afk:true,...(scenario==='no browser'?{}:{browserReady:mark})});assert.equal(r.state,'waiting-morning');assert.equal(f.read().merged,false);
+test('night waits without merge on drop migration',async t=>{
+ const f=fixture(t);f.mutate(s=>s.files=[{filename:'migrations/one.sql',patch:'+DROP TABLE users;'}]);
+ const r=await f.call('merge',{afk:true,browserReady:{id:'old',at:T}});assert.equal(r.state,'waiting-morning');assert.equal(f.read().merged,false);
 });
-test('night with fresh signed-in browser mark merges; transient project flag settles, persistent mismatch refuses',async t=>{
- const f=fixture(t);f.mutate(s=>s.flagSequence=[false,false,true]);await f.call('merge',{afk:true,browserReady:{id:'old',at:T}});assert.equal(f.savedRun().targets[0].browserReady.id,'old');
+for(const scenario of ['no browser','stale browser','different browser deployment'])test(`MONO-1165 C: night merges web target without waiting for browser: ${scenario}`,async t=>{
+ const f=fixture(t);
+ const mark=scenario==='stale browser'?{id:'old',at:T-600001}:scenario==='different browser deployment'?{id:'new',at:T}:{id:'old',at:T};
+ const r=await f.call('merge',{afk:true,...(scenario==='no browser'?{}:{browserReady:mark})});assert.equal(r.state,'merged');assert.equal(f.read().merged,true);
+});
+test('night ignores legacy browserReady and merges; transient project flag settles, persistent mismatch refuses',async t=>{
+ const f=fixture(t);f.mutate(s=>s.flagSequence=[false,false,true]);const r=await f.call('merge',{afk:true,browserReady:{id:'old',at:T}});assert.equal(r.state,'merged');assert.equal(f.read().merged,true);
 });
 test('persistent Vercel rollback mismatch blocks merge after bounded 30s',async t=>{
  const f=fixture(t);f.mutate(s=>s.project.autoAssignCustomDomains=false);await assert.rejects(f.call('merge'),/disagree/);assert.equal(f.read().merged,false);assert.equal(f.read().clock,T+30000);
@@ -296,8 +300,8 @@ test('round3: PR activity timestamp cannot hide comments after actual Ship body 
  const at=n=>new Date(T+n).toISOString();const data={snapshot:{viewer:'owner',reviews:[],threads:[]},issueComments:[{body:'new owner concern',created_at:at(100)}],reviewComments:[],pr:{user:{login:'owner'},body:`<!-- mono:ship -->\n<!-- mono:ship body head=${H} published=${at(0)} -->\nbody\n<!-- /mono:ship body -->`,updated_at:at(100)}};
  assert.equal(afterShip(data,H).length,1);data.issueComments[0]={body:'edited concern',created_at:at(-100),updated_at:at(100)};assert.equal(afterShip(data,H).length,1);
 });
-test('round3: browser readiness is fresh at the actual merge after slow GitHub reads',async t=>{
- const f=fixture(t);f.mutate(s=>s.advanceOnSnapshot=true);const r=await f.call('merge',{afk:true,browserReady:{id:'old',at:T}});assert.equal(r.state,'waiting-morning');assert.equal(f.read().merged,false);
+test('MONO-1165 C: AFK web merge proceeds after slow GitHub reads without waiting for browser readiness',async t=>{
+ const f=fixture(t);f.mutate(s=>s.advanceOnSnapshot=true);const r=await f.call('merge',{afk:true,browserReady:{id:'old',at:T}});assert.equal(r.state,'merged');assert.equal(f.read().merged,true);
 });
 
 for (const state of ['missing', 'null', 'no-code', 'red', 'other-sha']) test(`attempt2: ${state} landing result cannot authorize delivery`, async t => {
@@ -2209,15 +2213,14 @@ test('MONO-673: a failed final read waits with the GitHub reason and can retry t
   assert.equal(merges(f), 1);
 });
 
-test('MONO-673: an AFK browser approval expiring during the final read prevents merge', async t => {
+test('MONO-1165 C: AFK web merge proceeds even if legacy browserReady ages during final read', async t => {
   const f = fixture(t);
   guarded(f);
   f.mutate(s => { s.onLandingCheck = { state: { advanceOnSnapshot: 2_000 } }; });
 
   const result = await f.call('merge', { afk: true, browserReady: { id: 'old', at: T - 599_000 } });
-  assert.equal(result.state, 'waiting-morning');
-  assert.equal(merges(f), 0);
-  assert.deepEqual(runFiles(f), []);
+  assert.equal(result.state, 'merged');
+  assert.equal(merges(f), 1);
 });
 
 function lateFixture(comment = pr437) {
@@ -3657,7 +3660,7 @@ test('MONO-777: corrective merge refuses green/pending tip, validated open run, 
       s.checks[0].checkSuite.commit.oid = F;
       s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
     });
-    await assert.rejects(f.call('merge', reqB), /landing tip is red; corrective authorization required/);
+    await assert.rejects(f.call('merge', reqB), /landing tip validation unfinished/);
     assert.equal(f.read().prs[2].merged, false);
     // Once M turns green, B merges without global openOthers blocking.
     f.mutate(s => { s.landingBySha[M] = 'green'; });
@@ -4879,4 +4882,87 @@ test('MONO-1150 review 4: scenario-only browser rollback reports scenario failur
   assert.equal(rb.state, 'rolled-back');
   assert.match(rb.lines[0], /сценарий задачи в браузере/i);
   assert.doesNotMatch(rb.lines[0], /быстрая проверка домена/i);
+});
+
+test('MONO-1165 A: pending main landing check gives distinct unfinished error instead of red tip', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const cfg = JSON.parse(fs.readFileSync(f.config));
+  cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
+  fs.writeFileSync(f.config, JSON.stringify(cfg));
+  f.mutate(s => { s.main = OLD; s.landingBySha = { [OLD]: 'pending', [M]: 'green' }; });
+
+  await assert.rejects(f.call('merge'), error => {
+    assert.match(error.message, /landing tip validation unfinished/);
+    assert.doesNotMatch(error.message, /landing tip is red/);
+    return true;
+  });
+  assert.equal(f.read().merged, false);
+
+  f.mutate(s => { s.landingBySha[OLD] = 'red'; });
+  await assert.rejects(f.call('merge'), /landing tip is red; corrective authorization required/);
+  assert.equal(f.read().merged, false);
+
+  f.mutate(s => { s.landingBySha[OLD] = 'green'; });
+  const merged = await f.call('merge');
+  assert.equal(merged.state, 'merged');
+  assert.equal(f.read().merged, true);
+});
+
+test('MONO-1165 E: already-merged PR with merge build on domain rolls back to previous READY production build and falls back when none exists', async t => {
+  const f = fixture(t);
+  f.mutate(s => {
+    const older = { ...s.deployments.old, id: 'older', url: 'older.vercel.app', createdAt: T - 20_000, readyAt: T - 19_000 };
+    const prev = { ...s.deployments.old, createdAt: T - 10_000, readyAt: T - 9_000 };
+    const errored = { ...s.deployments.old, id: 'err', url: 'err.vercel.app', readyState: 'ERROR', createdAt: T - 2_000 };
+    const preview = { ...s.deployments.old, id: 'prev', url: 'prev.vercel.app', target: 'preview', createdAt: T - 1_000 };
+    s.deployments.old = prev;
+    s.deployments.older = older;
+    s.merged = true;
+    s.domain = s.deployments.new;
+    s.project.targets.production = s.deployments.new;
+    s.project.latestDeployments = [s.deployments.new, preview, errored, prev, older];
+    s.health = 1;
+  });
+
+  const merged = await f.call('merge', { alreadyMerged: true });
+  assert.equal(merged.state, 'merged');
+  assert.equal(f.savedRun().targets[0].baseline.id, 'old');
+
+  await f.call('prove');
+  await f.call('prove');
+  f.mutate(s => { s.health = 0; });
+  const rb = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rb.state, 'rolled-back');
+  assert.equal(f.read().domain.id, 'old');
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).rollback.id, 'old');
+  assert.ok(f.read().calls.some(c => c[0] === 'vercel' && c[1] === 'rollback' && c[2] === 'old'));
+
+  // When no pre-merge READY production deployment is listed, keep existing behavior without adding a new refusal.
+  const f2 = fixture(t);
+  f2.mutate(s => {
+    s.merged = true;
+    s.domain = s.deployments.new;
+    s.project.targets.production = s.deployments.new;
+    s.project.latestDeployments = [s.deployments.new];
+  });
+  const merged2 = await f2.call('merge', { alreadyMerged: true });
+  assert.equal(merged2.state, 'merged');
+  assert.equal(f2.savedRun().targets[0].baseline.id, 'new');
+});
+
+test('MONO-1165 addendum: branch-rule BLOCKED with unresolved thread reports thread and PR link, and merges after resolve', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  f.mutate(s => {
+    s.mergeState = 'BLOCKED';
+    s.threads = [{ id: 'T-cq-1', isResolved: false, comments: [{ id: 'C1', author: { login: 'greptile-apps[bot]' }, body: 'P2: nit' }] }];
+  });
+  await assert.rejects(f.call('merge'), /unresolved review thread T-cq-1.*https:\/\/github\.com\/test\/product\/pull\/1/);
+  assert.equal(f.read().merged, false);
+
+  f.mutate(s => {
+    s.threads[0].isResolved = true;
+    s.mergeState = 'CLEAN';
+  });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(f.read().merged, true);
 });

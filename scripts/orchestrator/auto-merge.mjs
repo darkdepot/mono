@@ -10,11 +10,12 @@ import path from 'node:path';
 import process from 'node:process';
 import { execFileSync } from 'node:child_process';
 import { REVIEW_PRODUCER, atomicJson, digest, isMain, readJson, shipBotChecks, stateRoot } from '../runtime.mjs';
-import { CONFIG_FILE, deliveryConfig, productId, readBaseConfig, readGateConfig } from '../settings.mjs';
+import { CONFIG_FILE, deliveryConfig, packDefaults, productId, readBaseConfig, readGateConfig } from '../settings.mjs';
 import {
   ShipPending,
   evaluateShip,
   isBotCheck,
+  isReviewBot,
   latestChecksForHead,
   readShipSnapshot,
   requiredShipChecks,
@@ -23,8 +24,8 @@ import {
 } from '../gate.mjs';
 import { protectedInput, workerGrants } from '../decision-storage.mjs';
 import { qaDeliveryState, testerMode } from '../qa-gate.mjs';
-import { recordGreenShip } from '../late-pr-remarks.mjs';
-import { gh, ghJson } from '../pr-publications.mjs';
+import { isShipReply, recordGreenShip } from '../late-pr-remarks.mjs';
+import { gh, ghJson, urgentRemark } from '../pr-publications.mjs';
 import { requestFromAttempt, runDeploy } from '../deploy.mjs';
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from '../ship-certificate.mjs';
 import { findShipReportFile } from '../delivery-state.mjs';
@@ -317,15 +318,26 @@ export async function approvedReviewHead(snapshot, head, approval = {}, io = {})
   return { ok: true, approvedHead: matching.commitId, source: 'github-review', reason: null };
 }
 
-function unresolvedReviewThread(snapshot) {
-  if (!Array.isArray(snapshot?.threads)) {
-    return { ok: false, reason: 'review thread evidence unavailable' };
-  }
-  const open = snapshot.threads.find(thread => thread?.isResolved !== true);
-  if (open) {
-    return { ok: false, reason: `unresolved review thread ${open.id ?? 'unknown'}` };
-  }
-  return { ok: true, reason: null };
+const UNRESOLVED_THREAD_ERROR = /unresolved.*(?:review )?thread|(?:review threads?|conversations?|comments?).*resolved/i;
+const prLinkOf = (repo, pr) => (repo && pr ? `https://github.com/${repo}/pull/${pr}` : null);
+
+function isBlockingUnresolvedThread(thread, snapshot, policy = {}) {
+  if (thread?.isResolved === true) return false;
+  const botNames = [...new Set([...(policy.botChecks ?? []), ...packDefaults().reviewBots.recognized])];
+  const checks = [...(snapshot?.checks ?? []), ...(snapshot?.ciHistory ?? []).flatMap(item => item.checks ?? [])];
+  const rootAuthor = thread?.comments?.[0]?.author;
+  if (!rootAuthor || !isReviewBot(rootAuthor, botNames, checks)) return true;
+  return (thread.comments ?? []).some(comment =>
+    comment?.pullRequestReview?.state !== 'PENDING' && !isShipReply(comment, snapshot?.viewer) && urgentRemark(comment?.body ?? ''),
+  );
+}
+
+function unresolvedReviewThread(snapshot, policy = {}, { repo = null, pr = null, includeNonUrgentBots = false } = {}) {
+  if (!Array.isArray(snapshot?.threads)) return { ok: false, reason: 'review thread evidence unavailable', openThreadIds: [] };
+  const openThreads = snapshot.threads.filter(t => (includeNonUrgentBots ? t?.isResolved !== true : isBlockingUnresolvedThread(t, snapshot, policy)));
+  if (!openThreads.length) return { ok: true, reason: null, openThreadIds: [] };
+  const firstId = openThreads[0].id ?? 'unknown', link = prLinkOf(repo, pr);
+  return { ok: false, threadId: firstId, openThreadIds: openThreads.map(t => t.id ?? 'unknown'), reason: `unresolved review thread ${firstId}${link ? ` (${link})` : ''}` };
 }
 
 function loadProductConfig({ config = null, configPath = null, worktree = null, head = null, baseRef = null }) {
@@ -437,21 +449,24 @@ function resolveJudgment({ judgment = null, judgmentFile = null, head, root = nu
   return { head };
 }
 
-function hasPendingChecksWithoutFailure(snapshot, head, policy = {}) {
-  if (!snapshot || snapshot.head !== head || snapshot.state !== 'OPEN') return false;
-  if (snapshot.mergeable === 'CONFLICTING' || ['DIRTY', 'BEHIND', 'DRAFT', 'HAS_HOOKS'].includes(snapshot.mergeStateStatus)) {
-    return false;
-  }
-  if (!unresolvedReviewThread(snapshot).ok) return false;
+function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = null } = {}) {
+  const link = prLinkOf(repo, pr), suffix = link ? ` (${link})` : '';
+  if (!snapshot) return { kind: 'obstacle', reason: `PR snapshot unavailable${suffix}` };
+  if (snapshot.state !== 'OPEN') return { kind: 'obstacle', reason: `PR is ${snapshot.state}${suffix}` };
+  if (snapshot.head !== head) return { kind: 'obstacle', reason: `PR head moved to ${snapshot.head ?? 'unknown'}${suffix}` };
+  if (snapshot.mergeable === 'CONFLICTING' || snapshot.mergeStateStatus === 'DIRTY') return { kind: 'obstacle', reason: `PR has merge conflicts${suffix}` };
+  if (['BEHIND', 'DRAFT', 'HAS_HOOKS'].includes(snapshot.mergeStateStatus)) return { kind: 'obstacle', reason: `PR merge state ${snapshot.mergeStateStatus}${suffix}` };
   const decisions = new Map();
   for (const review of [...(snapshot.reviews ?? [])].sort((a, b) =>
     (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
     if (review.user?.login) decisions.set(review.user.login, review.state);
   }
-  for (const decision of decisions.values()) {
-    if (decision === 'CHANGES_REQUESTED') return false;
+  for (const [reviewer, decision] of decisions) {
+    if (decision === 'CHANGES_REQUESTED') return { kind: 'obstacle', reason: `outstanding changes requested by ${reviewer}${suffix}` };
   }
+  const blockingThreads = unresolvedReviewThread(snapshot, policy, { repo, pr });
+  if (!blockingThreads.ok) return { kind: 'thread', reason: blockingThreads.reason, openThreadIds: blockingThreads.openThreadIds };
   const onHead = latestChecksForHead(snapshot.checks ?? [], head);
   const required = requiredShipChecks(snapshot, policy);
   const checkName = check => check.name ?? check.context;
@@ -463,18 +478,24 @@ function hasPendingChecksWithoutFailure(snapshot, head, policy = {}) {
     : ['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED'].includes(check.status);
   const isOptional = check => isBotCheck(check, snapshot, policy) || (required.length > 0 && !required.includes(checkName(check)));
 
-  let pendingFound = onHead.length === 0 || snapshot.mergeable === 'UNKNOWN' || snapshot.mergeStateStatus === 'UNKNOWN';
+  let pendingFound = onHead.length === 0 || snapshot.mergeable === 'UNKNOWN' || snapshot.mergeStateStatus === 'UNKNOWN', optionalPending = false;
   for (const check of onHead) {
-    if (isOptional(check)) continue;
+    if (isOptional(check)) { optionalPending ||= isPending(check); continue; }
     if (isPending(check)) { pendingFound = true; continue; }
-    if (!isPassing(check)) return false;
+    if (!isPassing(check)) return { kind: 'obstacle', reason: `check ${checkName(check)} failed${suffix}` };
   }
   for (const name of required) {
     const matches = onHead.filter(check => checkName(check) === name && !isBotCheck(check, snapshot, policy));
     if (!matches.length || matches.some(isPending)) { pendingFound = true; continue; }
-    if (!matches.some(isPassing)) return false;
+    if (!matches.some(isPassing)) return { kind: 'obstacle', reason: `required check ${name} failed${suffix}` };
   }
-  return pendingFound || snapshot.mergeStateStatus === 'BLOCKED';
+  if (pendingFound || (snapshot.mergeStateStatus === 'UNSTABLE' && optionalPending)) return { kind: 'pending', reason: null };
+  if (snapshot.mergeStateStatus === 'BLOCKED') {
+    const anyOpen = unresolvedReviewThread(snapshot, policy, { repo, pr, includeNonUrgentBots: true });
+    return anyOpen.ok ? { kind: 'pending', reason: null } : { kind: 'thread', reason: `${anyOpen.reason} (blocked by GitHub branch rule)`, openThreadIds: anyOpen.openThreadIds };
+  }
+  if (snapshot.mergeStateStatus === 'CLEAN' || snapshot.mergeStateStatus === 'UNSTABLE') return { kind: 'clean', reason: null };
+  return { kind: 'obstacle', reason: `merge state ${snapshot.mergeStateStatus ?? 'unknown'}${suffix}` };
 }
 
 function attemptEvidenceContext(entry, config, options = {}) {
@@ -586,6 +607,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   const pollCiMs = io.pollCiMs ?? AUTO_MERGE_POLL_CI_MS;
   const pollQueueMs = io.pollQueueMs ?? AUTO_MERGE_POLL_QUEUE_MS;
   const pollQaMs = io.pollQaMs ?? AUTO_MERGE_POLL_QA_MS;
+  const pollThreadsMs = io.pollThreadsMs ?? pollQaMs;
 
   if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
 
@@ -596,17 +618,19 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   const previous = readAutoMergeState(stateFile);
   if (previous && SHA40.test(previous.head ?? '')) {
     const isTerminal = ['closed', 'merged-awaiting-deploy'].includes(previous.status) ||
-      (previous.status === 'stopped' && previous.reviewBlocked !== true);
+      (previous.status === 'stopped' && previous.reviewBlocked !== true && previous.threadsBlocked !== true);
+    const isThreadBackoff = previous.status === 'stopped' && previous.threadsBlocked === true &&
+      Number.isFinite(previous.nextAt) && nowMs < previous.nextAt;
     const isBackingOff = ['waiting-ci', 'waiting-qa', 'waiting-queue', 'awaiting-validation'].includes(previous.status) &&
       Number.isFinite(previous.nextAt) && nowMs < previous.nextAt;
-    if ((isTerminal || isBackingOff) && previous.shipStamp?.head === previous.head) {
+    if ((isTerminal || isThreadBackoff || isBackingOff) && previous.shipStamp?.head === previous.head) {
       const currentShip = readJsonWithStamp(previous.shipFile);
       const currentShipHead = typeof currentShip?.data?.head === 'string' ? currentShip.data.head : null;
       if (currentShip &&
           currentShipHead === previous.head &&
           sameStamp(currentShip.stamp, previous.shipStamp) &&
           (!previous.configFile || statStampMatch(previous.configFile, previous.configStamp))) {
-        return isTerminal
+        return (isTerminal || isThreadBackoff)
           ? { action: 'skip', reason: previous.status, state: previous }
           : { action: 'wait', reason: previous.status, nextAt: previous.nextAt };
       }
@@ -660,7 +684,10 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     if (['closed', 'merged-awaiting-deploy'].includes(previous.status)) {
       return { action: 'skip', reason: previous.status, state: previous };
     }
-    if (previous.status === 'stopped' && previous.reviewBlocked !== true) {
+    if (previous.status === 'stopped' && previous.reviewBlocked !== true && previous.threadsBlocked !== true) {
+      return { action: 'skip', reason: previous.status, state: previous };
+    }
+    if (previous.status === 'stopped' && previous.threadsBlocked === true && Number.isFinite(previous.nextAt) && nowMs < previous.nextAt) {
       return { action: 'skip', reason: previous.status, state: previous };
     }
     if (
@@ -706,6 +733,21 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       ...next,
     }, { durable: !EPHEMERAL_STATUSES.has(next?.status) });
   };
+
+  const saveThreadStop = (reason, openThreadIds) => saveState({
+    status: 'stopped', threadsBlocked: true, reason, ...(openThreadIds?.length ? { openThreadIds } : {}), nextAt: now() + pollThreadsMs,
+  });
+  if (previous?.head === request.head && previous.status === 'stopped' && previous.threadsBlocked === true) {
+    const botChecks = shipBotChecks(config);
+    try {
+      const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
+      const state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr });
+      if (state.kind === 'thread') { saveThreadStop(state.reason, state.openThreadIds); return { action: 'skip', reason: 'stopped', state: readAutoMergeState(stateFile) ?? previous }; }
+    } catch {
+      saveThreadStop(previous.reason, previous.openThreadIds);
+      return { action: 'skip', reason: 'stopped', state: readAutoMergeState(stateFile) ?? previous };
+    }
+  }
 
   // MONO-1110: require the same passing Mono review receipt for the exact head as autoMergePr.
   const approval = await (io.approvedReviewHead ?? approvedReviewHead)(
@@ -836,6 +878,10 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       saveState({ status: 'waiting-qa', reason: merged.reason ?? 'waiting QA', nextAt: now() + pollQaMs });
       return { action: 'wait', reason: 'waiting-qa', detail: merged.reason };
     }
+    if (merged?.state === 'blocked' && /^PR file list (?:unavailable|incomplete)\b/i.test(merged.reason ?? '')) {
+      saveState({ status: 'waiting-queue', reason: merged.reason, nextAt: now() + pollQueueMs });
+      return { action: 'wait', reason: 'waiting-queue', detail: merged.reason };
+    }
     if (merged?.state === 'waiting-remarks') {
       saveState({ status: 'waiting-queue', reason: merged.reason ?? 'waiting remarks read', nextAt: now() + pollQueueMs });
       return { action: 'wait', reason: 'waiting-remarks', detail: merged.reason };
@@ -852,16 +898,35 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       saveState({ status: 'waiting-queue', reason: message, nextAt: now() + pollQueueMs });
       return { action: 'wait', reason: 'waiting-queue', detail: message };
     }
+    if (/landing tip validation unfinished/i.test(message)) {
+      saveState({ status: 'waiting-ci', reason: message, nextAt: now() + pollCiMs });
+      return { action: 'wait', reason: 'waiting-ci', detail: message };
+    }
+    if (
+      !/^deploy:\s/i.test(message) &&
+      /\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|connection reset|TLS handshake timeout|error connecting to|HTTP 50[0234]|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i.test(message)
+    ) {
+      saveState({ status: 'waiting-queue', reason: message, nextAt: now() + pollQueueMs });
+      return { action: 'wait', reason: 'waiting-queue', detail: message };
+    }
+    if (UNRESOLVED_THREAD_ERROR.test(message)) {
+      const link = prLinkOf(request.repo, binding.pr);
+      const reason = link && !message.includes(link) ? `${message} (${link})` : message;
+      saveThreadStop(reason);
+      return { action: 'stopped', reason };
+    }
     if (/checks unfinished or red|merge state is not clean/i.test(message)) {
       const botChecks = shipBotChecks(config);
       try {
         const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
-        if (hasPendingChecksWithoutFailure(snapshot, request.head, { botChecks })) {
+        const state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr });
+        if (state.kind === 'pending' || state.kind === 'clean') {
           saveState({ status: 'waiting-ci', reason: message, nextAt: now() + pollCiMs });
           return { action: 'wait', reason: 'waiting-ci', detail: message };
         }
+        if (state.kind === 'thread') { saveThreadStop(state.reason, state.openThreadIds); return { action: 'stopped', reason: state.reason }; }
+        if (state.reason) { saveState({ status: 'stopped', reason: state.reason }); return { action: 'stopped', reason: state.reason }; }
       } catch {
-        // Transient GitHub API error while classifying pending vs red: retry on the CI poll cadence.
         saveState({ status: 'waiting-ci', reason: message, nextAt: now() + pollCiMs });
         return { action: 'wait', reason: 'waiting-ci', detail: message };
       }
@@ -951,8 +1016,8 @@ export async function autoMergePr(
       return { merged: false, blocked: true, head, reason: approval.reason };
     }
 
-    // 2. Require zero unresolved review threads on the head (empty array is OK).
-    const threadsCheck = unresolvedReviewThread(snapshot);
+    // 2. Require zero blocking unresolved review threads on the head (non-urgent bot threads do not block).
+    const threadsCheck = unresolvedReviewThread(snapshot, effectivePolicy, { repo, pr });
     if (!threadsCheck.ok) {
       return { merged: false, blocked: true, head, reason: threadsCheck.reason };
     }
@@ -965,16 +1030,24 @@ export async function autoMergePr(
       return { merged: false, blocked: true, head, reason: `judgment unreadable: ${error.message}` };
     }
 
+    const shipSnapshot = Array.isArray(snapshot.threads)
+      ? { ...snapshot, threads: snapshot.threads.filter(thread => thread?.isResolved === true || isBlockingUnresolvedThread(thread, snapshot, effectivePolicy)) }
+      : snapshot;
     let pendingReason = null;
     try {
-      evaluateShip(snapshot, resolvedJudgment, effectivePolicy);
+      evaluateShip(shipSnapshot, resolvedJudgment, effectivePolicy);
     } catch (error) {
       if (error instanceof ShipPending) {
         pendingReason = error.message;
-      } else if (hasPendingChecksWithoutFailure(snapshot, head, effectivePolicy)) {
-        pendingReason = error.message;
       } else {
-        return { merged: false, blocked: true, head, reason: error.message };
+        const state = classifyMergeBlock(snapshot, head, effectivePolicy, { repo, pr });
+        if (state.kind === 'pending') {
+          pendingReason = error.message;
+        } else if (state.kind === 'thread') {
+          return { merged: false, blocked: true, head, reason: state.reason };
+        } else {
+          return { merged: false, blocked: true, head, reason: error.message };
+        }
       }
     }
 
@@ -1009,11 +1082,20 @@ export async function autoMergePr(
       if (!finalQa.ok) {
         return { merged: false, blocked: !finalQa.waiting, pending: Boolean(finalQa.waiting), qa: finalQa.state, head, reason: finalQa.reason };
       }
-      const finalThreads = unresolvedReviewThread(snapshot);
+      const finalThreads = unresolvedReviewThread(snapshot, effectivePolicy, { repo, pr });
       if (!finalThreads.ok) {
         return { merged: false, blocked: true, head, reason: finalThreads.reason };
       }
-      execGh('pr', 'merge', String(pr), '--repo', repo, '--squash', '--match-head-commit', finalApproval.approvedHead);
+      try {
+        execGh('pr', 'merge', String(pr), '--repo', repo, '--squash', '--match-head-commit', finalApproval.approvedHead);
+      } catch (error) {
+        const detail = (error?.stderr?.toString().trim() || error?.message || '').replace(/\s+/g, ' ');
+        if (UNRESOLVED_THREAD_ERROR.test(detail)) {
+          const link = prLinkOf(repo, pr);
+          return { merged: false, blocked: true, head, reason: `unresolved review thread${link ? ` (${link})` : ''}: ${detail}` };
+        }
+        throw error;
+      }
       let mergeCommitSha = null;
       let prData = null;
       try {
