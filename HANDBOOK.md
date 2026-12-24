@@ -1560,6 +1560,8 @@ directory and honors the configured parallelism.
 
 The command and its descendants can write to the checkout, the run's private
 temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
+On macOS they can also open their own pseudo-terminals and write to them; other
+open terminals stay closed to writes.
 By default (`orchestration.delivery.hostVerificationDarwinUserTemp: false`, C11=A),
 the gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`
 on Linux so Mono self-verification stays on the working Mac outside APFS volumes
