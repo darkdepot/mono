@@ -371,11 +371,8 @@ test("config validation, route resolution, transport selection, and conflict det
   const reviewUnchanged = resolveRole("code-review", transportOnly);
   assert.equal(reviewUnchanged.engine, "claude");
 
-  // code-review rejects antigravity.
-  assert.throws(
-    () => validateModels({ models: { roles: { "code-review": { engine: "antigravity", model: "gemini-4-neon", effort: "high" } } } }, { reviewerRole: "code-review" }),
-    /code-review: unsupported engine\/transport/
-  );
+  // MONO-1222: code-review runs on antigravity too.
+  assert.equal(validateModels({ models: { roles: { "code-review": { engine: "antigravity" } } } }, { reviewerRole: "code-review" })["code-review"].model, "gemini-4-neon");
 
   // Conflict detection in both directions.
   const conflictAgyVsCodex = {

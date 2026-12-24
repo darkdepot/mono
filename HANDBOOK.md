@@ -1542,7 +1542,7 @@ absent or temporarily unavailable, and preserves running/finished review finding
 and `reviewGroupStore` on red CI (`spent: false`) so the worker fixes CI and
 review findings in one turn. Between rounds of the same base and contract,
 `code-review.mjs` reuses the reviewer session (`codex exec resume` /
-`claude --resume`) with a delta-only prompt and transparent fallback to fresh on
+`claude --resume` / `agy --conversation`) with a delta-only prompt and transparent fallback to fresh on
 resume failure, raises `GROUP_DIFF_BYTES` to `700_000` and `GROUP_CONCURRENCY`
 to `8`, drops the serial `code-review-checker` pass, and batches diff/GraphQL
 reads. `ship-pr.mjs check` records structured remark dispositions directly,
@@ -2612,7 +2612,8 @@ Roles [code-review](references/model-policy.md#roles) and
 native subscription auth and a known model family for each role. The pack checks
 both before launch and again at the round, which uses the roles pinned for the
 attempt. The roles default to different families. Saving a same-family pair
-triggers a warning and the review report marks it «одна семья». Either role moves by
+triggers a warning and the review report marks it «одна семья». The family is
+the model's own: Claude run by Antigravity is still Claude, Gemini is a separate one. Either role moves by
 the product file alone, without pair records. Each launch has its own read-only permissions and a
 neutral working directory, with user/project configuration, hooks and connectors
 excluded. Codex gets a temporary auth-only CODEX_HOME and a native catalog with
@@ -2930,7 +2931,7 @@ A test file of a sharded check imports `test` from that helper instead of `node:
 `--handbook-only` run whole. In PR CI, a lightweight `scope` pre-job decides once (`--pr-scope`) whether the diff stays strictly inside `docs/` (`*.md`, `sources.lock.json`), `plans/*.md`, or `changelog.d/*.md` (paths no non-doc test reads; any `skills/`, `references/`, `templates/`, `agents/`, `examples/`, `AGENTS.md`, `HANDBOOK.md`, `README.md`, `UPGRADING.md`, `CHANGELOG.md`, code, schema or hook change selects `full`) and passes an explicit `--scope` to downstream jobs so runners never re-decide. If `scope` succeeds with `docs-only`, `validate` skips the 24-machine matrix and runs the doc/changelog checks plus `validate-workflow --fast` on a single runner; if `scope` fails, is cancelled, or returns an invalid output, `part` runs the full suite and `validate` (`if: always()`) fails rather than passing or being skipped. `scripts/gate.mjs` verifies the reported CI scope against the PR diff and refuses `docs-only` runs for non-doc diffs. `validate.yml` uses shallow checkouts (`fetch-depth: 1` on `push`, `2` on `pull_request` for merge-parent PR diffs) and unshallows only the single runner assigned to `code-review-real` (which checks out 20 historical commits from `evals/code-review/real-changes.json`), while `release.yml` keeps `fetch-depth: 0` for tag/history inspection; CodeQL runs weekly on schedule and via `workflow_dispatch`.
 A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
 It also runs the recorded code-review round and evaluation fixtures:
-`node --test scripts/code-review.test.mjs scripts/code-review-eval.test.mjs scripts/code-review-real.test.mjs scripts/code-review-login.test.mjs scripts/code-review-cause.test.mjs scripts/claude-login.test.mjs scripts/login-preflight.test.mjs`.
+`node --test scripts/code-review.test.mjs scripts/code-review-eval.test.mjs scripts/code-review-real.test.mjs scripts/code-review-login.test.mjs scripts/code-review-agy.test.mjs scripts/code-review-cause.test.mjs scripts/claude-login.test.mjs scripts/login-preflight.test.mjs`.
 These prove parsing, coverage, launch boundaries and result calculation; host
 isolation and live model quality remain host checks, as described in the
 [review dataset](evals/code-review/README.md).

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, mkdtempNoIndex, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { digest, atomicJson, readJson, mkdtempNoIndex, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, modelFamily, modelProvider, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 function decodeChildBytes(value) {
@@ -17,6 +17,7 @@ function decodeChildBytes(value) {
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, RECHECK_ROUND, helperTiming } from './timing.mjs';
 import { dropCodexSession, hostGroupState, stopHostGroup } from './review-rounds.mjs';
+import { agyCli, resolveAgyModel, turnUsage } from './transports/agy-cli.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const knownDangerCase = value => value !== 'unknown' && DANGER_CASES.includes(value) ? value : null;
@@ -46,8 +47,8 @@ function clipped(value) {
 }
 // Input limit of one role call per engine, in UTF-8 bytes of the assembled prompt (never fewer than its characters).
 // Codex exec refuses input over 1,048,576 characters (input_too_large); the margin covers its own wrapping.
-// Claude: a 1M-token window, about 2 characters per token on code diffs; the rest stays for the role's own file reads.
-export const PROMPT_LIMITS = Object.freeze({ codex: 1000000, claude: 800000 });
+// Claude and Antigravity: a 1M-token window, about 2 characters per token on code diffs; the rest stays for the role's own file reads.
+export const PROMPT_LIMITS = Object.freeze({ codex: 1000000, claude: 800000, antigravity: 800000 });
 const promptSize = prompt => Buffer.byteLength(prompt);
 // A failed role names the engine's own reason: the tail of its stderr, without anything that looks like a secret.
 const SECRET_SHAPES = [
@@ -430,7 +431,7 @@ export function roleInvocation(role, route, { scratch, worktree, sourceRepo = nu
   }
   const common = { cwd: scratch, env, ...(clone ? { reviewGitClone: clone.root } : {}), boundary: {
     requested: { hostInherited: true }, observed: null,
-    role, engine: route.engine, family: route.provider.id, model: route.model, servedModel: null,
+    role, engine: route.engine, family: modelProvider(route), model: route.model, servedModel: null,
   } };
   if (route.engine === 'codex') {
     if (resumeSessionId) {
@@ -441,6 +442,15 @@ export function roleInvocation(role, route, { scratch, worktree, sourceRepo = nu
     return { ...common, command: 'codex', args: ['exec', ...(sessionPersistence ? [] : ['--ephemeral']), '--skip-git-repo-check', '--cd', scratch, '--json',
       '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
       '--output-schema', schemaFile, '-'] };
+  }
+  if (route.engine === 'antigravity') {
+    const { cliModel, cliEffort } = resolveAgyModel(route.model, route.effort);
+    // The prompt goes through stdin: a review prompt may exceed the system limit on arguments. A shared agy server
+    // would run Git with its own environment instead of the disposable clone above, hence --no-server.
+    return { ...common, stdin: prompt => `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`,
+      command: 'agy', args: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--no-server', '--add-dir', worktree,
+        '--model', cliModel, ...(cliEffort ? ['--effort', cliEffort] : []),
+        ...(resumeSessionId ? ['--conversation', resumeSessionId] : []), '--json-schema', schemaFile] };
   }
   return { ...common, command: 'claude', args: ['-p', '--add-dir', worktree,
     ...(sessionPersistence ? [] : ['--no-session-persistence']),
@@ -462,6 +472,22 @@ export function codexResponse(result) {
   const sessionId = withId ? (withId.thread_id ?? withId.session_id) : null;
   return { response: final.item.text, usage: events.filter(event => event.type === 'turn.completed').at(-1)?.usage ?? null, sessionId };
 }
+function agyResponse(result) {
+  const events = transportEvents(result.stdout);
+  const init = events.find(event => event.event === 'init');
+  const final = events.filter(event => event.event === 'result').at(-1)?.result;
+  requireValue(final?.status === 'SUCCESS', `Antigravity did not complete: ${text(final?.error) ? stderrReason(final.error) : final?.status ?? 'no result'}`);
+  // The free-text `response` may carry words around the JSON; only the schema output is the answer.
+  requireValue(object(final.structured_output), 'Antigravity structured output missing');
+  const { usage } = agyCli.attemptUsage({ events: events.map((value, index) => ({ value, line: index + 1 })), errors: [] }, 'review');
+  return { response: final.structured_output, usage, sessionId: final.conversation_id ?? init?.conversation_id ?? null,
+    observed: { tools: init?.init?.tools ?? [], mcpServers: [], source: 'CLI init' } };
+}
+// Only the CLI's own errors count (stderr and the result's error), never the model's answer.
+function agyLoginMissing(stdout, stderr) {
+  const errors = String(stdout ?? '').split('\n').map(line => { try { return JSON.parse(line).result?.error ?? ''; } catch { return ''; } });
+  return /(?<!proxy )authentication (?:required|expired)|not signed in(?! to\b)|please sign in|\bUNAUTHENTICATED\b/i.test([...errors, stderr].join('\n'));
+}
 function observeServedModels(boundary, stdout, phase = 'task') {
   boundary.servedModels ??= []; boundary.modelObservations ??= [];
   const add = (model, source, current = false) => {
@@ -476,6 +502,7 @@ function observeServedModels(boundary, stdout, phase = 'task') {
     if (!object(event)) continue;
     add(event.model, event.subtype === 'init' ? 'init' : 'event.model', true);
     add(event.message?.model, 'message.model', true);
+    if (event.event === 'init') add(event.init?.model, 'init', true);
     if (event.subtype === 'model_refusal_fallback') {
       add(event.original_model, 'fallback.original_model'); add(event.fallback_model, 'fallback.fallback_model', true);
     }
@@ -682,7 +709,7 @@ async function executeRole({ role, route, prompt, worktree, sourceRepo = null, h
     boundary = invocation.boundary;
     const started = Date.now();
     if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
-    const result = await runInvocation(invocation, prompt, stallNotifyMs, { stallSec, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}) });
+    const result = await runInvocation(invocation, invocation.stdin?.(prompt) ?? prompt, stallNotifyMs, { stallSec, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}) });
     captured = result.stdout; capturedErr = result.stderr;
     observeServedModels(boundary, captured);
     let response, usage = null, sessionId = null;
@@ -696,6 +723,8 @@ async function executeRole({ role, route, prompt, worktree, sourceRepo = null, h
       response = envelope.structured_output; usage = envelope.usage ?? null;
       sessionId = text(init?.session_id) ? init.session_id : text(envelope.session_id) ? envelope.session_id : null;
       requireValue(object(response), 'Claude structured output missing');
+    } else if (route.engine === 'antigravity') {
+      ({ response, usage, sessionId, observed: invocation.boundary.observed } = agyResponse(result));
     } else {
       ({ response, usage, sessionId } = codexResponse(result));
       invocation.boundary.observed = { source: 'CLI runtime event stream' };
@@ -717,6 +746,10 @@ async function executeRole({ role, route, prompt, worktree, sourceRepo = null, h
     } else if (route.engine === 'codex' && !error.interrupted && !error.exceeded &&
         /not logged in|please log in|codex login/i.test(`${error.rawAnswer ?? ''}\n${error.stderrText ?? capturedErr}`)) {
       error.codexLoginMissing = true;
+    } else if (route.engine === 'antigravity' && !error.interrupted && !error.exceeded &&
+        agyLoginMissing(error.rawAnswer, error.stderrText ?? capturedErr)) {
+      error.loginFailure = true;
+      error.message = `вход Antigravity истёк или не найден: ${error.message}`;
     }
     // The engine's own reason (for example Codex input_too_large) is kept, trimmed and without secrets.
     const detail = typeof error.stderrText === 'string' ? stderrReason(error.stderrText) : '';
@@ -1060,7 +1093,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
     requireValue(setupGit(['merge-base', base, head]).trim() === base, 'base must be an ancestor of the reviewed head');
     const identity = treeIdentity(worktree);
     const roles = resolveReviewRoles(config, packRoot, input.roles);
-    reviewPair = roles['code-review'].engine === roles['code-review-checker'].engine ? 'одна семья' : null;
+    reviewPair = modelFamily(roles['code-review'], packRoot) === modelFamily(roles['code-review-checker'], packRoot) ? 'одна семья' : null;
     const stall = roleStall(secondMs);
     requireValue(!setupGit(['diff', '--raw', '--no-renames', base, head, '--'], {}, false, { checkIndex: false }).split('\n')
       .some(row => /^:(?:160000 \d{6}|\d{6} 160000) /.test(row)), 'gitlink changes are unsupported; review the submodule separately');
@@ -1228,11 +1261,12 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       if (promptSize(bare) > limit) return null;
       return buildResumed(role, extra, fitReviewBinary(promptSize(bare), limit));
     };
+    const sessionUsage = (route, answer) => route.engine === 'antigravity' ? { usage: answer?.usage ?? null } : {};
     const call = async (role, prompt, parse, group = null, onAnswer = null, { allowSession = false, resumePrompt = null, validateParsed = null } = {}) => {
       // No role call ever carries a prompt over its engine's input limit.
       requireValue(promptSize(prompt) <= limitFor(role), `${role} input of ${promptSize(prompt)} bytes is over the ${roles[role].engine} input limit of ${limitFor(role)} bytes`);
       const route = roles[role];
-      const cost = { role, engine: route.engine, model: route.model, family: route.provider.id, ...(group ? { group } : {}) };
+      const cost = { role, engine: route.engine, model: route.model, family: modelProvider(route, packRoot), ...(group ? { group } : {}) };
       const persist = Boolean(allowSession && sessionStore?.enabled);
       if (persist && resumePrompt && promptSize(resumePrompt) <= limitFor(role)) {
         const saved = sessionStore.get(role);
@@ -1258,11 +1292,13 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
             });
             const parsed = parse(resumed?.response, 1);
             if (validateParsed && !validateParsed(parsed)) throw new Error('resumed review coverage incomplete; falling back to fresh session');
-            costs.push({ ...cost, attempt: 1, resumed: true, elapsedMs: resumed?.elapsedMs ?? null, usage: resumed?.usage ?? null, boundary: resumed?.boundary ?? null });
+            // Antigravity counts a resumed conversation from its start.
+            const usage = route.engine === 'antigravity' ? turnUsage(resumed?.usage, saved.usage) : resumed?.usage ?? null;
+            costs.push({ ...cost, attempt: 1, resumed: true, elapsedMs: resumed?.elapsedMs ?? null, usage, boundary: resumed?.boundary ?? null });
             sessionStore.put(role, {
               role, engine: route.engine, model: route.model, effort: route.effort,
               sessionId: text(resumed?.sessionId) ? resumed.sessionId : saved.sessionId,
-              head, base, contractDigest,
+              head, base, contractDigest, ...sessionUsage(route, resumed),
             });
             onAnswer?.(resumed?.response);
             return parsed;
@@ -1290,7 +1326,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
           if (persist && text(result?.sessionId)) {
             sessionStore.put(role, {
               role, engine: route.engine, model: route.model, effort: route.effort,
-              sessionId: result.sessionId, head, base, contractDigest,
+              sessionId: result.sessionId, head, base, contractDigest, ...sessionUsage(route, result),
             });
           }
           onAnswer?.(result?.response);

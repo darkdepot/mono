@@ -1,0 +1,127 @@
+import './test-fixtures/host-slots-isolation.mjs';
+import test from './test-fixtures/shard.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { runReviewRound, resolveReviewRoles, roleInvocation } from './code-review.mjs';
+import { reviewSessionStore } from './review-rounds.mjs';
+import { digest, infraCause, modelFamily, stderrInfraCause } from './runtime.mjs';
+import { packDefaults } from './settings.mjs';
+import { modelMismatch } from './login-preflight.mjs';
+
+// MONO-1222: the reviewer runs on Antigravity inside the ordinary round. `agy` here is always a stub.
+const packRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const { claude: { model: CLAUDE }, antigravity: { model: GEMINI } } = packDefaults(packRoot).models.roles['code-review'];
+const ID = 'ba61e729-3c96-4b40-a4c4-d6442f9ddb61', contract = 'Return only nonnegative numbers.';
+const config = { models: { roles: { 'code-review': { engine: 'antigravity', effort: 'low' } } } };
+const finding = { class: 'bug', file: 'a.mjs', anchor: 'export const a', line: 1, title: 'Wrong constant', trigger: 'import a -> 2',
+  evidence: 'export const a = 2;', weight: 'P1', danger: true, origin: 'task' };
+const answer = findings => ({ completed: true, reviewedFiles: ['a.mjs'], findings });
+const usage = (input, output, cached) => ({ input_tokens: input, output_tokens: output, thinking_tokens: 0, cache_read_tokens: cached, total_tokens: input + output });
+const success = (structured_output, spent = usage(100, 10, 50)) => ({ result: { conversation_id: ID, status: 'SUCCESS',
+  response: 'Here is the review.\n{"completed":false}\n', num_turns: 1, ...(structured_output && { structured_output }), usage: spent } });
+
+// Each call of the stub plays the next reply: { result, stderr, code }. A reply without `result` prints no events.
+function fixture(t, replies) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-agy-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, 'repo'), bin = path.join(root, 'bin'), log = path.join(root, 'calls.jsonl');
+  fs.mkdirSync(worktree); fs.mkdirSync(bin);
+  const git = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' }).trim();
+  const commit = value => { fs.writeFileSync(path.join(worktree, 'a.mjs'), `export const a = ${value};\n`); git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', `a${value}`); return git('rev-parse', 'HEAD'); };
+  git('init', '-q');
+  const base = commit(1);
+  fs.writeFileSync(path.join(bin, 'agy'), `#!${process.execPath}
+const fs = require('node:fs'), log = ${JSON.stringify(log)}, args = process.argv.slice(2);
+let input = ''; process.stdin.on('data', data => input += data).on('end', () => {
+  const index = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\\n').length : 0;
+  const reply = ${JSON.stringify(replies)}[index];
+  fs.appendFileSync(log, JSON.stringify({ args, input, gitDir: process.env.GIT_DIR }) + '\\n');
+  if (reply.result) {
+    console.log(JSON.stringify({ event: 'init', conversation_id: '${ID}', init: { model: '${GEMINI}-low', tools: ['view_file'] } }));
+    console.log(JSON.stringify({ event: 'result', result: reply.result }));
+  }
+  if (reply.stderr) console.error(reply.stderr);
+  process.exitCode = reply.code ?? 0;
+});
+`, { mode: 0o700 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  t.after(() => { process.env.PATH = savedPath; });
+  const store = reviewSessionStore(path.join(root, 'evidence'), { pinsFile: '/tmp/pins.json', base, contractDigest: digest(contract) });
+  return { worktree, base, commit, store, calls: () => fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+    round: (head, stageRecord) => runReviewRound({ worktree, head, base, contract, risk: 'risky', packRoot, config, ...(stageRecord && { stageRecord }) },
+      { sessionStore: store, secondMs: 1 }) };
+}
+
+test('MONO-1222: a round runs on Antigravity and the next one continues the same conversation', async t => {
+  const f = fixture(t, [success(answer([finding])), success(answer([]), usage(130, 25, 90))]);
+  const first = await f.round(f.commit(2));
+  assert.equal(first.outcome, 'not-converged', JSON.stringify(first.failures));
+  assert.deepEqual([f.store.get('code-review').engine, f.store.get('code-review').sessionId], ['antigravity', ID]);
+  const [cost] = first.costs;
+  assert.deepEqual([cost.family, cost.model, cost.boundary.servedModel], ['google', GEMINI, `${GEMINI}-low`], 'the served model comes from init');
+  assert.deepEqual([cost.usage.input_tokens, cost.usage.cached_input_tokens, cost.usage.output_tokens], [150, 50, 10]);
+
+  const second = await f.round(f.commit(3), first);
+  assert.equal(second.outcome, 'clean', JSON.stringify(second.failures));
+  assert.equal(second.round.number, 2);
+  const [resumed] = second.costs;
+  assert.deepEqual([second.costs.length, resumed.resumed, resumed.resumeFallback], [1, true, undefined]);
+  assert.deepEqual([resumed.usage.input_tokens, resumed.usage.cached_input_tokens, resumed.usage.output_tokens], [70, 40, 15], 'only this turn, not the whole conversation');
+
+  const [one, two] = f.calls(), value = (call, flag) => call.args[call.args.indexOf(flag) + 1];
+  assert.deepEqual([value(one, '--model'), value(one, '--effort'), value(one, '--output-format')], [`${GEMINI}-low`, 'low', 'stream-json']);
+  assert.match(value(one, '--json-schema'), /reviewer\.schema\.json$/);
+  assert.equal(one.args.includes('--conversation'), false);
+  assert.equal(value(two, '--conversation'), ID);
+  assert.ok(one.gitDir, 'history is read from the disposable clone');
+  const message = JSON.parse(one.input);
+  assert.equal(message.event, 'user');
+  assert.match(message.message.content, /export const a = 2;/);
+  assert.ok(two.input.length < one.input.length, 'the resumed prompt carries only the delta');
+});
+
+test('MONO-1222: Antigravity failures give the ordinary causes', async t => {
+  const failed = error => ({ result: { conversation_id: ID, status: 'ERROR', response: '', error, usage: usage(0, 0, 0) } });
+  for (const [name, reply, cause, reason] of [
+    ['login', { stderr: "Error: authentication required. Run 'agy login' to log in, then retry.", code: 1 }, 'login', /^вход Antigravity истёк или не найден/],
+    ['quota', { ...failed('individual quota reached'), code: 3 }, 'rate-limit', /role failed \(3\)/],
+    ['quota on a clean exit', failed('RESOURCE_EXHAUSTED (code 429): individual quota reached'), 'rate-limit', /quota reached/],
+    ['capacity', failed('Our servers are experiencing high traffic right now, please try again in a minute.'), 'capacity', /high traffic/],
+    ['no structured output', success(null), 'other', /structured output missing/],
+    ['another shape', success({ completed: true, verdict: 'authentication required' }), 'other', /response fields differ from schema/],
+  ]) await t.test(name, async t => {
+    const f = fixture(t, [reply, reply]), record = await f.round(f.commit(2));
+    assert.equal(record.outcome, 'not-reviewed');
+    const attempts = record.failures.filter(failure => failure.role);
+    assert.deepEqual(attempts.map(failure => failure.cause), [cause, cause]);
+    assert.match(attempts[0].reason, reason);
+    assert.equal(record.cause, cause === 'other' ? 'review' : 'environment');
+  });
+  assert.equal(stderrInfraCause('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}'), 'rate-limit');
+  assert.equal(infraCause('disk quota reached'), null);
+});
+
+test('MONO-1222: Claude inside Antigravity is the Claude family, Gemini is its own', async t => {
+  const roles = (reviewer, checker) => resolveReviewRoles({ models: { roles: { 'code-review': reviewer, ...(checker && { 'code-review-checker': checker }) } } }, packRoot);
+  const own = roles({ model: CLAUDE }), inside = roles({ engine: 'antigravity', model: CLAUDE }), neon = roles({ model: GEMINI });
+  assert.deepEqual([own, inside, neon].map(pair => [pair['code-review'].engine, modelFamily(pair['code-review'], packRoot)]),
+    [['claude', 'claude'], ['antigravity', 'claude'], ['antigravity', 'antigravity']]);
+  assert.equal(modelMismatch('code-review', inside['code-review']), null, 'a personal profile may name it too');
+  assert.throws(() => roles({ engine: 'claude', model: GEMINI }), /does not run on engine claude; set engine to antigravity/);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-args-')); t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const { args, boundary } = roleInvocation('code-review', inside['code-review'], { scratch, worktree: scratch, schemaFile: 'schema.json' });
+  assert.equal(args[args.indexOf('--model') + 1], `${CLAUDE}-high`);
+  assert.equal(boundary.family, 'anthropic');
+  const f = fixture(t, []), head = f.commit(2);
+  const pair = async (reviewer, checker) => (await runReviewRound({ worktree: f.worktree, head, base: f.base,
+    contract, risk: 'risky', packRoot, roles: roles(reviewer, checker) }, { runRole: async () => ({ response: answer([]) }) })).reviewPair;
+  const claude = { engine: 'claude', model: CLAUDE };
+  assert.equal(await pair({ engine: 'antigravity', model: CLAUDE }, claude), 'одна семья');
+  assert.equal(await pair({ engine: 'antigravity', model: GEMINI }, { engine: 'antigravity', model: CLAUDE }), null);
+});
