@@ -310,7 +310,7 @@ process.exit(res.status ?? 1);
   assert.equal(fs.existsSync(path.join(trimDir, "1-node_modules")), false); assert.equal(fs.readFileSync(path.join(pkg, "lib.swift"), "utf8"), "leftover edit\n");
 });
 
-test("MONO-1177 leftover trash runs full verdict, restores deleted tracked files, and keeps dirty/env/no-git", async t => {
+test("MONO-1177 leftover trash runs full verdict, restores deleted tracked files, keeps dirty/env and finishes an interrupted removal", async t => {
   const busy = { cwds: [], commands: [] };
   const fClean = makeWorktreeFixture(t, { issue: "MONO-40" }), tClean = `${fClean.worktree}.mono-trash.noindex`;
   git(fClean.repo, "worktree", "move", fClean.worktree, tClean);
@@ -334,8 +334,11 @@ test("MONO-1177 leftover trash runs full verdict, restores deleted tracked files
 
   const fNoGit = makeWorktreeFixture(t, { issue: "MONO-44" }), tNoGit = `${fNoGit.worktree}.mono-trash.noindex`;
   git(fNoGit.repo, "worktree", "move", fNoGit.worktree, tNoGit); fs.rmSync(path.join(tNoGit, ".git"));
-  assert.equal((await cleanAttempt(fNoGit.root, "MONO-44", 1, { busy })).action, "keep");
-  assert.equal(fs.existsSync(tNoGit), true);
+  const inside = { cwds: [tNoGit], commands: [] }, sweepRest = snapshot => removeWorktree({ root: fNoGit.root, issue: "MONO-44", worktree: fNoGit.worktree, busy: snapshot });
+  assert.match((await sweepRest(busy)).reason, /not checked/u);
+  writeFile(path.join(fNoGit.root, "cleanup-checked/MONO-44"));
+  assert.equal((await sweepRest(inside)).action, "keep"); assert.equal(fs.existsSync(tNoGit), true);
+  assert.equal((await sweepRest(busy)).action, "remove"); assert.equal(fs.existsSync(tNoGit), false);
 });
 
 test("MONO-1177 detects open file descriptors and Cyrillic paths under LC_ALL=C", async t => {

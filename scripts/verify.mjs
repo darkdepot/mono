@@ -263,6 +263,7 @@ const steps = [
   { id: "check-late-pr-remarks", weight: 1, label: "node --check scripts/late-pr-remarks.mjs", cmd: "node", cmdArgs: ["--check", "scripts/late-pr-remarks.mjs"] },
   { id: "check-housekeep", weight: 1, label: "node --check scripts/housekeep.mjs", cmd: "node", cmdArgs: ["--check", "scripts/housekeep.mjs"] },
   { id: "check-cleanup", weight: 1, label: "node --check scripts/cleanup.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup.mjs"] },
+  { id: "check-cleanup-sweep", weight: 1, label: "node --check scripts/cleanup-sweep.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup-sweep.mjs"] },
   { id: "check-linear-sync", weight: 1, label: "node --check scripts/linear-sync.mjs", cmd: "node", cmdArgs: ["--check", "scripts/linear-sync.mjs"] },
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
   { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
@@ -294,6 +295,7 @@ const steps = [
   { id: "watcher-late-remarks", weight: 9, label: "node --test watcher late merged-PR remarks", cmd: "node", cmdArgs: ["--test", "scripts/watcher-late-remarks.test.mjs"] },
   { id: "housekeep", weight: 2, label: "node --test local state housekeeping", cmd: "node", cmdArgs: ["--test", "scripts/housekeep.test.mjs"] },
   { id: "cleanup", weight: 1, label: "node --test attempt cleanup", cmd: "node", cmdArgs: ["--test", "scripts/cleanup.test.mjs"] },
+  { id: "cleanup-sweep", weight: 1, label: "node --test leftover sweep", cmd: "node", cmdArgs: ["--test", "scripts/cleanup-sweep.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [23, 10, 8, 5, 33, 3, 12, 6, 8, 28], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
