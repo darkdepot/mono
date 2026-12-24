@@ -8,7 +8,7 @@ export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
+import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
 import { isBenchRoot, inspectBenchRoot, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
@@ -763,8 +763,10 @@ function publishToReleaseStore(options, expectedRelease, entryTargets = {}) {
 
 // A started task keeps reading its pack folder: a registered worker, or a Codex chat that is not archived.
 function taskUsingCodexCache(place, cache, options) {
-  const { blockers } = updateBlockers(cache, options.productsRoot ?? path.dirname(options.root));
-  if (blockers.length) return blockers[0].issue;
+  // `mono` may be a link to a folder outside the marketplace section, so it is checked on its own.
+  const folders = [path.join(cache, 'mono'), cache];
+  const blocker = folders.flatMap(folder => updateBlockers(folder, options.productsRoot ?? path.dirname(options.root)).blockers)[0];
+  if (blocker) return blocker.issue;
   const bindings = bindingsRootDir(options.home), sessions = path.join(place, 'sessions');
   if (!fs.existsSync(bindings) || !fs.existsSync(sessions)) return null;
   const chats = fs.readdirSync(sessions, { recursive: true });
@@ -772,7 +774,7 @@ function taskUsingCodexCache(place, cache, options) {
   return fs.readdirSync(bindings).filter(name => name.endsWith('.json')).map(name => readJson(path.join(bindings, name)))
     .map(row => ({ ...(row?.key ?? row), packRoot: row?.packRoot }))
     .find(row => row.host === 'codex' && path.isAbsolute(row.packRoot ?? '') &&
-      resolvedLocation(row.packRoot).startsWith(resolvedLocation(cache) + path.sep) &&
+      folders.some(folder => isSameOrAncestorPath(folder, row.packRoot)) &&
       chats.some(file => file.endsWith(`-${row.sessionId}.jsonl`)))?.sessionId ?? null;
 }
 
@@ -787,7 +789,9 @@ export function removeOldCodexPlugin(place, options) {
     const toml = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
     const registered = [path.join(cache, 'mono'), path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) || oldPluginInToml.test(toml);
     // Codex leaves its interrupted `plugin-install-*` copies of Mono here and never removes them.
-    const leftovers = fs.existsSync(cache) ? fs.readdirSync(cache).filter(name => name.startsWith('plugin-install-')) : [];
+    // Behind a link the section may belong to another marketplace, so nothing is cleaned there.
+    const ownSection = fs.existsSync(cache) && resolvedLocation(cache) === path.join(resolvedLocation(place), 'plugins/cache', marketplace);
+    const leftovers = ownSection ? fs.readdirSync(cache).filter(name => name.startsWith('plugin-install-')) : [];
     if (!registered && !leftovers.length) return null;
     // `codex plugin remove` (0.179.0) turns an inline table into a header that Codex itself cannot read.
     if (registered && /^\s*(["']?)plugins\1\s*=\s*\{/m.test(toml))
@@ -2823,10 +2827,9 @@ async function installMultiPlace(input, overrides = {}) {
         }
         // MONO-1090: Codex reads the release store (`current.json` + stable `mono-entry`), so running
         // ChatGPT/Codex processes never hold it back.
-        const hasPendingSessions = false;
         let codexUpdateMeta = {};
         if (deferredCodexPlaces.length) {
-          if (!hasPendingSessions && result.outcome === 'installed' && releaseStorePublished?.releaseDir) {
+          if (result.outcome === 'installed' && releaseStorePublished?.releaseDir) {
             try {
               const updatedCodexResults = installCodexViaReleaseStore(deferredCodexPlaces, {
                 options, expected, releaseStore: releaseStorePublished,
@@ -2888,27 +2891,18 @@ async function installMultiPlace(input, overrides = {}) {
           }
         }
         if (activeOp) {
-          if (!hasPendingSessions) {
-            activeOp = updateOperation(wb.root, activeOp.id, op => {
-              op.places = result.places;
-              if (result.workbench) op.workbench = result.workbench;
-              if (result.outcome !== 'installed') delete op.workbenchWarnings;
-              if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
-            });
-            closeOperation(wb.root, activeOp.id, {
-              outcome: result.outcome,
-              exitKind: 'handedOver',
-              collected: true,
-              removeActiveFile: true,
-            });
-          } else {
-            activeOp = updateOperation(wb.root, activeOp.id, op => {
-              op.places = result.places;
-              if (result.workbench) op.workbench = result.workbench;
-              if (result.outcome !== 'installed') delete op.workbenchWarnings;
-              if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
-            });
-          }
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.places = result.places;
+            if (result.workbench) op.workbench = result.workbench;
+            if (result.outcome !== 'installed') delete op.workbenchWarnings;
+            if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
+          });
+          closeOperation(wb.root, activeOp.id, {
+            outcome: result.outcome,
+            exitKind: 'handedOver',
+            collected: true,
+            removeActiveFile: true,
+          });
         }
         completed = true;
         return result;

@@ -784,9 +784,9 @@ function oldPluginPlace(t) {
   const seed = text => { fs.mkdirSync(pack, { recursive: true }); fs.writeFileSync(path.join(pack, 'VERSION'), '1.1.0\n'); fs.writeFileSync(config, text); };
   fs.mkdirSync(path.join(home, 'bin'));
   fs.writeFileSync(path.join(home, 'bin/codex'), `#!/bin/sh\necho "$*" >> "${log}"\n[ "$2" = marketplace ] && rm -rf "${folder}"\nexit 0\n`, { mode: 0o755 });
-  const remove = () => {
+  const remove = (codexHome = place) => {
     fs.rmSync(log, { force: true });
-    const reason = removeOldCodexPlugin(place, { home, root: path.join(home, 'products/mono'), env: { PATH: `${home}/bin:/usr/bin:/bin` } });
+    const reason = removeOldCodexPlugin(codexHome, { home, root: path.join(home, 'products/mono'), env: { PATH: `${home}/bin:/usr/bin:/bin` } });
     return { reason, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
   };
   return { home, place, config, pack, folder, seed, remove };
@@ -818,6 +818,38 @@ test('MONO-1221: an open chat bound through the release store keeps the old plug
   const bound = remove();
   assert.match(bound.reason ?? '', /его использует задача chat-9$/);
   assert.deepEqual(bound.calls, []);
+});
+
+test('MONO-1230: a started task keeps its pack through another case of CODEX_HOME and through a moved plugin folder', t => {
+  const { home, place, pack, seed, remove } = oldPluginPlace(t);
+  const upper = path.join(home, '.CODEX'), workers = path.join(home, 'products/mono/workers.json');
+  const chat = path.join(place, 'sessions/2026/12/25/rollout-2026-12-25T10-00-00-chat-9.jsonl');
+  const bind = { releasesRoot: defaultReleasesRoot(home), host: 'codex', profile: place, product: 'mono', sessionId: 'chat-9', env: {}, legacyFallbackPackRoot: pack };
+  const guarded = (label, codexHome) => {
+    fs.mkdirSync(path.dirname(chat), { recursive: true });
+    fs.writeFileSync(chat, '');
+    assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача chat-9$/.test(reason), calls]), [[true, []]], `${label}: chat`);
+    fs.rmSync(chat);
+    atomicJson(workers, { 'MONO-7': { issue: 'MONO-7', attempt: 1, packRoot: pack } });
+    assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача MONO-7$/.test(reason), calls]), [[true, []]], `${label}: worker`);
+    fs.rmSync(workers);
+  };
+  seed('[plugins."mono@mono-marketplace"]\nenabled = true\n');
+  resolveOrBindPackRoot(bind);
+  if (fs.existsSync(upper)) guarded('case', upper);
+  const mono = path.dirname(pack), moved = path.join(home, 'moved-mono');
+  fs.renameSync(mono, moved);
+  fs.symlinkSync(moved, mono);
+  guarded('moved', place);
+});
+
+test('MONO-1230: interrupted copies behind a link to another marketplace are left alone', t => {
+  const { place, remove } = oldPluginPlace(t);
+  const cache = path.join(place, 'plugins/cache'), foreign = path.join(cache, 'other-marketplace/plugin-install-X5pc8M');
+  fs.mkdirSync(foreign, { recursive: true });
+  fs.symlinkSync(path.dirname(foreign), path.join(cache, 'mono-marketplace'));
+  assert.deepEqual(remove(), { reason: null, calls: [] });
+  assert.equal(fs.existsSync(foreign), true);
 });
 
 test('MONO-1221: a marketplace folder left after a half-done removal is retried', t => {

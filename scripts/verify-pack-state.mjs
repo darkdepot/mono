@@ -7,7 +7,7 @@ import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { attemptState } from "./orchestrator/command-state.mjs";
 import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
-import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable, processStart } from "./runtime.mjs";
+import { requireCompatiblePack, packLayout, isMain, isSameOrAncestorPath, resolvedLocation, processTable, processStart } from "./runtime.mjs";
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
 const PACK_TREE_KINDS = new Set(["plain", "git", "claude", "codex", "agy"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
@@ -488,7 +488,7 @@ export function verifyQuiescence(control, workers) {
 }
 
 export function updateBlockers(folder, productsRoot = path.join(os.homedir(), '.mono-agent-workflow/orchestrator'), options = {}) {
-  const replaced = resolvedLocation(folder), blockers = [], unknown = [];
+  const blockers = [], unknown = [];
   if (!fs.existsSync(productsRoot)) return { blockers, unknown };
   for (const product of fs.readdirSync(productsRoot, { withFileTypes: true }).filter(entry => entry.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
     const root = path.join(productsRoot, product.name), registry = path.join(root, 'workers.json');
@@ -510,7 +510,7 @@ export function updateBlockers(folder, productsRoot = path.join(os.homedir(), '.
           fs.existsSync(path.join(root, 'consumed', `${issueKey}-a${entry.attempt}`, 'retired.json'))) continue;
       const packRoot = entry.packRoot;
       const saved = resolvedLocation(packRoot);
-      if ((saved === replaced || saved.startsWith(replaced + path.sep)) && attemptState(root, entry).state !== 'landed')
+      if (isSameOrAncestorPath(folder, saved) && attemptState(root, entry).state !== 'landed')
         blockers.push({ product: product.name, issue: issueKey, attempt: entry.attempt, packRoot: saved });
     }
   }
