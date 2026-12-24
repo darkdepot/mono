@@ -640,3 +640,80 @@ test('MONO-857: verification defaults from fetched origin/main (never true) and 
     assert.deepEqual(read(shortPkg.pins.file).verification, { command: 'node', args: ['scripts/verify.mjs'] });
   } finally { await f.cleanup(); }
 });
+
+test('MONO-1178: launch sets per-attempt TMPDIR/TMP/TEMP with mode 0700, records tempDir before spawn, and resume reuses or recreates it', async () => {
+  const f = fixture();
+  try {
+    const tmp = path.join(f.scratch, 'tmp'), capture = path.join(f.scratch, 'env.json');
+    fs.mkdirSync(tmp);
+    f.env.TMPDIR = tmp; delete f.env.TMP; delete f.env.TEMP; delete f.env.CLAUDE_CODE_TMPDIR;
+    const workersFile = path.join(f.root, 'workers.json');
+    put(path.join(f.scratch, 'bin', 'codex'), `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nconst fs = require('node:fs');\nconst reg = JSON.parse(fs.readFileSync(${JSON.stringify(workersFile)}, 'utf8'));\nfs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ TMPDIR: process.env.TMPDIR ?? null, TMP: process.env.TMP ?? null, TEMP: process.env.TEMP ?? null, CLAUDE_CODE_TMPDIR: process.env.CLAUDE_CODE_TMPDIR ?? null, recordedBeforeSpawn: reg[${JSON.stringify(f.issue)}]?.tempDir ?? null }));\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"watcher-fixture"}));\nsetInterval(()=>{},1000);\n`);
+    fs.chmodSync(path.join(f.scratch, 'bin', 'codex'), 0o700);
+    const expected = path.join(tmp, `mono-${f.issue}-a1`);
+
+    pulse(f.root);
+    pass(f.dispatch());
+    const first = read(capture);
+    assert.deepEqual(first, { TMPDIR: expected, TMP: expected, TEMP: expected, CLAUDE_CODE_TMPDIR: null, recordedBeforeSpawn: expected });
+    assert.equal(f.entry().tempDir, expected);
+    const st = fs.lstatSync(expected);
+    assert.equal(st.isDirectory() && !st.isSymbolicLink(), true);
+    assert.equal(st.mode & 0o777, 0o700);
+
+    await stopped(f.entry().pid);
+    put(path.join(expected, 'keep.txt'), 'still-here\n');
+    const resumeFile = path.join(f.scratch, 'resume.md'), resumeReq = path.join(f.scratch, 'resume.json');
+    put(resumeFile, 'Continue.\n');
+    atomicJson(resumeReq, { root: f.root, issue: f.issue, resumeFile });
+    pass(f.call('orchestrator/resume.mjs', '--request', resumeReq));
+    assert.deepEqual(read(capture), { TMPDIR: expected, TMP: expected, TEMP: expected, CLAUDE_CODE_TMPDIR: null, recordedBeforeSpawn: expected });
+    assert.equal(fs.readFileSync(path.join(expected, 'keep.txt'), 'utf8'), 'still-here\n');
+
+    await stopped(f.entry().pid);
+    fs.rmSync(expected, { recursive: true, force: true });
+    assert.equal(fs.existsSync(expected), false);
+    pass(f.call('orchestrator/resume.mjs', '--request', resumeReq));
+    assert.deepEqual(read(capture), { TMPDIR: expected, TMP: expected, TEMP: expected, CLAUDE_CODE_TMPDIR: null, recordedBeforeSpawn: expected });
+    assert.equal(f.entry().tempDir, expected);
+    assert.equal(fs.lstatSync(expected).mode & 0o777, 0o700);
+  } finally { await f.cleanup(); }
+});
+
+test('MONO-1178: foreign existing folder or symlink at attempt temp path falls back without variables or tempDir', async t => {
+  for (const kind of ['folder', 'symlink', 'resume-symlink']) await t.test(kind, async () => {
+    const f = fixture();
+    try {
+      const tmp = path.join(f.scratch, 'tmp'), capture = path.join(f.scratch, 'env.json');
+      fs.mkdirSync(tmp);
+      f.env.TMPDIR = tmp; delete f.env.TMP; delete f.env.TEMP;
+      put(path.join(f.scratch, 'bin', 'codex'), `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nconst fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ TMPDIR: process.env.TMPDIR ?? null, TMP: process.env.TMP ?? null, TEMP: process.env.TEMP ?? null }));\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"watcher-fixture"}));\nsetInterval(()=>{},1000);\n`);
+      fs.chmodSync(path.join(f.scratch, 'bin', 'codex'), 0o700);
+      const target = path.join(tmp, `mono-${f.issue}-a1`), outside = path.join(f.scratch, 'foreign-target');
+      pulse(f.root);
+      if (kind === 'resume-symlink') {
+        pass(f.dispatch());
+        assert.equal(f.entry().tempDir, target);
+        await stopped(f.entry().pid);
+        fs.rmSync(target, { recursive: true, force: true });
+        put(path.join(outside, 'foreign.txt'), 'untouched\n');
+        fs.symlinkSync(outside, target);
+        const resumeFile = path.join(f.scratch, 'resume.md'), resumeReq = path.join(f.scratch, 'resume.json');
+        put(resumeFile, 'Continue.\n');
+        atomicJson(resumeReq, { root: f.root, issue: f.issue, resumeFile });
+        pass(f.call('orchestrator/resume.mjs', '--request', resumeReq));
+      } else {
+        if (kind === 'folder') put(path.join(target, 'foreign.txt'), 'untouched\n');
+        else { put(path.join(outside, 'foreign.txt'), 'untouched\n'); fs.symlinkSync(outside, target); }
+        pass(f.dispatch());
+      }
+      const env = read(capture);
+      assert.equal(f.entry().tempDir, undefined);
+      assert.equal(env.TMPDIR, tmp);
+      assert.equal(env.TMP, null);
+      assert.equal(env.TEMP, null);
+      assert.equal(fs.readFileSync(path.join(kind === 'folder' ? target : outside, 'foreign.txt'), 'utf8'), 'untouched\n');
+      if (kind !== 'folder') assert.equal(fs.lstatSync(target).isSymbolicLink(), true);
+    } finally { await f.cleanup(); }
+  });
+});

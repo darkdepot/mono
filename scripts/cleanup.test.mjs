@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import EventEmitter from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -392,4 +393,140 @@ test("MONO-1177 retire closeout starts background cleanup and never fails if cle
   em.emit("error", new Error("ENOENT"));
   assert.ok(readBusySnapshot() !== null);
   assert.equal((await removeWorktree({ worktree: "relative" })).action, "keep");
+});
+
+test("MONO-1178 cleanAttempt removes attempt tempDir in all modes, first before worktree, even if worktree is gone or newer attempt is registered", async t => {
+  const busy = { cwds: [], commands: [] };
+  const addTemp = (f, { name = `mono-${f.issue}-a${f.attempt}`, attempt = f.attempt } = {}) => {
+    const dir = path.join(f.scratch, name);
+    writeFile(path.join(dir, "cache.bin"), "x".repeat(1024));
+    const entryFile = path.join(retireFiles(f.root, f.issue, attempt).archive, "entry.json");
+    writeJson(entryFile, { ...JSON.parse(fs.readFileSync(entryFile, "utf8")), tempDir: dir });
+    return dir;
+  };
+
+  // Closeout: dry-run leaves tempDir and writes no jsonl; live run removes tempDir first then worktree (2 rows).
+  const fClose = makeWorktreeFixture(t, { issue: "MONO-181", mode: "closeout" });
+  const tClose = addTemp(fClose);
+  const dry = await cleanAttempt(fClose.root, "MONO-181", 1, { busy, dryRun: true });
+  assert.equal(dry.action, "remove"); assert.equal(dry.temp?.action, "remove");
+  assert.equal(fs.existsSync(tClose), true); assert.equal(fClose.jsonl().length, 0);
+  const resClose = await cleanAttempt(fClose.root, "MONO-181", 1, { busy });
+  assert.equal(resClose.action, "remove"); assert.equal(resClose.temp?.action, "remove");
+  assert.equal(fs.existsSync(tClose), false); assert.equal(fs.existsSync(fClose.worktree), false);
+  const closeRows = fClose.jsonl();
+  assert.equal(closeRows.length, 2);
+  assert.equal(closeRows[0].path, tClose); assert.equal(closeRows[0].action, "remove"); assert.ok(closeRows[0].files > 0 && closeRows[0].bytes > 0);
+  assert.equal(closeRows[1].path, fClose.worktree); assert.equal(closeRows[1].action, "remove");
+
+  // Retry and cancel: remove tempDir, keep worktree, write exactly 1 row.
+  for (const [mode, issue] of [["retry", "MONO-182"], ["cancel", "MONO-183"]]) {
+    const f = makeWorktreeFixture(t, { issue, mode }), dir = addTemp(f);
+    const res = await cleanAttempt(f.root, issue, 1, { busy });
+    assert.equal(res.action, "remove", mode);
+    assert.equal(fs.existsSync(dir), false, mode);
+    assert.equal(fs.existsSync(f.worktree), true, mode);
+    assert.equal(f.jsonl().length, 1, mode);
+    assert.equal(f.jsonl()[0].path, dir, mode);
+  }
+
+  // Worktree already gone: resolves main repo via parent of .worktrees and still removes tempDir.
+  const fGone = makeWorktreeFixture(t, { issue: "MONO-184", mode: "retry" }), tGone = addTemp(fGone);
+  git(fGone.repo, "worktree", "remove", "--force", fGone.worktree);
+  assert.equal(fs.existsSync(fGone.worktree), false);
+  assert.equal((await cleanAttempt(fGone.root, "MONO-184", 1, { busy })).action, "remove");
+  assert.equal(fs.existsSync(tGone), false);
+
+  // Newer attempt (a2) in workers.json does not block removing a1's tempDir, and a2's folder is untouched.
+  const fNewer = makeWorktreeFixture(t, { issue: "MONO-185", mode: "retry" });
+  const t1 = addTemp(fNewer), t2 = path.join(fNewer.scratch, "mono-MONO-185-a2");
+  writeFile(path.join(t2, "a2.txt"), "keep-a2\n");
+  writeJson(path.join(fNewer.root, "workers.json"), { "MONO-185": { issue: "MONO-185", attempt: 2, stage: "mono-deliver", tempDir: t2 } });
+  const resNewer = await cleanAttempt(fNewer.root, "MONO-185", 1, { busy });
+  assert.equal(resNewer.action, "remove");
+  assert.equal(fs.existsSync(t1), false);
+  assert.equal(fs.readFileSync(path.join(t2, "a2.txt"), "utf8"), "keep-a2\n");
+});
+
+test("MONO-1178 cleanAttempt keeps tempDir on every safety guard", async t => {
+  const busy = { cwds: [], commands: [] };
+  const makeTempCase = (issue, { mode = "retry", name = `mono-${issue}-a1` } = {}) => {
+    const f = makeWorktreeFixture(t, { issue, mode }), dir = path.join(f.scratch, name);
+    writeFile(path.join(dir, "data.txt"), "keep\n");
+    const entryFile = path.join(retireFiles(f.root, issue, 1).archive, "entry.json");
+    writeJson(entryFile, { ...JSON.parse(fs.readFileSync(entryFile, "utf8")), tempDir: dir });
+    return { ...f, dir };
+  };
+
+  // Live process with cwd inside tempDir.
+  const fCwd = makeTempCase("MONO-191");
+  await spawnWaiter(t, { cwd: fCwd.dir });
+  const rCwd = await cleanAttempt(fCwd.root, "MONO-191", 1);
+  assert.equal(rCwd.action, "keep"); assert.match(rCwd.reason, /cwd/u);
+  assert.equal(fs.existsSync(fCwd.dir), true);
+
+  // Unavailable process list.
+  const fNoProc = makeTempCase("MONO-192");
+  const rNoProc = await cleanAttempt(fNoProc.root, "MONO-192", 1, { busy: null });
+  assert.equal(rNoProc.action, "keep"); assert.match(rNoProc.reason, /unavailable/u);
+  assert.equal(fs.existsSync(fNoProc.dir), true);
+
+  // Registered worktree inside tempDir (both with worktree present and after worktree is gone).
+  const fNest = makeTempCase("MONO-193");
+  const innerWt = path.join(fNest.dir, "inner-wt");
+  git(fNest.repo, "worktree", "add", "-q", "-b", "sasha/inner-193", innerWt, "HEAD");
+  const rNest = await cleanAttempt(fNest.root, "MONO-193", 1, { busy });
+  assert.equal(rNest.action, "keep"); assert.match(rNest.reason, /worktree/u);
+  assert.equal(fs.existsSync(innerWt), true);
+  git(fNest.repo, "worktree", "remove", "--force", fNest.worktree);
+  const rNestGone = await cleanAttempt(fNest.root, "MONO-193", 1, { busy });
+  assert.equal(rNestGone.action, "keep"); assert.match(rNestGone.reason, /worktree/u);
+  assert.equal(fs.existsSync(innerWt), true);
+
+  // Unreadable worktree list (worktree gone and parent of .worktrees is not a git repo).
+  const fUnreadable = makeTempCase("MONO-194");
+  const notRepo = path.join(fUnreadable.scratch, "plain", ".worktrees", "MONO-194");
+  writeJson(path.join(retireFiles(fUnreadable.root, "MONO-194", 1).archive, "entry.json"), { issue: "MONO-194", attempt: 1, stage: "mono-deliver", worktree: notRepo, tempDir: fUnreadable.dir });
+  const rUnreadable = await cleanAttempt(fUnreadable.root, "MONO-194", 1, { busy });
+  assert.equal(rUnreadable.action, "keep"); assert.match(rUnreadable.reason, /worktree list/u);
+  assert.equal(fs.existsSync(fUnreadable.dir), true);
+
+  // Wrong basename (including attempt 2 folder while attempt 1 is cleaned).
+  const fWrong = makeTempCase("MONO-195", { name: "mono-MONO-195-a2" });
+  const rWrong = await cleanAttempt(fWrong.root, "MONO-195", 1, { busy });
+  assert.equal(rWrong.action, "keep"); assert.match(rWrong.reason, /basename/u);
+  assert.equal(fs.existsSync(fWrong.dir), true);
+
+  // Symlink at entry.tempDir.
+  const fLink = makeWorktreeFixture(t, { issue: "MONO-196", mode: "retry" });
+  const linkTarget = path.join(fLink.scratch, "outside"), linkPath = path.join(fLink.scratch, "mono-MONO-196-a1");
+  writeFile(path.join(linkTarget, "secret.txt"), "safe\n");
+  fs.symlinkSync(linkTarget, linkPath);
+  const linkEntry = path.join(retireFiles(fLink.root, "MONO-196", 1).archive, "entry.json");
+  writeJson(linkEntry, { ...JSON.parse(fs.readFileSync(linkEntry, "utf8")), tempDir: linkPath });
+  const rLink = await cleanAttempt(fLink.root, "MONO-196", 1, { busy });
+  assert.equal(rLink.action, "keep"); assert.match(rLink.reason, /canonical/u);
+  assert.equal(fs.lstatSync(linkPath).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(path.join(linkTarget, "secret.txt"), "utf8"), "safe\n");
+
+  // Same attempt still registered in workers.json.
+  const fReg = makeTempCase("MONO-197");
+  writeJson(path.join(fReg.root, "workers.json"), { "MONO-197": { issue: "MONO-197", attempt: 1, tempDir: fReg.dir } });
+  const rReg = await cleanAttempt(fReg.root, "MONO-197", 1, { busy });
+  assert.equal(rReg.action, "keep"); assert.match(rReg.reason, /workers\.json/u);
+  assert.equal(fs.existsSync(fReg.dir), true);
+});
+
+test("MONO-1178 unix socket in <realpath(os.tmpdir())>/mono-<ISSUE>-a<ATTEMPT> fits macOS 104-byte sun_path limit", async t => {
+  const { attemptTempDirName } = await import("./orchestrator/launch.mjs");
+  const name = attemptTempDirName("MONO-1178", 1);
+  assert.equal(name, "mono-MONO-1178-a1");
+  const realTmp = fs.realpathSync(os.tmpdir());
+  assert.ok(Buffer.byteLength(path.join(realTmp, name, "s.sock")) < 104, `socket path too long under ${realTmp}`);
+  const dir = fs.mkdtempSync(path.join(realTmp, "mono-SOCK-a1-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sock = path.join(dir, "s.sock");
+  const server = net.createServer();
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(sock, resolve); });
+  await new Promise(resolve => server.close(resolve));
 });
