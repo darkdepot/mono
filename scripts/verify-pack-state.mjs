@@ -4,11 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import os from "node:os";
-import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { attemptState } from "./orchestrator/command-state.mjs";
 import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
-import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable, processStart, withLock } from "./runtime.mjs";
+import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable, processStart } from "./runtime.mjs";
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
 const PACK_TREE_KINDS = new Set(["plain", "git", "claude", "codex", "agy"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
@@ -253,7 +252,7 @@ function identityLive(record, rows) {
 
 // MONO-717: benchmark roots (`mono-bench-*`) count as active only when backed by a live
 // non-watcher process, live worker/collector/gate/lock identity, or unreadable/corrupt state (fail-closed).
-export function inspectBenchRoot(benchDir, { processes = processTable, readArgv = null, ignoreLocks = null, isLive = isProcessStillLive } = {}) {
+export function inspectBenchRoot(benchDir, { processes = processTable, readArgv = null, isLive = isProcessStillLive } = {}) {
   const stat = fs.lstatSync(benchDir, { throwIfNoEntry: false });
   if (!stat) return { active: false, reason: "absent", watchers: [] };
   if (stat.isSymbolicLink() || !stat.isDirectory()) return { active: true, reason: "non-directory", watchers: [] };
@@ -305,7 +304,6 @@ export function inspectBenchRoot(benchDir, { processes = processTable, readArgv 
     if (!fs.existsSync(lockFile)) continue;
     try {
       const holder = JSON.parse(fs.readFileSync(lockFile, "utf8"));
-      if (ignoreLocks?.has(lockFile) && holder?.pid === process.pid) continue;
       if (identityLive(holder, rows)) return { active: true, reason: `live lock ${name}`, watchers: [] };
     } catch {
       return { active: true, reason: `unreadable lock ${name}`, watchers: [] };
@@ -415,126 +413,6 @@ export function inspectBenchRoot(benchDir, { processes = processTable, readArgv 
     }
   }
   return { active: false, reason: null, watchers };
-}
-
-export async function cleanupAbandonedBenchRoot(benchDir, {
-  processes = processTable,
-  readArgv = null,
-  kill = (pid, sig) => process.kill(pid, sig),
-  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
-  stopTimeoutMs = 15_000,
-  killTimeoutMs = 15_000,
-  isLive = isProcessStillLive,
-} = {}) {
-  if (!isBenchRoot(benchDir)) throw new Error(`not a mono-bench root: ${benchDir}`);
-  const stat = fs.lstatSync(benchDir, { throwIfNoEntry: false });
-  if (!stat) return { cleaned: false, active: false, reason: "absent", stoppedWatchers: [] };
-  if (stat.isSymbolicLink() || !stat.isDirectory()) return { cleaned: false, active: true, reason: "non-directory", stoppedWatchers: [] };
-
-  const initial = inspectBenchRoot(benchDir, { processes, readArgv, isLive });
-  if (initial.active) return { cleaned: false, active: true, reason: initial.reason, stoppedWatchers: [] };
-  if (initial.reason === "absent") return { cleaned: false, active: false, reason: "absent", stoppedWatchers: [] };
-
-  const resolved = path.resolve(benchDir);
-  let real = resolved;
-  try { real = fs.realpathSync(resolved); } catch {}
-  const targets = [...new Set([resolved, real])];
-  const dispatchLock = path.join(resolved, "dispatch.lock");
-  const launchLock = path.join(resolved, "launch.lock");
-  const ignoreLocks = new Set([dispatchLock, launchLock]);
-  const usingRealArgv = readArgv === readSystemArgv || (!readArgv && processes === processTable);
-  const verifyTransientArgv = usingRealArgv || isLive !== isProcessStillLive;
-
-  // Acquire the bench's own dispatch.lock and launch.lock (in canonical order) so no concurrent
-  // dispatch/launch can start between the final liveness verification and atomic removal.
-  try {
-    return await withLock(dispatchLock, () => withLock(launchLock, async () => {
-      const lockedCheck = inspectBenchRoot(resolved, { processes, readArgv, ignoreLocks, isLive });
-      if (lockedCheck.active) return { cleaned: false, active: true, reason: lockedCheck.reason, stoppedWatchers: [] };
-      if (lockedCheck.reason === "absent") return { cleaned: false, active: false, reason: "absent", stoppedWatchers: [] };
-
-      const watcherState = watcher => {
-        let rawRows;
-        try { rawRows = processes(); }
-        catch { return "unknown"; }
-        if (!Array.isArray(rawRows)) return "unknown";
-        const rows = rawRows.filter(row => !row.state?.startsWith("Z"));
-        const match = rows.find(row => row.pid === watcher.pid);
-        if (!match) return "dead";
-        if (watcher.procStart && match.procStart && match.procStart !== watcher.procStart) return "dead";
-        if (watcher.procStart && !match.procStart) return "unknown";
-        let argvMap;
-        try { argvMap = resolveArgvMap([match], { processes, readArgv }); }
-        catch {
-          if (verifyTransientArgv && !isLive(match)) return "dead";
-          return verifyTransientArgv ? "transient-argv" : "unknown";
-        }
-        const argv = argvMap.get(match.pid);
-        if (!Array.isArray(argv) || !argv.length) {
-          // On real OS, a watcher exiting after SIGTERM can vanish or enter kernel
-          // teardown between ps and argv read; confirm liveness before failing closed.
-          if (verifyTransientArgv && !isLive(match)) return "dead";
-          return verifyTransientArgv ? "transient-argv" : "unknown";
-        }
-        return isBenchWatcherArgv(argv, targets) ? "alive" : "dead";
-      };
-
-      const stoppedWatchers = [];
-      let check = lockedCheck;
-      for (let pass = 0; pass < 3 && check.watchers.length > 0; pass++) {
-        for (const watcher of check.watchers) {
-          for (const sig of ["SIGTERM", "SIGKILL"]) {
-            let state = watcherState(watcher);
-            if (state === "transient-argv") {
-              const settleDeadline = Date.now() + (sig === "SIGTERM" ? stopTimeoutMs : killTimeoutMs);
-              while (state === "transient-argv" && Date.now() < settleDeadline) {
-                await sleep(50);
-                state = watcherState(watcher);
-              }
-            }
-            if (state === "dead") break;
-            if (state !== "alive") {
-              return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable`, stoppedWatchers };
-            }
-            try { kill(watcher.pid, sig); }
-            catch (error) {
-              if (error.code === "ESRCH") break;
-              return { cleaned: false, active: true, reason: `cannot stop watcher ${watcher.pid}: ${error.message}`, stoppedWatchers };
-            }
-            const deadline = Date.now() + (sig === "SIGTERM" ? stopTimeoutMs : killTimeoutMs);
-            while (Date.now() < deadline) {
-              const after = watcherState(watcher);
-              if (after === "dead") break;
-              if (after === "unknown") {
-                return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable after ${sig}`, stoppedWatchers };
-              }
-              await sleep(50);
-            }
-          }
-          if (watcherState(watcher) !== "dead") {
-            return { cleaned: false, active: true, reason: `bench watcher ${watcher.pid} did not stop`, stoppedWatchers };
-          }
-          stoppedWatchers.push(watcher.pid);
-        }
-        check = inspectBenchRoot(resolved, { processes, readArgv, ignoreLocks, isLive });
-        if (check.active) return { cleaned: false, active: true, reason: check.reason, stoppedWatchers };
-        if (check.reason === "absent") return { cleaned: false, active: false, reason: "absent", stoppedWatchers };
-      }
-
-      // Final re-check under both locks right before atomic rename + delete: both active processes and watchers must be empty.
-      const finalCheck = inspectBenchRoot(resolved, { processes, readArgv, ignoreLocks, isLive });
-      if (finalCheck.active) return { cleaned: false, active: true, reason: finalCheck.reason, stoppedWatchers };
-      if (finalCheck.watchers.length > 0) {
-        return { cleaned: false, active: true, reason: `bench watcher restarted during cleanup (${finalCheck.watchers.map(w => w.pid).join(", ")})`, stoppedWatchers };
-      }
-      const staging = path.join(path.dirname(resolved), `.${path.basename(resolved)}.removing-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
-      fs.renameSync(resolved, staging);
-      fs.rmSync(staging, { recursive: true, force: true });
-      return { cleaned: true, active: false, reason: null, stoppedWatchers };
-    }, { reclaim: true }), { reclaim: true });
-  } catch (error) {
-    return { cleaned: false, active: true, reason: `bench root locked: ${error.message}`, stoppedWatchers: [] };
-  }
 }
 
 function fail(message) {

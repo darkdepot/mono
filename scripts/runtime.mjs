@@ -723,48 +723,9 @@ try:
                 if matched:
                     break
             print("matched" if matched else "absent")
-        else:
-            marker = b"MONO_ATTEMPT=" + request["marker"].encode()
-            if marker in parts[2]:
-                print("matched")
-            elif not parts[2] or marker in parts[1]:
-                print("unavailable")
-            else:
-                print("absent")
 except Exception:
     print("unavailable")
 `;
-// Environment bytes stay inside this reader, including on errors. The caller
-// receives only a verdict bound to the observed process incarnation.
-export function readProcessAttemptMarker(row, marker) {
-  if (!Number.isSafeInteger(row?.pid) || row.pid <= 0 || !row.procStart || !marker) return "unavailable";
-  const sameStart = () => processStart(row.pid)?.replace(/\s+/g, " ") === row.procStart.replace(/\s+/g, " ");
-  try {
-    if (!sameStart()) return "unavailable";
-    let matched;
-    if (process.platform === "linux") {
-      const variables = fs.readFileSync(`/proc/${row.pid}/environ`, "utf8").split("\0");
-      matched = variables.includes(`MONO_ATTEMPT=${marker}`);
-    } else if (process.platform === "darwin") {
-      const output = execFileSync("ps", ["eww", "-p", String(row.pid), "-o", "ruid=,command="],
-        { encoding: "utf8", env: processCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
-      const match = /^\s*(\d+)\s+([^\n]*)\n?$/.exec(output);
-      if (!match || Number(match[1]) !== process.getuid()) return "unavailable";
-      matched = match[2].split(/\s+/).includes(`MONO_ATTEMPT=${marker}`);
-      if (!matched && (!match[2].trim() || /^\(.*\)$/.test(match[2].trim()))) return "unavailable";
-      const verdict = execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
-        input: JSON.stringify({ pid: row.pid, marker }), encoding: "utf8",
-        stdio: ["pipe", "pipe", "pipe"]
-      }).trim();
-      // A rejected flattened candidate or omitted environment does not prove
-      // absence: argv storage may have changed or kernel visibility may differ.
-      if (!["matched", "absent"].includes(verdict) || (matched && verdict === "absent")) return "unavailable";
-      matched = verdict === "matched";
-    } else return "unavailable";
-    if (!sameStart()) return "unavailable";
-    return matched ? "matched" : "absent";
-  } catch { return "unavailable"; }
-}
 export function matchesAttemptReference(command, references) {
   return references.filter(Boolean).some(reference => {
     let start = 0, index;

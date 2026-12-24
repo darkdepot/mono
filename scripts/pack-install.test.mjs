@@ -490,11 +490,11 @@ test('Codex list scopes by marketplace with 300s timeout, retries a timeout once
   });
 });
 
-test('MONO-717: bench root inspection and cleanup helpers fail closed on active or unreadable state', async t => {
-  const { inspectBenchRoot, cleanupAbandonedBenchRoot } = await import('./verify-pack-state.mjs');
+test('MONO-717: bench root inspection fails closed on active or unreadable state', async t => {
+  const { inspectBenchRoot } = await import('./verify-pack-state.mjs');
 
-  // Fail-closed checks: unreadable workers.json, live non-watcher process referencing bench or worktree,
-  // process table error, and forged watcher.json never mark a bench abandoned or signal unrelated PIDs.
+  // Fail-closed checks: unreadable workers.json, live non-watcher process referencing bench or worktree
+  // and process table error never mark a bench inactive.
   const probe = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-bench-probe-'));
   t.after(() => fs.rmSync(probe, { recursive: true, force: true }));
   const corruptBench = path.join(probe, 'mono-bench-corrupt');
@@ -519,96 +519,36 @@ test('MONO-717: bench root inspection and cleanup helpers fail closed on active 
     }).active,
     false,
   );
-  // Forged watcher.json pointing to an unrelated PID must never be signalled during cleanup.
-  const signalled = [];
-  atomicJson(path.join(procBench, 'watcher.json'), { pid: 7777, procStart: 'unrelated' });
-  const cleanedProbe = await cleanupAbandonedBenchRoot(procBench, {
-    processes: () => [{ pid: 7777, ppid: 1, group: 7777, state: 'S', procStart: 'unrelated', command: 'vim notes.txt' }],
-    kill: (pid, sig) => signalled.push([pid, sig]),
-  });
-  assert.equal(cleanedProbe.cleaned, true);
-  assert.deepEqual(signalled, [], 'unrelated process from forged watcher.json must never be signalled');
-
-  // 4. Round-1 regressions (all 5 blockers):
-  // (a) Corrupt/missing control.json, missing workers.json, or non-boolean halt fail closed (never deleted).
+  // Round-1 regressions:
+  // (a) Corrupt/missing control.json, missing workers.json, or non-boolean halt fail closed.
   const corruptControl = path.join(probe, 'mono-bench-corrupt-control');
   atomicJson(path.join(corruptControl, 'workers.json'), {});
   fs.writeFileSync(path.join(corruptControl, 'control.json'), '{broken');
   assert.equal(inspectBenchRoot(corruptControl, { processes: () => [] }).active, true);
-  assert.equal((await cleanupAbandonedBenchRoot(corruptControl, { processes: () => [] })).cleaned, false);
-  assert.equal(fs.existsSync(corruptControl), true);
 
   const missingControl = path.join(probe, 'mono-bench-missing-control');
   atomicJson(path.join(missingControl, 'workers.json'), {});
   assert.equal(inspectBenchRoot(missingControl, { processes: () => [] }).active, true);
-  assert.equal((await cleanupAbandonedBenchRoot(missingControl, { processes: () => [] })).cleaned, false);
-  assert.equal(fs.existsSync(missingControl), true);
 
   const badHalt = path.join(probe, 'mono-bench-bad-halt');
   atomicJson(path.join(badHalt, 'workers.json'), {});
   atomicJson(path.join(badHalt, 'control.json'), { state: 'active', halt: 'yes' });
   assert.equal(inspectBenchRoot(badHalt, { processes: () => [] }).active, true);
-  assert.equal((await cleanupAbandonedBenchRoot(badHalt, { processes: () => [] })).cleaned, false);
-  assert.equal(fs.existsSync(badHalt), true);
 
   const missingWorkers = path.join(probe, 'mono-bench-missing-workers');
   atomicJson(path.join(missingWorkers, 'control.json'), { state: 'active', halt: false });
   assert.equal(inspectBenchRoot(missingWorkers, { processes: () => [] }).active, true);
-  assert.equal((await cleanupAbandonedBenchRoot(missingWorkers, { processes: () => [] })).cleaned, false);
-  assert.equal(fs.existsSync(missingWorkers), true);
 
-  // (b) A runner passing --watcher /pack/scripts/watch-workers.mjs is NOT misidentified as a watcher (never killed/deleted).
+  // (b) A runner passing --watcher /pack/scripts/watch-workers.mjs is NOT misidentified as a watcher.
   const spoofBench = path.join(probe, 'mono-bench-runner-arg');
   atomicJson(path.join(spoofBench, 'control.json'), { state: 'active' });
   atomicJson(path.join(spoofBench, 'workers.json'), {});
-  const runnerKills = [];
   const runnerRows = () => [{
     pid: 8888, ppid: 1, group: 8888, state: 'S', procStart: 'runner-start',
     argv: [process.execPath, 'runner.mjs', '--root', spoofBench, '--watcher', '/pack/scripts/watch-workers.mjs'],
     command: `${process.execPath} runner.mjs --root ${spoofBench} --watcher /pack/scripts/watch-workers.mjs`,
   }];
   assert.equal(inspectBenchRoot(spoofBench, { processes: runnerRows }).active, true);
-  const spoofRes = await cleanupAbandonedBenchRoot(spoofBench, { processes: runnerRows, kill: (pid, sig) => runnerKills.push([pid, sig]) });
-  assert.equal(spoofRes.cleaned, false);
-  assert.deepEqual(runnerKills, [], 'live runner with watch-workers.mjs in flag value must never be signalled');
-  assert.equal(fs.existsSync(spoofBench), true);
-
-  // (c) Process-table read failure while stopping a watcher returns unknown and NEVER sends a signal to a potentially reused PID.
-  const flakyBench = path.join(probe, 'mono-bench-flaky-ps');
-  atomicJson(path.join(flakyBench, 'control.json'), { state: 'active' });
-  atomicJson(path.join(flakyBench, 'workers.json'), {});
-  let psCalls = 0;
-  const flakyKills = [];
-  const flakyPs = () => {
-    psCalls += 1;
-    if (psCalls <= 2) {
-      return [{
-        pid: 9991, ppid: 1, group: 9991, state: 'S', procStart: 'w-start',
-        argv: [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', flakyBench],
-        command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${flakyBench}`,
-      }];
-    }
-    throw new Error('ps failed mid-stop');
-  };
-  const flakyRes = await cleanupAbandonedBenchRoot(flakyBench, { processes: flakyPs, kill: (pid, sig) => flakyKills.push([pid, sig]) });
-  assert.equal(flakyRes.cleaned, false);
-  assert.equal(flakyRes.active, true);
-  assert.deepEqual(flakyKills, [], 'must not signal watcher PID when process table read fails');
-  assert.equal(fs.existsSync(flakyBench), true);
-
-  // (d) Concurrent dispatch holding benchDir/dispatch.lock prevents cleanup from removing its lock/directory.
-  const lockedBench = path.join(probe, 'mono-bench-locked');
-  atomicJson(path.join(lockedBench, 'control.json'), { state: 'active' });
-  atomicJson(path.join(lockedBench, 'workers.json'), {});
-  const { withLock } = await import('./runtime.mjs');
-  await withLock(path.join(lockedBench, 'dispatch.lock'), async () => {
-    const res = await cleanupAbandonedBenchRoot(lockedBench, { processes: () => [] });
-    assert.equal(res.cleaned, false);
-    assert.equal(res.active, true);
-    assert.equal(fs.existsSync(path.join(lockedBench, 'dispatch.lock')), true);
-    assert.equal(fs.existsSync(lockedBench), true);
-  });
-
   // (e) Real OS argv detection on macOS/Linux (using real processTable + readSystemArgv):
   // detects a live `node runner.mjs --root <bench>` child as active and detects a real `watch-workers.mjs` child as watcher.
   // Synchronized via explicit READY/close handshakes (no fixed 150ms sleeps), 60s emergency ceiling, and finally cleanup.
@@ -641,67 +581,9 @@ test('MONO-717: bench root inspection and cleanup helpers fail closed on active 
     const seenWatcher = inspectBenchRoot(realBench);
     assert.equal(seenWatcher.active, false, `real OS watch-workers.mjs must be classified as watcher, not active runner: ${JSON.stringify(seenWatcher)}`);
     assert.ok(seenWatcher.watchers.some(w => w.pid === realWatcher.pid), `expected real watcher pid ${realWatcher.pid} in ${JSON.stringify(seenWatcher.watchers)}`);
-    const realClean = await cleanupAbandonedBenchRoot(realBench);
-    await realWatcher.waitForExit({ timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-    assert.equal(realClean.cleaned, true, JSON.stringify(realClean));
-    assert.equal(fs.existsSync(realBench), false);
   } finally {
     await realWatcher.stop();
   }
-
-  // (e2) MONO-1086 regression: post-SIGTERM kernel teardown where ps still lists the exiting watcher
-  // while argv read temporarily returns empty must confirm exit via isLive / next poll instead of failing
-  // with "identity unavailable after SIGTERM", while a still-live unreadable process fails closed without SIGKILL.
-  const midExitBench = path.join(probe, 'mono-bench-mid-exit');
-  atomicJson(path.join(midExitBench, 'control.json'), { state: 'active', halt: false });
-  atomicJson(path.join(midExitBench, 'workers.json'), {});
-  let midExitSignalled = false;
-  let midExitPollsAfterTerm = 0;
-  const midExitSignals = [];
-  const midExitClean = await cleanupAbandonedBenchRoot(midExitBench, {
-    processes: () => {
-      if (midExitSignalled && midExitPollsAfterTerm >= 2) return [];
-      return [{ pid: 9993, ppid: 1, group: 9993, state: 'S', procStart: 'mid-exit-start', command: 'node' }];
-    },
-    readArgv: () => {
-      if (!midExitSignalled) return new Map([[9993, [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', midExitBench]]]);
-      midExitPollsAfterTerm += 1;
-      return new Map();
-    },
-    isLive: () => midExitPollsAfterTerm < 2,
-    kill: (pid, sig) => {
-      midExitSignals.push([pid, sig]);
-      if (sig === 'SIGTERM') midExitSignalled = true;
-    },
-    sleep: async () => {},
-  });
-  assert.equal(midExitClean.cleaned, true, JSON.stringify(midExitClean));
-  assert.deepEqual(midExitSignals, [[9993, 'SIGTERM']]);
-  assert.equal(fs.existsSync(midExitBench), false);
-
-  const stuckArgvBench = path.join(probe, 'mono-bench-stuck-argv');
-  atomicJson(path.join(stuckArgvBench, 'control.json'), { state: 'active', halt: false });
-  atomicJson(path.join(stuckArgvBench, 'workers.json'), {});
-  let stuckSignalled = false;
-  const stuckSignals = [];
-  const stuckClean = await cleanupAbandonedBenchRoot(stuckArgvBench, {
-    processes: () => [{ pid: 9994, ppid: 1, group: 9994, state: 'S', procStart: 'stuck-start', command: 'node' }],
-    readArgv: () => (stuckSignalled
-      ? new Map()
-      : new Map([[9994, [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', stuckArgvBench]]])),
-    isLive: () => true,
-    kill: (pid, sig) => {
-      stuckSignals.push([pid, sig]);
-      if (sig === 'SIGTERM') stuckSignalled = true;
-    },
-    sleep: async () => {},
-    stopTimeoutMs: 5,
-    killTimeoutMs: 5,
-  });
-  assert.equal(stuckClean.cleaned, false, 'live process with persistently unreadable argv must fail closed');
-  assert.equal(stuckClean.active, true);
-  assert.deepEqual(stuckSignals, [[9994, 'SIGTERM']], 'must never escalate to SIGKILL when identity stays unreadable');
-  assert.equal(fs.existsSync(stuckArgvBench), true);
 
   // (e3) MONO-1086 regression: a live unrelated process mid-fork/execve during the bulk argv read
   // succeeds on the targeted single-PID retry instead of false-blocking with "process argv unavailable for live pid",
@@ -724,31 +606,6 @@ test('MONO-717: bench root inspection and cleanup helpers fail closed on active 
   });
   assert.equal(unreadableLive.active, true);
   assert.match(unreadableLive.reason, /process argv unavailable for live pid 9996/);
-
-  // (f) Round-2 regression: a late watcher appearing on finalCheck is never left behind after directory deletion.
-  const lateWatcherBench = path.join(probe, 'mono-bench-late-watcher');
-  atomicJson(path.join(lateWatcherBench, 'control.json'), { state: 'active', halt: false });
-  atomicJson(path.join(lateWatcherBench, 'workers.json'), {});
-  let lateCalls = 0;
-  const lateClean = await cleanupAbandonedBenchRoot(lateWatcherBench, {
-    processes: () => {
-      lateCalls += 1;
-      // First two checks (initial + lockedCheck) see 0 watchers; finalCheck right before delete sees a newly spawned watcher!
-      if (lateCalls >= 3) {
-        return [{
-          pid: 9992, ppid: 1, group: 9992, state: 'S', procStart: 'late-w',
-          argv: [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', lateWatcherBench],
-          command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${lateWatcherBench}`,
-        }];
-      }
-      return [];
-    },
-    kill: () => {},
-  });
-  assert.equal(lateClean.cleaned, false, 'must not delete bench directory when a watcher appears on finalCheck');
-  assert.equal(lateClean.active, true);
-  assert.match(lateClean.reason, /watcher restarted/);
-  assert.equal(fs.existsSync(lateWatcherBench), true);
 
   // (g) Process-exit / zombie / PID-reuse race between ps and argv read: dead/zombie/reused processes do not fail-block,
   //     while genuinely live processes and unreadable stat/ps still fail closed.

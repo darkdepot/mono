@@ -395,7 +395,7 @@ test('MONO-1084: per-attempt locking only — no global dispatch.lock/launch.loc
     atomicJson(globalLaunchLock, { pid: process.pid, lockId: 'external-launch' });
     atomicJson(otherIssueLock, { pid: process.pid, lockId: 'external-other-issue' });
 
-    // Prove BOTH fetchMain (git fetch) and checkLogins run with ZERO attempt locks held.
+    // Prove fetchMain (git fetch) runs with ZERO attempt locks held and dispatch runs no login probe.
     const seenLogin = path.join(f.scratch, 'login-seen.jsonl');
     const fetchSeen = path.join(f.scratch, 'fetch-seen.txt');
     const realGit = pass(f.run('which', ['git']));

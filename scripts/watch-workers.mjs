@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -47,11 +47,6 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 // retires a remaining entry.
 //
 // Reads worker state without changing it; writes only its own watcher.json pulse.
-// In persistent mode, while workers.json names a worker, it also keeps the Claude
-// CLI login fresh on the host every five minutes (scripts/claude-login.mjs), so a
-// Claude role launched inside a worker sandbox finds a valid login. Hourly it also checks the CLI logins
-// of the registered attempts' pinned roles (scripts/login-preflight.mjs) and prints one
-// login-expiring|login-expired line per engine and profile when that state changes.
 // Events go to stdout and diagnostics to stderr.
 
 import fs from "node:fs";
@@ -134,7 +129,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");

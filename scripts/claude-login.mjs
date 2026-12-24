@@ -1,15 +1,7 @@
-// Post-hoc Claude CLI authentication error classification and profile keychain naming.
+// Post-hoc Claude CLI authentication error classification.
 // Pre-launch login probes, paid refresh runs, and periodic keepalive checks were removed (MONO-1081).
-import crypto from 'node:crypto';
 
 export const LOGIN_FAILURE_REASON = 'вход Claude истёк или не найден';
-const KEYCHAIN_SERVICE = 'Claude Code-credentials';
-
-// A second profile (CLAUDE_CONFIG_DIR) keeps its login under the entry suffixed with the first eight hex
-// characters of the SHA-256 of the directory as given, NFC-normalized as Claude Code does.
-export function keychainService(env = process.env) {
-  return env.CLAUDE_CONFIG_DIR ? `${KEYCHAIN_SERVICE}-${crypto.createHash('sha256').update(env.CLAUDE_CONFIG_DIR.normalize('NFC')).digest('hex').slice(0, 8)}` : KEYCHAIN_SERVICE;
-}
 
 // Signs of an expired or missing login in a failed Claude role: stderr, plain lines,
 // and the CLI's own error events. The model's answer text is never scanned, so a

@@ -234,7 +234,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     : null;
   if (!issueOnly && (args["owner-comments"] !== undefined || args["source-comments"] !== undefined))
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
-  // Network calls (fetchMain, checkLogins) and read-only checks run completely outside any lock.
+  // Network calls (fetchMain) and read-only checks run completely outside any lock.
   const branch = `mono/${issue.toLowerCase()}`;
   const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
   fetchMain(repo);
