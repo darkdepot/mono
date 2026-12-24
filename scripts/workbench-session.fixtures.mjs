@@ -117,8 +117,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
   const cwd = path.join(home, outside ? 'registered' : '.linear/local-coding-worker/worktrees/mono');
-  const shared = mode === 'probe' ? path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack))
-    : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const shared = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const pointer = path.join(shared, 'workbench/ready.json');
   const root = path.join(path.dirname(shared), product);
   fs.mkdirSync(root, { recursive: true });
@@ -162,8 +161,6 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const profileDirs = customPath ? { [effectiveProfile]: customPath } : undefined;
   const ready = { productRoot: standalone ? null : cwd, mode, connectors, products: [{ binding, profiles }],
     packRoot: pack, ...(profileDirs ? { profileDirs } : {}), version };
-  // A probe lists the machine's profiles too; they all run the candidate copy.
-  if (mode === 'probe') ready.packRoots = Object.fromEntries(names.map(name => [name, pack]));
   if (mode === 'work') {
     const sha = '1'.repeat(40), codex = path.join(home, '.codex');
     ready.packRoots = Object.fromEntries(names.map(name => [name, name === effectiveProfile ? pack : depot]));
@@ -225,7 +222,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const canUseRunner = () => JSON.stringify(env) === initialEnv && sameCwd();
   const getRunner = () => (runner ??= createWorkbenchRunner({ cwd, env: { ...env }, pack }));
   const run = (args, input) => {
-    const effective = mode === 'probe' && args[0] === wb ? [...args, '--probe'] : args;
+    const effective = args;
     if (effective[0] === wb) {
       if (realWbRan && canUseRunner()) {
         const res = getRunner().call({ kind: 'wb', args: effective.slice(1), stdinText: input ? JSON.stringify(input) : null });
@@ -722,7 +719,6 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   assert.deepEqual(fs.readFileSync(original.pointer), work);
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
   ok(original.launch());
-  refused(original.run([wb, 'product', '--probe']), /до старта сессии/, 1);
   // MONO-1121: macOS APFS reboots reassign st_dev; stale dev/ino in ready.json must keep working
   // for both registered checkouts and worktrees while a clone with a wrong origin is still rejected.
   const staleReady = structuredClone(ready);
@@ -744,7 +740,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   for (const change of [{ copies: [rows[1].productRoot] }, { teamId: other }, { workspace: 'other-space' }, { product: rows[1].product },
     { repository: 'wrong/app' }, { anchor: rows[1].anchor }, { probe: rows[1].probe, teamKey: 'B' }, { probe: null }]) {
     write(registry, [{ ...rows[0], ...change }, rows[1]]);
-    assert.throws(() => registrations(registry, 'probe'));
+    assert.throws(() => registrations(registry));
   }
 });
 
@@ -1497,7 +1493,6 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
   refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
 
   // Claude-only commands fail closed cleanly in Antigravity Workbench.
-  refused(f.run([agyWb, 'product', '--probe']), /только для Claude/, 1);
   refused(f.run([agyWb, 'before', '--role', 'handoff', '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
   refused(f.run([agyWb, 'after', '--agent', 'a1', '--name', 'x', '--session', session, '--read', 'r',
     '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
@@ -1603,20 +1598,7 @@ test('MONO-906 Workbench session works when HOME itself is opened through a syml
   ok(named.hookRun(own));
   ok(named.hookRun(own, { transcript_path: path.join(namedAlias, path.relative(namedHome, named.main)) }));
 
-  // 3. Probe mode with aliased HOME uses the canonical probeRoot.
-  const probe = fixture(t, 'claude', 'handoff', 'probe');
-  const probeHome = probe.env.HOME;
-  const probeAlias = path.join(linkDir, 'home-probe');
-  fs.symlinkSync(probeHome, probeAlias);
-  probe.env.HOME = probeAlias;
-  delete probe.env.CLAUDE_CONFIG_DIR;
-  assert.equal(ok(probe.launch()).name, probe.role.name);
-  probe.parent.push(probe.call);
-  probe.child.push(own);
-  probe.sync();
-  ok(probe.hookRun(own, { transcript_path: path.join(probeAlias, path.relative(probeHome, probe.main)) }));
-
-  // 4. Antigravity Workbench session with aliased HOME.
+  // 3. Antigravity Workbench session with aliased HOME.
   const agy = agyFixture(t);
   const agyAlias = path.join(linkDir, 'home-agy');
   fs.symlinkSync(agy.home, agyAlias);

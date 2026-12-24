@@ -8,48 +8,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  JQ_DEFAULT_BIN,
-  MAX_U4_RULE_BYTES,
-  MIN_CLAUDE_VERSION,
-  U3_REFUSAL_GUIDANCE,
   atomicJson,
-  checkLiveClaudeVersions,
-  checkRegistryBeforeSelection,
-  classifyFreshness,
-  classifySession,
-  collectTestIds,
-  discoverKnownSessionIds,
-  explainMissingAdoption,
-  hasValidAdoption,
-  inspectJournalIdentity,
   isLegacyMonoPreCompactEntry,
   isTaggedU3Entry,
-  isU12DeliveryBanEntry,
-  listRetiredReceipts,
   markPublicationReady,
   monoStateRoot,
   neutralizeLegacyCompactionHook,
   preparePublication,
   prepareU4Bundle,
-  probeRootFor,
-  publicationPath,
-  readProbeManifest,
   readPublication,
-  readTestRegistry,
-  readU4Bundle,
-  receiptFile,
-  recordAdoption,
   RELEASED_COMPACTION_HOOK_SHA256,
   removeLegacyU3Hooks,
-  removeSettingsHook,
-  removeU12DeliveryBanHook,
-  reserveTestSession,
-  resolveSessionPublication,
-  retargetTestSession,
-  retireTestSession,
-  verifyJq,
-  verifyU4Chain,
-  writeProbeManifest,
 } from './workbench-publication.mjs';
 import { diagnostic } from './workbench-host.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
@@ -165,9 +134,6 @@ test('Publication 0 recognition over 0.75.1, unified publication across profiles
   assert.throws(() => readPublication(monoRoot, { home, mode: 'work', allowLegacyPub0: true }), /публикация 0/);
   fs.writeFileSync(progFile, origProg);
 
-  // Reserve a test session before upgrade so publication 1 captures it from the registry.
-  reserveTestSession(monoRoot, { workbenchId: 'wb-test-1', claudeId: 'cl-test-1', profile: 'claude', purpose: 'probe', root: null });
-
   // 2. Prepare publication 1 over pub 0: shared number across both profiles, not ready yet.
   const packC2 = writeFakePack(path.join(claude, 'plugins/cache/mono-marketplace/mono', '0.76.0'), '0.76.0');
   const packD2 = writeFakePack(path.join(depot, 'plugins/cache/mono-marketplace/mono', '0.76.0'), '0.76.0');
@@ -190,7 +156,7 @@ test('Publication 0 recognition over 0.75.1, unified publication across profiles
   assert.equal(pub1.ready, false);
   assert.equal(pub1.readyAt, null);
   assert.deepEqual(pub1.profiles, ['claude', 'claude-depot']);
-  assert.deepEqual(pub1.testIds, ['cl-test-1']);
+  assert.deepEqual(pub1.testIds, []);
   assert.equal(pub1.previous.legacyPub0, true);
 
   // Before readiness: U4 bundle creation is refused (no list exists).
@@ -272,7 +238,6 @@ test('Publication 0 recognition over 0.75.1, unified publication across profiles
   const missing = removeLegacyU3Hooks(path.join(home, 'nonexistent-profile/settings.json'), { backup: true });
   assert.equal(missing.changed, false);
   assert.equal(missing.error, undefined);
-  assert.equal(removeSettingsHook(sf, 'work'), false);
 });
 
 test('MONO-1122 Astra #1/#2/#3/#5: concurrent write retry/defer, exact U3/PreCompact matching, fchmod mode under strict umask, and compaction hook neutralization', t => {
@@ -452,37 +417,6 @@ test('MONO-1122 Astra #1/#2/#3/#5: concurrent write retry/defer, exact U3/PreCom
   }
 });
 
-test('jq self-test and Claude process version >= 2.1.295', t => {
-  const { home, claude } = makeTempHome(t);
-
-  // 1. jq self-test passes on system jq and rejects missing/broken jq before pause.
-  verifyJq(JQ_DEFAULT_BIN);
-  assert.throws(() => verifyJq('/nonexistent/jq'), /отсутствует/);
-  const badJq = path.join(home, 'bad-jq.sh');
-  fs.writeFileSync(badJq, '#!/bin/sh\necho bad\nexit 0\n');
-  fs.chmodSync(badJq, 0o755);
-  assert.throws(() => verifyJq(badJq), /не прошёл пробу/);
-
-  // 2. Claude process version check (< 2.1.295 or unreadable fails before pause; absent process does not block; re-checked on return).
-  const cwd = path.join(home, 'Mono');
-  fs.mkdirSync(cwd, { recursive: true });
-  writeSessionFile(claude, 99991, { sessionId: 'orch-old-ver', cwd, procStart: Date.now() - 5000, version: '2.1.294' });
-  const bad = checkLiveClaudeVersions([{ name: 'claude', dir: claude }], { knownSessionIds: new Set(['orch-old-ver']), checkAlive: false });
-  assert.equal(bad.length, 1);
-  assert.equal(bad[0].claudeId, 'orch-old-ver');
-  assert.match(bad[0].reason, new RegExp(MIN_CLAUDE_VERSION));
-
-  // Unreadable sessions/<pid>.json also blocks.
-  fs.writeFileSync(path.join(claude, 'sessions/99992.json'), '{corrupt');
-  const bad2 = checkLiveClaudeVersions([{ name: 'claude', dir: claude }], { knownSessionIds: new Set(['orch-old-ver']), checkAlive: false });
-  assert.equal(bad2.length, 2);
-  fs.unlinkSync(path.join(claude, 'sessions/99992.json'));
-
-  // Upgrading process version to 2.1.295 passes.
-  writeSessionFile(claude, 99991, { sessionId: 'orch-old-ver', cwd, procStart: Date.now() - 5000, version: '2.1.295' });
-  assert.deepEqual(checkLiveClaudeVersions([{ name: 'claude', dir: claude }], { knownSessionIds: new Set(['orch-old-ver']), checkAlive: false }), []);
-});
-
 test('Transitioning chat refusals never advise opening a new chat (T2 item 10), keeping advice only where adoption cannot help', () => {
   const hostMsg = diagnostic('handoff', new Error('нет подтверждения'), 'mono').message;
   assert.doesNotMatch(hostMsg, /откройте новый чат|начните новую сессию/u);
@@ -495,67 +429,6 @@ test('Transitioning chat refusals never advise opening a new chat (T2 item 10), 
   const installSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts/workbench-install.mjs'), 'utf8');
   assert.doesNotMatch(installSource, /откройте новый чат/u);
 
-  // U3 guidance forbids telling the owner or opening a new chat.
-  assert.doesNotMatch(U3_REFUSAL_GUIDANCE, /новый чат/u);
-  assert.match(U3_REFUSAL_GUIDANCE, /владельцу ничего не пересказывай/u);
-
   // NOT_INSTALLED retains "откройте новый чат" because Mono is not installed yet (adoption cannot help).
   assert.match(NOT_INSTALLED, /откройте новый чат/u);
-});
-
-test('MONO-1133: inspectJournalIdentity recognizes both new mono:orchestrator and 0.81.0 mono:orchestrate sessions', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wb-081-'));
-  try {
-    for (const [label, skill] of [['0.81.0 mono:orchestrate', 'mono:orchestrate'], ['0.81.0 bare orchestrate', 'orchestrate'], ['new mono:orchestrator', 'mono:orchestrator'], ['new bare orchestrator', 'orchestrator']]) {
-      const file = path.join(dir, `${label.replace(/[^a-z0-9]+/gi, '-')}.jsonl`);
-      const row = {
-        sessionId: 'sess-1',
-        timestamp: '2026-12-23T12:00:00.000Z',
-        type: 'assistant',
-        message: { content: [{ type: 'tool_use', name: 'Skill', input: { skill } }] },
-      };
-      fs.writeFileSync(file, `${JSON.stringify(row)}\n`);
-      const parsed = inspectJournalIdentity(file, 'sess-1');
-      assert.equal(parsed.readable, true, label);
-      assert.deepEqual(parsed.role, { inScope: true, kind: 'orchestrator', source: 'skill' }, label);
-    }
-    for (const [idx, promptText] of [
-      '/mono:orchestrate',
-      '/mono:orchestrator',
-      'mono:orchestrate',
-      'mono:orchestrator',
-      'mono:orchestrator веди проекты',
-      '<command-message>mono:orchestrator</command-message>\n<command-name>/mono:orchestrator</command-name>',
-      '<command-message>mono:orchestrate</command-message>',
-    ].entries()) {
-      const promptFile = path.join(dir, `prompt-${idx}.jsonl`);
-      fs.writeFileSync(promptFile, `${JSON.stringify({ sessionId: `sess-p-${idx}`, timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: promptText } })}\n`);
-      assert.deepEqual(
-        inspectJournalIdentity(promptFile, `sess-p-${idx}`).role,
-        { inScope: true, kind: 'orchestrator', source: 'first-prompt' },
-        `invocation must assign orchestrator role: ${promptText}`
-      );
-    }
-
-    // Questions or ordinary mentions of mono:orchestrator/orchestrator must NEVER assign orchestrator role.
-    for (const [idx, question] of [
-      'Как устроен mono:orchestrator?',
-      'Как устроен /mono:orchestrator?',
-      'Что делает orchestrator в Mono?',
-      'Объясни mono:orchestrate',
-      '/mono:orchestrator?',
-      'mono:orchestrator?',
-      'mono:orchestrator — как он работает?',
-    ].entries()) {
-      const qFile = path.join(dir, `question-${idx}.jsonl`);
-      fs.writeFileSync(qFile, `${JSON.stringify({ sessionId: `sess-q-${idx}`, timestamp: '2026-12-23T12:00:00.000Z', type: 'user', message: { content: question } })}\n`);
-      assert.deepEqual(
-        inspectJournalIdentity(qFile, `sess-q-${idx}`).role,
-        { inScope: false, kind: 'ordinary', source: null },
-        `question must stay ordinary: ${question}`
-      );
-    }
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 });

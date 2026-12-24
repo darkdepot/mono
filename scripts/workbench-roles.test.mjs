@@ -131,27 +131,8 @@ for (const [role, provider] of Object.entries({
   const options = fixture(t);
   const roles = { [role]: { engine: 'claude', provider } };
   fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, models: { roles } }));
-  for (const mode of ['work', 'probe']) {
-    assert.throws(() => buildWorkbenchRoles({ ...options, mode }), new RegExp(role + '.*native Claude'));
-  }
-});
-
-test('both private probes keep the routes and shared plugin names with distinct fingerprints', t => {
-  const options = fixture(t);
-  for (const profile of ['claude', 'claude-depot']) {
-    const work = buildWorkbenchRoles({ ...options, profile });
-    const probe = buildWorkbenchRoles({ ...options, profile, mode: 'probe' });
-    assert.notEqual(probe.fingerprint, work.fingerprint);
-    assert.deepEqual(probe.summary, work.summary);
-    assert.deepEqual(Object.keys(probe.roles), Object.keys(work.roles));
-    for (const [id, item] of Object.entries(probe.roles)) {
-      const current = work.roles[id];
-      assert.equal(item.name, current.name);
-      assert.equal(item.model, current.model);
-      assert.equal(item.effort, current.effort);
-      assert.equal(item.plugin, true);
-    }
-  }
+  assert.throws(() => buildWorkbenchRoles({ ...options, mode: 'work' }), new RegExp(role + '.*native Claude'));
+  assert.throws(() => buildWorkbenchRoles({ ...options, mode: 'probe' }), /Unknown Workbench profile or mode/);
 });
 
 test('the CLI emits repeatable bundles, binds fingerprint to inputs, and leaves the checkout alone', t => {
@@ -476,4 +457,35 @@ test('MONO-1121: archiveLegacyAgentFiles moves matched mono-*-wb-*.md, keeps mod
   assert.equal(repeat.archivedCount, 0);
   assert.equal(repeat.keptCount, 4);
   assert.equal(repeat.archiveDir, null);
+});
+
+test('MONO-1121: checkWorkbenchState forwards budget (CheckedOrigin) to sessionContext and productContext drops dead second arg', t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wb-budget-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.startsWith('ANTIGRAVITY_') && k !== 'CLAUDE_SESSION_ID' && k !== 'CLAUDE_CONFIG_DIR' && k !== 'MONO_WORKBENCH_CLIENT'),
+  );
+  const wbUrl = new URL('./workbench.mjs', import.meta.url).href;
+  const hostUrl = new URL('./workbench-host.mjs', import.meta.url).href;
+  const profUrl = new URL('./workbench-profiles.mjs', import.meta.url).href;
+  const script = `
+    import assert from 'node:assert/strict';
+    import { checkWorkbenchState, productContext } from ${JSON.stringify(wbUrl)};
+    import { beforeStateChange } from ${JSON.stringify(hostUrl)};
+    import { NOT_INSTALLED } from ${JSON.stringify(profUrl)};
+    const sid = '11111111-1111-4111-8111-111111111111';
+    const other = '22222222-2222-4222-8222-222222222222';
+    process.env.ANTIGRAVITY_CONVERSATION_ID = sid;
+    const origin = beforeStateChange('dispatch', 'antigravity');
+    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    assert.throws(() => checkWorkbenchState({ session: other }, 'dispatch', undefined, origin), /другая сессия Workbench/);
+    assert.throws(() => checkWorkbenchState({ session: sid }, 'dispatch', undefined, origin), err => err.message.includes(NOT_INSTALLED));
+    await assert.rejects(() => productContext(other, { budget: origin }), /другая сессия Workbench/);
+  `;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: home,
+    env: { ...cleanEnv, HOME: home },
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, `stderr:\n${res.stderr}\nstdout:\n${res.stdout}`);
 });

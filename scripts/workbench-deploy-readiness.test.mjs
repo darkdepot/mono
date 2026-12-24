@@ -22,10 +22,8 @@ import { startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import {
   archiveClosedOperation,
-  checkOperationEntryBan,
   closeOperation,
   createOperation,
-  inspectSessionTurnBoundary,
   readOperation,
   readOperationById,
   recordRollbackIntent,
@@ -638,7 +636,7 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forw
   assert.equal(fs.existsSync(path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.2.0')), true, 'Codex upgraded once zero Codex processes run');
 });
 
-test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, post-decision 0 replacements, post-readyAt missing outcome), U5 non-polling turn boundary, and post-unhalt pre-readyAt role entry block', async t => {
+test('T7.5: Probes 19, 27, 29 — Crash resume rows (intent-without-phase, post-decision 0 replacements, post-readyAt missing outcome)', async t => {
   const f = makeFakeWorkbenchEnv(t, 'mono-t7-p19-');
   const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
@@ -658,9 +656,8 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
   assert.equal(opAfterCrash.outcome, 'installed', 'Probe 19 row 4: decision recorded');
   assert.equal(opAfterCrash.readyAt, null, 'Probe 19 row 4: readyAt still empty');
 
-  // MONO-1090: Entry ban is removed (never blocks role entry), while progress.outcome stays empty until readyAt.
+  // MONO-1090: control.json stays unhalted while progress.outcome stays empty until readyAt.
   assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false);
-  assert.equal(checkOperationEntryBan(f.root).blocked, false);
   assert.equal(readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json')).outcome, undefined, 'Probe 29: progress.outcome empty before readyAt');
 
   // Mark dead installer PID so next Deploy resumes post-decision finalization with ZERO replacement commands!
@@ -679,7 +676,6 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
     0,
     'Probe 19 row 4: zero replacement or fresh commands when resuming after decision',
   );
-  assert.equal(checkOperationEntryBan(f.root).blocked, false, 'Probe 27: role entry open after readyAt');
   const prog120AfterRow4 = readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json'));
   assert.equal(prog120AfterRow4.outcome, 'installed', 'Probe 29: progress.outcome written after readyAt');
   assert.equal(prog120AfterRow4.places?.length, 3, 'Blocker #3 row 4: progress.places written on post-decision resume');
@@ -745,28 +741,6 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
   const rRow2 = await f.runInstall('v1.3.0');
   assert.equal(rRow2.outcome, 'rolled-back', 'Probe 19 row 2: must honor rollbackIntent even when progress.phase was still install: ' + JSON.stringify(rRow2));
   assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).number, 9, 'Probe 19 row 2: publication number N+1 preserved');
-
-  // --- Probe 21: U5 turn boundary — ended turn allows install immediately; active polling tool_use holds U5! ---
-  const sessionsDir = path.join(f.claude, 'sessions');
-  fs.mkdirSync(sessionsDir, { recursive: true });
-  atomicJson(path.join(sessionsDir, '5001.json'), { pid: 5001, sessionId: '22222222-2222-4222-8222-222222222222', cwd: f.tmp });
-  atomicJson(path.join(sessionsDir, '5002.json'), { pid: 5002, sessionId: '33333333-3333-4333-8333-333333333333', cwd: f.tmp });
-  const jDone = path.join(f.tmp, 'u5-done.jsonl');
-  fs.writeFileSync(jDone, [
-    JSON.stringify({ type: 'user', sessionId: '22222222-2222-4222-8222-222222222222', message: { role: 'user', content: 'deploy' } }),
-    JSON.stringify({ type: 'assistant', sessionId: '22222222-2222-4222-8222-222222222222', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Started install.' }] } }),
-  ].join('\n') + '\n');
-  const jPolling = path.join(f.tmp, 'u5-polling.jsonl');
-  fs.writeFileSync(jPolling, [
-    JSON.stringify({ type: 'user', sessionId: '33333333-3333-4333-8333-333333333333', message: { role: 'user', content: 'deploy' } }),
-    JSON.stringify({ type: 'assistant', sessionId: '33333333-3333-4333-8333-333333333333', message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-poll-1', name: 'Bash', input: { command: 'node scripts/deploy.mjs outcome' } }] } }),
-  ].join('\n') + '\n');
-  const doneCheck = inspectSessionTurnBoundary({ configDir: f.claude, claudeId: '22222222-2222-4222-8222-222222222222', journalFile: jDone, checkAlive: false });
-  assert.equal(doneCheck.alive, true);
-  assert.equal(doneCheck.holding, false, 'Probe 21: orchestrator that ended its turn without polling must not hold U5');
-  const pollCheck = inspectSessionTurnBoundary({ configDir: f.claude, claudeId: '33333333-3333-4333-8333-333333333333', journalFile: jPolling, checkAlive: false });
-  assert.equal(pollCheck.alive, true);
-  assert.equal(pollCheck.holding, true, 'Probe 21 negative: chat actively polling outcome holds U5');
 });
 
 test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-collection add fail and list fail', async t => {

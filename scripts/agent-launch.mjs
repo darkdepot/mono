@@ -246,9 +246,9 @@ function pluginRoleOverrides(pluginRole, route) {
 }
 
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
-  let workbench = options.probe || wbName(options.name) || options.session !== undefined;
+  let workbench = wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
-  const voice = options.role === 'second-voice' && options.host === 'claude-code' && !options.probe;
+  const voice = options.role === 'second-voice' && options.host === 'claude-code';
   if (workbench && voice) checkLaunch(options, undefined, budget);
   const route = agentRoute(options);
   if (options.expectedEngine && route.engine !== options.expectedEngine)
@@ -713,7 +713,7 @@ async function main(argv) {
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
   if (command === 'second-voice') flags.push('root', 'products-root');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
-    probe: { type: 'boolean' }, delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
+    delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
   switch (command) {
     case 'render': {

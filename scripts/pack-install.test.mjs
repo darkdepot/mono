@@ -21,14 +21,13 @@ import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
-import { buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity } from './pack-install.mjs';
+import { buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, verifyInstallQuiescence } from './pack-install.mjs';
 import { agentLogPath, INSTALLER_STEP_LIMITS_S } from './workbench-agent.mjs';
 import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
-import { pinAgents, publishProbe, restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
+import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { customProfileName } from './workbench-profiles.mjs';
-import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
 import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
@@ -4520,64 +4519,6 @@ test('MONO-904 chained symlinks exclude only downstream aliases, never upstream 
   }
 });
 
-test('MONO-905: probe cleanup removes files from original physical agents dir after symlink redirect or replacement', t => {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-905-probe-')));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const productRoot = path.join(home, 'demo-app');
-  const binding = fixtureProduct(productRoot, 'demo', 0);
-  atomicJson(path.join(productRoot, '.agents/mono-workflow.config.json'), { projectName: 'Demo', linearTeam: binding.teamName });
-
-  const claudeDir = path.join(home, '.claude');
-  const workDir = path.join(home, '.claude-work');
-  const otherDir = path.join(home, '.claude-other');
-  const claudeAgents = path.join(claudeDir, 'agents');
-  const otherAgents = path.join(otherDir, 'agents');
-  fs.mkdirSync(claudeAgents, { recursive: true });
-  fs.mkdirSync(workDir, { recursive: true });
-  fs.mkdirSync(otherAgents, { recursive: true });
-  // Keep a preexisting user file that cleanup must never remove.
-  const preExisting = path.join(claudeAgents, 'custom-user-role.md');
-  fs.writeFileSync(preExisting, '# user role\n');
-
-  const root = path.join(home, '.mono-agent-workflow/workbench-probes/mono-905-test');
-  const location = { home, root, file: path.join(root, 'workbench/ready.json') };
-  const packRoot = path.resolve(import.meta.dirname, '..');
-
-  const prepareProbe = () => {
-    const profiles = [
-      { name: 'claude', dir: claudeDir },
-      { name: 'claude-work', dir: workDir },
-    ];
-    const products = [{ binding, profiles: {} }];
-    const bundles = [];
-    const packRoots = {};
-    for (const profile of profiles) {
-      pinAgents(profile);
-      packRoots[profile.name] = packRoot;
-      const bundle = buildWorkbenchRoles({
-        productRoot, binding, profile: profile.name, mode: 'probe', hookRoot: path.join(root, 'hooks'),
-      });
-      bundles.push({ bundle, configDir: profile.dir, cwd: productRoot, agents: profile.agents, pinned: profile });
-      products[0].profiles[profile.name] = bundle.fingerprint;
-    }
-    publishProbe(location, bundles, { mode: 'probe', products, packRoot, packRoots, connectors: {}, version: bundles[0].bundle.version });
-    return products[0].profiles;
-  };
-
-  // Shared plugin roles write zero files into ~/.claude*/agents during probe publish/cleanup.
-  fs.symlinkSync(claudeAgents, path.join(workDir, 'agents'));
-  const fps1 = prepareProbe();
-  assert.notEqual(fps1.claude, fps1['claude-work']);
-  assert.deepEqual(fs.readdirSync(claudeAgents), ['custom-user-role.md'], 'probe writes zero role files into ~/.claude/agents');
-  fs.unlinkSync(path.join(workDir, 'agents'));
-  fs.symlinkSync(otherAgents, path.join(workDir, 'agents'));
-  publishProbe(location);
-  assert.equal(fs.existsSync(location.file), false, 'ready.json removed');
-  assert.equal(fs.existsSync(path.join(root, 'workbench/probe.json')), false, 'probe.json removed');
-  assert.deepEqual(fs.readdirSync(claudeAgents), ['custom-user-role.md'], 'user role file preserved');
-  assert.deepEqual(fs.readdirSync(otherAgents), []);
-});
-
 test('MONO-831 repeat Workbench install rejects symlinked CODEX_HOME before any write and succeeds with the real path', async t => {
   const f = workbenchFixture(t);
   const initial = await f.run();
@@ -6079,4 +6020,28 @@ test('MONO-1132 round 2: pack-install --check-admission accepts mixed-case/.git/
   const badSavedUrlRepo = f.manual();
   assert.equal(badSavedUrlRepo.outcome, 'stopped');
   assert.match(badSavedUrlRepo.reason, /repository mismatch/);
+});
+
+test('MONO-1121: verifyInstallQuiescence checks multiple roots and skips inactive mono-bench-* roots', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-quiescence-roots-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'product-a');
+  const otherRoot = path.join(dir, 'product-b');
+  const benchRoot = path.join(dir, 'mono-bench-abandoned');
+  const config = path.join(dir, 'mono-workflow.config.json');
+  atomicJson(config, { projectName: 'Demo', linearTeam: 'Demo' });
+  atomicJson(path.join(root, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(root, 'workers.json'), {});
+  atomicJson(path.join(otherRoot, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(otherRoot, 'workers.json'), {});
+  atomicJson(path.join(benchRoot, 'control.json'), { state: 'active' });
+  atomicJson(path.join(benchRoot, 'workers.json'), {});
+
+  verifyInstallQuiescence(root, [root, otherRoot, benchRoot], config, false, { processes: () => [] });
+
+  atomicJson(path.join(otherRoot, 'control.json'), { state: 'active' });
+  assert.throws(
+    () => verifyInstallQuiescence(root, [root, otherRoot, benchRoot], config, false, { processes: () => [] }),
+    /not quiescent: control\.state=active/,
+  );
 });

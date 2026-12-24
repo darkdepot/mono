@@ -15,7 +15,7 @@ node "$pack/scripts/workbench.mjs" product
 
 - Сохрани `product`, `config`, `root` и `teamKey` из вывода `product` на всю сессию (проверки настроек, QA, watcher, исполнители).
 - Работай только со встроенным `mcp__linear__`, не смешивай его с дублями. Запущенные сессии остаются на привязанном релизе (`MONO_BOUND_PACK_ROOT`) без хуков принятия U3/U4 и без синхронных блокировок `PreToolUse`.
-- В Antigravity Workbench (`ANTIGRAVITY_AGENT` / `ANTIGRAVITY_CONVERSATION_ID`) `workbench-install.mjs`, `workbench.mjs host|product` и команды исполнителей работают по `packRoots.antigravity` без `~/.claude`. Команды Claude (`before`, `after`, `--probe`, логи QA Claude) требуют сессии Claude Workbench.
+- В Antigravity Workbench (`ANTIGRAVITY_AGENT` / `ANTIGRAVITY_CONVERSATION_ID`) `workbench-install.mjs`, `workbench.mjs host|product` и команды исполнителей работают по `packRoots.antigravity` без `~/.claude`. Команды Claude (`before`, `after`, логи QA Claude) требуют сессии Claude Workbench.
 
 ## Before every write and delegation
 
