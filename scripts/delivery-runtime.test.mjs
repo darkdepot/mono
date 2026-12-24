@@ -1723,12 +1723,13 @@ test('watcher takes the stall clock from the product config and the flag overrid
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('watcher judges the attempt the registry names while a superseded attempt keeps writing', () => {
+test('watcher judges the attempt the registry names while a superseded attempt keeps writing', async t => {
+  for (const stage of ['mono-deliver', 'mono-implement']) await t.test(stage, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-superseded-log-'));
   const env = watcherProcessFixture(root), silent = 'MONO-332', reported = 'MONO-334';
   const identity = { packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4 };
   const journal = (issue, attempt, ageSec) => {
-    const log = path.join(root, 'logs', `${issue}-mono-deliver-a${attempt}.jsonl`);
+    const log = path.join(root, 'logs', `${issue}-${stage}-a${attempt}.jsonl`);
     write(log, JSON.stringify({ type: 'thread.started', thread_id: 'fixture-thread' }) + '\n');
     const at = new Date(Date.now() - ageSec * 1000); fs.utimesSync(log, at, at);
     return log;
@@ -1737,16 +1738,45 @@ test('watcher judges the attempt the registry names while a superseded attempt k
     const workers = {};
     for (const issue of [silent, reported]) {
       const log = journal(issue, 2, 900); journal(issue, 1, 5); // the superseded a1 is the newest file
-      workers[issue] = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 2, ...identity,
+      workers[issue] = { issue, stage, transport: 'codex-cli', attempt: 2, ...identity,
         pid: 2147483647, procStart: 'fixture-start', thread_id: 'fixture-thread', worktree: path.join(root, 'repo'), log };
     }
     write(path.join(root, 'workers.json'), workers); write(path.join(root, 'control.json'), { state: 'active' });
-    write(path.join(root, 'reports', `${reported}-mono-deliver.json`), { issue: reported, stage: 'mono-deliver', attempt: 2, ...identity,
+    write(path.join(root, 'reports', `${reported}-${stage}.json`), { issue: reported, stage, attempt: 2, ...identity,
       status: 'parked', reason: 'blocked', text: 'fixture' });
     const out = pass(run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--once'], checkout, env)).stdout;
-    assert.match(out, /EVENT:dead MONO-332 .*mono-deliver-a2/, 'a live superseded log must not hide the dead current attempt');
+    assert.match(out, new RegExp(`EVENT:dead MONO-332 .*${stage}-a2`), 'a live superseded log must not hide the dead current attempt');
     assert.match(out, /EVENT:report MONO-334 /, 'the current attempt keeps its report');
     assert.doesNotMatch(out, /EVENT:dead MONO-334/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+test('watcher keeps the command clock of the registry attempt while a superseded log is newer', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-superseded-clock-'));
+  const env = watcherProcessFixture(root), issue = 'MONO-994';
+  try {
+    const event = value => JSON.stringify(value) + '\n';
+    const thread = event({ type: 'thread.started', thread_id: 'fixture-thread' });
+    const log = path.join(root, 'logs', `${issue}-mono-deliver-a2.jsonl`);
+    write(log, thread + event({ type: 'item.started', item: { type: 'command_execution', id: 'long' } }));
+    const quiet = new Date(Date.now() - 600_000); fs.utimesSync(log, quiet, quiet);
+    write(path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`), thread);
+    write(path.join(root, 'workers.json'), { [issue]: { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 2,
+      packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4, worktree: path.join(root, 'repo'),
+      pid: process.pid, procStart: 'fixture-start', thread_id: 'fixture-thread', log } });
+    write(path.join(root, 'control.json'), { state: 'active' });
+    const runner = path.join(root, 'clock.mjs');
+    write(runner, `let clock = Date.now(); Date.now = () => clock;
+globalThis.setInterval = scan => {
+  clock += 59 * 60 * 1000; scan(); console.log('fixture:minute-59');
+  clock += 60 * 1000; scan(); console.log('fixture:minute-60');
+};
+await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-workers.mjs')).href)});
+`);
+    const output = pass(run(process.execPath, [runner, '--root', root], checkout, env)).stdout;
+    assert.doesNotMatch(output.split('fixture:minute-59')[0], /EVENT:(deadline|dead|long-command)/);
+    assert.match(output.split('fixture:minute-59')[1], /EVENT:long-command MONO-994/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
