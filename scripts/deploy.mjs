@@ -9,7 +9,7 @@ import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
-import { readShipSnapshot, isReviewBot, isBotCheck, requiredShipChecks, lateFixReceipt } from './gate.mjs';
+import { readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipChecks, lateFixReceipt } from './gate.mjs';
 import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { urgentRemark } from './pr-publications.mjs';
@@ -709,21 +709,15 @@ export async function runDeploy(command, request, clock = {}) {
               const sha = commit(deployment);
               return SHA.test(sha ?? '') && (sha === pr.merge_commit_sha || follows(pr.merge_commit_sha, sha));
             };
-            let currentHasMerge = false;
-            try { currentHasMerge = containsMerge(current); } catch {}
-            if (currentHasMerge) {
-              try {
-                const p = project(target);
-                const candidates = [...(p.latestDeployments ?? []), p.targets?.production]
-                  .filter(item => ready(item) && item.id && item.url && SHA.test(commit(item) ?? ''))
-                  .filter(item => { try { return !containsMerge(item); } catch { return false; } })
-                  .sort((a, b) => (stamp(b.readyAt ?? b.createdAt ?? 0) || 0) - (stamp(a.readyAt ?? a.createdAt ?? 0) || 0));
-                if (candidates[0]) {
-                  let prev = candidates[0];
-                  try { prev = api(target, `/v13/deployments/${candidates[0].id}`); } catch {}
-                  if (ready(prev) && prev.id && prev.url) target.baseline = { ...prev, projectId: prev.projectId ?? target.projectId };
-                }
-              } catch {}
+            if (containsMerge(current)) {
+              const p = project(target);
+              const candidates = [...(p.latestDeployments ?? []), p.targets?.production]
+                .filter(item => ready(item) && item.id && item.url && SHA.test(commit(item) ?? '') && !containsMerge(item))
+                .sort((a, b) => (stamp(b.readyAt ?? b.createdAt ?? 0) || 0) - (stamp(a.readyAt ?? a.createdAt ?? 0) || 0));
+              if (candidates[0]) {
+                const prev = api(target, `/v13/deployments/${candidates[0].id}`);
+                if (ready(prev) && prev.id && prev.url) target.baseline = { ...prev, projectId: prev.projectId ?? target.projectId };
+              }
             }
           }
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
@@ -807,9 +801,13 @@ export async function runDeploy(command, request, clock = {}) {
         const isOptional = check =>
           isBotCheck(check, snapshot, { botChecks: bots }) ||
           (required.length > 0 && !required.includes(checkName(check)));
-        const blockingChecks = snapshot.checks.filter(check => !isOptional(check));
-        const optionalNotGreen = snapshot.checks.some(check => isOptional(check) && !isGreen(check));
-        const allBlockingGreen = blockingChecks.every(isGreen) &&
+        const onHead = latestChecksForHead(snapshot.checks, request.head);
+        const blockingChecks = onHead.filter(check => !isOptional(check));
+        const headBlockingNames = new Set(blockingChecks.map(checkName));
+        const staleBlocking = snapshot.checks.some(check =>
+          check.head !== request.head && !isOptional(check) && !headBlockingNames.has(checkName(check)));
+        const optionalNotGreen = onHead.some(check => isOptional(check) && !isGreen(check));
+        const allBlockingGreen = !staleBlocking && blockingChecks.every(isGreen) &&
           (required.length === 0 || required.every(name => blockingChecks.some(check => checkName(check) === name && isGreen(check))));
         const prUrl = `https://github.com/${request.repo}/pull/${binding.pr}`;
         if ((snapshot.mergeStateStatus === 'BLOCKED' || pr.mergeable_state === 'blocked') && allBlockingGreen) {

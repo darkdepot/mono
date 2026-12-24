@@ -2060,7 +2060,7 @@ repeats once with GitHub repoId, waits 10 more. New touched main changes prevent
 old-code repeat; a missing or capped compare file list cannot authorize it. Domain
 reads continue while a repeat builds. Browser checks of protected own URLs use the owner's Vercel
 login and the same quick-check signs plus Issue scenario. Night web merges do not
-wait for a browser: the script checks the production domain and two consecutive red domain checks allow rollback to the pre-merge build, while browser checks remain an optional extra check (destructive migrations still wait until morning). Red domain/green
+wait for a browser: the script checks the production domain and without a browser two consecutive red domain checks allow rollback to the pre-merge build, while browser checks remain an optional extra check (destructive migrations still wait until morning). Red domain/green
 own URL retains the red, creates a discrepancy Issue and remains unverified.
 An own URL behind a login wall (for example Cloudflare Access) is recorded as
 unavailable with `blockedBy: "auth"`; then green script domain quick and recorded

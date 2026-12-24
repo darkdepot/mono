@@ -319,6 +319,8 @@ export async function approvedReviewHead(snapshot, head, approval = {}, io = {})
 }
 
 const UNRESOLVED_THREAD_ERROR = /unresolved.*(?:review )?thread|(?:review threads?|conversations?|comments?).*resolved/i;
+const LATE_REMARK_ERROR = /new remarks after Ship/i;
+const BASE_BRANCH_POLICY_ERROR = /base branch policy prohibits the merge/i;
 const prLinkOf = (repo, pr) => (repo && pr ? `https://github.com/${repo}/pull/${pr}` : null);
 
 function isBlockingUnresolvedThread(thread, snapshot, policy = {}) {
@@ -328,7 +330,8 @@ function isBlockingUnresolvedThread(thread, snapshot, policy = {}) {
   const rootAuthor = thread?.comments?.[0]?.author;
   if (!rootAuthor || !isReviewBot(rootAuthor, botNames, checks)) return true;
   return (thread.comments ?? []).some(comment =>
-    comment?.pullRequestReview?.state !== 'PENDING' && !isShipReply(comment, snapshot?.viewer) && urgentRemark(comment?.body ?? ''),
+    comment?.pullRequestReview?.state !== 'PENDING' && !isShipReply(comment, snapshot?.viewer) &&
+    (!comment?.author || !isReviewBot(comment.author, botNames, checks) || urgentRemark(comment?.body ?? '')),
   );
 }
 
@@ -617,10 +620,10 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   const stateFile = autoMergeStateFile(root, issue, attempt);
   const previous = readAutoMergeState(stateFile);
   if (previous && SHA40.test(previous.head ?? '')) {
+    const isRetryableStop = previous.status === 'stopped' && (previous.threadsBlocked === true || previous.remarksBlocked === true);
     const isTerminal = ['closed', 'merged-awaiting-deploy'].includes(previous.status) ||
-      (previous.status === 'stopped' && previous.reviewBlocked !== true && previous.threadsBlocked !== true);
-    const isThreadBackoff = previous.status === 'stopped' && previous.threadsBlocked === true &&
-      Number.isFinite(previous.nextAt) && nowMs < previous.nextAt;
+      (previous.status === 'stopped' && previous.reviewBlocked !== true && !isRetryableStop);
+    const isThreadBackoff = isRetryableStop && Number.isFinite(previous.nextAt) && nowMs < previous.nextAt;
     const isBackingOff = ['waiting-ci', 'waiting-qa', 'waiting-queue', 'awaiting-validation'].includes(previous.status) &&
       Number.isFinite(previous.nextAt) && nowMs < previous.nextAt;
     if ((isTerminal || isThreadBackoff || isBackingOff) && previous.shipStamp?.head === previous.head) {
@@ -684,10 +687,11 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     if (['closed', 'merged-awaiting-deploy'].includes(previous.status)) {
       return { action: 'skip', reason: previous.status, state: previous };
     }
-    if (previous.status === 'stopped' && previous.reviewBlocked !== true && previous.threadsBlocked !== true) {
+    const isRetryableStop = previous.status === 'stopped' && (previous.threadsBlocked === true || previous.remarksBlocked === true);
+    if (previous.status === 'stopped' && previous.reviewBlocked !== true && !isRetryableStop) {
       return { action: 'skip', reason: previous.status, state: previous };
     }
-    if (previous.status === 'stopped' && previous.threadsBlocked === true && Number.isFinite(previous.nextAt) && nowMs < previous.nextAt) {
+    if (isRetryableStop && Number.isFinite(previous.nextAt) && nowMs < previous.nextAt) {
       return { action: 'skip', reason: previous.status, state: previous };
     }
     if (
@@ -904,10 +908,18 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     }
     if (
       !/^deploy:\s/i.test(message) &&
-      /\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|connection reset|TLS handshake timeout|error connecting to|HTTP 50[0234]|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i.test(message)
+      /\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|connection reset|TLS handshake timeout|error connecting to|context deadline exceeded|Client\.Timeout|i\/o timeout|HTTP 50[0234]|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i.test(message)
     ) {
       saveState({ status: 'waiting-queue', reason: message, nextAt: now() + pollQueueMs });
       return { action: 'wait', reason: 'waiting-queue', detail: message };
+    }
+    if (LATE_REMARK_ERROR.test(message)) {
+      const unchanged = previous?.head === request.head && previous.status === 'stopped' &&
+        previous.remarksBlocked === true && previous.reason === message;
+      saveState({ status: 'stopped', remarksBlocked: true, reason: message, nextAt: now() + pollThreadsMs });
+      return unchanged
+        ? { action: 'skip', reason: 'stopped', state: readAutoMergeState(stateFile) ?? previous }
+        : { action: 'stopped', reason: message };
     }
     if (UNRESOLVED_THREAD_ERROR.test(message)) {
       const link = prLinkOf(request.repo, binding.pr);
@@ -915,7 +927,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       saveThreadStop(reason);
       return { action: 'stopped', reason };
     }
-    if (/checks unfinished or red|merge state is not clean/i.test(message)) {
+    if (/checks unfinished or red|merge state is not clean|base branch policy prohibits the merge/i.test(message)) {
       const botChecks = shipBotChecks(config);
       try {
         const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
@@ -1093,6 +1105,23 @@ export async function autoMergePr(
         if (UNRESOLVED_THREAD_ERROR.test(detail)) {
           const link = prLinkOf(repo, pr);
           return { merged: false, blocked: true, head, reason: `unresolved review thread${link ? ` (${link})` : ''}: ${detail}` };
+        }
+        if (BASE_BRANCH_POLICY_ERROR.test(detail)) {
+          let fresh;
+          try { fresh = await readSnapshot(repo, pr); } catch {
+            if (wait && now() < deadlineMs) {
+              await sleep(Math.min(pollMs, Math.max(0, deadlineMs - now())));
+              continue;
+            }
+            throw error;
+          }
+          const state = classifyMergeBlock(fresh, head, effectivePolicy, { repo, pr });
+          if (state.kind === 'pending' || state.kind === 'clean') {
+            if (!wait || now() >= deadlineMs) return { merged: false, pending: true, head, reason: detail };
+            await sleep(Math.min(pollMs, Math.max(0, deadlineMs - now())));
+            continue;
+          }
+          return { merged: false, blocked: true, head, reason: state.reason ?? detail };
         }
         throw error;
       }

@@ -4966,3 +4966,62 @@ test('MONO-1165 addendum: branch-rule BLOCKED with unresolved thread reports thr
   assert.equal((await f.call('merge')).state, 'merged');
   assert.equal(f.read().merged, true);
 });
+
+test('MONO-1165 r1 #2: already-merged PR propagates compare 503 instead of rolling back to new, and rolls back to old on retry', async t => {
+  const f = fixture(t);
+  f.mutate(s => {
+    const prev = { ...s.deployments.old, createdAt: T - 10_000, readyAt: T - 9_000 };
+    s.deployments.old = prev;
+    s.merged = true;
+    s.domain = s.deployments.new;
+    s.project.targets.production = s.deployments.new;
+    s.project.latestDeployments = [s.deployments.new, prev];
+    s.health = 1;
+    s.compareError = 'HTTP 503 Service Unavailable';
+  });
+  let err = null;
+  try { await f.call('merge', { alreadyMerged: true }); } catch (e) { err = e; }
+  if (!err) {
+    await f.call('prove');
+    await f.call('prove');
+    f.mutate(s => { s.health = 0; });
+    await f.call('rollback', { repairIssue: 'MONO-424' });
+    const rbCall = f.read().calls.find(c => c[0] === 'vercel' && c[1] === 'rollback');
+    assert.fail(`expected compare 503 rejection, but merge succeeded and rollback invoked: ${JSON.stringify(rbCall)} (domain=${f.read().domain.id})`);
+  }
+  assert.match(err.message, /503/);
+  assert.deepEqual(runFiles(f), [], 'failed compare must not persist a run with broken baseline');
+
+  f.mutate(s => { delete s.compareError; });
+  assert.equal((await f.call('merge', { alreadyMerged: true })).state, 'merged');
+  assert.equal(f.savedRun().targets[0].baseline.id, 'old');
+  await f.call('prove');
+  await f.call('prove');
+  f.mutate(s => { s.health = 0; });
+  const rb = await f.call('rollback', { repairIssue: 'MONO-424' });
+  assert.equal(rb.state, 'rolled-back');
+  assert.equal(f.read().domain.id, 'old');
+  assert.ok(f.read().calls.some(c => c[0] === 'vercel' && c[1] === 'rollback' && c[2] === 'old'));
+});
+
+test('MONO-1165 r1 #6: deploy uses latestChecksForHead so rerun FAILURE then SUCCESS merges while SUCCESS then FAILURE refuses', async t => {
+  const f1 = fixture(t, [{ kind: 'pack' }]);
+  f1.mutate(s => {
+    s.checks = [
+      { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'FAILURE', completedAt: '2026-11-15T09:58:00Z', checkSuite: { commit: { oid: H }, app: { slug: 'github-actions' } } },
+      { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-11-15T09:59:00Z', checkSuite: { commit: { oid: H }, app: { slug: 'github-actions' } } },
+    ];
+  });
+  assert.equal((await f1.call('merge')).state, 'merged');
+  assert.equal(f1.read().merged, true);
+
+  const f2 = fixture(t, [{ kind: 'pack' }]);
+  f2.mutate(s => {
+    s.checks = [
+      { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-11-15T09:58:00Z', checkSuite: { commit: { oid: H }, app: { slug: 'github-actions' } } },
+      { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'FAILURE', completedAt: '2026-11-15T09:59:00Z', checkSuite: { commit: { oid: H }, app: { slug: 'github-actions' } } },
+    ];
+  });
+  await assert.rejects(f2.call('merge'), /checks unfinished or red/);
+  assert.equal(f2.read().merged, false);
+});
