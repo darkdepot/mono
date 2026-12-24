@@ -15,6 +15,24 @@ function workspaceEvidence(output,proof){
  return status==='unverified'?'missing':status;
 }
 const repo=process.cwd();
+test('MONO-1205 only one named workspace confirms, in every representation of the answer',()=>{
+ const proof={tool:'mcp__monotest__GetCurrentUser',path:['user','organization','name'],equals:'Mono Test'},mono={user:{organization:{name:'Mono Test'}}};
+ const statuses=value=>['codex','claude'].map(host=>nativeProof(host==='codex'
+  ?{host,kind:'workspace',proof,call:{type:'function_call',call_id:'w',name:proof.tool},result:{type:'function_call_output',call_id:'w',output:JSON.stringify(value)}}
+  :{host,kind:'workspace',proof,callId:'w',call:{type:'assistant',message:{content:[{type:'tool_use',id:'w',name:proof.tool,input:{}}]}},result:{type:'user',message:{content:[{type:'tool_result',tool_use_id:'w',content:JSON.stringify(value)}]}}}).status);
+ const both=(text,structuredContent)=>({content:[{type:'text',text:JSON.stringify(text)}],structuredContent});
+ for(const value of [mono,both(mono,mono)])assert.deepEqual(statuses(value),['confirmed','confirmed']);
+ for(const value of [{organization:{name:'Work'},...mono},{organization:{},...mono},{organization:null,...mono},both({user:{organization:{name:'Work'}}},mono),both(mono,{user:{organization:{name:'Work'}}}),{user:{organization:{name:''}}},{user:{}}])
+  assert(!statuses(value).includes('confirmed'),JSON.stringify(value));
+ // Codex receives the answer twice, as recorded live: an outline beside the structured value.
+ const outline=name=>`user:\n id: u1\n organization:\n  id: o1\n  name: ${name}\n  url: https://linear.app/monotest`,beside=text=>({content:[{type:'text',text}],structuredContent:mono});
+ assert.deepEqual(statuses(beside(outline('Mono Test'))),['confirmed','confirmed']);
+ // Another name, no name or an unreadable text beside it does not confirm; the exec header is not an answer.
+ for(const text of [outline('Work'),outline('Mono Test')+'\norganization:\n name: Work',outline('Mono Test')+'\nand Work','workspace: Work','','"Work"'])assert(!statuses(beside(text)).includes('confirmed'),text);
+ const exec=blocks=>workspaceEvidence(blocks.map(text=>({type:'input_text',text})),proof),header='Script completed\nWall time 0.6 seconds\nOutput:\n';
+ for(const answer of [both(mono,mono),beside(outline('Mono Test'))])assert.equal(exec([header,JSON.stringify(answer)]),'confirmed');
+ for(const blocks of [[header,JSON.stringify(mono),'organization:\n  name: Work'],[header+'name: Work',JSON.stringify(mono)]])assert.notEqual(exec(blocks),'confirmed',blocks.join());
+});
 function setup(t,host,mode='ok'){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'skills-run-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');

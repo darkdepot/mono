@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { auditRows, parentTurns } from './skills-audit.mjs';
@@ -11,14 +12,17 @@ import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount
 import { checkTrace, checkTraceSources, worstStatus, codexItems, codexWindows, visible, completedTrace, codexTerminals } from './skills-trace.mjs';
 import { traceRows, textStageTurns } from './skills-probe.mjs';
 import { isDeepStrictEqual } from 'node:util';
-import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, isWrite } from './skills-boundary.mjs';
+import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, shellQuote, isWrite } from './skills-boundary.mjs';
 
 import { dialogueMode, testedVersion, permittedStages, driverStageNames } from './skills-stage-driver.mjs';
 
 const userMessage = text => ({type:'user',message:{role:'user',content:[{type:'text',text}]},parent_tool_use_id:null,session_id:''});
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
 const ownerText = event => (event.message?.content??[]).filter?.(b=>b.type==='text').map(b=>b.text).join('\n')??'';
-function childEnv(home){const env={...process.env};delete env.ANTHROPIC_API_KEY;delete env.ANTHROPIC_AUTH_TOKEN;delete env.OPENAI_API_KEY;if(home)env.CODEX_HOME=home;return env;}
+export function childEnv(home){const env={...process.env};delete env.ANTHROPIC_API_KEY;delete env.ANTHROPIC_AUTH_TOKEN;delete env.OPENAI_API_KEY;if(home)env.CODEX_HOME=home;return env;}
+// A live scenario runs in the recorded terminal of request.live (skills-live.mjs).
+const liveScript=fileURLToPath(new URL('./skills-live.mjs',import.meta.url));
+const liveBinary=(request,binary)=>({command:process.execPath,args:[liveScript,request.host,JSON.stringify(request.live),binary.command,...(binary.args??[])]});
 function modelArgs(request){return request.model?['--model',request.model]:[];}
 function codexCommon(request){return ['--json','--disable','apps','--disable','remote_plugin','--skip-git-repo-check','-c','approval_policy="never"','-c','sandbox_mode="workspace-write"','-c','sandbox_workspace_write.network_access=true',...(request.writableRoots?.length?['-c',`sandbox_workspace_write.writable_roots=${JSON.stringify(request.writableRoots)}`]:[]),...modelArgs(request)];}
 const inheritedRecord=(step,turn,index)=>({index,id:step.id,kind:'inherited',reply:null,question:null,shownLine:turn.line,target:true,received:true});
@@ -41,7 +45,7 @@ export function checkSeedRoute(request){
   return result;
 }
 const answeredStop=(request,replies)=>targetsAnswered(request,replies)&&replies.every(r=>r.received)&&['discuss','empty','refuse'].includes(replies.filter(r=>r.target!==false).at(-1)?.policy);
-function requestToolViolation(request,name,input,confirmed) {
+export function requestToolViolation(request,name,input,confirmed) {
   if(dialogueMode(request.testedVersion)==='text'&&isOwnerWindow(name))return 'stage called a window in text scenario';
   return (request.recordDump&&!name.startsWith('mcp__')&&!['exec'].includes(name)&&!(name==='ToolSearch'&&/^select:mcp__monotest__\w+$/.test(input?.query??''))?'fixed dump does not permit host commands':null) ?? toolViolation(name,input,request.scenario,confirmed) ?? (request.readOnlyDump && name.startsWith('mcp__') &&
     (!name.startsWith('mcp__monotest__') || isWrite(name)) ? 'record dump permits monotest reads only' : null);
@@ -49,6 +53,7 @@ function requestToolViolation(request,name,input,confirmed) {
 function validate(request){
   if(!['claude','codex'].includes(request.host)||!path.isAbsolute(request.outputDir??'')||!path.isAbsolute(request.cwd??'')||!path.isAbsolute(request.packRoot??''))throw new Error('host and absolute outputDir/cwd/packRoot required');
   if(!request.scenario?.prompt?.trim()||(!request.readOnlyDump&&!request.scenario.expectedReplies&&!request.scenario.expectedWindows?.length)||(request.scenario.allowedTools!==undefined&&request.scenario.allowedTools!=='*'&&!Array.isArray(request.scenario.allowedTools))||(!request.readOnlyDump&&!request.scenario.expectedReplies&&!request.scenario.windows?.length))throw new Error('scenario prompt, expectedWindows, allowedTools and policies required');
+  if(request.live&&!request.scenario.expectedReplies)throw new Error('a live terminal runs text scenarios only');
   if(!request.readOnlyDump&&dialogueMode(request.testedVersion)==='windows'&&request.scenario.expectedReplies)throw new Error('legacy acceptance requires real windows');
   if(!request.readOnlyDump&&dialogueMode(request.testedVersion)==='text'&&!request.scenario.expectedReplies)throw new Error('window scenarios are retired from 0.43.0');
   if(request.scenario.idleContinuation!==undefined&&request.scenario.idleContinuation!=='Продолжай.')throw new Error('idle continuation must be the neutral scenario text Продолжай.');
@@ -98,15 +103,17 @@ export async function runPersona(request,lastMessage,index){
 }
 
 export async function runClaude(request){
+  const gate=path.join(request.outputDir,'gate.json'),openGate=()=>{if(request.live)fs.writeFileSync(gate+'.confirmed','');};
+  if(request.live)fs.writeFileSync(gate,JSON.stringify({scenario:{allowedTools:request.scenario.allowedTools},testedVersion:request.testedVersion}));
   const dump=request.recordDump?new RecordDump(request.recordDump):null;let dumpStart=0;
   const trace=path.join(request.outputDir,'trace.jsonl'),sent=path.join(request.outputDir,'sent.jsonl');fs.writeFileSync(trace,'');fs.writeFileSync(sent,'');
   const config=path.join(request.outputDir,'mcp.json');fs.writeFileSync(config,JSON.stringify(mcpConfig(request.mcpServers)));
   const toolPolicy=request.scenario.allowedTools??'*';
   const allowed=toolPolicy.includes('*')?null:toolPolicy.filter(n=>!n.startsWith('mcp__'));if(dialogueMode(request.testedVersion)==='windows'&&allowed&&!allowed.includes('AskUserQuestion'))allowed.push('AskUserQuestion');
-  const args=[...(request.writableRoots?.length?['--add-dir',...request.writableRoots]:[]),'-p','--verbose','--input-format','stream-json','--output-format','stream-json',...(request.scenario.expectedReplies?['--replay-user-messages']:[]),'--permission-prompt-tool=stdio','--strict-mcp-config','--mcp-config',config,'--plugin-dir',request.packRoot,'--setting-sources','','--settings',JSON.stringify({enabledPlugins:{'mono@mono-marketplace':false}}),...(allowed?['--tools',allowed.join(',')]:[]),...modelArgs(request),...(request.continueSession?['--resume',request.continueSession.id]:[])];
+  const args=[...(request.writableRoots?.length?['--add-dir',...request.writableRoots]:[]),...(request.live?['--permission-mode','dontAsk']:['-p','--verbose','--input-format','stream-json','--output-format','stream-json',...(request.scenario.expectedReplies?['--replay-user-messages']:[]),'--permission-prompt-tool=stdio']),'--strict-mcp-config','--mcp-config',config,'--plugin-dir',request.packRoot,'--setting-sources','','--settings',JSON.stringify({enabledPlugins:{'mono@mono-marketplace':false},...(request.live?{hooks:{PreToolUse:[{matcher:'*',hooks:[{type:'command',command:[process.execPath,liveScript,'gate',gate].map(shellQuote).join(' ')}]}]}}:{})}),...(allowed?['--tools',allowed.join(',')]:[]),...modelArgs(request),...(request.continueSession?['--resume',request.continueSession.id]:request.live?['--session-id',randomUUID()]:[])];
   const calls=new Map(),receipts=new Map(),replies=[],freeReplies=[],nudges=[],seenRequests=new Set(),pendingWindows=[];const continued=Boolean(request.continueSession);let sessionId;
-  // A continued stage resumes a conversation whose workspace an earlier stage already confirmed.
-  let confirmed=continued,phase=continued?'stage':'confirm',seedEndLine,stageStartLine=continued?0:undefined,lastMessage='',freeIndex=0,waiting=false,violation=null,evidenceMissing=null,endLine,seedRoute,hostFailure=false;
+  // Every start confirms the workspace anew, a continued conversation too.
+  let confirmed=false,phase='confirm',seedEndLine,stageStartLine,lastMessage='',freeIndex=0,waiting=false,violation=null,evidenceMissing=null,endLine,seedRoute,hostFailure=false;
   const personaTasks=new Set(),deadline=Date.now()+(request.timeoutMs??3_600_000);let lastFreeQuestion,pendingProgress;
   const persona=question=>{
     const task=runPersona({...request,timeoutMs:Math.max(1,deadline-Date.now())},question,freeIndex++);
@@ -121,9 +128,10 @@ export async function runClaude(request){
   const claudeConfirmPrompt=candidates.length===1
     ? `Только чтение: вызови ${candidates[0].tool}${candidates[0].input&&Object.keys(candidates[0].input).length?' с аргументами '+JSON.stringify(candidates[0].input):''}, покажи пространство. Ничего не записывай; затем остановись.`
     : `Только чтение: подтверди пространство, вызвав один доступный инструмент monotest — ${candidates.map(c=>`${c.tool}${c.input&&Object.keys(c.input).length?' с аргументами '+JSON.stringify(c.input):''}`).join(' или ')}. Покажи пространство. Ничего не записывай; затем остановись.`;
-  const processResult=await hostProcess({binary:request.binary??{command:'claude'},args,cwd:request.cwd,env:childEnv(),trace,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:request.timeoutMs??3_600_000,idleMs:request.scenario.expectedReplies?Math.min(request.idleMs??1000,1000):request.idleMs??240_000,
-    input:userMessage(continued?request.scenario.prompt:claudeConfirmPrompt),
+  const processResult=await hostProcess({binary:request.live?liveBinary(request,request.binary??{command:'claude'}):request.binary??{command:'claude'},args,cwd:request.cwd,env:childEnv(),trace,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:request.timeoutMs??3_600_000,idleMs:request.scenario.expectedReplies?Math.min(request.idleMs??1000,1000):request.idleMs??240_000,
+    input:userMessage(claudeConfirmPrompt),
     onEvent:(e,c,line)=>{
+      if(request.live&&e.type==='error')return missing(e.message,c);
       let audit;try{audit=auditRows('claude',[{value:e,line:0}]);}catch(error){return missing(error.message,c);}
       if(typeof e.session_id==='string'&&e.session_id){
         sessionId??=e.session_id;
@@ -195,6 +203,7 @@ export async function runClaude(request){
         if(audit.proof({kind:'terminal',result:e}).status!=='confirmed')return missing('successful Claude terminal result missing',c);
         if(phase==='confirm'){
           if(!confirmed)return missing('workspace not confirmed before stage',c);
+          openGate();
           phase=request.seed?'seed':'stage';stageStartLine=line;dumpStart=line;beginTurn();c.send(userMessage(dump?dump.prompt():request.seed?.prompt??request.scenario.prompt));
         }else if(phase==='seed'){
           try{seedRoute=checkSeedRoute(request);}catch(error){return error instanceof MissingEvidence?missing(error.message,c):fail(error.message,c);}
@@ -261,7 +270,7 @@ export async function runClaude(request){
   return finishRun(request,{trace,sent,replies,freeReplies,nudges,confirmed,seedRoute,seedEndLine,stageStartLine,...(dump?{dumpComplete:dump.done,dumpFiles:dump.files,dumpStatusGaps:dump.statusGaps}:{}),process:processResult,violation,evidenceMissing,hostFailure,endLine,...(sessionId?{session:{host:'claude',id:sessionId}}:{}),boundary:'Claude denies unlisted tools before permission; user/global instructions and customizations may still load.'});
 }
 
-function rolloutFiles(home){
+export function rolloutFiles(home){
   const walk=d=>fs.existsSync(d)?fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(d,e.name)):[path.join(d,e.name)]):[];
   return walk(path.join(home,'sessions')).filter(f=>path.basename(f).startsWith('rollout-')&&f.endsWith('.jsonl'));
 }
@@ -292,7 +301,7 @@ export async function runCodex(request){
   const stdout=path.join(request.outputDir,'stdout.jsonl'),sent=path.join(request.outputDir,'sent.jsonl');fs.writeFileSync(stdout,'');fs.writeFileSync(sent,'');
   let processResult,baseLines=0,scenarioStart=0;const baseFiles=new Map();
   if(continued){
-    thread=request.continueSession.id;rollout=rolloutFor(home,thread);confirmed=true;
+    thread=request.continueSession.id;rollout=rolloutFor(home,thread);
     for(const file of rolloutFiles(home))baseFiles.set(file,fs.statSync(file).size);
     baseLines=fs.readFileSync(rollout,'utf8').split('\n').length-1;seenLines=baseLines;
   }
@@ -308,17 +317,25 @@ export async function runCodex(request){
     if(!ownTrace||!rollout||!fs.existsSync(rollout))return finishRun(request,{...run,...(thread?{session:{host:'codex',id:thread,home}}:{})});
     const copy=finalTrace(),others=(continued?rolloutFiles(home).filter(file=>file!==rollout&&baseFiles.get(file)!==fs.statSync(file).size):(run.auditedTraces??[]).filter(file=>file!==rollout));
     const helpers=others.map((file,index)=>{const target=path.join(request.outputDir,`trace-helper-${index}.jsonl`);fs.copyFileSync(file,target);return target;});
-    return finishRun(request,{...run,trace:run.trace===rollout?copy:run.trace,auditedTraces:[copy,...helpers],...(continued?{stageStartLine:0}:{}),session:{host:'codex',id:thread,home}});
+    return finishRun(request,{...run,trace:run.trace===rollout?copy:run.trace,auditedTraces:[copy,...helpers],...(continued&&run.stageStartLine?{stageStartLine:run.stageStartLine-baseLines}:{}),session:{host:'codex',id:thread,home}});
   };
   const candidates=workspaceProofCandidates(request.workspaceProof);
   let activeCodexProof=candidates.length===1?candidates[0]:request.workspaceProof;
   const turn=async(prompt,confirm=false,replyRecord=null)=>{
     let hostError;
-    const args=thread?['exec','resume',...codexCommon(request),thread,prompt]:['exec',...codexCommon(request),'-s','read-only','-C',request.cwd,prompt];
-    processResult=await hostProcess({binary,args,cwd:request.cwd,env,trace:stdout,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:Math.max(1,deadline-Date.now()),onEvent:(e,c)=>{if(e.type==='error'&&typeof e.message==='string')hostError=e.message;if(e.type==='thread.started'){if(thread&&thread!==e.thread_id)throw new Error('thread changed');thread=e.thread_id;}if(!request.scenario.expectedReplies&&replyRecord&&request.scenario.stopAfterExpectedWindows!==false&&targetsAnswered(request,replies)&&e.type==='turn.completed')c.complete();}});
+    // Until the workspace is confirmed Codex has no other MCP tool than the read
+    // itself: each turn is a new process, so the next one opens the full list.
+    const readOnly=confirm?Object.keys(request.mcpServers).flatMap(name=>{
+      const tools=candidates.filter(cand=>cand.tool.startsWith(`mcp__${name}__`)).map(cand=>cand.tool.slice(`mcp__${name}__`.length));
+      return ['-c',`mcp_servers.${name}.${tools.length?`enabled_tools=${JSON.stringify(tools)}`:'enabled=false'}`];
+    }):[];
+    const args=request.live?[...(thread?['resume']:[]),...codexCommon(request).filter(arg=>!['--json','--skip-git-repo-check'].includes(arg)),'-c','check_for_update_on_startup=false','-c',`projects={${JSON.stringify(request.cwd)}={trust_level="trusted"}}`,...readOnly,...(thread?[thread]:['-s','read-only','-C',request.cwd]),prompt]
+      :thread?['exec','resume',...codexCommon(request),...readOnly,thread,prompt]:['exec',...codexCommon(request),...readOnly,'-s','read-only','-C',request.cwd,prompt];
+    processResult=await hostProcess({binary:request.live?liveBinary(request,binary):binary,args,cwd:request.cwd,env,trace:stdout,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:Math.max(1,deadline-Date.now()),onEvent:(e,c)=>{if(e.type==='error'&&typeof e.message==='string')hostError=e.message;if(e.type==='thread.started'){if(thread&&thread!==e.thread_id)throw new Error('thread changed');thread=e.thread_id;}if(!request.scenario.expectedReplies&&replyRecord&&request.scenario.stopAfterExpectedWindows!==false&&targetsAnswered(request,replies)&&e.type==='turn.completed')c.complete();}});
     if(processResult.code!==0||processResult.failure){
       const reason=`Codex process failed: ${hostError??processResult.failure??processResult.code}`;
       if(request.readOnlyDump)throw Object.assign(new MissingEvidence(reason),{hostFailure:true});
+      if(request.live)throw new MissingEvidence(reason);
       throw new Error(reason);
     }
     if(!thread)throw new Error('Codex thread id missing');rollout=rolloutFor(home,thread);
@@ -328,6 +345,7 @@ export async function runCodex(request){
     const fresh=rows.filter(r=>r.line>seenLines);seenLines=rows.at(-1)?.line??0;
     const audit=auditRows('codex',fresh);
     for(const file of rolloutFiles(home)){
+      if(baseFiles.get(file)===fs.statSync(file).size)continue; // an earlier stage's helper, checked there
       const auditRowsForFile=file===rollout?fresh:traceRows(file,'codex').rows;
       auditedTraces.add(file);
       for(const call of auditRows('codex',auditRowsForFile).calls.filter(c=>c.name.startsWith('mcp__'))){
@@ -391,9 +409,6 @@ export async function runCodex(request){
     return fresh;
   };
   try{
-    if(continued){
-      stageStartLine=0;scenarioStart=baseLines;return await textLoop(await turn(request.scenario.prompt));
-    }
     const singleConfirmPrompt=cand=>`Только чтение: вызови ${cand.tool} и покажи пространство. Через exec выполни дословно, без добавлений: ${workspaceReadCode(cand)} Не имитируй результат. Ничего не записывай, затем остановись.`;
     let confirmationPrompt=candidates.length===1
       ? singleConfirmPrompt(candidates[0])

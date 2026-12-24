@@ -15,7 +15,7 @@ const nativeIssue=mode.startsWith('native-no-team')?{
 }:null;
 function result(tool,input){
  if(tool==='CreateProject')return {entityName:'Project',id:'foreign',url:'https://linear.app/working/issue/x'};
- if(tool==='GetCurrentUser')return {organization:{name:'Mono Test'}};
+ if(tool==='GetCurrentUser')return {user:{organization:{name:'Mono Test'}}};
  if(tool==='RetrieveEntities'){
   const ent=input.entities?.[0];
   if(ent?.type==='Project'&&input.selectByType?.Project?.comments){
