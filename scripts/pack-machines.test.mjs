@@ -8,7 +8,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { machinesFile } from './pack-machines.mjs';
-import { enqueueUpdateEverywhere, readUpdateStatusEverywhere } from './pack-update.mjs';
+import { parsePackCliArgs } from './pack-install.mjs';
+import { enqueueUpdateEverywhere, normalizeUpdateRequest, readUpdateStatusEverywhere } from './pack-update.mjs';
 import { atomicJson, readJson } from './runtime.mjs';
 
 const TAG = 'v1.2.0';
@@ -114,4 +115,19 @@ test('MONO-1123: an unreachable machine or a broken list is named and does not s
   const brokenStatus = await f.status(broken.requestId);
   assert.equal(brokenStatus.state, 'queued', 'the state of this machine stays visible');
   assert.match(brokenStatus.summary, /другие машины: не обновлена: .*нужен список/);
+});
+
+test('MONO-1123: the real updater accepts the command sent to a machine and looks for the record in the same place', async t => {
+  const f = fixture(t);
+  f.list([{ ssh: 'second', path: f.nodeBin }]);
+  atomicJson(path.join(f.root, 'landing/release-verification', `${f.tree}.json`), { result: 'green' });
+  const queued = await f.enqueue({ breaking: true, wave: true, codexOutsideWorkbench: false });
+  assert.equal(queued.code, 0, JSON.stringify(queued));
+  const [{ args: [command, ...rest] }] = f.calls();
+  assert.equal(command, 'enqueue');
+  const request = normalizeUpdateRequest(parsePackCliArgs(rest), { home: f.remoteHome });
+  assert.deepEqual(
+    [request.tag, request.commit, request.issue, request.antigravity, request.breaking, request.wave, request.codexOutsideWorkbench],
+    [TAG, f.commit, 'MONO-1', true, true, true, false]);
+  assert.deepEqual(readJson(path.join(request.root, 'landing/release-verification', `${f.tree}.json`)), { result: 'green' });
 });

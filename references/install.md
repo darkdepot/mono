@@ -300,13 +300,14 @@ does not exist:
 `ssh` is a host that opens without a password prompt. Optional `args` are
 `enqueue` options for that machine (its own `--config`, `--root`, `--profile`,
 `--watcher-config`), with that machine's absolute paths. Optional `path` is added
-to `PATH` there when a login shell does not find `node` or `git`.
+to `PATH` there when a login shell does not find `node`, `git` or `gh`.
 
 `enqueue` (and `pack-install.mjs --background`) then sends the release to all
 listed machines at once: it clones the tag from GitHub into
 `~/.mono-agent-workflow/release-copies/<commit>`, checks the commit, copies the
 release verification record of this machine and starts the same background update
-there. An unreachable machine does not affect the others: `enqueue` exits with 1
+there. With a list, `enqueue` returns after every machine has answered (up to 15
+minutes). An unreachable machine does not affect the others: `enqueue` exits with 1
 and names it in `machines`; repeat the same `enqueue` to send again. `status`
 asks every machine and sets `installedEverywhere: true` only when all of them run
 the new version; until then the release is not finished.

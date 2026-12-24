@@ -94,7 +94,7 @@ export async function updateMachines(request, { home, env = process.env }) {
     const slug = parseGithubRepo(repo, { env });
     if (!slug) throw new Error('не удалось определить GitHub-репозиторий выпуска');
     const file = releaseVerificationFile(request.root, tree);
-    const record = fs.existsSync(file) ? JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))) : null;
+    const record = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trimEnd() : null;
     release = { commit, tree, record, url: `https://github.com/${slug}.git` };
   } catch (error) {
     return machines.map(({ ssh }) => ({ machine: ssh, ok: false, reason: error.message }));
