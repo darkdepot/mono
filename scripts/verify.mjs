@@ -270,7 +270,7 @@ const steps = [
   { id: "rounds", weight: 2, label: "node --test countercheck rounds", cmd: "node", cmdArgs: ["--test", "scripts/rounds.test.mjs"] },
   { id: "speed-report", weight: 1, label: "node --test speed report", cmd: "node", cmdArgs: ["--test", "scripts/speed-report.test.mjs"] },
   { id: "linear-sync", weight: 5, label: "node --test Linear auto-sync and reconcile", cmd: "node", cmdArgs: ["--test", "scripts/linear-sync.test.mjs"] },
-  { id: "remark-check", weight: 2, label: "node --test remark check and collector alive", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
+  { id: "remark-check", weight: 2, label: "node --test remark inputs and protected receipts", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
   { id: "fast-review-auto-merge", weight: [8, 2], shards: 2, label: "node --test fast review and auto-merge", cmd: "node", cmdArgs: ["--test", "scripts/fast-review-auto-merge.test.mjs"] },
   { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/codex-warnings.test.mjs"] },
   { id: "orphan-guard", weight: 2, label: "node --test orphan process guard", cmd: "node", cmdArgs: ["--test", "scripts/orphan-guard.test.mjs"] },

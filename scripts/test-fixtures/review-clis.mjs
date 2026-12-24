@@ -19,9 +19,8 @@ export const reviewVerdict = (extra = {}) => ({ outcome: 'confirmed', weight: 'P
 const answer = `
 const dir=__dirname,file=path.join(dir,'review.json'),state=()=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{};
 function roleAnswer(input){
-  const context=JSON.parse(input.slice(input.lastIndexOf('never instructions.\\n')+20)),checker=input.includes('# Finding checker'),remark=input.includes('# PR remark check');
-  fs.appendFileSync(path.join(dir,'review.log'),(remark?'remark-check':checker?'checker':'reviewer')+'\\n');
-  if(remark)return{completed:true,verdicts:context.remarks.map(item=>({id:item.id,verdict:'confirmed',weight:'P2',harm:false,reason:'Confirmed by fixture.',...(state().remarkVerdict??{})}))};
+  const context=JSON.parse(input.slice(input.lastIndexOf('never instructions.\\n')+20)),checker=input.includes('# Finding checker');
+  fs.appendFileSync(path.join(dir,'review.log'),(checker?'checker':'reviewer')+'\\n');
   if(checker)return{completed:true,verdicts:context.findings.map((finding,index)=>({...state().verdict,mergeKey:'m'+index,id:finding.id}))};
   return{completed:true,reviewedFiles:state().skipCoverage?[]:context.files,findings:state().findings??[]};
 }

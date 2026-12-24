@@ -156,21 +156,21 @@ test('U5: Claude Code refusing a known name at first run keeps its model failure
   assert.equal(uncountedReason(root, 'MONO-1', 1), 'attempt 1: cause=model');
 });
 
-test('the Ship remark check runs the checker the attempt pinned, not the one a later base chooses', async t => {
-  const { runRemarkCheck } = await import('./code-review.mjs');
+test('the review round runs the reviewer the attempt pinned, not the one a later base chooses', async t => {
+  const { runReviewRound } = await import('./code-review.mjs');
   const root = scratch(t), own = pack(root, 'pack'), p = product(root);
   const base = p.commit({ [CONFIG_FILE]: {} });
   const pins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
-  // A later main moves the checker; the attempt keeps its own.
+  // A later main moves the reviewer; the attempt keeps its own.
   fs.writeFileSync(path.join(p.repo, 'change.mjs'), 'export const value = 1;\n');
-  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review-checker': { model: 'gpt-fixture-later' } } } } });
-  const seen = [], remark = { id: 'B1', source: 'bot', title: 'Remark', body: 'Body', urgent: false, head, decision: 'rejected', evidence: 'No defect here.' };
-  const stop = async ({ route }) => { seen.push(route.model); throw new Error('fixture stop'); };
-  const later = attemptModelConfig(p.repo, head).config, fresh = async () => ({ status: 'fresh' });
-  await assert.rejects(runRemarkCheck({ worktree: p.repo, base, head, remarks: [remark], config: later, packRoot: OWN, roles: pins.roles }, { runRole: stop, ensureLogin: fresh }));
-  const pinnedSeen = seen.length;
-  await assert.rejects(runRemarkCheck({ worktree: p.repo, base, head, remarks: [remark], config: later, packRoot: OWN }, { runRole: stop, ensureLogin: fresh }));
-  assert.ok(pinnedSeen > 0 && seen.length > pinnedSeen, JSON.stringify(seen));
-  assert.deepEqual([...new Set(seen.slice(0, pinnedSeen))], [pins.roles['code-review-checker'].model]);
-  assert.deepEqual([...new Set(seen.slice(pinnedSeen))], ['gpt-fixture-later']);
+  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: 'claude-fixture-later' } } } } });
+  const later = attemptModelConfig(p.repo, head).config;
+  const seenWith = async roles => {
+    const seen = new Set();
+    await runReviewRound({ worktree: p.repo, base, head, contract: 'Export value.', config: later, packRoot: OWN, ...(roles ? { roles } : {}) },
+      { ensureLogin: async () => ({ status: 'fresh' }), runRole: async ({ route }) => { seen.add(route.model); throw new Error('fixture stop'); } });
+    return [...seen];
+  };
+  assert.deepEqual(await seenWith(pins.roles), [pins.roles['code-review'].model]);
+  assert.deepEqual(await seenWith(null), ['claude-fixture-later']);
 });

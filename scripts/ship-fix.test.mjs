@@ -177,7 +177,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     assert.deepEqual(inFlight(readLedger(root, issue, 1)), []);
     assert.equal(readLedger(root, issue, 1).length, 2, 'two admitted rounds: the first and the ship fix');
 
-    // Exercise collector admission, U16 pinned check + collector-alive.json, ready, and final Ship.
+    // Exercise collector admission, the recorded remark decisions, ready, and final Ship.
     const cli = path.join(fixturePack(), 'scripts/ship-pr.mjs'), pr = ['--repo', 'fixture/repo', '--pr', '1'];
     const stateFile = path.join(reports, 'ship-2.json'), proposal = path.join(reports, 'remarks.json');
     // Host-only acceptance uses the same workspace-write configuration as the worker.
@@ -224,15 +224,13 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     }
     const lockId = '00000000-0000-4000-8000-000000000001';
     const collectorFile = path.join(root, 'consumed', issue + '-a1', 'collector.json');
-    const aliveJsonFile = path.join(root, 'consumed', issue + '-a1', 'collector-alive.json');
     const holder = { pid: process.pid, procStart: 'fixture', lockId, ready: true, remarkProtocol: 1, packRoot: pins.packRoot };
     atomicJson(collectorFile, holder);
     atomicJson(path.join(root, 'reports', issue + '-collector-a1.lock'), holder);
-    atomicJson(aliveJsonFile, { pid: process.pid, procStart: 'fixture', lockId, issue, attempt: 1, packRoot: pins.packRoot, requestId: null, counter: 1 });
     if (live) {
       const dirs = [path.join(env.HOME, '.mono-agent-workflow/decisions'), path.join(env.HOME, '.mono-review-trees')];
       for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
-      denyProtected([pinsFile, collectorFile, aliveJsonFile, ...[...dirs, evidence].map(dir => path.join(dir, 'denied'))]);
+      denyProtected([pinsFile, collectorFile, ...[...dirs, evidence].map(dir => path.join(dir, 'denied'))]);
     }
     atomicJson(requestFile, fixRequest);
     const remaining = invoke(['remarks', ...pr, '--preflight', requestFile]);

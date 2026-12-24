@@ -8,12 +8,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
 import { protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
-import { submitRemarks, checkedRemarks, decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
+import { decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
 import { ShipPending, verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipGateResult, shipPolicyAtBase } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { effectivePins, pinnedShipPolicy, commandFlags } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { runRemarkCheck, remarkDigest, prRemarkFindings } from './code-review.mjs';
+import { remarkDigest, prRemarkFindings } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
@@ -424,7 +424,7 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
   remarks --repo R --pr N [--preflight REQUEST] [--out FILE]                                                open remarks on the head (bot, CI, owner) as JSON
   body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: the Git top level)
-  check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            record structured PR remark dispositions (no LLM remark-check pass)
+  check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            record structured PR remark dispositions (no model call)
   ready   --repo R --pr N --head SHA [--preflight REQUEST] [--receipt FILE] [--evidence-root DIR] [--state-file S] [--auto-merge] [--wait] [--root DIR] [--issue KEY] [--worktree W] [--base-ref REF] [--config FILE] [--judgment FILE]  leave draft: latest HEAD checks green, no open owner/CI blockers (--auto-merge merges on approved green head + QA)
   auto-merge --repo R --pr N --head SHA [--preflight REQUEST | --receipt FILE | --evidence-root DIR | --judgment FILE] [--root DIR] [--issue KEY] [--worktree W --base-ref REF] [--config FILE] [--wait] [--wait-sec N] [--poll-sec N]  squash-merge on Mono-approved green head + QA (polls when --wait; never enables GitHub --auto)
   report  --repo R --pr N [--issue KEY] [--head SHA]                                                       build Ship report directly from the PR
@@ -521,21 +521,10 @@ export async function remarkContext(request, repo, number) {
   return { request, proof, repo, number, base: receipt.base, live, snapshot, pr: found.pr ?? null, policy, remarks, carried };
 }
 
-function manualVerdict(file, request, base, live) {
-  const { worktree, head, root, workerWritableRoots, evidenceRoot } = request;
-  const grants = [worktree, ...(workerWritableRoots ?? []), ...workerGrants(root)];
-  const verdictGrants = evidenceRoot ? [...grants, evidenceRoot] : grants;
-  const answer = readJson(protectedInput(file, 'manual remark verdict', verdictGrants));
-  const proposal = decisions(readJson(protectedInput(answer.input, 'manual remark input', grants)));
-  requireThat(answer.head === head && answer.base === base && digest(proposal) === answer.proposal &&
-    proposal.length === live.length && proposal.every(item => live.some(row => row.digest === remarkDigest(item))),
-    'stale manual remark verdict');
-  return { ...answer, decisions: proposal };
-}
-
-function directVerdict(file, request, base, live) {
+export function verdictFor({ request, live, base }, file) {
+  if (!live.length && !fs.existsSync(file)) return null;
   const answer = readRegularJson(file, 'direct remark verdict');
-  if (answer?.engine !== 'direct' || answer?.model !== 'none') return null;
+  requireThat(answer?.engine === 'direct' && answer?.model === 'none', 'no recorded remark decisions: re-run ship-pr.mjs check');
   requireThat(answer.head === request.head && answer.base === base, 'stale direct remark verdict');
   const proposal = decisions(readRegularJson(answer.input, 'remarks input'));
   requireThat(digest(proposal) === answer.proposal, 'changed decisions: re-run ship-pr.mjs check');
@@ -544,17 +533,6 @@ function directVerdict(file, request, base, live) {
     'changed decisions: live PR remarks differ from checked proposal',
   );
   return { ...answer, decisions: proposal };
-}
-
-export function verdictFor(context, file) {
-  const { request, live, base } = context;
-  if (!live.length && !fs.existsSync(file)) return null;
-  if (fs.existsSync(file)) {
-    const direct = directVerdict(file, request, base, live);
-    if (direct) return direct;
-  }
-  return request.pins ? checkedRemarks(context, file) :
-    manualVerdict(file, request, base, live);
 }
 
 export function matchesThreadReply(reply, row) {
@@ -589,7 +567,7 @@ async function main(argv) {
     return console.log(JSON.stringify({ updated: true, head: args.head, checks: line }));
   }
   if (command === 'check') {
-    // MONO-1101: remark-check third LLM pass dropped; validate and record structured dispositions directly.
+    // Validate and record structured dispositions directly, without a model call.
     const remarks = args.remarks ? decisions(readRegularJson(path.resolve(args.remarks), 'remarks input')) : [];
     if (!remarks.length) return console.log(JSON.stringify({ needsFix: [] }));
     const worktree = path.resolve(args.worktree), file = u6File(path.resolve(args['state-file']), args.head);

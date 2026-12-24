@@ -4,633 +4,93 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import test from './test-fixtures/shard.mjs';
-import { createSyntheticClock } from './test-fixtures/ready-barrier.mjs';
-import { atomicJson, digest, readJson, runtimePackRoot } from './runtime.mjs';
+import { atomicJson, runtimePackRoot } from './runtime.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
-import { remarkDigest } from './code-review.mjs';
-import {
-  COLLECTOR_ALIVE_STALL_REASON,
-  aliveFile,
-  channel,
-  checkedRemarks,
-  collectRemarksOnce,
-  proposalFile,
-  readRegularJson,
-  submitRemarks,
-  withRemarkLock,
-} from './remark-check.mjs';
+import { readRegularJson } from './remark-check.mjs';
 import { collectorScript } from './orchestrator/collector.mjs';
-import { u6File, readyBlockers } from './ship-pr.mjs';
-import { postCleanFreeze, postCleanReason, runHostVerification } from './gate.mjs';
+import { runHostVerification } from './gate.mjs';
 import { settleHostRun, waitForRound, admitRound, recordResult, roundRequestName, writeCollectorHeartbeat } from './review-rounds.mjs';
 import { usableHostVerificationSandbox } from './test-fixtures/host-verification-sandbox.mjs';
 
 const HEAD = 'a'.repeat(40);
-const OLDER = 'b'.repeat(40);
-const OTHER_HEAD = 'c'.repeat(40);
 const CHECKER = { model: 'fixture-checker', engine: 'claude', fingerprint: 'f'.repeat(64) };
 
-function makeAttemptFixture(t, { issue = 'TEST-1', attempt = 2, transport = null, packRoot = runtimePackRoot() } = {}) {
+test('worker inputs replaced by a symlink, hard link or FIFO are refused without blocking', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-input-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = path.join(dir, 'target.json');
+  atomicJson(target, []);
+  assert.deepEqual(readRegularJson(target, 'remarks input'), []);
+  const symlink = path.join(dir, 'symlink.json'), fifo = path.join(dir, 'fifo.json'), hard = path.join(dir, 'hard.json');
+  fs.symlinkSync(target, symlink);
+  assert.throws(() => readRegularJson(symlink, 'remarks input'), /unreadable remarks input/);
+  execFileSync('mkfifo', [fifo]);
+  assert.throws(() => readRegularJson(fifo, 'remarks input'), /invalid remarks input/);
+  fs.linkSync(target, hard);
+  assert.throws(() => readRegularJson(hard, 'remarks input'), /invalid remarks input/);
+  // MONO-1086: an atomic rename between openSync and fstatSync (nlink === 0 on the superseded inode) rereads the new file.
+  const pulseTarget = path.join(dir, 'atomic-rename-race.json');
+  atomicJson(pulseTarget, { counter: 1 });
+  const origOpen = fs.openSync;
+  const origFstat = fs.fstatSync;
+  let firstOpen = true;
+  try {
+    fs.fstatSync = fd => {
+      const stat = origFstat(fd);
+      if (firstOpen) {
+        firstOpen = false;
+        // Simulate atomicJson renaming a fresh inode over pulseTarget right between openSync and fstatSync.
+        atomicJson(pulseTarget, { counter: 2 });
+        return { ...stat, isFile: () => stat.isFile(), nlink: 0, size: stat.size };
+      }
+      return stat;
+    };
+    assert.deepEqual(readRegularJson(pulseTarget, 'remarks input'), { counter: 2 });
+  } finally {
+    fs.openSync = origOpen;
+    fs.fstatSync = origFstat;
+  }
+});
+
+test('waitForRound trusts the collector check and collectorScript resolves the pack the attempt saved', async t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-u16-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const root = path.join(dir, 'control');
-  const worktree = path.join(dir, 'work');
-  const evidenceRoot = path.join(dir, 'evidence');
-  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
-  fs.mkdirSync(worktree, { recursive: true });
-  fs.mkdirSync(evidenceRoot, { recursive: true });
-  const home = process.env.HOME;
-  recordProductCatalog(dir, { home, env: {} });
-
-  const pinsFile = path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json');
-  const pins = {
-    root,
-    packRoot,
-    evidenceRoot,
-    worktree,
-    workerWritableRoots: [worktree, path.join(root, 'reports')],
-    modelRoutes: {
-      ...(transport ? { workerTransport: transport } : {}),
-      roles: { 'code-review-checker': CHECKER },
-    },
-  };
+  const root = path.join(dir, 'control'), worktree = path.join(dir, 'work'), evidenceRoot = path.join(dir, 'evidence');
+  for (const folder of [path.join(root, 'reports'), worktree, evidenceRoot]) fs.mkdirSync(folder, { recursive: true });
+  recordProductCatalog(dir, { home: process.env.HOME, env: {} });
+  const pinsFile = path.join(root, 'dispatch', 'TEST-1-a2', 'pins.json');
+  const pins = { root, packRoot: runtimePackRoot(), evidenceRoot, worktree, workerWritableRoots: [worktree, path.join(root, 'reports')],
+    modelRoutes: { roles: { 'code-review-checker': CHECKER } } };
   atomicJson(pinsFile, pins);
-  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
-  const box = channel(binding);
-  const request = { ...pins, pins: binding, head: HEAD, collectionId: `preflight-collect:${HEAD}:3` };
-  const remark = { id: 'bot-1', source: 'bot', title: 'remark title', body: 'old text', urgent: false, head: HEAD };
-  const live = [{ ...remark, digest: remarkDigest(remark) }];
-  const remarks = [{ ...remark, decision: 'rejected', evidence: 'guarded at line 1' }];
-  const input = path.join(worktree, 'proposal-input.json');
-  const state = u6File(path.join(worktree, 'state.json'), HEAD);
-  atomicJson(input, remarks);
-  const context = {
-    request,
-    proof: { receipt: { digest: 'review-digest-1' } },
-    repo: 'owner/repo',
-    number: 1,
-    base: OLDER,
-    live,
-    snapshot: { baseRefOid: OLDER },
+  const f = { dir, root, worktree, evidenceRoot, pins, binding: { file: pinsFile, digest: sha256File(pinsFile) } };
+  const roundFile = path.join(f.root, 'reports', roundRequestName('TEST-1', 2));
+  const req = {
+    product: 'fixture', collectionId: `preflight-collect:${HEAD}:1`, root: f.root, worktree: f.worktree,
+    head: HEAD, skillsRoot: f.dir, risk: 'standard', critical: null, baseRef: 'main',
+    evidenceRoot: f.evidenceRoot, workerWritableRoots: f.pins.workerWritableRoots,
+    pins: f.binding, collect: false, verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
   };
-  const lockId = randomUUID();
-  const collectorJsonFile = path.join(root, 'consumed', `${issue}-a${attempt}`, 'collector.json');
-  const collectorLockFile = path.join(root, 'reports', `${issue}-collector-a${attempt}.lock`);
-  const collectorAliveFile = aliveFile(root, issue, attempt);
-  const writeCollectorFiles = ({
-    pid = process.pid,
-    procStart = 'fixture-start',
-    id = lockId,
-    ready = true,
-    remarkProtocol = 1,
-    collectorPack = packRoot,
-    alivePack = packRoot,
-    aliveIssue = issue,
-    aliveAttempt = attempt,
-    requestId = null,
-    counter = 1,
-    gate = undefined,
-  } = {}) => {
-    atomicJson(collectorJsonFile, {
-      ...(remarkProtocol !== undefined ? { remarkProtocol } : {}),
-      ...(collectorPack !== undefined ? { packRoot: collectorPack } : {}),
-      lockId: id, pid, procStart,
-    });
-    atomicJson(collectorLockFile, {
-      pid, procStart, lockId: id, ready, ...(gate !== undefined ? { gate } : {}),
-    });
-    atomicJson(collectorAliveFile, {
-      pid, procStart, lockId: id, issue: aliveIssue, attempt: aliveAttempt,
-      packRoot: alivePack, requestId, counter,
-    });
-  };
-  writeCollectorFiles();
+  atomicJson(roundFile, { issue: 'TEST-1', attempt: 2, request: req });
+  const admitted = admitRound(f.root, 'TEST-1', 2, req);
+  recordResult(f.root, 'TEST-1', 2, admitted, { status: 'done' });
+  writeCollectorHeartbeat(f.root, 'TEST-1', 2, { pid: process.pid, procStart: 'hb' });
+  const roundRes = await waitForRound(roundFile, 10, { collectorAlive: () => true });
+  assert.equal(roundRes.status, 'done');
 
-  const okResult = (verdict = 'confirmed', extra = {}) => ({
-    head: HEAD,
-    base: OLDER,
-    model: CHECKER.model,
-    engine: CHECKER.engine,
-    remarks: remarks.map(item => ({ id: item.id, digest: remarkDigest(item), decision: item.decision })),
-    verdicts: remarks.map(item => ({ id: item.id, verdict, weight: 'P3', harm: false, reason: 'checked', ...extra })),
+  const packPinsFile = path.join(f.root, 'dispatch', 'PACK-1-a2', 'pins.json');
+  const packPins = { ...f.pins, issue: 'PACK-1', packRoot: fixturePack() };
+  atomicJson(packPinsFile, packPins);
+  const packBinding = { file: packPinsFile, digest: sha256File(packPinsFile) };
+  atomicJson(path.join(f.root, 'workers.json'), {
+    'PACK-1': { issue: 'PACK-1', attempt: 2, stage: 'mono-deliver', packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, packRoot: packPins.packRoot, pins: packBinding },
   });
-
-  return {
-    dir, root, worktree, evidenceRoot, pinsFile, pins, binding, box, request,
-    remark, live, remarks, input, state, context, lockId,
-    collectorJsonFile, collectorLockFile, collectorAliveFile,
-    writeCollectorFiles, okResult,
-  };
-}
-
-test('U16 collector waiting: missing/unreadable files and every field mismatch fail immediately without grace', async t => {
-  const f = makeAttemptFixture(t);
-  // Seed a prior confirmed receipt so we also prove pre-admission refusal leaves prior intact.
-  await submitRemarks(
-    { pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD, input: f.input, state: f.state, remarks: f.remarks, pollMs: 1 },
-    async () => { await collectRemarksOnce(f.binding, () => f.context, async () => f.okResult('confirmed')); return 1; },
-  );
-  const priorReceiptBytes = fs.readFileSync(f.box.file);
-  const priorSignalBytes = fs.readFileSync(f.box.signal);
-
-  const assertPreAdmissionRefusal = async (mutate, label) => {
-    f.writeCollectorFiles();
-    mutate();
-    await assert.rejects(
-      submitRemarks({
-        pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-        input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 1,
-      }, async () => { assert.fail(`grace must not pause on ${label}`); }),
-      /incompatible or unavailable collector/,
-      `pre-admission refusal expected for ${label}`,
-    );
-    assert.deepEqual(fs.readFileSync(f.box.file), priorReceiptBytes, `prior receipt intact on ${label}`);
-    assert.deepEqual(fs.readFileSync(f.box.signal), priorSignalBytes, `prior signal intact on ${label}`);
-  };
-
-  // Row 1: missing or unreadable collector.json, collector.lock, collector-alive.json (before proposal).
-  for (const [label, target] of [
-    ['missing collector.json', f.collectorJsonFile],
-    ['missing collector.lock', f.collectorLockFile],
-    ['missing collector-alive.json', f.collectorAliveFile],
-  ]) {
-    await assertPreAdmissionRefusal(() => fs.rmSync(target, { force: true }), label);
-    await assertPreAdmissionRefusal(() => fs.writeFileSync(target, '{broken-json'), `corrupt ${label}`);
-  }
-
-  // Row 2: every field mismatch fails immediately without grace.
-  const mismatches = [
-    ['pid mismatch in alive', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), pid: process.pid + 999 })],
-    ['procStart mismatch in alive', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), procStart: 'other-start' })],
-    ['lockId mismatch in alive', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), lockId: randomUUID() })],
-    ['lockId mismatch in lock', () => atomicJson(f.collectorLockFile, { ...readJson(f.collectorLockFile), lockId: randomUUID() })],
-    ['issue mismatch in alive', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), issue: 'OTHER-9' })],
-    ['attempt mismatch in alive', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), attempt: 99 })],
-    ['packRoot mismatch in alive', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), packRoot: f.dir })],
-    ['packRoot mismatch in collector.json', () => atomicJson(f.collectorJsonFile, { ...readJson(f.collectorJsonFile), packRoot: f.dir })],
-    ['ready false in lock', () => atomicJson(f.collectorLockFile, { ...readJson(f.collectorLockFile), ready: false })],
-    ['missing remarkProtocol', () => { const c = readJson(f.collectorJsonFile); delete c.remarkProtocol; atomicJson(f.collectorJsonFile, c); }],
-    ['non-integer counter', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), counter: 'bad' })],
-  ];
-  for (const [label, mutate] of mismatches) {
-    await assertPreAdmissionRefusal(mutate, label);
-  }
-
-  // Also check missing/mismatched DURING wait refuses on the very next poll without waiting for grace.
-  for (const [label, mutate] of [
-    ['deleted collector.json during wait', () => fs.rmSync(f.collectorJsonFile, { force: true })],
-    ['deleted collector.lock during wait', () => fs.rmSync(f.collectorLockFile, { force: true })],
-    ['deleted collector-alive.json during wait', () => fs.rmSync(f.collectorAliveFile, { force: true })],
-    ['mismatched lockId during wait', () => atomicJson(f.collectorAliveFile, { ...readJson(f.collectorAliveFile), lockId: randomUUID() })],
-  ]) {
-    f.writeCollectorFiles();
-    let polls = 0;
-    await assert.rejects(
-      submitRemarks({
-        pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-        input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 1,
-      }, async () => {
-        polls += 1;
-        if (polls === 1) mutate();
-        return 100;
-      }),
-      /incompatible or unavailable collector/,
-      label,
-    );
-    assert.equal(polls, 1, `must refuse immediately on next poll for ${label}`);
-  }
+  assert.equal(collectorScript({ root: f.root, issue: 'PACK-1', attempt: 2 }), path.join(fs.realpathSync(packPins.packRoot), 'scripts/orchestrator/collector.mjs'));
 });
 
-test('U16 collector waiting: dead grace threshold, gate updates, empty/foreign requestId, clock jump, and request drop', async t => {
-  const f = makeAttemptFixture(t);
-
-  // Dead collector below grace keeps waiting; reaching grace refuses with exact Russian reason (even with live gate in lock).
-  {
-    f.writeCollectorFiles({ counter: 5, gate: { pid: process.pid, procStart: 'live-gate', processGroup: process.pid } });
-    const clock = createSyntheticClock(1_000);
-    let pauses = 0;
-    await assert.rejects(
-      submitRemarks({
-        pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-        input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 10_000,
-      }, async (_box, ms) => { pauses += 1; return clock.sleep(ms); }),
-      new RegExp(COLLECTOR_ALIVE_STALL_REASON),
-    );
-    assert.equal(pauses, 6, 'refuses once accumulated unchanged-counter pauses reach 60_000ms');
-    assert.equal(clock.elapsed, 60_000, 'synthetic clock advances exactly to graceMs without real sleeps');
-  }
-
-  // Below threshold (50s dead) then counter ticks -> resets sum and continues past original 60s mark to succeed.
-  {
-    f.writeCollectorFiles({ counter: 1 });
-    const clock = createSyntheticClock(1_000);
-    let step = 0;
-    const res = await submitRemarks({
-      pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-      input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 10_000,
-    }, async (_box, ms) => {
-      step += 1;
-      // 5 pauses = 50s (< 60s) unchanged, then counter increments with null/foreign requestId and gate add/remove.
-      if (step === 5) f.writeCollectorFiles({ counter: 2, requestId: null, gate: { pid: 99999, procStart: 'g', processGroup: 99999 } });
-      if (step === 8) f.writeCollectorFiles({ counter: 3, requestId: randomUUID() }); // foreign requestId + gate cleared
-      if (step === 12) await collectRemarksOnce(f.binding, () => f.context, async () => f.okResult('confirmed'));
-      return clock.sleep(ms);
-    });
-    assert.equal(res.verdicts[0].verdict, 'confirmed');
-    assert.equal(step, 12, 'waited past 120s total simulated pauses while counter kept ticking');
-    assert.equal(clock.elapsed, 120_000);
-  }
-
-  // Receipt published AND requestId cleared between two reads (including mid-poll race after seenOwnRequest=true) -> accepted!
-  {
-    f.writeCollectorFiles({ counter: 10 });
-    let step = 0;
-    const res = await submitRemarks({
-      pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-      input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 1000,
-    }, async () => {
-      step += 1;
-      const proposal = readJson(f.box.signal);
-      if (step === 1) {
-        f.writeCollectorFiles({ counter: 11, requestId: proposal.id });
-      } else if (step === 2) {
-        await collectRemarksOnce(f.binding, () => f.context, async () => f.okResult('confirmed'));
-        f.writeCollectorFiles({ counter: 12, requestId: null });
-      }
-      return 1000;
-    });
-    assert.equal(res.verdicts[0].verdict, 'confirmed');
-  }
-
-  // Own requestId appeared then disappeared WITHOUT a final receipt -> rereads receipt once, then refuses!
-  {
-    f.writeCollectorFiles({ counter: 20 });
-    let step = 0;
-    await assert.rejects(
-      submitRemarks({
-        pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-        input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 1000,
-      }, async () => {
-        step += 1;
-        const proposal = readJson(f.box.signal);
-        if (step === 1) f.writeCollectorFiles({ counter: 21, requestId: proposal.id });
-        else if (step === 2) f.writeCollectorFiles({ counter: 22, requestId: null });
-        return 1000;
-      }),
-      /without publishing a final receipt/,
-    );
-    assert.equal(step, 2);
-  }
-
-  // Wall-clock jump (+3h and -3h) never aborts a healthy wait.
-  {
-    f.writeCollectorFiles({ counter: 30 });
-    const realNow = Date.now;
-    let offset = 0;
-    Date.now = () => realNow() + offset;
-    try {
-      let step = 0;
-      const res = await submitRemarks({
-        pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-        input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 5000,
-      }, async () => {
-        step += 1;
-        if (step === 1) offset = 3 * 3600_000;
-        if (step === 2) { offset = -3 * 3600_000; f.writeCollectorFiles({ counter: 31 }); }
-        if (step === 3) await collectRemarksOnce(f.binding, () => f.context, async () => f.okResult('confirmed'));
-        return 5000;
-      });
-      assert.equal(res.verdicts[0].verdict, 'confirmed');
-    } finally { Date.now = realNow; }
-  }
-
-  // New collector replacing a dead one:
-  // (a) Taken pending proposal -> closed with 'collector interrupted, repeat check'
-  {
-    f.writeCollectorFiles({ pid: 11111, procStart: 'old-start', counter: 1 });
-    let step = 0;
-    await assert.rejects(
-      submitRemarks({
-        pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-        input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 10_000,
-      }, async () => {
-        step += 1;
-        const proposal = readJson(f.box.signal);
-        if (step === 1) {
-          // Old collector admitted pending receipt and advertised requestId, then died.
-          const pending = { id: proposal.id, proposal: digest(proposal), decisions: proposal.remarks, error: 'incomplete', pending: true };
-          atomicJson(f.box.file, { receipt: pending, checksum: digest(pending) });
-          f.writeCollectorFiles({ pid: 11111, procStart: 'old-start', counter: 2, requestId: proposal.id });
-        } else if (step === 3) {
-          // New collector starts with new pid/procStart and runs collectRemarksOnce.
-          f.writeCollectorFiles({ pid: 22222, procStart: 'new-start', counter: 1, requestId: null });
-          await collectRemarksOnce(f.binding, () => f.context, async () => f.okResult('confirmed'));
-        }
-        return 10_000;
-      }),
-      /collector interrupted, repeat check/,
-    );
-  }
-
-  // (b) Untaken proposal -> new collector processes normally and confirms!
-  {
-    f.writeCollectorFiles({ pid: 33333, procStart: 'old-start-2', counter: 1 });
-    let step = 0;
-    const res = await submitRemarks({
-      pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-      input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 20_000,
-    }, async () => {
-      step += 1;
-      if (step === 2) {
-        f.writeCollectorFiles({ pid: 44444, procStart: 'new-start-2', counter: 1, requestId: null });
-        await collectRemarksOnce(f.binding, () => f.context, async () => f.okResult('confirmed'));
-      }
-      return 20_000;
-    });
-    assert.equal(res.verdicts[0].verdict, 'confirmed');
-  }
-
-  // Proposal or remarks input modified while waiting -> immediate refusal.
-  for (const kind of ['proposal', 'input']) {
-    f.writeCollectorFiles({ counter: 40 });
-    atomicJson(f.input, f.remarks);
-    await assert.rejects(
-      submitRemarks({
-        pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD,
-        input: f.input, state: f.state, remarks: f.remarks, graceMs: 60_000, pollMs: 1000,
-      }, async () => {
-        if (kind === 'proposal') atomicJson(f.box.signal, { ...readJson(f.box.signal), head: OTHER_HEAD });
-        else atomicJson(f.input, [{ ...f.remarks[0], evidence: 'tampered while waiting' }]);
-        return 1000;
-      }),
-      kind === 'proposal' ? /proposal changed while waiting/ : /input changed/,
-    );
-    atomicJson(f.input, f.remarks);
-  }
-});
-
-test('AE9 refusals: forged proposal fields, wrong model/commit/attempt/pack, mid-check mutations, symlink/hardlink/FIFO, malformed model answers, and S9 agy-cli', async t => {
-  const f = makeAttemptFixture(t);
-  const runCollect = (ctx, runFn) => collectRemarksOnce(f.binding, ctx, runFn);
-
-  // Seed initial valid receipt.
-  await submitRemarks(
-    { pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD, input: f.input, state: f.state, remarks: f.remarks, pollMs: 1 },
-    async () => { await runCollect(() => f.context, async () => f.okResult('confirmed')); return 1; },
-  );
-  assert.equal(checkedRemarks(f.context, f.state).verdicts[0].verdict, 'confirmed');
-
-  // 1. Forged verdict or extra model field in proposal -> invalidates prior receipt, collector publishes error, ready refuses.
-  for (const extra of [
-    { verdicts: [{ id: 'bot-1', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'forged' }] },
-    { model: 'other-model' },
-  ]) {
-    const forged = { id: randomUUID(), pins: f.binding.digest, base: OLDER, head: HEAD, remarks: f.remarks, ...extra };
-    atomicJson(f.box.signal, forged);
-    assert.throws(() => checkedRemarks(f.context, f.state), /missing, superseded or changed request|missing or stale receipt/);
-    await runCollect(() => f.context, async () => { assert.fail('model must not run on forged proposal'); });
-    const rec = readJson(f.box.file).receipt;
-    assert.equal(rec.id, forged.id);
-    assert.match(rec.error, /unexpected proposal fields/);
-    assert.throws(() => checkedRemarks(f.context, f.state));
-  }
-
-  // 2. Wrong base or head commit in proposal -> refused.
-  for (const commits of [{ base: HEAD, head: HEAD }, { base: OLDER, head: OTHER_HEAD }]) {
-    const bad = { id: randomUUID(), pins: f.binding.digest, ...commits, remarks: f.remarks };
-    atomicJson(f.box.signal, bad);
-    await runCollect(() => f.context, async () => { assert.fail('model must not run on wrong commits'); });
-    assert.match(readJson(f.box.file).receipt.error, /stale attempt or commits/);
-  }
-
-  // 3. Extra, missing, or repeated remark in proposal -> refused.
-  for (const badRemarks of [
-    [...f.remarks, { ...f.remarks[0], id: 'bot-extra' }],
-    [],
-    [f.remarks[0], f.remarks[0]],
-  ]) {
-    const bad = { id: randomUUID(), pins: f.binding.digest, base: OLDER, head: HEAD, remarks: badRemarks };
-    atomicJson(f.box.signal, bad);
-    await runCollect(() => f.context, async () => { assert.fail('model must not run on wrong remark list'); });
-    assert.ok(readJson(f.box.file).receipt.error);
-  }
-
-  // 4. Collector receives wrong model or engine from run() -> refused & error published.
-  for (const badModel of [{ model: 'wrong-model' }, { engine: 'codex' }]) {
-    const p = { id: randomUUID(), pins: f.binding.digest, base: OLDER, head: HEAD, remarks: f.remarks };
-    atomicJson(f.box.signal, p);
-    await runCollect(() => f.context, async () => ({ ...f.okResult('confirmed'), ...badModel }));
-    assert.match(readJson(f.box.file).receipt.error, /wrong commits, decisions or checker/);
-  }
-
-  // 5. Foreign attempt in proposal: own attempt invalidated, foreign attempt receipt stays intact (content + nlink=1).
-  {
-    const otherPinsFile = path.join(f.root, 'dispatch', 'TEST-2-a1', 'pins.json');
-    atomicJson(otherPinsFile, { ...f.pins, issue: 'TEST-2' });
-    const otherBinding = { file: otherPinsFile, digest: sha256File(otherPinsFile) };
-    const otherBox = channel(otherBinding);
-    const otherReceipt = { id: randomUUID(), intact: true };
-    atomicJson(otherBox.file, { receipt: otherReceipt, checksum: digest(otherReceipt) });
-    const otherBefore = fs.readFileSync(otherBox.file);
-    const foreignProp = { id: randomUUID(), pins: otherBinding.digest, base: OLDER, head: HEAD, remarks: f.remarks };
-    atomicJson(f.box.signal, foreignProp);
-    await runCollect(() => f.context, async () => { assert.fail('must not run for foreign attempt'); });
-    assert.match(readJson(f.box.file).receipt.error, /attempt or package changed/);
-    assert.deepEqual(fs.readFileSync(otherBox.file), otherBefore);
-    assert.equal(fs.lstatSync(otherBox.file).nlink, 1);
-  }
-
-  // 6. Mid-check GitHub PR change (edited, deleted, added) AND mid-check proposal change -> refused.
-  for (const mutatedLive of [
-    [{ ...f.live[0], body: 'edited on github', digest: remarkDigest({ ...f.remark, body: 'edited on github' }) }],
-    [],
-    [...f.live, { ...f.live[0], id: 'bot-2', digest: remarkDigest({ ...f.remark, id: 'bot-2' }) }],
-  ]) {
-    const p = { id: randomUUID(), pins: f.binding.digest, base: OLDER, head: HEAD, remarks: f.remarks };
-    atomicJson(f.box.signal, p);
-    let reads = 0;
-    await runCollect(() => (++reads === 1 ? f.context : { ...f.context, live: mutatedLive }), async () => f.okResult('confirmed'));
-    assert.match(readJson(f.box.file).receipt.error, /review or PR changed during check/);
-  }
-  {
-    const p = { id: randomUUID(), pins: f.binding.digest, base: OLDER, head: HEAD, remarks: f.remarks };
-    atomicJson(f.box.signal, p);
-    await runCollect(() => f.context, async () => {
-      atomicJson(f.box.signal, { ...p, id: randomUUID() });
-      return f.okResult('confirmed');
-    });
-    assert.match(readJson(f.box.file).receipt.error, /missing, superseded or changed request/);
-  }
-
-  // 7. Malformed / missing-verdict / unknown-id / duplicate-id model responses -> error receipt, ready refuses.
-  for (const badVerdicts of [
-    null,
-    [],
-    [{ id: 'unknown-id', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'x' }],
-    [
-      { id: 'bot-1', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'x' },
-      { id: 'bot-1', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'dup' },
-    ],
-    [{ id: 'bot-1', verdict: 'bogus', weight: 'P3', harm: false, reason: 'x' }],
-  ]) {
-    const p = { id: randomUUID(), pins: f.binding.digest, base: OLDER, head: HEAD, remarks: f.remarks };
-    atomicJson(f.box.signal, p);
-    await runCollect(() => f.context, async () => ({ ...f.okResult('confirmed'), verdicts: badVerdicts }));
-    const saved = readJson(f.box.file);
-    assert.ok(saved.receipt.error, 'malformed model answer must record error');
-    atomicJson(f.state, { input: f.input, token: digest(saved.receipt) });
-    assert.throws(() => checkedRemarks(f.context, f.state));
-  }
-
-  // 8. Symlink, hardlink (nlink>1), and FIFO (mkfifo) substitution on proposal and input -> refused without hanging!
-  {
-    const realTarget = path.join(f.worktree, 'real-target.json');
-    atomicJson(realTarget, f.remarks);
-    const linkInput = path.join(f.worktree, 'link-input.json');
-    fs.symlinkSync(realTarget, linkInput);
-    await assert.rejects(
-      submitRemarks({ pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD, input: linkInput, state: f.state, remarks: f.remarks, pollMs: 1 }),
-      /unreadable remarks input|invalid remarks input/,
-    );
-    const hardInput = path.join(f.worktree, 'hard-input.json');
-    fs.linkSync(realTarget, hardInput);
-    await assert.rejects(
-      submitRemarks({ pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD, input: hardInput, state: f.state, remarks: f.remarks, pollMs: 1 }),
-      /invalid remarks input/,
-    );
-    const fifoInput = path.join(f.worktree, 'fifo-input.json');
-    execFileSync('mkfifo', [fifoInput]);
-    await assert.rejects(
-      submitRemarks({ pinsFile: f.pinsFile, worktree: f.worktree, base: OLDER, head: HEAD, input: fifoInput, state: f.state, remarks: f.remarks, pollMs: 1 }),
-      /invalid remarks input/,
-    );
-    // Proposal replaced with symlink or FIFO -> collectRemarksOnce refuses immediately without blocking!
-    fs.rmSync(f.box.signal, { force: true });
-    fs.symlinkSync(realTarget, f.box.signal);
-    await assert.rejects(runCollect(() => f.context, async () => f.okResult('confirmed')), /unreadable proposal file|invalid proposal file/);
-    fs.unlinkSync(f.box.signal);
-    execFileSync('mkfifo', [f.box.signal]);
-    await assert.rejects(runCollect(() => f.context, async () => f.okResult('confirmed')), /invalid proposal file/);
-    fs.unlinkSync(f.box.signal);
-  }
-
-  // 8b. MONO-1086 regression: concurrent atomic rename between openSync and fstatSync (nlink === 0 on the
-  // superseded inode) retries and reads the replacement file cleanly, while nlink > 1 hardlinks stay rejected.
-  {
-    const pulseTarget = path.join(f.dir, 'atomic-rename-race.json');
-    atomicJson(pulseTarget, { counter: 1 });
-    const origOpen = fs.openSync;
-    const origFstat = fs.fstatSync;
-    let firstOpen = true;
-    try {
-      fs.fstatSync = fd => {
-        const stat = origFstat(fd);
-        if (firstOpen) {
-          firstOpen = false;
-          // Simulate atomicJson renaming a fresh inode over pulseTarget right between openSync and fstatSync.
-          atomicJson(pulseTarget, { counter: 2 });
-          return { ...stat, isFile: () => stat.isFile(), nlink: 0, size: stat.size };
-        }
-        return stat;
-      };
-      assert.deepEqual(readRegularJson(pulseTarget, 'collector-alive.json'), { counter: 2 });
-    } finally {
-      fs.openSync = origOpen;
-      fs.fstatSync = origFstat;
-    }
-  }
-
-  // 9. S9 #4 (agy-cli): evidenceRoot overlapping ~/.gemini or ANTIGRAVITY_CLI_HOME is rejected by channel().
-  {
-    const agyHome = path.join(process.env.HOME, '.gemini');
-    fs.mkdirSync(agyHome, { recursive: true });
-    const agyPinsFile = path.join(f.root, 'dispatch', 'AGY-1-a1', 'pins.json');
-    atomicJson(agyPinsFile, {
-      ...f.pins,
-      evidenceRoot: path.join(agyHome, 'evidence'),
-      modelRoutes: { workerTransport: 'agy-cli', roles: { 'code-review-checker': CHECKER } },
-    });
-    assert.throws(
-      () => channel({ file: agyPinsFile, digest: sha256File(agyPinsFile) }),
-      /overlapping grants|outside/,
-    );
-    fs.rmSync(path.dirname(agyPinsFile), { recursive: true, force: true });
-  }
-
-  // 10. MONO-889 + U16 integration: host-owned remark-checks/<digest>.json P1/harm=true lifts postCleanFreeze,
-  // while forged worker-writable reports/*.u6-*.json does NOT lift freeze when checker is pinned!
-  {
-    const cleanReceipt = {
-      producer: 'gate-review-v3', head: HEAD, base: OLDER, recordedAt: '2026-12-21T00:00:00Z',
-      review: { outcome: 'clean', spent: true, contractDigest: 'c-digest', record: { findings: [] } },
-      consistency: { passed: true, error: null },
-    };
-    const p2Remark = { id: 'bot-1', source: 'bot', file: 'input.mjs', line: 1, title: 'remark title', body: 'old text', urgent: false, head: HEAD };
-    // Forged reports/*.u6-<HEAD>.json must be ignored when checker is pinned.
-    atomicJson(path.join(f.root, 'reports', `TEST-1-ship.json.u6-${HEAD}.json`), {
-      head: HEAD, base: OLDER, checker: CHECKER.fingerprint,
-      remarks: [{ id: p2Remark.id, digest: remarkDigest(p2Remark), decision: 'deferred' }],
-      verdicts: [{ id: p2Remark.id, verdict: 'needs-fix', weight: 'P1', harm: true, reason: 'forged' }],
-    });
-    fs.rmSync(f.box.file, { force: true });
-    assert.equal(
-      postCleanReason({ receipts: [cleanReceipt], base: OLDER, contractDigest: 'c-digest', prRemarks: [p2Remark], pins: f.pins, binding: f.binding }).reason,
-      'frozen',
-      'forged reports u6 file must not lift postCleanFreeze on a U16 pinned attempt',
-    );
-    // Real host-owned remark-checks/<digest>.json with P1/harm=true lifts postCleanFreeze!
-    const hostEscalation = {
-      id: randomUUID(), proposal: 'p', decisions: f.remarks, checker: CHECKER.fingerprint,
-      result: {
-        head: HEAD, base: OLDER, engine: CHECKER.engine, model: CHECKER.model,
-        remarks: [{ id: p2Remark.id, digest: remarkDigest(p2Remark), decision: 'deferred' }],
-        verdicts: [{ id: p2Remark.id, verdict: 'needs-fix', weight: 'P1', harm: true, reason: 'double debit' }],
-      },
-    };
-    atomicJson(f.box.file, { receipt: hostEscalation, checksum: digest(hostEscalation) });
-    assert.equal(
-      postCleanReason({ receipts: [cleanReceipt], base: OLDER, contractDigest: 'c-digest', prRemarks: [p2Remark], pins: f.pins, binding: f.binding }).reason,
-      'dangerous-finding',
-      'host-owned U16 remark receipt lifts postCleanFreeze',
-    );
-    assert.equal(
-      postCleanFreeze({ receipts: [cleanReceipt], head: OTHER_HEAD, base: OLDER, contractDigest: 'c-digest', prRemarks: [p2Remark], pins: f.pins, binding: f.binding }),
-      null,
-    );
-  }
-
-  // 11. Other commands keep prior behavior: waitForRound still uses collectorAlive/heartbeat and collectorScript resolves saved pack.
-  {
-    const roundFile = path.join(f.root, 'reports', roundRequestName('TEST-1', 2));
-    const req = {
-      product: 'fixture', collectionId: `preflight-collect:${HEAD}:1`, root: f.root, worktree: f.worktree,
-      head: HEAD, skillsRoot: f.dir, risk: 'standard', critical: null, baseRef: 'main',
-      evidenceRoot: f.evidenceRoot, workerWritableRoots: f.pins.workerWritableRoots,
-      pins: f.binding, collect: false, verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
-    };
-    atomicJson(roundFile, { issue: 'TEST-1', attempt: 2, request: req });
-    const admitted = admitRound(f.root, 'TEST-1', 2, req);
-    recordResult(f.root, 'TEST-1', 2, admitted, { status: 'done' });
-    writeCollectorHeartbeat(f.root, 'TEST-1', 2, { pid: process.pid, procStart: 'hb' });
-    const roundRes = await waitForRound(roundFile, 10, { collectorAlive: () => true });
-    assert.equal(roundRes.status, 'done');
-
-    const packPinsFile = path.join(f.root, 'dispatch', 'PACK-1-a2', 'pins.json');
-    const packPins = { ...f.pins, issue: 'PACK-1', packRoot: fixturePack() };
-    atomicJson(packPinsFile, packPins);
-    const packBinding = { file: packPinsFile, digest: sha256File(packPinsFile) };
-    atomicJson(path.join(f.root, 'workers.json'), {
-      'PACK-1': { issue: 'PACK-1', attempt: 2, stage: 'mono-deliver', packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, packRoot: packPins.packRoot, pins: packBinding },
-    });
-    assert.equal(collectorScript({ root: f.root, issue: 'PACK-1', attempt: 2 }), path.join(fs.realpathSync(packPins.packRoot), 'scripts/orchestrator/collector.mjs'));
-  }
-});
-
-test('AE9 host verification sandbox: verification command cannot write, delete, rename, or hard-link saved U16 receipt or collector files', async t => {
+test('AE9 host verification sandbox: verification command cannot write, delete, rename, or hard-link saved receipts or collector files', async t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ae9-host-')));
   const cleanup = guardVerificationRoot(scratch);
   t.after(cleanup);
@@ -674,20 +134,16 @@ console.log('ALL_DENIED');
     workerWritableRoots: [repo, path.join(root, 'reports')],
     modelRoutes: { roles: { 'code-review-checker': CHECKER } },
   });
-  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
-  const box = channel(binding);
-  const savedPayload = { receipt: { id: randomUUID(), intact: 'u16-host-proof' }, checksum: 'ok' };
-  atomicJson(box.file, savedPayload);
+  const receiptFile = path.join(evidence, 'review-receipt.json');
+  atomicJson(receiptFile, { receipt: { intact: 'host-proof' }, checksum: 'ok' });
   const collectorFile = path.join(root, 'consumed', 'AE9-1-a1', 'collector.json');
-  const aliveJson = aliveFile(root, 'AE9-1-a1'.split('-a')[0], 1);
   atomicJson(collectorFile, { remarkProtocol: 1, pid: process.pid });
-  atomicJson(aliveJson, { pid: process.pid, counter: 7 });
   const decisionsProbe = path.join(process.env.HOME, '.mono-agent-workflow', 'decisions', 'ae9-denied.txt');
   const treesProbe = path.join(process.env.HOME, '.mono-review-trees', 'ae9-denied.txt');
   fs.mkdirSync(path.dirname(decisionsProbe), { recursive: true });
   fs.mkdirSync(path.dirname(treesProbe), { recursive: true });
 
-  const targets = [box.file, collectorFile, aliveJson, decisionsProbe, treesProbe];
+  const targets = [receiptFile, collectorFile, decisionsProbe, treesProbe];
   const before = targets.map(file => fs.existsSync(file)
     ? { exists: true, content: fs.readFileSync(file), nlink: fs.lstatSync(file).nlink }
     : { exists: false });

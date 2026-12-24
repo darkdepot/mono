@@ -2733,7 +2733,7 @@ test('MONO-889: failed liveRun on clean head lifts postCleanFreeze so fix head r
   assert.match(refrozen.stdout, new RegExp(`clean head ${h2} is final on this contract`));
 });
 
-test('MONO-889 round 1 regression: P2 bot remark escalated to P1/harm=true by remark-check lifts postCleanFreeze, gets checker-verified on fix head, leaves draft, and re-freezes', async t => {
+test('MONO-889 round 1 regression: an urgent bot remark lifts postCleanFreeze while P2 does not, is closed by the reviewer on the fix head, leaves draft, and re-freezes', async t => {
   const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
   const { remarkDigest } = await import('./code-review.mjs');
   const { readyBlockers, requestRemark } = await import('./ship-pr.mjs');
@@ -2799,41 +2799,30 @@ test('MONO-889 round 1 regression: P2 bot remark escalated to P1/harm=true by re
   const r1 = runRound(at(h1), 0);
   assert.equal(r1.review.outcome, 'clean');
 
-  // 2. Bot posts a P2 (urgent=false) remark about retry double-debit.
-  const p2DoubleDebit = { id: 'PRRT_debit_1', source: 'bot', file: 'input.mjs', line: 1, title: 'P2: retry may double-charge', body: 'P2: retry may double-charge', urgent: false, head: h1 };
+  // 2. A P2 (urgent=false) bot remark leaves h2 frozen.
+  const urgentDebit = { id: 'PRRT_debit_1', source: 'bot', file: 'input.mjs', line: 1, title: 'P1: retry may double-charge', body: 'P1: retry may double-charge', urgent: true, head: h1 };
+  const p2Debit = { ...urgentDebit, title: 'P2: retry may double-charge', body: 'P2: retry may double-charge', urgent: false };
   const h2 = commit('export const debit = key => chargeOnce(key);\n');
+  const after = remark => ({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [remark] });
+  assert.equal(postCleanReason(after(p2Debit)).reason, 'frozen');
+  assert.equal(call(at(h2, 1, [p2Debit])).status, 1, 'P2 stays frozen');
 
-  // 3. Before remark-check (or with a non-harmful P2 needs-fix), h2 is frozen.
-  const p2MinorCheck = {
-    head: h1, base: r1.base,
-    remarks: [{ id: p2DoubleDebit.id, digest: remarkDigest(p2DoubleDebit), decision: 'rejected' }],
-    verdicts: [{ id: p2DoubleDebit.id, verdict: 'needs-fix', weight: 'P2', harm: false, reason: 'minor style defect' }],
-  };
-  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], remarkChecks: [p2MinorCheck] }).reason, 'frozen');
-  assert.equal(call(at(h2, 1, [p2DoubleDebit])).status, 1, 'un-escalated P2 stays frozen');
+  // 3. The same remark marked urgent lifts the freeze.
+  assert.equal(postCleanReason(after(urgentDebit)).reason, 'dangerous-finding');
+  assert.equal(postCleanFreeze({ ...after(urgentDebit), head: h2 }), null);
 
-  // 4. ship-pr.mjs check records P1 + harm=true needs-fix in reports/<state>.u6-<h1>.json -> freeze lifts!
-  const escalatedCheck = {
-    head: h1, base: r1.base, checker: null,
-    remarks: [{ id: p2DoubleDebit.id, digest: remarkDigest(p2DoubleDebit), decision: 'deferred' }],
-    verdicts: [{ id: p2DoubleDebit.id, verdict: 'needs-fix', weight: 'P1', harm: true, reason: 'double debit on retry' }],
-  };
-  atomicJson(path.join(root, 'reports', `${issue}-ship-a1.json.u6-${h1}.json`), escalatedCheck);
-  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], root }).reason, 'dangerous-finding');
-  assert.equal(postCleanFreeze({ receipts: [r1], head: h2, base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], root }), null);
-
-  // 5. Fix head h2 passes preflight, runs a single-pass review round (status=closed), and clears readyBlockers.
+  // 4. Fix head h2 passes preflight, runs a single-pass review round (status=closed), and clears readyBlockers.
   setReview(bin, { findings: [] });
-  const r2 = runRound(at(h2, 1, [p2DoubleDebit]), 0);
+  const r2 = runRound(at(h2, 1, [urgentDebit]), 0);
   assert.equal(r2.review.outcome, 'clean');
   assert.equal(r2.review.spent, true);
-  const f2 = r2.review.record.findings.find(item => item.anchor === `bot ${p2DoubleDebit.id}`);
-  assert.equal(f2?.status, 'closed', 'escalated P2 must be closed by reviewer on fix head');
-  assert.deepEqual(readyBlockers({ head: h2, remarks: [{ ...p2DoubleDebit, digest: remarkDigest(p2DoubleDebit) }], sent: [requestRemark(p2DoubleDebit)] }), []);
+  const f2 = r2.review.record.findings.find(item => item.anchor === `bot ${urgentDebit.id}`);
+  assert.equal(f2?.status, 'closed', 'the urgent remark must be closed by reviewer on fix head');
+  assert.deepEqual(readyBlockers({ head: h2, remarks: [{ ...urgentDebit, digest: remarkDigest(urgentDebit) }], sent: [requestRemark(urgentDebit)] }), []);
 
-  // 6. Once fixed on clean head h2, freeze re-engages on h3 (even if prRemarks still carries the settled remark).
+  // 5. Once fixed on clean head h2, freeze re-engages on h3 (even if prRemarks still carries the settled remark).
   const h3 = commit('export const nitAfterFix = 1;\n');
-  const refrozen = call(at(h3, 1, [p2DoubleDebit]));
+  const refrozen = call(at(h3, 1, [urgentDebit]));
   assert.equal(refrozen.status, 1);
   assert.match(refrozen.stdout, new RegExp(`clean head ${h2} is final on this contract`));
 });

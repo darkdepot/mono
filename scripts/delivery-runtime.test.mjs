@@ -623,8 +623,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
       const reason = await installedShipGate(json(gateRequest), { journal: () => null });
       return { status: 0, stdout: `gate ship: pass: ${reason}\n`, stderr };
     } catch (error) {
-      const pending = Boolean(error?.liveRun);
-      return { status: pending ? 2 : 1, stdout: `gate ship: ${pending ? "pending" : "fail"}: ${error.message.replace(/\s+/g, " ")}\n`, stderr };
+      return { status: 1, stdout: `gate ship: fail: ${error.message.replace(/\s+/g, " ")}\n`, stderr };
     } finally {
       childProcess.execFileSync = origExec;
       syncBuiltinESMExports();

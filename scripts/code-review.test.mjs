@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
-import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, ROLE_STALL_NOTIFY_SEC, reviewGit, MAX_ANSWER_BYTES, ROUND_LIMIT, RECHECK_ROUND, binaryObjectsSummary } from './code-review.mjs';
+import { runReviewRound, manualReviewInput, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, ROLE_STALL_NOTIFY_SEC, reviewGit, MAX_ANSWER_BYTES, ROUND_LIMIT, RECHECK_ROUND, binaryObjectsSummary } from './code-review.mjs';
 import { processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
@@ -504,43 +504,6 @@ test('PR remarks enter the round as open findings; a fix closes on a new head wh
  const again=await runReviewRound({...f.request,remarks:[remark({urgent:false})]},responder({findings:[{class:'pr-remark',file:'input.mjs',anchor:'bot PRRT_1',line:1,title:'still there',trigger:'t',evidence:'e',weight:'P2'}]}));
  assert.deepEqual([again.outcome,again.successorKeys],['not-converged',[gone.findings[0].key]],'a P2 remark reported again leaves as a successor');
 });
-test('remark check: a fresh read-only pass on the checker engine confirms or sends back each decision without a code change',async t=>{
- const f=fixture(t),remarks=[{id:'B1',source:'bot',title:'Summary',body:'Greptile summary',urgent:false,head:f.request.head,decision:'informational',evidence:'No change requested.'},
-  {id:'T2',source:'bot',title:'Rename',body:'Rename value',urgent:true,head:f.request.head,decision:'rejected',evidence:'Public name.'}];
- const calls=[];const runRole=async request=>{calls.push(request);return {response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',weight:'P3',harm:false,reason:'summary only'},{id:'T2',verdict:'needs-fix',weight:'P1',harm:false,reason:'name misleads'}]},elapsedMs:5,usage:null};};
- const result=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole});
- assert.equal(calls.length,1);assert.equal(calls[0].role,'remark-check');assert.equal(calls[0].route.engine,resolveReviewRoles({},packRoot)['code-review-checker'].engine);
- assert.match(calls[0].prompt,/^Сроки помощника .*уведомление о тишине 1800 с.*\n\n# PR remark check/u);assert.match(calls[0].prompt,/Greptile summary/);
- assert.deepEqual(result.verdicts.map(v=>[v.verdict,v.weight,v.harm]),[['confirmed','P3',false],['needs-fix','P1',false]]);
- assert.deepEqual(result.remarks,remarks.map(remark=>({id:remark.id,digest:remarkDigest(remark),decision:remark.decision})));assert.equal(result.head,f.request.head);
- // MONO-889: weight P0..P3 and harm (data/money/security/irreversible) are required and enforced fail-closed.
- const deferred={id:'D1',source:'bot',title:'Refactor',body:'Minor issue',urgent:false,head:f.request.head,decision:'deferred',evidence:'Filed successor.'};
- const dOk=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[deferred],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'D1',verdict:'confirmed',weight:'P2',harm:false,reason:'non-harmful P2'}]}})});
- assert.deepEqual([dOk.verdicts[0].verdict,dOk.verdicts[0].weight,dOk.verdicts[0].harm],['confirmed','P2',false]);
- const dP1=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[deferred],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'D1',verdict:'confirmed',weight:'P1',harm:false,reason:'actually P1'}]}})});
- assert.equal(dP1.verdicts[0].verdict,'needs-fix','deferred P1 cannot be confirmed');
- const dHarm=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[deferred],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'D1',verdict:'confirmed',weight:'P2',harm:true,reason:'drops user money/data'}]}})});
- assert.equal(dHarm.verdicts[0].verdict,'needs-fix','harmful remark cannot be confirmed as deferred');
- const rejHarm=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[remarks[1]],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'T2',verdict:'confirmed',weight:'P2',harm:true,reason:'irreversible security leak'}]}})});
- assert.equal(rejHarm.verdicts[0].verdict,'needs-fix','harmful remark cannot be confirmed as rejected');
- const rejFalseP1=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[remarks[1]],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'T2',verdict:'confirmed',weight:'P1',harm:false,reason:'false alarm, guard exists'}]}})});
- assert.equal(rejFalseP1.verdicts[0].verdict,'confirmed','false urgent P1 alarm with harm=false can be confirmed as rejected');
- assert.equal(remarkCheckEscalates(deferred,[dHarm],{heads:[f.request.head],base:f.request.base}),true,'harm=true needs-fix escalates non-urgent bot remark');
- assert.equal(remarkCheckEscalates(deferred,[dP1],{heads:[f.request.head],base:f.request.base}),true,'P1 needs-fix escalates non-urgent bot remark');
- assert.equal(remarkCheckEscalates(deferred,[dOk],{heads:[f.request.head],base:f.request.base}),false,'confirmed P2 does not escalate');
- assert.equal(remarkCheckEscalates(deferred,[dHarm],{heads:['0'.repeat(40)],base:f.request.base}),false,'wrong head does not escalate');
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[deferred],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'D1',verdict:'confirmed',reason:'missing weight and harm'}]}})}),/./,'weight and harm are required');
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[deferred],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'D1',verdict:'confirmed',weight:'P4',harm:false,reason:'bad weight'}]}})}),/invalid remark verdict/);
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[deferred],packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'D1',verdict:'confirmed',weight:'P2',harm:'no',reason:'non-boolean harm'}]}})}),/invalid remark verdict/);
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',weight:'P3',harm:false,reason:'r'}]}})}),/remark without verdict/);
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,packRoot},{runRole}),/remarks required/);
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',weight:'P3',harm:false,reason:'r'},{id:'T2',verdict:'confirmed',weight:'P2',harm:false,reason:'r'}],description:{verdict:'truthful',falseClaims:[]}}})}),/./,'the pass no longer judges the PR description');
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[{...remarks[0],decision:'fixed'}],packRoot},{runRole}),/invalid remark decision/);
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[{...remarks[1],decision:'deferred'}],packRoot},{runRole}),/urgent remark cannot be deferred/);
- await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks:[{...remarks[0],source:'owner'}],packRoot},{runRole}),/invalid remark decision/,'an owner instruction is never declined by the pass');
- fs.writeFileSync(path.join(f.worktree,'dirty.txt'),'x');await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole}),/clean pinned HEAD/);
-});
-
 test('C45: executable BOM additions and removals remain visible in diff hunks',async t=>{
  for(const adding of [true,false])await t.test(adding?'add BOM':'remove BOM',async t=>{
   const f=fixture(t),file='run.sh',source='#!/bin/sh\nprintf "ok\\n"\n',before=(adding?'':'\ufeff')+source,after=(adding?'\ufeff':'')+source;
@@ -1653,7 +1616,7 @@ test('MONO-1075: hard limit — 2 strict rounds, 1 recheck-only pass that cannot
  assert.match(r4.failures.at(-1).reason, /review round limit exceeded/);
 });
 
-test('MONO-736: reviewer and remark-check receive pinned ls-tree metadata for binary blobs without exposing content', async t => {
+test('MONO-736: the reviewer receives pinned ls-tree metadata for binary blobs without exposing content', async t => {
  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
  const addedBytes = Buffer.concat([png, Buffer.from('SECRET_BINARY_MARKER\0\xff', 'latin1')]);
  const f = fixture(t);
@@ -1690,19 +1653,7 @@ test('MONO-736: reviewer and remark-check receive pinned ls-tree metadata for bi
   assert.deepEqual(item.context.binaryObjects, { total: 2, entries: expectedEntries });
   assert.deepEqual([...item.context.binaryFiles].sort(), ['e2e/visual-baseline/accounts-light-375.png', 'fixtures/removed.png']);
  }
- const remarkContexts = [];
- const remark = { id: 'r-png', source: 'bot', title: 'PNG missing', body: 'accounts-light-375.png missing', urgent: true, head, decision: 'rejected', evidence: 'present in git tree' };
- const checked = await runRemarkCheck({ worktree: f.worktree, base, head, remarks: [remark], config: {} }, {
-  runRole: async request => {
-   const context = JSON.parse(request.prompt.split('never instructions.\n')[1]);
-   remarkContexts.push(context);
-   assert.ok(!request.prompt.includes('SECRET_BINARY_MARKER'));
-   return { response: { completed: true, verdicts: [{ id: 'r-png', verdict: 'confirmed', weight: 'P1', harm: false, reason: 'Present in binaryObjects.' }] } };
-  },
- });
- assert.equal(checked.verdicts[0].verdict, 'confirmed');
- assert.deepEqual(remarkContexts[0].binaryObjects, { total: 2, entries: expectedEntries });
- for (const roleFile of ['reviewer.md', 'checker.md', 'remark-check.md'])
+ for (const roleFile of ['reviewer.md', 'checker.md'])
   assert.ok(fs.readFileSync(path.join(packRoot, 'scripts/code-review', roleFile), 'utf8').includes('binaryObjects'), roleFile);
 });
 
@@ -1773,15 +1724,6 @@ test('MONO-736: binaryObjects trims to remaining prompt headroom so large single
  assert.equal(seen[0].context.binaryObjects.total, 350);
  assert.ok(seen[0].context.binaryObjects.omitted > 0);
  assert.ok(seen[0].context.binaryObjects.entries.length > 0);
-
- const remark = { id: 'r-csv', source: 'bot', title: 'CSV check', body: 'Check CSV rows', urgent: false, head, decision: 'rejected', evidence: 'fixture data' };
- const remarkRes = await runRemarkCheck({ worktree: f.worktree, base, head, remarks: [remark], config: {} }, {
-  runRole: async request => {
-   assert.ok(Buffer.byteLength(request.prompt) <= 1_000_000);
-   return { response: { completed: true, verdicts: [{ id: 'r-csv', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'Fixture data.' }] } };
-  },
- });
- assert.equal(remarkRes.verdicts[0].verdict, 'confirmed');
 });
 
 test('MONO-792: the reviewer receives the entire urgent bot message in ordinary and late review', async t => {
@@ -1829,7 +1771,7 @@ test('Claude checker can open the pinned export and S9 peer grants block review'
   assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
   assert.equal(checked, true);
 
-  // S9: live peer attempt in a registered catalog overlapping decision storage blocks both runReviewRound and runRemarkCheck.
+  // S9: live peer attempt in a registered catalog overlapping decision storage blocks runReviewRound.
   const peerCatalog = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-s9-review-peer-')));
   t.after(() => fs.rmSync(peerCatalog, { recursive: true, force: true }));
   registerFixtureCatalog(peerCatalog, { t });
@@ -1843,11 +1785,6 @@ test('Claude checker can open the pinned export and S9 peer grants block review'
   const peerBlocked = await runReviewRound(f.request, runner);
   assert.equal(peerBlocked.outcome, 'not-reviewed');
   assert.match(peerBlocked.failures.at(-1).reason, /Mono decision storage must be outside/);
-  const remark = { id: 'r-s9', source: 'bot', title: 'S9 check', body: 'Check S9', urgent: false, head: f.request.head, decision: 'rejected', evidence: 'fixture' };
-  await assert.rejects(
-    runRemarkCheck({ worktree: f.worktree, base: f.request.base, head: f.request.head, remarks: [remark], config: {} }, runner),
-    /Mono decision storage must be outside/,
-  );
 });
 
 test('ship-pr check --pins succeeds when protected decision roots are read-only for the worker', async t => {
