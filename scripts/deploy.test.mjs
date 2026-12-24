@@ -96,7 +96,7 @@ const registerRisk = (root, issue, risk = 'risky', extra = {}) => {
   let workers = {};
   try { workers = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
   if (!workers || typeof workers !== 'object' || Array.isArray(workers)) workers = {};
-  workers[issue] = { issue, ...(risk === undefined ? {} : { risk }), ...extra };
+  workers[issue] = { issue, ...(risk === null ? {} : { risk }), ...extra };
   fs.writeFileSync(file, JSON.stringify(workers));
 };
 test('invalid deploy block refuses; QA beforeMerge without proof refuses',async t=>{
@@ -5053,10 +5053,9 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   }
 
   // Missing risk class and missing registry entry merge with the explicit unrecorded-risk line.
-  for (const kind of ['no-class', 'no-entry', 'corrupt']) {
+  for (const kind of ['no-class', 'no-entry']) {
     const f = fixture(t); enableQa(f);
-    if (kind === 'no-class') registerRisk(f.root, 'MONO-423', undefined);
-    if (kind === 'corrupt') fs.writeFileSync(path.join(f.root, 'workers.json'), '{ broken');
+    if (kind === 'no-class') registerRisk(f.root, 'MONO-423', null);
     const merged = await f.call('merge');
     assert.equal(merged.state, 'merged', kind);
     assert.equal(merged.tester, 'риск задачи не записан, тестировщик проверит её в выпуске', kind);
@@ -5078,6 +5077,7 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   fs.writeFileSync(badPins, '{ bad');
   registerRisk(risky.root, 'MONO-423', 'risky', { pins: { file: badPins } });
   assert.equal((await risky.call('merge')).state, 'blocked');
+  fs.rmSync(path.dirname(badPins), { recursive: true });
   const gate = qaGate(risky, 'MONO-423', H, { green: true });
   assert.equal((await risky.call('merge')).state, 'merged');
   fs.rmSync(path.join(risky.root, 'workers.json'));

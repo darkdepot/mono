@@ -207,9 +207,8 @@ replacements. For [Mono in Linear Workbench](#mono-in-linear-workbench),
 even for matching caches. Other manual updates use separate host commands.
 The cache check and Deploy outcome still apply. A product without a QA recipe
 or with `qa.beforeMerge` off can update without a release key. With a release
-key and a tester mode other than `gate` (including pack releases with
-`release: true`, which run in mode `release` regardless of risk), the install
-proceeds without QA admission. A rollback proceeds without QA admission or a release key, including
+key and a tester mode other than `gate` (a pack release has mode `release`), the
+install proceeds without QA admission. A rollback proceeds without QA admission or a release key, including
 when every place that will change receives a strictly older version. During a
 manual rollback, leave places already verified at the target tag untouched.
 

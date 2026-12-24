@@ -359,7 +359,7 @@ function loadProductConfig({ config = null, configPath = null, worktree = null, 
   return null;
 }
 
-// When QA gates this task (qa.beforeMerge !== false with a recipe and risky/critical non-release,
+// When QA gates this task (qa.beforeMerge !== false with a recipe and a risky task that is not a release,
 // or an explicit failed gate record on this head), require a passed QA result for the exact head.
 export function verifyQaForAutoMerge(
   { config = null, configPath = null, worktree = null, head, baseRef = null, root = null, issue = null, ship = null, shipCertificate = null, pr = null, repo = null },

@@ -2422,7 +2422,7 @@ test('MONO-1165 r1 #5: Go HTTP timeout errors wait via waiting-queue and retry t
   }
 });
 
-test('MONO-1135 verifyQaForAutoMerge waits only for risky/critical non-release tasks and still blocks on explicit failed gate.json', async t => {
+test('MONO-1135 verifyQaForAutoMerge waits only for risky non-release tasks and still blocks on explicit failed gate.json', async t => {
   const env = initRepo(t, 'mono-1135-automerge-qa-');
   const qaConfig = {
     schemaVersion: 1, projectName: 'QA Risk Fixture', linearTeam: 'Acme',

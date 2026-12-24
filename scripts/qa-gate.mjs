@@ -35,34 +35,22 @@ export const TESTER_LINES = {
   release: 'тестировщик проверит выпуск целиком',
   'no-risk': 'риск задачи не записан, тестировщик проверит её в выпуске',
 };
-const ORDINARY_RISKS = new Set(['tiny', 'standard', 'deep']);
-const hasCritical = value => typeof value === 'string' ? value.trim().length > 0 : value === true;
+const ORDINARY_RISKS = ['tiny', 'standard', 'deep'];
 
-// Host-recorded task risk from <root>/workers.json and its launch pins; never from a worker report.
+// MONO-1135: the risk the host recorded at launch, never a worker report. Retire removes the registry entry but keeps
+// the launch pins, so a risky task merged after its worker was retired still waits.
 function taskTesterMode(root, issue) {
-  if (!root || !issue) return 'no-risk';
-  let entry;
-  try {
-    const workers = read(path.join(root, 'workers.json'));
-    if (!workers || typeof workers !== 'object' || Array.isArray(workers)) return 'no-risk';
-    entry = workers[issue];
-  } catch { return 'no-risk'; }
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 'no-risk';
-  if (entry.issue !== undefined && entry.issue !== issue) return 'no-risk';
-  if (Number.isInteger(entry.attempt) && entry.attempt > 0 && fs.existsSync(path.join(root, 'consumed', `${issue}-a${entry.attempt}`, 'retired.json')))
-    return 'no-risk';
-  let pins = null;
-  const pinsFile = entry.pins?.file;
-  if (typeof pinsFile === 'string' && path.isAbsolute(pinsFile)) {
-    try {
-      const parsed = read(pinsFile);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pins = parsed;
-    } catch { /* pins read error must not turn a risky entry into non-waiting */ }
-  }
+  let entry, pins;
+  try { entry = read(path.join(root, 'workers.json'))[issue]; } catch { /* the launch pins may still answer */ }
+  try { pins = read(entry?.pins?.file ?? lastPinsFile(root, issue)); } catch { /* an entry marked risky still waits */ }
   if (pins?.release === true) return 'release';
-  if (entry.risk === 'risky' || pins?.risk === 'risky' || hasCritical(pins?.critical) || hasCritical(entry.critical)) return 'gate';
-  const risk = typeof entry.risk === 'string' ? entry.risk : typeof pins?.risk === 'string' ? pins.risk : null;
-  return ORDINARY_RISKS.has(risk) ? 'release' : 'no-risk';
+  const risk = entry?.risk ?? pins?.risk;
+  return risk === 'risky' ? 'gate' : ORDINARY_RISKS.includes(risk) ? 'release' : 'no-risk';
+}
+function lastPinsFile(root, issue) {
+  const attempts = fs.readdirSync(path.join(root, 'dispatch')).filter(name => name.startsWith(`${issue}-a`))
+    .map(name => Number(name.slice(issue.length + 2))).filter(Number.isInteger);
+  return path.join(root, 'dispatch', `${issue}-a${Math.max(...attempts)}`, 'pins.json');
 }
 const listed = (rows, issue, head) => Array.isArray(rows) && sha(head) && rows.some(row => row?.issue === issue && row.head === head);
 export function testerDefault(root) {
@@ -81,7 +69,7 @@ const greenAtSetup = (root, issue, head) => {
     return attempts.some(row => ['writing', 'written'].includes(row?.outcome) && !refused.has(row.id) && listed(row.green, issue, head));
   } catch { return false; }
 };
-// How the tester stands before merge for this product and attempt: `gate` (recipe, switch on, risky/critical non-release),
+// How the tester stands before merge for this product and attempt: `gate` (recipe, switch on, risky and not a release),
 // `release` (ordinary risk or pack release: checked at release), `no-risk` (no host-recorded risk: checked at release),
 // `on-request` (switched off), `setup` (on without a recipe), `earlier` (held by the earlier order) or `pending`
 // (green before the agent wrote the recipe).

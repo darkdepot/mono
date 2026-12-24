@@ -944,7 +944,9 @@ test('QA connected standalone preparation uses read-back ship and still requires
     '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', head, '--ship-report', recovered], { env: f.env, encoding: 'utf8' });
   const status = () => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
     '--root', f.root, '--config', f.config, '--report', recovered], { env: f.env, encoding: 'utf8' });
-  // Without a registry entry (unrecorded risk), preparation proceeds openly without waiting for QA.
+  // The launch pins keep the risk after the registry entry is gone; with neither, preparation proceeds with a line.
+  assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
+  fs.unlinkSync(f.entry.pins.file);
   const unrecorded = run(f.head);
   assert.equal(unrecorded.status, 0, unrecorded.stdout + unrecorded.stderr);
   assert.deepEqual(JSON.parse(unrecorded.stdout), { state: 'not-connected', reason: 'риск задачи не записан, тестировщик проверит её в выпуске' });

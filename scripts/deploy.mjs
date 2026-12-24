@@ -328,13 +328,11 @@ export async function runDeploy(command, request, clock = {}) {
     }
     const isPackRelease = () => {
       if (request.packRelease === true || run?.release === true) return true;
-      try {
-        const registryFile = path.join(request.root, 'workers.json');
-        const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
-        if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
-          return effectivePins(worker).release === true;
-        }
-      } catch {}
+      const registryFile = path.join(request.root, 'workers.json');
+      const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+      if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
+        return effectivePins(worker).release === true;
+      }
       return false;
     };
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
@@ -578,11 +576,8 @@ export async function runDeploy(command, request, clock = {}) {
           if (size) { run.size = size; run.sizeLine = formatSizeLine(size); persist(); }
         }
         if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
-          let entry = null;
-          try {
-            const registryFile = path.join(request.root, 'workers.json');
-            entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
-          } catch {}
+          const registryFile = path.join(request.root, 'workers.json');
+          const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
           if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
         }
         let corrected = null;
@@ -670,6 +665,7 @@ export async function runDeploy(command, request, clock = {}) {
           if (prev !== undefined) {
             const kept = merged ? keepConfirmedGate(prev, value()) : value();
             save(file, kept);
+            // The confirmed gate stays the answer even when the recorded risk is gone by closeout.
             if (merged && kept.state === 'passed') testerLine = null;
           }
         };

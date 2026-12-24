@@ -482,21 +482,17 @@ Handoff новых таких задач не заводит. Поле `polishGa
 Последняя задача реализации
 с невлитым PR дополнительно ждёт финальный проход всех R/AE PRD на текущем составе сборки.
 Изменился состав — финальный сертификат больше не годится. Правка без поведения
-проходит с коротким сертификатом и причиной. Тестировщик перед вливанием включён по умолчанию (`qa.beforeMerge`, умолчание
-пака), но при наличии рецепта держит до слияния только задачи с риском `risky`
-или заполненным `critical` по реестру хоста `workers.json` и пинам запуска.
-Обычные задачи (`tiny`/`standard`/`deep`) и выпуск пака (`release: true`, при
-любом риске) вливаются без ожидания QA («тестировщик проверит выпуск целиком»);
-задача без записанного риска в реестре тоже не ждёт («риск задачи не записан,
-тестировщик проверит её в выпуске», но запись `risky` ждёт и при нечитаемых
-пинах). Продукт без рецепта вливается с записью «тестировщик ещё не настроен»,
-а оркестратор после вливания первой задачи доставки составляет рецепт по
-репозиторию с живой проверкой и пишет его `scripts/qa-setup.mjs write` (под
-блокировкой записи настроек проверяет, что рецепта всё ещё нет; при старом виде
-файла в файл выборов). Не вышло — причина строкой (`fail`, у набора скиллов без
-проверки скиллов «не поддерживается») и повтор на следующей задаче, пока
-тестировщик включён. Одна строка `"qa": {"beforeMerge": false}` выключает его и
-без рецепта (включая `risky`): по запросу и перед выпуском, рецепт не
+проходит с коротким сертификатом и причиной. Тестировщик перед вливанием включён
+по умолчанию (`qa.beforeMerge`, умолчание пака), но до слияния его ждут только
+задачи с риском `risky`; остальные и сам выпуск он проверяет в составе выпуска.
+Продукт без рецепта вливается с
+записью «тестировщик ещё не настроен», а оркестратор после вливания первой задачи
+доставки составляет рецепт по репозиторию с живой проверкой и пишет его
+`scripts/qa-setup.mjs write` (под блокировкой записи настроек проверяет, что рецепта
+всё ещё нет; при старом виде файла в файл выборов). Не вышло — причина строкой
+(`fail`, у набора скиллов без проверки скиллов «не поддерживается») и повтор на
+следующей задаче, пока тестировщик включён. Одна строка `"qa": {"beforeMerge":
+false}` выключает его и без рецепта: по запросу и перед выпуском, рецепт не
 составляется. Ворота читают выключатель и рецепт с наложением файла выборов.
 Попытка, чьё Ship хост подтвердил зелёным к установке выпуска с этим умолчанием,
 держит прежний порядок до конца: установка (`pack-install.mjs` или шаг
@@ -526,11 +522,10 @@ setup](references/qa-recipes.md#recipe-setup-by-the-agent).
 отсутствующие отпечатки снимков сборки в памяти. Ворота вливания сверяют отпечатки,
 закреплённые при публикации.
 
-Установка пака с рецептом QA и включённым `qa.beforeMerge` принимает ключ задачи
-выпуска. Задача выпуска пака (`release: true` в пинах) идёт в режиме `release`,
-а не `gate`, поэтому установка выпуска не ждёт QA; режим `gate` применяется
-только при явной задаче с риском `risky` без `release: true`. [Допуск
-установки](references/install.md#qa-admission-before-updating)
+Установка пака с рецептом QA и включённым `qa.beforeMerge` требует ключ задачи
+выпуска. В режиме `gate` установщик из копии тега допускает тот же head задачи,
+что и Deploy, до замены любого места. При отказе установка ждёт, выпуск остаётся
+открытым. [Допуск установки](references/install.md#qa-admission-before-updating)
 
 Четыре списка тестировщика: «проверено и прошло», «держит», «в доводку» (замечания
 вида) и «не проверено стендом»; прочие наследники и `excluded` идут отдельными
@@ -1039,7 +1034,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | Start handshake / delivery check | The worker checked snapshot, approvals, resolved findings and context seam; the orchestrator applied/read back lifecycle changes; the updated package is ready for code |
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
 | `gate.mjs ship` | PR is open on the certified head, mandatory CI covers that head and the task bot wait is settled, threads and bot remarks are resolved/disposed, closure replies are published, no own review draft or outstanding change request remains, and mergeability is acceptable under policy |
-| Independent QA before merge | On by default (`qa.beforeMerge`). In connected products only host-recorded `risky` (or `critical`) non-release tasks enter `gate` and require current-head task QA (plus project QA on held final work) after green Ship. Ordinary (`tiny`/`standard`/`deep`) and pack-release (`release: true`) tasks merge without waiting («тестировщик проверит выпуск целиком»); tasks without recorded risk merge openly («риск задачи не записан, тестировщик проверит её в выпуске»). Without a recipe merge carries «тестировщик ещё не настроен» (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off even for `risky` |
+| Independent QA before merge | On by default (`qa.beforeMerge`). In connected products only `risky` tasks wait; ordinary tasks, tasks with no recorded risk and pack releases merge with a line and are checked at release. A waiting task requires current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
 Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof.
@@ -1879,9 +1874,8 @@ stage-agent allowlists and start fresh sessions after changes.
 ### Install or update a release
 
 Start with the installation instructions from the verified tag checkout.
-With a QA recipe and `qa.beforeMerge` enabled, supply the release Issue key;
-pack release tasks (`release: true`) run in tester mode `release`, so install
-proceeds without QA admission (admission runs only in tester mode `gate`).
+With a QA recipe and `qa.beforeMerge` enabled, supply the release Issue key.
+In tester mode `gate`, admission runs before replacing any place.
 The Mono session installs each tagged release by plugin update in every place:
 each Claude Code profile (`claude plugin marketplace update`, then
 `claude plugin update`) and Codex (re-add the marketplace on `v<VERSION>`, then

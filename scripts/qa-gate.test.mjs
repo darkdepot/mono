@@ -45,7 +45,7 @@ function fixture(t) {
     let workers = {};
     try { workers = JSON.parse(fs.readFileSync(workersFile, 'utf8')); } catch {}
     if (!workers || typeof workers !== 'object' || Array.isArray(workers)) workers = {};
-    workers[key] = { issue: key, ...(risk === undefined ? {} : { risk }), ...extra };
+    workers[key] = { issue: key, ...(risk === null ? {} : { risk }), ...extra };
     write(workersFile, workers);
   };
   setRisk(issue, 'risky');
@@ -2245,7 +2245,7 @@ test('MONO-1132 canonical Ship binding without manual certificate passes QA gate
   assert.equal(JSON.parse(status.stdout).state, 'passed');
 });
 
-test('MONO-1135 only risky/critical non-release tasks wait before merge; ordinary, release, missing-risk and beforeMerge:false do not; ungatedTester and main-final keep working', t => {
+test('MONO-1135 only risky non-release tasks wait before merge; ordinary, release, missing-risk and beforeMerge:false do not; ungatedTester and main-final keep working', t => {
   const f = fixture(t);
   const workersFile = path.join(f.root, 'workers.json');
   const pinsFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'pins.json');
@@ -2262,12 +2262,6 @@ test('MONO-1135 only risky/critical non-release tasks wait before merge; ordinar
     assert.equal(mode(), 'release', risk);
     assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES.release }, risk);
   }
-  // Critical set in pins turns even a non-risky entry into gate.
-  writeJson(pinsFile, { risk: 'standard', critical: 'payments', release: false });
-  f.setRisk(f.issue, 'standard', { pins: { file: pinsFile } });
-  assert.equal(mode(), 'gate');
-  assert.equal(gate().state, 'waiting');
-
   // Pack release (pins.release === true) never waits, even with risk: risky and critical.
   writeJson(pinsFile, { risk: 'risky', critical: 'pack', release: true });
   f.setRisk(f.issue, 'risky', { pins: { file: pinsFile } });
@@ -2287,15 +2281,10 @@ test('MONO-1135 only risky/critical non-release tasks wait before merge; ordinar
   assert.equal(mode(offConfig), 'on-request');
   assert.deepEqual(gate({ config: offConfig }), { state: 'not-connected', reason: TESTER_LINES['on-request'] });
 
-  // No risk class, no registry entry, retired attempt, unreadable registry: do not wait, open Russian line.
-  f.setRisk(f.issue, undefined);
+  // No risk class, no registry entry, unreadable registry: do not wait, open Russian line.
+  f.setRisk(f.issue, null);
   assert.equal(mode(), 'no-risk');
   assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
-  f.setRisk(f.issue, 'risky', { attempt: 1 });
-  writeJson(path.join(f.root, 'consumed', `${f.issue}-a1`, 'retired.json'), { issue: f.issue, attempt: 1 });
-  assert.equal(mode(), 'no-risk');
-  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
-  fs.rmSync(path.join(f.root, 'consumed'), { recursive: true, force: true });
   writeJson(workersFile, {});
   assert.equal(mode(), 'no-risk');
   assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
@@ -2305,6 +2294,15 @@ test('MONO-1135 only risky/critical non-release tasks wait before merge; ordinar
   fs.writeFileSync(workersFile, '{ corrupt');
   assert.equal(mode(), 'no-risk');
   assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+
+  // Retire removed the registry entry before the merge: the latest launch pins still say risky.
+  fs.rmSync(workersFile);
+  writeJson(pinsFile, { risk: 'standard', release: false });
+  const later = path.join(f.root, 'dispatch', `${f.issue}-a10`, 'pins.json');
+  writeJson(later, { risk: 'risky', release: false });
+  assert.equal(mode(), 'gate');
+  assert.equal(gate().state, 'waiting');
+  fs.rmSync(path.join(f.root, 'dispatch'), { recursive: true });
 
   // ungatedTester still returns lists for an ordinary task; main-final keeps working for any risk.
   f.setRisk(f.issue, 'standard');
@@ -2319,10 +2317,7 @@ test('MONO-1135 only risky/critical non-release tasks wait before merge; ordinar
   const main = 'd'.repeat(40);
   f.state.tasks[f.issue] = { head: main, project: null, polish: true };
   f.saveState();
-  const polishSaved = f.save('task', f.issue, main);
-  polishSaved.expected.mode = polishSaved.cert.mode = 'main-final';
-  delete polishSaved.expected.shipCertificate; delete polishSaved.cert.shipCertificate;
-  polishSaved.expected.expectedItems[0].kind = polishSaved.cert.items[0].kind = 'action';
-  polishSaved.flush();
-  assert.equal(closePolish({ root: f.root, config: f.config, issue: f.issue, head: main }).state, 'closed');
+  mainFinal(f.save('task', f.issue, main)).flush();
+  const closed = closePolish({ root: f.root, config: f.config, issue: f.issue, head: main });
+  assert.equal(closed.state, 'closed', JSON.stringify(closed));
 });
