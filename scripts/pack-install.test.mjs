@@ -1089,7 +1089,7 @@ async function releaseQa(t, { legacy = false } = {}) {
   else {
     const opened = openQaPass({ ...pass, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: pass.mainVideo });
     writeFixtureVideo(pass.mainVideo);
-    recordStep({ ...pass, pass: opened.progress.pass, item: pass.item.id, result: 'passed' });
+    recordStep({ ...pass, pass: opened.progress.pass, item: pass.item.id, result: 'passed', evidence: [pass.mainVideo] });
     publishPassFile({ ...pass, part: 'report', value: fixtureReport(pass, opened) });
     assert.equal(settlePass(pass).action, 'closed');
     const bodyFile = path.join(f.tmp, 'readback.md'), downloadedFile = path.join(f.tmp, 'download.cast');
