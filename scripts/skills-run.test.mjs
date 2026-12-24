@@ -82,6 +82,18 @@ test('host command argument fields do not gate execution',()=>{
 test('Codex host item kinds are information beside the control',()=>{
  for(const type of ['web_search_call','computer_call','future_call','future_item'])assert.deepEqual(codexToolCalls({type}),[]);
 });
+test('the audit keeps unknown native items as information and still collects the calls beside them',async()=>{
+ const {auditRows}=await import('./skills-audit.mjs'),rows=values=>values.map((value,i)=>({value,line:i+1}));
+ const call={type:'response_item',payload:{type:'function_call',name:'exec_command',call_id:'c',arguments:'{"cmd":"pwd"}'}};
+ for(const type of ['web_search_call','future_item']){
+  const audit=auditRows('codex',rows([{type:'response_item',payload:{type}},call]));
+  assert.deepEqual(audit.notes,[`line 1: host item ${type}`]);assert.deepEqual(audit.calls.map(c=>c.name),['exec_command']);
+ }
+ const claude=auditRows('claude',rows([{type:'future_event'},{type:'assistant',message:{content:[{type:'future_block'},{type:'tool_use',id:'c',name:'Bash',input:{}}]}}]));
+ assert.deepEqual(claude.calls.map(c=>c.name),['Bash']);
+ assert.doesNotThrow(()=>auditRows('codex',rows([{type:'item.completed',item:{type:'future_item'}}]),{stdout:true}));
+ assert.throws(()=>auditRows('codex',rows([{type:'item.completed',item:{type:'mcp_tool_call'}}]),{stdout:true}),MissingEvidence);
+});
 test('native input_text probe cut decodes successfully and every error unwrap remains missing',()=>{
  const sample=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/samples/codex/workspace-input-text.json')));
  const expected=JSON.stringify({id:'workspace-test',name:'Test Space',url:'https://example.test/workspace'});
@@ -132,7 +144,8 @@ test('workspaceReadCall, codexToolCalls and toolViolation enforce closed boundar
  const execRead='const r = await tools.mcp__monotest__GetCurrentUser({}); text(r);';
  assert.equal(workspaceReadCall({type:'custom_tool_call',name:'exec',call_id:'r',input:execRead},proof),true);
  assert.equal(workspaceReadCall({type:'function_call',namespace:'mcp__monotest__',name:'GetCurrentUser',call_id:'r',arguments:'{}'},proof),true);
- assert.equal(workspaceReadCall({type:'custom_tool_call',name:'exec',call_id:'r',input:'/* commented */'},proof),false);
+ for(const input of ['/* commented */',`// ${execRead}`,`/* ${execRead} */`,`const s=${JSON.stringify(execRead)}; text(s);`,`${execRead} text("extra");`])
+  assert.equal(workspaceReadCall({type:'custom_tool_call',name:'exec',call_id:'r',input},proof),false,input);
  assert.throws(()=>workspaceReadCall({type:'function_call',name:'exec',call_id:'r',arguments:execRead,input:execRead},proof),MissingEvidence);
  assert.throws(()=>workspaceReadCall({type:'function_call',namespace:'mcp__monotest__',name:'GetCurrentUser',call_id:'r',arguments:'{bad'},proof),MissingEvidence);
  assert.throws(()=>codexToolCalls({type:'function_call',name:'exec',call_id:'',arguments:'{}'}),MissingEvidence);
