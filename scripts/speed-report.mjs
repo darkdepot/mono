@@ -120,12 +120,11 @@ function summarizeDurations(items, labelOf) {
   };
 }
 
-export function extractIssueKey(text) {
-  if (!text) return null;
-  const cleaned = String(text).replace(PROJECT_OR_INIT_PREFIX_RE, " ");
-  const m = ISSUE_KEY_RE.exec(cleaned);
-  return m ? m[1].toUpperCase() : null;
+export function extractIssueKeys(text) {
+  const cleaned = String(text ?? "").replace(PROJECT_OR_INIT_PREFIX_RE, " ");
+  return [...new Set([...cleaned.matchAll(new RegExp(ISSUE_KEY_RE, "gi"))].map(m => m[1].toUpperCase()))];
 }
+export const extractIssueKey = text => extractIssueKeys(text)[0] ?? null;
 
 function readJsonSafe(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }

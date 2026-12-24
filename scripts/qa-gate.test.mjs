@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate, testerMode, ungatedTester, TESTER_LINES } from './qa-gate.mjs';
@@ -13,7 +13,7 @@ import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap, awakeWindow } fro
 import { readRemarks, transferCertificateRemarks, polishRemarks, addRemarks, applyRemarkOutcomes, acceptScreenRemark, screenRoundStatus } from './qa-remarks.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
-import { sleepCheck } from './orchestrator/qa.mjs';
+import { releaseScope, sleepCheck } from './orchestrator/qa.mjs';
 
 // MONO-529: a second process using the QA mutexes; its spec is JSON data, never code.
 const probeScript = path.resolve('scripts/fixtures/qa-mutex-probe.mjs');
@@ -1010,6 +1010,35 @@ test('MONO-521 another key (recipe, expectations) starts a full pass with a new 
   f.publish(2);
   assert.match(settlePass({ ...f.base, config, now: at(30) }).reason, /not of pass 3/);
   assert.equal(qaDeliveryState({ ...f.input, config }).state, 'waiting');
+});
+
+test('MONO-1135: a release check lists every change since the previous release, risky and unrecorded first', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-release-scope-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  const commit = title => git('commit', '-q', '--allow-empty', '-m', title);
+  commit('APP-1: shipped before'); git('tag', 'v1');
+  for (const title of ['APP-2: copy', 'APP-3: payments', 'Fix a typo', 'APP-4: list']) commit(title);
+  fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'APP-2': { risk: 'tiny' }, 'APP-3': { risk: 'risky' } }));
+  // The attempt is retired: its launch file still names the risk.
+  fs.mkdirSync(path.join(root, 'dispatch/APP-4-a1'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'dispatch/APP-4-a1/pins.json'), JSON.stringify({ risk: 'standard' }));
+  const scope = releaseScope({ root, repo: root, from: 'v1', to: 'main' });
+  const list = value => value.changes.map(change => [change.issue, change.risk]);
+  assert.deepEqual(list(scope), [['APP-3', 'risky'], [null, null], ['APP-2', 'tiny'], ['APP-4', 'standard']]);
+  assert.deepEqual([scope.base, scope.head], [git('rev-parse', 'v1'), git('rev-parse', 'main')]);
+  assert.throws(() => releaseScope({ root, repo: root, from: 'main', to: 'v1' }), /not an ancestor/);
+  // A task on a merged side branch, two tasks in one title, and a later ordinary attempt of a risky task.
+  git('tag', 'v2'); git('switch', '-q', '-c', 'side'); commit('APP-5: migrate'); git('switch', '-q', 'main');
+  git('merge', '-q', '--no-ff', '-m', 'Merge feature', 'side'); commit('APP-6 and APP-7: copy and auth'); commit('APP-5: copy');
+  for (const [attempt, risk] of [['APP-5-a1', 'risky'], ['APP-5-a2', 'tiny'], ['APP-6-a1', 'tiny'], ['APP-7-a1', 'risky']]) {
+    fs.mkdirSync(path.join(root, 'dispatch', attempt)); fs.writeFileSync(path.join(root, 'dispatch', attempt, 'pins.json'), JSON.stringify({ risk }));
+  }
+  const next = releaseScope({ root, repo: root, from: 'v2', to: 'main' });
+  assert.deepEqual(list(next), [['APP-5', 'risky'], ['APP-7', 'risky'], [null, null], ['APP-6', 'tiny']]);
+  assert.deepEqual(next.changes[0].commits.map(row => row.title), ['APP-5: migrate', 'APP-5: copy']);
+  const cli = execFileSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'release-scope', '--root', root, '--repo', root, '--from', 'v1', '--to', 'v2'], { encoding: 'utf8' });
+  assert.equal(JSON.parse(cli).changes.length, 4);
 });
 
 test('MONO-521 crash between the certificate and the close: the next host step moves remarks without duplicates, then closes', t => {
