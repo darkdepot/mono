@@ -176,7 +176,7 @@ function createOnceJson(file, payload, { mode = 0o600 } = {}) {
   }
 }
 
-function computeManifestDigest(m) {
+export function computeManifestDigest(m) {
   return digest({
     schema: m.schema, tag: m.tag, version: m.version, commit: m.commit, tree: m.tree,
     algorithm: m.algorithm, surfaceRevision: m.surfaceRevision, entryPaths: m.entryPaths, files: m.files,

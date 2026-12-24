@@ -9,7 +9,7 @@ import { retireFiles } from "./orchestrator/command-state.mjs";
 import { attemptLockFile, isOwnedCanonicalDir, TEMP_DIR_RE } from "./orchestrator/launch.mjs";
 import { reviewSessionsDirectory } from "./review-rounds.mjs";
 
-const SELF_PATH = fileURLToPath(import.meta.url);
+const SWEEP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "cleanup-sweep.mjs");
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
 const HEX40_RE = /^[0-9a-f]{40}$/u;
 const TRASH_SUFFIX = ".mono-trash.noindex";
@@ -18,8 +18,10 @@ const WORKTREE_REMOVE_TIMEOUT_MS = 30 * 60 * 1000;
 const GIT_FLAGS = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
 const KNOWN_DIRS = new Set([
   "node_modules", ".next", ".next-stand", ".pnpm-store", ".expo", ".turbo", ".build",
-  "DerivedData", "Pods", ".gradle", ".dart_tool", ".parcel-cache", "__pycache__", ".pytest_cache",
+  "DerivedData", "Pods", ".gradle", ".dart_tool", ".parcel-cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv",
 ]);
+// Python tools put a .gitignore inside these folders, so git names their files one by one as well as the folder.
+const SELF_IGNORED_DIRS = new Set([".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv"]);
 
 const isKnownFile = base => base === "next-env.d.ts" || base === ".DS_Store" || base.endsWith(".tsbuildinfo");
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
@@ -71,10 +73,10 @@ export function removeReviewSessions(target) {
 
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_"))), GIT_TERMINAL_PROMPT: "0" });
 const procEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
-const runGit = (cwd, args, timeout = 60_000) => spawnSync("git", [...GIT_FLAGS, "-C", cwd, ...args], {
-  encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"], timeout, maxBuffer: 64 * 1024 * 1024,
+export const runGit = (cwd, args, timeout = 60_000, input = "") => spawnSync("git", [...GIT_FLAGS, "-C", cwd, ...args], {
+  encoding: "utf8", env: gitEnv(), input, timeout, maxBuffer: 64 * 1024 * 1024,
 });
-function listWorktrees(cwd) {
+export function listWorktrees(cwd) {
   const res = runGit(cwd, ["worktree", "list", "--porcelain"]);
   if (res.error || res.status !== 0) return null;
   const entries = res.stdout.split(/\r?\n\r?\n/).map(b => b.split(/\r?\n/).filter(Boolean)).filter(ls => ls[0]?.startsWith("worktree ")).map(ls => ({
@@ -205,7 +207,7 @@ function isBuildCheckoutsClean(buildDir) {
   return true;
 }
 
-function checkTreeClean(worktree, mergedHead) {
+export function checkTreeClean(worktree, mergedHead) {
   const headRes = runGit(worktree, ["rev-parse", "--verify", "HEAD"]);
   if (headRes.error || headRes.status !== 0) return { ok: false, reason: "git rev-parse HEAD failed" };
   if (headRes.stdout.trim() !== mergedHead) return { ok: false, reason: "HEAD differs from mergedHead" };
@@ -222,14 +224,22 @@ function checkTreeClean(worktree, mergedHead) {
   }
   return { ok: true };
 }
-function classifyIgnored(worktree) {
+function selfIgnoredCache(worktree, rel) {
+  const parts = rel.split("/"), at = parts.findIndex(part => SELF_IGNORED_DIRS.has(part));
+  if (at === -1) return null;
+  const dir = parts.slice(0, at + 1).join("/"), tracked = runGit(worktree, ["ls-files", "-z", "--", dir]);
+  return tracked.error || tracked.status !== 0 || tracked.stdout ? null : dir;
+}
+export function classifyIgnored(worktree) {
   const res = runGit(worktree, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
   if (res.error || res.status !== 0) return { ok: false, reason: "git ls-files --ignored failed" };
   const knownDirs = [], unknown = [];
   for (const raw of res.stdout.split("\0")) {
     if (!raw) continue;
     const isDir = raw.endsWith("/"), rel = raw.replace(/\/+$/u, ""), base = path.posix.basename(rel);
-    if (!rel) continue;
+    if (!rel || knownDirs.some(dir => rel.startsWith(`${dir}/`))) continue;
+    const cache = selfIgnoredCache(worktree, rel);
+    if (cache) { if (!knownDirs.includes(cache)) knownDirs.push(cache); continue; }
     const full = path.join(worktree, rel), st = safeLstat(full);
     if (!st) { unknown.push(rel); continue; }
     if (st.isSymbolicLink()) { if (KNOWN_DIRS.has(base)) knownDirs.push(rel); continue; }
@@ -283,7 +293,7 @@ export function measureTree(rootPath) {
   return { files, bytes };
 }
 
-function readPlainJson(file) {
+export function readPlainJson(file) {
   let st;
   try { st = fs.lstatSync(file, { throwIfNoEntry: false }); } catch { return { status: "error" }; }
   if (!st) return { status: "missing" };
@@ -314,7 +324,7 @@ async function tryWithAttemptLock(root, issue, fn) {
   try { await withLock(attemptLockFile(root, issue), async () => { acquired = true; await fn(); }); return true; }
   catch (error) { if (!acquired) return false; throw error; }
 }
-function safeTrimTarget(worktree, rel) {
+export function safeTrimTarget(worktree, rel) {
   const parts = rel.split("/");
   if (!parts.length || parts.some(p => !p || p === "." || p === "..") || !KNOWN_DIRS.has(parts.at(-1))) return null;
   let cur = worktree;
@@ -327,7 +337,7 @@ function safeTrimTarget(worktree, rel) {
   return target.startsWith(worktree + path.sep) ? target : null;
 }
 
-function deleteKnownFolder(target, baseName) {
+export function deleteKnownFolder(target, baseName) {
   const st = safeLstat(target);
   if (!st) return { deleted: false, skipped: false, files: 0, bytes: 0 };
   if (st.isSymbolicLink()) {
@@ -395,6 +405,21 @@ async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, 
   return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
 }
 
+// Git deletes .git only after the whole copy passed the checks, so without it this is the rest of an interrupted removal.
+async function removeTrashRest({ root, issue, trash, busy, dryRun }) {
+  const out = (action, reason, extra = {}) => ({ action, reason, path: trash, files: 0, bytes: 0, trim: [], ...extra });
+  let row = out("remove", "rest of an interrupted removal");
+  if (dryRun) return row;
+  const locked = await tryWithAttemptLock(root, issue, () => {
+    const workers = checkWorkersAbsent(root, issue), free = workers.ok ? checkBusy(trash, busy === undefined ? readBusySnapshot() : busy) : workers;
+    if (!free.ok) { row = out("keep", free.reason); return; }
+    const stats = measureTree(trash);
+    fs.rmSync(trash, { recursive: true, force: true });
+    row = out("remove", row.reason, stats);
+  });
+  return locked ? row : out("keep", "attempt lock held");
+}
+
 async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, verdict, busy }) {
   const out = (action, reason, extra = {}) => ({ action, reason, path: targetWorktree, files: 0, bytes: 0, trim: [], ...extra });
   if (safeLstat(trimDir)) return out("keep", "trim staging path already exists");
@@ -434,12 +459,13 @@ async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, v
   return trimmed.length ? out("trim", `${verdict.reason}${note}`, { files, bytes, trim: trimmed }) : out("keep", "nothing trimmed");
 }
 
-export async function removeWorktree({ root, issue, worktree, mergedHead, busy, dryRun = false } = {}) {
+// `snapshot` only saves the first look at a whole copy; leftovers and the check right before deletion read a fresh list.
+export async function removeWorktree({ root, issue, worktree, mergedHead, busy, snapshot: shared, dryRun = false } = {}) {
   const out = (action, reason, extra = {}) => ({ action, reason, path: worktree ?? null, files: 0, bytes: 0, trim: [], ...extra });
   try {
     if (typeof worktree !== "string" || !path.isAbsolute(worktree)) return out("keep", "invalid worktree path");
-    const snapshot = busy === undefined ? readBusySnapshot() : busy;
     const trash = `${worktree}${TRASH_SUFFIX}`, trimDir = `${worktree}${TRIM_SUFFIX}`;
+    const snapshot = busy !== undefined ? busy : (shared && (dryRun || (safeLstat(worktree) && !safeLstat(trimDir))) ? shared : readBusySnapshot());
     const leftoverTrim = safeLstat(trimDir) ? cleanLeftoverTrimDir(trimDir, snapshot, dryRun) : { cleaned: false };
     const wtStat = safeLstat(worktree), trashStat = safeLstat(trash);
 
@@ -450,7 +476,8 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
     }
     if (!wtStat && trashStat) {
       if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "")) return out("keep", "invalid root or issue", { path: trash });
-      if (!isCanonicalDir(trash) || !safeLstat(path.join(trash, ".git"))) return out("keep", "trash .git missing or invalid", { path: trash });
+      if (!isCanonicalDir(trash)) return out("keep", "trash is not a real canonical directory", { path: trash });
+      if (!safeLstat(path.join(trash, ".git"))) return removeTrashRest({ root, issue, trash, busy, dryRun });
       const busyTrash = checkBusy(trash, snapshot);
       if (!busyTrash.ok) return out("keep", busyTrash.reason, { path: trash });
       const entries = listWorktrees(trash), mainWorktree = entries ? safeRealpath(entries[0].path) : null;
@@ -524,7 +551,7 @@ function repoWorktreesFor(worktree) {
   return mainSt && !mainSt.isSymbolicLink() && mainSt.isDirectory() && safeLstat(path.join(mainRepo, ".git")) ? listWorktrees(mainRepo) : null;
 }
 
-function removeTempDir({ root, issue, attempt, entry, busy, dryRun = false }) {
+export function removeTempDir({ root, issue, attempt, entry, busy, dryRun = false }) {
   const tempDir = entry.tempDir;
   const out = (action, reason, extra = {}) => ({ action, reason, path: typeof tempDir === "string" ? tempDir : null, files: 0, bytes: 0, ...extra });
   try {
@@ -591,13 +618,15 @@ export async function cleanAttempt(root, issue, attempt, { dryRun = false, busy 
   } catch (error) { return record({ action: "keep", reason: `error: ${oneLine(error)}` }); }
 }
 
-export function spawnWorktreeCleanup({ root, issue, attempt, env = process.env, spawnFn = spawn, scriptPath = SELF_PATH } = {}) {
+// Cleans the named attempt, if any, and then sweeps what earlier runs left behind.
+export function spawnWorktreeCleanup({ root, issue, attempt, env = process.env, spawnFn = spawn, scriptPath = SWEEP_PATH } = {}) {
   if (env?.MONO_HOUSEKEEP_BACKGROUND === "0") return { spawned: false, reason: "disabled" };
   try {
-    if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1) return { spawned: false, reason: "invalid-args" };
+    const named = issue !== undefined || attempt !== undefined;
+    if (typeof root !== "string" || !path.isAbsolute(root) || (named && (!KEY_RE.test(issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1))) return { spawned: false, reason: "invalid-args" };
     const logFile = path.join(root, "cleanup.log"), logFd = fs.openSync(logFile, "a", 0o600);
     try {
-      const child = spawnFn(process.execPath, [scriptPath, "--root", root, "--issue", issue, "--attempt", String(attempt)], { detached: true, stdio: ["ignore", logFd, logFd], env });
+      const child = spawnFn(process.execPath, [scriptPath, "--root", root, ...(named ? ["--issue", issue, "--attempt", String(attempt)] : [])], { detached: true, stdio: ["ignore", logFd, logFd], env });
       if (child && typeof child.on === "function") child.on("error", () => {});
       try { child?.unref?.(); } catch {}
       return { spawned: true, pid: child?.pid ?? null, logFile };
