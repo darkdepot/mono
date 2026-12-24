@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
-import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
+import { awaitSweeps, guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
@@ -1152,7 +1152,12 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-wb-')));
   if (dispatch) guardScratch(home);
   t.after(async () => {
-    try { if (dispatch) assert.deepEqual(await reapScratch(home), []); }
+    try {
+      if (dispatch) {
+        await awaitSweeps(home);
+        assert.deepEqual(await reapScratch(home), []);
+      }
+    }
     finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
   const cwd = path.join(home, outside ? 'registered' : '.linear/local-coding-worker/worktrees/mono');

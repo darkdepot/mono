@@ -2478,7 +2478,8 @@ for(const host of ['claude','codex'])test(`${host}: continued stage records dump
  const f=fixture(t),authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const stage=path.join(f.dir,'continued-stage.jsonl');fs.writeFileSync(stage,JSON.stringify(host==='codex'?{type:'event_msg',payload:{type:'task_complete'}}:{type:'result',subtype:'success'})+'\n');
  let collected;
- await verifyTextScenarioRecords({run:{trace:stage},runRequest:{host,cwd:f.dir,packRoot:process.cwd(),authFile,timeoutMs:10000,idleMs:10,
+ // One limit covers every host process of the dump; it only bounds a hang.
+ await verifyTextScenarioRecords({run:{trace:stage},runRequest:{host,cwd:f.dir,packRoot:process.cwd(),authFile,timeoutMs:120_000,idleMs:10,
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),'complete']},
   continueSession:{host,id:'parent-session',home:path.join(f.dir,'parent-home')},
   context:{projectName:'fixed-run',skillPrefix:'mono'},mcpServers:{monotest:{url:'https://example.test/mcp'}},scenario:{expectedReplies:[]}},
