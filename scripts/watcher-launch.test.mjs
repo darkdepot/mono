@@ -109,20 +109,19 @@ test('a saved Workbench prompt cannot repeat a pending or reverted pre-applicati
   } finally { await f.cleanup(); }
 });
 
-test('MONO-1084: direct start works without watcher PID/pulse, control.state, or two-phase ACK; explicit owner control.halt still stops launch', async t => {
+test('MONO-1084: direct start works without watcher PID/pulse or control.state; explicit owner control.halt still stops launch', async t => {
   const f = fixture();
   try {
-    // Remove control.json and watcher.json entirely: direct start succeeds with handshake=direct and gates=[].
+    // Remove control.json and watcher.json entirely: direct start succeeds.
     fs.rmSync(path.join(f.root, 'control.json'), { force: true });
     fs.rmSync(path.join(f.root, 'watcher.json'), { force: true });
     fs.rmSync(path.join(f.root, 'workers.json'), { force: true });
     const first = JSON.parse(pass(f.dispatch()));
     const launched = path.join(f.root, 'dispatch', `${f.issue}-a1`);
-    assert.equal(read(path.join(launched, 'pins.json')).handshake, 'direct');
+    assert.equal(Object.hasOwn(read(path.join(launched, 'pins.json')), 'handshake'), false);
     assert.equal(read(path.join(launched, 'pins.json')).hostVerification, true);
     assert.equal(Object.hasOwn(read(path.join(launched, 'pins.json')), 'screenCheck'), false);
     assert.match(fs.readFileSync(path.join(launched, 'dispatch.md'), 'utf8'), /## Проверка на хосте\n\nЗакреплено `hostVerification: true`/);
-    assert.equal(f.entry().gates, undefined);
     await stopped(first.pid);
 
     // Explicit owner halt still refuses dispatch, spawn and resume.
@@ -318,7 +317,7 @@ test('explicit owner halt after launch preparation and before resume still stops
     try {
       if (mode !== 'spawn') { pass(f.dispatch()); await stopped(f.entry().pid); }
       const launch = path.join(f.pack, 'scripts/orchestrator/launch.mjs'), source = fs.readFileSync(launch, 'utf8');
-      const anchor = mode === 'spawn' ? 'const gates = request.gates ?? [];' : 'let change = null, retry = null;';
+      const anchor = mode === 'spawn' ? 'const lifecycleMoves = request.lifecycle_moves ?? [];' : 'let change = null, retry = null;';
       assert.ok(source.includes(anchor));
       put(launch, source.replace(anchor, `fs.writeFileSync(path.join(request.root, 'control.json'), JSON.stringify({ halt: true })); ${anchor}`));
       const resumeFile = path.join(f.scratch, 'race-resume.md'); put(resumeFile, 'Continue.');
@@ -606,7 +605,6 @@ test('MONO-857: verification defaults from fetched origin/main (never true) and 
     assert.deepEqual(openPins.verification, { command: 'npm', args: ['test'] });
     const openPrompt = fs.readFileSync(withOpen.dispatchFile, 'utf8');
     assert.match(openPrompt, /Какой формат отчёта нужен/u);
-    assert.match(openPrompt, /Прямой старт: подтверждение двухфазных ворот не требуется\./u);
     assert.doesNotMatch(openPrompt, /—|Direct start|No approved mockup|No Blocked by predecessor/u);
     await f.retire();
 

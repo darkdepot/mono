@@ -186,12 +186,6 @@ process.stdin.on("end", () => {
     message: { model: value("--model"), content: [{ type: "text", text: "fixture response" }] } });
   if (mode === "late-response") setInterval(() => {}, 1000);
   else if (mode !== "no-response") reply();
-  if (mode === "gate-pause") {
-    fs.writeFileSync(task.ack, JSON.stringify({ issue: "MONO-999", phase: "gate", status: "gates-passed",
-      gates: [{ gate: "identity", status: "pass", evidence: "synthetic startup" }] }));
-    emit({ type: "result", session_id: session, is_error: false,
-      usage: { input_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } });
-  }
   if (mode === "live") setInterval(() => {}, 1000);
   if (task.releaseFile && task.doneFile) {
     const finish = () => {
@@ -350,8 +344,8 @@ console.log(realLstart(process.ppid) ?? lstartFor(process.ppid));
       packRoot: pack, skillsRoot: skills, packVersion: fs.readFileSync(path.join(pack, "VERSION"), "utf8").trim(), surfaceRevision: 6,
       role: "worker-claude", transport: "claude-cli", dispatchFile: path.join(root, "task.md"),
       evidenceRoot: path.join(scratch, "evidence"), writable_roots: [temp], workerWritableRoots: roots,
-      gates: [], lifecycle_moves: [], config: path.join(repo, ".agents/mono-workflow.config.json"),
-      product_name: "fixture", handshake: "resume", profile: "full" };
+      lifecycle_moves: [], config: path.join(repo, ".agents/mono-workflow.config.json"),
+      product_name: "fixture", profile: "full" };
     writeWatcherFixture(root);
     const rememberEntry = entry => {
       if (entry && Number.isInteger(entry.pid) && entry.pid > 1 && entry.procStart) {
@@ -623,7 +617,6 @@ test("Claude resume with reviewRetry: a refused startup voids the recorded retry
 test("Claude pre-registration refusals preserve the attempt budget", async t => {
   for (const [name, options, mutate, reason] of [
     ["wrong-role", {}, request => request.role = "worker-default", /role/],
-    ["wait-handshake", {}, request => request.handshake = "wait", /direct or resume/],
     ["grant-mismatch", {}, request => request.workerWritableRoots.pop(), /grants/],
   ]) await t.test(name, () => fixture(async ({ request, start, registry, root }) => {
     mutate(request);
@@ -793,31 +786,16 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
   });
 });
 
-test("Claude startup ack stops, then same-session resume registers before consumption", async () => {
-  // Synthetic CLI/Linear read-back only; the real stop/resume probe is closeout.
-  await fixture(async ({ root, pack, request, registry, runtime }) => {
-    const { consumeAck } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/consume-gate-ack.mjs")));
-    const { digest } = await import(pathToFileURL(path.join(pack, "scripts/runtime.mjs")));
-    const ack = path.join(root, "reports/MONO-999-gate-ack-a1.json");
-    request.gates = ["identity"];
-    request.lifecycle_moves = [{ entity: "issue", key: "MONO-999", from: "Backlog", to: "In Progress" }];
-    write(request.dispatchFile, JSON.stringify({ mode: "gate-pause", ack }));
-    const launched = await runtime.spawnWorker(request);
+test("Claude attempt stops, then a same-session resume registers its new writer", async () => {
+  await fixture(async ({ root, request, registry, runtime, start }) => {
+    const launched = await start("success");
     let entry = registry()[request.issue];
     while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
-    assert.ok(fs.existsSync(ack));
-    const consume = { root, issue: request.issue, attempt: 1, outcome: "applied",
-      readback: [{ moveDigest: digest(request.lifecycle_moves[0]), evidence: "synthetic In Progress read-back" }] };
-    await assert.rejects(consumeAck(consume), /resumed writer registration/);
     const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
     await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
     entry = registry()[request.issue];
     assert.equal(entry.thread_id, launched.thread_id);
     assert.equal(entry.last_resume.pid, entry.pid);
-    await consumeAck(consume);
-    await consumeAck(consume); // Same applied record reconciles without a second move.
-    assert.ok(fs.existsSync(ack.replace(".json", ".applied.json")));
-    assert.equal(registry()[request.issue].gates, undefined);
     const instances = fs.readFileSync(entry.log, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
       .filter(event => event.type === "mono.worker-instance");
     assert.equal(instances.length, 2);
@@ -827,49 +805,25 @@ test("Claude startup ack stops, then same-session resume registers before consum
   });
 });
 
-test("Claude relaunch after an earlier refused startup clears startup.status and lets acceptAck apply", async () => {
-  await fixture(async ({ root, pack, request, registry, runtime, scratch }) => {
-    const { acceptAck } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/accept.mjs")));
-    const ack = path.join(root, "reports/MONO-999-gate-ack-a1.json");
-    request.gates = ["identity"];
-    request.lifecycle_moves = [{ entity: "issue", key: "MONO-999", from: "Backlog", to: "In Progress" }];
-    write(request.dispatchFile, JSON.stringify({ mode: "gate-pause", ack }));
-    const launched = await runtime.spawnWorker(request);
+test("Claude relaunch after an earlier refused startup clears startup.status", async () => {
+  await fixture(async ({ root, request, registry, runtime, start }) => {
+    const launched = await start("success");
     const waitExit = async () => {
       const current = registry()[request.issue];
       while (current?.pid) { try { process.kill(current.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
     };
     await waitExit();
-    assert.ok(fs.existsSync(ack));
-
-    // First resume fails startup -> startup.status=refused blocks acceptAck and preserves gates.
     const resumeFile = path.join(root, "resume.md");
     write(resumeFile, '{"mode":"wrong-session"}');
     await assert.rejects(runtime.resumeWorker({ root, issue: request.issue, resumeFile }), /session/);
     await waitExit();
     assert.equal(registry()[request.issue].startup.status, "refused");
-    let plan = null;
-    await acceptAck({ root, issue: request.issue, attempt: "1" }, value => { plan = value; });
-    const readbackFile = path.join(scratch, "readback.json");
-    write(readbackFile, {
-      planDigest: plan.planDigest,
-      readback: plan.moves.map(move => ({ moveDigest: move.moveDigest, evidence: "synthetic In Progress read-back", observedAt: new Date().toISOString() })),
-    });
-    await assert.rejects(acceptAck({ root, issue: request.issue, attempt: "1", readback: readbackFile }, () => {}), /worker startup was refused/);
-    assert.deepEqual(registry()[request.issue].gates, ["identity"]);
-    assert.ok(fs.existsSync(ack));
-
-    // Subsequent successful relaunch clears startup.status=refused to ready and lets acceptAck apply.
     write(resumeFile, '{"mode":"success"}');
     await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
     const entry = registry()[request.issue];
     assert.equal(entry.thread_id, launched.thread_id);
     assert.equal(entry.startup.status, "ready");
     assert.equal(entry.last_resume.pid, entry.pid);
-    const applied = await acceptAck({ root, issue: request.issue, attempt: "1", readback: readbackFile }, () => {});
-    assert.equal(applied.outcome, "applied");
-    assert.ok(fs.existsSync(ack.replace(".json", ".applied.json")));
-    assert.equal(registry()[request.issue].gates, undefined);
   });
 });
 

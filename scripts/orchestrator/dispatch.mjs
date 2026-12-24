@@ -106,8 +106,8 @@ export async function dispatch(args) {
     const { checkWorkbenchState } = await import('../workbench.mjs');
     checkSnapshot = checkWorkbenchState(args, 'dispatch', undefined, budget);
   }
-  allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
-    "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast"]);
+  allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "role", "reason", "full-snapshot", "preapply",
+    "skills-root", "moves", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
   approachChange(approach);
@@ -157,7 +157,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
   const installed = layout.identity();
   const { repo, worktree, inputGrants, grantIndex, control, extras } = preGrants;
-  const controls = ["config", "worker-writable-roots", "moves", "gates", "verification"].filter(key => args[key]);
+  const controls = ["config", "worker-writable-roots", "moves", "verification"].filter(key => args[key]);
   for (const key of controls) protectedInput(args[key], "--" + key, inputGrants, false, { grantIndex });
   const config = control("config"), settings = config.orchestration?.dispatch ?? {};
   protectedLocation(path.join(args.root, 'dispatch'), 'dispatch', inputGrants, { grantIndex });
@@ -204,16 +204,13 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     : (prdFile !== null ? countOpenPrdQuestions(prdFile) : 0);
   if (!Number.isInteger(openDecisions) || openDecisions < 0) throw new Error("--open-decisions must explicitly count unresolved decisions");
   let profile = args.profile ?? (args["full-snapshot"] || !["tiny", "standard"].includes(risk) || critical || !afk || openDecisions ? "full" : "short");
-  const handshake = args.handshake ?? "direct";
-  if (!["direct", "wait", "resume"].includes(handshake) || !["short", "full"].includes(profile)) throw new Error("invalid handshake/profile");
+  if (!["short", "full"].includes(profile)) throw new Error("invalid profile");
   if (profile === "short" && (!["tiny", "standard"].includes(risk) || critical !== null || !afk || openDecisions !== 0)) throw new Error("short requires tiny/standard, critical null, afk true, openDecisions 0");
   const canExtract = !issueOnly && profile === "short" && !args["full-snapshot"] && prdFile !== null && specFile !== null;
   const extracts = canExtract ? extractSnapshot(body, prd, spec) : { full: profile === "full" || (isShortPackage && (prdFile === null || specFile === null)), prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : isShortPackage ? "Short package snapshot: Issue, short decision and approval." : "Full snapshot requested." };
   if (args["full-snapshot"] || extracts.full) profile = "full";
   const moves = args.moves ? control("moves") : (settings.lifecycle_moves ?? []);
   if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves must be an array");
-  const gates = args.gates ? control("gates") : [];
-  if (!Array.isArray(gates) || new Set(gates).size !== gates.length || gates.some(gate => typeof gate !== "string" || !gate.trim())) throw new Error("invalid gates");
   let verification = args.verification ? control("verification") : settings.verification;
   if (verification !== undefined && !isValidVerification(verification)) throw new Error("explicit verification command/args required");
   if (args.verification && settings.verification && canonical(verification) !== canonical(settings.verification)) {
@@ -260,7 +257,6 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     { transport: baseConfig.orchestration?.transport ?? null, packRoot });
   const reason = args.reason ?? null;
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
-  if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability
   if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli, claude-cli or agy-cli on BASE");
   const configuredTools = orchestrationTools(overlayChoices(baseConfig, baseChoices), packRoot);
@@ -305,16 +301,16 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);
       protectedLocation(output, "dispatch attempt", [...lockedGrants.inputGrants, ...roots]);
       fs.mkdirSync(output, { recursive: true });
-      const gateFile = path.join(output, "start-gate.json"), spawnFile = path.join(output, "spawn.json"), pinsFile = path.join(output, "pins.json"), dispatchFile = path.join(output, "dispatch.md"), movesFile = path.join(output, "moves.json");
+      const gateFile = path.join(output, "start-gate.json"), spawnFile = path.join(output, "spawn.json"), pinsFile = path.join(output, "pins.json"), dispatchFile = path.join(output, "dispatch.md");
       const gate = { worktree, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };
-      const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
+      const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", profile,
         risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
         ...(sizeForecast ? { sizeForecast } : {}),
         tools,
         ...(args["live-run"] === true ? { liveRun: true } : {}),
         // From BASE, immutable for the attempt: hostVerification and ciVerification pins.
         ...deliveryPins };
-      atomicJson(gateFile, gate); atomicJson(movesFile, moves);
+      atomicJson(gateFile, gate);
       const snapshot = path.join(output, "snapshot"), preparedSnapshot = fs.mkdtempSync(path.join(output, "snapshot-"));
       let designSnapshot, chainSnapshot;
       try {
@@ -353,12 +349,9 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
       const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
         delivery_skill: layout.skill("delivery"),
-        writable_roots: lockedGrants.extras, workerWritableRoots: roots, gates, lifecycle_moves: moves, config: args.config, product_name: product, handshake, profile,
+        writable_roots: lockedGrants.extras, workerWritableRoots: roots, lifecycle_moves: moves, config: args.config, product_name: product, profile,
         pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
       const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;
-      const ack = path.join(args.root, "reports", `${issue}-gate-ack-a${attempt}.json`);
-      const fallbackAck = path.join(worktree, ".orchestrator", `${issue}-gate-ack-a${attempt}.json`);
-      const waitCommand = location => `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-ack --root ${q(args.root)} --issue ${q(issue)} --attempt ${q(attempt)} --ack ${q(location)} --moves ${q(movesFile)} --config ${q(args.config)}`;
       const collectionRequest = { product, root: pins.root, worktree, head: "HEAD", collectionId: "preflight-collect:HEAD:1", packRoot, skillsRoot,
         baseRef: pins.baseRef, evidenceRoot, modelRoutes: pins.modelRoutes, verification: pins.verification, risk: pins.risk, critical: pins.critical,
         workerWritableRoots: pins.workerWritableRoots, idea: pins.idea, pins: { file: pinsFile, digest: pinsDigest },
@@ -366,7 +359,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       section(body, "Что сделать", true);
       section(body, "Как проверить", true);
       if (!section(body, "Ключевые контракты")) section(body, "Что не входит", true);
-      const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, handshake, profile, pins_file: pinsFile, pins_digest: pinsDigest,
+      const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, profile, pins_file: pinsFile, pins_digest: pinsDigest,
         collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true,
         ci_verification: Boolean(pins.ciVerification), ...(pins.ciVerification ? { ci_verification_check: pins.ciVerification.check } : {}),
         live_run: pins.liveRun === true, screen_check: pins.screenCheck === true, issue_only: issueOnly, include_brief: includeBrief,
@@ -385,8 +378,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
           issue_only_config: lane.config,
           owner_approval: typeof lane.ownerApproval === "string" ? lane.ownerApproval : JSON.stringify(lane.ownerApproval),
         } : {}),
-        context_seam: JSON.stringify(seam), moves: JSON.stringify(moves), gates: JSON.stringify(gates), gate_ack: ack,
-        wait_or_resume: gates.length ? (handshake === "wait" ? `После записи ack выполни: ${waitCommand(ack)} (или запасной ${waitCommand(fallbackAck)}).` : "Остановись после ack; продолжение передаст обратное чтение.") : "Прямой старт: подтверждение двухфазных ворот не требуется.",
+        context_seam: JSON.stringify(seam), moves: JSON.stringify(moves),
         approach_change: approach ? approach.reason : "нет (первый подход или повтор после сбоя среды или критичной причины)",
         snapshot_note: extracts.note === "Issue-only snapshot: Issue, approval, marker and label." ? "Снимок задачи без проекта: задача, утверждение, маркер и метка."
           : extracts.note === "Short package snapshot: Issue, short decision and approval." ? "Снимок короткого пакета: задача, короткое решение и утверждение."
@@ -486,7 +478,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
 if (isMain(import.meta.url)) {
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake direct|wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse, control.state admission, or two-phase ACK; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse or control.state admission; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

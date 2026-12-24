@@ -133,7 +133,6 @@
     "pollSec": 10,
     "stallSec": 120,
     "hangSec": 3600,
-    "ackWaitSec": 420,
     "hostVerification": false,
     "hostVerificationDarwinUserTemp": false,
     "releaseVerification": false,

@@ -20,7 +20,6 @@ import { applyPreapply, preapplyManifest } from "./orchestrator/preapply.mjs";
 import { digest, readJson, withLock, canonical, REVIEW_PRODUCER } from "./runtime.mjs";
 import { publishPhase } from "./delivery-state.mjs";
 import { effectivePins, admitCollection, collectionPinsBinding, checkCollectionRequest, pinnedShipPolicy, verifyIssueOnlyOwner } from "./orchestrator/command-state.mjs";
-import { acceptAck } from "./orchestrator/accept.mjs";
 import { readLedger, recordResult, roundRequestName, writeScreenCheck, writeScreenItems, writeScreenFindings } from "./review-rounds.mjs";
 import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from "./fixtures/qa-publication.mjs";
 import { confirmQaPublication, formatQaPublication, recordQaLaunch } from "./qa-publication.mjs";
@@ -393,15 +392,11 @@ const fixtureReady = child => new Promise((resolve, reject) => {
   child.once("message", ready); child.once("error", failed); child.once("close", closed);
 });
 
-test("removed review-dataset flags are unknown to dispatch and accept; amend no longer exists", () => {
-  const amend = spawnSync(process.execPath, [path.join(checkout, "scripts/orchestrator/accept.mjs"), "amend", "--root", os.tmpdir()], { encoding: "utf8" });
-  assert.notEqual(amend.status, 0); assert.match(amend.stderr, /expected ack/);
-  for (const [script, prefix] of [["dispatch", []], ["accept", ["ack"]]]) {
-    for (const flag of ["--review-dataset", "--review-dataset-version"]) {
-      const result = spawnSync(process.execPath, [path.join(checkout, "scripts/orchestrator", script + ".mjs"), ...prefix, "--root", os.tmpdir(), flag, "1"], { encoding: "utf8" });
-      assert.notEqual(result.status, 0);
-      assert.match(result.stderr + result.stdout, new RegExp("unknown.*" + flag.slice(2), "i"));
-    }
+test("removed flags are unknown to dispatch", () => {
+  for (const flag of ["--review-dataset", "--review-dataset-version", "--handshake", "--gates"]) {
+    const result = spawnSync(process.execPath, [path.join(checkout, "scripts/orchestrator/dispatch.mjs"), "--root", os.tmpdir(), flag, "1"], { encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr + result.stdout, new RegExp("unknown.*" + flag.slice(2), "i"));
   }
 });
 
@@ -703,63 +698,6 @@ test("dispatch-placeholder-scope: inserted Issue fields stay literal and templat
   assert.match(renderDispatch("a\n<!-- project-brief:start -->\n- Бриф: {{project_brief}}\n<!-- project-brief:end -->\nb", { include_brief: true, project_brief: "Краткий бриф" }), /- Бриф: Краткий бриф/u);
 });
 
-test("accept-rejected-incomplete-ack: rejection consumes without allowing applied or blocked", async t => {
-  for (const ackGates of [[], [{ gate: "identity", status: "pass", evidence: "checked" }]])
-    await t.test(`${ackGates.length} of 2 gates`, async () => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-reject-ack-")), issue = "MONO-999";
-      const ackFile = path.join(root, "reports", `${issue}-gate-ack-a1.json`);
-      const recordFile = path.join(root, "consumed", `${issue}-gate-ack-a1.json`);
-      const ack = { issue, phase: "gate", status: "gates-passed", gates: ackGates };
-      const entry = { issue, stage: "mono-deliver", attempt: 1, packVersion: "0.42.0", surfaceRevision: 5,
-        worktree: path.join(root, "worktree"), log: path.join(root, `${issue}-mono-deliver-a1.jsonl`),
-        gates: ["identity", "context"], lifecycle_moves: [] };
-      const args = { root, issue, attempt: "1" };
-      try {
-        atomicJson(path.join(root, "workers.json"), { [issue]: entry }); atomicJson(ackFile, ack);
-        for (const outcome of [undefined, "applied", "blocked"]) {
-          await assert.rejects(acceptAck({ ...args, ...(outcome ? { outcome } : {}) }, () => {}), /ack/u);
-          assert.deepEqual(readJson(ackFile), ack);
-          assert.equal(fs.existsSync(recordFile), false);
-          assert.deepEqual(readJson(path.join(root, "workers.json"))[issue].gates, entry.gates);
-        }
-        const result = spawnSync(process.execPath, [path.join(checkout, "scripts/orchestrator/accept.mjs"),
-          "ack", "--root", root, "--issue", issue, "--attempt", "1", "--outcome", "rejected"], { encoding: "utf8" });
-        pass(result);
-        assert.deepEqual(readJson(recordFile), { issue, attempt: 1, outcome: "rejected", gates: entry.gates, ack, ackDigest: digest(ack), readback: [] });
-        assert.equal(fs.existsSync(ackFile), false);
-        assert.deepEqual(readJson(ackFile.replace(".json", ".rejected.json")), ack);
-        assert.equal(readJson(path.join(root, "workers.json"))[issue].gates, undefined);
-        await acceptAck({ ...args, outcome: "rejected" }, () => {});
-        assert.equal(readJson(recordFile).outcome, "rejected", "recovery is idempotent");
-        await assert.rejects(acceptAck({ ...args, outcome: "applied" }, () => {}), /ack/u);
-      } finally { fs.rmSync(root, { recursive: true, force: true }); }
-    });
-});
-
-test("MONO-1183: acceptAck tolerates same-millisecond fs mtime jitter and still rejects genuinely future-dated acks", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-accept-mtime-")), issue = "MONO-999";
-  const ackFile = path.join(root, "reports", `${issue}-gate-ack-a1.json`);
-  const ack = { issue, phase: "gate", status: "gates-passed", gates: [{ gate: "identity", status: "pass", evidence: "checked" }] };
-  const entry = { issue, stage: "mono-deliver", attempt: 1, packVersion: "0.42.0", surfaceRevision: 5,
-    worktree: path.join(root, "worktree"), log: path.join(root, `${issue}-mono-deliver-a1.jsonl`),
-    gates: ["identity"], lifecycle_moves: [] };
-  const args = { root, issue, attempt: "1" };
-  try {
-    atomicJson(path.join(root, "workers.json"), { [issue]: entry });
-    // Tight-loop writes frequently produce fractional mtimeMs slightly ahead of integer Date.now().
-    for (let i = 0; i < 20; i += 1) {
-      atomicJson(ackFile, ack);
-      const planned = [];
-      await acceptAck(args, value => planned.push(value));
-      assert.equal(planned.length, 1);
-      assert.ok(planned[0].planDigest);
-    }
-    const future = new Date(Date.now() + 60_000);
-    fs.utimesSync(ackFile, future, future);
-    await assert.rejects(acceptAck(args, () => {}), /future-dated ack/u);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
 // A real executable is invoked for every lock read. The process consuming
 // the table is its parent, including when a detached collector reads it.
 const callerPs = `#!/bin/bash
@@ -774,7 +712,7 @@ echo fixture-start
 
 const codexFixtureStub = threadId => `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === "debug") process.exit(1);\nconsole.log(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(threadId)}}));setInterval(()=>{},1000);\n`;
 
-test("installed command workflow on scratch: refusals, dispatch, ack, sessions, round admission and task change", async t => {
+test("installed command workflow on scratch: refusals, dispatch, sessions, round admission and task change", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-command-fixture-"));
   guardScratch(scratch);
   const catalog = registerFixtureCatalog(scratch);
@@ -793,7 +731,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     for (const directory of [repo, bin, temp, path.join(root, "reports")]) fs.mkdirSync(directory, { recursive: true });
     copyPluginFixture(skills);
     const runtime = path.join(skills, "scripts");
-    for (const script of ["dispatch", "accept", "collector"]) pass(run(process.execPath, [path.join(runtime, `orchestrator/${script}.mjs`), "--help"]));
+    for (const script of ["dispatch", "collector"]) pass(run(process.execPath, [path.join(runtime, `orchestrator/${script}.mjs`), "--help"]));
     write(path.join(bin, "codex"), codexFixtureStub("fixture-thread")); fs.chmodSync(path.join(bin, "codex"), 0o700);
     // The collector started with the attempt reads its own process group from the table.
     write(path.join(bin, "ps"), callerPs); fs.chmodSync(path.join(bin, "ps"), 0o700);
@@ -808,13 +746,11 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const body = "# MONO-999 — fixture\n# Что сделать\nImplement commands. Keep {{field_name}} literal.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nR4, U5\n# Как проверить\n1. node scripts/verify.mjs\n# Ключевые контракты\nNo direct writes.\n# Что не входит\nDeploy.\nРиск: standard\n";
     write(path.join(snapshot, "issue-MONO-999.md"), body); write(path.join(snapshot, "approval.md"), "Approved package and start; current project Delivery.");
     write(path.join(snapshot, "project-brief.md"), "# Fixture\nBrief\n"); write(path.join(snapshot, "prd.md"), fixture("cheap-waves-prd.md")); write(path.join(snapshot, "tech-spec.md"), fixture("cheap-waves-spec.md"));
-    const legacyGates = path.join(scratch, "legacy-gates.json");
-    write(legacyGates, ["pack identity gate", "snapshot package context", "approval plus mono:review handoff findings", "5-field context seam"]);
-    const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--handshake", "wait", "--worker-writable-roots", writable];
+    const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--worker-writable-roots", writable];
     await t.test('dispatch rejects control inputs from worker grants before registering attempts', () => {
       const denied = path.join(temp, 'control.json');
       write(denied, [temp]);
-      for (const flag of ['--worker-writable-roots', '--moves', '--gates', '--verification']) {
+      for (const flag of ['--worker-writable-roots', '--moves', '--verification']) {
         const args = flag === '--worker-writable-roots' ? [...options.slice(0, -1), denied] : [...options, flag, denied];
         const result = run(process.execPath, [command, ...args]);
         assert.notEqual(result.status, 0);
@@ -1232,7 +1168,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     }
     atomicJson(laneConfigFile, laneConfig);
     const { pins: _pins, ...withoutPins } = readJson(laneLaunch.spawnFile);
-    write(unpinned, { ...withoutPins, profile: "full", handshake: "resume" });
+    write(unpinned, { ...withoutPins, profile: "full" });
     write(path.join(laneRoot, "dispatch/MONO-998-a2/pins.json"), { packageKind: "issue-only" });
     assert.match(run(process.execPath, [spawnScript, "--request", unpinned]).stderr, /issue-only start requires its dispatch pins/u);
     fs.rmSync(path.join(laneRoot, "dispatch/MONO-998-a2"), { recursive: true, force: true });
@@ -1268,11 +1204,11 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       atomicJson(priorPins, { evidenceRoot: priorEvidence });
       openHostRun(priorEvidence, liveId, priorPins);
     });
-    const launched = JSON.parse(pass(run(process.execPath, [command, ...options, "--gates", legacyGates]))); livePid = processes.track(launched.pid);
+    const launched = JSON.parse(pass(run(process.execPath, [command, ...options]))); livePid = processes.track(launched.pid);
     assert.equal(fs.existsSync(path.join(scratch, "prior-evidence/verification", `preflight-collect-${"a".repeat(40)}-1.running`)), false,
       "publishing the next attempt settles the retired attempt's marker");
     const registry = readJson(path.join(root, "workers.json")), entry = registry["MONO-999"];
-    assert.equal(entry.attempt, 1); assert.equal(entry.pinsVersion, undefined); assert.equal(entry.profile, "short"); assert.equal(entry.handshake, "wait");
+    assert.equal(entry.attempt, 1); assert.equal(entry.pinsVersion, undefined); assert.equal(entry.profile, "short");
     assert.equal(launched.collector?.status, "running", `the collector starts with the attempt: ${JSON.stringify(launched.collector)}`);
     assert.equal(Object.hasOwn(entry, "confirmationTimeoutSec") || Object.hasOwn(entry, "collectionTimeoutSec"), false, "no collection windows");
     assert.equal(entry.pins.digest, (await import("./orchestrator/command-state.mjs")).sha256File(entry.pins.file));
@@ -1280,7 +1216,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     assert.equal(fs.existsSync(path.join(launched.snapshot, 'research')), false, 'pre-cutoff package dispatch succeeds without research/');
     assert.equal(launchedPins.idea.verdict, 'pass'); assert.equal(launchedPins.idea.projectId, ideaProjectId);
     assert.equal(readJson(path.join(launched.snapshot, 'idea/selected-record.json')).id, 'idea-1');
-    assert.equal(readJson(launched.gateFile).worktree, worktree); assert.deepEqual(readJson(launched.spawnFile).gates, entry.gates);
+    assert.equal(readJson(launched.gateFile).worktree, worktree);
     assert.deepEqual(readJson(launched.pins.file).shipBotChecks, ["Greptile Review"]);
     assert.equal(launchedPins.shipBotMode, "none");
     assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes("Keep {{field_name}} literal.")); assert.match(fs.readFileSync(path.join(root, "ledger.md"), "utf8"), /\d{4}-\d\d-\d\dT.*Z DISPATCHED MONO-999/u);
@@ -1290,8 +1226,6 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.deepEqual(seam, { package_kind: "project-first", lifecycle_state_entity: "project",
         behavioral_oracle: null, risk_class: null, approval_status: "absent" });
     });
-    assert.ok(rendered.includes(`--ack '${path.join(root, "reports/MONO-999-gate-ack-a1.json")}'`));
-    assert.ok(rendered.includes(`--ack '${path.join(worktree, ".orchestrator/MONO-999-gate-ack-a1.json")}'`), "wait instructions use the actual fallback ack location");
     const collectionSample = JSON.parse(/## Запрос сбора[\s\S]*?```json\n([\s\S]*?)```/u.exec(rendered)[1]);
     assert.deepEqual(collectionSample.pins, entry.pins);
     assert.equal(collectionSample.collect, false);
@@ -1300,58 +1234,34 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const baseline = JSON.parse(fixture("snapshot-u12-package-bytes.json")).find(item => item.coverage === "R4, U5");
     assert.equal(fs.readFileSync(path.join(launched.snapshot, "prd-extract.md"), "utf8"), baseline.prd, "scratch dispatch retains baseline PRD bytes");
     assert.equal(fs.readFileSync(path.join(launched.snapshot, "spec-extract.md"), "utf8"), baseline.spec, "scratch dispatch retains baseline Spec bytes");
-    const printed = [], ackArgs = { root, issue: "MONO-999", attempt: "1" };
-    await assert.rejects(acceptAck(ackArgs, value => printed.push(value)), /ack absent/u); assert.equal(printed.length, 0);
-    const ackFile = path.join(root, "reports/MONO-999-gate-ack-a1.json"), ack = { issue: "MONO-999", phase: "gate", status: "gates-passed", gates: entry.gates.map(gate => ({ gate, status: "pass", evidence: "fixture" })) };
-    atomicJson(ackFile, { ...ack, gates: ack.gates.slice(1) }); await assert.rejects(acceptAck(ackArgs, value => printed.push(value)), /outcome/u); assert.equal(printed.length, 0);
-    atomicJson(ackFile, ack); await acceptAck(ackArgs, value => printed.push(value)); const plan = printed[0]; assert.ok(plan.planDigest);
-    const observationFile = path.join(scratch, "ack-readback.json");
-    const readback = [{ moveDigest: plan.moves[0].moveDigest, evidence: "target state read through connector", observedAt: new Date().toISOString() }];
-    write(observationFile, { readback }); await assert.rejects(acceptAck({ ...ackArgs, readback: observationFile }, () => {}), /planDigest/u);
-    write(observationFile, { planDigest: plan.planDigest, readback: [{ ...readback[0], observedAt: "2000-01-01T00:00:00Z" }] }); await assert.rejects(acceptAck({ ...ackArgs, readback: observationFile }, () => {}), /older/u);
-    const recordFile = path.join(root, "consumed/MONO-999-gate-ack-a1.json");
-    const beforeConsumption = readJson(path.join(root, "workers.json"));
-    beforeConsumption[ack.issue].last_resume = { pid: entry.pid, thread_id: entry.thread_id, gateAckDigest: digest(ack), registeredAt: new Date().toISOString() };
-    atomicJson(path.join(root, "workers.json"), beforeConsumption);
-    write(observationFile, { planDigest: plan.planDigest, readback: [{ ...readback[0], observedAt: new Date().toISOString() }] });
-    await acceptAck({ ...ackArgs, readback: observationFile }, () => {});
-    assert.equal(readJson(recordFile).outcome, "applied", "fresh plan-bound readback delegates consumption");
-    atomicJson(ackFile, ack); // Model interrupted rename recovery for the following prior-record fixtures.
-    atomicJson(recordFile, { issue: ack.issue, attempt: 1, outcome: "rejected", gates: entry.gates, ack, ackDigest: digest(ack), readback });
-    printed.length = 0; await assert.rejects(acceptAck(ackArgs, value => printed.push(value)), /contradictory/u); assert.equal(printed.length, 0);
-    atomicJson(recordFile, { issue: ack.issue, attempt: 1, outcome: "applied", gates: entry.gates, ack, ackDigest: digest(ack), readback });
-    await acceptAck(ackArgs, value => printed.push(value)); assert.equal(printed.length, 1); assert.equal(printed[0].planDigest, undefined);
-    assert.ok(fs.existsSync(ackFile.replace(".json", ".applied.json"))); assert.equal(readJson(path.join(root, "workers.json"))[ack.issue].gates, undefined);
     const reportFile = path.join(root, "reports/MONO-999-phase-code.json"), head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-    const base = { issue: ack.issue, stage: "mono-deliver", attempt: 1, packVersion: entry.packVersion, ...(entry.sourceCommit ? { sourceCommit: entry.sourceCommit } : {}), surfaceRevision: entry.surfaceRevision,
+    const base = { issue: "MONO-999", stage: "mono-deliver", attempt: 1, packVersion: entry.packVersion, ...(entry.sourceCommit ? { sourceCommit: entry.sourceCommit } : {}), surfaceRevision: entry.surfaceRevision,
       phase: "code", sequence: 1, kind: "phase", head, linear_mutations_pending: [], capsule: { phase: "code", head, decisions: [], writable_roots: entry.workerWritableRoots, open_queue: [] } };
-    await t.test("report-linear-writes-not-queued: the worker writes its comments and statuses; no report confirmation command exists", () => {
-      for (const write of [{ id: "fixture:comment", operation: "comment", target: ack.issue, payload: { body: "Russian lead" } },
-        { id: "fixture:state", operation: "issue-state", target: ack.issue, payload: { state: "In Progress" } }])
+    await t.test("report-linear-writes-not-queued: the worker writes its comments and statuses", () => {
+      for (const write of [{ id: "fixture:comment", operation: "comment", target: "MONO-999", payload: { body: "Russian lead" } },
+        { id: "fixture:state", operation: "issue-state", target: "MONO-999", payload: { state: "In Progress" } }])
         assert.throws(() => publishPhase({ ...base, linear_mutations_pending: [write], capsule: { ...base.capsule, open_queue: [write] } }, reportFile), /queued writes no longer exist/u);
       assert.equal(fs.existsSync(reportFile), false);
-      const removed = spawnSync(process.execPath, [path.join(runtime, "orchestrator/accept.mjs"), "report", "--root", root, "--report", reportFile], { env, encoding: "utf8" });
-      assert.notEqual(removed.status, 0); assert.match(removed.stderr, /expected ack/u);
     });
     const report = publishPhase(base, reportFile);
     assert.equal(fs.existsSync(path.join(root, "confirmations")), false, "an empty phase report advances without any confirmation");
     // The assertions below drive admission and results directly. The background
     // collector would also consume these admissions and contend for launch.lock.
-    await stopFixtureCollection(root, ack.issue, 1);
-    const pins = effectivePins(readJson(path.join(root, "workers.json"))[ack.issue]);
+    await stopFixtureCollection(root, "MONO-999", 1);
+    const pins = effectivePins(readJson(path.join(root, "workers.json"))["MONO-999"]);
     const request = { ...pins, pins: entry.pins, head, collect: false, workerVerification: { head: head, exitCode: 0 }, collectionId: `preflight-collect:${head}:1` };
-    const round = { issue: ack.issue, attempt: 1, request };
+    const round = { issue: "MONO-999", attempt: 1, request };
     await withLock(path.join(root, "launch.lock"), async () => { await assert.rejects(admitCollection(root, round), /locked/u); });
     const { admission, refusal } = await admitCollection(root, round);
     assert.equal(refusal, null); assert.equal(admission.manifestDigest, digest(pins)); assert.equal(admission.ordinal, 1);
     assert.deepEqual((await admitCollection(root, round)).admission, admission, "the same request replays its admission");
     await assert.rejects(admitCollection(root, { ...round, request: { ...request, risk: "risky" } }), /already admitted for another request/u);
     await assert.rejects(admitCollection(root, { ...round, request: { ...request, collectionId: `preflight-collect:${head}:2` } }), /has no result yet/u);
-    recordResult(root, ack.issue, 1, admission, { status: "refused", reason: "fixture" });
+    recordResult(root, "MONO-999", 1, admission, { status: "refused", reason: "fixture" });
     const mismatched = await admitCollection(root, { ...round, request: { ...request, risk: "tiny", collectionId: `preflight-collect:${head}:2` } });
     assert.match(mismatched.refusal, /collection pin mismatch: risk/u, "a request off the launch pins is admitted only to record its refusal");
-    recordResult(root, ack.issue, 1, mismatched.admission, { status: "refused", reason: mismatched.refusal });
-    assert.deepEqual(readLedger(root, ack.issue, 1).map(item => item.result.status), ["refused", "refused"]);
+    recordResult(root, "MONO-999", 1, mismatched.admission, { status: "refused", reason: mismatched.refusal });
+    assert.deepEqual(readLedger(root, "MONO-999", 1).map(item => item.result.status), ["refused", "refused"]);
     await processes.stop(livePid); livePid = null;
     const oldPath = process.env.PATH; process.env.PATH = env.PATH;
     try {
@@ -1359,19 +1269,19 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
         const resume = path.join(runtime, "orchestrator/resume.mjs"), resumeFile = path.join(scratch, "task-change.md"), requestFile = path.join(scratch, "resume-request.json");
         const url = "https://linear.app/darkdepot/issue/MONO-999/fixture#comment-1";
         write(resumeFile, `Изменение задачи: ${url}\nRead the comment and follow it.\n`);
-        write(requestFile, { root, issue: ack.issue, resumeFile, workerWritableRoots: [...entry.workerWritableRoots, scratch] });
+        write(requestFile, { root, issue: "MONO-999", resumeFile, workerWritableRoots: [...entry.workerWritableRoots, scratch] });
         const widened = run(process.execPath, [resume, "--request", requestFile]);
         assert.notEqual(widened.status, 0); assert.match(widened.stderr, /a risk or grant change is a new attempt on the same branch/u);
-        write(requestFile, { root, issue: ack.issue, resumeFile, taskChange: "https://linear.app/darkdepot/issue/MONO-999/fixture#comment-2" });
+        write(requestFile, { root, issue: "MONO-999", resumeFile, taskChange: "https://linear.app/darkdepot/issue/MONO-999/fixture#comment-2" });
         const unquoted = run(process.execPath, [resume, "--request", requestFile]);
         assert.notEqual(unquoted.status, 0); assert.match(unquoted.stderr, /quoted in the resume file/u);
-        write(requestFile, { root, issue: ack.issue, resumeFile, taskChange: url });
+        write(requestFile, { root, issue: "MONO-999", resumeFile, taskChange: url });
         const resumed = JSON.parse(pass(run(process.execPath, [resume, "--request", requestFile]))); livePid = processes.track(resumed.pid);
         assert.equal(resumed.thread_id, entry.thread_id, "the same session resumes");
         assert.equal(resumed.collector?.status, "running");
         const changes = readJson(path.join(path.dirname(entry.pins.file), "task-changes.json"));
         assert.deepEqual(changes.map(change => [change.number, change.url]), [[1, url]]);
-        assert.deepEqual(readJson(path.join(root, "workers.json"))[ack.issue].workerWritableRoots, entry.workerWritableRoots);
+        assert.deepEqual(readJson(path.join(root, "workers.json"))["MONO-999"].workerWritableRoots, entry.workerWritableRoots);
         assert.equal(readJson(entry.pins.file).risk, pins.risk, "launch pins stay unchanged");
         assert.equal(fs.readdirSync(path.dirname(entry.pins.file)).some(name => /^pins\.v\d+\.json$/u.test(name)), false);
         await processes.stop(livePid); livePid = null;

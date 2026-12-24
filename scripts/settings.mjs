@@ -74,7 +74,7 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
   const configured = root?.orchestration?.delivery;
   if (configured !== undefined && !object(configured)) throw new Error('orchestration.delivery must be an object');
   const config = configured ?? {}, pack = packDefaults(packRoot).delivery;
-  // confirmationTimeoutSec, collectionTimeoutSec and attemptCap (MONO-505) no longer exist; older configs may still carry them.
+  // confirmationTimeoutSec, collectionTimeoutSec, attemptCap (MONO-505) and ackWaitSec (MONO-1163) no longer exist; older configs may still carry them.
   const ciVerification = validateCiVerification(config.ciVerification === undefined ? pack.ciVerification : config.ciVerification);
   const result = {
     collectionRetries: config.collectionRetries ?? pack.collectionRetries,
@@ -83,7 +83,6 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     pollSec: positive(config.pollSec, pack.pollSec, 'pollSec'),
     stallSec: positive(config.stallSec, pack.stallSec, 'stallSec'),
     hangSec: positive(config.hangSec, pack.hangSec, 'hangSec'),
-    ackWaitSec: positive(config.ackWaitSec, pack.ackWaitSec, 'ackWaitSec'),
     // The product's full verification needs the host (for example the process table): the collection runs it.
     hostVerification: config.hostVerification ?? pack.hostVerification,
     // C11=A: opt-in isolated APFS verification volume + DARWIN_USER_TEMP_DIR write grant on macOS (for Swift builds).

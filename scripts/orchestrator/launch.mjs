@@ -151,17 +151,16 @@ export async function checkWorkerRequest(request, role, budget) {
     if (role === 'resume') return entry => checkWorkbenchState(request, role, entry, budget);
   }
 }
-function deliveryLaunch(request, transport) {
-  const handshake = request.handshake ?? "direct", profile = request.profile ?? "full";
-  if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
+function deliveryLaunch(request) {
+  const profile = request.profile ?? "full";
   if (!["short", "full"].includes(profile)) throw new Error("invalid profile");
   if (profile === "short" && (!["tiny", "standard"].includes(request.risk) || request.critical !== null ||
       request.afk !== true || request.openDecisions !== 0)) throw new Error("short requires tiny/standard, critical null, afk true and openDecisions 0");
   const pins = request.pins ?? null;
   if (pins !== null && (!path.isAbsolute(pins.file ?? "") || !/^[a-f0-9]{64}$/.test(pins.digest ?? "") ||
       crypto.createHash("sha256").update(fs.readFileSync(pins.file)).digest("hex") !== pins.digest)) throw new Error("dispatch pins digest mismatch");
-  if (pins === null && (handshake === "wait" || profile === "short")) throw new Error("dispatch pins required for wait/short");
-  return { handshake, profile, pins };
+  if (pins === null && profile === "short") throw new Error("dispatch pins required for short");
+  return { profile, pins };
 }
 function selectedTransport(request, allowPinnedConflict = false) {
   const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
@@ -261,13 +260,6 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
   const registryPath = path.join(root, "workers.json");
   const readRegistry = () => readRegistrySafe(root);
   const roots = lifecycle.validatedRoots ?? effectiveGrants(entry, root);
-  let gateAckDigest = null;
-  if (resume && entry.thread_id && entry.gates?.length) {
-    const candidates = [path.join(root, "reports", `${entry.issue}-gate-ack-a${entry.attempt}.json`),
-      path.join(entry.worktree, ".orchestrator", `${entry.issue}-gate-ack-a${entry.attempt}.json`)].filter(file => fs.existsSync(file));
-    if (candidates.length > 1) throw new Error("gate ack present in both locations");
-    if (candidates.length === 1) gateAckDigest = digest(readJson(candidates[0]));
-  }
   const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
   const invocationOptions = { reportsDir: path.join(root, "reports"), roots, prompt, resume };
   const env = transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env);
@@ -324,7 +316,7 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
     if (bootUuid) registry[entry.issue].bootUuid = bootUuid;
     Object.assign(registry[entry.issue], { logOffset, stderrOffset });
     const pending = resume && entry.thread_id
-      ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset }
+      ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, logOffset }
       : null;
     if (pending && !transport.verifyIdentity) registry[entry.issue].last_resume = pending;
     if (resume && entry.thread_id && !transport.startupEvent && !transport.verifyIdentity &&
@@ -414,7 +406,6 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
             else if (writer.startup?.status === "refused") delete writer.startup;
           }
           if (pendingResume) writer.last_resume = pendingResume;
-          if (writer.handshake === "wait" && !writer.procStart) throw new Error("waiting writer process start unavailable");
           onConfirmed?.();
           atomicJson(registryPath, current);
           return { pid, thread_id: threadId };
@@ -531,7 +522,7 @@ export async function spawnWorker(request, preparation = {}) {
   request = { ...request, role };
   checkWorkerVolumes({ ...request, transport: transport.transport }, request.root);
   if (role === transport.complexRole && !request.modelReason?.trim()) throw new Error("complex worker selection requires a recorded reason");
-  const launch = deliveryLaunch(request, transport);
+  const launch = deliveryLaunch(request);
   const modelRoutes = workerPins(request, attemptRoute);
   // MONO-548: an issue-only attempt starts only after a fresh owner re-check, whichever entry point launches it
   // (dispatch, or spawn.mjs --request retrying a saved request with --owner-comments).
@@ -614,8 +605,6 @@ export async function spawnWorker(request, preparation = {}) {
         ? precheckedGrants.roots
         : effectiveGrants(grantRequest, request.root);
       const tools = pinned?.tools;
-      const gates = request.gates ?? [];
-      if (!Array.isArray(gates) || gates.some(g => typeof g !== "string" || !g.trim()) || new Set(gates).size !== gates.length) throw new Error("invalid dispatched gate list");
       const lifecycleMoves = request.lifecycle_moves ?? [];
       if (!Array.isArray(lifecycleMoves)) throw new Error("invalid lifecycle_moves");
       const attempt = used + 1;
@@ -641,7 +630,6 @@ export async function spawnWorker(request, preparation = {}) {
           open_queue: [], decisions: [], writable_roots: roots } };
       if (tools !== undefined) entry.tools = tools;
       if (pinned?.mcpServers !== undefined) entry.mcpServers = pinned.mcpServers;
-      if (gates.length) entry.gates = gates;
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
       let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;

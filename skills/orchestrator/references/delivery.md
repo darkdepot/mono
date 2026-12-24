@@ -12,13 +12,13 @@
 Фоновый сторож:
 `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product> --config <конфиг>`
 Формат событий:
-`<ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>`
+`<ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle> <ISSUE-KEY|-> <detail>`
 
 Сторож без модели сам не перезапускает исполнителей, не повторяет неизменное состояние, исключает сон Mac, отличает падение от штатного финала (`stop.mjs`/`retire.mjs`) и не блокирует `dispatch.mjs`, но будит по `waits.json` и `workers.json`.
 
 | Событие | Действие оркестратора |
 | --- | --- |
-| `deadline` (`stallSec`, `ackWaitSec`) | Проверь PID + `procStart` и свежесть лога/отчёта. Завершён: разбери итог и перезапусти или запиши решение; жив и работает: продли (`wait.mjs extend`). |
+| `deadline` (`stallSec`) | Проверь PID + `procStart` и свежесть лога/отчёта. Завершён: разбери итог и перезапусти или запиши решение; жив и работает: продли (`wait.mjs extend`). |
 | `wait-done` | Проверь код выхода и отчёт; при сетевом обрыве опроса CI/помощника проверь реальное состояние (напр. CI в GitHub) и продолжи. |
 | `wake` | Сон Mac штатный (в сроки не идёт). Восстанови упавшие попытки из списка через `resume.mjs` или `dispatch.mjs`. |
 | `late-remark` | Новое/обновлённое замечание бота на влитом PR за 14 дней (`late-remarks.json`). Заведи и перечитай задачу, подтверди `late-pr-remarks.mjs ack --root <root> --remark <id> --version <ver> --issue <KEY>` (новые правки замечания остаются в `pending`), обнови `lastSeq` в `ledger.md`. |
@@ -27,7 +27,6 @@
 | `completed-without-report` | Ход завершён без отчёта: прочитай последнюю фазу и продолжи ту же сессию через `resume.mjs` с требованием отчёта. |
 | `long-command` | Предупреждение после 60 мин бодрствования без прогресса (сторож живых не убивает). Проверь прогресс; при зависании `stop.mjs` и восстанови. |
 | `report`, `phase`, `parked`, `green` | Сверь привязку к попытке и `verification_items`. Для `parked` перечитай комментарий в Linear (за погибшего напиши сам в том же ходе) и реши или эскалируй. Для `green` проверь независимый Ship и иди к QA/выкладке. |
-| `gate-ack` | Только для старого пути `--gates`: при повторе проверь `consumed/` и `last_resume`. Закрытый ACK пропусти. Если продолжение для этого ACK уже зарегистрировано, не повторяй переходы Linear и `resume.mjs`, закрой ACK по сохранённому плану с `--readback`. Для нового вызови `accept.mjs ack --root <root> --issue <KEY> --attempt <N>`: при `blocked` остановись с причиной; при `applied` выполни переходы из `ack-plan.json`, собери обратное чтение с `planDigest` (для `handshake=resume` сначала `resume.mjs`), закрой `accept.mjs ack ... --readback <файл>`. |
 | `screen-check`, `live-run` | Проведи хостовую сверку экранов или живой прогон и запиши результат через `qa.mjs`. |
 | `idle` | При простое >5 мин без активных задач запиши интервал и причину в `ledger.md`. |
 | `warning`, `phase-rejected`, `halt` | Проверь состояние; предупреждение само не отменяет ожидание и не паркует задачу. |
@@ -36,7 +35,7 @@
 
 ## Барьеры записей и коллектор
 
-При запуске `In Progress` и `dueDate` задаче ставит оркестратор; дальше исполнитель сам пишет и перечитывает свои отчёты, комментарии и статусы в Linear. Кроме этого оркестратор пишет в задаче доставки только стартовые переходы старого `--gates` (`accept.mjs ack`), «Изменение задачи» (включая расхождения сверки экранов; при `passed` комментарий не нужен), «Живой прогон: ...», парковку за погибшего исполнителя и свои публикации QA.
+При запуске `In Progress` и `dueDate` задаче ставит оркестратор; дальше исполнитель сам пишет и перечитывает свои отчёты, комментарии и статусы в Linear. Кроме этого оркестратор пишет в задаче доставки только «Изменение задачи» (включая расхождения сверки экранов; при `passed` комментарий не нужен), «Живой прогон: ...», парковку за погибшего исполнителя и свои публикации QA.
 
 Коллектор запускается с попыткой и ведёт круги ревью вне песочницы исполнителя. Остановившийся коллектор перезапускай: `scripts/orchestrator/collector.mjs start --root <DIR> --issue <KEY> --attempt <N>` (лог `reports/<KEY>-collector-a<N>.log`). Не вызывай `resume.mjs`, пока исполнитель ждёт итог открытого круга.
 

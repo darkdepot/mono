@@ -4,7 +4,7 @@
 
 ## Приоритет правил и адаптер аудитории
 
-Скилл этапа побеждает по правилам, сгенерированное задание по фактам задачи (`<корень>/references/worker-contract.md`). Исполнитель сам пишет и перечитывает свою задачу в Linear (`references/delivery.md`); прямой старт (`handshake=direct`) действует по умолчанию.
+Скилл этапа побеждает по правилам, сгенерированное задание по фактам задачи (`<корень>/references/worker-contract.md`). Исполнитель сам пишет и перечитывает свою задачу в Linear (`references/delivery.md`).
 
 Поле `orchestration.workerAudience` (`gpt-worker` | `claude-5`) проверяется схемой `project-config.mjs`, но скрипты `dispatch.mjs` и `launch.mjs` его не читают; задание всегда передаёт точные пути, команды, хэши и критерии проверки полностью и не может смягчать правила скилла.
 
@@ -14,7 +14,7 @@
 
 Команда: `node <корень>/scripts/orchestrator/dispatch.mjs --issue <KEY> --root <DIR> --config <FILE> --snapshot <DIR>`
 
-Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--handshake direct|wait|resume`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--gates`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
+Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
 
 Скрипт сам забирает `origin/main` вне блокировок, готовит `.worktrees/<KEY>` (сливает свежий `main` или передаёт конфликты исполнителю), собирает привязки, выжимки U12, промпт из `templates/orchestrator-dispatch.md`, запускает `spawn.mjs` и пишет строку в `ledger.md`. Отказ до запуска попытку не тратит.
 
@@ -33,9 +33,9 @@
 
 `profile=short` (для `tiny`/`standard`, `critical: null`, `afk: true`, `openDecisions: 0`) вырезает нужные пункты по U12; `deep`/`risky` и `--full-snapshot` сохраняют документы целиком.
 
-## Прямой старт и старый handshake
+## Прямой старт
 
-По умолчанию (`handshake=direct`) исполнитель сразу входит в `mono:delivery` без ACK-паузы, без проверки `control.state`, без требования пульса сторожа и без блокировки на старых PID (проверяется живая пара PID + `procStart`). Явный `control.halt: true` (`scripts/orchestrator/control.mjs halt`) останавливает новые запуски и продолжения, не трогая живых исполнителей; живой дубль попытки по-прежнему блокируется. Старый путь `--gates` + `--handshake wait|resume` работает через `scripts/orchestrator/accept.mjs ack` и `consume-gate-ack.mjs` только при явном запросе.
+Исполнитель сразу входит в `mono:delivery` без проверки `control.state`, без требования пульса сторожа и без блокировки на старых PID (проверяется живая пара PID + `procStart`). Явный `control.halt: true` (`scripts/orchestrator/control.mjs halt`) останавливает новые запуски и продолжения, не трогая живых исполнителей; живой дубль попытки по-прежнему блокируется.
 
 ## Транспорты и модели исполнителей
 
