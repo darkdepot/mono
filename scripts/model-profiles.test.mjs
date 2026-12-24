@@ -31,7 +31,7 @@ function workspace(t) {
   };
   const product = (name, roles = {}) => write(path.join(dir, name, CONFIG_FILE), { projectName: name, models: { roles } });
   const profile = roles => write(file, { active: 'astra', previous: null, profiles: { astra: { roles } } });
-  const env = { ...process.env, MONO_HOST: 'cli' };
+  const env = { ...process.env, MONO_HOST: 'cli', HOME: path.join(dir, 'home') };
   const node = (script, ...args) => spawnSync(process.execPath, [path.join(root, 'scripts', script), ...args], { cwd: dir, env, encoding: 'utf8' });
   const cli = (...args) => node('model-profiles.mjs', ...args, '--host', host);
   const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -153,7 +153,6 @@ test('a broken or unknown file prints one line, launches go on, and no command o
 test('settings-show marks the personal profile, and the product check does not see it', t => {
   const f = workspace(t);
   const file = f.product('one', { qa: { effort: 'low' } }), repo = path.join(f.dir, 'one');
-  const plain = f.node('settings-check.mjs', '--repo', repo);
   f.profile({ qa: { model: claude(3) }, 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' }, 'worker-default': { model: claude(3) } });
   const text = ok(f.node('settings-show.mjs', '--repo', repo));
   assert.match(text, /Личный профиль: «astra»/);
@@ -161,7 +160,8 @@ test('settings-show marks the personal profile, and the product check does not s
   assert.match(text, /Этап Idea: ошибка: .*unsupported engine/);
   assert.match(text, new RegExp(`Основной исполнитель: ${defaults['worker-default'].gpt.model}`));
   const checked = f.node('settings-check.mjs', '--repo', repo);
-  assert.deepEqual([checked.status, checked.stdout], [plain.status, plain.stdout]);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.doesNotMatch(checked.stdout + checked.stderr, /fixture|antigravity|[Лл]ичный профиль/);
   assert.equal(settingsView({ file }).roles.qa[host].model.source, 'pack');
 });
 

@@ -46,7 +46,7 @@ export function activeProfile() {
       if (bad.length) reason = `неверно записаны роли ${bad.join(', ')}`;
     }
   } catch (error) { reason = error.message; }
-  return { name, roles, problem: reason && `Личный профиль моделей: ${reason}. Здесь действуют обычные настройки (${profilesFile()})` };
+  return { name, roles, problem: reason && `Личный профиль моделей: ${reason}. ${name ? 'Для них' : 'Сейчас'} действуют обычные настройки (${profilesFile()})` };
 }
 
 // The engine an entry names: its own, or the one of an alias or a model name that belongs to one family only.
@@ -112,7 +112,7 @@ function activate(data, name) {
 function editRoles(data, command, options) {
   const { roles: known } = packDefaults().models;
   const names = options.role?.split(',') ?? [];
-  const allowed = Object.keys(known).filter(role => !known[role].legacyFor && !['orchestrator', 'autoreview'].includes(role));
+  const allowed = Object.keys(known).filter(role => !known[role].legacyFor && !['orchestrator', 'autoreview', 'idea-helper'].includes(role));
   const unknown = names.filter(role => !allowed.includes(role));
   if (!names.length || unknown.length) throw new Error(`Укажите --role из списка: ${allowed.join(', ')}`);
   const { model, effort } = options;
@@ -173,7 +173,7 @@ async function main([command, ...args]) {
   else if (command !== 'show') throw new Error('Usage: model-profiles.mjs show | set --role ROLE[,ROLE] [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile NAME]\n' +
     '  | unset --role ROLE[,ROLE] [--profile NAME] | on --profile NAME | off | back   [--host claude-code|codex] [--config FILE]');
   const active = activeProfile();
-  if (active.problem) console.log(active.problem);
+  if (active.problem) { warned = true; console.log(active.problem); }
   console.log(active.name ? `Включён профиль «${active.name}»` : 'Личный профиль не включён, действуют обычные настройки');
   if (command === 'show') try { console.log('Профили: ' + (Object.keys(readProfiles().profiles).join(', ') || 'нет')); } catch { /* named above */ }
   const roles = [...new Set([...Object.keys(before.roles), ...Object.keys(active.roles)])]

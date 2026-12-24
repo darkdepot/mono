@@ -153,7 +153,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
       legacyModels.push({ role, host, model: view.model.resolved, packModel: view.model.standard });
   return {
     file: file ?? (worktree ? path.join(worktree, CONFIG_FILE) : null), pack: { root: packRoot, version: version(packRoot) },
-    ...(profile ? { profile: { name: profile.name, problem: profile.problem } } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
+    ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
   };
 }
 
