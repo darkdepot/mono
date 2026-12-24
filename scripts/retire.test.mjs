@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { currentBootUuid, disableGitAutoMaintenance, processStart, processStartEpoch, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
 import { checkStandaloneWorktree, groupState, isRepoWorktree, stopAttempt } from "./orchestrator/retire.mjs";
+import { reviewSessionStore } from "./review-rounds.mjs";
 import { workersLockFile } from "./orchestrator/launch.mjs";
 import { guardScratch, processTableAvailable, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 
@@ -665,4 +666,51 @@ await retire(
   const after = readJson(workersFile);
   assert.equal(after[ISSUE], undefined, "retired worker A must be removed");
   assert.deepEqual(after["MONO-778"], workerB, "concurrent live worker B must survive retire()");
+});
+
+test("MONO-1176 retire removes a1 review folders, leaves a2 untouched and names count in summary", { skip }, async t => {
+  const f = fixture(t), evidenceRoot = path.join(f.scratch, "evidence");
+  f.entry.evidenceRoot = evidenceRoot;
+  atomicJson(path.join(f.root, "workers.json"), { ...f.workers, [ISSUE]: f.entry });
+  const pinsA1 = path.join(f.root, "dispatch", `${ISSUE}-a1`, "pins.json"), pinsA2 = path.join(f.root, "dispatch", `${ISSUE}-a2`, "pins.json");
+  const a1First = reviewSessionStore(evidenceRoot, { pinsFile: pinsA1, base: "a".repeat(40), contractDigest: "1".repeat(64) });
+  const a1Second = reviewSessionStore(evidenceRoot, { pinsFile: pinsA1, base: "b".repeat(40), contractDigest: "2".repeat(64) });
+  const a2Store = reviewSessionStore(evidenceRoot, { pinsFile: pinsA2, base: "a".repeat(40), contractDigest: "1".repeat(64) });
+  a1First.codexHome("code-review"); a1Second.codexHome("code-review-checker"); a2Store.codexHome("code-review");
+
+  const res = f.run();
+  assertRetired(f, res);
+  assert.match(res.stdout.trim(), /; review folders removed: 2$/u);
+  assert.equal(fs.existsSync(a1First.directory), false);
+  assert.equal(fs.existsSync(a1Second.directory), false);
+  assert.equal(fs.existsSync(a2Store.directory), true);
+
+  // Repeat run after a crash past receipt still cleans when the registry entry is already gone.
+  const f2 = fixture(t), ev2 = path.join(f2.scratch, "evidence"), pins2 = path.join(f2.root, "dispatch", `${ISSUE}-a1`, "pins.json");
+  f2.entry.evidenceRoot = ev2;
+  atomicJson(path.join(f2.root, "workers.json"), { ...f2.workers, [ISSUE]: f2.entry });
+  const crashedStore = reviewSessionStore(ev2, { pinsFile: pins2, base: "a".repeat(40), contractDigest: "1".repeat(64) });
+  crashedStore.codexHome("code-review");
+  assert.equal(f2.run({ MONO_RETIRE_CRASH: "after-receipt" }).status, 2);
+  assert.equal(fs.existsSync(crashedStore.directory), true);
+  const reg = readJson(path.join(f2.root, "workers.json")); delete reg[ISSUE];
+  atomicJson(path.join(f2.root, "workers.json"), reg);
+  const resumed = f2.run();
+  assertRetired(f2, resumed);
+  assert.match(resumed.stdout.trim(), /; review folders removed: 1$/u);
+  assert.equal(fs.existsSync(crashedStore.directory), false);
+});
+
+test("MONO-1176 retire still exits 0 and removes entry when review folder cleanup fails", { skip: skip || (typeof process.getuid === "function" && process.getuid() === 0 ? "running as root" : false) }, async t => {
+  const f = fixture(t), evidenceRoot = path.join(f.scratch, "evidence"), pinsA1 = path.join(f.root, "dispatch", `${ISSUE}-a1`, "pins.json");
+  atomicJson(pinsA1, { evidenceRoot });
+  const store = reviewSessionStore(evidenceRoot, { pinsFile: pinsA1, base: "a".repeat(40), contractDigest: "1".repeat(64) });
+  store.codexHome("code-review");
+  fs.chmodSync(store.directory, 0o500);
+  try {
+    const res = f.run();
+    assertRetired(f, res);
+    assert.match(res.stdout.trim(), /; review folder cleanup failed: /u);
+    assert.equal(fs.existsSync(store.directory), true);
+  } finally { fs.chmodSync(store.directory, 0o700); }
 });

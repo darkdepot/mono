@@ -2241,6 +2241,8 @@ export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contra
     },
     codexHome(role) {
       ensureDir();
+      // Attribute the folder before the first put so a killed review can still be cleaned on retire.
+      if (!lstat(file)) writeState({});
       const stateRoot = findMonoStateRoot(evidenceRoot);
       if (stateRoot) ensureNoIndexMarker(stateRoot);
       const safeRole = String(role || "reviewer").replace(/[^A-Za-z0-9_.-]/g, "_");
