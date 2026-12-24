@@ -194,7 +194,7 @@ test('QA renders the selected Claude route and records the assigned recording be
 test('MONO-1204: missing video tools stop Claude and owner QA before the pass opens; the simulator needs none', t => {
   const f = qaCommands(t);
   const launchFile = f.expected('task').replace('-expected.json', '-launch.json');
-  f.env.PATH = '/usr/bin:/bin';
+  for (const tool of ['agg', 'ffmpeg']) fs.writeFileSync(path.join(f.tools, tool), '#!/bin/sh\nexit 127\n');
   const definition = f.write('qa.md', f.run(launcher, 'render', '--role', 'qa',
     '--host', claudeHost, '--config', f.file, '--definition', f.write('draft.md', qaSource)).stdout);
   const started = new Date(Math.ceil(fs.statSync(definition).mtimeMs) + 1000).toISOString();

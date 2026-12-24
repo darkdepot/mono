@@ -313,7 +313,6 @@ export async function launchGptQa(identity, options, budget) {
     requireInput(short ? scope === 'task' && options['video-omission-reason']?.trim() :
       options['video-omission-reason'] === undefined && input.expectedItems.length > 0,
     'для полного прохода нужны ожидания, для no-behavior нужна причина без видео');
-    if (!short) requireVideoTools('cast');
     const main = hostGit(repo, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}']);
     const mainConfig = recipeConfigAt(repo, main);
     requireInput(Boolean(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig)),
@@ -337,6 +336,7 @@ export async function launchGptQa(identity, options, budget) {
     delete expectedInput.shipReport;
     if (boundShip) expectedInput.ship = boundShip;
     else delete expectedInput.ship;
+    if (!short) requireVideoTools('cast');
     const completed = await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
         ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'mp4' }) });
@@ -354,11 +354,11 @@ export async function launchGptQa(identity, options, budget) {
       const copy = path.join(workspace, 'copy');
       const checkedHead = makeQaCopy({ repo, copy, expected, temp: hostTemp });
       const recipeChanged = [head, checkedHead].some(sha => changedQaBlock(copy, sha, mainConfig.qa));
-      const timeLeft = hangGuard(), recording = short ? null : recordingBeside(opened.launch.mainVideo, 'cast');
+      const recording = short ? null : recordingBeside(opened.launch.mainVideo, 'cast');
       const recipe = short ? null : await collectRecipe({
-        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: recording, timeLeft,
+        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: recording, timeLeft: hangGuard(),
       });
-      if (!short) convertQaVideo({ from: recording, to: opened.launch.mainVideo, timeout: timeLeft() });
+      if (!short) convertQaVideo({ from: recording, to: opened.launch.mainVideo, timeout: processLimitMs });
       const inputsFile = path.join(host, 'inputs.json');
       atomicJson(inputsFile, { launchId: opened.launch.id, pass: opened.progress?.pass ?? null,
         main, copy, checkedHead, recipeChanged, recipe, recording, mainVideo: opened.launch.mainVideo });
