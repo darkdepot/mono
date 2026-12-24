@@ -213,6 +213,8 @@ export function checkTreeClean(worktree, mergedHead) {
   if (headRes.stdout.trim() !== mergedHead) return { ok: false, reason: "HEAD differs from mergedHead" };
   const statusRes = runGit(worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]);
   if (statusRes.error || statusRes.status !== 0) return { ok: false, reason: "git status failed" };
+  // A folder git cannot read is only a warning here, but it can hide files nobody has checked.
+  if (statusRes.stderr) return { ok: false, reason: `git status warned: ${oneLine(statusRes.stderr)}` };
   if (statusRes.stdout.length > 0) return { ok: false, reason: "worktree has uncommitted or untracked changes" };
   const lsRes = runGit(worktree, ["ls-files", "-v", "-z"]);
   if (lsRes.error || lsRes.status !== 0) return { ok: false, reason: "git ls-files -v failed" };

@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { askMergedHeads, summaryLine, sweep } from "./cleanup-sweep.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
-import { computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from "./pack-releases.mjs";
+import { activateRelease, computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from "./pack-releases.mjs";
 
 const SWEEP = path.resolve("scripts/cleanup-sweep.mjs");
 const git = (cwd, ...args) => {
@@ -46,6 +46,12 @@ function makeFixture(t) {
   const journal = () => { try { return fs.readFileSync(path.join(root, "cleanup.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)); } catch { return []; } };
   return { scratch, state, root, repo, task, journal };
 }
+const waiter = async (t, cwd) => {
+  const child = spawn(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], { cwd, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => child.kill("SIGKILL"));
+  await new Promise(resolve => child.stdout.once("data", resolve));
+  return child;
+};
 const actionOf = (result, target) => result.rows.find(row => row.path === target)?.action;
 
 test("MONO-1180 sweep takes merged copies, keeps the rest, only counts foreign ones and finds nothing the second time", async t => {
@@ -115,9 +121,7 @@ test("MONO-1180 the rest of an interrupted removal goes on the next pass, but no
   const f = makeFixture(t), task = f.task("MONO-1"), trash = `${task.worktree}.mono-trash.noindex`;
   git(f.repo, "worktree", "move", task.worktree, trash);
   fs.rmSync(path.join(trash, ".git"));
-  const child = spawn(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], { cwd: trash, stdio: ["ignore", "pipe", "ignore"] });
-  t.after(() => child.kill("SIGKILL"));
-  await new Promise(resolve => child.stdout.once("data", resolve));
+  const child = await waiter(t, trash);
   await sweep(f.root, { askMerged: none });
   assert.equal(fs.existsSync(trash), true);
   child.kill("SIGKILL"); await new Promise(resolve => child.once("exit", resolve));
@@ -125,14 +129,16 @@ test("MONO-1180 the rest of an interrupted removal goes on the next pass, but no
   assert.equal(fs.existsSync(trash), false);
 });
 
-test("MONO-1180 review folders go only with a retired owner", async t => {
+test("MONO-1180 review folders go only with a retired owner and only when nobody works in them", async t => {
   const f = makeFixture(t), done = f.task("MONO-1", { mode: "retry" }), active = f.task("MONO-2", { retired: false });
   const dir = name => path.join(done.evidenceRoot, "review-sessions", name);
   writeJson(path.join(dir("done"), "sessions.json"), { pinsFile: done.pinsFile });
   writeJson(path.join(dir("active"), "sessions.json"), { pinsFile: active.pinsFile });
+  writeJson(path.join(dir("in-use"), "sessions.json"), { pinsFile: done.pinsFile });
+  await waiter(t, dir("in-use"));
   writeFile(path.join(dir("unowned"), "home/state.txt"));
   const result = await sweep(f.root, { askMerged: none });
-  assert.deepEqual(["done", "active", "unowned"].map(name => fs.existsSync(dir(name))), [false, true, true]);
+  assert.deepEqual(["done", "active", "in-use", "unowned"].map(name => fs.existsSync(dir(name))), [false, true, true, true]);
   assert.equal(result.unownedReviews, 1);
   assert.match(summaryLine(f.root), /папок ревью без хозяина 1\.$/u);
 });
@@ -146,7 +152,7 @@ test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositori
   git(ahead, "checkout", "-q", "-b", "tester"); git(ahead, "commit", "-q", "--allow-empty", "-m", "tester"); git(ahead, "checkout", "-q", "--detach", task.head);
   fs.mkdirSync(scratch); git(scratch, "init", "-q"); git(scratch, "commit", "-q", "--allow-empty", "-m", "own");
   git(linked, "worktree", "add", "-q", "--detach", path.join(f.scratch, "side"));
-  writeFile(path.join(pass, "report.md")); writeFile(path.join(pass, "video.mp4"));
+  writeFile(path.join(qa, "host-mutex.db")); writeFile(path.join(pass, "report.md")); writeFile(path.join(pass, "video.mp4"));
   const ids = [1, 2, 3].map(n => `00000000-0000-4000-8000-00000000000${n}`);
   const workspace = (issue, head, launchId, suffix) => {
     const target = path.join(f.state, "qa-copies.noindex", `${issue}-${suffix}`);
@@ -166,6 +172,30 @@ test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositori
   assert.equal(fs.existsSync(path.join(env, "node_modules")), false);
 });
 
+test("MONO-1180 a QA copy stays when its commits are not in the merged history or a pass opens during the sweep", async t => {
+  const f = makeFixture(t), task = f.task("MONO-1"), other = f.task("MONO-3", { mode: "retry" }), qa = path.join(f.root, "qa/MONO-1");
+  const clone = (name, head) => { const target = path.join(qa, name); fs.mkdirSync(qa, { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); return target; };
+  const plain = clone("plain", task.head), unmerged = clone("unmerged", other.head), reflog = clone("reflog", task.head), amended = clone("amended", task.head);
+  git(reflog, "commit", "-q", "--allow-empty", "-m", "tester"); git(reflog, "checkout", "-q", "--detach", task.head);
+  git(amended, "merge", "-q", "--no-edit", other.head); git(amended, "commit", "-q", "--amend", "--allow-empty", "-m", "tester");
+  const pass = path.join(qa, "e".repeat(40)), open = name => () => { writeJson(path.join(pass, name), {}); return new Set(); };
+  for (const name of ["task-launch.json", "task-progress.json"]) {
+    await sweep(f.root, { askMerged: open(name) });
+    assert.equal(fs.existsSync(plain), true, name);
+    fs.rmSync(pass, { recursive: true });
+  }
+  await sweep(f.root, { askMerged: none });
+  assert.deepEqual([plain, unmerged, reflog, amended].map(dir => fs.existsSync(dir)), [false, true, true, true]);
+});
+
+test("MONO-1180 a copy with a folder git cannot read stays whole", { skip: process.getuid?.() === 0 ? "running as root" : false }, async t => {
+  const f = makeFixture(t), task = f.task("MONO-1"), data = path.join(task.worktree, "data");
+  writeFile(path.join(data, ".env")); fs.chmodSync(data, 0o000);
+  try { await sweep(f.root, { askMerged: none }); } finally { fs.chmodSync(data, 0o700); }
+  await sweep(f.root, { askMerged: none });
+  assert.equal(fs.existsSync(path.join(data, ".env")), true);
+});
+
 test("MONO-1180 old Mono versions go, but not the current, previous, newer or used ones", async t => {
   const f = makeFixture(t), releases = path.join(f.state, "releases");
   const add = (version, char) => {
@@ -183,6 +213,12 @@ test("MONO-1180 old Mono versions go, but not the current, previous, newer or us
   await sweep(f.root, { askMerged: none });
   assert.equal(fs.existsSync(old), false);
   for (const kept of [worker, bound, previous, current, staged]) assert.equal(fs.existsSync(kept), true, kept);
+  // A rollback whose target the sweep takes after its check refuses and leaves the working version active.
+  const target = add("0.12.0", "7"), before = fs.readFileSync(path.join(releases, "current.json"), "utf8");
+  assert.throws(() => activateRelease({ releasesRoot: releases, commit: "7".repeat(40), fullHash: false,
+    beforeSwitch: () => spawnSync(process.execPath, [SWEEP, "--root", f.root]) }), /каталог исчез/u);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(fs.readFileSync(path.join(releases, "current.json"), "utf8"), before);
 });
 
 test("MONO-1180 the background command cleans the named attempt, then sweeps, and a failure is only a line", async t => {

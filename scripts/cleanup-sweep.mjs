@@ -7,10 +7,10 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { atomicJson, findMonoStateRoot, isMain, runtimePackRoot, withLock } from "./runtime.mjs";
 import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFolder, listWorktrees, measureTree, readBusySnapshot,
-  readPlainJson, removeReviewSessions, removeTempDir, removeWorktree, runGit, safeTrimTarget } from "./cleanup.mjs";
+  readPlainJson, removeTempDir, removeWorktree, runGit, safeTrimTarget } from "./cleanup.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
 import { isOwnedCanonicalDir } from "./orchestrator/launch.mjs";
-import { bindingsDirPath, listStagedReleases, readCurrentRelease } from "./pack-releases.mjs";
+import { bindingsDirPath, listStagedReleases, readCurrentRelease, withPointerLock } from "./pack-releases.mjs";
 import { cleanQaWorkspace, finishedWorkspaceIds, WORKSPACE_FILE_RE } from "./qa-workspace.mjs";
 import { reviewSessionsDirectory } from "./review-rounds.mjs";
 
@@ -66,25 +66,26 @@ function findQaCopies(dir, depth = 0) {
 }
 
 // Until its report is published a pass may still use its copy, even when the task is already merged.
-const isPassOpen = (dir, scope) => exists(path.join(dir, `${scope}-launch.json`)) && !exists(path.join(dir, `${scope}-publication.json`)) &&
+const isPassOpen = (dir, scope) => ["launch", "progress"].some(name => exists(path.join(dir, `${scope}-${name}.json`))) && !exists(path.join(dir, `${scope}-publication.json`)) &&
   !readPlainJson(path.join(dir, `${scope}-progress.json`)).data?.closedAt;
 
-// An independent clone a tester made next to the evidence. It is a copy only when the product repository has every
-// commit it points at (or both parents of its trial merge); a tester's own scratch repository never qualifies.
-function cleanQaCopy(copy, main, { snapshot, dryRun }) {
+// An independent clone a tester made next to the evidence. It goes only when the product repository has every commit
+// its refs and reflog point at and its HEAD is part of the merged history; a tester's own repository never qualifies.
+function cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun }) {
   const out = (action, reason, extra = {}) => ({ path: copy, action, reason, files: 0, bytes: 0, ...extra });
   const head = headOf(copy);
   if (!isOwnedCanonicalDir(copy) || !head) return out("keep", "not a readable git copy");
   if (listWorktrees(copy)?.length !== 1) return out("keep", "has linked worktrees");
-  const refs = runGit(copy, ["for-each-ref", "--format=%(objectname)"]), parents = runGit(copy, ["rev-list", "--parents", "-1", "HEAD"]);
-  if (refs.status !== 0 || parents.status !== 0) return out("keep", "not a readable git copy");
+  const tips = runGit(copy, ["rev-list", "--no-walk", "--all", "--reflog", "HEAD"]);
+  if (tips.status !== 0) return out("keep", "not a readable git copy");
   const missing = shas => {
     const res = runGit(main, ["cat-file", "--batch-check"], 60_000, `${shas.join("\n")}\n`);
     return res.status !== 0 || res.stdout.includes(" missing");
   };
-  const merge = parents.stdout.trim().split(" ").slice(1), tips = [...new Set(refs.stdout.split("\n").filter(Boolean))];
-  if (missing([head]) && (merge.length < 2 || missing(merge))) return out("keep", "not a copy of the product");
-  if (tips.some(sha => sha !== head) && missing(tips.filter(sha => sha !== head))) return out("keep", "has commits the product does not");
+  if (missing([head])) return out("keep", "not a copy of the product");
+  if (missing(tips.stdout.trim().split("\n"))) return out("keep", "has commits the product does not");
+  const unmerged = runGit(main, ["rev-list", "-1", head, "--not", ...mergedHeads, "--glob=refs/remotes/origin/HEA[D]"]);
+  if (unmerged.status !== 0 || unmerged.stdout) return out("keep", "not merged");
   const clean = checkTreeClean(copy, head), ignored = clean.ok ? classifyIgnored(copy) : clean;
   if (!ignored.ok) return out("keep", ignored.reason);
   const action = !ignored.unknown.length ? "remove" : ignored.knownDirs.length ? "trim" : "keep";
@@ -121,7 +122,16 @@ function sweepReleases(root, { snapshot, dryRun, record }) {
     const row = { path: release.packRoot, action: "remove", reason: `Mono ${release.version}`, files: 0, bytes: 0 };
     const busy = checkBusy(release.packRoot, dryRun ? snapshot : readBusySnapshot(), "Mono version");
     if (!busy.ok) { record({ ...row, action: "keep", reason: busy.reason }); continue; }
-    if (!dryRun) { Object.assign(row, measureTree(release.packRoot)); fs.rmSync(release.packRoot, { recursive: true, force: true }); }
+    if (!dryRun) {
+      Object.assign(row, measureTree(release.packRoot));
+      const removed = withPointerLock(releasesRoot, () => {
+        const now = readCurrentRelease(releasesRoot, { verify: false });
+        if ([now?.commit, now?.previous?.commit].includes(release.commit)) return false;
+        fs.rmSync(release.packRoot, { recursive: true, force: true });
+        return true;
+      });
+      if (!removed) continue;
+    }
     record(row);
   }
 }
@@ -171,9 +181,12 @@ async function sweepLocked(root, { dryRun, askMerged }) {
   }
 
   for (const { issue, main, found, heads: checked } of qaCopies) {
-    const merges = heads.has(issue) || checked.some(sha => merged.has(sha));
-    const open = checked.some(head => SCOPES.some(scope => isPassOpen(path.join(root, "qa", issue, head), scope)));
-    if (merges && main && !open) for (const copy of found) await step(copy, { issue }, () => record(cleanQaCopy(copy, main, { snapshot, dryRun }), { issue }));
+    const mergedHeads = [...heads.get(issue) ?? [], ...checked.filter(sha => merged.has(sha))], folder = path.join(root, "qa", issue);
+    // Read again before every copy: a new pass can open while the sweep is running.
+    const isOpen = () => namesOf(folder).filter(name => HEX40_RE.test(name)).some(head => SCOPES.some(scope => isPassOpen(path.join(folder, head), scope)));
+    if (mergedHeads.length && main) for (const copy of found) await step(copy, { issue }, () => {
+      if (!isOpen()) record(cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun }), { issue });
+    });
     for (const head of checked) for (const scope of SCOPES) await step(null, { issue }, () => {
       const dir = path.join(root, "qa", issue, head), own = name => readPlainJson(path.join(dir, name)).data;
       const all = namesOf(dir).filter(name => WORKSPACE_FILE_RE.test(name) && own(name)?.scope === scope).map(name => WORKSPACE_FILE_RE.exec(name)[1]);
@@ -190,12 +203,12 @@ async function sweepLocked(root, { dryRun, askMerged }) {
       const target = path.join(dir, name), pinsFile = readPlainJson(path.join(target, "sessions.json")).data?.pinsFile;
       const owner = attempts.find(item => pinsFile === path.join(root, "dispatch", item.name, "pins.json"));
       if (typeof pinsFile !== "string") counts.unownedReviews += 1;
-      if (!owner?.retired || !exists(target)) return;
+      if (!owner?.retired || !isOwnedCanonicalDir(target)) return;
       const busy = checkBusy(target, dryRun ? snapshot : readBusySnapshot(), "review folder");
       if (!busy.ok) { record({ path: target, action: "keep", reason: busy.reason }, owner); return; }
       const stats = dryRun ? {} : measureTree(target);
-      if (!dryRun) removeReviewSessions({ evidenceRoot, pinsFile });
-      record({ path: target, action: !dryRun && exists(target) ? "keep" : "remove", reason: "review folder of a retired attempt", ...stats }, owner);
+      if (!dryRun) fs.rmSync(target, { recursive: true, force: true });
+      record({ path: target, action: "remove", reason: "review folder of a retired attempt", ...stats }, owner);
     });
   }
 
