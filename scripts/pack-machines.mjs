@@ -9,6 +9,8 @@ import { parseGithubRepo, readAndValidateReleaseRecord, releaseVerificationFile,
 const SSH_TIMEOUT_MS = 15 * 60_000;
 // Set for the remote command, so machines that list each other do not start an endless exchange.
 const LOCAL_ONLY_ENV = 'MONO_UPDATE_THIS_MACHINE_ONLY';
+// The checkout made here for one update; that update removes it once the version is installed.
+export const OWN_COPY_ENV = 'MONO_UPDATE_OWN_COPY';
 
 const quote = value => `'${String(value).replaceAll("'", `'\\''`)}'`;
 export const machinesFile = home => path.join(home, '.mono-agent-workflow/machines.json');
@@ -73,7 +75,7 @@ ${record ? `records=${remoteRoot(machine)}/landing/release-verification
 mkdir -p "$records"
 (umask 077; printf '%s\\n' ${quote(record)} > "$records/.${file}.$$")
 mv "$records/.${file}.$$" "$records/${file}"` : ''}
-node "$copy/scripts/pack-update.mjs" enqueue --repo "$copy" ${args.map(quote).join(' ')}`;
+${OWN_COPY_ENV}="$copy" node "$copy/scripts/pack-update.mjs" enqueue --repo "$copy" ${args.map(quote).join(' ')}`;
 }
 
 // Sends the release to every listed machine at once: a checkout of the tag, the release verification
@@ -115,7 +117,10 @@ export async function machineStatuses(sent, { home, env = process.env }) {
     const machine = machines.find(({ ssh }) => ssh === row.machine);
     if (!row.ok || !machine) return { machine: row.machine, state: null, summary: `не обновлена: ${row.reason ?? 'машины нет в списке'}` };
     try {
-      const status = await runRemote(machine, `node "$HOME/.mono-agent-workflow/release-copies/${row.commit}/scripts/pack-update.mjs" status --root ${remoteRoot(machine)} --request-id ${quote(row.requestId)} || true`, env);
+      const status = await runRemote(machine, `
+pack="$HOME/.mono-agent-workflow/release-copies/${row.commit}"
+[ -f "$pack/.git/HEAD" ] || pack=$(node -p 'require(process.env.HOME + "/.mono-agent-workflow/releases/current.json").packRoot')
+node "$pack/scripts/pack-update.mjs" status --root ${remoteRoot(machine)} --request-id ${quote(row.requestId)} || true`, env);
       return { machine: row.machine, requestId: row.requestId, state: status.state, selected: status.selected ?? null, summary: status.summary ?? status.reason };
     } catch (error) {
       return { machine: row.machine, requestId: row.requestId, state: null, summary: `состояние неизвестно: ${error.message}` };

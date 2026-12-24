@@ -2,7 +2,7 @@
 // Background Mono pack update runner via macOS user-domain launchd (gui/<uid>) (MONO-1088).
 // Structured requests only (no shell commands, chat env or secrets); reuses pack-install.mjs
 // serialization/recovery and workbench-agent.mjs launchd helpers; defers Codex while ChatGPT runs.
-import { machineStatuses, updateMachines } from './pack-machines.mjs';
+import { machineStatuses, OWN_COPY_ENV, updateMachines } from './pack-machines.mjs';
 import * as releases from './pack-releases.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -324,7 +324,7 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
     const reqId = `upd-${seq}-${crypto.randomBytes(4).toString('hex')}`;
     const createdAt = now();
     durableDirectory(updateRequestDir(root, reqId));
-    writePrivateJson(updateRequestPath(root, reqId), { ...normalized, requestId: reqId, sequence: seq, createdAt });
+    writePrivateJson(updateRequestPath(root, reqId), { ...normalized, ownCopy: Boolean(normalized.repo) && env[OWN_COPY_ENV] === normalized.repo, requestId: reqId, sequence: seq, createdAt });
     // Persist launchMode & label BEFORE launch so parent never overwrites publisher's status after kickstart.
     const st = writePrivateJson(updateStatusPath(root, reqId), {
       schema: UPDATE_REQUEST_SCHEMA, requestId: reqId, key: normalized.key, sequence: seq,
@@ -343,7 +343,10 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
     return { action: 'created', requestId: reqId, sequence: seq, status: st };
   }, overrides.lockOptions);
 
-  if (locked.early) return locked.early;
+  if (locked.early) {
+    removeOwnCopy(root, locked.early.requestId);
+    return locked.early;
+  }
   const { action, requestId, sequence, status } = locked;
 
   const label = status.label ?? updateLabelFor(root, requestId);
@@ -427,6 +430,20 @@ function cleanupRequestLaunchd(realRoot, { requestId, label, plistPath = null, l
       });
     } catch { /* best effort */ }
   }
+}
+
+// Removes the checkout another machine made for this request, once the version is installed and no newer request may use it.
+function removeOwnCopy(root, requestId) {
+  const { ownCopy, repo, sequence } = readRegularJson(updateRequestPath(root, requestId)) ?? {};
+  if (!ownCopy) return;
+  try {
+    withPointerLock(updatesRootDir(root), () => {
+      const status = readRegularJson(updateStatusPath(root, requestId));
+      if (status.state !== 'active' || !status.releaseStore || readRegularJson(updateIndexPath(root)).lastSequence !== sequence) return;
+      // Without HEAD an interrupted removal is never taken for a whole copy.
+      for (const target of [path.join(repo, '.git/HEAD'), repo]) fs.rmSync(target, { recursive: true, force: true });
+    });
+  } catch { /* a leftover copy does not affect the update */ }
 }
 
 // Pick the newest queued/waiting update request strictly newer than both finishedRequest and active.json,
@@ -850,6 +867,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
     if (holdHost) primaryResult = { ...primaryResult, ...await holdHost() };
     return primaryResult;
   } finally {
+    removeOwnCopy(realRoot, requestId); // before bootout, which may stop this process
     if (shouldBootout) {
       cleanupRequestLaunchd(realRoot, { requestId, label, plistPath: status.plistPath ?? null, launchMode: status.launchMode, ...launchdOpts });
     }

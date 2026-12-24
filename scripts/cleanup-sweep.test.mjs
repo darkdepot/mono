@@ -226,38 +226,6 @@ test("MONO-1180 old Mono versions go, but not the current, previous, newer or us
   assert.equal(fs.readFileSync(path.join(releases, "current.json"), "utf8"), before);
 });
 
-test("MONO-1195 copies of old releases go, but not the current, previous, awaited, busy or unknown ones", async t => {
-  const f = makeFixture(t), releases = path.join(f.state, "releases"), copies = path.join(f.state, "release-copies");
-  const add = version => {
-    const made = path.join(copies, "new");
-    fs.mkdirSync(made, { recursive: true }); git(made, "init", "-q");
-    writeFile(path.join(made, "VERSION"), `${version}\n`); writeFile(path.join(made, ".gitignore"), ".env\n");
-    git(made, "add", "."); git(made, "commit", "-q", "-m", version);
-    const copy = path.join(copies, git(made, "rev-parse", "HEAD"));
-    fs.renameSync(made, copy);
-    return copy;
-  };
-  const old = add("0.80.0"), finished = add("0.81.0"), queued = add("0.82.0"), retrying = add("0.82.1"), busy = add("0.83.0"), edited = add("0.84.0"), secret = add("0.85.0");
-  const previous = add("0.86.0"), current = add("0.87.0"), arriving = add("0.88.0"), moved = path.join(copies, "a".repeat(40)), byHand = path.join(copies, "notes");
-  fs.renameSync(add("0.79.0"), moved);
-  writeFile(path.join(byHand, "VERSION"), "0.1.0\n"); writeFile(path.join(edited, "note.txt")); writeFile(path.join(secret, ".env"));
-  await waiter(t, busy);
-  const pointer = (version, copy) => ({ version, commit: path.basename(copy), packRoot: path.join(releases, path.basename(copy)) });
-  writeJson(path.join(releases, "current.json"), { schema: 1, ...pointer("0.87.0", current), previous: pointer("0.86.0", previous) });
-  const request = (product, id, copy, status) => writeJson(path.join(f.state, "orchestrator", product, "workbench/updates/requests", id, "status.json"), { commit: path.basename(copy), ...status });
-  request("product", "upd-1", finished, { state: "active", deferredHost: null });
-  request("other", "upd-1", queued, { state: "queued" });
-  request("other", "upd-2", retrying, { state: "failed", deferredHost: "antigravity" });
-
-  assert.equal(actionOf(await sweep(f.root, { dryRun: true, askMerged: none }), old), "remove");
-  assert.equal(fs.existsSync(old), true, "a dry run removes nothing");
-  const result = await sweep(f.root, { askMerged: none });
-  assert.deepEqual([old, finished].map(copy => [actionOf(result, copy), fs.existsSync(copy)]), [["remove", false], ["remove", false]]);
-  assert.deepEqual([busy, edited, secret].map(copy => actionOf(result, copy)), ["keep", "keep", "keep"]);
-  for (const kept of [queued, retrying, busy, edited, secret, previous, current, arriving, moved, byHand]) assert.equal(fs.existsSync(kept), true, kept);
-  assert.deepEqual(f.journal().map(row => row.path).sort(), [old, finished].sort());
-});
-
 test("MONO-1180 the background command cleans the named attempt, then sweeps, and a failure is only a line", async t => {
   const f = makeFixture(t), named = f.task("MONO-1"), other = f.task("MONO-2");
   const run = (...args) => spawnSync(process.execPath, [SWEEP, "--root", f.root, ...args], { encoding: "utf8" });

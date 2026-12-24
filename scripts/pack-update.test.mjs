@@ -1018,6 +1018,31 @@ test('MONO-1123: a failed Antigravity step is not a success, and the same comman
   assert.match(direct.reason, /Antigravity не обновлён, остаётся на 1\.2\.0/);
 });
 
+test('MONO-1195: a delivered update removes only its own copy and only after a confirmed install', async t => {
+  const f = makeWorkspace(t, 'mono-1195-copy-'), agy = addBusyAgy(f);
+  const copies = path.join(f.home, '.mono-agent-workflow/release-copies'), copy = path.join(copies, f.v12.sha), other = path.join(copies, f.v11.sha);
+  for (const dir of [other, path.join(f.home, '.gemini/config/plugins')]) fs.mkdirSync(dir, { recursive: true });
+  const deliver = (extra = {}) => {
+    fs.cpSync(f.repo, copy, { recursive: true, verbatimSymlinks: true });
+    return enqueueBackgroundUpdate({ root: f.root, repo: copy, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home,
+      env: { ...f.env, MONO_UPDATE_OWN_COPY: copy }, antigravity: true, ...extra }, { launchMode: 'none' });
+  };
+  const { requestId } = deliver(), running = agy.run(requestId);
+  await agy.held(requestId);
+  assert.ok(fs.existsSync(copy), 'a waiting update keeps its copy');
+  agy.breakInstall(true); agy.free();
+  assert.equal((await running).state, 'failed');
+  assert.ok(fs.existsSync(copy), 'a failed update keeps its copy for the retry');
+  agy.breakInstall(false);
+  assert.equal((await agy.run(requestId)).state, 'active');
+  assert.deepEqual(fs.readdirSync(copies), [f.v11.sha]);
+  assert.equal(deliver().alreadyActive, true);
+  assert.deepEqual(fs.readdirSync(copies), [f.v11.sha], 'a repeated delivery leaves nothing behind');
+  deliver({ breaking: true });
+  await agy.run(requestId);
+  assert.ok(fs.existsSync(copy), 'a newer request still needs it');
+});
+
 test('MONO-1123: a background job that cannot start is reported instead of waiting forever', async t => {
   const f = makeWorkspace(t, 'mono-1123-launch-');
   const agy = addBusyAgy(f);

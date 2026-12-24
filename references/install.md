@@ -314,13 +314,13 @@ to `PATH` there when a login shell does not find `node`, `git` or `gh`.
 listed machines at once: it clones the tag from GitHub into
 `~/.mono-agent-workflow/release-copies/<commit>`, checks the commit, copies the
 release verification record of this machine and starts the same background update
-there. With a list, `enqueue` returns after every machine has answered (up to 15
+there. That update removes its own copy once the version is installed; after a
+failure or while it waits the copy stays for the retry. With a list, `enqueue` returns after every machine has answered (up to 15
 minutes). An unreachable machine does not affect the others: `enqueue` exits with 1
 and names it in `machines`; repeat the same `enqueue` to send again. `status`
 asks every machine and sets `installedEverywhere: true` only when the version
 selected now on every machine, this one included, is the new one; until then the
-release is not finished. The regular Mono cleanup on that machine removes copies
-older than its current and previous versions once no update needs them.
+release is not finished.
 
 ### Mono in Linear Workbench
 

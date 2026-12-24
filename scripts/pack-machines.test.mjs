@@ -26,7 +26,7 @@ function fixture(t) {
   const calls = path.join(tmp, 'calls.jsonl'), answer = path.join(tmp, 'status.json');
   fs.writeFileSync(path.join(repo, 'scripts/pack-update.mjs'), `import fs from 'node:fs';
 const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, localOnly: process.env.MONO_UPDATE_THIS_MACHINE_ONLY }) + '\\n');
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, localOnly: process.env.MONO_UPDATE_THIS_MACHINE_ONLY, ownCopy: process.env.MONO_UPDATE_OWN_COPY }) + '\\n');
 console.log(args[0] === 'enqueue' ? JSON.stringify({ code: 0, requestId: 'upd-7-remote' }) : fs.readFileSync(${JSON.stringify(answer)}, 'utf8'));
 `);
   const verification = { command: 'node', args: ['check.mjs'] };
@@ -88,7 +88,7 @@ test('MONO-1123: a release reaches every listed machine with its verification re
   assert.deepEqual(f.calls(), [{
     args: ['enqueue', '--repo', copy, '--tag', TAG, '--commit', f.commit, '--issue', 'MONO-1', '--antigravity',
       '--root', remoteState, '--config', "/srv/it's/config.json"],
-    localOnly: '1',
+    localOnly: '1', ownCopy: copy,
   }]);
   assert.ok(fs.existsSync(other), 'other copies are left alone');
 
@@ -102,6 +102,14 @@ test('MONO-1123: a release reaches every listed machine with its verification re
   const done = { code: 0, state: 'active', summary: 'Mono обновлён до 1.2.0' };
   f.answer({ ...done, selected: f.selected });
   assert.equal((await f.status(queued.requestId)).installedEverywhere, true);
+
+  // MONO-1195: the finished update removed its copy, so the installed version answers; the same release can be sent again.
+  const installed = path.join(f.remoteHome, '.mono-agent-workflow/releases', f.commit);
+  atomicJson(path.join(path.dirname(installed), 'current.json'), { packRoot: installed });
+  fs.renameSync(copy, installed);
+  assert.equal((await f.status(queued.requestId)).installedEverywhere, true);
+  assert.equal((await f.enqueue()).code, 0);
+  assert.ok(fs.existsSync(path.join(copy, 'scripts/pack-update.mjs')));
 
   // An old "active" request proves nothing once another version is selected on any machine.
   const another = { tag: 'v1.1.0', commit: 'a'.repeat(40) };

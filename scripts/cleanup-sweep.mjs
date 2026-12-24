@@ -105,39 +105,21 @@ function cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun }) {
   return done.length ? out(action, reason, { files: done.reduce((sum, res) => sum + res.files, 0), bytes: done.reduce((sum, res) => sum + res.bytes, 0) }) : out("keep", "nothing trimmed");
 }
 
-// Copies of releases that another machine sent here for a background update. A folder Mono did not name after its commit is not one of them.
-const listReleaseCopies = dir => namesOf(dir).filter(name => HEX40_RE.test(name)).map(name => path.join(dir, name))
-  .filter(copy => isOwnedCanonicalDir(copy) && exists(path.join(copy, "VERSION")) && headOf(copy) === path.basename(copy))
-  .map(copy => ({ commit: path.basename(copy), version: fs.readFileSync(path.join(copy, "VERSION"), "utf8").trim(), packRoot: copy, isCopy: true }));
-
-// An update that has not finished, or failed with a host left to retry, still runs from its copy.
-const isUpdateOpen = status => ["queued", "preparing", "waiting"].includes(status?.state) || Boolean(status?.deferredHost);
-const awaitedCommits = root => {
-  const requests = path.join(root, "workbench/updates/requests");
-  return namesOf(requests).map(id => readPlainJson(path.join(requests, id, "status.json")).data).filter(isUpdateOpen).map(status => status.commit);
-};
-
 // The current and the previous version stay, and so does a newer one that is staged but not active yet, the one this
-// process runs from, and any version a registered worker, a bound session, an open update or a live process still uses.
+// process runs from, and any version a registered worker, a bound session or a live process still uses.
 function sweepReleases(root, { snapshot, dryRun, record }) {
   const stateRoot = findMonoStateRoot(root), releasesRoot = stateRoot && path.join(stateRoot, "releases");
   if (!releasesRoot || !exists(releasesRoot)) return;
   const older = (a, b) => a.localeCompare(b, "en", { numeric: true }) < 0;
-  const products = namesOf(path.join(stateRoot, "orchestrator")).map(name => path.join(stateRoot, "orchestrator", name));
-  for (const release of [...listStagedReleases(releasesRoot), ...listReleaseCopies(path.join(stateRoot, "release-copies"))]) {
+  for (const release of listStagedReleases(releasesRoot)) {
     const current = readCurrentRelease(releasesRoot, { verify: false });
     if (!current?.previous || !older(release.version, current.version) || !older(release.version, current.previous.version)) continue;
-    const registries = products.map(workersOf);
+    const registries = namesOf(path.join(stateRoot, "orchestrator")).map(name => workersOf(path.join(stateRoot, "orchestrator", name)));
     if (registries.includes(null)) return;
     const bindings = bindingsDirPath(releasesRoot), bound = namesOf(bindings).map(name => readPlainJson(path.join(bindings, name)).data);
     const used = new Set([fs.realpathSync(runtimePackRoot()), ...[...registries.flatMap(Object.values), ...bound].map(user => user?.packRoot)]);
-    if (used.has(release.packRoot) || products.flatMap(awaitedCommits).includes(release.commit)) continue;
+    if (used.has(release.packRoot)) continue;
     const row = { path: release.packRoot, action: "remove", reason: `Mono ${release.version}`, files: 0, bytes: 0 };
-    if (release.isCopy) {
-      const clean = checkTreeClean(release.packRoot, release.commit), ignored = clean.ok ? classifyIgnored(release.packRoot) : clean;
-      const reason = !ignored.ok ? ignored.reason : ignored.unknown.length ? `unknown ignored: ${ignored.unknown.slice(0, 4).join(", ")}` : null;
-      if (reason) { record({ ...row, action: "keep", reason }); continue; }
-    }
     const busy = checkBusy(release.packRoot, dryRun ? snapshot : readBusySnapshot(), "Mono version");
     if (!busy.ok) { record({ ...row, action: "keep", reason: busy.reason }); continue; }
     if (!dryRun) {
