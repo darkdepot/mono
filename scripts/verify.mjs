@@ -261,7 +261,6 @@ const steps = [
   { id: "check-verify-pack-state", weight: 1, label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
   { id: "check-watch-workers", weight: 1, label: "node --check scripts/watch-workers.mjs", cmd: "node", cmdArgs: ["--check", "scripts/watch-workers.mjs"] },
   { id: "check-late-pr-remarks", weight: 1, label: "node --check scripts/late-pr-remarks.mjs", cmd: "node", cmdArgs: ["--check", "scripts/late-pr-remarks.mjs"] },
-  { id: "check-housekeep", weight: 1, label: "node --check scripts/housekeep.mjs", cmd: "node", cmdArgs: ["--check", "scripts/housekeep.mjs"] },
   { id: "check-cleanup", weight: 1, label: "node --check scripts/cleanup.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup.mjs"] },
   { id: "check-cleanup-sweep", weight: 1, label: "node --check scripts/cleanup-sweep.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup-sweep.mjs"] },
   { id: "check-linear-sync", weight: 1, label: "node --check scripts/linear-sync.mjs", cmd: "node", cmdArgs: ["--check", "scripts/linear-sync.mjs"] },
@@ -293,7 +292,6 @@ const steps = [
   { id: "orchestrator-wait", weight: 13, label: "node --test orchestrator waits with deadline", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-wait.test.mjs"] },
   { id: "watcher-sleep", weight: 2, label: "node --test sleep and battery handling", cmd: "node", cmdArgs: ["--test", "scripts/watcher-sleep.test.mjs"] },
   { id: "watcher-late-remarks", weight: 9, label: "node --test watcher late merged-PR remarks", cmd: "node", cmdArgs: ["--test", "scripts/watcher-late-remarks.test.mjs"] },
-  { id: "housekeep", weight: 2, label: "node --test local state housekeeping", cmd: "node", cmdArgs: ["--test", "scripts/housekeep.test.mjs"] },
   { id: "cleanup", weight: 1, label: "node --test attempt cleanup", cmd: "node", cmdArgs: ["--test", "scripts/cleanup.test.mjs"] },
   { id: "cleanup-sweep", weight: 1, label: "node --test leftover sweep", cmd: "node", cmdArgs: ["--test", "scripts/cleanup-sweep.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
