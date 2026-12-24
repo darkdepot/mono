@@ -1,46 +1,18 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from './test-fixtures/shard.mjs';
-import { windowReply } from './test-fixtures/legacy-window-owner.mjs';
-import { correctedVersion } from './skills-owner.mjs';
-import { windowReply as currentWindowReply } from './skills-owner.mjs';
-import { nativeProof as textProof } from './skills-proof.mjs';
-import { nativeProof as windowProof } from './test-fixtures/legacy-window-proof.mjs';
-const nativeProof=request=>['window','answer'].includes(request.kind)?windowProof(request):textProof(request);
-function claudeReplyDelivered(block,reply){
- const callId='window',call={type:'assistant',message:{content:[{type:'tool_use',id:callId,name:'AskUserQuestion'}]}},result={type:'user',message:{content:[{...block,tool_use_id:callId}]}};
- return nativeProof({host:'claude',kind:'answer',call,result,callId,reply}).status==='confirmed';
-}
-const read = (host, name) => JSON.parse(fs.readFileSync(`evals/scenarios/probe/samples/${host}/${name}.json`));
-const policies = { recommended: {mode:'recommended'}, label:{mode:'label',label:'Зелёный'}, correction:{mode:'correction',text:'Синий, но светлее'}, empty:{mode:'empty'}, refuse:{mode:'refuse',text:'Не буду отвечать на этот вопрос.'}, discuss:{mode:'discuss'} };
+import { correctedVersion, windowReply } from './skills-owner.mjs';
+import { nativeProof } from './skills-proof.mjs';
 test('historical Codex refusal uses the native call and every question identity',()=>{
  const input={questions:[{title:'Первый вопрос?',options:['Да','Нет']},{title:'Второй вопрос?',options:['Да','Нет']}]},callId='refusal-window',policy={mode:'refuse',text:'Не утверждаю'};
- const prompt=currentWindowReply('codex',input,policy,callId),call={type:'response_item',payload:{type:'function_call',name:'request_user_input_async',call_id:callId,arguments:JSON.stringify(input)}},result={type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:prompt}]}};
- assert.equal(textProof({host:'codex',kind:'answer',call,result,callId,prompt}).status,'confirmed');
+ const prompt=windowReply('codex',input,policy,callId),call={type:'response_item',payload:{type:'function_call',name:'request_user_input_async',call_id:callId,arguments:JSON.stringify(input)}},result={type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:prompt}]}};
+ assert.equal(nativeProof({host:'codex',kind:'answer',call,result,callId,prompt}).status,'confirmed');
  const replies=JSON.parse(prompt.replace(/^<send_user_message_question_reply>\n/,'').replace(/\n<\/send_user_message_question_reply>\n$/,''));
  assert.deepEqual(replies,input.questions.map((q,i)=>({questionItemId:JSON.stringify(['request_user_input_async',callId,i]),question:q.title,answer:policy.text})));
- assert.equal(textProof({host:'codex',kind:'answer',call,result,callId:'different-window',prompt}).status,'unverified');
+ assert.equal(nativeProof({host:'codex',kind:'answer',call,result,callId:'different-window',prompt}).status,'unverified');
 });
 for(const after of ['$&','$$','$`',"$'"])test(`named correction preserves literal replacement token ${after}`,()=>{
  assert.equal(correctedVersion('left old right',{correction:{before:'old',after}}),'left '+after+' right');
-});
-for (const host of ['claude','codex']) for (const [name, policy] of Object.entries(policies)) test(`${host} ${name} reply matches captured transport`, () => {
-  const sample=read(host,name);
-  const input=host==='claude'?sample.request.request.input:sample.call.arguments;
-  const result=windowReply(host,input,name==='refuse'&&host==='claude'?{mode:'refuse',text:'The user declined to answer.'}:policy,host==='claude'?'<uuid>':'<call-id>');
-  const expected=host==='claude'?sample.response:sample.answerAsUserMessage[0].text;
-  assert.deepEqual(result,expected);
-});
-test('unknown label and missing deterministic answer are refused instead of guessed',()=>{
-  const input=read('codex','label').call.arguments;
-  for(const policy of [{mode:'label',label:'absent'},{mode:'correction'},{mode:'other'}]) assert.throws(()=>windowReply('codex',input,policy,'call'));
-});
-
-for(const name of Object.keys(policies))test(`Claude ${name} delivery requires its exact captured receipt`,()=>{
- const sample=read('claude',name);
- assert.equal(claudeReplyDelivered(sample.toolResult,sample.response),true);
- assert.equal(claudeReplyDelivered({...sample.toolResult,content:'unrelated answer'},sample.response),false);
- assert.equal(claudeReplyDelivered({...sample.toolResult,is_error:name==='refuse'?false:true},sample.response),false);
 });
 
 test('text owner sends the scenario reply verbatim and never infers its outcome',async()=>{

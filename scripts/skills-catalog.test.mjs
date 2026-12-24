@@ -9,11 +9,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadCatalog } from './skills-catalog.mjs';
 import { selectScenarios, saveSelection } from './skills-select.mjs';
 import { runSuite as actualSuite, scenarioPrompt } from './skills-suite.mjs';
-import { checkTrace as textTrace } from './skills-trace.mjs';
-import { checkTrace as windowTrace } from './test-fixtures/legacy-window-trace.mjs';
+import { checkTrace } from './skills-trace.mjs';
 import { runCodex } from './skills-run.mjs';
 import { runRecordGate } from './skills-records.mjs';
-const checkTrace=request=>request.expectedReplies?textTrace(request):windowTrace(request);
 
 // These fixtures isolate suite orchestration. Native response/record verification
 // has separate real-consumer fixtures. Only mocked hosts get constructed exchanges.
@@ -721,9 +719,9 @@ test('another product config flows from selected scenarios through suite and unc
  write(path.join(qaRoot,'qa/state.json'),JSON.stringify({tasks:{[issue]:{head,project:null}},projects:{}}));flush();
  const input={root:qaRoot,config,issue,head,shipCertificate};assert.equal(qaDeliveryState(input).state,'passed');
  // Real trace checker: no native response and no live fallback keeps the scenario unverified.
- const native=path.join(f.dir,'incomplete.jsonl');write(native,JSON.stringify({type:'response_item',payload:{type:'function_call',name:'request_user_input_async',call_id:'w',arguments:JSON.stringify({questions:[{title:'Совет',options:['Утвердить (Recommended)','Ещё обсудить']}]})}})+'\n');
+ const native=path.join(f.dir,'incomplete.jsonl');write(native,JSON.stringify({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Что: колонка.\nПринимаем эту идею?'}]}})+'\n');
  const scenario=loadCatalog(indexFile).scenarios.get('idea/approve');
- const check=checkTrace({host:'codex',trace:native,expectedWindows:scenario.hosts.codex.expectedWindows});assert.equal(check.status,'unverified');
+ const check=checkTrace({host:'codex',trace:native,expectedReplies:scenario.hosts.codex.expectedReplies});assert.equal(check.status,'unverified');
  cert.items[0].outcome=check.status;cert.items[0].reason='No background answer or live screenshot';cert.verdict=check.status;flush();
  assert.equal(qaDeliveryState(input).state,'failed');
  cert.kind=expected.kind='no-behavior';delete cert.items;cert.reason='Skill prose';flush();assert.match(qaDeliveryState(input).reason,/scenario.*no-behavior/);

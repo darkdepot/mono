@@ -3097,7 +3097,7 @@ The stage driver takes each run's permitted stages only from its launch argument
 that run's MCP config (a resumed host restarts it), never from a file the stage can
 write; its schema lists only the fixed stage vocabulary, so a continued stage starts
 what its own run permits rather than what an earlier stage's schema listed.
-Focused checks: `node --test scripts/skills-catalog.test.mjs scripts/skills-window-roles.test.mjs scripts/skills-continuation.test.mjs`.
+Focused checks: `node --test scripts/skills-catalog.test.mjs scripts/skills-continuation.test.mjs`.
 The shared audit bounds real MCP actions to monotest/Paper and a local stage-driver
 control tool, and requires a workspace read before writes. Every main/child rollout
 shares that boundary; replies and completion stay tied to the main thread.
