@@ -1256,6 +1256,8 @@ refuses.
   `retire.mjs` removes the attempt's `evidenceRoot/review-sessions/*` folders matched by `pinsFile` (`scripts/cleanup.mjs`)
   and appends the removed count or any cleanup failure to that summary line without changing the exit code.
 
+On a completed `closeout`, `retire.mjs` also spawns `scripts/cleanup.mjs` detached at low priority (logging to `<root>/cleanup.log` and `<root>/cleanup.jsonl`) without waiting or affecting the exit code (`retry` and `cancel` never remove worktrees). `cleanup.mjs` removes `<main>/.worktrees/<ISSUE>` only when the archived receipt confirms a merged `closeout`, the issue is absent from `workers.json`, the attempt lock is free, HEAD equals `deployRun.head`, the tree has no uncommitted, untracked, skip-worktree or assume-unchanged edits, no other registered worktree sits inside it, no process works in, holds an open file in, or names the path, and all ignored entries are known build/dependency caches (`.build/checkouts/*` clean; `dist` is unknown) or ignored symlinks; unknown ignored regular files or directories (such as a regular `.env` file or `dist`) keep the worktree and trim only known cache directories (renamed out under a short lock via `.mono-trim.noindex` before deletion), and branches, refs and stash are never touched. Any worktree accepted by dispatch into the task registry (including a pre-existing or reused worktree) counts as owned by Mono for closeout cleanup.
+
 Deploy merges a managed Issue (its key in `attempts.json`) only when the request carries `workerAttempt` equal to
 the registered attempt, the attempt is neither retired nor in an unfinished plan, and its confirmed green Ship
 (`confirmedShip`) is on this head with the matching PR/certificate, rechecked right before
