@@ -49,7 +49,9 @@ function taskTesterMode(root, issue) {
 }
 function lastPinsFile(root, issue) {
   const attempts = fs.readdirSync(path.join(root, 'dispatch')).filter(name => name.startsWith(`${issue}-a`))
-    .map(name => Number(name.slice(issue.length + 2))).filter(Number.isInteger);
+    .map(name => Number(name.slice(issue.length + 2)))
+    // A dispatch that failed while being prepared leaves a folder without pins.
+    .filter(attempt => fs.existsSync(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json')));
   return path.join(root, 'dispatch', `${issue}-a${Math.max(...attempts)}`, 'pins.json');
 }
 const listed = (rows, issue, head) => Array.isArray(rows) && sha(head) && rows.some(row => row?.issue === issue && row.head === head);

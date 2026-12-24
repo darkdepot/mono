@@ -2458,6 +2458,9 @@ test('MONO-1135 verifyQaForAutoMerge waits only for risky non-release tasks and 
   atomicJson(workersFile, { [issue]: { issue, risk: 'risky', pins: { file: pinsFile } } });
   assert.equal(check().waiting, true);
   assert.equal(check({ ...qaConfig, qa: { ...qaConfig.qa, beforeMerge: false } }).ok, true);
+  // Without the task key the risk is unknown: refuse, never guess.
+  const keyless = verifyQaForAutoMerge({ config: qaConfig, root: env.root, head });
+  assert.deepEqual([keyless.ok, keyless.blocked, keyless.state], [false, true, 'missing']);
   // Explicit failed gate.json on the same head still blocks even for an ordinary task.
   atomicJson(workersFile, { [issue]: { issue, risk: 'standard' } });
   atomicJson(path.join(env.root, 'qa', issue, head, 'gate.json'), { issue, head, state: 'failed', reason: 'QA: crash on head' });
