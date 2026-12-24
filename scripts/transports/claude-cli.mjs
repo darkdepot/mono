@@ -38,6 +38,8 @@ function invocation(entry, { reportsDir, prompt, resume } = {}) {
     // unless full host permissions are granted at launch, without per-machine settings edits.
     "--dangerously-skip-permissions",
   ];
+  // MONO-1212: a session plugin replaces the installed one of the same name, so mono:* skills come from the attempt's pinned pack.
+  if (entry.packRoot) args.push("--plugin-dir", entry.packRoot);
   if (reportsDir && reportsDir !== entry.worktree) args.push("--add-dir", reportsDir);
   return { command: "claude", args, stdin: prompt };
 }
