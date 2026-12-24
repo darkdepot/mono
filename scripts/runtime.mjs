@@ -1175,52 +1175,6 @@ export function reclaimLock(file, options = {}) {
   }
 }
 
-// Gapless atomic lock transfer (T5 «Передача замка»): verifies expectedLockId on disk
-// and atomically replaces the lock record via temp + rename with zero lockless gap.
-export function transferLock(file, { expectedLockId, targetHolder } = {}) {
-  if (!expectedLockId || !targetHolder || !Number.isInteger(targetHolder.pid) || targetHolder.pid <= 0) {
-    throw new Error("transferLock requires expectedLockId and valid targetHolder");
-  }
-  const current = readJson(file);
-  if (current?.lockId !== expectedLockId) {
-    throw new Error(`lock transfer refused for ${file}: lockId mismatch`);
-  }
-  const nextHolder = {
-    pid: targetHolder.pid,
-    procStart: targetHolder.procStart ?? processStart(targetHolder.pid),
-    procStartEpoch: targetHolder.procStartEpoch ?? processStartEpoch(targetHolder.pid),
-    processGroup: targetHolder.processGroup ?? processGroupOf(targetHolder.pid),
-    lockId: targetHolder.lockId ?? crypto.randomUUID(),
-    operationId: targetHolder.operationId ?? current.operationId ?? null,
-    bootUuid: targetHolder.bootUuid ?? current.bootUuid ?? currentBootUuid(),
-    transferredFrom: expectedLockId,
-    createdAt: new Date().toISOString(),
-  };
-  const temp = `${file}.xfer.${process.pid}.${crypto.randomUUID()}.tmp`;
-  const fd = fs.openSync(temp, "wx", 0o600);
-  try {
-    fs.writeFileSync(fd, JSON.stringify(nextHolder));
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(temp, file);
-  syncDir(path.dirname(file));
-  const readBack = readJson(file);
-  if (readBack?.lockId !== nextHolder.lockId || readBack?.pid !== nextHolder.pid) {
-    throw new Error(`lock transfer read-back mismatch for ${file}`);
-  }
-  return readBack;
-}
-
-export function verifyOwnedLock(file, { expectedLockId, operationId = null, pid = process.pid } = {}) {
-  const current = readJson(file);
-  if (!current || current.lockId !== expectedLockId) return { ok: false, holder: current, reason: "lockId mismatch" };
-  if (pid !== null && current.pid !== pid) return { ok: false, holder: current, reason: "pid mismatch" };
-  if (operationId !== null && current.operationId !== operationId) return { ok: false, holder: current, reason: "operationId mismatch" };
-  return { ok: true, holder: current };
-}
-
 function processState(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
@@ -1412,48 +1366,8 @@ export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" }
   return true;
 }
 
-export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined, adoptedLock = null, keepOnExit = null } = {}) {
+export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined } = {}) {
   durableDirectory(path.dirname(file));
-  // Gapless adopted lock path (T5 «Передача замка»): child installer verifies transfer
-  // instead of creating a new lock, and atomically returns it to live agent on exit.
-  if (adoptedLock) {
-    const check = verifyOwnedLock(file, {
-      expectedLockId: adoptedLock.lockId,
-      operationId: adoptedLock.operationId ?? operationId ?? null,
-      pid: process.pid,
-    });
-    if (!check.ok) {
-      const err = new Error(`operation locked: ${file}; adopted lock verification failed (${check.reason})`);
-      err.code = "ELOCKED";
-      throw err;
-    }
-    try {
-      return await action(check.holder);
-    } finally {
-      let cur = null;
-      try { cur = readJson(file); } catch {}
-      if (cur?.lockId === adoptedLock.lockId) {
-        const ret = adoptedLock.returnTo ?? null;
-        let retAlive = false;
-        if (ret && Number.isInteger(ret.pid) && ret.pid > 0 && ret.procStart) {
-          retAlive = typeof adoptedLock.isTargetAlive === "function"
-            ? Boolean(adoptedLock.isTargetAlive(ret))
-            : processStart(ret.pid) === ret.procStart;
-        }
-        if (retAlive) {
-          try {
-            transferLock(file, { expectedLockId: adoptedLock.lockId, targetHolder: ret });
-          } catch {
-            // Re-check ownership before any fallback removal; never delete a foreign lock.
-            try { if (readJson(file)?.lockId === adoptedLock.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
-          }
-        } else {
-          try { fs.unlinkSync(file); syncDir(path.dirname(file)); } catch {}
-        }
-      }
-    }
-  }
-
   const processGroup = processGroupOf(process.pid);
   const holder = {
     pid: process.pid,
@@ -1502,9 +1416,7 @@ export async function withLock(file, action, { reclaim = false, reclaimOptions =
     return await action(holder);
   } finally {
     try { fs.closeSync(fd); } catch {}
-    if (!(typeof keepOnExit === "function" && keepOnExit(file, holder))) {
-      try { if (fs.existsSync(file) && readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
-    }
+    try { if (fs.existsSync(file) && readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
   }
 }
 export function flags(args) {

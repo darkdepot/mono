@@ -1021,41 +1021,6 @@ async function restartWatcher(folder, options, expected) {
   if (child.pid && processStart(child.pid)) process.kill(child.pid, 'SIGTERM');
   throw new Error('fresh new-version watcher pulse unavailable');
 }
-async function locks(files, action, lockOpts = {}, index = 0) {
-  if (index === files.length) return action();
-  const file = files[index];
-  if (lockOpts.adoptOperationLocks && lockOpts.operationId && fs.existsSync(file)) {
-    let held = null;
-    try { held = readJson(file); } catch { held = null; }
-    const selfStart = processStart(process.pid);
-    // Only adopt directly if THIS exact live process already owns the lock (e.g. in-process rollback resume);
-    // dead previous-process locks of this op are atomically replaced IN PLACE by withLock below.
-    if (held?.operationId === lockOpts.operationId && held?.pid === process.pid &&
-        (!selfStart || !held.procStart || held.procStart === selfStart) && held?.lockId) {
-      lockOpts.onAcquired?.(file, held);
-      try {
-        return await locks(files, action, lockOpts, index + 1);
-      } finally {
-        if (!(typeof lockOpts.keepOnExit === 'function' && lockOpts.keepOnExit())) {
-          try {
-            const cur = fs.existsSync(file) ? readJson(file) : null;
-            if (cur?.lockId === held.lockId) fs.unlinkSync(file);
-          } catch { /* ignore */ }
-        }
-      }
-    }
-  }
-  return withLock(file, holder => {
-    lockOpts.onAcquired?.(file, holder);
-    return locks(files, action, lockOpts, index + 1);
-  }, {
-    reclaim: true,
-    operationId: lockOpts.operationId ?? null,
-    bootUuid: lockOpts.bootUuid,
-    reclaimOptions: lockOpts.reclaimOptions ?? (lockOpts.operationId ? { callerOperationId: lockOpts.operationId } : null),
-    keepOnExit: lockOpts.keepOnExit ?? null,
-  });
-}
 
 // MONO-532 (U7, R9): the release that turns the tester on before merge by default (its tree carries qa-setup.mjs)
 // records, once per product state root, when it was installed (qa-setup.mjs recordTesterDefault).
@@ -1307,7 +1272,6 @@ async function installMultiPlace(input, overrides = {}) {
     let resumedPostDecision = false;
     let resumedPostReadyAt = false;
     let switchedToPriorOp = false;
-    let u5Selection = null;
     // Persist ONLY the actually used source (never MONO_PACK_SOURCE or unused --source when `--repo` was used)
     // and always strip embedded URL credentials (userinfo and secret query params) before writing to disk.
     const actualPackSource = releaseRepo.temporary
@@ -2564,11 +2528,11 @@ async function installMultiPlace(input, overrides = {}) {
         }
         let wbHasFileRoles = false;
         if (progress.phase !== 'rollback') {
-          let admitted = false, admittedState, verifyWorkbench;
+          let admitted = false, verifyWorkbench;
           try {
             const current = places.map(place => ({ ...place, entries: readPlaceEntries(place) }));
             const inspections = places.map(place => inspectPlace(place, expected));
-            admit(state => {
+            admit(() => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
               if (wb) checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
@@ -2576,7 +2540,6 @@ async function installMultiPlace(input, overrides = {}) {
               // proves the copies that we are about to replace.
               for (const place of current) if (place.kind === 'codex') previousState(place);
               admitted = true;
-              admittedState = state;
               if (wb && progress.workbench.repairReset) {
                 for (const row of progress.workbench.places) {
                   if (row.kind === 'claude') row.profileRecords = profilePins(row);
