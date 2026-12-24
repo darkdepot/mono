@@ -53,3 +53,5 @@ export function startOrphanGuard() {
 }
 
 startOrphanGuard();
+// Tests never read the owner's personal model profiles (MONO-819).
+process.env.MONO_MODEL_PROFILES_FILE ??= '/nonexistent/mono-model-profiles.json';

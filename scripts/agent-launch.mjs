@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { launchConfig } from './model-profiles.mjs';
+import { checkSettingsModels, isNativeRoute } from './login-preflight.mjs';
 import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
@@ -183,7 +185,7 @@ export function agentRoute({ role, host, file }, settings) {
   }
   let config, route;
   try {
-    config = settings ?? (file ? readSettings({ file }).merged : {});
+    config = settings ?? launchConfig(file ? readSettings({ file }).merged : {}, role, { host, packRoot });
     route = roleRoute(role, config, { host, packRoot });
   } catch (error) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
@@ -245,6 +247,21 @@ function pluginRoleOverrides(pluginRole, route) {
   return params;
 }
 
+// Why the chosen model cannot run this role here, for the personal profile's answer; null when it can.
+export async function launchProblem({ role, host, file, workbench }) {
+  try {
+    const route = agentRoute({ role, host, file });
+    const { errors } = await checkSettingsModels([[role, route]]);
+    if (errors.length) return errors[0];
+    if (role === 'second-voice') return null;
+    if (workbench && (route.engine !== 'claude' || !isNativeRoute(route))) return `${route.model}: Workbench запускает эту роль только на Claude по подписке`;
+    if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent') return null;
+    const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
+    return !model || /^(opus|sonnet|haiku|fable)$/u.test(model) ? null
+      : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
+  } catch (error) { return error.message; }
+}
+
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
   let workbench = wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
@@ -280,7 +297,7 @@ export function checkOwnerQaSession({ file, family, model, effort, launch }) {
   const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
   const stop = reason => {
     throw new Error(`qa (${route.model}, ${route.effort}): ${reason}. ` +
-      'Откройте сессию на выбранной модели и усилии или измените роль qa в настройках продукта');
+      'Откройте сессию на выбранной модели и усилии или измените роль qa в настройках продукта или личном профиле');
   };
   if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
   if (!model) stop('модель текущей сессии прочитать не удалось');

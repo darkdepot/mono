@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+// MONO-819: the owner's personal model profiles on this computer. The active profile is laid over the product's
+// settings last, one launched role at a time, so a role that cannot run here leaves the others alone.
+// Product settings checks and the Workbench build never read it.
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { CONFIG_FILE, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
+import { isMain, stateRoot, withLockSync } from './runtime.mjs';
+
+const FIRST_PROFILE = 'личный';
+const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// MONO_MODEL_PROFILES_FILE keeps the pack's tests away from the owner's file.
+export const profilesFile = () => process.env.MONO_MODEL_PROFILES_FILE || path.join(stateRoot(), 'model-profiles.json');
+// The launches that take the profile; workers and review follow in MONO-822.
+export const takesProfile = role => /^stage-/u.test(role) || ['scout', 'second-voice', 'qa'].includes(role);
+
+function readProfiles() {
+  let data;
+  try { data = JSON.parse(fs.readFileSync(profilesFile(), 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return { active: null, previous: null, profiles: {} };
+    throw new Error(error instanceof SyntaxError ? 'файл повреждён, это не JSON' : `файл не читается (${error.code})`);
+  }
+  if (!object(data) || !object(data.profiles)) throw new Error('незнакомый формат файла');
+  return data;
+}
+function rolesOf(data, name) {
+  const profile = Object.hasOwn(data.profiles, name) ? data.profiles[name] : null;
+  if (!object(profile) || !object(profile.roles)) throw new Error(`профиль «${name}» не найден или записан неверно`);
+  return profile.roles;
+}
+
+// The active profile's roles; `problem` is one line for the output, and the launch goes on with ordinary settings.
+export function activeProfile() {
+  let name = null, roles = {}, reason = null;
+  try {
+    const data = readProfiles();
+    if (data.active != null) {
+      const entries = Object.entries(rolesOf(data, data.active));
+      name = data.active;
+      roles = Object.fromEntries(entries.filter(([, entry]) => object(entry)));
+      const bad = entries.filter(([, entry]) => !object(entry)).map(([role]) => role);
+      if (bad.length) reason = `неверно записаны роли ${bad.join(', ')}`;
+    }
+  } catch (error) { reason = error.message; }
+  return { name, roles, problem: reason && `Личный профиль моделей: ${reason}. Здесь действуют обычные настройки (${profilesFile()})` };
+}
+
+// The engine an entry names: its own, or the one of an alias or a model name that belongs to one family only.
+function entryEngine({ engine, transport, model } = {}) {
+  if (transport !== undefined) return TRANSPORT_ENGINES[transport];
+  if (engine !== undefined) return engine;
+  const { aliases, families, claudeModels, antigravityModels } = packDefaults().models;
+  if (typeof model !== 'string') return undefined;
+  if (Object.hasOwn(aliases, model)) return families[aliases[model]];
+  if (/^gpt-/u.test(model)) return 'codex';
+  if (/^(claude-.+|opus|sonnet|haiku|fable)$/u.test(model) || Object.hasOwn(claudeModels, model)) return 'claude';
+  if (/^gemini-/u.test(model) || Object.hasOwn(antigravityModels, model)) return 'antigravity';
+  return undefined;
+}
+
+// Lays one role of the profile over the product's config. `sources` names only the fields the profile decided;
+// every other field keeps the product's own source. Nothing to lay returns the same config object.
+export function withProfile(config, role, { host, packRoot, active = activeProfile() }) {
+  if (!takesProfile(role) || !Object.hasOwn(active.roles, role)) return { config, sources: {} };
+  const { transport: _transport, ...entry } = active.roles[role];
+  const engine = entryEngine(active.roles[role]);
+  const product = config.models?.roles?.[role] ?? {};
+  let productEngine;
+  try { productEngine = roleRoute(role, config, { host, packRoot }).engine; } catch { /* the launch names the reason */ }
+  // Another family drops the product's engine, transport, model, provider and effort.
+  const switched = engine !== undefined && engine !== productEngine;
+  const next = switched ? { ...entry, engine } : { ...product, ...entry };
+  if (!switched && product.transport !== undefined) delete next.engine;
+  else if (engine !== undefined) next.engine = engine;
+  const source = named => named ? 'profile' : switched ? 'pack' : undefined;
+  const sources = { engine: source(engine !== undefined), model: source(entry.model !== undefined),
+    effort: source(entry.effort !== undefined), provider: source(entry.provider !== undefined) };
+  return { sources: Object.fromEntries(Object.entries(sources).filter(([, value]) => value)),
+    config: { ...config, models: { ...config.models, roles: { ...config.models?.roles, [role]: next } } } };
+}
+
+let warned = false;
+// The config a launch resolves its role from; a broken file is reported once per process on stderr.
+export function launchConfig(config, role, options) {
+  const active = activeProfile();
+  if (active.problem && !warned) { warned = true; console.error(active.problem); }
+  return withProfile(config, role, { ...options, active }).config;
+}
+
+function change(edit) {
+  const file = profilesFile();
+  return withLockSync(file + '.lock', () => {
+    let data;
+    try {
+      data = readProfiles();
+      for (const key of ['active', 'previous']) if (!Object.hasOwn(data.profiles, data[key])) data[key] = null;
+      edit(data);
+    } catch (error) { throw new Error(`${error.message}. Ничего не записано (${file})`); }
+    writeFileAtomic(file, data);
+  }, { reclaimDead: true });
+}
+function activate(data, name) {
+  if (data.active === name) return;
+  data.previous = data.active;
+  data.active = name;
+}
+
+function editRoles(data, command, options) {
+  const { roles: known } = packDefaults().models;
+  const names = options.role?.split(',') ?? [];
+  const allowed = Object.keys(known).filter(role => !known[role].legacyFor && !['orchestrator', 'autoreview'].includes(role));
+  const unknown = names.filter(role => !allowed.includes(role));
+  if (!names.length || unknown.length) throw new Error(`Укажите --role из списка: ${allowed.join(', ')}`);
+  const { model, effort } = options;
+  const engine = options.engine === undefined ? entryEngine({ model }) : ENGINE_WORDS[options.engine.toLowerCase()];
+  if ((model ?? options.engine) !== undefined && !engine)
+    throw new Error(`Непонятно, чья это модель: ${model ?? options.engine}. Добавьте --engine gpt, claude или antigravity`);
+  if (command === 'set' && !engine && effort === undefined) throw new Error('Укажите --model, --engine или --effort');
+  // A new «й» typed as two characters is the same name.
+  const name = (options.profile ?? data.active ?? FIRST_PROFILE).normalize('NFC');
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(name)) throw new Error('Имя профиля: буквы, цифры, пробел, точка, дефис');
+  if (command === 'set' && !Object.hasOwn(data.profiles, name)) data.profiles[name] = { roles: {} };
+  const roles = rolesOf(data, name);
+  for (const role of names) {
+    if (command === 'unset') { delete roles[role]; continue; }
+    const { transport: _transport, ...old } = object(roles[role]) ? roles[role] : {};
+    const kept = engine && engine !== entryEngine(roles[role] ?? {}) ? { effort: old.effort } : old;
+    roles[role] = { ...kept, ...(engine && { engine }), ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) };
+  }
+  if (command === 'set' && options.profile === undefined) activate(data, name);
+}
+
+async function report(roles, options, active) {
+  const { agentRoute, launchProblem } = await import('./agent-launch.mjs');
+  const { ROLE_LABELS } = await import('./settings-show.mjs');
+  const { hostKind, workbenchClient } = await import('./workbench-host.mjs');
+  const host = options.host ?? (process.env.CLAUDECODE || workbenchClient() === 'claude' ? 'claude-code' : 'codex');
+  const workbench = host === 'claude-code' && hostKind() === 'workbench';
+  const local = path.resolve(options.config ?? CONFIG_FILE), file = options.config || fs.existsSync(local) ? local : undefined;
+  const label = role => ROLE_LABELS[role] ?? role;
+  const lines = [], blocked = [];
+  for (const role of roles.filter(takesProfile)) {
+    const problem = await launchProblem({ role, host, file, workbench });
+    if (problem) blocked.push(`- ${label(role)}: ${problem}`);
+    else { const route = agentRoute({ role, host, file }); lines.push(`- ${label(role)}: ${route.model}, глубина ${route.effort}`); }
+  }
+  if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
+  if (blocked.length) console.log([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n'));
+  const saved = roles.filter(role => !takesProfile(role) && Object.hasOwn(active.roles, role)).map(label);
+  if (saved.length) console.log(`Сохранено, но пока не действует: ${saved.join(', ')}`);
+}
+
+async function main([command, ...args]) {
+  const { values: options } = parseArgs({ args, options: Object.fromEntries(
+    ['profile', 'role', 'model', 'engine', 'effort', 'host', 'config'].map(name => [name, { type: 'string' }])) });
+  const before = activeProfile();
+  if (command === 'set' || command === 'unset') change(data => editRoles(data, command, options));
+  else if (command === 'on') change(data => {
+    const name = options.profile?.normalize('NFC');
+    if (!name) throw new Error('Укажите --profile');
+    rolesOf(data, name);
+    activate(data, name);
+  });
+  else if (command === 'off') change(data => activate(data, null));
+  else if (command === 'back') change(data => {
+    if (data.active === null && data.previous === null) throw new Error('Возвращать нечего: профиль ещё не включали');
+    activate(data, data.previous);
+  });
+  else if (command !== 'show') throw new Error('Usage: model-profiles.mjs show | set --role ROLE[,ROLE] [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile NAME]\n' +
+    '  | unset --role ROLE[,ROLE] [--profile NAME] | on --profile NAME | off | back   [--host claude-code|codex] [--config FILE]');
+  const active = activeProfile();
+  if (active.problem) console.log(active.problem);
+  console.log(active.name ? `Включён профиль «${active.name}»` : 'Личный профиль не включён, действуют обычные настройки');
+  if (command === 'show') try { console.log('Профили: ' + (Object.keys(readProfiles().profiles).join(', ') || 'нет')); } catch { /* named above */ }
+  const roles = [...new Set([...Object.keys(before.roles), ...Object.keys(active.roles)])]
+    .filter(role => command === 'show' || JSON.stringify(before.roles[role]) !== JSON.stringify(active.roles[role]));
+  if (options.profile && options.profile.normalize('NFC') !== active.name) console.log(`Профиль «${options.profile}» сохранён, но не включён`);
+  await report(roles, options, active);
+  if (active.name) console.log('Исполнители и ревью личный профиль пока не берут');
+}
+
+// Not awaited: the report imports modules that import this one.
+if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });

@@ -35,6 +35,17 @@
 
 `models.roles` принимает имена моделей, `gpt-latest`, `claude-latest`, `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; у ролей ревью движок без `engine` следует за моделью), а для исполнителей и `antigravity`/`agy-cli` (`<id>-<effort>`). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. Подробнее: [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
 
+## Личный профиль
+
+`~/.mono-agent-workflow/model-profiles.json` хранит профили моделей владельца на этом компьютере: `active`, `previous`, `profiles.<имя>.roles` (роли как в `models.roles`). Активный профиль ложится последним, поверх продукта и его выборов, на новые запуски этапов, разведчиков, второго голоса и QA; запуск берёт из него только свою роль. Исполнители и ревью его пока не берут.
+
+`node <pack-root>/scripts/model-profiles.mjs show | set --role ROLE,... [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile ИМЯ] | unset --role ROLE,... | on --profile ИМЯ | off | back`
+
+- Только `effort`: модель продукта. Та же семья: усилие продукта остаётся. Другая семья: движок, транспорт, модель и провайдер продукта отбрасываются, усилие из профиля или стандарта.
+- Без `--profile` правка идёт в активный профиль, без него в «личный» (создаётся и включается). `back` возвращает прежний профиль или его отсутствие.
+- Файл не читается: одна строка в stderr, действуют обычные настройки; команда такой файл не меняет.
+- `settings-show.mjs` помечает значения «из личного профиля»; `settings-check.mjs` и сборка ролей Workbench профиль не видят.
+
 ## Граница применения
 
 `resolveRole(role, config)` накладывает переопределения поверх базы. Диспатч закрепляет `modelRoutes{base,configDigest,roles}` на `base`; возобновление и ревью держат пины и `packRoot` попытки ([совместимость](install.md#compatibility)).
