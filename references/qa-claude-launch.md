@@ -82,7 +82,19 @@
 
 Открывает оркестратор из главной сессии:
 
-1. **Модель**: возьми `engine`, `model` и `effort` роли из `agent-launch.mjs check --host claude-code --role qa --config <config> --name mono:qa --session <session> --target <target>` (`target` с `issue` и `issueId`) и найди модель в `list_agent_models`.
+1. **Модель**. Получи роль `qa` так же, как `qa.mjs open`, и найди модель в `list_agent_models`. Для `task` функция `qaProfile` берёт `modelRoutes.personalRoles` из записи попытки или её пинов, даже если профиль пуст. Для `project` или задачи без `modelRoutes` действует текущий профиль.
+
+   ```bash
+   node --input-type=module <<'JS'
+   const pack = '<корень>', root = '<root>', issue = '<КЛЮЧ>', scope = '<scope>', file = '<config>'
+   const { qaProfile } = await import(`${pack}/scripts/orchestrator/qa.mjs`)
+   const { agentRoute } = await import(`${pack}/scripts/agent-launch.mjs`)
+   const profile = qaProfile({ root, issue, scope })
+   const { engine, model, effort } = agentRoute({ role: 'qa', host: 'claude-code', file, profile })
+   console.log({ engine, model, effort })
+   JS
+   ```
+
 2. **Запасной путь**: модели нет в списке, роль не на Claude или `spawn_agent` отказал. Запусти QA прежним способом (для Claude помощник `mono:qa` выше) и скажи владельцу причину и что отдельной сессии не будет.
 3. **Запуск**: `spawn_agent` с `relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target` (программа) и `model` (`id`) из списка, `effort` роли. Свою копию продукта QA создаст сама через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
