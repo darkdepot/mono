@@ -653,7 +653,7 @@ export function runInvocation(
           if (code !== 0 || exceeded) throw Object.assign(new Error(`role failed (${outputLimit ? 'output limit' : code}); no response admitted`),
             { rawAnswer: result.stdout, stderrText: result.stderr, exceeded, timedOut: false, outputLimit, processFailure: true, infra: exceeded ? null : streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr) });
           resolve(result);
-        } catch (error) { error.interrupted = interrupted; reject(error); }
+        } catch (error) { error.interrupted = interrupted; error.outputHead = Buffer.concat(stdout).subarray(0, 4096).toString('latin1'); reject(error); }
       });
       // A collector's check records each reviewer group in its started file before releasing it, so retire can stop it
       // even after the gate died. An unrecorded leader never starts the role and exits on the closed input.
@@ -708,7 +708,7 @@ async function executeRole({ role, route, prompt, worktree, sourceRepo = null, h
     if (boundary) observeServedModels(boundary, error.rawAnswer);
     // A failed first turn is never resumed, so its saved conversation goes at once.
     if (route.engine === 'codex' && sessionPersistence && !resumeSessionId)
-      dropCodexSession({ engine: 'codex', sessionId: /"thread_id":\s*"([^"]+)"/.exec(error.rawAnswer)?.[1] });
+      dropCodexSession({ engine: 'codex', sessionId: /"thread_id":\s*"([^"]+)"/.exec(error.outputHead ?? error.rawAnswer)?.[1] });
     // An expired or missing login is named from the actual CLI output, never a bare «role failed (N)».
     if (route.engine === 'claude' && !error.interrupted && !error.exceeded &&
         (error.loginFailure || claudeLoginFailure({ stdout: error.rawAnswer, stderr: error.stderrText ?? capturedErr }))) {

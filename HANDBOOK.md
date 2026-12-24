@@ -1228,8 +1228,9 @@ refuses.
   the ledger gets one `RETIRED` line; the command prints one line. After releasing locks on a completed retirement,
   `retire.mjs` removes the attempt's `evidenceRoot/review-sessions/*` folders matched by `pinsFile` (`scripts/cleanup.mjs`)
   and appends the removed count or any cleanup failure to that summary line without changing the exit code.
-  A Codex reviewer runs in the user's regular `CODEX_HOME`, round 2 resumes the conversation of round 1 by its id, and Mono
-  deletes that conversation (`codex delete`) after a clean review, when a newer one replaces it, when it fails, or on retirement.
+  A Codex reviewer runs in the user's regular `CODEX_HOME`. A review small enough for one prompt, without host verification,
+  keeps its conversation: round 2 resumes it by its id, and Mono deletes it (`codex delete`) after a clean review, when a
+  newer one replaces it, when it fails, on retirement, or in the sweep.
 
 On every completed retirement, `retire.mjs` also spawns `scripts/cleanup-sweep.mjs` (it runs `cleanAttempt` from `cleanup.mjs` and then the sweep below) detached at low priority (logging to `<root>/cleanup.log` and `<root>/cleanup.jsonl`) without waiting or affecting the exit code (`retry` and `cancel` never remove worktrees). `cleanup.mjs` removes `<main>/.worktrees/<ISSUE>` only when the archived receipt confirms a merged `closeout`, the issue is absent from `workers.json`, the attempt lock is free, HEAD equals `deployRun.head`, the tree has no uncommitted, untracked, skip-worktree or assume-unchanged edits, no other registered worktree sits inside it, no process works in, holds an open file in, or names the path, and all ignored entries are known build/dependency caches (`.build/checkouts/*` clean; `dist` is unknown) or ignored symlinks; unknown ignored regular files or directories (such as a regular `.env` file or `dist`) keep the worktree and trim only known cache directories (renamed out under a short lock via `.mono-trim.noindex` before deletion), and branches, refs and stash are never touched. Any worktree accepted by dispatch into the task registry (including a pre-existing or reused worktree) counts as owned by Mono for closeout cleanup.
 

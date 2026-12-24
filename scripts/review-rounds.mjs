@@ -2182,6 +2182,7 @@ export function dropCodexSession(entry) {
     child.unref();
   } catch {}
 }
+export const dropCodexSessions = saved => Object.values(saved?.roles ?? {}).forEach(dropCodexSession);
 export const reviewSessionsDirectory = evidenceRoot => path.join(evidenceRoot, "review-sessions");
 export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contractDigest }, { hostVerification = false } = {}) {
   if (!/^[a-f0-9]{40}$/.test(base ?? "") || typeof contractDigest !== "string") {
@@ -2250,7 +2251,7 @@ export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contra
       writeState(roles);
     },
     clear() {
-      Object.values(readState()).forEach(dropCodexSession);
+      dropCodexSessions({ roles: readState() });
       fs.rmSync(directory, { recursive: true, force: true });
     },
   };
