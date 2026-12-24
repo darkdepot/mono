@@ -188,7 +188,7 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 Наблюдённый сценарий: открыть главную (редирект на счета), операции и отчёт
 денежного потока, без кнопок записи. Проход занял 7 с, 1 из 1. Получены
 `video.webm` (VP8, 1280×800, 4,76 с) и `trace.zip` (125 файлов).
-Главное видео из WebM делает та же команда `qa.mjs video`.
+Перевод WebM: «Главное видео: перевод в MP4».
 Для дальнейшего отчёта привязывать главы видео/трассы к проверяемым пунктам.
 
 Встроенный ffmpeg Playwright не пишет и не читает MP4, нужен системный.
@@ -210,8 +210,8 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 Для оркестратора с тестировщиком на GPT [qa.mjs launch-gpt](qa-gpt-launch.md)
 запускает сам рецепт на хосте. Он читает блок `qa` из `origin/main`,
-записывает `install`, `ready.command` и `start` в одном `.cast`, переводит его
-в MP4, сохраняет коды шагов и текст проигрывания. При расхождении блока `qa` в копии пак
+записывает `install`, `ready.command` и `start` в одном `.cast`, сохраняет
+коды шагов и текст проигрывания. При расхождении блока `qa` в копии пак
 выставляет `unverified`. Ожидания, требующие других действий на хосте, остаются
 `unverified`, пока у тестировщика нет подтверждённых результатов.
 
@@ -233,16 +233,16 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 После проверки копии для выбранного режима:
 
 ```bash
-brew install asciinema agg ffmpeg
+brew install asciinema
 cd <qa-copy>
 asciinema rec --headless --overwrite \
-  -c "bash -c 'cat VERSION; git rev-parse --short HEAD; sleep 3; node scripts/read-budget.mjs | tail -15; echo exit=\$?; sleep 3'" \
-  <recording>
+  -c "bash -c 'echo worktree=\$PWD; git rev-parse --short HEAD; node scripts/read-budget.mjs | tail -15; echo exit=\$?'" \
+  <evidence>/mono-pack-session.cast
 ```
 
 Это запись живого выполнения, не склейка подготовленного вывода. `--headless`
 работает без TTY; asciinema 3.2.1 создала asciicast v3: JSON-заголовок, события
-`o`, завершающее `x` с кодом `0`. В записи были head копии и
+`o`, завершающее `x` с кодом `0`. В записи были cwd копии, её head и
 `Read budget: 99770 bytes / ~24942.5 tokens; 25 files; ceiling 99882 bytes; PASS`.
 Это замер пробы, не требуемое значение.
 `exit` относится к последней команде конвейера.
@@ -256,15 +256,18 @@ node scripts/pack-release.mjs check-record --root <корень оркестра
 либо сначала `verify` ([причины повтора](install.md#release-verification-and-publication-releaseverification)).
 Не запускать команды публикации, изменения Linear или настоящих данных.
 
-Перевести в главное видео, открыть несколько кадров и получить текст:
+Проверить воспроизведение и получить текст:
 
 ```bash
-node <pack>/scripts/orchestrator/qa.mjs video --from <recording> --to <launch.mainVideo>
-ffmpeg -ss <секунда> -i <launch.mainVideo> -frames:v 1 <evidence>/frame.png
-asciinema convert --overwrite <recording> <evidence>/mono-pack-session.txt
+script -q <evidence>/mono-playback.typescript asciinema play <evidence>/mono-pack-session.cast
+asciinema convert --overwrite <evidence>/mono-pack-session.cast <evidence>/mono-pack-session.txt
 ```
 
-`convert` дал чистый текст; `asciinema cat` в версии 3 склеивает
+Прямой `asciinema play -i 0.01 file.cast` без TTY падал с
+`Device not configured (os error 6)`. Через `script` запись проигралась целиком:
+20 строк, включая `PASS`, `exit=0`, затем `::: Playback ended`.
+Считать файл typescript: если вывод `script` пустить трубой в инструмент агента,
+часть теряется. `convert` дал чистый текст; `asciinema cat` в версии 3 склеивает
 минимум две записи и для одной не подходит. После сохранения доказательств
 останови свои процессы в `workspace`; рабочую папку Mono удалит автоматически
 при закрытии прохода или подтверждении публикации.
@@ -404,6 +407,16 @@ idb на хосте отсутствовал. XCUITest (`xcodebuild test -only-t
   этим `udid`.
 - Правка `forbiddenActions` стенда меняет отпечаток рецепта: следующий проход
   полный. Объявление `qa.seats` отпечаток не меняет.
+
+## Главное видео: перевод в MP4
+
+Для любой платформы нужен `brew install ffmpeg`, для терминала ещё `agg`.
+Исходник пиши в `recording` из ответа запуска, переведи и открой несколько кадров:
+
+```bash
+node <pack>/scripts/orchestrator/qa.mjs video --from <recording> --to <launch.mainVideo>
+ffmpeg -ss <секунда> -i <launch.mainVideo> -frames:v 1 <evidence>/frame.png
+```
 
 ## Linear: что проверено при загрузке
 

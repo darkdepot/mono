@@ -362,6 +362,7 @@ test('a replacement run on the same head cannot confirm the previous run', t => 
   assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /different launch/);
   assert.throws(() => confirmQaPublication({ ...f, ...evidence, launchId: second.launch.id }), /report launch id differs/);
   assert.equal(fs.existsSync(f.files.publication), false);
+  f.mainVideo = second.launch.mainVideo;
   save(f, second);
   assert.equal(body('--launch-id', second.launch.id).status, 0);
   atomicJson(f.files.publication, priorReceipt);
@@ -489,6 +490,8 @@ test('main-final and project scopes use the same publication gate', t => {
   assert.equal(settlePass(input).action, 'closed');
   const gate = () => qaDeliveryState({ ...f, state, mode: 'main-final' });
   assert.match(gate().reason, /не опубликовано/);
+  input.mainVideo = run.launch.mainVideo;
+  writeFixtureVideo(input.mainVideo);
   confirmQaPublication({ ...input, ...readback(input, run.launch) });
   assert.equal(gate().state, 'passed');
 });
@@ -679,4 +682,37 @@ test('MONO-1204: a recording becomes MP4 beside its source; a failed conversion 
   assert.deepEqual(fs.readdirSync(f.dir).sort(), [...kept.filter(name => name !== path.basename(f.mainVideo)), 'fixture.cast', 'fixture.webm'].sort());
   assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /не опубликовано/);
   assert.notEqual(f.gate().state, 'passed');
+});
+
+test('MONO-1204: a main MP4 without a picture or cut short is not confirmed, whoever made it', t => {
+  const f = fixture(t), opened = f.open();
+  save(f, opened);
+  for (const [bytes, reason] of [['no stream', /нет изображения/], ['cut', /не читается, ffprobe: moov atom/]]) {
+    fs.writeFileSync(f.mainVideo, bytes);
+    assert.throws(() => confirmQaPublication({ ...f, ...readback(f, opened.launch) }), reason);
+    assert.notEqual(f.gate().state, 'passed');
+  }
+});
+
+test('MONO-1204: a new pass on a used video path has no video until its own conversion and keeps the old file', t => {
+  const f = fixture(t), first = f.open(), PATH = process.env.PATH;
+  save(f, first);
+  confirmQaPublication({ ...f, ...readback(f, first.launch) });
+  const oldPath = f.mainVideo, old = fs.readFileSync(oldPath);
+  const { launch } = f.open();
+  assert.notEqual(launch.mainVideo, oldPath);
+  assert.equal(fs.existsSync(launch.mainVideo), false);
+  assert.deepEqual(fs.readFileSync(oldPath), old);
+  const bin = writeVideoTools(path.join(f.root, 'bin')), source = path.join(f.dir, 'second.webm');
+  t.after(() => { process.env.PATH = PATH; });
+  process.env.PATH = bin + path.delimiter + PATH;
+  fs.writeFileSync(source, 'second');
+  convertQaVideo({ from: source, to: launch.mainVideo });
+  // A repeated conversion that fails leaves no video, and the replaced bytes are not lost.
+  const slow = (tool, body) => fs.writeFileSync(path.join(bin, tool), `#!${process.execPath}\n${body}`);
+  slow('ffmpeg', "process.on('SIGTERM', () => process.exit(0)); require('node:fs').writeFileSync(process.argv.at(-1), 'cut'); setInterval(() => {}, 1000);");
+  assert.throws(() => convertQaVideo({ from: source, to: launch.mainVideo, timeout: 2000 }), /не переведено в MP4, ffmpeg: ETIMEDOUT/);
+  assert.equal(fs.existsSync(launch.mainVideo), false);
+  const aside = fs.readdirSync(f.dir).filter(name => name.endsWith('.old'));
+  assert.deepEqual(aside.map(name => fs.readFileSync(path.join(f.dir, name), 'utf8')), ['second']);
 });

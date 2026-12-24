@@ -191,7 +191,7 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
 });
 
-test('MONO-1204: missing video tools stop Claude and owner QA before the pass opens; the simulator needs none', t => {
+test('MONO-1204: missing video tools stop Claude and owner QA before the pass opens', t => {
   const f = qaCommands(t);
   const launchFile = f.expected('task').replace('-expected.json', '-launch.json');
   for (const tool of ['agg', 'ffmpeg']) fs.writeFileSync(path.join(f.tools, tool), '#!/bin/sh\nexit 127\n');
@@ -201,11 +201,10 @@ test('MONO-1204: missing video tools stop Claude and owner QA before the pass op
   const launch = recording => f.run(qa, 'launch-claude', ...f.common, '--config', f.file, '--definition', definition,
     '--name', qaAgent, '--session-started', started, '--recording', recording);
   refusal(launch('cast'), /QA не начата.*brew install agg ffmpeg/);
-  refusal(launch('webm'), /brew install ffmpeg/);
+  for (const recording of ['webm', 'mp4']) refusal(launch(recording), /brew install ffmpeg/);
   refusal(f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'claude', '--model', other, '--effort', 'low',
     '--main-video', path.join(path.dirname(launchFile), 'main.mp4')), /brew install agg ffmpeg/);
   assert.equal(fs.existsSync(launchFile), false);
-  assert.equal(success(launch('mp4')).launch.id, JSON.parse(fs.readFileSync(launchFile)).id);
 });
 
 test('owner QA refuses a different or unreadable session model and effort before writing a pass', t => {

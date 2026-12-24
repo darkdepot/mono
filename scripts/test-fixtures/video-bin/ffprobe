@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stand-in for ffprobe: a file that starts with "no stream" has no picture, "cut" is unreadable, any other plays.
+for file; do :; done
+case "$(head -c 9 "$file")" in
+  'no stream') echo '{"streams":[],"format":{"duration":"0.0"}}' ;;
+  cut*) echo 'moov atom not found' >&2; exit 1 ;;
+  *) echo '{"streams":[{"codec_type":"video"}],"format":{"duration":"5.0"}}' ;;
+esac

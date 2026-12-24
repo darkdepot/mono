@@ -5,6 +5,9 @@ import { atomicJson, isMain } from '../runtime.mjs';
 import { QA_HEAD, QA_KEY, qaPassFolder } from '../qa-publication.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from '../qa-progress.mjs';
 
+// CI has no ffprobe: tests that confirm a fixture video use a stand-in, also in the processes they start.
+if (!isMain(import.meta.url)) process.env.PATH = path.join(import.meta.dirname, '../test-fixtures/video-bin') + path.delimiter + process.env.PATH;
+
 export function writeQaFixtureInputs({ root, issue, head, base, kind = 'behavior', mode = 'ship', kinded = kind === 'behavior' }) {
   const dir = qaPassFolder(root, issue, head);
   const config = { projectName: 'QA Publication Fixture', qa: { mode: 'terminal', install: [], start: 'node --version',
