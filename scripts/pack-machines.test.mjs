@@ -26,7 +26,7 @@ function fixture(t) {
   const calls = path.join(tmp, 'calls.jsonl'), answer = path.join(tmp, 'status.json');
   fs.writeFileSync(path.join(repo, 'scripts/pack-update.mjs'), `import fs from 'node:fs';
 const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, localOnly: process.env.MONO_UPDATE_THIS_MACHINE_ONLY }) + '\\n');
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, localOnly: process.env.MONO_UPDATE_THIS_MACHINE_ONLY, ownCopy: process.env.MONO_UPDATE_OWN_COPY }) + '\\n');
 console.log(args[0] === 'enqueue' ? JSON.stringify({ code: 0, requestId: 'upd-7-remote' }) : fs.readFileSync(${JSON.stringify(answer)}, 'utf8'));
 `);
   const verification = { command: 'node', args: ['check.mjs'] };
@@ -84,11 +84,12 @@ test('MONO-1123: a release reaches every listed machine with its verification re
   assert.deepEqual(queued.machines.map(({ machine, ok, requestId }) => [machine, ok, requestId]), [['second', true, 'upd-7-remote']]);
   assert.deepEqual(readJson(recordPath(remoteState)), record);
   assert.equal(fs.statSync(recordPath(remoteState)).mode & 0o777, 0o600);
-  const copy = path.join(f.remoteHome, '.mono-agent-workflow/release-copies', f.commit);
+  const copies = path.dirname(other), copy = path.join(copies, queued.machines[0].copy);
+  assert.ok(path.basename(copy).startsWith(`${f.commit}-`));
   assert.deepEqual(f.calls(), [{
     args: ['enqueue', '--repo', copy, '--tag', TAG, '--commit', f.commit, '--issue', 'MONO-1', '--antigravity',
       '--root', remoteState, '--config', "/srv/it's/config.json"],
-    localOnly: '1',
+    localOnly: '1', ownCopy: copy,
   }]);
   assert.ok(fs.existsSync(other), 'other copies are left alone');
 
@@ -102,6 +103,16 @@ test('MONO-1123: a release reaches every listed machine with its verification re
   const done = { code: 0, state: 'active', summary: 'Mono обновлён до 1.2.0' };
   f.answer({ ...done, selected: f.selected });
   assert.equal((await f.status(queued.requestId)).installedEverywhere, true);
+
+  // MONO-1195: the finished update removed its copy, so the installed version answers; the release can be sent again.
+  const installed = path.join(f.remoteHome, '.mono-agent-workflow/releases', f.commit);
+  atomicJson(path.join(path.dirname(installed), 'current.json'), { packRoot: installed });
+  fs.renameSync(copy, installed);
+  assert.equal((await f.status(queued.requestId)).installedEverywhere, true);
+  const again = await f.enqueue();
+  assert.equal(again.code, 0, JSON.stringify(again));
+  assert.notEqual(again.machines[0].copy, queued.machines[0].copy, 'copies are never shared');
+  assert.deepEqual(fs.readdirSync(copies).sort(), [again.machines[0].copy, 'other'].sort());
 
   // An old "active" request proves nothing once another version is selected on any machine.
   const another = { tag: 'v1.1.0', commit: 'a'.repeat(40) };
@@ -121,6 +132,17 @@ test('MONO-1123: a release reaches every listed machine with its verification re
   f.select();
   f.answer({ code: 0, state: 'failed', summary: 'Antigravity не обновлён', selected: f.selected });
   assert.equal((await f.status(queued.requestId)).installedEverywhere, false);
+});
+
+test('MONO-1195: a delivery that fails before the request exists leaves no copy behind', async t => {
+  const f = fixture(t);
+  f.list([{ ssh: 'second', path: f.nodeBin }]);
+  fs.rmSync(path.join(f.remoteHome, '.gitconfig'));
+  fs.writeFileSync(path.join(f.remoteHome, '.gitconfig'), '[url "file:///nowhere/"]\n\tinsteadOf = https://github.com/\n');
+  const other = path.join(f.remoteHome, '.mono-agent-workflow/release-copies/other');
+  fs.mkdirSync(other, { recursive: true });
+  assert.equal((await f.enqueue()).machines[0].ok, false);
+  assert.deepEqual(fs.readdirSync(path.dirname(other)), ['other']);
 });
 
 test('MONO-1123: a damaged verification record is not sent over a good one', async t => {

@@ -2146,7 +2146,7 @@ older model names come in their own «Устаревшее» block, unknown top-
 sections in «Неизвестные разделы» (`unknown` in `--json`: field, `config` or
 `choices`, suggestion or `null`). `--json` gives each value
 as `value` (the product's field, `null` when absent), `resolved` and `source`
-(`pack` or `product`). `--to <pack folder>` or `--to-ref <tag>` adds «сменится с X
+(`pack`, `product` or `profile`, the owner's [personal profile](references/model-policy.md#личный-профиль)). `--to <pack folder>` or `--to-ref <tag>` adds «сменится с X
 на Y» to values that follow the pack, only when that pack version has the defaults
 file, otherwise no such line appears; that version is read as data only (its
 defaults file, policy table and QA registry), none of its code runs, and

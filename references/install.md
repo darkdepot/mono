@@ -310,10 +310,11 @@ does not exist:
 to `PATH` there when a login shell does not find `node`, `git` or `gh`.
 
 `enqueue` (and `pack-install.mjs --background`) then sends the release to all
-listed machines at once: it clones the tag from GitHub into
-`~/.mono-agent-workflow/release-copies/<commit>`, checks the commit, copies the
+listed machines at once: it clones the tag from GitHub into a new folder
+`~/.mono-agent-workflow/release-copies/<commit>-<id>`, checks the commit, copies the
 release verification record of this machine and starts the same background update
-there. With a list, `enqueue` returns after every machine has answered (up to 15
+there. That update removes only its own folder, once the version is installed; while
+it waits, or after a failure, the folder stays. With a list, `enqueue` returns after every machine has answered (up to 15
 minutes). An unreachable machine does not affect the others: `enqueue` exits with 1
 and names it in `machines`; repeat the same `enqueue` to send again. `status`
 asks every machine and sets `installedEverywhere: true` only when the version

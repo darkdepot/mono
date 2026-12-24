@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { launchConfig } from './model-profiles.mjs';
+import { checkSettingsModels, isNativeRoute } from './login-preflight.mjs';
 import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
@@ -183,7 +185,7 @@ export function agentRoute({ role, host, file }, settings) {
   }
   let config, route;
   try {
-    config = settings ?? (file ? readSettings({ file }).merged : {});
+    config = settings ?? launchConfig(file ? readSettings({ file }).merged : {}, role, { host, packRoot });
     route = roleRoute(role, config, { host, packRoot });
   } catch (error) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
@@ -245,6 +247,23 @@ function pluginRoleOverrides(pluginRole, route) {
   return params;
 }
 
+// The role's route here and, for the personal profile's answer, why it cannot run; `problem` is null when it can.
+export async function launchView({ role, host, file, workbench }) {
+  let route;
+  const problem = await (async () => {
+    route = agentRoute({ role, host, file });
+    const { errors } = await checkSettingsModels([[role, route]]);
+    if (errors.length) return errors[0];
+    if (role === 'second-voice') return null;
+    if (workbench && (route.engine !== 'claude' || !isNativeRoute(route))) return `${route.model}: Workbench запускает эту роль только на Claude по подписке`;
+    if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent') return null;
+    const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
+    return !model || /^(opus|sonnet|haiku|fable)$/u.test(model) ? null
+      : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
+  })().catch(error => error.message);
+  return { route, problem };
+}
+
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
   let workbench = wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
@@ -274,24 +293,27 @@ function observedClaudeModel(observed, requested) {
 }
 
 export function checkOwnerQaSession({ file, family, model, effort, launch }) {
+  if (launch) {
+    // An open pass answers to its own record: the settings and the personal profile may have changed since.
+    if (launch.agent) reject('qa', launch, 'возобновите помощника исходного запуска через оркестратора');
+    if (launch.family !== family || launch.model !== model || launch.effort !== effort)
+      reject('qa', launch, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
+        'Начните новый проход или вернитесь в сессию на этой модели и усилии');
+    return;
+  }
   const host = family === 'gpt' ? 'codex' : 'claude-code';
   const route = agentRoute({ role: 'qa', host, file });
   const routeFamily = engineFamily(route.engine);
   const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
   const stop = reason => {
     throw new Error(`qa (${route.model}, ${route.effort}): ${reason}. ` +
-      'Откройте сессию на выбранной модели и усилии или измените роль qa в настройках продукта');
+      'Откройте сессию на выбранной модели и усилии или измените роль qa в настройках продукта или личном профиле');
   };
   if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
   if (!model) stop('модель текущей сессии прочитать не удалось');
   if (!matches) stop(`модель сессии не совпадает (прочитано ${model})`);
   if (!effort) stop('усилие текущей сессии прочитать не удалось');
   if (effort !== route.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
-  if (launch?.agent) reject('qa', route, 'возобновите помощника исходного запуска через оркестратора');
-  if (launch && (launch.family !== family || launch.model !== model || launch.effort !== effort)) {
-    reject('qa', route, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
-      'Начните новый проход или верните настройки и сессию исходного запуска');
-  }
 }
 
 const sessionId = event => event?.session_id ?? event?.sessionId;

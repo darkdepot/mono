@@ -1,0 +1,252 @@
+import './test-fixtures/orphan-guard.mjs';
+// MONO-819: personal model profiles. Every case keeps its profile file in a temporary folder.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { agentRoute, checkOwnerQaSession } from './agent-launch.mjs';
+import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
+import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
+import { settingsView } from './settings-show.mjs';
+import { selectWorkbenchRole } from './workbench-roles.mjs';
+import { inspect } from './workbench.mjs';
+
+const root = path.resolve(import.meta.dirname, '..');
+const defaults = packDefaults().models.roles;
+const host = 'claude-code';
+const claude = number => ['claude', 'fixture', number].join('-');
+const launchRoles = Object.keys(defaults).filter(role => role.startsWith('stage-') || ['scout', 'second-voice', 'qa'].includes(role));
+
+function workspace(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-profiles-')));
+  const previous = process.env.MONO_MODEL_PROFILES_FILE;
+  const file = process.env.MONO_MODEL_PROFILES_FILE = path.join(dir, 'home/model-profiles.json');
+  t.after(() => { process.env.MONO_MODEL_PROFILES_FILE = previous; fs.rmSync(dir, { recursive: true, force: true }); });
+  const write = (target, value) => {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, typeof value === 'string' ? value : JSON.stringify(value));
+    return target;
+  };
+  const product = (name, roles = {}) => write(path.join(dir, name, CONFIG_FILE), { projectName: name, models: { roles },
+    orchestration: { ship: { greptile: { mode: 'none' } } } });
+  const profile = roles => write(file, { active: 'astra', previous: null, profiles: { astra: { roles } } });
+  const env = { ...process.env, MONO_HOST: 'cli', HOME: path.join(dir, 'home') };
+  const node = (script, ...args) => spawnSync(process.execPath, [path.join(root, 'scripts', script), ...args], { cwd: dir, env, encoding: 'utf8' });
+  const cli = (...args) => node('model-profiles.mjs', ...args, '--host', host);
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  return { dir, file, write, product, profile, node, cli, saved };
+}
+const ok = result => { assert.equal(result.status, 0, result.stderr); return result.stdout; };
+
+test('without a file or an active profile every route and the config itself stay as they were', t => {
+  const f = workspace(t);
+  const config = { models: { roles: { qa: { effort: 'low' } } } };
+  const file = f.product('one', config.models.roles);
+  for (const setup of [() => {}, () => f.write(f.file, { active: null, previous: 'astra', profiles: { astra: { roles: { qa: { effort: 'max' } } } } })]) {
+    setup();
+    for (const target of [host, 'codex']) for (const role of launchRoles) {
+      assert.deepEqual(agentRoute({ role, host: target, file }), roleRoute(role, config, { host: target }));
+      assert.equal(withProfile(config, role, { host: target }).config, config);
+    }
+  }
+  assert.equal(withProfile({}, 'qa', { host }).config.models, undefined);
+  assert.equal(profilesFile(), f.file);
+});
+
+test('effort alone, the same family and another family follow the layering rules', t => {
+  const f = workspace(t);
+  const provider = { id: 'anthropic', endpoint: 'https://example.invalid/v1', credentialEnv: 'FIXTURE_KEY' };
+  const file = f.product('one', { qa: { transport: 'claude-cli', model: claude(1), effort: 'low', provider } });
+  const route = entry => { f.profile({ qa: entry }); return agentRoute({ role: 'qa', host, file }); };
+  const pick = ({ engine, model, effort, provider: { endpoint } }) => [engine, model, effort, endpoint];
+  assert.deepEqual(pick(route({ effort: 'max' })), ['claude', claude(1), 'max', provider.endpoint]);
+  assert.deepEqual(pick(route({ engine: 'claude', model: claude(2) })), ['claude', claude(2), 'low', provider.endpoint]);
+  assert.deepEqual(pick(route({ model: 'claude-latest' })), ['claude', defaults.qa.claude.model, 'low', provider.endpoint]);
+  assert.deepEqual(pick(route({ engine: 'codex', model: 'gpt-fixture' })), ['codex', 'gpt-fixture', defaults.qa.gpt.effort, null]);
+  assert.deepEqual(pick(route({ model: 'gpt-latest', effort: 'xhigh' })), ['codex', defaults.qa.gpt.model, 'xhigh', null]);
+  // A name written by hand without an engine does not reach the product's engine.
+  assert.equal(route({ model: 'gpt-fixture' }).engine, 'codex');
+});
+
+test('an engine without a model means the standard model of that family, shown as such', t => {
+  const f = workspace(t);
+  const file = f.product('one', { 'second-voice-alt': { model: claude(1) }, qa: { model: claude(1) } });
+  f.profile({ 'second-voice': { engine: 'claude' }, qa: { engine: 'claude' } });
+  const view = settingsView({ file, profile: activeProfile() }).roles;
+  for (const role of ['second-voice', 'qa']) {
+    assert.equal(agentRoute({ role, host, file }).model, defaults[role].claude.model);
+    assert.deepEqual([view[role][host].model.resolved, view[role][host].model.source], [defaults[role].claude.model, 'pack']);
+  }
+});
+
+test('editing one field keeps the others until the engine changes', t => {
+  const f = workspace(t);
+  f.profile({ qa: { transport: 'codex-cli' } });
+  const qa = (...args) => { ok(f.cli('set', '--role', 'qa', ...args)); return f.saved().profiles.astra.roles.qa; };
+  assert.deepEqual(qa('--effort', 'high'), { transport: 'codex-cli', effort: 'high' });
+  assert.deepEqual(qa('--model', 'gpt-fixture'), { transport: 'codex-cli', effort: 'high', model: 'gpt-fixture' });
+  assert.deepEqual(qa('--engine', 'claude'), { effort: 'high', engine: 'claude' });
+});
+
+test('an open owner QA pass answers to its own record after a switch', t => {
+  const f = workspace(t);
+  const file = f.product('one'), session = { file, family: 'claude', model: claude(5), effort: 'low' };
+  f.profile({ qa: { engine: 'codex', model: 'gpt-fixture' } });
+  const launch = { family: 'claude', model: claude(5), effort: 'low' };
+  checkOwnerQaSession({ ...session, launch });
+  assert.throws(() => checkOwnerQaSession({ ...session, effort: 'high', launch }), /исходный запуск записан/);
+  assert.throws(() => checkOwnerQaSession(session), /семья сессии не совпадает/);
+});
+
+test('a value the command itself would call damaged is never written', t => {
+  const f = workspace(t);
+  f.profile({ qa: { effort: 'low' } });
+  const bytes = fs.readFileSync(f.file, 'utf8');
+  for (const args of [['--effort', ''], ['--engine', 'claude', '--model', ' ']]) {
+    const edit = f.cli('set', '--role', 'qa', ...args);
+    assert.equal(edit.status, 1);
+    assert.match(edit.stderr, /^Роль qa: .*Ничего не записано.*\n$/);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), bytes);
+  }
+  ok(f.cli('off'));
+});
+
+test('a provider the launch would refuse skips the role and blocks writing', t => {
+  const f = workspace(t);
+  const file = f.product('one');
+  for (const provider of [{ id: 'openai' }, { id: 'other', endpoint: null, credentialEnv: null }]) for (const engine of ['codex', undefined]) {
+    f.profile({ 'second-voice': { engine, provider }, qa: { effort: 'max' } });
+    const bytes = fs.readFileSync(f.file, 'utf8');
+    assert.match(activeProfile().problem, /second-voice \(second-voice.*provider/);
+    assert.deepEqual(agentRoute({ role: 'second-voice', host, file }), roleRoute('second-voice', {}, { host }));
+    assert.equal(agentRoute({ role: 'qa', host, file }).effort, 'max');
+    assert.equal(f.cli('set', '--role', 'second-voice', '--engine', 'claude').status, 1);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), bytes);
+  }
+  const native = { id: 'openai', endpoint: null, credentialEnv: null };
+  f.profile({ 'second-voice': { provider: native } });
+  assert.equal(activeProfile().problem, null);
+});
+
+test('one unsuitable or malformed role leaves the other roles running', t => {
+  const f = workspace(t);
+  const file = f.product('one');
+  f.profile({ 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' }, scout: 'broken', qa: { effort: 'max' },
+    'stage-design': { model: null }, 'stage-research': { effort: 4 }, 'stage-discovery': { extra: true } });
+  assert.throws(() => agentRoute({ role: 'stage-idea', host, file }), /stage-idea.*unsupported engine/);
+  assert.equal(agentRoute({ role: 'qa', host, file }).effort, 'max');
+  for (const role of ['scout', 'stage-design', 'stage-research', 'stage-discovery'])
+    assert.deepEqual(agentRoute({ role, host, file }), roleRoute(role, {}, { host }));
+  assert.equal(agentRoute({ role: 'stage-handoff', host, file }).model, defaults['stage-handoff'].claude.model);
+});
+
+test('a switch reaches the next check in two products and leaves their files alone', t => {
+  const f = workspace(t);
+  const files = [f.product('one'), f.product('two', { 'stage-idea': { model: claude(1), effort: 'low' } })];
+  const bytes = files.map(file => fs.readFileSync(file, 'utf8'));
+  const check = file => JSON.parse(ok(f.node('agent-launch.mjs', 'check', '--role', 'stage-idea', '--host', 'codex', '--config', file)));
+  const before = files.map(check);
+  ok(f.cli('set', '--role', 'stage-idea,scout', '--model', 'gpt-fixture'));
+  for (const file of files) assert.equal(check(file).model, 'gpt-fixture');
+  assert.equal(JSON.parse(ok(f.node('idea-gate.mjs', 'helper', '--host', host))).model, 'gpt-fixture');
+  ok(f.cli('back'));
+  assert.deepEqual(files.map(check), before);
+  assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), bytes);
+});
+
+test('the first edit creates and turns on the profile, and back restores the state before it', t => {
+  const f = workspace(t);
+  const out = ok(f.cli('set', '--role', 'worker-default,stage-idea', '--model', 'opus', '--effort', 'xhigh'));
+  assert.match(out, /Включён профиль «личный»/);
+  assert.match(out, /Этап Idea: opus, глубина xhigh/);
+  assert.match(out, /пока не действует: Основной исполнитель/);
+  assert.match(out, /Исполнители и ревью личный профиль пока не берут/);
+  const entry = { engine: 'claude', model: 'opus', effort: 'xhigh' };
+  assert.deepEqual(f.saved(), { active: 'личный', previous: null, profiles: { личный: { roles: { 'worker-default': entry, 'stage-idea': entry } } } });
+  assert.match(ok(f.cli('back')), /не включён, действуют обычные настройки/);
+  assert.equal(f.saved().active, null);
+  ok(f.cli('back'));
+  assert.equal(f.saved().active, 'личный');
+  assert.match(ok(f.cli('set', '--profile', 'astra', '--role', 'qa', '--effort', 'low')), /«astra» сохранён, но не включён/);
+  ok(f.cli('on', '--profile', 'astra'));
+  assert.equal(f.saved().previous, 'личный');
+  ok(f.cli('off'));
+  assert.deepEqual([f.saved().active, f.saved().previous], [null, 'astra']);
+  ok(f.cli('on', '--profile', 'личный'.normalize('NFD')));
+  ok(f.cli('unset', '--role', 'worker-default'));
+  assert.deepEqual(f.saved().profiles['личный'].roles, { 'stage-idea': entry });
+  // A new family keeps the owner's effort and nothing else of the old choice.
+  ok(f.cli('set', '--role', 'stage-idea', '--model', 'gpt-latest'));
+  assert.deepEqual(f.saved().profiles['личный'].roles['stage-idea'], { effort: 'xhigh', engine: 'codex', model: 'gpt-latest' });
+});
+
+test('an unclear model asks for the engine, and the answer names roles that cannot run here', t => {
+  const f = workspace(t);
+  const unclear = f.cli('set', '--role', 'qa', '--model', 'mystery-9');
+  assert.equal(unclear.status, 1);
+  assert.match(unclear.stderr, /Добавьте --engine/);
+  assert.equal(fs.existsSync(f.file), false);
+  ok(f.cli('set', '--role', 'qa', '--model', 'mystery-9', '--engine', 'gpt'));
+  assert.equal(f.saved().profiles['личный'].roles.qa.engine, 'codex');
+  const out = ok(f.cli('set', '--role', 'stage-idea,second-voice', '--model', claude(9)));
+  assert.match(out, new RegExp(`не запустятся:\n- Этап Idea: ${claude(9)}: .*короткое имя`));
+  assert.match(out, new RegExp(`Действует на новые запуски:\n- Второй голос: ${claude(9)}`));
+  assert.match(ok(f.cli('set', '--role', 'stage-idea', '--model', 'gemini-fixture')), /не запустятся:\n- Этап Idea: .*unsupported engine/);
+});
+
+test('a broken or unknown file prints one line, launches go on, and no command overwrites it', t => {
+  const f = workspace(t);
+  const file = f.product('one');
+  const broken = '{"active":"astra","profiles":{"astra":{"roles":{"qa":"BROKEN"}}}}';
+  for (const text of ['{"active":', '{"version":9}', '{"active":"astra","profiles":{}}', broken]) {
+    f.write(f.file, text);
+    const run = f.node('agent-launch.mjs', 'check', '--role', 'second-voice', '--host', host, '--config', file);
+    assert.equal(JSON.parse(ok(run)).model, defaults['second-voice'].gpt.model);
+    assert.equal(run.stderr.trim().split('\n').length, 1);
+    assert.match(run.stderr, /Личный профиль моделей: .*обычные настройки/);
+    for (const args of [['set', '--role', 'qa', '--effort', 'low'], ['off']]) {
+      const edit = f.cli(...args);
+      assert.equal(edit.status, 1);
+      assert.match(edit.stderr, /^.*Ничего не записано.*\n$/);
+      assert.equal(fs.readFileSync(f.file, 'utf8'), text);
+    }
+    const shown = f.cli('show');
+    assert.equal((ok(shown) + shown.stderr).split('Личный профиль моделей:').length, 2, 'one warning');
+  }
+});
+
+test('settings-show marks the personal profile, and the product check does not see it', t => {
+  const f = workspace(t);
+  const file = f.product('one', { qa: { effort: 'low' } }), repo = path.join(f.dir, 'one');
+  f.profile({ qa: { model: claude(3) }, 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' }, 'worker-default': { model: claude(3) } });
+  const text = ok(f.node('settings-show.mjs', '--repo', repo));
+  assert.match(text, /Личный профиль: «astra»/);
+  assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
+  assert.match(text, /Этап Idea: ошибка: .*unsupported engine/);
+  assert.match(text, new RegExp(`Основной исполнитель: ${defaults['worker-default'].gpt.model}`));
+  const checked = f.node('settings-check.mjs', '--repo', repo);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.doesNotMatch(checked.stdout + checked.stderr, /fixture|antigravity|[Лл]ичный профиль/);
+  assert.equal(settingsView({ file }).roles.qa[host].model.source, 'pack');
+});
+
+test('Workbench before and after take the current model without a reinstall', t => {
+  const f = workspace(t);
+  const productRoot = path.dirname(path.dirname(f.product('one')));
+  const recorded = { name: 'mono:idea', role: 'stage-idea', model: defaults['stage-idea'].claude.model, effort: 'high', helpers: [] };
+  const bundle = { productRoot, roles: { idea: recorded, qa: { ...recorded, name: 'mono:qa', role: 'qa' } } };
+  const agents = path.join(f.dir, 'agents');
+  f.write(path.join(agents, 'agent-a1.jsonl'), JSON.stringify({ type: 'assistant', agentId: 'a1', sessionId: 's1', effort: 'low',
+    message: { model: claude(4), content: [] } }) + '\n');
+  const after = launch => inspect({ bundle, agents, session: 's1', cwd: f.dir }, 'a1', 'mono:idea', null, null, launch);
+  assert.equal(after().modelVerified, false);
+  f.profile({ 'stage-idea': { model: claude(4), effort: 'low' }, qa: { model: 'gpt-latest' } });
+  const { role } = selectWorkbenchRole(bundle, 'idea');
+  assert.deepEqual([role.model, role.effort], [claude(4), 'low']);
+  const seen = after();
+  assert.equal(seen.model, claude(4), seen.modelVerificationError);
+  assert.equal(after({ model: recorded.model, effort: 'high' }).modelVerified, false, 'a QA pass keeps its own model');
+  assert.throws(() => selectWorkbenchRole(bundle, 'qa'), /qa.*native Claude/);
+});

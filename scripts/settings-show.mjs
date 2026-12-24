@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
-import { CONFIG_FILE, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, sectionLabel } from './settings.mjs';
+import { CONFIG_FILE, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel } from './settings.mjs';
+import { activeProfile, withProfile } from './model-profiles.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -45,7 +46,7 @@ function roleView(role, host, settings, defaults) {
   const effortKey = role === 'autoreview' ? 'effortByRisk' : 'effort';
   // The provider is shown only by the credential variable's name, never a value.
   const provider = { value: override.provider ?? null, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null },
-    source: Object.hasOwn(override, 'provider') ? 'product' : 'pack' };
+    source: settings.sources[`models.${host}.${role}.provider`] ?? (Object.hasOwn(override, 'provider') ? 'product' : 'pack') };
   return {
     family: { value: override.transport ?? override.engine ?? (choiceRole === role ? alias?.alias : null) ?? null, resolved: family, engine: route.engine, source: source('engine') },
     model: { value: settings.merged.models?.roles?.[choiceRole]?.model ?? null, resolved: route.model, source: source('model'), standard,
@@ -53,6 +54,17 @@ function roleView(role, host, settings, defaults) {
     effort: { value: override[effortKey] ?? null, resolved: route[effortKey] ?? null, source: source('effort') },
     provider,
   };
+}
+
+// The same settings with the active personal profile laid over one role, as its launch resolves it (MONO-819).
+function profileSettings(settings, role, host, packRoot, active) {
+  const { config: merged, sources } = withProfile(settings.merged, role, { host, packRoot, active });
+  if (merged === settings.merged) return settings;
+  let route, aliases = [];
+  try { route = roleRoute(role, merged, { host, packRoot }); aliases = resolveAliases(merged, packRoot).aliases; }
+  catch (error) { route = { error: error.message }; }
+  return { merged, aliases, effective: { models: { [host]: { [role]: route } } },
+    sources: { ...settings.sources, ...Object.fromEntries(Object.entries(sources).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
 
 // Values other than roles: [key, label, product field].
@@ -110,7 +122,7 @@ function recipeFrom(merged, packRoot) {
 }
 
 // The view of one product's settings; `to` is another pack folder to compare with.
-export function settingsView({ file, worktree, config, choices, packRoot = OWN_ROOT, to = null } = {}) {
+export function settingsView({ file, worktree, config, choices, packRoot = OWN_ROOT, to = null, profile = null } = {}) {
   packRoot = path.resolve(packRoot);
   to = to === null ? null : path.resolve(to);
   const settings = readSettings({ file, worktree, config, choices, packRoot });
@@ -120,13 +132,13 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   if (to && !fs.existsSync(path.join(to, 'scripts'))) throw new Error(`not a pack folder: ${to}`);
   const comparison = to ? { to, version: version(to), available: hasPackDefaults(to) } : null;
   if (comparison && !comparison.available) comparison.reason = 'the other pack version has no settings defaults file';
-  const next = comparison?.available ? settingsView({ file, worktree, config, choices, packRoot: to }) : null;
+  const next = comparison?.available ? settingsView({ file, worktree, config, choices, packRoot: to, profile }) : null;
   if (next) comparison.errors = next.errors;
   const roles = {};
   for (const role of Object.keys(defaults.models.roles)) {
     roles[role] = {};
     for (const host of HOSTS) {
-      const view = roleView(role, host, settings, defaults);
+      const view = roleView(role, host, profile ? profileSettings(settings, role, host, packRoot, profile) : settings, defaults);
       const other = next?.roles[role]?.[host];
       if (other && !view.error) for (const part of ['family', 'model', 'effort', 'provider'])
         if (view[part].source === 'pack' && !other.error && other[part] && !same(view[part].resolved, other[part].resolved)) view[part].change = { from: view[part].resolved, to: other[part].resolved };
@@ -144,11 +156,11 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
       legacyModels.push({ role, host, model: view.model.resolved, packModel: view.model.standard });
   return {
     file: file ?? (worktree ? path.join(worktree, CONFIG_FILE) : null), pack: { root: packRoot, version: version(packRoot) },
-    shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
+    ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
   };
 }
 
-const sourceText = (source, feminine) => source === 'product' ? (feminine ? 'закреплена продуктом' : 'закреплено продуктом') : 'следует за паком';
+const sourceText = (source, feminine) => source === 'profile' ? 'из личного профиля' : source === 'product' ? (feminine ? 'закреплена продуктом' : 'закреплено продуктом') : 'следует за паком';
 const plain = value => value === null ? 'нет' : Array.isArray(value) ? (value.length ? value.join(', ') : 'пусто')
   : object(value) ? Object.entries(value).map(([key, entry]) => `${key} ${typeof entry === 'object' ? JSON.stringify(entry) : entry}`).join(', ') : String(value);
 const changeText = change => change ? `, сменится с ${plain(change.from)} на ${plain(change.to)}` : '';
@@ -159,7 +171,7 @@ function modelText(model) {
 function providerText(provider) {
   if (!provider || (provider.source === 'pack' && provider.resolved.endpoint === null && provider.resolved.credentialEnv === null)) return '';
   const { id, endpoint, credentialEnv } = provider.resolved;
-  return `, провайдер ${id}${endpoint ? ` ${endpoint}` : ''}${credentialEnv ? ` (ключ из ${credentialEnv})` : ''} ${provider.source === 'product' ? 'закреплён продуктом' : 'следует за паком'}`;
+  return `, провайдер ${id}${endpoint ? ` ${endpoint}` : ''}${credentialEnv ? ` (ключ из ${credentialEnv})` : ''} ${provider.source === 'profile' ? 'из личного профиля' : provider.source === 'product' ? 'закреплён продуктом' : 'следует за паком'}`;
 }
 const providerName = resolved => [resolved.id, resolved.endpoint, resolved.credentialEnv && `ключ из ${resolved.credentialEnv}`].filter(Boolean).join(' ');
 function roleLine(view) {
@@ -192,6 +204,8 @@ function valueText(row) {
 
 export function renderText(view) {
   const lines = [`Настройки продукта: ${view.file ?? 'переданный файл'} (пак ${view.pack.version ?? 'без версии'})`];
+  if (view.profile?.name) lines.push(`Личный профиль: «${view.profile.name}». Исполнители и ревью его пока не берут.`);
+  if (view.profile?.problem) lines.push(view.profile.problem);
   if (view.shape === 'old') lines.push('Файл старого вида: работает, устаревшие поля перечислены ниже.');
   if (view.comparison?.available) lines.push(`Сравнение с паком ${view.comparison.version ?? view.comparison.to}.`);
   lines.push('', 'Роли:');
@@ -237,7 +251,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       if (!fs.existsSync(file)) throw new Error(`settings file missing: ${file}`);
       extracted = options['to-ref'] ? extractRef(options['to-ref']) : null;
       const to = extracted ?? (options.to ? path.resolve(options.to) : null);
-      const view = settingsView({ file, to });
+      const view = settingsView({ file, to, profile: activeProfile() });
       if (view.comparison && !view.comparison.available) console.error(`No comparison: ${options['to-ref'] ?? options.to} has no settings defaults file.`);
       console.log(options.json ? JSON.stringify(view, null, 2) : renderText(view));
       // Errors on either side (this pack or the compared one) fail the command.

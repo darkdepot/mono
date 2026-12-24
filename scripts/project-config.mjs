@@ -6,6 +6,7 @@ import process from "node:process";
 import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } from "./runtime.mjs";
 import { CHOICES_FILE, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, releasePolicy, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
+import { activeProfile } from "./model-profiles.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
 
@@ -516,7 +517,7 @@ if (isMain(import.meta.url)) {
   // The effective settings and where each value comes from (MONO-546): the same view as settings-show.mjs.
   if (args.show) {
     try {
-      const view = settingsView({ file: monoConfigPath });
+      const view = settingsView({ file: monoConfigPath, profile: activeProfile() });
       console.log(args.json ? JSON.stringify(view, null, 2) : renderText(view));
       if (view.errors.length) process.exitCode = 1;
     } catch (error) {

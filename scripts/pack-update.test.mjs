@@ -808,6 +808,16 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
     path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'idea', '--session', wbEnv.CLAUDE_SESSION_ID,
   ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
   assert.equal(ideaBefore.status, 0, `idea must succeed after settings edit: ${ideaBefore.stderr}\n${ideaBefore.stdout}`);
+  // MONO-819: the personal profile changes the role without a reinstall, even one refused by the product's settings.
+  const profileEnv = { ...wbEnv, MONO_MODEL_PROFILES_FILE: path.join(f.tmp, 'model-profiles.json') };
+  atomicJson(profileEnv.MONO_MODEL_PROFILES_FILE, { active: 'p', previous: null, profiles: { p: { roles: {
+    'stage-idea': { effort: 'low' }, 'stage-handoff': { engine: 'claude', model: claudeIdea.model } } } } });
+  for (const [role, effort] of [['idea', 'low'], ['handoff', 'high']]) {
+    const run = spawnSync(process.execPath, [path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', role, '--session', wbEnv.CLAUDE_SESSION_ID],
+      { cwd: productDir, env: profileEnv, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual([JSON.parse(run.stdout).model, JSON.parse(run.stdout).effort], [claudeIdea.model, effort]);
+  }
   const handoffBefore = spawnSync(process.execPath, [
     path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'handoff', '--session', wbEnv.CLAUDE_SESSION_ID,
   ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
@@ -1013,6 +1023,66 @@ test('MONO-1123: a failed Antigravity step is not a success, and the same comman
   const direct = await agy.run(agy.enqueue(f.v13).requestId);
   assert.deepEqual([direct.ok, direct.state], [false, 'failed'], JSON.stringify(direct));
   assert.match(direct.reason, /Antigravity не обновлён, остаётся на 1\.2\.0/);
+});
+
+test('MONO-1195: a delivered update removes only its own copy and only after a confirmed install', async t => {
+  const f = makeWorkspace(t, 'mono-1195-copy-'), agy = addBusyAgy(f);
+  t.after(() => agy.free()); // a failed assertion must not leave the waiting update running
+  const copies = path.join(f.home, '.mono-agent-workflow/release-copies');
+  const list = () => fs.readdirSync(copies).sort();
+  for (const dir of ['other', f.v12.sha]) fs.mkdirSync(path.join(copies, dir), { recursive: true });
+  fs.mkdirSync(path.join(f.home, '.gemini/config/plugins'), { recursive: true });
+  const deliver = (name, { env = {}, ...extra } = {}, overrides = {}) => {
+    const copy = path.join(copies, name);
+    cloneTree(f.repo, copy);
+    return enqueueBackgroundUpdate({ root: f.root, repo: copy, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, antigravity: true,
+      env: { ...f.env, MONO_UPDATE_OWN_COPY: copy, ...env }, ...extra }, { launchMode: 'none', ...overrides });
+  };
+  const kept = ['other', f.v12.sha].sort(), withFirst = [...kept, 'first'].sort();
+  const { requestId } = deliver('first'), running = agy.run(requestId);
+  await agy.held(requestId);
+  assert.deepEqual(list(), withFirst, 'a waiting update keeps its copy');
+  assert.equal(deliver('repeat').requestId, requestId);
+  assert.deepEqual(list(), withFirst, 'a repeated delivery joins the waiting update and leaves nothing extra');
+  agy.breakInstall(true); agy.free();
+  assert.equal((await running).state, 'failed');
+  assert.deepEqual(list(), withFirst, 'a failed update keeps its copy');
+
+  let plist = '';
+  const launchctl = args => { if (args[0] === 'bootstrap') plist = fs.readFileSync(args[2], 'utf8'); return { ok: true, status: 0, stdout: '', stderr: '' }; };
+  const retried = deliver('retry', {}, { launchMode: 'launchd', launchctl });
+  assert.deepEqual([retried.requestId, retried.started], [requestId, true]);
+  assert.ok(plist.includes(path.join(copies, 'first/scripts/pack-update.mjs')), 'the retry runs from the copy that stays');
+  agy.breakInstall(false);
+  let atBootout = null;
+  const done = await agy.run(requestId, { launchctl: args => { if (args[0] === 'bootout') atBootout ??= list(); return launchctl(args); } });
+  assert.equal(done.state, 'active', JSON.stringify(done));
+  assert.deepEqual(atBootout, kept, 'removed before launchd may stop the process');
+  assert.deepEqual(list(), kept);
+  const release = readCurrentRelease(defaultReleasesRoot(f.home)); // verifies the folder that started tasks use
+  assert.equal(release.commit, f.v12.sha);
+  assert.equal(readBackgroundUpdateStatus(f.root, requestId).state, 'active');
+  assert.equal(deliver('resent').alreadyActive, true);
+  assert.deepEqual(list(), kept);
+
+  // Another request for the same release has its own copy; a copy nobody claimed is never removed.
+  const next = deliver('next', { breaking: true }), manual = deliver('manual', { env: { MONO_UPDATE_OWN_COPY: '' } });
+  assert.equal((await agy.run(next.requestId)).state, 'active');
+  assert.equal(agy.status(manual.requestId).state, 'active', JSON.stringify(agy.status(manual.requestId)));
+  assert.deepEqual(list(), [...kept, 'manual'].sort());
+  // A checkout outside release-copies does not become removable even when it is named as one.
+  const outside = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v13.tag, home: f.home, env: { ...f.env, MONO_UPDATE_OWN_COPY: f.repo } }, { launchMode: 'none' });
+  assert.equal(readJson(updateRequestPath(f.root, outside.requestId)).ownCopy, undefined);
+
+  // An interrupted update keeps its copy; if someone deleted it, a new delivery starts over from the new one.
+  const cut = deliver('cut', { issue: 'MONO-7' });
+  atomicJson(updateStatusPath(f.root, cut.requestId), { ...agy.status(cut.requestId), state: 'preparing', publisher: null });
+  assert.equal(deliver('cut-again', { issue: 'MONO-7' }).requestId, cut.requestId);
+  assert.ok(list().includes('cut') && !list().includes('cut-again'));
+  fs.rmSync(path.join(copies, 'cut'), { recursive: true });
+  const fresh = deliver('cut-new', { issue: 'MONO-7' });
+  assert.notEqual(fresh.requestId, cut.requestId);
+  assert.ok(list().includes('cut-new'));
 });
 
 test('MONO-1123: a background job that cannot start is reported instead of waiting forever', async t => {
