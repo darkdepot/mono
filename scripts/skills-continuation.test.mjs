@@ -170,7 +170,7 @@ test('codex: a continued stage changes only MCP servers and keeps marketplace se
   for(const kept of ['model = "x"','[marketplaces.mono-marketplace]','source = "/pack"','[plugins."mono@mono-marketplace"]','enabled = true'])assert.ok(config.includes(kept),kept);
   assert.doesNotMatch(config,/"old"|A = "1"/);
   assert.match(config,/\[mcp_servers\.linear\]\nurl = "https:\/\/mcp\.linear\.app\/mcp"\nenabled = false/);
-  assert.match(config,/\[mcp_servers\.stage_driver\]\ndefault_tools_approval_mode = "approve"\ncommand = "node"\nargs = \["new"\]/);
+  assert.match(config,/\[mcp_servers\.stage_driver\]\nrequired = true\ndefault_tools_approval_mode = "approve"\ncommand = "node"\nargs = \["new"\]/);
   assert.match(config,/\[mcp_servers\.monotest\]/);
  }finally{fs.rmSync(home,{recursive:true,force:true});}
 });
