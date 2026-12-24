@@ -136,7 +136,10 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
     if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
       return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;
-    const state = snapshot ?? read(path.join(root, 'qa/state.json')), task = state.tasks?.[issue];
+    const stateFile = path.join(root, 'qa/state.json');
+    // No host state yet: the tester has not started. The code keeps the answer `waiting`.
+    if (!snapshot && !fs.existsSync(stateFile)) throw Object.assign(new Error('QA: ждёт проверки тестировщиком'), { code: 'ENOENT' });
+    const state = snapshot ?? read(stateFile), task = state.tasks?.[issue];
     need(task && task.head === head && sha(head), 'current task/head missing from host state');
     need(task.project === null || (typeof task.project === 'string' && task.project.trim()), 'task project must be explicit');
     need(['ship', 'main-final'].includes(mode), 'mode must be ship or main-final');

@@ -883,3 +883,12 @@ test('MONO-1168: delivery-state --help lists qa-status', () => {
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /\bqa-status\b/);
 });
+
+test('MONO-1199: delivery-state names an unknown or missing command', () => {
+  const run = (...args) => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), ...args], { encoding: 'utf8' });
+  for (const [args, message] of [[['gone-command'], 'unknown command gone-command'], [['gone-command', '--root', '/x'], 'unknown command gone-command'], [[], 'no command given']]) {
+    const res = run(...args);
+    assert.equal(res.status, 1);
+    assert.equal(res.stderr, `delivery-state: ${message}; see --help\n`);
+  }
+});

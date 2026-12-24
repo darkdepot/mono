@@ -363,7 +363,7 @@ test('waiting and failed diagnostics contain exactly one QA prefix through both 
       assert.equal(error.message.match(/QA:/g)?.length, 1); return true;
     });
   };
-  check('waiting', /state.json/);
+  check('waiting', /^QA: (waiting: )?ждёт проверки тестировщиком$/);
   f.state.tasks[f.issue].head = 'bad'; f.saveState();
   check('failed', /current task\/head/);
 });
@@ -932,7 +932,7 @@ const at = minutes => new Date(Date.parse('2026-11-29T17:51:00Z') + minutes * 60
 function passGate(t) {
   const f = kindGate(t, structuredClone(passData));
   // Steps and pauses name their pass (MONO-529 review 3); every pass of these tests is pass 1 when it steps.
-  const proof = path.join(f.root, 'proof.txt'); fs.writeFileSync(proof, 'seen');
+  const proof = path.join(f.root, 'qa', f.issue, f.head, 'proof.txt'); fs.writeFileSync(proof, 'seen');
   const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task', pass: 1, shipCertificate: f.input.shipCertificate, evidence: [proof] };
   const publish = pass => { f.cert.pass = pass; f.save(); };
   return { ...f, proof, base, publish, progress: () => JSON.parse(fs.readFileSync(progressFile(f.root, f.issue, f.head, 'task'), 'utf8')) };
@@ -986,8 +986,35 @@ test('MONO-521 another key (recipe, expectations) starts the current list from n
   assert.equal(qaDeliveryState({ ...f.input, config }).state, 'waiting');
 });
 
+test('MONO-1199: a risky task without host QA state says it waits for the tester', t => {
+  const f = fixture(t), configFile = path.join(f.root, 'config.json'), report = path.join(f.root, 'ship.json');
+  fs.writeFileSync(configFile, JSON.stringify(f.config));
+  fs.writeFileSync(report, JSON.stringify({ issue: f.issue, head: f.head, certificate: f.input.shipCertificate }));
+  const status = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status', '--root', f.root,
+    '--config', configFile, '--report', report], { encoding: 'utf8' });
+  assert.equal(status.status, 2, status.stderr);
+  const { state, reason, waitingOn } = JSON.parse(status.stdout);
+  assert.deepEqual({ state, reason, waitingOn }, { state: 'waiting', reason: 'QA: ждёт проверки тестировщиком', waitingOn: 'other' });
+});
+
+test('MONO-1199: progress step names evidence outside the pass folder at once', t => {
+  const f = passGate(t), outside = path.join(f.root, 'outside.txt'), linked = path.join(path.dirname(f.proof), 'linked.txt');
+  fs.writeFileSync(outside, 'seen'); fs.symlinkSync(outside, linked);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  const step = file => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'progress', 'step', '--root', f.root,
+    '--issue', f.issue, '--head', f.head, '--pass', '1', '--item', 'A1', '--result', 'passed', '--evidence', file], { encoding: 'utf8' });
+  for (const file of [outside, linked]) {
+    const refused = step(file);
+    assert.equal(refused.status, 1);
+    assert.ok(refused.stderr.includes(`evidence is outside the pass folder: ${file}; save it in ${f.expected.evidenceRoot}`), refused.stderr);
+  }
+  assert.deepEqual(f.progress().results, {}, 'nothing is recorded');
+  const accepted = step(f.proof); assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(f.progress().results.A1.result, 'passed');
+});
+
 test('MONO-1135: a continued pass keeps only passed items with their evidence in place; the rest is checked again', t => {
-  const f = passGate(t), gone = path.join(f.root, 'gone.txt');
+  const f = passGate(t), gone = path.join(path.dirname(f.proof), 'gone.txt');
   const launch = now => openQaPass({ ...f.base, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
     mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.mp4'), now }).progress;
   const step = (item, result, evidence = [f.proof], pass = 1) => recordStep({ ...f.base, pass, item, result, evidence, now: at(1) });
