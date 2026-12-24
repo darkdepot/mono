@@ -186,7 +186,7 @@ export function startPass({ root, config, issue, head, scope, resumeLaunch, now 
 function startLocked({ file, expected, key, issue, head, scope, now, fresh = false, launchId, itemsFile }) {
   const current = readFile(file);
   const unfinished = current && !current.closedAt && sameKey(current.key, key);
-  // Only an unfinished pass on this very key is continued. After a closed one, or on a new build, everything is checked.
+  // Only an unfinished pass on this very key is continued. After a closed one, or on a new build, every item on the current list is checked.
   const results = unfinished ? keptResults(current) : {};
   if (!fresh && unfinished) {
     current.results = results;
