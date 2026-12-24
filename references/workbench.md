@@ -122,7 +122,7 @@ confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <фа�
 1. Назови сессию, войди по началу этого файла с теми же папкой и переменными и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
 2. Подготовь ожидания по [правилам выше](#worker-and-qa-assignments) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани их.
 3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход. Из ответа возьми `launch.id`, `launch.mainVideo` и `progress.pass`. Для `no-behavior` вместо `--main-video` передай `--video-omission-reason <причина>`. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
-4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web` или `mobile`. Запись клади в `evidenceRoot` и переведи: `qa.mjs video --from <запись> --to <launch.mainVideo>`.
+4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web` или `mobile`. Запись клади в `evidenceRoot` и переведи: `qa.mjs video --from <запись> --to <launch.mainVideo>` (отдельная команда, без общих `--root`, `--issue`, `--head`, `--scope`).
 5. Сохрани отчёт и закрой проход. Дальше иди только при `action: closed`; при `waiting` исправь названную причину и повтори `settle`. Опубликуй комментарий с телом из `publication-body` и главное видео в ресурсах задачи, прочитай их обратно, скачай видео и подтверди.
 6. Для `no-behavior` команд `progress` нет, проход закрывает сам отчёт. Комментарий идёт без вложения, `confirm-publication` без `--attachment-id` и `--downloaded-file`, с `--ship-report <файл>`, если отчёт Ship есть.
 

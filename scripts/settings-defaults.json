@@ -13,7 +13,8 @@
         "defaultFamily": "gpt",
         "hostFamily": "other",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" },
+        "antigravity": { "model": "gemini-4-neon", "effort": "high" }
       },
       "second-voice-alt": {
         "defaultFamily": "claude",
@@ -41,13 +42,15 @@
         "defaultFamily": "claude",
         "hostFamily": "same",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" },
+        "antigravity": { "model": "gemini-4-neon", "effort": "high" }
       },
       "scout": {
         "defaultFamily": "claude",
         "hostFamily": "same",
         "claude": { "model": "sonnet", "effort": "medium" },
-        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" },
+        "antigravity": { "model": "gemini-4-neon", "effort": "high" }
       },
       "qa": {
         "defaultFamily": "claude",
@@ -106,10 +109,6 @@
       }
     },
     "hostFamilies": { "claude-code": "claude", "codex": "gpt" },
-    "unreleasedGptRoles": [
-      "stage-idea", "stage-research", "stage-discovery", "stage-design", "stage-tech-evaluation", "stage-handoff", "scout"
-    ],
-    "claudeCodeGptScoutKinds": [],
     "claudeModels": {
       "claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
       "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],

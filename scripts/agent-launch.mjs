@@ -15,7 +15,7 @@ import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
@@ -25,6 +25,10 @@ import { checkLaunch, after } from './workbench.mjs';
 const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
 const hosts = ['claude-code', 'codex'];
+// The helper built into each host's program, and the process of each program.
+const NATIVE = { 'claude-code': ['claude', 'claude-agent'], codex: ['codex', 'codex-agent'] };
+const PROCESSES = { claude: 'claude-cli', codex: 'codex-cli', antigravity: 'agy-cli' };
+const isHelper = role => ['scout', 'idea-helper'].includes(role);
 const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
 export const SECOND_VOICE_STALL_NOTIFY_SEC = 1800;
 const SECOND_VOICE_STALL_NOTIFY_MS = SECOND_VOICE_STALL_NOTIFY_SEC * 1000;
@@ -39,7 +43,7 @@ export function runSecondVoiceProcess(
     stallNotifyMs = SECOND_VOICE_STALL_NOTIFY_MS,
     stallSec = stallNotifyMs / 1000,
     maxBuffer = 16 * 1024 * 1024,
-    onStall = info => console.error(`warning: second-voice silent for ${info.silentSec} s (no progress); still running`),
+    onStall = info => console.error(`warning: ${command} silent for ${info.silentSec} s (no progress); still running`),
     onStdout = () => {},
     onSpawn = () => {},
     signal = null,
@@ -190,7 +194,7 @@ export function renderAgentDefinition(text, route) {
 export function agentRoute({ role, host, file, profile }, settings) {
   if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
   const defaults = packDefaults(packRoot).models;
-  if (!['scout', 'second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
+  if (!isHelper(role) && !['second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
     throw new Error('неизвестная роль запуска: ' + role);
   }
   let config, route;
@@ -202,7 +206,7 @@ export function agentRoute({ role, host, file, profile }, settings) {
     reject(role, { model }, error.message);
   }
   // `gemini-4-neon-low` without its own effort field means low, not the role's default.
-  const named = isStage(role) && route.engine === 'antigravity' && config.models?.roles?.[role]?.effort === undefined
+  const named = route.engine === 'antigravity' && config.models?.roles?.[role]?.effort === undefined
     ? sessionModel(route.engine, route.model).effort : null;
   return named ? { ...route, effort: named } : route;
 }
@@ -211,30 +215,23 @@ const reject = (role, route, reason) => { throw new Error(`${role} (${route.mode
 
 const isStage = role => /^stage-/u.test(role);
 
-function launchMode({ role, kind, host, delegated, name }, route, workbench) {
-  if (role === 'second-voice') return route.engine + '-cli';
+function launchMode({ role, kind, host, delegated, definition, name }, route, workbench) {
+  const [engine, agent] = NATIVE[host];
+  if (role === 'second-voice') return PROCESSES[route.engine];
   if (role === 'qa') {
     if (route.engine === 'codex') return 'codex-cli';
     return host === 'claude-code' ? 'claude-agent' : 'claude-cli';
   }
-  if (role !== 'scout') {
-    if (workbench && route.engine !== 'claude') {
-      // A standalone issue borrows the handoff role but is no project stage.
-      if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
-      return 'workbench-session';
-    }
-    if (route.engine === 'antigravity') {
-      if (name === 'mono:issue') reject(role, route, 'mono:issue на Antigravity не запускается');
-      return 'agy-cli';
-    }
-    if (route.engine === 'codex') return host === 'codex' ? 'codex-agent' : 'codex-cli';
-    return host === 'claude-code' ? 'claude-agent' : 'claude-cli';
-  }
-  if (!kinds.includes(kind)) reject(role, route, 'укажите вид разведчика: code, linear или web');
-  if (route.engine === 'claude') {
-    return host === 'claude-code' && (delegated || shortClaudeModel.test(route.model)) ? 'claude-agent' : 'claude-cli';
-  }
-  return host === 'codex' ? 'codex-agent' : 'codex-cli';
+  if (isHelper(role)) {
+    if (role === 'scout' && !kinds.includes(kind)) reject(role, route, 'укажите вид разведчика: code, linear или web');
+    // The Agent call takes only a short Claude name: an exact version needs a definition that names it, or a process.
+    if (agent === 'claude-agent' && !shortClaudeModel.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
+  } else if (workbench && route.engine !== 'claude') {
+    // A standalone issue borrows the handoff role but is no project stage.
+    if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
+    return 'workbench-session';
+  } else if (route.engine === 'antigravity' && name === 'mono:issue') reject(role, route, 'mono:issue на Antigravity не запускается');
+  return route.engine === engine ? agent : PROCESSES[route.engine];
 }
 
 function checkDefinition(options, route, workbench) {
@@ -288,9 +285,10 @@ export async function launchView({ role, host, file, workbench }) {
     if (errors.length || worker) return errors[0] ?? null;
     if (role === 'second-voice') return null;
     if (isStage(role)) return !workbench || isNativeRoute(route) ? null : `${route.model}: Workbench открывает этап только по подписке`;
-    if (workbench && !(isNativeRoute(route) && ['claude', role === 'qa' && 'codex'].includes(route.engine)))
-      return `${route.model}: Workbench запускает эту роль только на Claude${role === 'qa' ? ' или Codex' : ''} по подписке`;
-    if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent') return null;
+    if (workbench && !isNativeRoute(route)) return `${route.model}: Workbench запускает эту роль только по подписке`;
+    // QA has its own session there: only its helper outside is bound to short names.
+    if (workbench && role === 'qa') return ['claude', 'codex'].includes(route.engine) ? null : `${route.model}: Workbench запускает эту роль только на Claude или Codex`;
+    if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent' || role === 'idea-helper') return null;
     const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
     return !model || /^(opus|sonnet|haiku|fable)$/u.test(model) ? null
       : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
@@ -307,9 +305,11 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route, workbench);
-  if (workbench && !voice && !['claude-agent', 'workbench-session'].includes(mode)) reject(options.role, route, 'Workbench требует установленную роль Claude');
+  if (workbench && !voice && !(isHelper(options.role) && mode.endsWith('-cli')) && !['claude-agent', 'workbench-session'].includes(mode)) reject(options.role, route, 'Workbench требует установленную роль Claude');
   let agentParams;
-  if (mode === 'claude-agent') {
+  // The idea helper has no definition of its own: the task goes to an ordinary helper of the host.
+  if (mode === 'claude-agent' && options.role === 'idea-helper' && !options.definition) agentParams = { model: route.model, effort: route.effort };
+  else if (mode === 'claude-agent') {
     const pluginRole = isPluginRole(options.name) ? PLUGIN_ROLES[options.name] : null;
     if (pluginRole && (pluginRole.role !== options.role || (options.kind && pluginRole.kind !== options.kind))) {
       reject(options.role, route, `имя плагинной роли ${options.name} не совпадает с ролью запуска`);
@@ -504,20 +504,6 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   return { model, effort, session, evidence: init ? 'init + assistant' : 'assistant' };
 }
 
-export async function runScout(options) {
-  if (options.role !== 'scout') throw new Error('scout: для запуска нужна роль разведчика');
-  const route = await prepareAgentLaunch(options);
-  const { kind } = options;
-  if (!['claude-cli', 'codex-cli'].includes(route.mode)) reject(route.role, route, 'для этой роли используйте ' + route.mode);
-  const source = definitionParts(fs.readFileSync(path.join(packRoot, 'agents', kind + '-scout.md'), 'utf8'));
-  const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
-  if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
-  const prefix = [source.body, task].filter(Boolean).join('\n\n') + '\n\n';
-  if (route.mode === 'codex-cli') return runCodexPrint(route, options, prefix);
-  const args = ['--model', route.model, ...(options['mcp-config'] ? ['--mcp-config', options['mcp-config']] : [])];
-  return runClaudePrint(route, options, args, prefix);
-}
-
 export function sessionTranscript(id, cwd, env) {
   const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
   const slug = cwd.replace(/[^a-zA-Z0-9]/gu, '-');
@@ -541,64 +527,6 @@ const programErrors = (name, program = name) => ({
 });
 const claudeErrors = programErrors('Claude', 'Claude Code');
 const codexErrors = programErrors('Codex');
-
-function claudePrintFailure(result, launchArgs) {
-  const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
-  if (cause) return claudeErrors[cause];
-  // Only report an option we passed. Other stderr can contain private paths,
-  // tool output or authentication details.
-  const option = /^(?:error:\s*)?(?:unknown|unrecognized) (?:option|flag) ['"]?(--[a-z-]+)\b/imu.exec(result.stderr ?? '')?.[1];
-  if (launchArgs.includes(option)) return `Claude Code не поддерживает параметр ${option}`;
-  if (result.error) return `ошибка запуска Claude Code (${result.error.code ?? 'неизвестная причина'})`;
-  if (result.signal) return `Claude Code остановлен сигналом ${result.signal}`;
-  return result.status !== 0 ? `Claude Code вернул код ${result.status}` : 'Claude Code не вернул итог запуска';
-}
-
-async function runClaudePrint(route, options, args, prefix = '') {
-  const env = { ...process.env, [BOUND_PACK_ENV]: boundPackRoot() ?? packRoot };
-  const prompt = fs.readFileSync(options.prompt, 'utf8');
-  if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
-  const log = fs.openSync(options.log, 'wx', 0o600);
-  const id = randomUUID();
-  const printArgs = ['-p', '--verbose', '--output-format', 'stream-json', '--session-id', id, '--effort', route.effort, ...args];
-  let result;
-  try {
-    if (route.role === 'second-voice') {
-      const input = launchTiming(options, { stallSeconds: SECOND_VOICE_STALL_NOTIFY_SEC }) + prefix + prompt;
-      result = await runSecondVoiceProcess('claude', printArgs, {
-        cwd: options.cwd, env, input, stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_MS, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-    } else {
-      const timeout = 300_000;
-      result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt, encoding: 'utf8',
-        timeout, maxBuffer: 16 * 1024 * 1024 });
-    }
-    fs.writeFileSync(log, redactJournal(result.stdout ?? '', env, route));
-  } finally {
-    fs.closeSync(log);
-  }
-  if (result.status !== 0) reject(route.role, route, claudePrintFailure(result, printArgs));
-  const events = parseLog(result.stdout);
-  const end = events.at(-1);
-  const structured = args.includes('--json-schema');
-  if (end?.type !== 'result' || end.is_error !== false || (!structured && !end.result?.trim())) {
-    reject(route.role, route, claudePrintFailure(result, printArgs));
-  }
-  const init = events.find(event => event.type === 'system' && event.subtype === 'init');
-  if (init?.session_id !== id) reject(route.role, route, 'запись запуска Claude не подтвердила идентификатор сессии');
-  let transcriptPath;
-  let transcript;
-  try {
-    const configDir = process.env.CLAUDE_CONFIG_DIR;
-    transcriptPath = sessionTranscript(id, init.cwd ?? options.cwd ?? process.cwd(), { CLAUDE_CONFIG_DIR: configDir });
-    if (transcriptPath) transcript = parseLog(fs.readFileSync(transcriptPath, 'utf8'));
-  } catch (error) {
-    reject(route.role, route, `усилие не подтверждено: запись сессии Claude недоступна (${error.code ?? 'неверный формат'})`);
-  }
-  const proof = verifyAgentModel(events, route, { transcript });
-  return { ...proof, transcript: transcriptPath, result: structured ? end.structured_output : end.result };
-}
 
 const parseLog = text => text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 
@@ -655,59 +583,10 @@ function codexArguments(route, resume) {
     '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`];
 }
 
-function launchTiming(options, timing) {
+function launchTiming(options, budget) {
   const { 'work-started': start, 'delivery-root': root, 'delivery-issue': issue } = options;
   const delivery = root && issue ? deliveryTiming(root, issue) : undefined;
-  const budget = typeof timing === 'object' && timing !== null ? timing : { seconds: timing / 1000 };
   return helperTiming({ start, delivery, ...budget, round: Number(options.round), limit: Number(options['round-limit']) }) + '\n\n';
-}
-
-function runCodexPrint(route, options, prefix = '') {
-  const env = hostCodexEnvironment();
-  const prompt = fs.readFileSync(options.prompt, 'utf8');
-  if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
-  const timeout = 300_000;
-  const args = [...codexArguments(route), '-'];
-  const fd = fs.openSync(options.log, 'wx', 0o600);
-  let result;
-  try {
-    result = spawnSync('codex', args, {
-      cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt,
-      encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024,
-    });
-    fs.writeFileSync(fd, redactJournal(result.stdout ?? '', env, route));
-  } finally { fs.closeSync(fd); }
-  const { events, ...proof } = verifyCodexExecution(result, route, options.log, env);
-  const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
-  if (!final || !String(final.item.text ?? '').trim()) reject(route.role, route, 'Codex не вернул итог запуска');
-  return { ...proof, result: final.item.text };
-}
-
-async function runCodexVoice(route, options) {
-  const { cwd, log, grants = [] } = options;
-  if (path.dirname(log) !== decisionRoots(grants).service)
-    throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
-  protectedLocation(log, 'second-voice --log', grants);
-  const env = hostCodexEnvironment();
-  const schema = path.join(cwd, 'conclusion.json');
-  fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
-  const args = [...codexArguments(route), '--output-schema', schema, '-'];
-  const prompt = fs.readFileSync(options.prompt, 'utf8');
-  if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
-  const fd = fs.openSync(log, 'wx', 0o600);
-  let result;
-  try {
-    const input = launchTiming(options, { stallSeconds: SECOND_VOICE_STALL_NOTIFY_SEC }) + conclusionInstructions + prompt;
-    result = await runSecondVoiceProcess('codex', args, {
-      cwd, env, input, stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_MS, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    fs.writeFileSync(fd, redactJournal(result.stdout ?? '', env, route));
-  } finally { fs.closeSync(fd); }
-  const { events, ...proof } = verifyCodexExecution(result, route, log, env);
-  const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
-  if (!final) reject(route.role, route, 'Codex не вернул заключение');
-  return { ...proof, result: parseJson(final.item.text) };
 }
 
 const UNCONFIRMED = 'не подтверждено';
@@ -792,18 +671,23 @@ export async function runCodexQaPublication(turn, temp, lockFd) {
   }
 }
 
-// `answer` is the last message of the turn, `failed` is the program's own verdict on it.
-const STAGE_PROGRAMS = {
+// `answer` is the last message of the turn, `structured` the same by a schema, `failed` is the program's own verdict on it.
+const claudeResult = turn => turn.findLast(event => event.type === 'result');
+const codexAnswer = turn => turn.findLast(event => event.type === 'item.completed' && event.item?.type === 'agent_message')?.item.text;
+const agyResult = turn => turn.findLast(event => event.event === 'result')?.result;
+const PROGRAMS = {
   claude: { ...workerTransports['claude-cli'], name: 'Claude Code', errors: claudeErrors,
-    answer: turn => turn.findLast(event => event.type === 'result')?.result,
-    failed: turn => turn.findLast(event => event.type === 'result')?.is_error !== false },
+    answer: turn => claudeResult(turn)?.result, structured: turn => claudeResult(turn)?.structured_output,
+    failed: turn => claudeResult(turn)?.is_error !== false },
   codex: { ...workerTransports['codex-cli'], name: 'Codex', errors: codexErrors,
-    answer: turn => turn.findLast(event => event.type === 'item.completed' && event.item?.type === 'agent_message')?.item.text,
+    answer: codexAnswer, structured: turn => parseJson(codexAnswer(turn)),
     failed: turn => codexTurnFailed(turn) || !turn.some(event => event.type === 'turn.completed') },
+  // Antigravity may put words around the JSON in `response`: only the schema output is the answer.
   antigravity: { ...workerTransports['agy-cli'], name: 'Antigravity', errors: programErrors('Antigravity'),
-    answer: turn => turn.findLast(event => event.event === 'result')?.result?.response,
-    failed: turn => turn.findLast(event => event.event === 'result')?.result?.status !== 'SUCCESS' },
+    answer: turn => agyResult(turn)?.response, structured: turn => agyResult(turn)?.structured_output,
+    failed: turn => agyResult(turn)?.status !== 'SUCCESS' },
 };
+const SIGNED_OUT = /not (?:logged|signed) in(?! to\b)|please (?:sign in|run \/login)|(?<!proxy )authentication (?:required|expired)|\bUNAUTHENTICATED\b|\b401 Unauthorized\b/iu;
 // The program's own journal of a session: Antigravity has none with the model in it.
 function stageJournal({ route, session, cwd }) {
   const file = route.engine === 'codex' ? codexRollout(session) : route.engine === 'claude' ? sessionTranscript(session, cwd, process.env) : null;
@@ -818,6 +702,62 @@ function stageModel(saved, start, earlier) {
   } catch {}
   return { model: seen.model ?? UNCONFIRMED, effort: seen.effort ?? UNCONFIRMED };
 }
+// One turn of the chosen program, for a stage and a one-shot helper alike. `reason` says why there is no answer to use.
+async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema, log, fd, onSession = () => {}, ...watch }) {
+  const program = PROGRAMS[route.engine], env = { ...program.environment(route), [BOUND_PACK_ENV]: pack };
+  const { command, args, stdin } = route.engine === 'codex' ? { command: 'codex', args: codexArguments(route, resume), stdin: prompt }
+    : program.invocation({ thread_id: resume ?? (route.engine === 'claude' ? randomUUID() : null), packRoot: pack,
+      model_launch: { model_parameter: route.model, effort_parameter: route.effort } }, { prompt, resume });
+  if (schema && route.engine !== 'codex') args.push('--json-schema', JSON.stringify(schema));
+  else if (schema) {
+    const file = path.join(cwd, 'schema.json');
+    fs.writeFileSync(file, JSON.stringify(schema));
+    args.push('--output-schema', file);
+  }
+  if (route.engine === 'codex') args.push('-');
+  const redact = value => typeof value === 'string' ? redactSecrets(value, env, route, SECRET_FORMATS) : value;
+  // Redacting the values, not the line, keeps the journal readable as JSON.
+  const clean = value => JSON.stringify(value, (_, entry) => redact(entry));
+  const decoder = new StringDecoder('utf8'), events = [];
+  let rest = '', start = {}, session = null;
+  const take = line => {
+    if (!line.trim()) return;
+    const event = parseJson(line);
+    fs.appendFileSync(fd, (event === undefined ? redact(line) : clean(event)) + '\n');
+    if (!event || typeof event !== 'object') return;
+    events.push(event);
+    const id = program.startIdentity(event)?.thread_id;
+    if (!id) return;
+    start = event;
+    session = id;
+    onSession(id);
+  };
+  const result = await runSecondVoiceProcess(command, args, { ...watch, cwd, env, input: stdin, maxBuffer: Infinity,
+    onStdout: data => {
+      const lines = (rest + decoder.write(data)).split('\n');
+      rest = lines.pop();
+      lines.forEach(take);
+    } });
+  take(rest);
+  const turn = events.slice(Math.max(0, events.findLastIndex(event => event.type === 'turn.started')));
+  const answer = schema ? program.structured(turn) : program.answer(turn), failed = program.failed(turn);
+  const answered = schema ? answer !== null && typeof answer === 'object' : typeof answer === 'string' && answer.trim() !== '';
+  let reason = null;
+  if (result.status !== 0 || !answered || !(session ?? resume) || failed) {
+    fs.writeFileSync(log + '.stderr.log', redact(result.stderr), { mode: 0o600 });
+    const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
+    // A line about an MCP server is that server's login, not the program's.
+    const errors = [...result.stderr.split('\n').filter(line => !/\bmcp\b/iu.test(line)), failed ? JSON.stringify([claudeResult(turn), turn.at(-1)]) : ''];
+    reason = cause ? program.errors[cause] : result.error ? `ошибка запуска ${program.name} (${result.error.code})`
+      : result.signal ? `${program.name} остановлен сигналом ${result.signal}`
+        : errors.some(line => SIGNED_OUT.test(line)) ? `нет входа в ${program.name}`
+          : result.status ? `${program.name} вернул код ${result.status}`
+            : failed && events.length ? `${program.name} завершил ход с ошибкой`
+              : !answered ? `${program.name} не вернул ${schema ? 'заключение по схеме' : 'ответ'}` : `${program.name} не назвал сессию`;
+  }
+  return { reason, answered, start, session: session ?? resume, answer: answered ? JSON.parse(clean(answer)) : null };
+}
+
 async function runStage(options) {
   const { resume } = options, log = path.resolve(options.log), file = log + '.session.json';
   const old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
@@ -831,32 +771,11 @@ async function runStage(options) {
     text.push(stage.task);
   }
   if (options.prompt) text.push(fs.readFileSync(options.prompt, 'utf8'));
-  const { route, cwd } = saved, prompt = text.join('\n\n'), program = STAGE_PROGRAMS[route.engine];
+  const { route } = saved, prompt = text.join('\n\n');
   if (!prompt.trim()) throw new Error('stage: передайте ответ владельца файлом в --prompt');
-  const env = { ...program.environment(route), [BOUND_PACK_ENV]: saved.packRoot };
-  const { command, args, stdin } = route.engine === 'codex' ? { command: 'codex', args: [...codexArguments(route, resume), '-'], stdin: prompt }
-    : program.invocation({ thread_id: resume ?? (route.engine === 'claude' ? randomUUID() : null), packRoot: saved.packRoot,
-      model_launch: { model_parameter: route.model, effort_parameter: route.effort } }, { prompt, resume });
   fs.mkdirSync(path.dirname(log), { recursive: true });
-  const fd = fs.openSync(log, 'a', 0o600);
-  const redact = value => typeof value === 'string' ? redactSecrets(value, env, route, SECRET_FORMATS) : value;
-  const decoder = new StringDecoder('utf8'), events = [];
-  let rest = '', start = {}, session = saved.session, earlier = 0;
-  const save = change => atomicJson(file, Object.assign(saved, change));
-  const take = line => {
-    if (!line.trim()) return;
-    const event = parseJson(line);
-    // Redacting the values, not the line, keeps the journal readable as JSON.
-    fs.appendFileSync(fd, (event === undefined ? redact(line) : JSON.stringify(event, (_, value) => redact(value))) + '\n');
-    if (!event || typeof event !== 'object') return;
-    events.push(event);
-    const id = program.startIdentity(event)?.thread_id;
-    if (!id) return;
-    start = event;
-    session = id;
-    if (!saved.session) save({ session });
-  };
-  let result;
+  const fd = fs.openSync(log, 'a', 0o600), save = change => atomicJson(file, Object.assign(saved, change));
+  let turn, earlier = 0;
   try {
     if (old?.process) {
       // Every refusal is behind. A killed command leaves its program running; two of them must not share a session.
@@ -866,31 +785,46 @@ async function runStage(options) {
     }
     // An unreadable journal leaves the model unconfirmed, it does not stop the stage.
     if (resume) try { earlier = stageJournal(saved).length; } catch { earlier = Infinity; }
-    result = await runSecondVoiceProcess(command, args, { cwd, env, input: stdin, stallNotifyMs: 0, maxBuffer: Infinity,
-      onSpawn: started => save({ process: started }),
-      onStdout: data => {
-        const lines = (rest + decoder.write(data)).split('\n');
-        rest = lines.pop();
-        lines.forEach(take);
-      } });
-    take(rest);
+    turn = await runTurn(saved, { prompt, resume, log, fd, stallNotifyMs: 0,
+      onSpawn: started => save({ process: started }), onSession: session => { if (!saved.session) save({ session }); } });
   } finally { fs.closeSync(fd); }
-  const turn = events.slice(Math.max(0, events.findLastIndex(event => event.type === 'turn.started')));
-  const answer = program.answer(turn), answered = typeof answer === 'string' && answer.trim() !== '';
-  if (result.status !== 0 || !answered || !saved.session || program.failed(turn)) {
-    fs.writeFileSync(log + '.stderr.log', redact(result.stderr), { mode: 0o600 });
-    const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
-    const reason = cause ? program.errors[cause] : result.error ? `ошибка запуска ${program.name} (${result.error.code})`
-      : result.signal ? `${program.name} остановлен сигналом ${result.signal}`
-        : result.status ? `${program.name} вернул код ${result.status}`
-          : !answered ? `${program.name} не вернул ответ`
-            : !saved.session ? `${program.name} не назвал сессию` : `${program.name} завершил ход с ошибкой`;
-    reject(route.role, route, `${reason}. ${answered ? 'Ответ этапа сохранён в журнале' : 'Журнал'}: ${log}` + (saved.session ? `. Продолжить: --resume ${saved.session}` : ''));
-  }
+  const { reason, answered, start, session, answer } = turn;
+  if (reason) reject(route.role, route, `${reason}. ${answered ? 'Ответ этапа сохранён в журнале' : 'Журнал'}: ${log}` +
+    (saved.session ? `. Продолжить: --resume ${saved.session}` : ''));
   // A failed turn leaves the session it was resumed from.
   if (session !== saved.session) save({ session });
   return { role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort,
-    session, ...stageModel(saved, start, session === resume ? earlier : 0), log, result: redact(answer) };
+    session, ...stageModel(saved, start, session === resume ? earlier : 0), log, result: answer };
+}
+
+// One task to a fresh session of the chosen program, one answer: a scout, the idea helper or the second voice.
+async function askOnce(route, options, { cwd = process.cwd(), schema, prefix = '', budget }) {
+  if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала в --log и файл задания в --prompt');
+  const prompt = fs.readFileSync(options.prompt, 'utf8'), log = path.resolve(options.log), job = { route, cwd, packRoot };
+  if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
+  const fd = fs.openSync(log, 'wx', 0o600);
+  let turn;
+  try { turn = await runTurn(job, { prompt: launchTiming(options, budget) + prefix + prompt, schema, log, fd }); }
+  finally { fs.closeSync(fd); }
+  if (turn.reason) reject(route.role, route, `${turn.reason}. Журнал: ${log}`);
+  const { session, start, answer } = turn, { model, effort } = stageModel({ ...job, session }, start, 0);
+  // Unknown is said as unknown; an answer of another model is not passed off as the chosen one's.
+  const asked = sessionModel(route.engine, route.model, route.effort);
+  if (model !== UNCONFIRMED && !observedClaudeModel(model, asked.model)) reject(route.role, route, `ответила другая модель: ${model}. Журнал: ${log}`);
+  if (effort !== UNCONFIRMED && effort !== asked.effort)
+    reject(route.role, route, `усилие не совпадает (записано ${effort}, ожидалось ${asked.effort}). Журнал: ${log}`);
+  return { role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort, session, model, effort, log, result: answer };
+}
+
+async function runHelper(options) {
+  if (!isHelper(options.role)) throw new Error('scout: для запуска нужна роль scout или idea-helper');
+  const { mode, ...route } = await prepareAgentLaunch(options);
+  if (!mode.endsWith('-cli')) reject(route.role, route, 'для этой роли используйте ' + mode);
+  const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
+  if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
+  const body = route.role === 'scout' ? definitionParts(fs.readFileSync(path.join(packRoot, 'agents', options.kind + '-scout.md'), 'utf8')).body
+    : 'Собери факты по заданию. Только чтение: ничего не меняй и не записывай.';
+  return askOnce(route, options, { prefix: [body, task].filter(Boolean).join('\n\n') + '\n\n', budget: { seconds: 300 } });
 }
 
 async function runSecondVoice(options) {
@@ -905,10 +839,10 @@ async function runSecondVoice(options) {
   };
   verifySettings();
   const launch = { ...options, role: 'second-voice' };
-  const { role, mode, ...selected } = await prepareAgentLaunch(launch);
+  const { role, mode: _mode, ...selected } = await prepareAgentLaunch(launch);
   const route = { role, ...selected };
   const authorFamily = options['author-family'];
-  if (!['gpt', 'claude'].includes(authorFamily)) reject(route.role, route, 'укажите семью автора содержания: gpt или claude');
+  if (!['gpt', 'claude', 'antigravity'].includes(authorFamily)) reject(route.role, route, 'укажите семью автора содержания: gpt, claude или antigravity');
   if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала и файл задания');
   const log = path.resolve(options.log), prompt = path.resolve(options.prompt);
   const { service } = decisionRoots(grants);
@@ -917,28 +851,26 @@ async function runSecondVoice(options) {
   if (path.dirname(prompt) !== service || fs.realpathSync(prompt) !== prompt)
     throw new Error('second-voice --prompt: save the draft in ~/.mono-agent-workflow/decisions');
   protectedInput(prompt, 'second-voice --prompt', grants);
-  const invocation = { ...options, grants, cwd: decisionScratch('mono-second-voice-', grants), log, prompt };
+  const cwd = decisionScratch('mono-second-voice-', grants);
   try {
-    const { result, ...proof } = mode === 'codex-cli' ? await runCodexVoice(route, invocation)
-      : await runClaudePrint(route, invocation, ['--model', route.model,
-        '--json-schema', JSON.stringify(conclusionSchema)], conclusionInstructions);
+    const { result, ...proof } = await askOnce(route, { ...options, log, prompt }, { cwd, schema: conclusionSchema,
+      prefix: conclusionInstructions, budget: { stallSeconds: SECOND_VOICE_STALL_NOTIFY_SEC } });
     if (!['approve', 'block'].includes(result?.verdict) || typeof result.conclusion !== 'string' || !result.conclusion.trim()) {
       reject(route.role, route, 'заключение отсутствует или не содержит вердикт и вывод');
     }
     verifySettings();
     if (!isDeepStrictEqual(agentRoute(launch), selected)) reject(role, route, 'маршрут изменился во время проверки. Проверьте заново');
-    return { role, engine: route.engine, requestedModel: route.model, ...proof,
-      verdict: result.verdict, conclusion: result.conclusion.trim(), log: invocation.log,
-      ...(authorFamily === engineFamily(route.engine) ? { recordNote: 'противовес той же семьи' } : {}) };
+    return { ...proof, verdict: result.verdict, conclusion: result.conclusion.trim(),
+      ...(authorFamily === modelFamily(route, packRoot) ? { recordNote: 'противовес той же семьи' } : {}) };
   } catch (error) {
     if (error.message.startsWith(route.role + ' (')) throw error;
     reject(route.role, route, error.message);
-  } finally { fs.rmSync(invocation.cwd, { recursive: true, force: true }); }
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 }
 
 async function main(argv) {
   const [command, ...args] = argv;
-  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
+  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'author-family'];
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue',
     'project', 'title', 'lead', 'open-target', 'open-model', 'resume');
   if (command === 'second-voice') flags.push('root', 'products-root');
@@ -965,7 +897,7 @@ async function main(argv) {
       console.log(JSON.stringify(recordedModel(liveLog(fs.readFileSync(options.log, 'utf8')))));
       break;
     case 'scout':
-      console.log(JSON.stringify(await runScout(options)));
+      console.log(JSON.stringify(await runHelper(options)));
       break;
     case 'second-voice': {
       const result = await runSecondVoice(options);

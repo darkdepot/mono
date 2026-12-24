@@ -689,6 +689,13 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   const selected = ok(voice(f.file));
   assert.deepEqual([selected.mode, selected.model, selected.effort], ['codex-cli', model, effort]);
   refused(voice(write(path.join(f.cwd, 'other.json'), {})), /demo.*second-voice/, 1);
+  // Another program for a short helper is a process of that program, not a refusal.
+  const choices = path.join(f.cwd, 'foreign.json');
+  for (const [engine, mode] of [['codex', 'codex-cli'], ['antigravity', 'agy-cli']]) {
+    write(choices, { models: { roles: { scout: { engine }, 'idea-helper': { engine } } } });
+    for (const role of ['scout', 'idea-helper'])
+      assert.equal(ok(f.run([agents, 'check', '--host', 'claude-code', '--role', role, '--kind', 'code', '--config', choices])).mode, mode);
+  }
   const bypass = f.run([agents, 'check', '--host', 'codex', '--role', 'scout', '--kind', 'linear', '--config', f.file]);
   assert.notEqual(bypass.status, 0);
   assert.match(bypass.stderr, /Workbench/);

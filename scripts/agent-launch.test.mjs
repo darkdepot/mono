@@ -400,7 +400,8 @@ test('three scout definitions get the scout model and effort without tool lists 
     const options = { role: 'scout', kind, file, host: claudeHost, definition: generated,
       name: kind + '-scout', 'session-started': started };
     assert.equal((await prepareAgentLaunch({ ...options, delegated: true }, goodLogins)).mode, 'claude-agent');
-    assert.equal((await prepareAgentLaunch({ role: 'scout', kind, file, host: claudeHost, delegated: true, name: `mono:${kind}-scout` }, goodLogins)).mode, 'claude-agent');
+    assert.equal((await prepareAgentLaunch({ role: 'scout', kind, file, host: claudeHost, delegated: true, name: `mono:${kind}-scout` }, goodLogins)).mode, 'claude-cli',
+      'the Agent call of a shared role takes no exact version');
     assert.equal((await prepareAgentLaunch(options, goodLogins)).mode, 'claude-cli');
     assert.equal((await prepareAgentLaunch({ ...options, host: 'codex' }, goodLogins)).mode, 'claude-cli');
     f.write(kind + '.md', compiled.replace(/^model: .*$/m, 'model: ' + exact));
@@ -658,10 +659,9 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.equal(code.status, 0, code.stderr);
   assert.equal(JSON.parse(code.stdout).result, 'scout finding');
   assert.equal(JSON.parse(code.stdout).effort, 'low');
-  assert.ok(fs.existsSync(JSON.parse(code.stdout).transcript));
   const launch = JSON.parse(fs.readFileSync(observed, 'utf8'));
   const value = arg => launch.args[launch.args.indexOf(arg) + 1];
-  assert.ok(launch.args.includes('-p'));
+  assert.ok(launch.args.includes('--print'));
   assert.equal(value('--model'), other);
   assert.equal(value('--effort'), 'low');
   for (const forbidden of ['--strict-mcp-config', '--tools', '--allowedTools', '--disallowedTools', '--permission-mode', 'dontAsk'])
@@ -700,14 +700,14 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   const mismatch = run('web', claudeHost, 'web.jsonl');
   assert.equal(mismatch.status, 1);
   assert.equal(mismatch.stdout, '');
-  assert.match(mismatch.stderr, /scout .*не подтвердила модель.*wrong-model/);
+  assert.match(mismatch.stderr, /scout .*ответила другая модель: wrong-model/);
   const web = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.equal(web.args.includes('--tools'), false);
   assert.equal(web.args.includes('--disallowedTools'), false);
 
   for (const [kind, expected] of [
     ['model', /выбранная модель недоступна в Claude Code/],
-    ['option', /Claude Code не поддерживает параметр --effort/],
+    ['option', /Claude Code вернул код 1/],
   ]) {
     f.write('prompt.md', 'stderr ' + kind + ' refusal');
     const refused = run('code', claudeHost, 'stderr-' + kind + '.jsonl');
@@ -725,7 +725,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   f.write('prompt.md', 'missing effort');
   const missingEffort = run('code', claudeHost, 'missing-effort.jsonl');
   assert.equal(missingEffort.status, 0, missingEffort.stderr);
-  assert.equal(JSON.parse(missingEffort.stdout).effort, null);
+  assert.equal(JSON.parse(missingEffort.stdout).effort, 'не подтверждено');
   const missingEffortLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.equal(missingEffortLaunch.args[missingEffortLaunch.args.indexOf('--effort') + 1], 'low');
 });
@@ -767,7 +767,7 @@ if (args.includes('auth')) {
         });
         assert.equal(result.status, 1, result.stderr);
         assert.equal(result.stdout, '');
-        assert.ok(result.stderr.trimEnd().endsWith(`${label} ${reason}`), result.stderr);
+        assert.ok(result.stderr.includes(`${label} ${reason}. Журнал: `), result.stderr);
       }
     });
   }
@@ -787,7 +787,7 @@ test('second voice CLI publishes verified blockers and clears them only on a fre
     const origSpawn = childProcess.spawn;
     childProcess.spawn = (command, args, options) => {
       const child = origSpawn(command, args, options);
-      if (args.includes('-p') || args[0] === 'exec') {
+      if (args.includes('--print') || args[0] === 'exec') {
         let written = '';
         const origWrite = child.stdin.write.bind(child.stdin);
         const origEnd = child.stdin.end.bind(child.stdin);
@@ -1274,7 +1274,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   assert.equal(calls[1].model, gptStageModel);
 });
 
-test('MONO-1081 regression (Astra #758 round 2 item 2): GPT scout and stage redact provider and secret env tokens from journals and rollout copies', t => {
+test('MONO-1081 regression (Astra #758 round 2 item 2): GPT scout and stage redact provider and secret env tokens from journals', t => {
   const f = workspace(t);
   const gptScoutModel = defaults.roles.scout.gpt.model;
   const gptStageModel = defaults.roles['stage-research'].gpt.model;
@@ -1334,7 +1334,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
     '--prompt', prompt, '--log', stageLog], { env, encoding: 'utf8' });
   assert.equal(stageRes.status, 0, stageRes.stderr);
 
-  for (const saved of [scoutLog, scoutLog + '.rollout.jsonl', stageLog]) {
+  for (const saved of [scoutLog, stageLog]) {
     const content = fs.readFileSync(saved, 'utf8');
     assert.ok(content.includes('[REDACTED]'), `${path.basename(saved)} must contain [REDACTED]`);
     for (const secret of leakedValues) {
@@ -1356,10 +1356,16 @@ const mode = fs.existsSync(dir + '/mode') ? fs.readFileSync(dir + '/mode', 'utf8
 const resumed = engine === 'codex' ? after('resume') : after(engine === 'claude' ? '--resume' : '--conversation');
 const session = (mode.startsWith('moved') ? null : resumed ?? after('--session-id')) ?? require('node:crypto').randomUUID();
 fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ engine, args, input, resumed, session, pid: process.pid, cwd: process.cwd(), pack: process.env.MONO_BOUND_PACK_ROOT }) + '\\n');
+// A signed out Claude says so in its result, which is not its last event.
+if (mode === 'broken' && engine === 'claude') { console.log('{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}\\n{"type":"system"}'); process.exit(1); }
 if (mode === 'broken') { console.error('not signed in ' + process.env.GH_TOKEN); process.exit(3); }
 if (mode === 'nameless-hang') { fs.writeFileSync(dir + '/ready', ''); setInterval(() => {}, 1000); return; }
 const model = after('--model'), answer = mode === 'secret' ? 'Design tokens: оставить прежние? Basic Settings. Session: https://linear.app/one. Ключ "lin_api_fixtureStageKey12345", GH ' + process.env.GH_TOKEN : resumed ? 'Записал: ' + input : 'Какой срок?';
 const effort = engine === 'codex' ? args.find(arg => arg.startsWith('model_reasoning_effort=')).split('"')[1] : after('--effort');
+const schema = after(engine === 'codex' ? '--output-schema' : '--json-schema'), worked = mode === 'other-model' ? 'another-model' : model;
+if (schema) JSON.parse(engine === 'codex' ? fs.readFileSync(schema, 'utf8') : schema);
+const verdict = mode === 'off-schema' ? undefined : { verdict: 'block', conclusion: 'Нет срока, ключ lin_api_fixtureStageKey12345' };
+const spoken = !schema ? answer : mode === 'off-schema' ? 'approve' : engine === 'codex' ? JSON.stringify(verdict) : 'Вот заключение: ' + JSON.stringify(verdict);
 const emit = row => console.log(JSON.stringify(row));
 const journal = (file, rows) => { if (mode === 'silent') return; fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(file, rows.map(row => JSON.stringify(row) + '\\n').join('')); };
@@ -1367,23 +1373,23 @@ const turn = 'turn-' + process.pid;
 const rollout = path.join(process.env.CODEX_HOME, 'sessions/2026/rollout-x-' + session + '.jsonl');
 if (engine === 'codex') {
   // The first turn ran on another model, and a compacted turn records its context twice.
-  const context = { type: 'turn_context', payload: { turn_id: turn, model: resumed ? model : model + '-first', effort } };
+  const context = { type: 'turn_context', payload: { turn_id: turn, model: resumed || !input.includes('Ты ведёшь этап') ? worked : model + '-first', effort } };
   journal(rollout, [{ type: 'event_msg', payload: { type: 'task_started', turn_id: turn } }, context, context]);
   if (mode !== 'nameless') emit({ type: 'thread.started', thread_id: session }); emit({ type: 'turn.started' });
 } else if (engine === 'claude') emit({ type: 'system', subtype: 'init', session_id: session, model, cwd: process.cwd() });
-else emit({ event: 'init', conversation_id: session, init: { model } });
+else emit({ event: 'init', conversation_id: session, init: { model: worked } });
 if (mode === 'hang') { fs.writeFileSync(dir + '/ready', ''); setInterval(() => {}, 1000); }
 else if (engine === 'codex') {
   emit({ type: 'item.completed', item: { type: 'error', message: 'notice', severity: mode === 'item-error' ? 'error' : 'warning' } });
-  emit({ type: 'item.completed', item: { type: 'agent_message', text: answer } });
+  emit({ type: 'item.completed', item: { type: 'agent_message', text: spoken } });
   if (mode === 'second-turn') emit({ type: 'turn.started' });
   emit({ type: 'turn.completed' });
   if (mode.endsWith('late-exit')) process.exitCode = 4;
 } else if (engine === 'claude') {
   journal(path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), session + '.jsonl'),
-    [{ type: 'user', message: { content: input } }, { type: 'assistant', session_id: session, effort, message: { model } }]);
-  emit({ type: 'result', is_error: false, result: answer });
-} else emit({ event: 'result', result: { conversation_id: session, status: 'SUCCESS', response: answer } });
+    [{ type: 'user', message: { content: input } }, { type: 'assistant', session_id: session, effort, message: { model: worked } }]);
+  emit({ type: 'result', is_error: false, result: spoken, structured_output: schema ? verdict : undefined });
+} else emit({ event: 'result', result: { conversation_id: session, status: 'SUCCESS', response: spoken, structured_output: schema ? verdict : undefined } });
 `;
 
 function stageFixture(t) {
@@ -1462,7 +1468,7 @@ test('MONO-1223: an unreadable model is not confirmed, and a stopped or failed s
   f.write('mode', 'broken');
   const broken = f.run(choice);
   assert.equal(broken.status, 1);
-  assert.match(broken.stderr, /Codex вернул код 3\. Журнал: /);
+  assert.match(broken.stderr, /нет входа в Codex\. Журнал: /);
   assert.doesNotMatch(broken.stderr, /--resume|not signed in/);
   assert.equal(fs.readFileSync(f.log + '.stderr.log', 'utf8').trim(), 'not signed in [REDACTED]');
 
@@ -1562,4 +1568,79 @@ test('MONO-1223: Antigravity goes on with its model under either name and keeps 
   const { input } = f.calls()[1];
   assert.ok(input.includes('Модель: выбрано gemini-4-neon в antigravity, усилие low».'), input);
   assert.doesNotMatch(input, /не подтверждено|Модель этапа/);
+});
+
+// One-shot helpers on the same fake program. `host` is where the lead's chat is open.
+const helperChoices = { codex: { engine: 'codex', model: defaults.roles.scout.gpt.model, effort: 'low' }, claude: { engine: 'claude', model: other, effort: 'low' },
+  antigravity: { engine: 'antigravity', model: 'gemini-4-neon', effort: 'low' } };
+function helperFixture(t) {
+  const f = stageFixture(t), decisions = path.join(os.homedir(), '.mono-agent-workflow/decisions');
+  let runs = 0;
+  const run = (command, role, choice, { host = claudeHost, where = 'cli', author = 'gpt' } = {}) => {
+    const dir = role === 'second-voice' ? decisions : f.dir, name = `${path.basename(f.dir)}-${++runs}`, prompt = path.join(dir, name + '.md');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(prompt, 'Где задан срок?');
+    const log = path.join(dir, name + '.jsonl');
+    return { log, ...spawnSync(process.execPath, ['--import', terminal, launcher, command, '--role', role, '--host', host, '--config', f.write('product/' + CONFIG_FILE, config({ [role]: choice })),
+      ...(role === 'scout' ? ['--kind', 'code'] : []), ...(role === 'second-voice' ? ['--author-family', author] : []), '--prompt', prompt, '--log', log],
+    { cwd: f.cwd, env: { ...f.env, MONO_HOST: where }, encoding: 'utf8' }) };
+  };
+  return { ...f, run };
+}
+
+test('MONO-1225: a scout and the idea helper answer from any chat on the chosen program', async t => {
+  for (const [host, where] of [[claudeHost, 'cli'], ['codex', 'cli'], [claudeHost, 'workbench']]) for (const role of ['scout', 'idea-helper'])
+    await t.test(`${role}, ${host}, ${where}`, t => {
+      const f = helperFixture(t);
+      for (const [engine, choice] of Object.entries(helperChoices)) {
+        if (host === 'codex' && engine === 'codex') {
+          assert.equal(ok(f.run('check', role, choice, { host, where })).mode, 'codex-agent', 'the same program keeps its own helper');
+          assert.match(f.run('scout', role, choice, { host, where }).stderr, /используйте codex-agent/);
+          continue;
+        }
+        const done = ok(f.run('scout', role, choice, { host, where })), call = f.calls().at(-1);
+        assert.deepEqual([call.engine, done.result, done.model, done.effort], [engine === 'antigravity' ? 'agy' : engine, 'Какой срок?', choice.model, 'low']);
+        assert.match(call.input, /Где задан срок\?/);
+        if (role === 'scout') assert.ok(call.input.includes(fs.readFileSync(path.join(root, 'agents/code-scout.md'), 'utf8').split('---\n')[2].trim()));
+      }
+    });
+  const f = helperFixture(t);
+  const short = ok(f.run('check', 'idea-helper', { model: 'opus', effort: 'low' }, { where: 'workbench' }));
+  assert.deepEqual([short.mode, short.agentParams], ['claude-agent', { model: 'opus', effort: 'low' }]);
+});
+
+test('MONO-1225: the second voice gives its verdict by schema on every program, and the family follows the model', async t => {
+  for (const [engine, choice] of Object.entries(helperChoices)) for (const host of [claudeHost, 'codex']) await t.test(`${engine}, ${host}`, t => {
+    const f = helperFixture(t), blocked = f.run('second-voice', 'second-voice', choice, { host });
+    assert.equal(blocked.status, 1, blocked.stderr);
+    const { verdict, conclusion, model, recordNote } = JSON.parse(blocked.stdout);
+    assert.deepEqual([verdict, conclusion, model, recordNote], ['block', 'Нет срока, ключ [REDACTED]', choice.model, engine === 'codex' ? 'противовес той же семьи' : undefined]);
+    assert.doesNotMatch(blocked.stderr + fs.readFileSync(blocked.log, 'utf8'), /lin_api_/);
+    f.write('mode', 'off-schema');
+    const off = f.run('second-voice', 'second-voice', choice, { host });
+    assert.deepEqual([off.status, off.stdout], [1, '']);
+    assert.match(off.stderr, /second-voice \(.*не вернул заключение по схеме/);
+  });
+  const f = helperFixture(t), inside = { engine: 'antigravity', model: other, effort: 'low' };
+  for (const [author, choice, note] of [['claude', inside, true], ['antigravity', inside, false], ['antigravity', helperChoices.antigravity, true]])
+    assert.equal(JSON.parse(f.run('second-voice', 'second-voice', choice, { author }).stdout).recordNote, note ? 'противовес той же семьи' : undefined);
+});
+
+test('MONO-1225: a helper names a missing login or another model and does not pass off an unknown one', async t => {
+  for (const [engine, choice] of Object.entries(helperChoices)) await t.test(engine, t => {
+    const f = helperFixture(t);
+    for (const [mode, reason] of [['broken', /нет входа в /], ['other-model', /ответила другая модель: another-model/]]) {
+      f.write('mode', mode);
+      const failed = f.run('scout', 'scout', choice);
+      assert.deepEqual([failed.status, failed.stdout], [1, '']);
+      assert.ok(failed.stderr.startsWith(`scout (${choice.model}): `), failed.stderr);
+      assert.match(failed.stderr, reason);
+    }
+    if (engine === 'antigravity') return;
+    f.write('mode', 'silent');
+    assert.equal(ok(f.run('scout', 'scout', choice)).model, 'не подтверждено');
+  });
+  const f = helperFixture(t);
+  f.write('mode', 'late-exit');
+  assert.match(f.run('second-voice', 'second-voice', helperChoices.codex).stderr, /Codex вернул код 4/, 'a verdict of a failed run is not published');
 });
