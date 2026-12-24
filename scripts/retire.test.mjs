@@ -676,7 +676,7 @@ test("MONO-1176 retire removes a1 review folders, leaves a2 untouched and names 
   const a1First = reviewSessionStore(evidenceRoot, { pinsFile: pinsA1, base: "a".repeat(40), contractDigest: "1".repeat(64) });
   const a1Second = reviewSessionStore(evidenceRoot, { pinsFile: pinsA1, base: "b".repeat(40), contractDigest: "2".repeat(64) });
   const a2Store = reviewSessionStore(evidenceRoot, { pinsFile: pinsA2, base: "a".repeat(40), contractDigest: "1".repeat(64) });
-  a1First.codexHome("code-review"); a1Second.codexHome("code-review-checker"); a2Store.codexHome("code-review");
+  a1First.put("code-review", { sessionId: "sess-1" }); a1Second.put("code-review-checker", { sessionId: "sess-1" }); a2Store.put("code-review", { sessionId: "sess-1" });
 
   const res = f.run();
   assertRetired(f, res);
@@ -690,7 +690,7 @@ test("MONO-1176 retire removes a1 review folders, leaves a2 untouched and names 
   f2.entry.evidenceRoot = ev2;
   atomicJson(path.join(f2.root, "workers.json"), { ...f2.workers, [ISSUE]: f2.entry });
   const crashedStore = reviewSessionStore(ev2, { pinsFile: pins2, base: "a".repeat(40), contractDigest: "1".repeat(64) });
-  crashedStore.codexHome("code-review");
+  crashedStore.put("code-review", { sessionId: "sess-1" });
   assert.equal(f2.run({ MONO_RETIRE_CRASH: "after-receipt" }).status, 2);
   assert.equal(fs.existsSync(crashedStore.directory), true);
   const reg = readJson(path.join(f2.root, "workers.json")); delete reg[ISSUE];
@@ -705,7 +705,7 @@ test("MONO-1176 retire still exits 0 and removes entry when review folder cleanu
   const f = fixture(t), evidenceRoot = path.join(f.scratch, "evidence"), pinsA1 = path.join(f.root, "dispatch", `${ISSUE}-a1`, "pins.json");
   atomicJson(pinsA1, { evidenceRoot });
   const store = reviewSessionStore(evidenceRoot, { pinsFile: pinsA1, base: "a".repeat(40), contractDigest: "1".repeat(64) });
-  store.codexHome("code-review");
+  store.put("code-review", { sessionId: "sess-1" });
   fs.chmodSync(store.directory, 0o500);
   try {
     const res = f.run();

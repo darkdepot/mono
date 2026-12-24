@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { isMain, withLock } from "./runtime.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
 import { attemptLockFile, isOwnedCanonicalDir, TEMP_DIR_RE } from "./orchestrator/launch.mjs";
-import { reviewSessionsDirectory } from "./review-rounds.mjs";
+import { dropCodexSession, reviewSessionsDirectory } from "./review-rounds.mjs";
 
 const SWEEP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "cleanup-sweep.mjs");
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
@@ -63,6 +63,7 @@ export function removeReviewSessions(target) {
     if (data?.pinsFile !== pinsFile) continue;
     try {
       fs.rmSync(dir, { recursive: true, force: true });
+      Object.values(data.roles ?? {}).forEach(dropCodexSession);
       result.removed += 1;
     } catch (error) {
       result.failed.push(`${name}: ${oneLine(error)}`);

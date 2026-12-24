@@ -203,23 +203,21 @@ test('MONO-1101: Codex roleInvocation supports persistent session + exec resume,
   const roles = resolveReviewRoles({}, PACK_ROOT);
   const codexRoute = roles['code-review-checker'];
   const schemaFile = path.join(PACK_ROOT, 'scripts/code-review/reviewer.schema.json');
-  const persistHome = path.join(scratch, 'persist-home');
 
   const inv1 = roleInvocation('code-review', codexRoute, {
-    scratch, worktree: env.repo, schemaFile, sessionPersistence: true, codexHome: persistHome,
+    scratch, worktree: env.repo, schemaFile, sessionPersistence: true,
   });
   assert.equal(inv1.args.includes('--ephemeral'), false, 'persistent Codex session omits --ephemeral');
-  assert.equal(inv1.env.CODEX_HOME, persistHome);
-  assert.equal(fs.lstatSync(path.join(persistHome, 'auth.json')).isSymbolicLink(), true);
+  assert.equal(inv1.env.CODEX_HOME, sourceHome, 'review runs in the regular Codex folder');
 
   const inv2 = roleInvocation('code-review', codexRoute, {
-    scratch, worktree: env.repo, schemaFile, sessionPersistence: true, resumeSessionId: 'thread-abc-123', codexHome: persistHome,
+    scratch, worktree: env.repo, schemaFile, sessionPersistence: true, resumeSessionId: 'thread-abc-123',
   });
   assert.equal(inv2.args[0], 'exec');
   assert.equal(inv2.args[1], 'resume');
   assert.equal(inv2.args.at(-2), 'thread-abc-123');
   assert.equal(inv2.args.at(-1), '-');
-  assert.equal(inv2.env.CODEX_HOME, persistHome);
+  assert.equal(inv2.env.CODEX_HOME, sourceHome);
 
   // Verify transparent fallback to fresh when resume fails on round 2.
   const contract = '# MONO-1101\nFallback contract.\n';
