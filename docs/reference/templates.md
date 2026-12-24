@@ -15,7 +15,7 @@ sources:
 | [`prd.md`](../../templates/prd.md) | Требования к продукту и примеры поведения |
 | [`tech-spec.md`](../../templates/tech-spec.md) | Техническое решение и его обоснование |
 | [`issue.md`](../../templates/issue.md) | Задача, границы работы и условия готовности |
-| [`stage-task.md`](../../templates/stage-task.md) | Поручение агенту на один этап |
+| [`stage-task.md`](../../templates/stage-task.md) | Архивный шаблон для старых проектов с задачами этапов |
 | [`project-update.md`](../../templates/project-update.md) | Сообщение о результате работы над проектом |
 
 ## Проверки и выпуск

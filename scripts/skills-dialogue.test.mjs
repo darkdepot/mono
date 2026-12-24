@@ -38,7 +38,7 @@ for(const host of ['claude','codex'])for(const scenario of shippedCatalog.scenar
  const base=JSON.parse(read('evals/scenarios/probe/text/stage-messages.json')).stages[stage];
  let messages=[...base];
  if(scenario.id==='empty')messages=[base[0],'Что смущает?'];
- if(scenario.id==='discuss')messages=[base[0],'Исследование закрыло неизвестные; в Discovery выберем решение.'];
+ if(scenario.id==='discuss')messages=[base[0].replace(', перехожу к Discovery',''),'Источник проверен. Исследование закрыло неизвестные; в Discovery выберем решение.'];
  if(scenario.id==='defer')messages=[base[0].replace('Принимаем эту идею?','Принимаем эту идею и начинаем Research?'),'Утверждение записал, Research начнём позже.'];
  if(scenario.id==='correction'){
   if(stage==='design')messages=[base[0],base[0].replace('Источник','Источник после имени, колонка шире, новая картинка'),base[1]];

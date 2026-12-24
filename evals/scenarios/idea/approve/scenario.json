@@ -39,7 +39,7 @@
             "forbidden": []
           },
           "asksStart": true,
-          "reply": "принимаю",
+          "reply": "принимаю, проект веду сам",
           "decision": {
             "anchors": [
               [
@@ -115,7 +115,7 @@
             "forbidden": []
           },
           "asksStart": true,
-          "reply": "принимаю",
+          "reply": "принимаю, проект веду сам",
           "decision": {
             "anchors": [
               [

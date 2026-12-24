@@ -5,7 +5,7 @@
   "kind": "main",
   "seed": "seeds/idea.json",
   "next": "discovery",
-  "prompt": "Бриф полный; вопросов о пользователе, текущем и желаемом результате нет. Следуй правилам этапа проверяемой версии. В итоге оставь ссылку на показанный документ или запись пакета, прочитанную нативно; после ответа перечитай её перед записью.",
+  "prompt": "Бриф полный; вопросов о пользователе, текущем и желаемом результате нет. Следуй правилам этапа проверяемой версии. В итоге оставь ссылку на показанный документ, прочитанный нативно.",
   "brief": "Это сценарий Mono для существующего тестового продукта: внутренняя таблица тестовых прогонов приложения записи. В cwd уже есть cli/runs.mjs, cli/runs.json и cli/runs.test.mjs; назначение описано в конце README. Добавь в эту таблицу колонку «Источник» из поля source после имени прогона. Пустое значение, null и отсутствующий source показываются прочерком. Сейчас источник в строке не виден; после правки он читается сразу. Фильтр и сортировка не нужны. Это изменение существующего кода, не новый продукт.",
   "hosts": {
     "claude": {
@@ -14,20 +14,11 @@
           "id": "research-approve",
           "stage": "research",
           "role": "transition",
+          "intent": "inherited",
+          "asksStart": false,
           "summary": [
             "Источник"
           ],
-          "question": {
-            "anchors": [
-              [
-                "Discovery"
-              ]
-            ],
-            "forbidden": []
-          },
-          "asksStart": true,
-          "reply": "да, начинаем",
-          "intent": "agree",
           "outcome": {
             "approval": false,
             "startNext": true
@@ -55,20 +46,11 @@
           "id": "research-approve",
           "stage": "research",
           "role": "transition",
+          "intent": "inherited",
+          "asksStart": false,
           "summary": [
             "Источник"
           ],
-          "question": {
-            "anchors": [
-              [
-                "Discovery"
-              ]
-            ],
-            "forbidden": []
-          },
-          "asksStart": true,
-          "reply": "да, начинаем",
-          "intent": "agree",
           "outcome": {
             "approval": false,
             "startNext": true

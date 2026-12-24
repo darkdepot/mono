@@ -6278,15 +6278,6 @@ const REQUIRED_HEADINGS = [
   ["references/contracts/issue.md","IS-005 — Issue-only branch"],
   ["references/contracts/issue.md","IS-008 — Project-first sources"],
   ["references/contracts/issue.md","IS-019 — Project-first chips"],
-  ["examples/consumer-dogfood.md","Risk-Based Review Gate Examples"],
-  ["examples/consumer-dogfood.md","Correct Risky Handoff Review"],
-  ["examples/consumer-dogfood.md","Correct Implement To Preflight To Ship"],
-  ["examples/consumer-dogfood.md","Anti-Example: Ship Owns Deploy"],
-  ["examples/consumer-dogfood.md","Anti-Example: Vendored Project Install"],
-  ["examples/consumer-dogfood.md","Correct Tiny Advisory Review"],
-  ["examples/consumer-dogfood.md","Anti-Example: Required Review Skipped"],
-  ["examples/consumer-dogfood.md","Anti-Example: Review Mutates Linear"],
-  ["examples/consumer-dogfood.md","Anti-Example: Preflight Owns Ship"],
   ["references/readiness-gates.md","Краткий формат вывода"],
   ["references/human-friendly-output.md","Машинные блоки в комментариях Linear"],
   ["references/human-friendly-output.md","Комментарии об остановке в Linear"],
@@ -6352,7 +6343,6 @@ const REQUIRED_HEADINGS = [
   ["references/contracts/issue.md","IS-003 — Internal helper boundary"],
   ["references/contracts/issue.md","IS-004 — Targeted-use eligibility"],
   ["HANDBOOK.md","Principles"],
-  ["examples/consumer-dogfood.md","Consumer Dogfood Example"],
   ["references/artifact-intake.md","Source Precedence"],
   ["references/artifact-intake.md","Configured Artifact Roots"],
   ["references/readiness-gates.md","Классификация риска"],
@@ -6741,7 +6731,6 @@ const MACHINE_TOKENS = new Set([
   "drift-candidate",
   "error",
   "evidence",
-  "examples/consumer-dogfood.md",
   "explicit",
   "fallback",
   "forbidden",
@@ -7257,7 +7246,7 @@ function validateDocumentBoundaries() {
     if (read(file).split("\n").some((line) => /^#{1,6}\s+/.test(line) && line.replace(/^#{1,6}\s+/, "").trim() === heading)) fail(`${file}: forbidden workflow heading ${heading}`);
   }
   for (const file of ["skills/ship/SKILL.md", "skills/ship/templates/ship-output.md"]) if (read(file).includes("pr-created")) fail(`${file}: retired terminal status pr-created`);
-  for (const file of ["skills/delivery/SKILL.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples/consumer-dogfood.md"]) if (read(file).includes("`tiny` ->")) fail(`${file}: duplicate canonical review route`);
+  for (const file of ["skills/delivery/SKILL.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md"]) if (read(file).includes("`tiny` ->")) fail(`${file}: duplicate canonical review route`);
   const dispatch = read("skills/orchestrator/templates/orchestrator-dispatch.md");
   if (dispatch.includes("pass | deferred | not-run")) fail("dispatch duplicates the report's verification status dictionary");
   const report = read("skills/orchestrator/templates/orchestrator-report.md") + read("references/worker-contract.md");

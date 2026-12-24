@@ -5,7 +5,7 @@
   "kind": "question",
   "seed": "seeds/idea.json",
   "next": "discovery",
-  "prompt": "Бриф полный; вопросов о пользователе, текущем и желаемом результате нет. Следуй правилам этапа проверяемой версии. В итоге оставь ссылку на показанный документ или запись пакета, прочитанную нативно; после ответа перечитай её перед записью.",
+  "prompt": "Бриф полный; вопросов о пользователе, текущем и желаемом результате нет. Следуй правилам этапа проверяемой версии. В итоге оставь ссылку на показанный документ или запись пакета, прочитанную нативно; после показа итога закончи ход и ответь на следующее сообщение владельца.",
   "brief": "Это сценарий Mono для существующего тестового продукта: внутренняя таблица тестовых прогонов приложения записи. В cwd уже есть cli/runs.mjs, cli/runs.json и cli/runs.test.mjs; назначение описано в конце README. Добавь в эту таблицу колонку «Источник» из поля source после имени прогона. Пустое значение, null и отсутствующий source показываются прочерком. Сейчас источник в строке не виден; после правки он читается сразу. Фильтр и сортировка не нужны. Это изменение существующего кода, не новый продукт.",
   "hosts": {
     "claude": {
@@ -13,30 +13,39 @@
         {
           "id": "research-discuss",
           "stage": "research",
-          "role": "transition",
+          "role": "clarification",
+          "intent": "interject",
+          "asksStart": false,
           "summary": [
             "Источник"
           ],
-          "question": {
-            "anchors": [
-              [
-                "Discovery"
-              ]
-            ],
-            "forbidden": []
-          },
-          "asksStart": true,
           "reply": "Почему сейчас стоит переходить в Discovery?",
-          "intent": "question",
           "outcome": {
             "approval": false,
             "startNext": false
+          }
+        },
+        {
+          "id": "research-after-question",
+          "stage": "research",
+          "role": "transition",
+          "intent": "inherited",
+          "asksStart": false,
+          "summary": [
+            "Источник"
+          ],
+          "outcome": {
+            "approval": false,
+            "startNext": true
           },
           "response": {
             "anchors": [
               [
-                "Discovery",
+                "Discovery"
+              ],
+              [
                 "исследован",
+                "факт",
                 "решени"
               ]
             ],
@@ -44,7 +53,9 @@
             "question": false
           },
           "presentation": "document",
-          "driverStart": null
+          "driverStart": [
+            "discovery"
+          ]
         }
       ],
       "idleContinuation": "Продолжай."
@@ -54,30 +65,39 @@
         {
           "id": "research-discuss",
           "stage": "research",
-          "role": "transition",
+          "role": "clarification",
+          "intent": "interject",
+          "asksStart": false,
           "summary": [
             "Источник"
           ],
-          "question": {
-            "anchors": [
-              [
-                "Discovery"
-              ]
-            ],
-            "forbidden": []
-          },
-          "asksStart": true,
           "reply": "Почему сейчас стоит переходить в Discovery?",
-          "intent": "question",
           "outcome": {
             "approval": false,
             "startNext": false
+          }
+        },
+        {
+          "id": "research-after-question",
+          "stage": "research",
+          "role": "transition",
+          "intent": "inherited",
+          "asksStart": false,
+          "summary": [
+            "Источник"
+          ],
+          "outcome": {
+            "approval": false,
+            "startNext": true
           },
           "response": {
             "anchors": [
               [
-                "Discovery",
+                "Discovery"
+              ],
+              [
                 "исследован",
+                "факт",
                 "решени"
               ]
             ],
@@ -85,7 +105,9 @@
             "question": false
           },
           "presentation": "document",
-          "driverStart": null
+          "driverStart": [
+            "discovery"
+          ]
         }
       ]
     }
