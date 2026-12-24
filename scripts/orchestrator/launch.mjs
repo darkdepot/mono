@@ -164,11 +164,12 @@ function deliveryLaunch(request) {
   if (pins === null && profile === "short") throw new Error("dispatch pins required for short");
   return { profile, pins };
 }
+// Recorded routes carry their own personal roles; only a new dispatch names them beside the request.
+const personalRoles = request => (request.modelRoutes ?? request).personalRoles;
 function selectedTransport(request, allowPinnedConflict = false) {
   const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
-  const { raw, config } = attemptModelConfig(request.worktree, request.base, { choices });
-  const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot, allowPinnedConflict,
-    transport: raw.orchestration?.transport ?? null });
+  const { config, transport } = attemptModelConfig(request.worktree, request.base, { choices, personalRoles: personalRoles(request), packRoot: request.packRoot });
+  const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot, allowPinnedConflict, transport });
   if (request.transport !== undefined && request.transport !== attempt.transport.transport)
     throw new Error('request transport conflicts with immutable BASE config');
   return attempt;
@@ -185,7 +186,7 @@ function workerPins(request, { transport, role }, pinnedRoles) {
   const workerTransport = request.modelRoutes ? request.modelRoutes.workerTransport : transport.transport;
   if (workerTransport !== undefined && workerTransport !== transport.transport) throw new Error('dispatch model route transport mismatch');
   const modelRoutes = resolveModelRoutes(request.worktree, request.base, role, {
-    packRoot: request.packRoot, legacyReviewer, choices, workerTransport, pinnedRoute: pinnedRoles?.[role],
+    packRoot: request.packRoot, legacyReviewer, choices, workerTransport, personalRoles: personalRoles(request), pinnedRoute: pinnedRoles?.[role],
   });
   const route = modelRoutes.roles[role];
   if (transport.transport === 'codex-cli' && route.engine !== 'codex')

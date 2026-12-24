@@ -13,6 +13,8 @@ import { verifyModelPins } from './gate.mjs';
 import { resolveReviewRoles, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
 import { uncountedReason } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
+import { attemptPersonalRoles } from './model-profiles.mjs';
+import { selectWorkerAttempt } from './worker-transport.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
@@ -134,6 +136,68 @@ test('U3: launch pins accept both review roles on Claude; pair records change no
   const sameWorker = p.commit({ [CONFIG_FILE]: { models: { roles: { 'code-review': { model: 'gpt-latest' } } } } });
   const routes = resolveModelRoutes(p.repo, sameWorker, 'worker-default', { packRoot: own });
   assert.equal(routes.roles['worker-default'].engine, routes.roles['code-review'].engine);
+});
+
+// The owner's live profile file, in the test's own folder.
+function liveProfile(t, root) {
+  const previous = process.env.MONO_MODEL_PROFILES_FILE;
+  const file = process.env.MONO_MODEL_PROFILES_FILE = path.join(root, 'model-profiles.json');
+  t.after(() => { process.env.MONO_MODEL_PROFILES_FILE = previous; });
+  return value => value === null ? fs.rmSync(file, { force: true })
+    : fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify({ active: 'a', previous: null, profiles: { a: { roles: {} }, ...value } }));
+}
+// A new attempt the way dispatch starts it: one read of the profile, then the transport and the pins from its record.
+function newAttempt(repo, base, packRoot, role) {
+  const personalRoles = attemptPersonalRoles(role);
+  const { config, transport } = attemptModelConfig(repo, base, { personalRoles, packRoot });
+  const attempt = selectWorkerAttempt(config, role, { transport, packRoot });
+  return resolveModelRoutes(repo, base, attempt.role, { packRoot, workerTransport: attempt.transport.transport, personalRoles });
+}
+
+test('MONO-822: an attempt keeps the profile it started with, whatever happens to the profile file', t => {
+  const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
+  const base = p.commit({ [CONFIG_FILE]: {} });
+  const plain = newAttempt(p.repo, base, own);
+  assert.equal(Object.hasOwn(plain, 'personalRoles'), false, 'no profile, no new field');
+  const a = { 'worker-default': { model: 'gpt-fixture-a' }, 'code-review': { model: REVIEWER }, qa: { effort: 'max' } };
+  const b = { 'worker-default': { model: 'claude-fixture-b' }, 'code-review': { model: 'claude-fixture-b' }, 'code-review-checker': { model: 'claude-fixture-b' } };
+  live({ a: { roles: { ...a, 'worker-complex': { effort: 'low' }, 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' } } } });
+  const started = newAttempt(p.repo, base, own);
+  assert.deepEqual(started.personalRoles, a, 'only the roles this attempt needs, whole');
+  assert.equal(started.roles['worker-default'].model, 'gpt-fixture-a');
+  assert.equal(started.roles['code-review'].model, REVIEWER);
+  assert.equal(started.configDigest, plain.configDigest, 'the digest stays the main settings file');
+  const later = { b: [{ active: 'b', profiles: { a: { roles: a }, b: { roles: b } } }, 'claude-fixture-b'], off: [{ active: null, profiles: { a: { roles: a } } }],
+    'edited under the same name': [{ active: 'a', profiles: { a: { roles: b } } }, 'claude-fixture-b'], deleted: [null], broken: ['{"active":'] };
+  for (const [name, [value, next]] of Object.entries(later)) {
+    live(value && typeof value === 'object' ? JSON.stringify(value) : value);
+    for (const pins of [started, plain]) {
+      assert.doesNotThrow(() => verify(p.repo, pins, own, base), name);
+      const { config } = attemptModelConfig(p.repo, base, { personalRoles: pins.personalRoles, packRoot: own });
+      assert.equal(resolveReviewRoles(config, own, pins.roles)['code-review'].model, pins.roles['code-review'].model, name);
+    }
+    const fresh = newAttempt(p.repo, base, own);
+    if (next) assert.deepEqual([fresh.roles[fresh.workerTransport === 'claude-cli' ? 'worker-claude' : 'worker-default'].model, fresh.workerTransport], [next, 'claude-cli'], name);
+    else assert.deepEqual(fresh, plain, name);
+  }
+  // Pins written before this change carry neither the profile nor the transport.
+  const { workerTransport: _transport, ...old } = plain;
+  assert.doesNotThrow(() => verify(p.repo, old, own, base));
+  const { personalRoles: _roles, ...stripped } = started;
+  assert.throws(() => verify(p.repo, stripped, own, base), /fingerprint mismatch/, 'the record itself is what the check answers to');
+});
+
+test('MONO-822: a profile that names the worker family outranks the product transport, effort alone does not', t => {
+  const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
+  const base = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
+  const worker = entry => { live({ a: { roles: { 'worker-default': entry } } }); const pins = newAttempt(p.repo, base, own);
+    live(null); assert.doesNotThrow(() => verify(p.repo, pins, own, base)); return [pins.workerTransport, Object.values(pins.roles)[0].model, Object.values(pins.roles)[0].effort]; };
+  const gpt = defaults.models.roles['worker-default'].gpt;
+  assert.deepEqual(worker({ model: 'claude-fixture-own', effort: 'max' }), ['claude-cli', 'claude-fixture-own', 'max']);
+  assert.deepEqual(worker({ effort: 'low' }), ['codex-cli', gpt.model, 'low']);
+  assert.deepEqual(worker({ model: 'gpt-fixture-own' }).slice(0, 2), ['codex-cli', 'gpt-fixture-own']);
+  // An engine without a model is that family's standard model, not the product's legacy one.
+  assert.deepEqual(worker({ engine: 'claude' }).slice(0, 2), ['claude-cli', defaults.models.roles['worker-default'].claude.model]);
 });
 
 test('U5: Claude Code refusing a known name at first run keeps its model failure diagnosis', t => {

@@ -146,7 +146,8 @@ export function startGate(request, { beforeSpawn = false } = {}) {
 export function verifyModelPins(request, base) {
   const pins = request.modelRoutes;
   // Pins built with the choices file say so; older pins keep the main-file rule they were built with.
-  const { raw, config, configDigest } = attemptModelConfig(request.worktree, pins?.base ?? base, { choices: pins?.choices === true });
+  const { config, configDigest, transport } = attemptModelConfig(request.worktree, pins?.base ?? base,
+    { choices: pins?.choices === true, personalRoles: pins?.personalRoles, packRoot: request.packRoot ?? request.skillsRoot });
   if (pins) {
     requireThat(git(request.worktree, 'merge-base', base, pins.base) === pins.base, 'model route base is not an ancestor of the review base');
     const reviewer = REVIEW_ROUND_ROLES.every(role => pins.roles?.[role]) || pins.roles?.autoreview;
@@ -157,7 +158,7 @@ export function verifyModelPins(request, base) {
       const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest };
       if (pins.workerTransport !== undefined && workerRoles.includes(role)) {
         const selected = selectWorkerAttempt(config, role, { packRoot: options.packRoot ?? options.skillsRoot,
-          transport: raw.orchestration?.transport ?? null, allowPinnedConflict: true });
+          transport, allowPinnedConflict: true });
         requireThat(selected.role === role && selected.transport.transport === pins.workerTransport, 'model route transport mismatch');
         requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
         continue;
@@ -2417,7 +2418,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           : hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
       const record = await (io.runReviewRound ?? runReviewRound)({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
-        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
+        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true, personalRoles: request.modelRoutes?.personalRoles }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),
         ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore, sessionStore, ...(signal ? { signal } : {}) });

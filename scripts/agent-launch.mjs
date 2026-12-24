@@ -11,9 +11,9 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { launchConfig } from './model-profiles.mjs';
+import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { checkSettingsModels, isNativeRoute } from './login-preflight.mjs';
-import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed, resolveWorkerRole, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
@@ -177,7 +177,8 @@ export function renderAgentDefinition(text, route) {
   return ['---', ...other, 'model: ' + route.model, 'effort: ' + route.effort, '---', body].join('\n');
 }
 
-export function agentRoute({ role, host, file }, settings) {
+// `profile` is the personal profile a started attempt recorded; without it the live one applies.
+export function agentRoute({ role, host, file, profile }, settings) {
   if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
   const defaults = packDefaults(packRoot).models;
   if (!['scout', 'second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
@@ -185,7 +186,7 @@ export function agentRoute({ role, host, file }, settings) {
   }
   let config, route;
   try {
-    config = settings ?? launchConfig(file ? readSettings({ file }).merged : {}, role, { host, packRoot });
+    config = settings ?? launchConfig(file ? readSettings({ file }).merged : {}, role, { host, packRoot, active: profile });
     route = roleRoute(role, config, { host, packRoot });
   } catch (error) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
@@ -247,13 +248,25 @@ function pluginRoleOverrides(pluginRole, route) {
   return params;
 }
 
+// A worker or review role as a new attempt resolves it (attemptModelConfig), from the settings file here.
+function workerRoute(role, file) {
+  const settings = file ? readSettings({ file }).merged : {};
+  const { config, sources } = withProfile(settings, role, { packRoot, active: launchProfile() });
+  if (!WORKER_ROLES.includes(role)) return roleRoute(role, config, { packRoot });
+  const options = { packRoot, transport: sources.engine ? null : settings.orchestration?.transport ?? null };
+  const conflict = workerTransportConflict(config, role, options);
+  if (conflict) throw new Error(conflict);
+  return resolveWorkerRole(role, config, workerTransportName(config, role, options), { packRoot });
+}
+
 // The role's route here and, for the personal profile's answer, why it cannot run; `problem` is null when it can.
 export async function launchView({ role, host, file, workbench }) {
   let route;
   const problem = await (async () => {
-    route = agentRoute({ role, host, file });
+    const worker = /^(worker|code-review)/u.test(role);
+    route = worker ? workerRoute(role, file) : agentRoute({ role, host, file });
     const { errors } = await checkSettingsModels([[role, route]]);
-    if (errors.length) return errors[0];
+    if (errors.length || worker) return errors[0] ?? null;
     if (role === 'second-voice') return null;
     if (workbench && (route.engine !== 'claude' || !isNativeRoute(route))) return `${route.model}: Workbench запускает эту роль только на Claude по подписке`;
     if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent') return null;
@@ -292,7 +305,7 @@ function observedClaudeModel(observed, requested) {
     observed.startsWith(`claude-${requested}-`));
 }
 
-export function checkOwnerQaSession({ file, family, model, effort, launch }) {
+export function checkOwnerQaSession({ file, family, model, effort, launch, profile }) {
   if (launch) {
     // An open pass answers to its own record: the settings and the personal profile may have changed since.
     if (launch.agent) reject('qa', launch, 'возобновите помощника исходного запуска через оркестратора');
@@ -302,7 +315,7 @@ export function checkOwnerQaSession({ file, family, model, effort, launch }) {
     return;
   }
   const host = family === 'gpt' ? 'codex' : 'claude-code';
-  const route = agentRoute({ role: 'qa', host, file });
+  const route = agentRoute({ role: 'qa', host, file, profile });
   const routeFamily = engineFamily(route.engine);
   const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
   const stop = reason => {

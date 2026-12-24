@@ -292,7 +292,7 @@ export async function publishGptQa(identity) {
 }
 
 export async function launchGptQa(identity, options, budget) {
-  const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex' };
+  const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex', profile: options.profile };
   const route = await prepareAgentLaunch(launchOptions, {}, budget);
   const repo = fs.realpathSync(options.repo);
   let workspace = null, workspaceRecord = null;

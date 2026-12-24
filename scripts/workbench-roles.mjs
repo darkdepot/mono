@@ -50,8 +50,8 @@ export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' +
 const notNative = (role, route) => route.engine === 'claude' && isNativeRoute(route) ? null
   : `${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`;
 // The role's model now, from the live settings and the personal profile, not the one recorded at install.
-export function currentRoute(bundle, role) {
-  const route = agentRoute({ role, host: 'claude-code', file: path.join(bundle.productRoot, CONFIG_FILE) });
+export function currentRoute(bundle, role, profile) {
+  const route = agentRoute({ role, host: 'claude-code', file: path.join(bundle.productRoot, CONFIG_FILE), profile });
   const reason = notNative(role, route);
   if (reason) throw new Error(reason);
   return route;
