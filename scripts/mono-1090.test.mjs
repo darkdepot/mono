@@ -800,8 +800,12 @@ test('MONO-1221: a plugin list written as an inline table keeps the old plugin, 
   assert.match(spared.reason, /оставлен.*plugins = \{/);
   assert.deepEqual(spared.calls, []);
   assert.equal(fs.readFileSync(config, 'utf8'), inline);
-  seed('plugins = { "xyz@other" = {enabled=true} }\n');
-  assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'a list without Mono is not rewritten');
+  const escaped = '# mine\nplugins = { "mono\\u0040mono-marketplace" = {enabled=true} }\n';
+  seed(escaped);
+  assert.match(remove().reason ?? '', /оставлен.*plugins = \{/, 'an escaped name is protected too');
+  assert.equal(fs.readFileSync(config, 'utf8'), escaped);
+  seed('[features]\nplugins = true\n[plugins."mono@mono-marketplace"]\nenabled = true\n');
+  assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'the plugins feature flag is not a plugin list');
 });
 
 test('MONO-1221: an open chat bound through the release store keeps the old plugin', t => {
@@ -824,6 +828,14 @@ test('MONO-1221: a marketplace folder left after a half-done removal is retried'
   assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'the leftover marketplace folder is retried');
   assert.equal(fs.existsSync(folder), false);
   assert.deepEqual(remove().calls, []);
+  for (const other of ['[marketplaces.mono-marketplace-dev]', '[plugins."mono@mono-marketplace-dev"]', '[marketplaces.my-mono-marketplace]', '# [marketplaces.mono-marketplace]', 'model = "x" # mono-marketplace']) {
+    fs.writeFileSync(config, `${other}\n`);
+    assert.deepEqual(remove(), { reason: null, calls: [] }, other);
+  }
+  for (const own of ['[marketplaces.mono-marketplace]', '[marketplaces."mono-marketplace"]', '[plugins."mono@mono-marketplace"]', 'marketplaces.mono-marketplace.ref = "v1"', 'marketplaces = { mono-marketplace = { ref = "v1" } }']) {
+    fs.writeFileSync(config, `${own}\n`);
+    assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, own);
+  }
 });
 
 test('MONO-1221: the first install without current.json or flags gives Codex only mono-entry', async t => {

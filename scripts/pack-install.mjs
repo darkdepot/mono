@@ -822,16 +822,19 @@ function taskUsingCodexCache(place, cache, options) {
       chats.some(file => file.endsWith(`-${row.sessionId}.jsonl`)))?.sessionId ?? null;
 }
 
+// The exact name as a config.toml header or key, not a longer name, a value or a comment.
+const oldPluginInToml = new RegExp(`^(?:[^#\\n]*[[.{,])?\\s*["']?(?:mono@)?${marketplace}["']?\\s*[\\].=]`, 'm');
+
 // Runs only after mono-entry and current.json serve the release. Returns the reason the plugin stays, or null;
 // never fails the update, and the next one tries again.
 export function removeOldCodexPlugin(place, options) {
   try {
     const cache = path.join(place, 'plugins/cache', marketplace, 'mono'), config = path.join(place, 'config.toml');
     const toml = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
-    if (![cache, path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) && !toml.includes(marketplace)) return null;
+    if (![cache, path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) && !oldPluginInToml.test(toml)) return null;
     // `codex plugin remove` (0.179.0) turns an inline table into a header that Codex itself cannot read.
-    if (toml.includes(plugin) && /^\s*(["']?)plugins\1\s*=/m.test(toml))
-      return `старый плагин Mono в Codex оставлен: список плагинов в config.toml записан как plugins = {…}, и Codex портит его при удалении; уберите оттуда ${plugin}, остальное удалит следующее обновление`;
+    if (/^\s*(["']?)plugins\1\s*=\s*\{/m.test(toml))
+      return `старый плагин Mono в Codex оставлен: список плагинов в config.toml записан как plugins = {…}, и Codex портит его при удалении; перепишите его разделами [plugins."имя"] без ${plugin}, остальное удалит следующее обновление`;
     const task = taskUsingCodexCache(place, cache, options);
     if (task) return `старый плагин Mono в Codex оставлен до следующего обновления: его использует задача ${task}`;
     const env = { ...options.env, CODEX_HOME: place };
