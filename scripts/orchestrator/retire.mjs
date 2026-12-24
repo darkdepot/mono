@@ -13,7 +13,6 @@ import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
-import { spawnHousekeepBackground } from "../housekeep.mjs";
 import { removeReviewSessions, spawnWorktreeCleanup } from "../cleanup.mjs";
 import { enqueueIssueCanceled } from "../linear-sync.mjs";
 
@@ -713,9 +712,6 @@ export async function retire(options, runtimeOptions = {}) {
   }
   if (didRetire && runtimeOptions.cleanupWorktree !== false) {
     try { spawnWorktreeCleanup({ root, issue, attempt, ...(runtimeOptions.cleanupOptions ?? {}) }); } catch {}
-  }
-  if (didRetire && runtimeOptions.housekeep !== false) {
-    try { spawnHousekeepBackground({ orchestratorRoot: root, issue, attempt, retireAttempt: true, reason: "retire" }); } catch {}
   }
   if (shouldCancelLinear) {
     try {
