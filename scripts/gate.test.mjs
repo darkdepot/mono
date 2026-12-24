@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { MAC_TESTS, evaluateShip, validatePreflight, verifyPreflight, shipGate, latestChecksForHead, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings, readShipSnapshot } from "./gate.mjs";
+import { CI_EVENT_FAST_POLL_MS, MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS, evaluateShip, validatePreflight, verifyPreflight, shipGate, latestChecksForHead, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings, readShipSnapshot } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -1847,8 +1847,10 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
   const req2 = makeReq(head2, 1);
   await admit(req2);
   await assert.rejects(preflightGate({ ...req2, collect: true }), /verification failed on this head on the host \(exit 1\)/);
-  const redMacCiPolls = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(e => e.who === "ci").length;
-  assert.equal(redMacCiPolls, 1, "failed Mac test aborts CI polling before the next 15s poll");
+  const ciPolls = () => fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(e => e.who === "ci").length;
+  const redMacCiPolls = ciPolls();
+  await new Promise(resolve => setTimeout(resolve, CI_EVENT_FAST_POLL_MS + 1_000));
+  assert.equal(ciPolls(), redMacCiPolls, "failed Mac test stops CI polling");
   const r2 = JSON.parse(fs.readFileSync(path.join(evidence, `${head2}.json`), "utf8")).receipt;
   assert.equal(r2.review.outcome, "refused");
   assert.equal(r2.review.spent, false);
@@ -2039,6 +2041,42 @@ test("every macOS test the release check requires still exists in the selected f
     [...fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8").matchAll(/^\s*test\((["'`])(.+?)\1/gm)].map(match => match[2]));
   const names = MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|");
   assert.deepEqual(names.filter(name => !titles.some(title => title.startsWith(name))), []);
+  const releaseTitles = RELEASE_MAC_RUNS.flat().filter(arg => arg.endsWith(".test.mjs")).flatMap(file => macOnlyTitles(fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8")));
+  assert.deepEqual(RELEASE_MAC_PATTERNS.filter(name => !releaseTitles.some(title => title?.startsWith(name))), []);
+});
+
+// Titles of tests a source skips outside macOS; null for a title built at run time.
+function macOnlyTitles(source) {
+  const names = [...source.matchAll(/^const (\w+) = [^\n]*process\.platform/gm)].map(match => match[1]);
+  const skips = new RegExp(`\\bskip\\b[^\\n]*(?:process\\.platform${names.map(name => `|\\b${name}\\b`).join("")})|process\\.platform !== ["']darwin["']`);
+  return source.split(/^(?=\s*test\()/m).filter(block => /^\s*test\(/.test(block) && skips.test(block))
+    .map(block => block.match(/^\s*test\((["'`])(.+?)\1/)?.[2] ?? null);
+}
+
+test("every test skipped outside macOS runs in the macOS part of the release check", () => {
+  const selected = [MAC_TESTS, ...RELEASE_MAC_RUNS].map(run => ({
+    files: run.filter(arg => arg.endsWith(".test.mjs")),
+    pattern: new RegExp(run.find(arg => arg.startsWith("--test-name-pattern="))?.split("=")[1] ?? ""),
+  }));
+  const missing = (file, source) => macOnlyTitles(source).filter(title =>
+    !selected.some(run => run.files.includes(file) && (run.pattern.source === "(?:)" || (title !== null && run.pattern.test(title)))));
+  const dir = new URL("./", import.meta.url), found = [];
+  for (const name of fs.readdirSync(dir, { recursive: true }).filter(name => name.endsWith(".test.mjs"))) {
+    const source = fs.readFileSync(new URL(name, dir), "utf8"), file = `scripts/${name}`;
+    assert.deepEqual(missing(file, source), [], `${file}: add these macOS tests to RELEASE_MAC_RUNS in scripts/gate.mjs`);
+    if (macOnlyTitles(source).length) found.push(name);
+  }
+  for (const name of ["code-review", "gate", "host-verification-sandbox", "orphan-guard", "watcher-sleep"])
+    assert.ok(found.includes(`${name}.test.mjs`), `${name}: its macOS tests are no longer detected`);
+  // A new macOS test outside the list fails, whichever way it skips.
+  const platform = "process.platform";
+  for (const source of [
+    `test("new", { skip: ${platform} !== "darwin" }, () => {});`,
+    `test("new", {\n  skip: ${platform} !== 'darwin' && 'macOS only',\n}, () => {});`,
+    `test("new", t => {\n  if (${platform} !== "darwin") { t.skip("macOS"); return; }\n});`,
+    `const notMac = ${platform} !== "darwin";\ntest("new", { skip: notMac }, () => {});`,
+  ]) for (const file of ["scripts/new.test.mjs", "scripts/gate.test.mjs"]) assert.deepEqual(missing(file, source), ["new"], source);
+  assert.deepEqual(missing("scripts/new.test.mjs", 'test("portable", () => {});'), []);
 });
 
 test("macOS review fails when the selected files have no matching tests", async t => {

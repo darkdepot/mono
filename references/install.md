@@ -114,16 +114,15 @@ pack releases must be verified on the host and published through
    `node scripts/pack-release.mjs verify --root "$PRODUCT_STATE" --repo "$REPO" --commit "$RELEASE_COMMIT"`.
    When the commit configures a GitHub CI validation check (`ciVerification.check`
    or `landing.validation.check`) and runs Mono's `node scripts/verify.mjs`,
-   `verify` checks green full GitHub CI for the exact same Git tree (verified
-   against the repository and workflow provenance; red CI fails closed
-   immediately; pending CI runs in parallel with host-only checks; absent CI
-   refuses instead of silently re-running the full suite) and runs only the
-   host-only checks CI cannot cover (`sandbox-exec` + `MAC_TESTS`, outside the
-   shared host slot queue), working from anywhere (including a Workbench chat)
-   without Terminal windows. Pass `--full` explicitly for a diagnostic full
-   local run. It writes the shared CI+host provenance record (and phase timings)
-   to `landing/release-verification/<tree>.json` without posting a status or
-   creating a tag.
+   `verify` requires green full GitHub CI for the exact same Git tree (red or
+   absent CI refuses, pending CI is awaited) and runs once the tests only a Mac
+   can run: `MAC_TESTS` inside `sandbox-exec`, `RELEASE_MAC_RUNS` outside it.
+   It writes the CI+host record to `landing/release-verification/<tree>.json`
+   (passed macOS tests in `host.tests`); no status, no tag. QA then reads it with
+   `pack-release.mjs check-record`. Repeat tests only when one failed
+   (`verify.mjs --rerun-failed`), the flaky tests themselves changed, the tree
+   has no record, or the environment changed. `--full` runs all of `verify.mjs`
+   on the Mac, outside the sandbox; name the reason in the release Issue.
 2. Publish the tag:
    `node scripts/pack-release.mjs publish --root "$PRODUCT_STATE" --repo "$REPO" --tag "v$RELEASE_VERSION" --commit "$RELEASE_COMMIT"`.
    It validates the green record for the commit's tree and configured command,

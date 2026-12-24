@@ -656,6 +656,8 @@ export async function verifyPackRelease({
   const hostSpec = delivery.hostVerificationDarwinUserTemp ? { ...expected, darwinUserTemp: true } : expected;
   const ciCheck = configuredReleaseCiCheck(config);
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
+  // The full suite writes fixtures outside the sandbox grants, so an explicit --full of Mono runs like a plain verify.mjs.
+  const fullSpec = full && isStandardMonoVerification(expected) ? { ...hostSpec, unsandboxed: true } : hostSpec;
   const canUseCi = !full && Boolean(ciCheck) && Boolean(ghRepo) && isStandardMonoVerification(expected);
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
@@ -728,7 +730,7 @@ export async function verifyPackRelease({
       const hStart = Date.now();
       hostStartedAt = new Date(hStart).toISOString();
       verification = await runHost(
-        { ...hostSpec, macOnly: true, mono: true, noSlot: true, ci: ciProof },
+        { ...hostSpec, macOnly: true, releaseMac: true, mono: true, noSlot: true, ci: ciProof },
         repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; },
       );
       hostMs = Date.now() - hStart;
@@ -759,7 +761,7 @@ export async function verifyPackRelease({
       const hStart = Date.now();
       hostStartedAt = new Date(hStart).toISOString();
       const hostPromise = runHost(
-        { ...hostSpec, macOnly: true, mono: true, noSlot: true, ci: { check: ciCheck, commit: sha, tree } },
+        { ...hostSpec, macOnly: true, releaseMac: true, mono: true, noSlot: true, ci: { check: ciCheck, commit: sha, tree } },
         repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; },
       ).then(res => {
         hostMs = Date.now() - hStart;
@@ -787,7 +789,7 @@ export async function verifyPackRelease({
     } else {
       const hStart = Date.now();
       hostStartedAt = new Date(hStart).toISOString();
-      verification = await runHost(hostSpec, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
+      verification = await runHost(fullSpec, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
       hostMs = Date.now() - hStart;
       hostFinishedAt = new Date().toISOString();
     }
@@ -826,6 +828,7 @@ export async function verifyPackRelease({
       exitCode: verification.exitCode ?? 1,
       result: hostOk ? "green" : "red",
       log: verification.log ?? null,
+      ...(verification.tests ? { tests: verification.tests } : {}),
     } : null;
     const { file: recordFile, record } = writeReleaseVerificationRecord(realRoot, {
       tree, commit: sha, command: expected.command, args: expected.args, result, failed, startedAt, finishedAt,
@@ -994,6 +997,7 @@ function usage() {
   return [
     "Usage:",
     "  pack-release.mjs verify --root STATE --repo DIR --commit SHA [--github-repo OWNER/REPO] [--full]",
+    "  pack-release.mjs check-record --root STATE [--repo DIR] [--commit SHA]",
     "  pack-release.mjs publish --root STATE --repo DIR --tag v<VERSION> [--commit SHA] [--github-repo OWNER/REPO] [--context NAME] [--no-push]",
     "  pack-release.mjs check-status [--repo DIR] --tag v<VERSION> [--github-repo OWNER/REPO] [--context NAME]",
   ].join("\n");
@@ -1025,6 +1029,9 @@ if (isMain(import.meta.url)) {
       const result = await verifyPackRelease(options);
       console.log(JSON.stringify(result));
       process.exitCode = result.ok ? 0 : 1;
+    } else if (command === "check-record") {
+      const { file, tree, commit, record } = readAndValidateReleaseRecord({ ...options, commit: options.commit ?? "HEAD" });
+      console.log(JSON.stringify({ ok: true, file, tree, commit, finishedAt: record.finishedAt, ci: record.ci ?? null, host: record.host ?? null }, null, 2));
     } else if (command === "publish") {
       if (!options.tag) throw new Error("publish requires --tag v<VERSION>");
       const result = publishPackRelease(options);

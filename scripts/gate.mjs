@@ -502,9 +502,19 @@ const MAC_PATTERNS = ["watcher shares configured clocks", "cleanup after parent 
 export const MAC_TESTS = ["--test", "--test-reporter=tap", "--test-concurrency=2",
   `--test-name-pattern=^(${MAC_PATTERNS.join("|")})`,
   "scripts/delivery-runtime.test.mjs", "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
+// Only the release check runs these, outside sandbox-exec: they start Seatbelt themselves or need the bare host.
+export const RELEASE_MAC_PATTERNS = ["MONO-1102: warm macOS APFS volume", "a real node --test file process stops once the shell",
+  "MONO-849: live macOS", "a detached verification child surviving the gate", "Mono review runs CI wait"];
+export const RELEASE_MAC_RUNS = [
+  ["--test", "--test-reporter=tap", "--test-concurrency=2",
+    "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs", "scripts/watcher-sleep.test.mjs"],
+  ["--test", "--test-reporter=tap", "--test-concurrency=2", `--test-name-pattern=^(${RELEASE_MAC_PATTERNS.slice(3).join("|")})`,
+    "scripts/code-review.test.mjs", "scripts/gate.test.mjs"],
+];
+const passedTests = tap => [...tap.matchAll(/^ok \d+ - (.+)$/gm)].map(match => match[1]).filter(name => !/ # (SKIP|TODO)\b/i.test(name));
 // Node can report a passing file when its name filter selects no tests.
 function requireMacTests(tap, patterns) {
-  const passed = [...tap.matchAll(/^ok \d+ - (.+)$/gm)].map(match => match[1]).filter(name => !/ # (SKIP|TODO)\b/i.test(name));
+  const passed = passedTests(tap);
   for (const prefix of patterns) requireThat(passed.some(name => name.startsWith(prefix)), `no passing macOS test for ${prefix}`);
 }
 
@@ -1238,7 +1248,7 @@ export async function runHostVerification(verification, repo, head, evidenceRoot
   }
   return withHostSlot({ ...hostRunPool(), label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
-async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono, darwinUserTemp }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
+async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono, darwinUserTemp, releaseMac, unsandboxed }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
   const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log");
   let checkout = null;
   let warmSlot = null;
@@ -1255,9 +1265,9 @@ async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mo
   // and a gate that dies before that closes stdin, so nothing unregistered runs.
   // Fixed code: the command arrives as data in argv, never inside the code.
   const wrapper = `(async()=>{let token="";for await(const chunk of process.stdin)token+=chunk;if(token!=="go\\n")process.exit(1);
-const [command,...args]=JSON.parse(process.argv[1]);
-const r=require("node:child_process").spawnSync(command,args,{stdio:["ignore","inherit","inherit"]});
-if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1));})()`;
+let status=0;for(const {launch:[command,...args],env} of JSON.parse(process.argv[1])){
+const r=require("node:child_process").spawnSync(command,args,{stdio:["ignore","inherit","inherit"],env:{...process.env,...env}});
+if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}process.exit(status);})()`;
   try {
     let sandbox, env;
     let preparing = "clean checkout of the head";
@@ -1328,8 +1338,9 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       }
       if (mono && process.platform === "darwin") {
         // Seatbelt cannot be nested. Only the installed pack's trusted test
-        // runs here (once per boot for the installed sandbox files). All code
-        // from the head still runs inside Seatbelt.
+        // runs here (once per boot for the installed sandbox files). Code from
+        // a reviewed head stays inside Seatbelt; only the release check runs
+        // its commit outside (releaseMac, unsandboxed).
         const sandboxSelfHash = crypto.createHash("sha256")
           .update(fs.readFileSync(path.join(scriptDir, "host-verification-sandbox.mjs")))
           .update(fs.readFileSync(path.join(scriptDir, "host-verification-sandbox.test.mjs")))
@@ -1359,8 +1370,12 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     }
     let group = null, procStart = null, procStartEpoch = null, exited = false, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
-      const launch = [sandbox.command, ...sandbox.args, command, ...(macOnly ? MAC_TESTS : args)];
-      const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launch)],
+      const confined = unsandboxed ? [] : [sandbox.command, ...sandbox.args];
+      const launches = [{ launch: [...confined, command, ...(macOnly ? MAC_TESTS : args)] }];
+      // A skipped sandbox test would prove nothing here, and the tests must not take the host's live slots.
+      if (releaseMac) for (const run of RELEASE_MAC_RUNS) launches.push({ launch: [command, ...run],
+        env: { MONO_REQUIRE_HOST_SANDBOX: "1", MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: path.join(tempRoot, "slots") } });
+      const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launches)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
       child.once("error", cause => resolve({ exitCode: null, error: cause.message }));
@@ -1389,10 +1404,10 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     try { text = fs.readFileSync(log, "utf8"); }
     catch (cause) { text = logError = `host verification log unavailable: ${cause.message}`; }
     if (macOnly && exitCode === 0 && !logError) {
-      try { requireMacTests(text, MAC_PATTERNS); }
+      try { requireMacTests(text, releaseMac ? [...MAC_PATTERNS, ...RELEASE_MAC_PATTERNS] : MAC_PATTERNS); }
       catch (cause) { logError = cause.message; text += "\n" + logError; }
     }
-    return { command, args, host: true, head, ...(macOnly ? { hostArgs: MAC_TESTS } : {}), ...(ci ? { ci } : {}), exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
+    return { command, args, host: true, head, ...(macOnly ? { hostArgs: MAC_TESTS } : {}), ...(releaseMac ? { tests: passedTests(text) } : {}), ...(ci ? { ci } : {}), exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
       ...((logError ?? error) ? { error: logError ?? error } : {}),
       ...(registered !== true ? { error: `verification group registration failed: ${registered}` } : {}), ...(descendants ? { descendants } : {}),
       durationMs: Date.now() - startedAt, log, tail: (failureLines(text) || text).slice(-4000) };

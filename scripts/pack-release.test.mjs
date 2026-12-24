@@ -761,7 +761,7 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
     const runHost = async (spec, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
       seen.push(spec);
       openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-      return { command: spec.command, args: spec.args, host: true, head, exitCode: 0 };
+      return { command: spec.command, args: spec.args, host: true, head, exitCode: 0, ...(spec.releaseMac ? { tests: ["macOS test"] } : {}) };
     };
     return { seen, runHost };
   };
@@ -842,6 +842,8 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   assert.equal(h1.seen[0].macOnly, true);
   assert.equal(h1.seen[0].mono, true);
   assert.equal(h1.seen[0].noSlot, true);
+  assert.equal(h1.seen[0].releaseMac, true);
+  assert.deepEqual(res1.record.host.tests, ["macOS test"]);
   assert.equal(res1.record.ci.repo, "example/mono");
   assert.equal(res1.record.ci.commit, r1.sha);
   assert.equal(res1.record.ci.tree, r1.tree);
@@ -1034,7 +1036,29 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   const res6 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, githubRepo: "example/mono", full: true, runHost: h6.runHost, gh: gh1.gh, env: f.env });
   assert.equal(res6.ok, true);
   assert.equal(h6.seen[0].macOnly, undefined, "--full must run full verification");
+  assert.equal(h6.seen[0].unsandboxed, true, "the full suite cannot pass inside the sandbox");
   assert.equal(res6.record.ci, undefined);
+
+  // 6b. QA reads the record of its own tree; another tree's record, a missing or a red one is refused.
+  const checkRecord = commit => spawnSync(process.execPath, [new URL("./pack-release.mjs", import.meta.url).pathname,
+    "check-record", "--root", f.root, "--repo", f.repo, "--commit", commit], { env: f.env, encoding: "utf8" });
+  const own = checkRecord(r1.sha);
+  assert.equal(own.status, 0, own.stderr);
+  assert.equal(JSON.parse(own.stdout).tree, r1.tree);
+  const r6 = writeMonoCommit("1.0.45"), file6 = releaseVerificationFile(f.root, r6.tree);
+  assert.match(checkRecord(r6.sha).stderr, /нет записи проверки выпуска для дерева/);
+  fs.copyFileSync(releaseVerificationFile(f.root, r1.tree), file6);
+  assert.match(checkRecord(r6.sha).stderr, /дерево записи .* не совпадает/);
+  fs.rmSync(file6);
+  const h6b = stubHost();
+  const red6 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r6.sha, githubRepo: "example/mono", runHost: h6b.runHost, env: f.env,
+    gh: makeCiGh({ checkRuns: new Map([[r6.sha, [{ id: 601, name: "validate", status: "completed", conclusion: "failure", head_sha: r6.sha,
+      completed_at: "2026-12-22T05:05:00Z", app: { slug: "github-actions" }, details_url: "https://github.com/example/mono/actions/runs/9006/job/601" }]]]) }).gh });
+  assert.equal(red6.ok, false);
+  assert.equal(h6b.seen.length, 0);
+  const redRead = checkRecord(r6.sha);
+  assert.equal(redRead.status, 1);
+  assert.match(redRead.stderr, /проверка выпуска красная \(CI validate: failure\)/);
 
   // 7. Consumer validation rejects abbreviated (docs-only), cancelled, or red-host provenance records,
   //    and clearly marks separate ownerOverride records on publish.
