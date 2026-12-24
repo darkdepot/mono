@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { completedTrace, parentTurns, auditRows } from './skills-audit.mjs';
 import { claudeJournal, finishRecording, startRecording } from './skills-live.mjs';
 import { runScenario } from './skills-run.mjs';
