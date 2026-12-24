@@ -1759,7 +1759,9 @@ function modelState(config, skillsRoot, host = 'codex') {
       route.effortByRisk = { ...efforts };
     } else {
       need(override.effortByRisk === undefined, `${role}: effortByRisk is reviewer-only`);
-      route.effort = override.effort ?? pack?.effort ?? defaults[role].effort;
+      // Antigravity sells Claude without xhigh, so a Claude model there never inherits the role's Gemini effort.
+      const inherited = engine === 'antigravity' && /^claude-/u.test(model) ? 'high' : pack?.effort ?? defaults[role].effort;
+      route.effort = override.effort ?? inherited;
       need(EFFORTS[engine].includes(route.effort), `${role}: unsupported effort`);
     }
     const native = NATIVE_PROVIDERS[engine];

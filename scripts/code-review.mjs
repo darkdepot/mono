@@ -1281,19 +1281,19 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
           !saved.codexHome, // saved by an older Mono in its own Codex folder
         );
         if (canResume) {
-          let started;
+          let started, resumed, usage = null;
           try {
             if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
             started = Date.now();
-            const resumed = await runRole({
+            resumed = await runRole({
               role, route, worktree: exported.root, sourceRepo: worktree, head, packRoot,
               prompt: timing() + resumePrompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants,
               sessionPersistence: true, resumeSessionId: saved.sessionId,
             });
+            // Antigravity counts a resumed conversation from its start.
+            usage = route.engine === 'antigravity' ? turnUsage(resumed?.usage, saved.usage) : resumed?.usage ?? null;
             const parsed = parse(resumed?.response, 1);
             if (validateParsed && !validateParsed(parsed)) throw new Error('resumed review coverage incomplete; falling back to fresh session');
-            // Antigravity counts a resumed conversation from its start.
-            const usage = route.engine === 'antigravity' ? turnUsage(resumed?.usage, saved.usage) : resumed?.usage ?? null;
             costs.push({ ...cost, attempt: 1, resumed: true, elapsedMs: resumed?.elapsedMs ?? null, usage, boundary: resumed?.boundary ?? null });
             sessionStore.put(role, {
               role, engine: route.engine, model: route.model, effort: route.effort,
@@ -1306,7 +1306,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
             if (error?.interrupted === true) { roleFailure = true; throw Object.assign(new Error(clipped(String(error?.message ?? error)).text), { interrupted: true }); }
             // Resume failure never gates or burns the retry budget: clear stale session and fall back transparently to fresh.
             sessionStore.delete(role);
-            costs.push({ ...cost, attempt: 0, resumed: true, resumeFallback: true, elapsedMs: started === undefined ? 0 : Date.now() - started, usage: null, boundary: error?.boundary ?? null, failure: true });
+            costs.push({ ...cost, attempt: 0, resumed: true, resumeFallback: true, elapsedMs: started === undefined ? 0 : Date.now() - started, usage, boundary: resumed?.boundary ?? error?.boundary ?? null, failure: true });
           }
         }
       }

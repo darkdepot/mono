@@ -9,8 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { runReviewRound, resolveReviewRoles, roleInvocation } from './code-review.mjs';
 import { reviewSessionStore } from './review-rounds.mjs';
 import { digest, infraCause, modelFamily, stderrInfraCause } from './runtime.mjs';
-import { packDefaults } from './settings.mjs';
+import { packDefaults, roleRoute } from './settings.mjs';
 import { modelMismatch } from './login-preflight.mjs';
+import { resolveAgyModel } from './transports/agy-cli.mjs';
 
 // MONO-1222: the reviewer runs on Antigravity inside the ordinary round. `agy` here is always a stub.
 const packRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -86,6 +87,16 @@ test('MONO-1222: a round runs on Antigravity and the next one continues the same
   assert.ok(two.input.length < one.input.length, 'the resumed prompt carries only the delta');
 });
 
+test('MONO-1222: a resumed answer that misses a file keeps its spend and served model beside the fresh one', async t => {
+  const f = fixture(t, [success(answer([finding])), success({ ...answer([]), reviewedFiles: [] }, usage(130, 25, 90)), success(answer([]))]);
+  const first = await f.round(f.commit(2)), second = await f.round(f.commit(3), first);
+  assert.equal(second.outcome, 'clean', JSON.stringify(second.failures));
+  const [lost, fresh] = second.costs;
+  assert.deepEqual([second.costs.length, lost.resumeFallback, fresh.resumed], [2, true, undefined]);
+  assert.deepEqual([lost.usage?.input_tokens, lost.usage?.cached_input_tokens, lost.usage?.output_tokens], [70, 40, 15]);
+  assert.equal(lost.boundary?.servedModel, `${GEMINI}-low`);
+});
+
 test('MONO-1222: Antigravity failures give the ordinary causes', async t => {
   const failed = error => ({ result: { conversation_id: ID, status: 'ERROR', response: '', error, usage: usage(0, 0, 0) } });
   for (const [name, reply, cause, reason] of [
@@ -105,6 +116,14 @@ test('MONO-1222: Antigravity failures give the ordinary causes', async t => {
   });
   assert.equal(stderrInfraCause('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}'), 'rate-limit');
   assert.equal(infraCause('disk quota reached'), null);
+});
+
+test('MONO-1222: Claude on Antigravity without a named effort runs on high', () => {
+  const worker = override => roleRoute('worker-complex', { models: { roles: { 'worker-complex': { engine: 'antigravity', ...override } } } }, { packRoot });
+  const { model, effort } = worker({ model: CLAUDE });
+  assert.equal(resolveAgyModel(model, effort).cliModel, `${CLAUDE}-high`);
+  assert.equal(worker({ model: CLAUDE, effort: 'max' }).effort, 'max', 'a named effort stays');
+  assert.equal(worker({ model: GEMINI }).effort, 'xhigh', 'Gemini keeps the role effort');
 });
 
 test('MONO-1222: Claude inside Antigravity is the Claude family, Gemini is its own', async t => {
