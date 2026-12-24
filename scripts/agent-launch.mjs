@@ -18,7 +18,7 @@ import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-prefl
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
-import { hostKind, wbName, processBudget } from './workbench-host.mjs';
+import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
 import { isPluginRole, PLUGIN_ROLES } from './workbench-roles.mjs';
 import { checkLaunch, after } from './workbench.mjs';
 
@@ -226,7 +226,7 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
     if (role === 'scout' && !kinds.includes(kind)) reject(role, route, 'укажите вид разведчика: code, linear или web');
     // The Agent call takes only a short Claude name: an exact version needs a definition that names it, or a process.
     if (agent === 'claude-agent' && !shortClaudeModel.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
-  } else if (workbench && route.engine !== 'claude') {
+  } else if (workbench && (route.engine !== 'claude' || host === 'codex')) {
     // A standalone issue borrows the handoff role but is no project stage.
     if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
     return 'workbench-session';
@@ -299,13 +299,15 @@ export async function launchView({ role, host, file, workbench }) {
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
   let workbench = wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
-  const voice = options.role === 'second-voice' && options.host === 'claude-code';
+  const voice = options.role === 'second-voice';
   if (workbench && voice) checkLaunch(options, undefined, budget);
   const route = agentRoute(options);
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route, workbench);
-  if (workbench && !voice && !(isHelper(options.role) && mode.endsWith('-cli')) && !['claude-agent', 'workbench-session'].includes(mode)) reject(options.role, route, 'Workbench требует установленную роль Claude');
+  const started = ['claude-agent', 'workbench-session'].includes(mode) ||
+    isHelper(options.role) && (mode.endsWith('-cli') || workbenchClient(options.role, budget) === 'codex');
+  if (workbench && !voice && !started) reject(options.role, route, 'Workbench требует установленную роль Claude');
   let agentParams;
   // The idea helper has no definition of its own: the task goes to an ordinary helper of the host.
   if (mode === 'claude-agent' && options.role === 'idea-helper' && !options.definition) agentParams = { model: route.model, effort: route.effort };

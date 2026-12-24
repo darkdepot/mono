@@ -844,7 +844,7 @@ JSON с машинным кодом. Скрипт не обращается в L
 [role:scout](references/model-policy.md#roles) из настроек продукта без предварительного
 опроса входа или каталога моделей. Модель программы, в которой открыт чат, идёт встроенным
 помощником; другая программа (Claude Code, Codex или Antigravity) запускается одним процессом
-с одним ответом, в том числе из Claude Workbench. Так же работает `idea-helper`.
+с одним ответом, в том числе в Workbench. Так же работает `idea-helper`.
 Модель и усилие берутся из журнала программы; чего там нет, названо неподтверждённым,
 а расхождение с настройкой останавливает вызов.
 [Порядок вызова](references/scout-launch.md) описывает запуск помощника,
@@ -2658,7 +2658,7 @@ Reject a neighboring project, an old role and a foreign helper. Verify the
 actual child and nested model and effort before acting and at completion.
 Never issue live writes during the check.
 
-In Claude Workbench a stage runs on any native subscription route (Claude, Codex or Antigravity), while scouts and QA need a native Claude route; a role configured otherwise emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
+In Claude Workbench a stage runs on any native subscription route (Claude, Codex or Antigravity), scouts run on any program and QA runs as its own session on Claude or Codex; a role configured otherwise emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
 The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research`,
@@ -2754,9 +2754,12 @@ Workbench support must revoke readiness and preserve personal edits.
 
 Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
 (`MONO_HOST`, `MONO_WORKBENCH_CLIENT`, `CLAUDE_SESSION_ID`, `CLAUDE_CONFIG_DIR`,
-`ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, terminal/Desktop variables,
-registered checkouts and profile session files) without walking process
-ancestry (`ps`/`lsof`/`codesign`) or refusing commands by launch location.
+`ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, terminal/Desktop
+variables, registered checkouts and profile session files) without refusing commands by
+launch location. With `CODEX_THREAD_ID`, the program right under the Workbench worker (`ps`)
+decides: `codex` is a Codex chat in Workbench, another program keeps its own chat, no worker
+means ordinary Codex. A Codex chat ignores Claude session records and stays on the release
+its commands run from; `packRoots` has no Codex entry.
 `verify.mjs`, `skills-run.mjs` and `skills-suite.mjs`
 run identically from Terminal and Workbench chats. Process-ownership checks before signaling foreign processes remain in
 `retire.mjs` and `runtime.mjs`. The parent session journal is optional and

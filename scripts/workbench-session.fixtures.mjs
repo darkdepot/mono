@@ -619,6 +619,49 @@ syncBuiltinESMExports();
   assert.deepEqual([product, config, root, teamKey], ['demo', f.file, f.root, 'Q']);
 });
 
+test('MONO-1227: a Codex lead in Workbench gets the same stage, helper, second voice and QA as a Claude lead', t => {
+  const f = fixture(t, 'claude');
+  const agents = path.join(pack, 'scripts/agent-launch.mjs');
+  const claude = { ...f.env };
+  const codex = { ...f.env, CODEX_THREAD_ID: '019a0000-0000-7000-8000-000000000001',
+    NODE_OPTIONS: '--import=' + pathToFileURL(agyWorkerProcessStub(f.env.HOME, { comm: codexApp, file: 'codex-process.mjs' })).href };
+  delete codex.CLAUDE_SESSION_ID;
+  const call = (env, ...args) => spawnSync(process.execPath, args, { cwd: f.cwd, env, encoding: 'utf8' });
+  const check = (env, host, role, ...args) => ok(call(env, agents, 'check', '--host', host, '--role', role, '--config', f.file, ...args));
+  const product = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  for (const [engine, model, fromClaude, fromCodex] of [
+    ['codex', 'gpt-fixture', 'codex-cli', 'codex-agent'],
+    ['claude', 'claude-opus-5-5', 'claude-cli', 'claude-cli'],
+    ['antigravity', 'gemini-4-neon-high', 'agy-cli', 'agy-cli'],
+  ]) {
+    const choice = { engine, model, effort: 'high' };
+    write(f.file, { ...product, models: { roles: { scout: choice, 'idea-helper': choice, 'second-voice': choice, 'stage-research': choice,
+      ...(engine !== 'antigravity' && { qa: choice }) } } });
+    for (const role of ['scout', 'idea-helper', 'second-voice']) {
+      const { mode: one, ...left } = check(claude, 'claude-code', role, '--kind', 'code');
+      const { mode: two, ...right } = check(codex, 'codex', role, '--kind', 'code');
+      assert.deepEqual(right, left, role);
+      assert.deepEqual([one, two], [fromClaude, role === 'second-voice' ? fromClaude : fromCodex], role);
+    }
+    assert.equal(check(codex, 'codex', 'stage-research').mode, 'workbench-session');
+    const stage = env => ok(call(env, agents, 'stage', '--role', 'stage-research', '--config', f.file, '--project', record.url,
+      '--title', 'Demo', '--lead', 'orchestrator', '--open-target', 'other', '--open-model', 'other'));
+    assert.ok(stage(claude).spawnAgent);
+    assert.deepEqual(stage(codex), stage(claude));
+    const qa = env => {
+      const out = call(env, '--input-type=module', '-e', `import { qaProfile } from ${JSON.stringify(pathToFileURL(path.join(pack, 'scripts/orchestrator/qa.mjs')).href)};
+import { agentRoute } from ${JSON.stringify(pathToFileURL(agents).href)};
+const profile = qaProfile({ root: ${JSON.stringify(f.root)}, issue: 'Q-1', scope: 'task' });
+console.log(JSON.stringify(agentRoute({ role: 'qa', host: 'claude-code', file: ${JSON.stringify(f.file)}, profile })));`);
+      return ok(out);
+    };
+    assert.deepEqual(qa(codex), qa(claude));
+  }
+  const shown = call(codex, path.join(pack, 'scripts/model-profiles.mjs'), 'show', '--config', f.file);
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.doesNotMatch(shown.stdout, /не запустятся/);
+});
+
 test('new private chats select the pinned clone, reject a neighboring project, and return to the first product', t => {
   const original = fixture(t, 'claude');
   const isolated = original.env.HOME;
@@ -1387,6 +1430,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
 }
 
 test('Antigravity and Codex Workbench sessions pass host, workbench-install, product, dispatch, spawn, resume, retire and QA checks without ~/.claude', async t => {
+  const routes = [];
   for (const comm of [
     '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/antigravity',
     '/Users/operator/.local/bin/agy',
@@ -1460,6 +1504,8 @@ else {
         '--worker-writable-roots', write(path.join(f.home, 'extras.json'), [extras]), '--skills-root', f.agyPack));
       assert.equal(launched.attempt, 1);
       const pins = JSON.parse(fs.readFileSync(launched.pins.file, 'utf8'));
+      routes.push(Object.entries(JSON.parse(fs.readFileSync(path.join(f.root, 'workers.json'), 'utf8'))[task.id].modelRoutes.roles)
+        .map(([role, { engine, model, effort }]) => [role, engine, model, effort]));
       if (!codex) assert.deepEqual([pins.workbench.client, pins.workbench.session], ['antigravity', session]);
       assert.deepEqual(pins.workbench.binding, prod.workbench);
       assert.equal(pins.workbench.target.issue, task.id);
@@ -1485,6 +1531,8 @@ else {
     }
     assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'neither client may touch ~/.claude');
   }
+  assert.ok(routes[0].length);
+  assert.deepEqual(routes[2], routes[0], 'the worker model does not depend on the program of the lead');
 });
 
 test('Antigravity Workbench fails closed on missing/tampered evidence, enforces targets, refuses Claude-only commands, and leaves Claude+agy child on Claude path', t => {
