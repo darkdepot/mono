@@ -19,8 +19,7 @@ One owner consent on Idea (`mono-idea: approved ... consent=start`, or a legacy
 `mono-idea: approved` record without `consent=start`) authorizes the Project
 through Research, Discovery, needed Design and Tech Evaluation, Handoff, Ready,
 and work start without separate stage or start consents. Ask the owner again
-only on owner-list choices (product, business or legal choices uninferable from
-the idea, first-product exemplars, new taste rules, or `AGENTS.md` hard lines);
+only on owner-list choices (`references/owner-dialog.md`);
 such a question does not stop independent work. An existing Project in Discovery
 without a Research document routes to `mono:research`, except a package approved
 strictly before `researchGate.since` (config, otherwise
@@ -197,11 +196,14 @@ through preparation to work start (`by=idea idea=<id>` or delegated
 `by=orchestrator` with a reason outside fences) without separate stage or start
 consents. With `consent=defer` (or a later `mono-idea: defer`) the owner leads:
 each stage and the start wait for the owner. With «Старт работ за владельцем»
-preparation proceeds and only the start waits. Owner-list
-decisions (product, business or legal choices uninferable from the idea,
-Research `outcome=hold`, taste-memory consent,
-first-product exemplars, `AGENTS.md` hard lines, and configured merge/release
-policy) remain with the owner without blocking unrelated tasks. The latest
+preparation proceeds and only the start waits. The owner list
+in `references/owner-dialog.md` has two parts: money, legal, data deletion,
+production writes, Research `outcome=hold`, `AGENTS.md` hard lines and configured
+merge/release policy always need the owner's word; product and business choices
+uninferable from the idea, first-product exemplars and taste rules go to the owner
+while reachable, otherwise the leading orchestrator picks the most reversible
+option, records «Решил сам: …» with a reason and shows it at first contact. Neither
+blocks unrelated tasks. The latest
 explicit restriction, revocation (`mono-forward: revoked`), deferral, or
 «Старт работ за владельцем» overrides any earlier permission, including a start
 referencing pre-pause consent, until a new explicit owner decision after it. Legacy «Ведёт оркестратор:» comments
