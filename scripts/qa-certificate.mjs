@@ -74,16 +74,24 @@ function headFolder(taskDir, head, message) {
   return folder;
 }
 
+// MONO-1135: a release check of a later build repeats only what failed or was touched, like a task's second pass.
+const RECHECK_ONLY = 'recheck only for a task ship pass with purpose change or a given-version pass with purpose release';
+const recheckAllowed = ({ scope, kind, recipeSource, mode, purpose }) => scope === 'task' && kind === 'behavior' && recipeSource !== 'file'
+  && (mode === 'ship' && purpose === 'change' || mode === 'given-version' && purpose === 'release');
+
 // MONO-484: the host writes `purpose` and the `recheck` block before the pass. Items marked
 // `carriedFrom` keep the result and evidence of the head where they were last observed live.
 function priorPass(cert, expected, ctx) {
   const block = expected.recheck;
-  need(object(block) && sha(block.previousHead) && block.previousHead !== expected.head
-    && text(block.previousReport) && text(block.previousExpected) && Array.isArray(block.live), 'recheck requires previousHead, previousReport, previousExpected and live');
+  need(object(block) && sha(block.previousHead) && block.previousHead !== expected.head && Array.isArray(block.live)
+    && (text(block.previousReport) && text(block.previousExpected) || text(block.previousProgress)),
+  'recheck requires previousHead, live and either previousReport with previousExpected or previousProgress');
   need(!ctx.seen.has(block.previousHead), 'recheck chain repeats a head');
-  const prevDir = path.dirname(path.resolve(block.previousReport));
-  need(path.basename(block.previousReport) === 'task-report.json' && path.basename(block.previousExpected) === 'task-expected.json'
-    && path.dirname(path.resolve(block.previousExpected)) === prevDir && path.basename(prevDir) === block.previousHead
+  const interrupted = block.previousReport === undefined;
+  const prevDir = path.dirname(path.resolve(interrupted ? block.previousProgress : block.previousReport));
+  need((interrupted ? path.basename(block.previousProgress) === 'task-progress.json'
+    : path.basename(block.previousReport) === 'task-report.json' && path.basename(block.previousExpected) === 'task-expected.json'
+      && path.dirname(path.resolve(block.previousExpected)) === prevDir) && path.basename(prevDir) === block.previousHead
     && path.basename(path.dirname(prevDir)) === expected.issue && path.basename(path.dirname(path.dirname(prevDir))) === 'qa',
   'previous report must be qa/<KEY>/<previousHead>/task-report.json of this task');
   const taskDir = path.dirname(prevDir);
@@ -92,21 +100,7 @@ function priorPass(cert, expected, ctx) {
     'previous head folder must be a real folder inside qa/<KEY>/');
   if (ctx.taskDir) need(carryStep('previous QA folder missing', () => real(taskDir)) === carryStep('task QA folder missing', () => real(ctx.taskDir)),
     'previous report is outside qa/<KEY>/ of this task');
-  const prevReport = carryStep('previous QA report missing', () => reportWithQaCaptures(
-    JSON.parse(fs.readFileSync(block.previousReport, 'utf8')), block.previousReport));
-  const prevExpected = carryStep('previous QA expectations missing', () => JSON.parse(fs.readFileSync(block.previousExpected, 'utf8')));
-  need(object(prevExpected), 'previous expectations must be an object');
-  // The prior pass keeps its own saved bindings; they must be this task, its head, ship and the same recipe.
-  need(prevExpected.scope === 'task' && prevExpected.issue === expected.issue && prevExpected.head === block.previousHead
-    && prevExpected.mode === 'ship' && prevExpected.recipeSource === expected.recipeSource && prevExpected.recipeSource !== 'file',
-  'previous expectations must be a ship pass of this task and head with the same recipe source');
-  need(digest(expected.recipeDigest) && prevExpected.recipeDigest === expected.recipeDigest, 'recipe changed since the previous pass');
-  // The prior pass is checked by the same rules, without a ship certificate for its head.
-  // MONO-522: the earlier pass of the polish task is read by the same polish rules as this one.
-  const prevCert = carryStep('previous QA report invalid', () => validate(prevReport, { ...prevExpected, ...(expected.polish === true ? { polish: true } : {}) },
-    { skipShip: true, taskDir, seen: new Set([...ctx.seen, expected.head]) }));
-  need(prevCert.kind === 'behavior', 'previous report has no item results');
-  const prevExpectations = new Map(prevExpected.expectedItems.map(item => [item.id, item]));
+  const prev = interrupted ? interruptedPass(block, expected) : finishedPass(block, expected, ctx, taskDir);
   const live = new Set();
   // MONO-503: from the second pass a recheck names a short smoke set run live with the touched items.
   if (ctx.top) {
@@ -117,13 +111,56 @@ function priorPass(cert, expected, ctx) {
     need(object(entry) && text(entry.id) && text(entry.reason) && expected.expectedItems.some(item => item.id === entry.id), 'recheck live entries need an expected id and reason');
     live.add(entry.id);
   }
-  for (const item of prevCert.items) if (['failed', 'unverified'].includes(item.outcome)) live.add(item.id);
+  for (const item of prev.items) if (['failed', 'unverified'].includes(item.outcome)) live.add(item.id);
   for (const item of expected.expectedItems) {
-    const old = prevExpectations.get(item.id);
+    const old = prev.expectations.get(item.id);
     if (!old || old.source !== item.source || old.expectation !== item.expectation || !sameMarks(old, item)) live.add(item.id);
   }
-  return { taskDir, live, items: new Map(prevCert.items.map(item => [item.id, item])), expectations: prevExpectations, previousHead: block.previousHead,
-    successors: prevCert.successors };
+  return { taskDir, live, items: new Map(prev.items.map(item => [item.id, item])), expectations: prev.expectations, previousHead: block.previousHead,
+    successors: prev.successors };
+}
+
+function finishedPass(block, expected, ctx, taskDir) {
+  const prevReport = carryStep('previous QA report missing', () => reportWithQaCaptures(
+    JSON.parse(fs.readFileSync(block.previousReport, 'utf8')), block.previousReport));
+  const prevExpected = carryStep('previous QA expectations missing', () => JSON.parse(fs.readFileSync(block.previousExpected, 'utf8')));
+  need(object(prevExpected), 'previous expectations must be an object');
+  // The prior pass keeps its own saved bindings; they must be this task, its head, ship and the same recipe.
+  need(prevExpected.scope === 'task' && prevExpected.issue === expected.issue && prevExpected.head === block.previousHead
+    && prevExpected.mode === expected.mode && prevExpected.recipeSource === expected.recipeSource && prevExpected.recipeSource !== 'file',
+  `previous expectations must be a ${expected.mode} pass of this task and head with the same recipe source`);
+  need(digest(expected.recipeDigest) && prevExpected.recipeDigest === expected.recipeDigest, 'recipe changed since the previous pass');
+  // The prior pass is checked by the same rules, without a ship certificate for its head.
+  // MONO-522: the earlier pass of the polish task is read by the same polish rules as this one.
+  const prevCert = carryStep('previous QA report invalid', () => validate(prevReport, { ...prevExpected, ...(expected.polish === true ? { polish: true } : {}) },
+    { skipShip: true, taskDir, seen: new Set([...ctx.seen, expected.head]) }));
+  need(prevCert.kind === 'behavior', 'previous report has no item results');
+  return { items: prevCert.items, successors: prevCert.successors,
+    expectations: new Map(prevExpected.expectedItems.map(item => [item.id, item])) };
+}
+
+// MONO-1135: a pass interrupted before its report. Each item the host recorded with its evidence carries by the same
+// rules as an item of a finished report; the rest of the list is checked live.
+function interruptedPass(block, expected) {
+  const progress = carryStep('previous QA progress missing', () => JSON.parse(fs.readFileSync(block.previousProgress, 'utf8')));
+  need(progress?.issue === expected.issue && progress.head === block.previousHead && progress.scope === 'task'
+    && progress.key?.pass === `task:${expected.mode}`, `previous progress must be a ${expected.mode} pass of this task and head`);
+  need(progress.closedBy !== 'certificate', 'the previous pass is finished: carry from its report');
+  need(progress.pauses?.at(-1)?.reason !== 'invalid', 'the previous pass was declared invalid');
+  need(digest(expected.recipeDigest) && progress.key.recipe === expected.recipeDigest, 'recipe changed since the previous pass');
+  const items = Object.values(progress.results ?? {}).filter(entry => object(entry.item) && entry.result === 'passed' && entry.evidence?.length)
+    .map(({ item, evidence, carriedFrom }) => ({ id: item.id, source: item.source, expectation: item.expectation, outcome: 'passed', evidence,
+      ...(carriedFrom ? { carriedFrom } : {}) }));
+  return { items, successors: [], expectations: new Map(items.map(({ id }) => [id, progress.results[id].item])) };
+}
+
+// What a pass with a recheck block takes over at its start, by the rules its certificate is checked with.
+export function carriedItems(expected, taskDir) {
+  need(recheckAllowed(expected), RECHECK_ONLY);
+  const prior = priorPass(null, expected, { taskDir, seen: new Set(), top: true });
+  return [...prior.items.values()].filter(item => item.outcome === 'passed' && !prior.live.has(item.id)
+    && expected.expectedItems.some(entry => entry.id === item.id))
+    .map(({ id, evidence, carriedFrom = prior.previousHead }) => ({ id, evidence, carriedFrom }));
 }
 
 function carriedItem(item, prior, bound) {
@@ -352,8 +389,7 @@ function validate(report, expected, ctx) {
   if (cert.scope === 'project') need(buildIdentity(cert.build) === buildIdentity(expected.build), 'project build changed');
   need(['behavior', 'no-behavior'].includes(cert.kind) && cert.kind === expected.kind, 'kind mismatch');
   need(expected.purpose === undefined || ['change', 'release', 'acceptance'].includes(expected.purpose), 'purpose must be change, release or acceptance');
-  if (expected.recheck !== undefined) need(cert.scope === 'task' && cert.mode === 'ship' && cert.recipeSource !== 'file'
-    && cert.kind === 'behavior' && expected.purpose === 'change', 'recheck only for a task ship pass with purpose change');
+  if (expected.recheck !== undefined) need(recheckAllowed(expected), RECHECK_ONLY);
   need(Array.isArray(expected.expectedItems) && expected.expectedItems.every(item => object(item) && text(item.id)
     && text(item.expectation) && SOURCES.includes(item.source))
     && new Set(expected.expectedItems.map(item => item.id)).size === expected.expectedItems.length, 'unique expectation list required');

@@ -12,7 +12,7 @@ import { atomicJson, digest, ensureNoIndexMarker, findMonoStateRoot, mkdtempNoIn
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { qaEarlyStart, validateQaConfig } from './qa-recipe.mjs';
 import { QA_HEAD, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission, withGptQaPublication } from './qa-publication.mjs';
-import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
+import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
 import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { qaRecipeDigest } from './qa-gate.mjs';
@@ -25,6 +25,16 @@ const requireInput = (condition, message) => { if (!condition) throw new Error(m
 const tempEnv = temp => ({ TMPDIR: temp, TMP: temp, TEMP: temp });
 const recipePollMs = 25;
 const recipeStopGraceMs = 500;
+// MONO-1135: no limit on the whole check. This one ends a single hung process: the recipe, then the tester.
+const processLimitMs = 120 * 60 * 1000;
+const hangGuard = () => {
+  const deadline = Date.now() + processLimitMs;
+  return () => {
+    const left = deadline - Date.now();
+    requireInput(left > 0, 'рецепт не завершился за 120 минут');
+    return left;
+  };
+};
 
 function recipeConfigAt(repo, head) {
   return withQaChoices(readBaseConfig(repo, head), readBaseConfig(repo, head, CHOICES_FILE, null));
@@ -205,12 +215,26 @@ function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFil
     'Судишь по входам и копии. Шаги рецепта и публикацию выполняет хост. Не повторяй запуск стенда, не проси хост выполнять команды.',
     'Читай только материал разрешённой версии. Помощники, сеть, MCP, приложения и веб недоступны.',
     'Если входы и копия не подтверждают ожидание, выставь пункту unverified с причиной. Не превращай отсутствие подтверждения в passed или failed.',
+    `Решив пункт, сразу допиши его строкой JSON {"id","outcome","evidence":[пути],"reason"} в ${path.join(output, 'items.jsonl')}: при обрыве хост сохранит эти результаты.`,
+    ...(progress?.carried ? [`Уже проверены, не повторяй: ${progress.carried.join(', ')}. Их исход, доказательства и carriedFrom перенеси в сертификат из ${progress.file}`] : []),
     'Сценарии qa.skills вживую ведёт оркестратор. Покрытие подтверждается только предоставленными результатами.',
     `Запиши в ${path.join(output, 'report.json')} отчёт с текстом в поле report, launchId, family: "gpt", mainVideo и certificate по шаблону mono:qa.`,
     'Для полного прохода укажи выданный pass в сертификате. Для no-behavior укажи согласованную причину пропуска видео. Верни файлы хосту.',
     'Полный текст задачи из Linear следует ниже.',
     issueBody,
   ].join('\n\n');
+}
+
+// The tester writes each item as it decides it. A pass that ends without a report keeps them for the next launch.
+function keepItems(identity, pass, file) {
+  let lines = [];
+  try { lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch {}
+  for (const line of lines) {
+    try {
+      const { id, outcome, evidence, reason } = JSON.parse(line);
+      recordStep({ ...identity, pass, item: id, result: outcome, evidence, reason });
+    } catch {}
+  }
 }
 
 function refusedVerdict(report, reason, evidence) {
@@ -283,17 +307,10 @@ export async function launchGptQa(identity, options, budget) {
   const stateRoot = findMonoStateRoot(identity?.root);
   if (stateRoot) ensureNoIndexMarker(stateRoot);
   const started = Date.now();
-  let deadline = started + 120 * 60 * 1000;
-  const timeLeft = (now = Date.now()) => {
-    const left = deadline - now;
-    requireInput(left > 0, 'исчерпан лимит полного прохода');
-    return left;
-  };
   try {
     const { root, issue, head, scope } = identity;
     const dir = qaPassFolder(root, issue, head);
     const input = readJson(options.expected);
-    if (input.recheck) deadline = started + 60 * 60 * 1000;
     const issueBody = fs.readFileSync(options['issue-file'], 'utf8');
     requireInput(issueBody.trim(), 'нужно полное тело задачи');
     requireInput(input.head === head && input.scope === scope && (scope === 'project' ? input.project : input.issue === issue) &&
@@ -345,7 +362,7 @@ export async function launchGptQa(identity, options, budget) {
       const checkedHead = makeQaCopy({ repo, copy, expected, temp: hostTemp });
       const recipeChanged = [head, checkedHead].some(sha => changedQaBlock(copy, sha, mainConfig.qa));
       const recipe = short ? null : await collectRecipe({
-        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: opened.launch.mainVideo, timeLeft,
+        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: opened.launch.mainVideo, timeLeft: hangGuard(),
       });
       const inputsFile = path.join(host, 'inputs.json');
       atomicJson(inputsFile, { launchId: opened.launch.id, pass: opened.progress?.pass ?? null,
@@ -357,15 +374,20 @@ export async function launchGptQa(identity, options, budget) {
       const delivery = scope === 'task' ? deliveryTiming(root, issue) : undefined;
       const prepared = prepareCodexQa(route, { workspace, temp });
       const now = Date.now();
-      const timeout = timeLeft(now);
+      const timeout = processLimitMs;
       const timing = helperTiming({ now, start: started, seconds: timeout / 1000, delivery });
-      const session = runCodexQa(route, { ...prepared, output, temp, log, timeout,
-        prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing }) });
       const refusal = recipeChanged ? { recipeChanged, reason: 'Блок qa проверенной версии отличается от origin/main.' }
         : recipe?.record ? { reason: 'Терминальный рецепт завершился с ненулевым кодом.' } : null;
-      const finished = finishQa({ identity, config, opened, expected, expectedFile, output,
-        ship: boundShip, refusal, inputsFile });
-      return { ...opened, ...finished, session, inputsFile };
+      try {
+        const session = runCodexQa(route, { ...prepared, output, temp, log, timeout,
+          prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing }) });
+        const finished = finishQa({ identity, config, opened, expected, expectedFile, output,
+          ship: boundShip, refusal, inputsFile });
+        return { ...opened, ...finished, session, inputsFile };
+      } catch (error) {
+        if (opened.progress && !refusal) keepItems(identity, opened.progress.pass, path.join(output, 'items.jsonl'));
+        throw error;
+      }
     });
     return { ...completed, publication: await publishGptQa({ ...identity, launchId: completed.launch.id }) };
   } catch (error) {

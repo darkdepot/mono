@@ -107,7 +107,7 @@ function progress(action, args, resumeLaunch) {
   if (action === 'start') return startPass({ ...base, config: readGateConfig(args.config) });
   // MONO-529 (review 3): step and pause name the pass `start` gave; a step of another pass is refused.
   const pass = /^[1-9][0-9]*$/.test(args.pass ?? '') ? Number(args.pass) : undefined;
-  if (action === 'step') return recordStep({ ...base, pass, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
+  if (action === 'step') return recordStep({ ...base, pass, item: args.item, result: args.result, evidence: args.evidence?.split(','), reason: args.reason, stand: args.stand ?? 'ok' });
   if (action === 'pause') return pausePass({ ...base, pass, reason: args.reason });
   // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
   if (action === 'settle') {
@@ -169,7 +169,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
-      ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
+      ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome> --evidence <file,file> --reason <text> (step)] [--stand ok|failed] [--reason limit|stand|refused|sleep|invalid (pause)]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--launch-id <id> (Workbench report)]' +
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
@@ -216,7 +216,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       if (!args.root || !args.issue) throw new Error(usage);
       console.log(JSON.stringify(acceptScreenRemark(path.resolve(args.root), args.issue, args)));
     } else if (command === 'progress') {
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report', 'pass', ...(checkedState ? ['launch-id'] : [])]);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'evidence', 'stand', 'reason', 'ship-report', 'pass', ...(checkedState ? ['launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args, checkedState)));

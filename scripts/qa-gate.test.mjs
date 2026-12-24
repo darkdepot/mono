@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate, testerMode, ungatedTester, TESTER_LINES } from './qa-gate.mjs';
-import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
+import { openQaPass, startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap, awakeWindow } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks, addRemarks, applyRemarkOutcomes, acceptScreenRemark, screenRoundStatus } from './qa-remarks.mjs';
@@ -1012,6 +1012,24 @@ test('MONO-521 another key (recipe, expectations) starts a full pass with a new 
   assert.equal(qaDeliveryState({ ...f.input, config }).state, 'waiting');
 });
 
+test('MONO-1135: a new launch on the same build takes over proved items; an invalid pass gives nothing', t => {
+  const f = passGate(t), proof = path.join(f.root, 'proof.txt');
+  fs.writeFileSync(proof, 'seen');
+  const launch = now => openQaPass({ ...f.base, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
+    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.cast'), now }).progress;
+  launch(at(0));
+  assert.throws(() => recordStep({ ...f.base, item: 'A1', result: 'passed', evidence: [proof + '.none'], now: at(1) }), /evidence is missing or empty/);
+  recordStep({ ...f.base, item: 'A1', result: 'passed', evidence: [proof], now: at(1) });
+  recordStep({ ...f.base, item: 'L1', result: 'unverified', evidence: [proof], now: at(2) });
+  recordStep({ ...f.base, item: 'V2', result: 'passed', now: at(3) });
+  const second = launch(at(10));
+  assert.deepEqual([second.action, second.pass, second.carried, second.pending], ['start', 2, ['A1'], ['L1', 'V2']],
+    'an unverified item and one without evidence are checked again');
+  assert.deepEqual([f.progress().results.A1.evidence, f.progress().results.A1.inherited], [[proof], true]);
+  pausePass({ ...f.base, pass: 2, reason: 'invalid', now: at(11), journal: null });
+  assert.deepEqual(launch(at(12)).pending, ['A1', 'L1', 'V2']);
+});
+
 test('MONO-521 crash between the certificate and the close: the next host step moves remarks without duplicates, then closes', t => {
   const f = passGate(t);
   startPass({ ...f.base, config: f.config, now: at(0) });
@@ -1761,11 +1779,11 @@ test('MONO-529 review 3: publish writes a kind-less report under the task mutex 
 });
 
 // MONO-529 finding 1: expectations without kind keep 0.58 (v0.58.0 returns `passed`, «task QA passed» for this green
-// report whatever lies beside it): no progress file starts, and an open one left by a host never holds the gate.
-test('MONO-529 finding 1: a kind-less build has no progress file; an open one beside a green report keeps it passed as in 0.58', t => {
+// report whatever lies beside it): an open progress file left by a host never holds the gate.
+test('MONO-529 finding 1: on a kind-less build an open progress file beside a green report keeps it passed as in 0.58', t => {
   const f = fixture(t); f.save(); f.saveState();
   const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task' };
-  assert.throws(() => startPass({ ...base, config: f.config }), /expectations without kind keep the old rules/);
+  assert.equal(startPass({ ...base, config: f.config }).action, 'start');
   fs.writeFileSync(progressFile(f.root, f.issue, f.head, 'task'), JSON.stringify({ issue: f.issue, head: f.head, scope: 'task', pass: 2,
     results: {}, steps: [{ at: '2026-12-01T00:00:00.000Z', stand: 'failed' }], pauses: [{ at: '2026-12-01T00:01:00.000Z', reason: 'stand' }], closedAt: null }));
   assert.deepEqual(core(qaDeliveryState(f.input)), { state: 'passed', reason: 'task QA passed' });

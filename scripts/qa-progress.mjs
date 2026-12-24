@@ -1,16 +1,19 @@
 // MONO-521 (U6 b): a QA pass interrupted by a transient failure (request limit, stand crash, a refusal although the
-// recipe has a way, the host's sleep) or paused at the 60/120 minute limit continues from the first item without a
+// recipe has a way, the host's sleep) continues from the first item without a
 // result instead of starting over. The host keeps qa/<KEY>/<head>/<scope>-progress.json: the pass key, the pass number
 // given at its start, each item's result, steps, pauses and resumes. While the file is open the gate waits, even when
 // an older report lies on this build. The host saves the report with the pass number, moves its visual
 // remarks into qa/<KEY>/remarks.json, then closes the file with closedAt and the report digest; a crash in between
 // is settled by the next host step. A closed file stays as the record of pauses, repeats and artboards checked.
+// MONO-1135: every behavior pass keeps this file, whatever its items carry. An item's result is saved with its evidence
+// at once; a new launch on the same key takes over what an interrupted pass proved, and a pass with a recheck block starts
+// with the items its rules carry from an earlier build.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicJson, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
-import { qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
+import { carriedItems, qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
 import { hasShipEvidence } from "./ship-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
@@ -22,8 +25,9 @@ import { qaEarlyStart, readQaRecipeFile } from "./qa-recipe.mjs";
 const SCOPES = ["task", "project"];
 const RESULTS = ["passed", "failed", "unverified", "excluded"];
 const OUTCOMES = RESULTS;
-// Transient failures and the pass limit: none of them is a verdict, none yields a certificate.
-export const PAUSE_REASONS = ["limit", "stand", "refused", "sleep", "time-limit"];
+// Transient failures: none of them is a verdict, none yields a certificate. `invalid` drops the results of a pass that
+// broke its rules, so the next one starts clean.
+export const PAUSE_REASONS = ["limit", "stand", "refused", "sleep", "time-limit", "invalid"];
 const need = (ok, message) => { if (!ok) throw new Error(`QA progress: ${message}`); };
 
 export const progressFile = (root, issue, head, scope) => {
@@ -53,8 +57,6 @@ export function newRulesBuild(dir, scope, expected) {
   let items; try { items = JSON.parse(fs.readFileSync(path.join(dir, "task-expected.json"), "utf8"))?.expectedItems; } catch { return undefined; }
   return Array.isArray(items) && items.length ? kinded(items) : undefined;
 }
-
-const tracksProgress = (dir, scope, expected) => expected.hostRunner === "gpt" || newRulesBuild(dir, scope, expected) === true;
 
 // The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
 export function progressKey({ config, issue, head, scope, expected }) {
@@ -146,7 +148,7 @@ export function openQaPass(input) {
     if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput });
     const expected = expectedOf(root, issue, head, scope);
     input.checkExpected?.(expected);
-    const resumable = expected.kind !== "no-behavior" && tracksProgress(path.dirname(file), scope, expected);
+    const resumable = expected.kind !== "no-behavior";
     const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
     const mainVideo = input.recordingExtension === undefined ? input.mainVideo
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
@@ -171,7 +173,6 @@ export function startPass({ root, config, issue, head, scope, resumeLaunch, now 
     const expected = expectedOf(root, issue, head, scope);
     // A pass without behavior has no items to continue; its short certificate never needs a progress file.
     need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
-    need(tracksProgress(path.dirname(file), scope, expected), "expectations without kind keep the old rules: no progress file, run the pass whole");
     const key = progressKey({ config, issue, head, scope, expected });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (resumeLaunch) {
@@ -184,18 +185,29 @@ export function startPass({ root, config, issue, head, scope, resumeLaunch, now 
 }
 function startLocked({ file, expected, key, issue, head, scope, now, fresh = false, launchId }) {
   const current = readFile(file);
-  if (!fresh && current && !current.closedAt && sameKey(current.key, key)) {
+  const unfinished = current && !current.closedAt && sameKey(current.key, key) && current.pauses?.at(-1)?.reason !== "invalid";
+  if (!fresh && unfinished) {
     current.resumes = [...(current.resumes ?? []), { at: now }];
     atomicJson(file, current);
     const pending = nextItems(current, expected);
     return { action: "resume", pass: current.pass, next: pending[0] ?? null, pending, file };
   }
   if (current) archiveProgress(file, scope, now, current);
+  const results = unfinished ? provedResults(current)
+    : expected.recheck === undefined ? {} : carriedResults(expected, path.dirname(path.dirname(file)), now);
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
-  const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), startedAt: now, results: {}, steps: [], pauses: [], resumes: [], closedAt: null };
+  const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
-  return { action: "start", pass, next: expected.expectedItems[0].id, pending: nextItems(progress, expected), file };
+  const pending = nextItems(progress, expected), carried = Object.keys(results);
+  return { action: "start", pass, next: pending[0] ?? null, pending, file, ...(carried.length ? { carried } : {}) };
 }
+// `inherited` results come from another pass: the certificate may still state what this pass saw live.
+const provedResults = progress => Object.fromEntries(Object.entries(progress.results ?? {})
+  .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length)
+  .map(([id, entry]) => [id, { ...entry, inherited: true }]));
+const carriedResults = (expected, taskDir, now) => Object.fromEntries(carriedItems(expected, taskDir)
+  .map(({ id, evidence, carriedFrom }) => [id, { result: "passed", at: now, evidence, carriedFrom, inherited: true,
+    item: expected.expectedItems.find(item => item.id === id) }]));
 
 function archiveProgress(file, scope, now, current = readFile(file)) {
   if (!current) return false;
@@ -226,18 +238,21 @@ const openProgress = (root, issue, head, scope, pass, resumeLaunch) => {
 
 // One step of the pass: an item's result and whether the stand answered. A step that found the stand not answering
 // records no result for its item.
-export function recordStep({ root, issue, head, scope, pass, resumeLaunch, item, result, stand = "ok", now = new Date().toISOString() }) {
+export function recordStep({ root, issue, head, scope, pass, resumeLaunch, item, result, evidence, reason, stand = "ok", now = new Date().toISOString() }) {
   progressFile(root, issue, head, scope);
-  return locked(root, issue, () => stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result, stand, now }));
+  return locked(root, issue, () => stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result, evidence, reason, stand, now }));
 }
-function stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result, stand, now }) {
+function stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result, evidence, reason, stand, now }) {
   const { file, progress } = openProgress(root, issue, head, scope, pass, resumeLaunch);
   need(["ok", "failed"].includes(stand), "stand must be ok or failed");
   need(stand === "failed" ? result === undefined : (item === undefined) === (result === undefined), "a step with a result names its item");
   if (result !== undefined) {
     need(RESULTS.includes(result), `result must be ${RESULTS.join(", ")}`);
-    need(expectedOf(root, issue, head, scope).expectedItems.some(entry => entry.id === item), `unknown item ${item}`);
-    progress.results[item] = { result, at: now };
+    const known = expectedOf(root, issue, head, scope).expectedItems.find(entry => entry.id === item);
+    need(known, `unknown item ${item}`);
+    const files = (evidence ?? []).map(name => path.resolve(name));
+    for (const name of files) need(fs.statSync(name, { throwIfNoEntry: false })?.size > 0, `evidence is missing or empty: ${name}`);
+    progress.results[item] = { result, at: now, item: known, ...(files.length ? { evidence: files } : {}), ...(reason ? { reason } : {}) };
   }
   progress.steps.push({ at: now, ...(item !== undefined ? { item } : {}), ...(result !== undefined ? { result } : {}), stand });
   atomicJson(file, progress);
@@ -315,13 +330,13 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
     });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.
-  const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => items.get(id)?.outcome !== entry.result).map(([id]) => id);
+  const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => !entry.inherited && items.get(id)?.outcome !== entry.result).map(([id]) => id);
   if (differs.length) return { action: "waiting", reason: `report of pass ${progress.pass} states other results than the pass recorded for ${differs.join(", ")}` };
   if (reportBytes !== undefined) publishPassFile({ root, issue, head, scope, part: "report", bytes: reportBytes });
   const screenDecisions = validated.screens ? screenPassRoundStatus(root, head, validated.screens, {
     record: true, accepted: scope === "task" ? accepted : undefined,
   }) : null;
-  if (expected.hostRunner !== "gpt" || newRulesBuild(path.dirname(file), scope, expected) === true)
+  if (newRulesBuild(path.dirname(file), scope, expected) === true)
     transferCertificateRemarks(root, issue, cert, expected);
   const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
   const artboards = [...new Set((cert.items ?? []).filter(item => item.carriedFrom === undefined)

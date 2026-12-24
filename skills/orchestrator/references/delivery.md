@@ -84,7 +84,7 @@
 Для ждущей задачи запускай `mono:qa` с ролью `qa` вне копии исполнителя (`<корень>/references/qa-claude-launch.md` или `<корень>/references/qa-gpt-launch.md`). По умолчанию (`qa.earlyStart: true`) старт идёт сразу после подтверждённого отчёта кода и пуша PR параллельно ревью (`false` ждёт зелёный Ship). Слияние требует зелёный Ship и зелёный QA на одном `head` (при `not-connected` достаточно зелёного Ship).
 
 - **Баги**: слияние держат только `blocking` (возвращай в ту же сессию исполнителя обычным `resume.mjs` без «Изменения задачи» и новой попытки). `successor` не держат: после слияния `lists.separate` идут отдельными задачами, визуальные `lists.polish` ждут доводку.
-- **Повтор и пауза**: со второго прохода заполняй `purpose`, `recipeDigest` (`qa.mjs digest`) и `recheck` (или `fullPass: {reason}`), не сужая `expectedItems` вручную. Прогресс и паузы (`limit|stand|refused|sleep|time-limit`) ведёт `qa.mjs progress start|step|pause|settle` (сон: `qa.mjs sleep-check`). Проверка: `delivery-state.mjs qa-status`; перед слиянием обязателен `qa.mjs prepare`.
+- **Повтор и пауза**: со второго прохода заполняй `purpose`, `recipeDigest` (`qa.mjs digest`) и `recheck` (или `fullPass: {reason}`), не сужая `expectedItems` вручную. Прогресс и паузы (`limit|stand|refused|sleep|invalid`) ведёт `qa.mjs progress start|step|pause|settle` (сон: `qa.mjs sleep-check`). Проверка: `delivery-state.mjs qa-status`; перед слиянием обязателен `qa.mjs prepare`.
 
 ### Хостовые входы QA
 

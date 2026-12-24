@@ -6,7 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { QA_MARKER, qaCaptureBindingsFile, qaLists, validateQaCertificate } from './qa-certificate.mjs';
+import { QA_MARKER, carriedItems, qaCaptureBindingsFile, qaLists, validateQaCertificate } from './qa-certificate.mjs';
+import { openQaPass } from './qa-progress.mjs';
 import { normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
@@ -455,6 +456,36 @@ test('MONO-484 carry-over is refused outside a task ship pass with purpose chang
     { ...f.expectedB, scope: 'project', project: 'p', build }), /recheck only/);
   const short = { ...f.certB, kind: 'no-behavior', reason: 'Only text' }; delete short.items;
   assert.throws(() => f.check(short, { ...f.expectedB, kind: 'no-behavior' }), /recheck only/);
+});
+
+test('MONO-1135: a release check of the next build carries a finished or an interrupted pass', t => {
+  const f = recheckFixture(t), release = { mode: 'given-version', purpose: 'release' }, cert = { mode: 'given-version', gateEligible: false };
+  f.save(f.heads.A, { ...f.certA, ...cert }, { ...f.expectedA, ...release });
+  const certB = { ...f.certB, ...cert };
+  assert.equal(f.check(certB, { ...f.expectedB, ...release }).verdict, 'passed');
+  // The pass on A ended before its report: only the progress file is left.
+  fs.rmSync(path.join(f.dir(f.heads.A), 'task-report.json'));
+  const file = path.join(f.dir(f.heads.A), 'task-progress.json');
+  const progress = { issue: f.issue, head: f.heads.A, scope: 'task', closedAt: null, pauses: [],
+    key: { pass: 'task:given-version', recipe: f.expectedA.recipeDigest },
+    results: { C1: { result: 'passed', item: f.items[0], evidence: f.certA.items[0].evidence },
+      C3: { result: 'failed', item: f.items[2], evidence: f.certA.items[2].evidence } } };
+  const write = extra => fs.writeFileSync(file, JSON.stringify({ ...progress, ...extra }));
+  write();
+  const expected = { ...f.expectedB, ...release, recheck: { previousHead: f.heads.A, previousProgress: file, live: [], smoke: ['C3'] } };
+  assert.deepEqual(carriedItems(expected, path.join(f.root, 'qa', f.issue)), [{ id: 'C1', evidence: f.certA.items[0].evidence, carriedFrom: f.heads.A }]);
+  const started = openQaPass({ root: f.root, issue: f.issue, head: f.heads.B, scope: 'task', config: { projectName: 'Mono Agent Workflow' }, expectedInput: expected,
+    family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: path.join(f.dir(f.heads.B), 'pass.cast') }).progress;
+  assert.deepEqual([started.carried, started.pending], [['C1'], ['C2', 'C3']], 'the pass on B starts with what A proved');
+  assert.throws(() => f.check(certB, expected), /C2 must be checked live/, 'an item without a result is never carried');
+  const live = { ...certB, items: [certB.items[0], { ...f.items[1], outcome: 'passed', evidence: [f.proof(f.heads.B, 'c2.cast')] }, certB.items[2]] };
+  assert.equal(f.check(live, expected).verdict, 'passed');
+  const touched = { ...expected, recheck: { ...expected.recheck, live: [{ id: 'C1', reason: 'the fix touched it' }] } };
+  assert.throws(() => f.check(live, touched), /C1 must be checked live/);
+  for (const [extra, message] of [[{ pauses: [{ reason: 'invalid' }] }, /declared invalid/], [{ closedBy: 'certificate' }, /carry from its report/],
+    [{ key: { ...progress.key, recipe: '0'.repeat(64) } }, /recipe changed/], [{ issue: 'EXAMPLE-9' }, /previous progress must be/]]) {
+    write(extra); assert.throws(() => f.check(live, expected), message);
+  }
 });
 
 test('MONO-484 a chain of two rechecks keeps the head where each item was observed', t => {
