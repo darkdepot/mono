@@ -18,7 +18,7 @@ if(home){
   if(mode==='stale'&&resumed){append(file,[event({type:'task_complete',turn_id:'another'})]);await new Promise(resolve=>setTimeout(resolve,2500));}
   append(file,[    ...(resumed?[]:[item({type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'w',arguments:'{}'}),item({type:'function_call_output',call_id:'w',output:JSON.stringify({name:mode==='foreign'?'Work':'Test Space'})})]),
     item({type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:answer(prompt)}]}),event({type:'task_complete',turn_id})]);
-  console.log(`> ${prompt}\n${answer(prompt)}`);if(mode==='crash')process.exit(23);setInterval(()=>{},1000);
+  console.log(`> ${prompt}\n${answer(prompt)}`);if(mode==='crash')setTimeout(()=>process.exit(23),500);setInterval(()=>{},1000);
 }else{
   const session=args[args.indexOf('--session-id')+1],file=path.join(process.env.CLAUDE_CONFIG_DIR,'projects/test',session+'.jsonl');let n=0;
   const hook=JSON.parse(args[args.indexOf('--settings')+1]).hooks.PreToolUse[0].hooks[0].command;
