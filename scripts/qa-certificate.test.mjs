@@ -10,6 +10,8 @@ import { QA_MARKER, qaCaptureBindingsFile, qaLists, validateQaCertificate } from
 import { normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
+import { publishPassFile } from './qa-progress.mjs';
+import { qaPassFolder } from './qa-publication.mjs';
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-certificate-'));
@@ -326,6 +328,23 @@ test('scenario items cannot be excluded or bypassed with no-behavior', t => {
   assert.throws(()=>check(),/scenario.*excluded/);
   cert.kind=expected.kind='no-behavior';cert.reason='Only skill text';delete cert.items;
   assert.throws(()=>check(),/scenario.*no-behavior/);
+});
+
+test('MONO-1201 release risks survive publication and the report cannot omit the real scenario', t => {
+  const { cert, expected, check, root } = fixture(t);
+  const scenario = { id: 'S1', source: 'scenario', expectation: 'A small task goes through a worker to its result' };
+  cert.mode = expected.mode = 'given-version'; cert.gateEligible = expected.gateEligible = false; delete expected.shipCertificate;
+  expected.purpose = 'release'; expected.expectedItems.push(scenario); expected.taskCriteria.push('S1');
+  expected.risks = [{ risk: 'The worker never finishes and the owner gets no result', items: ['S1'] }];
+  publishPassFile({ root, issue: expected.issue, head: expected.head, scope: 'task', part: 'expected', value: expected });
+  const saved = JSON.parse(fs.readFileSync(path.join(qaPassFolder(root, expected.issue, expected.head), 'task-expected.json'), 'utf8'));
+  assert.deepEqual(saved.risks, expected.risks);
+  assert.throws(() => check(cert, saved), /expectation list missing or incomplete/);
+  cert.items.push({ ...cert.items[0], ...scenario });
+  const result = check(cert, saved);
+  assert.equal(result.verdict, 'passed'); assert.equal(result.gateEligible, false);
+  Object.assign(cert.items[1], { outcome: 'unverified', reason: 'worker was not started' });
+  assert.throws(() => check(cert, saved), /green verdict/);
 });
 
 // A build that failed and the build with its fix.
