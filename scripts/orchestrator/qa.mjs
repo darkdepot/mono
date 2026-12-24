@@ -170,7 +170,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--launch-id <id> (Workbench report)]' +
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
       ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
-      ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --repo <checkout> [--name <name>] [--version <SHA>]' +
+      ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
       ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
@@ -220,7 +220,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
         open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
-        copy: ['launch-id', 'repo', 'name', 'version'],
+        copy: ['launch-id', 'source', 'name', 'version'],
         'check-owner': ['config', 'family', 'model', 'effort', 'launch-id'],
         'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
         'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason'],
@@ -254,8 +254,8 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
           console.log(JSON.stringify(result));
         } catch (error) { throw new Error(`не опубликовано: ${error.message}`, { cause: error }); }
       } else if (command === 'copy') {
-        for (const key of ['launch-id', 'repo']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-        console.log(JSON.stringify(createQaCopy({ ...identity, launchId: args['launch-id'], repo: args.repo,
+        for (const key of ['launch-id', 'source']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+        console.log(JSON.stringify(createQaCopy({ ...identity, launchId: args['launch-id'], repo: args.source,
           ...(args.name !== undefined ? { name: args.name } : {}),
           ...(args.version !== undefined ? { version: args.version } : {}) })));
       } else if (command === 'open' || command === 'check-owner') {

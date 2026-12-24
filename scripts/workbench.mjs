@@ -484,12 +484,9 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
     const { binding } = ctx.bundle;
     if (role === 'dispatch') need(args.root && args.config && args.issue, 'нет полного поручения dispatch');
     need(!Object.keys(process.env).some(key => gitOverride.test(key)), 'переопределена рабочая копия Git');
-    const repoOk = !args.repo || (role === 'QA' && command === 'copy'
-      ? Boolean(stat(args.repo)?.isDirectory() && (fs.realpathSync(args.repo) === ctx.cwd || binding.checkouts.some(item => item.dir === fs.realpathSync(args.repo))))
-      : args.repo.toLowerCase() === binding.repository);
     need(current.mode === 'work' && (!args.root || stateRoot(args.root) === current.root) &&
       (!args.config || args.config === current.config) &&
-      repoOk &&
+      (!args.repo || args.repo.toLowerCase() === binding.repository) &&
       (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние ' + role);
     if (args.root) args.root = current.root;
     if (role === 'dispatch') return dispatchTarget(ctx, args);
@@ -506,7 +503,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         'в Workbench используйте launch-claude с проверенным поручением');
       if (ctx.client === 'antigravity' && (command === 'launch-claude' || command?.startsWith('progress ') ||
           (command === 'publish' && args.part === 'report') ||
-          ['copy', 'verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
+          ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command))) {
         need(false, 'в Antigravity Workbench недоступны проверки помощника QA Claude');
       }
@@ -524,7 +521,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         };
       }
       if (command?.startsWith('progress ') || (command === 'publish' && args.part === 'report') ||
-          ['copy', 'verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
+          ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
         need(launch.workbench?.session === ctx.session &&

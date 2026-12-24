@@ -39,7 +39,7 @@ function makeFixture(t, { mode = 'ship', conflict = false, extraCommits = false 
   const opened = openQaPass({ ...f, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: f.mainVideo });
   const commonArgs = ['--root', root, '--issue', f.issue, '--head', head];
   return { ...f, scratch, stateRoot, repo, base, head, newer, side, configFile, opened, commonArgs,
-    copy: (...extra) => qaCli(['copy', ...commonArgs, '--launch-id', opened.launch.id, '--repo', repo, ...extra]) };
+    copy: (...extra) => qaCli(['copy', ...commonArgs, '--launch-id', opened.launch.id, '--source', repo, ...extra]) };
 }
 
 test('1 & 8: qa.mjs copy creates workspace, settle removes it while keeping evidence, repeat finds nothing', async t => {
@@ -120,20 +120,17 @@ test('6: given-version isolates history to head and rejects --version outside he
   }
 });
 
-test('7: tampered workspace records (evidence path, symlink, mismatched owner) delete nothing', t => {
+test('7: tampered workspace records delete nothing', t => {
   const f = makeFixture(t), ws = ensureQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id });
-  const victim = path.join(f.scratch, 'victim-dir'), link = path.join(f.scratch, 'link-dir'), foreign = path.join(f.scratch, 'foreign-dir');
-  fs.mkdirSync(victim); fs.writeFileSync(path.join(victim, 'keep.txt'), 'v'); fs.symlinkSync(victim, link);
-  fs.mkdirSync(foreign); fs.writeFileSync(path.join(foreign, 'keep.txt'), 'f');
-  for (const [id, payload] of [
-    ['11111111-1111-4111-8111-111111111111', { path: f.dir, issue: f.issue, head: f.head, scope: 'task', launchId: '11111111-1111-4111-8111-111111111111' }],
-    ['22222222-2222-4222-8222-222222222222', { path: link, issue: f.issue, head: f.head, scope: 'task', launchId: '22222222-2222-4222-8222-222222222222' }],
-    ['33333333-3333-4333-8333-333333333333', { path: foreign, issue: 'OTHER-9', head: f.head, scope: 'task', launchId: '33333333-3333-4333-8333-333333333333' }],
-  ]) {
-    const rec = path.join(f.dir, `workspace-${id}.json`); fs.writeFileSync(rec, JSON.stringify(payload));
-    assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: id, busy: { cwds: [], commands: [] } }).action, 'keep');
+  const victim = path.join(f.scratch, 'victim-dir'), link = path.join(path.dirname(ws), 'TEST-1-linked'), other = path.join(path.dirname(ws), 'OTHER-9-abcdef');
+  for (const dir of [victim, other]) { fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'keep.txt'), 'v'); }
+  fs.symlinkSync(victim, link);
+  // Every record but the last names its own launch correctly: only the path gives it away.
+  for (const [digit, target, issue] of [['1', f.dir], ['2', link], ['3', victim], ['4', other], ['5', path.dirname(ws)], ['6', f.stateRoot], ['7', ws, 'OTHER-9']]) {
+    const id = '11111111-1111-4111-8111-11111111111' + digit, rec = path.join(f.dir, `workspace-${id}.json`);
+    fs.writeFileSync(rec, JSON.stringify({ path: target, issue: issue ?? f.issue, head: f.head, scope: 'task', launchId: id }));
+    assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: id, busy: { cwds: [], commands: [] } }).action, 'keep', target);
     assert.equal(fs.existsSync(rec), true);
   }
-  for (const keepPath of [f.dir, victim, foreign, ws]) assert.equal(fs.existsSync(keepPath), true);
-  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  for (const file of [f.dir, path.join(victim, 'keep.txt'), path.join(other, 'keep.txt'), ws, link]) assert.equal(fs.existsSync(file), true, file);
 });

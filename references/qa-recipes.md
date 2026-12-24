@@ -12,7 +12,7 @@
 Создай копию вне worktree исполнителя одной командой:
 
 ```bash
-node <корень>/scripts/orchestrator/qa.mjs copy --root <корень оркестратора> --issue <KEY> --head <head> [--scope task|project] --launch-id <launch.id> --repo <исходная копия> [--name <имя>] [--version <SHA>]
+node <корень>/scripts/orchestrator/qa.mjs copy --root <корень оркестратора> --issue <KEY> --head <head> [--scope task|project] --launch-id <launch.id> --source <исходная копия> [--name <имя>] [--version <SHA>]
 ```
 
 Команда создаёт одну рабочую папку `workspace` на запуск (`<stateRoot>/qa-copies.noindex/<KEY>-XXXXXX`, права `0700`, без индексации Spotlight), записывает `qa/<KEY>/<head>/workspace-<launch.id>.json`, собирает копию по режиму `<scope>-expected.json` (`ship` — тестовое слияние `base`+`head`, `given-version` — только `head` с предками; `--version <SHA>` — ровно эта версия без более новых коммитов, например `--name base --version <base>`) и пишет `copy-<launch.id>-<name>.json` в папку доказательств (SHA, пустой remote, сверка истории). Повтор с тем же `launch.id` возвращает ту же `workspace` (пауза её сохраняет).

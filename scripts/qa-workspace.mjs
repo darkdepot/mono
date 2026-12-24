@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isMain, isSameOrAncestorPath, pathsOverlap, resolvedLocation } from './runtime.mjs';
+import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
 import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { isOwnedCanonicalDir } from './orchestrator/launch.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
@@ -65,12 +65,12 @@ export function workspaceRecordFile(root, issue, head, launchId) {
   return path.join(qaPassFolder(root, issue, head), `workspace-${launchId}.json`);
 }
 
-function boundaryReason(target, realRoot, evidenceDir) {
-  const stateRoot = qaStateRoot(realRoot);
-  if (pathsOverlap(target, path.join(realRoot, 'qa')) || pathsOverlap(target, evidenceDir)) return 'workspace overlaps qa evidence root';
-  if (isSameOrAncestorPath(target, realRoot) || isSameOrAncestorPath(target, stateRoot)) return 'workspace equals or contains root or state root';
-  if (isSameOrAncestorPath(target, path.join(stateRoot, 'qa-copies.noindex'))) return 'workspace equals or contains qa-copies container';
-  return null;
+// Only a folder Mono names itself can be deleted: <KEY>-XXXXXX in the container or the launch-gpt temporary folder.
+function foreignReason(target, realRoot, issue) {
+  const name = path.basename(target), container = resolvedLocation(path.join(qaStateRoot(realRoot), 'qa-copies.noindex'));
+  const ours = path.dirname(target) === container ? name.startsWith(`${issue}-`) && /^[A-Za-z0-9]{6}$/.test(name.slice(issue.length + 1))
+    : /^mono-qa-gpt-[A-Za-z0-9]{6}(\.noindex)?$/.test(name);
+  return ours && !isSameOrAncestorPath(target, realRoot) ? null : 'path is not a QA workspace created by Mono';
 }
 
 function validateRecord(file, { realRoot, issue, head, scope, launchId }) {
@@ -84,14 +84,14 @@ function validateRecord(file, { realRoot, issue, head, scope, launchId }) {
   if (typeof target !== 'string' || !path.isAbsolute(target)) return { status: 'invalid', path: typeof target === 'string' ? target : null, reason: 'invalid workspace path' };
   if (data.issue !== issue || data.head !== head || data.launchId !== launchId || !SCOPES.includes(data.scope) || (scope !== undefined && data.scope !== scope))
     return { status: 'invalid', path: target, reason: 'workspace record fields do not match file location' };
-  const bad = boundaryReason(target, realRoot, path.dirname(file));
+  const bad = foreignReason(target, realRoot, issue);
   if (bad) return { status: 'invalid', path: target, reason: bad };
   return resolvedLocation(target) === target ? { status: 'ok', path: target, data } : { status: 'invalid', path: target, reason: 'non-canonical workspace path' };
 }
 
 export function recordQaWorkspace({ root, issue, head, scope, launchId, workspace }) {
   need(SCOPES.includes(scope) && typeof workspace === 'string' && path.isAbsolute(workspace) && isOwnedCanonicalDir(workspace), 'QA workspace: owned canonical directory required');
-  const realRoot = fs.realpathSync(root), bad = boundaryReason(workspace, realRoot, qaPassFolder(realRoot, issue, head));
+  const realRoot = fs.realpathSync(root), bad = foreignReason(workspace, realRoot, issue);
   need(!bad, `QA workspace: ${bad}`);
   const file = workspaceRecordFile(realRoot, issue, head, launchId);
   atomicJson(file, { path: workspace, issue, head, scope, launchId });
@@ -122,7 +122,7 @@ export function ensureQaWorkspace({ root, issue, head, scope, launchId }) {
 
 export function createQaCopy({ root, issue, head, scope = 'task', launchId, repo, name = 'copy', version }) {
   need(SCOPES.includes(scope) && typeof name === 'string' && COPY_NAME_RE.test(name), 'QA copy: valid scope and --name [a-z0-9-]+ required');
-  need(typeof repo === 'string' && repo.length > 0 && fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory(), 'QA copy: --repo must be a directory');
+  need(typeof repo === 'string' && repo.length > 0 && fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory(), 'QA copy: --source must be a directory');
   const realRoot = fs.realpathSync(root), realRepo = fs.realpathSync(repo);
   readQaLaunch({ root: realRoot, issue, head, scope, launchId });
   const dir = qaPassFolder(realRoot, issue, head), expectedFile = path.join(dir, `${scope}-expected.json`), expStat = safeLstat(expectedFile);
