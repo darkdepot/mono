@@ -108,6 +108,9 @@ test('5: live process in copy blocks settle cleanup; confirm-publication removes
   fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: f.opened.launch.id })); fs.copyFileSync(f.mainVideo, dlFile);
   assert.equal(qaCli(['confirm-publication', ...f.commonArgs, '--launch-id', f.opened.launch.id, '--comment-id', 'c1', '--body-file', bodyFile, '--attachment-id', 'a1', '--downloaded-file', dlFile]).status, 0);
   assert.equal(await waitFor(() => readCleanup(f.root).at(-1).action === 'remove'), true);
+  fs.unlinkSync(path.join(f.dir, 'task-progress.json'));
+  const late = f.copy('--name', 'late');
+  assert.equal(late.status, 1); assert.match(late.stderr, /already closed/);
   assert.equal(fs.existsSync(out.workspace) || fs.existsSync(recFile), false);
 });
 

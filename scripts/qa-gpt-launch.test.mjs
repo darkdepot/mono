@@ -721,8 +721,8 @@ test('MONO-669: publication returns a safe Codex startup reason without publishi
   }
 });
 
-test('MONO-1179: SIGKILL of launch-gpt during Codex leaves workspace that the next launch removes', async t => {
-  const f = fixture(t), hold = f.write('hold-codex', ''), ready = hold + '.ready', pids = [], dirs = [];
+test('MONO-1179: SIGKILL of launch-gpt during Codex leaves workspace that the next launch removes even when it fails', async t => {
+  const f = fixture(t, { tester: 'bad expectation' }), hold = f.write('hold-codex', ''), ready = hold + '.ready', pids = [], dirs = [];
   t.after(() => { for (const p of pids) try { process.kill(p, 'SIGKILL'); } catch {} for (const d of dirs) try { fs.rmSync(d, { recursive: true, force: true }); } catch {} });
   const env = { ...f.env, MONO_HOUSEKEEP_BACKGROUND: '1', MONO_TEST_CODEX_HOLD: hold, MONO_FAKE_LOGIN: '{}' };
   const run1 = spawn(process.execPath, f.launchArgs, { env, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -738,7 +738,7 @@ test('MONO-1179: SIGKILL of launch-gpt during Codex leaves workspace that the ne
   assert.equal(fs.existsSync(first.workspace), true);
   fs.unlinkSync(hold);
   const run2 = spawnSync(process.execPath, f.launchArgs, { env, encoding: 'utf8', timeout: 60_000 });
-  assert.equal(run2.status, 0, run2.stderr);
+  assert.equal(run2.status, 1, run2.stderr);
   const rec1 = path.join(f.dir, `workspace-${first.launchId}.json`);
   assert.equal(await wait(() => !fs.existsSync(first.workspace) && !fs.existsSync(rec1)), true);
   assert.equal(fs.readFileSync(path.join(f.root, 'cleanup.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).some(r => r.path === first.workspace && r.action === 'remove'), true);

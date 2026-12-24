@@ -274,7 +274,8 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState, budget)));
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-        console.log(JSON.stringify(await launchGptQa(identity, args, budget)));
+        // A pass that fails after opening has replaced the previous launch all the same.
+        try { console.log(JSON.stringify(await launchGptQa(identity, args, budget))); } finally { spawnQaWorkspaceCleanup(identity); }
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
@@ -284,7 +285,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
           bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] }, budget)));
         spawnQaWorkspaceCleanup(publication);
       }
-      if (['open', 'launch-claude', 'launch-gpt'].includes(command)) spawnQaWorkspaceCleanup(identity);
+      if (['open', 'launch-claude'].includes(command)) spawnQaWorkspaceCleanup(identity);
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);

@@ -101,7 +101,12 @@ export function recordQaWorkspace({ root, issue, head, scope, launchId, workspac
 export function ensureQaWorkspace({ root, issue, head, scope, launchId }) {
   need(SCOPES.includes(scope), 'QA workspace: scope must be task or project');
   const realRoot = fs.realpathSync(root), file = workspaceRecordFile(realRoot, issue, head, launchId);
+  // Under the lock that settle and confirm-publication take, so a pass cannot end between this check and the record.
   return withTaskMutex(realRoot, issue, () => {
+    const dir = path.dirname(file), progress = path.join(dir, `${scope}-progress.json`);
+    readQaLaunch({ root: realRoot, issue, head, scope, launchId });
+    need(!safeLstat(path.join(dir, `${scope}-publication.json`)) && !(safeLstat(progress) && JSON.parse(fs.readFileSync(progress, 'utf8')).closedAt),
+      'QA workspace: this pass is already closed');
     const existing = validateRecord(file, { realRoot, issue, head, scope, launchId });
     if (existing.status === 'invalid') throw new Error(`QA workspace: ${existing.reason}`);
     if (existing.status === 'ok') {
@@ -120,17 +125,11 @@ export function ensureQaWorkspace({ root, issue, head, scope, launchId }) {
   });
 }
 
-const passClosed = (root, issue, head, scope) => {
-  try { return Boolean(JSON.parse(fs.readFileSync(path.join(qaPassFolder(root, issue, head), `${scope}-progress.json`), 'utf8')).closedAt); }
-  catch { return false; }
-};
-
 export function createQaCopy({ root, issue, head, scope = 'task', launchId, repo, name = 'copy', version }) {
   need(SCOPES.includes(scope) && typeof name === 'string' && COPY_NAME_RE.test(name), 'QA copy: valid scope and --name [a-z0-9-]+ required');
   need(typeof repo === 'string' && repo.length > 0 && fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory(), 'QA copy: --source must be a directory');
   const realRoot = fs.realpathSync(root), realRepo = fs.realpathSync(repo);
   const launch = readQaLaunch({ root: realRoot, issue, head, scope, launchId });
-  need(!passClosed(realRoot, issue, head, scope), 'QA copy: this pass is already closed');
   const dir = qaPassFolder(realRoot, issue, head), expectedFile = path.join(dir, `${scope}-expected.json`), expStat = safeLstat(expectedFile);
   need(expStat && !expStat.isSymbolicLink() && expStat.isFile(), `QA copy: missing ${scope}-expected.json`);
   const expected = JSON.parse(fs.readFileSync(expectedFile, 'utf8')), mode = expected?.mode ?? 'ship', base = expected?.base;
@@ -141,9 +140,9 @@ export function createQaCopy({ root, issue, head, scope = 'task', launchId, repo
     if (mode === 'given-version') hostGit(realRepo, ['merge-base', '--is-ancestor', version, head]);
   }
   const workspace = ensureQaWorkspace({ root: realRoot, issue, head, scope, launchId }), copy = path.join(workspace, name);
-  need(!safeLstat(copy), `QA copy: ${name} already exists`);
-  const checkedHead = makeQaCopy({ repo: realRepo, copy, expected: { head, base, mode }, version });
   const evidence = path.join(dir, `copy-${launchId}-${name}.json`);
+  need(!safeLstat(copy) && !safeLstat(evidence), `QA copy: ${name} already exists`);
+  const checkedHead = makeQaCopy({ repo: realRepo, copy, expected: { head, base, mode }, version });
   try {
     atomicJson(evidence, { launchId, issue, head, scope, name, mode, base, ...(version !== undefined ? { version } : {}),
       checkedHead, remotes: [], history: { ok: true, isolated: version !== undefined || mode === 'given-version', target: version ?? head } });
