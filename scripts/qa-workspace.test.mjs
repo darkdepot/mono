@@ -82,6 +82,53 @@ test('2: creation error removes unfinished copy without leaving artifacts', t =>
   assert.equal(f.copy('--name', 'missing', '--version', 'f'.repeat(40)).status, 1); assert.equal(fs.existsSync(path.join(rec.path, 'missing')), false);
 });
 
+// Kills the whole process group of `qa.mjs copy` with SIGKILL: from a git in PATH right after its command, or around a rename.
+async function killedCopy(f, { git: command, rename, after = false }, ...extra) {
+  const bin = fs.mkdtempSync(path.join(f.scratch, 'kill-')), real = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor arg in "$@"; do case "$arg" in ${command ?? 'never'}) "${real}" "$@"; kill -9 0;; esac; done\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'kill.mjs'), `import fs from 'node:fs';
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      const hit = ${rename ?? '/^$/'}.test(to);
+      if (!hit || ${after}) rename(from, to);
+      if (hit) process.kill(0, 'SIGKILL');
+    };`);
+  const child = spawn(process.execPath, ['--import', path.join(bin, 'kill.mjs'), QA_CLI, 'copy', ...f.commonArgs, '--launch-id', f.opened.launch.id, '--source', f.repo, ...extra],
+    { detached: true, stdio: 'ignore', env: { ...BG_ENV, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+  assert.deepEqual(await once(child, 'close'), [null, 'SIGKILL']);
+}
+
+for (const [moment, kill] of [
+  ['after git init', { git: 'init' }], ['after git fetch', { git: 'fetch' }], ['after git checkout', { git: 'checkout' }],
+  ['after git merge', { git: 'merge' }], ['before the copy record', { rename: '/copy-[^/]+-k0\\.json$/' }],
+  ['before the copy takes its name', { rename: '/\\/k0$/' }],
+]) test(`a copy killed ${moment} is created by the same command`, async t => {
+  const f = makeFixture(t);
+  await killedCopy(f, kill, '--name', 'k0');
+  const res = f.copy('--name', 'k0');
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout), record = JSON.parse(fs.readFileSync(out.evidence, 'utf8'));
+  assert.equal(git(out.copy, 'rev-parse', 'HEAD'), out.checkedHead); assert.equal(record.checkedHead, out.checkedHead);
+  assert.equal(git(out.copy, 'status', '--porcelain'), ''); assert.equal(fs.readFileSync(path.join(out.copy, 'file.txt'), 'utf8'), 'head-edit\n');
+});
+
+test('a repeat keeps a finished copy and a folder Mono did not create', async t => {
+  const f = makeFixture(t);
+  await killedCopy(f, { rename: '/\\/k0$/', after: true }, '--name', 'k0');
+  const { path: workspace } = JSON.parse(fs.readFileSync(workspaceRecordFile(f.root, f.issue, f.head, f.opened.launch.id), 'utf8'));
+  const evidence = path.join(f.dir, `copy-${f.opened.launch.id}-k0.json`), before = fs.readFileSync(evidence, 'utf8');
+  fs.mkdirSync(path.join(workspace, 'foreign'));
+  for (const name of ['k0', 'foreign']) {
+    const note = path.join(workspace, name, 'note.txt'); fs.writeFileSync(note, 'keep-me\n');
+    const res = f.copy('--name', name);
+    assert.equal(res.status, 1); assert.match(res.stderr, /already exists/);
+    assert.equal(fs.readFileSync(note, 'utf8'), 'keep-me\n');
+  }
+  assert.equal(fs.readFileSync(path.join(workspace, 'k0', 'file.txt'), 'utf8'), 'head-edit\n');
+  assert.equal(fs.readFileSync(evidence, 'utf8'), before);
+  assert.equal(fs.existsSync(path.join(f.dir, `copy-${f.opened.launch.id}-foreign.json`)), false);
+});
+
 test('4: pause and resume preserve workspace and contents; second copy reuses same workspace', t => {
   const f = makeFixture(t), first = JSON.parse(f.copy().stdout);
   const buildNote = path.join(first.workspace, 'DerivedData', 'build.marker');
