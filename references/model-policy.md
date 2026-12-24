@@ -25,7 +25,7 @@
 | `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Владелец |
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Владелец |
 
-`idea-helper` и `scout` следуют за хостом; ошибки инструментов и незавершённые вызовы MCP/веба останавливают разведчика ([разведчики](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
+`idea-helper` и `scout` следуют за хостом, выбор другой программы запускает процесс ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
 
 ## Ревьюер и автор
 
@@ -35,11 +35,11 @@
 
 ## Переопределения продукта
 
-`models.roles` принимает имена моделей, `gpt-latest`, `claude-latest`, `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; у ролей ревью движок без `engine` следует за моделью), а для исполнителей, этапов и ревью и `antigravity`/`agy-cli` (`<id>-<effort>`). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. См. [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
+`models.roles` принимает имена моделей, `gpt-latest`, `claude-latest`, `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; у ролей ревью движок без `engine` следует за моделью), а для всех, кроме QA, и `antigravity`/`agy-cli` (`<id>-<effort>`). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. См. [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
 
 ## Личный профиль
 
-`~/.mono-agent-workflow/model-profiles.json` хранит профили моделей владельца на этом компьютере: `active`, `previous`, `profiles.<имя>.roles` (роли как в `models.roles`). Активный профиль ложится последним, поверх продукта и его выборов, на новые запуски этапов, разведчиков, второго голоса, QA, исполнителей и ревью; запуск берёт из него только свою роль.
+`~/.mono-agent-workflow/model-profiles.json` хранит профили моделей владельца на этом компьютере: `active`, `previous`, `profiles.<имя>.roles` (роли как в `models.roles`). Активный профиль ложится последним, поверх продукта и его выборов, на новые запуски этапов, помощников, второго голоса, QA, исполнителей и ревью; запуск берёт из него только свою роль.
 
 `node <pack-root>/scripts/model-profiles.mjs show | set --role ROLE,... [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile ИМЯ] | unset --role ROLE,... | on --profile ИМЯ | off | back`
 

@@ -842,18 +842,11 @@ JSON с машинным кодом. Скрипт не обращается в L
 
 `agent-launch.mjs check --role scout` проверяет перед вызовом маршрут и усилие
 [role:scout](references/model-policy.md#roles) из настроек продукта без предварительного
-опроса входа или каталога моделей. Из Codex разведчик на GPT идёт встроенным субагентом,
-точная модель Claude идёт через `claude -p`. То же в сессии владельца Claude Code для
-полного имени модели Claude. В `claude-cli` команда наследует штатные настройки хоста
-без собственных списков инструментов, `dontAsk` или пустого MCP.
-Ошибка инструмента в записи Claude или в проверяемом ходе Codex останавливает
-вызов разведчика. Прямой вызов MCP или веба без результата в этом ходе Codex
-тоже останавливает разведчика. Поиск без гарантии совпадений GPT-разведчик
-запускает отдельной командой `rg … || test $? -eq 1`, чтобы пустой результат
-завершался с кодом 0.
-Если Claude записал модель без усилия, Mono подтверждает модель и показывает
-усилие как неподтверждённое. Расхождение записанного усилия с настройкой
-останавливает вызов.
+опроса входа или каталога моделей. Модель программы, в которой открыт чат, идёт встроенным
+помощником; другая программа (Claude Code, Codex или Antigravity) запускается одним процессом
+с одним ответом, в том числе из Claude Workbench. Так же работает `idea-helper`.
+Модель и усилие берутся из журнала программы; чего там нет, названо неподтверждённым,
+а расхождение с настройкой останавливает вызов.
 [Порядок вызова](references/scout-launch.md) описывает запуск помощника,
 проверку его журнала и причины отказа.
 
@@ -2334,12 +2327,8 @@ Second Voice and both code review roles require native subscriptions.
 A review role with `model` and no `engine` runs on that model's family, whatever the pack default is.
 [Second Voice launch](references/second-voice.md) checks the settings and starts
 a fresh session. A family match with the content author adds «противовес той же
-семьи» to the record for either verdict. In Codex, Second Voice uses the code
-reviewer's settings and catalog rewrite to disable delegation. A helper
-call in the checked turn, even unfinished, invalidates the conclusion.
-Finished read-only commands exiting nonzero (such as `diff` exit 1 when
-differences are found) are normal results, not tool failures; only real tool
-failures invalidate the run.
+семьи» to the record for either verdict; the family follows the model, not the program.
+The verdict is taken only from the schema output, on Claude Code, Codex and Antigravity alike.
 Second Voice is opt-in and advisory: an unavailable route or blocker does not hold package writes or approvals unless the owner explicitly asked to wait for it; when run, record how relevant objections were addressed.
 A worker and its code reviewer of one family are allowed; the launch result, its
 `mono.launch` log event and the dispatch ledger line name it (`sameFamilyReview`).

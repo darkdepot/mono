@@ -17,7 +17,7 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 export const profilesFile = () => process.env.MONO_MODEL_PROFILES_FILE || path.join(stateRoot(), 'model-profiles.json');
 // The launches that take the profile.
 export const takesProfile = role => /^stage-/u.test(role) ||
-  ['scout', 'second-voice', 'qa', 'worker-default', 'worker-complex', 'code-review', 'code-review-checker'].includes(role);
+  ['scout', 'idea-helper', 'second-voice', 'qa', 'worker-default', 'worker-complex', 'code-review', 'code-review-checker'].includes(role);
 
 function readProfiles() {
   let data;

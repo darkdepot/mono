@@ -48,8 +48,8 @@ export function normalizeRevokedRights(revokedRights = []) {
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
 // A stage on another program opens as its own Workbench session (agent-launch.mjs stage). A standalone issue borrows
-// the handoff role but is no project stage, so it stays on Claude.
-const notNative = (role, route, stage = role.startsWith('stage-')) => isNativeRoute(route) && (route.engine === 'claude' || stage) ? null
+// the handoff role but is no project stage, so it stays on Claude. A scout runs as a process of its program.
+const notNative = (role, route, stage = role.startsWith('stage-') || role === 'scout') => isNativeRoute(route) && (route.engine === 'claude' || stage) ? null
   : `${role}: Workbench requires a native ${stage ? '' : 'Claude '}route. Select a subscription without a custom endpoint or key.`;
 // The role's model now, from the live settings and the personal profile, not the one recorded at install.
 export function currentRoute(bundle, role, profile, id) {
