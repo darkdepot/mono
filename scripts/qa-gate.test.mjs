@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { validateQaConfig } from './qa-recipe.mjs';
-import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate } from './qa-gate.mjs';
+import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate, testerMode, ungatedTester, TESTER_LINES } from './qa-gate.mjs';
 import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap, awakeWindow } from './qa-sleep.mjs';
@@ -40,7 +40,27 @@ function fixture(t) {
   const input = { root, config, issue, head, shipCertificate: ship(issue, head) };
   const state = { tasks: { [issue]: { head, project: null } }, projects: {} };
   const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
-  const saveState = () => write(path.join(root, 'qa/state.json'), state);
+  const workersFile = path.join(root, 'workers.json');
+  const setRisk = (key, risk = 'risky', extra = {}) => {
+    let workers = {};
+    try { workers = JSON.parse(fs.readFileSync(workersFile, 'utf8')); } catch {}
+    if (!workers || typeof workers !== 'object' || Array.isArray(workers)) workers = {};
+    workers[key] = { issue: key, ...(risk === null ? {} : { risk }), ...extra };
+    write(workersFile, workers);
+  };
+  setRisk(issue, 'risky');
+  const saveState = () => {
+    write(path.join(root, 'qa/state.json'), state);
+    if (fs.existsSync(workersFile)) {
+      let workers;
+      try { workers = JSON.parse(fs.readFileSync(workersFile, 'utf8')); } catch { workers = null; }
+      if (workers && typeof workers === 'object' && !Array.isArray(workers)) {
+        let changed = false;
+        for (const key of Object.keys(state.tasks ?? {})) if (!workers[key]) { workers[key] = { issue: key, risk: 'risky' }; changed = true; }
+        if (changed) write(workersFile, workers);
+      }
+    }
+  };
   const save = (scope = 'task', key = issue, sha = head, build, pr = 1) => {
     const dir = path.join(root, 'qa', key, sha); fs.mkdirSync(dir, { recursive: true });
     const evidence = path.join(dir, 'session.cast'); fs.writeFileSync(evidence, 'scratch recording');
@@ -56,7 +76,7 @@ function fixture(t) {
       write(path.join(dir, scope + '-report.json'), { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) });
     } };
   };
-  return { root, state, input, save, saveState, issue, head, config };
+  return { root, state, input, save, saveState, setRisk, issue, head, config };
 }
 
 test('only config or an explicit product registry record enables QA', () => {
@@ -2223,4 +2243,83 @@ test('MONO-1132 canonical Ship binding without manual certificate passes QA gate
     '--root', f.root, '--config', configFile, '--report', shipFile], { encoding: 'utf8' });
   assert.equal(status.status, 0, status.stdout + status.stderr);
   assert.equal(JSON.parse(status.stdout).state, 'passed');
+});
+
+test('MONO-1135 only risky non-release tasks wait before merge; ordinary, release, missing-risk and beforeMerge:false do not; ungatedTester and main-final keep working', t => {
+  const f = fixture(t);
+  const workersFile = path.join(f.root, 'workers.json');
+  const pinsFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'pins.json');
+  const writeJson = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
+  const mode = (config = f.config) => testerMode(config, { root: f.root, issue: f.issue, head: f.head });
+  const gate = (extra = {}) => qaDeliveryState({ ...f.input, ...extra });
+
+  // Same head with recipe: risky waits; tiny, standard, deep merge without QA.
+  f.setRisk(f.issue, 'risky');
+  assert.equal(mode(), 'gate');
+  assert.equal(gate().state, 'waiting');
+  for (const risk of ['tiny', 'standard', 'deep']) {
+    f.setRisk(f.issue, risk);
+    assert.equal(mode(), 'release', risk);
+    assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES.release }, risk);
+  }
+  // Pack release (pins.release === true) never waits, even with risk: risky and critical.
+  writeJson(pinsFile, { risk: 'risky', critical: 'pack', release: true });
+  f.setRisk(f.issue, 'risky', { pins: { file: pinsFile } });
+  assert.equal(mode(), 'release');
+  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES.release });
+
+  // Risky with unreadable or missing pins file still waits.
+  fs.writeFileSync(pinsFile, '{ broken');
+  assert.equal(mode(), 'gate');
+  assert.equal(gate().state, 'waiting');
+  fs.rmSync(pinsFile);
+  assert.equal(mode(), 'gate');
+  assert.equal(gate().state, 'waiting');
+
+  // qa.beforeMerge: false with a risky task does not wait.
+  const offConfig = { ...f.config, qa: { ...f.config.qa, beforeMerge: false } };
+  assert.equal(mode(offConfig), 'on-request');
+  assert.deepEqual(gate({ config: offConfig }), { state: 'not-connected', reason: TESTER_LINES['on-request'] });
+
+  // No risk class, no registry entry, unreadable registry: do not wait, open Russian line.
+  f.setRisk(f.issue, null);
+  assert.equal(mode(), 'no-risk');
+  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+  writeJson(workersFile, {});
+  assert.equal(mode(), 'no-risk');
+  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+  fs.rmSync(workersFile);
+  assert.equal(mode(), 'no-risk');
+  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+  fs.writeFileSync(workersFile, '{ corrupt');
+  assert.equal(mode(), 'no-risk');
+  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+
+  // Retire removed the registry entry before the merge: the latest launch pins still say risky.
+  fs.rmSync(workersFile);
+  writeJson(pinsFile, { risk: 'standard', release: false });
+  const later = path.join(f.root, 'dispatch', `${f.issue}-a10`, 'pins.json');
+  writeJson(later, { risk: 'risky', release: false });
+  // A newer dispatch that failed while being prepared has no pins and hides nothing.
+  fs.mkdirSync(path.join(f.root, 'dispatch', `${f.issue}-a11`));
+  assert.equal(mode(), 'gate');
+  assert.equal(gate().state, 'waiting');
+  fs.rmSync(path.join(f.root, 'dispatch'), { recursive: true });
+
+  // ungatedTester still returns lists for an ordinary task; main-final keeps working for any risk.
+  f.setRisk(f.issue, 'standard');
+  f.save();
+  f.saveState();
+  pinLegacyQaFixtureReports(f.root);
+  const seen = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+  assert.equal(seen.tester.state, 'passed');
+  assert.equal(seen.tester.finished, true);
+  assert.deepEqual(seen.lists.passed.map(row => row.item), ['C1']);
+
+  const main = 'd'.repeat(40);
+  f.state.tasks[f.issue] = { head: main, project: null, polish: true };
+  f.saveState();
+  mainFinal(f.save('task', f.issue, main)).flush();
+  const closed = closePolish({ root: f.root, config: f.config, issue: f.issue, head: main });
+  assert.equal(closed.state, 'closed', JSON.stringify(closed));
 });

@@ -91,8 +91,16 @@ test('merge invokes exact squash head gate, ignores empty commit statuses, and r
 test('latest Ship marker on this head admits resolved replies and ignores earlier remarks',async t=>{
  const f=fixture(t);f.mutate(s=>{s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:new Date(T-3000).toISOString()},{body:'earlier',created_at:new Date(T-2000).toISOString()},{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:new Date(T-1000).toISOString()}];s.threads=[{id:'x',isResolved:true,comments:[{id:'reply'}]}];s.reviewComments=[{node_id:'reply',body:'fixed',updated_at:new Date(T+100).toISOString()}];});await f.call('merge');
 });
+const registerRisk = (root, issue, risk = 'risky', extra = {}) => {
+  const file = path.join(root, 'workers.json');
+  let workers = {};
+  try { workers = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+  if (!workers || typeof workers !== 'object' || Array.isArray(workers)) workers = {};
+  workers[issue] = { issue, ...(risk === null ? {} : { risk }), ...extra };
+  fs.writeFileSync(file, JSON.stringify(workers));
+};
 test('invalid deploy block refuses; QA beforeMerge without proof refuses',async t=>{
- const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));for(const bad of [null,{},{targets:[]},{targets:[{kind:'vercel'}]}]){cfg.deploy=bad;fs.writeFileSync(f.config,JSON.stringify(cfg));await assert.rejects(f.call('merge'),/deploy:/);}assert.equal(f.read().calls.length,0);cfg.deploy={targets:[web]};cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));assert.match((await f.call('merge')).reason,/QA:/);
+ const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));for(const bad of [null,{},{targets:[]},{targets:[{kind:'vercel'}]}]){cfg.deploy=bad;fs.writeFileSync(f.config,JSON.stringify(cfg));await assert.rejects(f.call('merge'),/deploy:/);}assert.equal(f.read().calls.length,0);cfg.deploy={targets:[web]};cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));registerRisk(f.root,'MONO-423','risky');assert.match((await f.call('merge')).reason,/QA:/);
 });
 test('night waits without merge on drop migration',async t=>{
  const f=fixture(t);f.mutate(s=>s.files=[{filename:'migrations/one.sql',patch:'+DROP TABLE users;'}]);
@@ -674,7 +682,7 @@ for(const [name,change,pattern] of [['red check',s=>s.checks[0].conclusion='FAIL
  const f=fixture(t);noBlock(f);f.mutate(change);await assert.rejects(f.call('merge'),pattern);assert.equal(f.read().calls.some(c=>c[1]==='pr'&&c[2]==='merge'),false);
 });
 test('no deploy block still honours QA beforeMerge',async t=>{
- const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));delete cfg.deploy;cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));assert.match((await f.call('merge')).reason,/QA:/);assert.equal(f.read().merged,false);
+ const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));delete cfg.deploy;cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));registerRisk(f.root,'MONO-423','risky');assert.match((await f.call('merge')).reason,/QA:/);assert.equal(f.read().merged,false);
 });
 const walledBrowser = (f,kind='quick') => f.check(kind,'unavailable','new','browser',1,{reason:'Cloudflare Access login on own URL',who:'owner',blockedBy:'auth'});
 test('login-walled own URL with green production quick and scenario is verified with a note',async t=>{
@@ -734,6 +742,7 @@ test('none checks need observed version, merge id and a none target',async t=>{
 // MONO-520: QA before merge runs first; a refusal leaves no run and no repair binding, gate.json keeps the lists.
 function qaGate(f, issue, head, { green = false, fullPass } = {}) {
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  registerRisk(f.root, issue, 'risky');
   const data = JSON.parse(fs.readFileSync(new URL('./fixtures/qa-kinds/ae4.json', import.meta.url)));
   const dir = path.join(f.root, 'qa', issue, head);
   const abs = rel => { const file = path.join(dir, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'evidence'); return file; };
@@ -1049,6 +1058,7 @@ test('MONO-522 the project polish task merged by PR: the outcome carries the own
 test('MONO-520 waiting tester blocks merge without a run; a run merged before gate.json closes without lists', async t => {
   const f = fixture(t);
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  registerRisk(f.root, 'MONO-423', 'risky');
   const r = await f.call('merge');
   assert.deepEqual([r.state, r.qa], ['blocked', 'waiting']); assert.deepEqual(runFiles(f), []);
   cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
@@ -1206,6 +1216,7 @@ test('MONO-529 finding 10: gate.json for a PR merged before Deploy saw it and fo
 test('MONO-529 review: an unfinished backfilled gate.json of a merged PR is read again', async t => {
   const f = fixture(t);
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  registerRisk(f.root, 'MONO-423', 'risky');
   f.mutate(s => { s.merged = true; });
   assert.equal((await f.call('merge')).state, 'merged');
   const file = path.join(f.root, 'qa/MONO-423', H, 'gate.json');
@@ -5024,4 +5035,95 @@ test('MONO-1165 r1 #6: deploy uses latestChecksForHead so rerun FAILURE then SUC
   });
   await assert.rejects(f2.call('merge'), /checks unfinished or red/);
   assert.equal(f2.read().merged, false);
+});
+
+test('MONO-1135 deploy merge gates only risky non-release tasks and stays consistent when workers.json disappears before closeout', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+
+  // Ordinary risks (tiny, standard, deep) merge without QA with the release line and close cleanly even after entry removal.
+  for (const risk of ['tiny', 'standard', 'deep']) {
+    const f = fixture(t); enableQa(f); registerRisk(f.root, 'MONO-423', risk);
+    const merged = await f.call('merge');
+    assert.equal(merged.state, 'merged', risk);
+    assert.equal(merged.tester, 'тестировщик проверит выпуск целиком', risk);
+    fs.rmSync(path.join(f.root, 'workers.json'));
+    assert.equal((await f.call('merge')).state, 'merged', risk);
+    await f.call('prove');
+    assert.equal((await f.call('outcome')).state, 'closed', risk);
+  }
+
+  // Missing risk class and missing registry entry merge with the explicit unrecorded-risk line.
+  for (const kind of ['no-class', 'no-entry']) {
+    const f = fixture(t); enableQa(f);
+    if (kind === 'no-class') registerRisk(f.root, 'MONO-423', null);
+    const merged = await f.call('merge');
+    assert.equal(merged.state, 'merged', kind);
+    assert.equal(merged.tester, 'риск задачи не записан, тестировщик проверит её в выпуске', kind);
+  }
+
+  // Risky release task (pins.release === true) does not wait for QA in deploy merge.
+  const rel = fixture(t, [{ kind: 'pack' }]); enableQa(rel);
+  const pinsFile = path.join(rel.root, 'dispatch/MONO-423-a1/pins.json');
+  atomicJson(pinsFile, { risk: 'risky', release: true });
+  registerRisk(rel.root, 'MONO-423', 'risky', { pins: { file: pinsFile } });
+  const relMerged = await rel.call('merge', { packRelease: true });
+  assert.equal(relMerged.state, 'merged');
+  assert.equal(relMerged.tester, 'тестировщик проверит выпуск целиком');
+
+  // Risky task with unreadable pins still waits; once passed, disappearing workers.json between merge and closeout does not strand the run.
+  const risky = fixture(t); enableQa(risky);
+  const badPins = path.join(risky.root, 'dispatch/MONO-423-a1/pins.json');
+  fs.mkdirSync(path.dirname(badPins), { recursive: true });
+  fs.writeFileSync(badPins, '{ bad');
+  registerRisk(risky.root, 'MONO-423', 'risky', { pins: { file: badPins } });
+  assert.equal((await risky.call('merge')).state, 'blocked');
+  fs.rmSync(path.dirname(badPins), { recursive: true });
+  const gate = qaGate(risky, 'MONO-423', H, { green: true });
+  assert.equal((await risky.call('merge')).state, 'merged');
+  fs.rmSync(path.join(risky.root, 'workers.json'));
+  const repeated = await risky.call('merge');
+  assert.equal(repeated.state, 'merged');
+  assert.equal(repeated.tester, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(gate)).state, 'passed');
+  await risky.call('prove');
+  const out = await risky.call('outcome');
+  assert.equal(out.state, 'closed');
+  assert.equal(out.qa.state, 'passed');
+  assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+
+  // Ordinary task with a pass run on request still delivers its lists via ungatedTester.
+  const withPass = fixture(t);
+  qaGate(withPass, 'MONO-423', H, { green: true });
+  registerRisk(withPass.root, 'MONO-423', 'standard');
+  assert.equal((await withPass.call('merge')).state, 'merged');
+  await withPass.call('prove');
+  const passOut = await withPass.call('outcome');
+  assert.equal(passOut.qa.state, 'not-connected');
+  assert.equal(passOut.qa.tester, 'passed');
+  assert.deepEqual(passOut.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+
+  // Unattended, a failure already recorded on this head holds an ordinary task and stays recorded; a green pass frees it.
+  const failed = fixture(t);
+  const failedGate = qaGate(failed, 'MONO-423', H, { green: true });
+  registerRisk(failed.root, 'MONO-423', 'standard');
+  const certificate = path.join(path.dirname(failedGate), 'task-report.json'), aside = certificate + '.aside';
+  fs.renameSync(certificate, aside);
+  atomicJson(failedGate, { issue: 'MONO-423', head: H, state: 'failed', reason: 'QA: crash', lists: null });
+  const heldMerge = await failed.call('merge', { afk: true });
+  assert.deepEqual([heldMerge.state, heldMerge.qa, heldMerge.reason], ['blocked', 'failed', 'QA: crash']);
+  assert.equal(JSON.parse(fs.readFileSync(failedGate)).state, 'failed');
+  assert.equal(failed.read().merged, false);
+  // Neither a risky retry without a new result, nor QA switched off, nor a removed recipe lifts it.
+  const kept = fs.readFileSync(failed.config, 'utf8'), settings = JSON.parse(kept);
+  registerRisk(failed.root, 'MONO-423', 'risky');
+  const { qa: recipe, ...bare } = settings;
+  for (const config of [settings, { ...settings, qa: { ...recipe, beforeMerge: false } }, bare]) {
+    fs.writeFileSync(failed.config, JSON.stringify(config));
+    assert.equal((await failed.call('merge', { afk: true })).qa, 'failed');
+    assert.equal(JSON.parse(fs.readFileSync(failedGate)).state, 'failed');
+  }
+  fs.writeFileSync(failed.config, kept);
+  registerRisk(failed.root, 'MONO-423', 'standard');
+  fs.renameSync(aside, certificate);
+  assert.equal((await failed.call('merge', { afk: true })).state, 'merged');
 });

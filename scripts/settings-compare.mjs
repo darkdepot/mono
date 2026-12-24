@@ -51,10 +51,13 @@ export async function effectiveSummary(pack, raw, file = null) {
       recipe: attempt(() => source(config)),
       recipeDigest: attempt(() => gate.qaRecipeDigest(config)),
       beforeMerge: config.qa?.beforeMerge !== false,
-      // MONO-532 (R9): what the merge gate of that pack does for the product. A pack before the tester default has no
-      // testerMode: its gate merged without a recipe («не подключён») and honoured an explicit false.
-      merge: attempt(() => gate.testerMode ? gate.testerMode(config)
-        : !source(config) ? 'not-connected' : config.qa?.beforeMerge === false ? 'on-request' : 'gate'),
+      // MONO-532 (R9), MONO-1135: what the merge gate of that pack does for the product. A pack before the tester
+      // default has no testerMode; MONO-1135 gates only risky tasks before merge and checks ordinary ones at release.
+      merge: attempt(() => {
+        if (!gate.testerMode) return !source(config) ? 'not-connected' : config.qa?.beforeMerge === false ? 'on-request' : 'gate';
+        const mode = gate.testerMode(config);
+        return gate.TESTER_LINES?.release && !['on-request', 'setup'].includes(mode) ? 'risky-only' : mode;
+      }),
     },
     reviewBots: attempt(() => runtime.shipBotChecks(config)),
     landing: attempt(() => runtime.validateLanding(config)),

@@ -23,6 +23,11 @@ export function writeQaFixtureInputs({ root, issue, head, base, kind = 'behavior
   const input = { root, issue, head, scope, config };
   publishPassFile({ ...input, part: 'expected', value: expected });
   atomicJson(path.join(root, 'qa/state.json'), { tasks: { [issue]: { head, project: null, ...(mode === 'main-final' ? { polish: true } : {}) } } });
+  const workersFile = path.join(root, 'workers.json');
+  let workers = {};
+  try { workers = JSON.parse(fs.readFileSync(workersFile, 'utf8')); } catch {}
+  if (!workers || typeof workers !== 'object' || Array.isArray(workers)) workers = {};
+  if (!workers[issue]) { workers[issue] = { issue, risk: 'risky' }; atomicJson(workersFile, workers); }
   return { ...input, expected, dir, mainVideo, configFile, shipReport, shipCertificate, item };
 }
 

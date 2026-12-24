@@ -1291,6 +1291,17 @@ for (const mode of ['earlier', 'pending']) test(`MONO-650 ${mode} still requires
   assert.equal((await f.runRelease()).outcome, 'installed');
 });
 
+test('MONO-1135 pack release task with risk risky and pins.release:true passes admission and installs without QA', async t => {
+  const f = await releaseQa(t);
+  const pinsFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'pins.json');
+  atomicJson(pinsFile, { risk: 'risky', release: true });
+  atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: { issue: f.issue, attempt: 1, risk: 'risky', pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') } } });
+  assert.equal(f.manual().outcome, 'admitted');
+  const result = await f.runRelease();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  assert.ok(result.places.every(place => place.actual === '1.1.0' && place.verified));
+});
+
 test('MONO-650 pack installs without a release key when beforeMerge is off, and true downgrades also skip admission', async t => {
   const f = await releaseQa(t);
   const config = read(f.config);

@@ -660,7 +660,25 @@ export async function runDeploy(command, request, clock = {}) {
           ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
           ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
         // MONO-529 (review 4): on a merged PR the rows already recorded stay; before the merge the latest check replaces.
-        const record = () => { const prev = merged ? gateOf() : null; if (prev !== undefined) save(file, merged ? keepConfirmedGate(prev, value()) : value()); };
+        const record = () => {
+          const prev = merged ? gateOf() : null;
+          if (prev !== undefined) {
+            const kept = merged ? keepConfirmedGate(prev, value()) : value();
+            save(file, kept);
+            // The confirmed gate stays the answer even when the recorded risk is gone by closeout.
+            if (merged && kept.state === 'passed') testerLine = null;
+          }
+        };
+        let seen = null;
+        if (qa.state === 'not-connected' && qaRecipeSource(config)) {
+          try { seen = ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ...(mergeShip ? { ship: mergeShip } : {}), state: snapshot }); }
+          catch { /* the polish input then asks for it */ }
+        }
+        // MONO-1135: unattended, a failure recorded on this head holds any task, and stays recorded, until a pass on it is
+        // green; settings and risk changed since do not lift it. A fresh failure replaces it below.
+        const prior = request.afk && !merged ? gateOf() : null;
+        if (prior?.state === 'failed' && !['passed', 'failed'].includes(qa.state) && seen?.tester?.state !== 'passed') return { state: 'blocked', outcome: null, qa: 'failed',
+          reason: prior.reason, lists: prior.lists ?? undefined, lines: ['Не вливаю: тестировщик держит задачу.'] };
         if (qa.state === 'not-connected') {
           // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, with the
           // lists of a tester pass that did run on this head (an optional pass still feeds the polish task); an
@@ -669,10 +687,7 @@ export async function runDeploy(command, request, clock = {}) {
           // (`tester`) are kept apart. Finished (a complete polish source): a passed pass, or none saved for a scope
           // (`expectations`). A failed one reaches the closeout with its lists but is not finished: a red task verdict
           // stops the read before an open project pass. A pass open or a report not yet published is not finished.
-          if (qaRecipeSource(config)) try {
-            qa = { ...qa, ...ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ...(mergeShip ? { ship: mergeShip } : {}), state: snapshot }) };
-            record();
-          } catch { /* the polish input then asks for it */ }
+          if (seen) { qa = { ...qa, ...seen }; try { record(); } catch { /* an unwritable qa/ never stops the merge */ } }
         } else if (qa.lists || fs.existsSync(file)) record();
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };

@@ -483,7 +483,9 @@ Handoff новых таких задач не заводит. Поле `polishGa
 с невлитым PR дополнительно ждёт финальный проход всех R/AE PRD на текущем составе сборки.
 Изменился состав — финальный сертификат больше не годится. Правка без поведения
 проходит с коротким сертификатом и причиной. Тестировщик перед вливанием включён
-по умолчанию (`qa.beforeMerge`, умолчание пака); продукт без рецепта вливается с
+по умолчанию (`qa.beforeMerge`, умолчание пака), но до слияния его ждут только
+задачи с риском `risky`; остальные и сам выпуск он проверяет в составе выпуска.
+Продукт без рецепта вливается с
 записью «тестировщик ещё не настроен», а оркестратор после вливания первой задачи
 доставки составляет рецепт по репозиторию с живой проверкой и пишет его
 `scripts/qa-setup.mjs write` (под блокировкой записи настроек проверяет, что рецепта
@@ -1032,7 +1034,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | Start handshake / delivery check | The worker checked snapshot, approvals, resolved findings and context seam; the orchestrator applied/read back lifecycle changes; the updated package is ready for code |
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
 | `gate.mjs ship` | PR is open on the certified head, mandatory CI covers that head and the task bot wait is settled, threads and bot remarks are resolved/disposed, closure replies are published, no own review draft or outstanding change request remains, and mergeability is acceptable under policy |
-| Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
+| Independent QA before merge | On by default (`qa.beforeMerge`). In connected products only `risky` tasks wait; ordinary tasks, tasks with no recorded risk and pack releases merge with a line and are checked at release. A waiting task requires current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
 Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof.
