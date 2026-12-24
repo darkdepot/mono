@@ -3111,6 +3111,9 @@ function waitForWatcherFixture(predicate, timeoutMs = 5_000) {
 }
 
 function watcherClockFixture(fixtureRoot) {
+  // A real sleep of this Mac during the run would hold the watcher's events back.
+  process.env.MONO_POWER_LOG_FILE = path.join(fixtureRoot, "no-sleep-pmset.log");
+  fs.writeFileSync(process.env.MONO_POWER_LOG_FILE, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
   const file = path.join(fixtureRoot, "watcher-clocks.json");
   fs.writeFileSync(file, JSON.stringify({ orchestration: { delivery: { stallSec: 90, pollSec: 10 } } }));
   return ["--config", file];
