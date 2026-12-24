@@ -480,7 +480,7 @@ const gitOverride = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|
 export function checkWorkbenchState(args, role = 'QA', command, budget) {
   let ctx;
   try {
-    ctx = sessionContext(args.session, false, budget);
+    ctx = sessionContext(args.session, budget);
     const current = assignment(ctx);
     const { binding } = ctx.bundle;
     if (role === 'dispatch') need(args.root && args.config && args.issue, 'нет полного поручения dispatch');
@@ -736,7 +736,7 @@ function before(ctx, args) {
   };
 }
 
-export async function productContext(requested, _unused = false, { budget } = {}) {
+export async function productContext(requested, { budget } = {}) {
   return sessionContext(requested, budget ?? processBudget());
 }
 

@@ -21,7 +21,7 @@ import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
-import { buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity } from './pack-install.mjs';
+import { buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, verifyInstallQuiescence } from './pack-install.mjs';
 import { agentLogPath, INSTALLER_STEP_LIMITS_S } from './workbench-agent.mjs';
 import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
@@ -6021,4 +6021,28 @@ test('MONO-1132 round 2: pack-install --check-admission accepts mixed-case/.git/
   const badSavedUrlRepo = f.manual();
   assert.equal(badSavedUrlRepo.outcome, 'stopped');
   assert.match(badSavedUrlRepo.reason, /repository mismatch/);
+});
+
+test('MONO-1121: verifyInstallQuiescence checks multiple roots and skips inactive mono-bench-* roots', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-quiescence-roots-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'product-a');
+  const otherRoot = path.join(dir, 'product-b');
+  const benchRoot = path.join(dir, 'mono-bench-abandoned');
+  const config = path.join(dir, 'mono-workflow.config.json');
+  atomicJson(config, { projectName: 'Demo', linearTeam: 'Demo' });
+  atomicJson(path.join(root, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(root, 'workers.json'), {});
+  atomicJson(path.join(otherRoot, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(otherRoot, 'workers.json'), {});
+  atomicJson(path.join(benchRoot, 'control.json'), { state: 'active' });
+  atomicJson(path.join(benchRoot, 'workers.json'), {});
+
+  verifyInstallQuiescence(root, [root, otherRoot, benchRoot], config, false, { processes: () => [] });
+
+  atomicJson(path.join(otherRoot, 'control.json'), { state: 'active' });
+  assert.throws(
+    () => verifyInstallQuiescence(root, [root, otherRoot, benchRoot], config, false, { processes: () => [] }),
+    /not quiescent: control\.state=active/,
+  );
 });
