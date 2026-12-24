@@ -73,7 +73,6 @@ import {
 import { issuePasses, progressStop } from "./gate.mjs";
 import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
 import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
-import { maybeTriggerWatcherHousekeep } from "./housekeep.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
 import {
@@ -2012,16 +2011,6 @@ function scan() {
   } catch (error) { warnOnce(`waits scan: ${error.message}`); }
   checkIdle(registrySnapshot, controlState, nowMs, getPower);
   try { checkLateRemarks(nowMs, getPower); } catch (error) { warnOnce(`late-remarks check: ${error.message}`); }
-  if (!args.once) {
-    try {
-      maybeTriggerWatcherHousekeep({
-        root: args.root,
-        nowMs,
-        startedAtMs: Date.parse(startedAt),
-        getPower,
-      });
-    } catch (error) { warnOnce(`housekeep: ${error.message}`); }
-  }
   try { checkLinearSync(nowMs, getPower); } catch (error) { warnOnce(`linear-sync check: ${error.message}`); }
   if (!args.once && oneShotNeedsRescan && !immediateScanScheduled) {
     immediateScanScheduled = true;
