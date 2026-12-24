@@ -936,6 +936,8 @@ Linear estimates (`scripts/linear-estimates.mjs`) map T-shirt sizes by position 
 
 Project labels (`scripts/project-labels.mjs`) follow the optional `projectLabels` section of the product settings: one team label group and an ordered list of labels, each with a name and a one-line rule; the first match wins. Idea and Initiative set the label when they create a project, Handoff rechecks it before Ready, and the orchestrator labels open projects that have none on `resume` ([project labels](references/project-labels.md)). Without the section, with `false`, or with an invalid scheme no label is set and work continues; only `settings.mjs choose` refuses an invalid scheme.
 
+When the section is absent, the orchestrator offers a scheme once: it reads the team's projects, proposes one group with 4-8 labels and a project table, and after one approval (or when the owner delegates the choice) creates the team labels, labels the existing projects and saves the scheme. An existing team group is taken as is, a team with fewer than five projects can wait, and previous labels are recorded in the Linear document for rollback. Work never waits for the answer; a refusal is saved as `projectLabels: false`. Team project labels need Linear Business or Enterprise and the owner's membership in the team; if Linear refuses, Mono says so and continues without labels.
+
 ### Issue-only work and repair
 
 `mono:issue` ведёт маленькую самостоятельную задачу без проекта по-русски:

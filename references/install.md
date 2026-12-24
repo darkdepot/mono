@@ -571,6 +571,8 @@ bodies, wrappers, workflow lockfiles, checkers or updater CI. Use
 migration and `--check` for shape, required fields, placeholders and forbidden files;
 `scripts/settings-show.mjs --repo /path/to/product` shows effective settings and each value's source;
 an old-shape file is rewritten only by `scripts/settings-check.mjs` after the owner's «да», never by `--write --clean`.
+The optional `projectLabels` section needs no manual setup: the orchestrator offers a scheme once
+([project labels](project-labels.md#первая-настройка)).
 Config fields/policies: [handbook](../HANDBOOK.md#project-config). Use null for absent
 workflows; without a deploy block merges close unverified. `workflows.deploy` has no Land alias.
 
