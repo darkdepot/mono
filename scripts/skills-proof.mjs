@@ -33,6 +33,14 @@ export function unwrap(value) {
   if (['text','input_text'].includes(value?.type) && typeof value.text === 'string') return unwrap(at(value, ['text']));
   return value;
 }
+// Every workspace the answer names, in any of its representations. An
+// organization without a name counts as a disagreement.
+function named(value, path) {
+  if (typeof value === 'string') try { return named(JSON.parse(value), path); } catch { return []; }
+  if (!value || typeof value !== 'object') return [];
+  const [parent, leaf] = path.length > 1 ? path.slice(-2) : [path[0]];
+  return Object.entries(value).flatMap(([key, item]) => [...(key === parent ? [leaf ? item?.[leaf] : item] : []), ...named(item, path)]);
+}
 function native(value) {
   guarded(value);
   return value?.type === 'response_item' ? at(value, ['payload']) : value;
@@ -198,6 +206,6 @@ export function nativeProof({host, kind, call, result, proof, reply, prompt, cal
     }
     if (kind !== 'workspace' || !Array.isArray(proof?.path)) absent();
     const leaf = at(value,proof.path);
-    return {status:leaf === proof.equals ? 'confirmed':'mismatch'};
+    return {status:leaf === proof.equals && named(result,proof.path).every(name=>name===proof.equals) ? 'confirmed':'mismatch'};
   } catch { return {status:'unverified'}; }
 }

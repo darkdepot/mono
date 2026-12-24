@@ -44,6 +44,7 @@ function writeCodexConfig(home, servers, prefix='') {
   fs.writeFileSync(path.join(home,'config.toml'),config);
 }
 export class MissingEvidence extends Error {}
+export const shellQuote = value => `'${value.replaceAll("'","'\\''")}'`;
 
 // The driver prescribes this closed form for the probe's tools/exec route.
 // Merely mentioning a tool in other JavaScript cannot establish a read.

@@ -910,11 +910,13 @@ for(const broken of [null,'start','finish'])test(`MONO-1205 the live session and
  const request=suiteRequest(f,selection,{live:true}),calls=[];
  const execute=async r=>{calls.push(r.live);write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);};
  const verify=async input=>{const file=input.outputDir+'-evidence.json';assert.equal(input.runRequest.live,undefined,'the independent read stays headless');if(!input.resumeEvidence)write(file,'{}');return {status:'passed',reviewEvidence:file,monotestTasks:0,starts:[]};};
- const recording={...recorder,...(broken?{[broken]:async()=>{throw new Error('диск полон');}}:{})};
+ const video=[0xff,0x00],recording={...recorder,finish:async live=>{fs.writeFileSync(live.dir+'.mp4',Buffer.from(video));return live.dir+'.mp4';},...(broken?{[broken]:async()=>{throw new Error('диск полон');}}:{})};
  const result=await runSuiteWithRecords(request,execute,verify,recording),[stage]=result.results;
  assert.equal(calls.length,broken==='start'?0:1);
  assert.equal(result.status,broken?'unverified':'passed',JSON.stringify(result.items));
- if(!broken){assert.equal(calls[0].dir,stage.outputDir+'-recording');assert.equal(stage.result.video,calls[0].dir+'.mp4');return;}
+ if(!broken){assert.equal(calls[0].dir,stage.outputDir+'-recording');assert.equal(stage.result.video,calls[0].dir+'.mp4');
+  fs.writeFileSync(stage.result.video,Buffer.from([0xfe,0x00]));
+  await assert.rejects(runSuiteWithRecords({...request,resume:true},execute,verify,recording),/evidence changed/,'one changed byte of the video is seen');return;}
  assert.match(stage.result.reason,/диск полон/);
  assert.equal((await runSuiteWithRecords({...request,resume:true},execute,verify,recording)).status,'unverified','a resume keeps the verdict');
  assert.equal(calls.length,broken==='start'?0:1);

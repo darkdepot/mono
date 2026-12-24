@@ -84,6 +84,9 @@ function testDesignHome({designMemoryFile: file, cwd}) {
   return home;
 }
 
+// latin1 keeps every byte apart: a damaged video must not read as the same text.
+const fileDigest=file=>rubricDigest(fs.readFileSync(file,'latin1'));
+
 export async function runSuite(request, execute = runScenario, verify = verifyScenarioRecords, recorder = {start:startRecording,finish:finishRecording}) {
   const startedAt=new Date().toISOString(),suiteStart=Date.now();
   const selection=json(request.selectionFile);
@@ -112,7 +115,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
   if(resume) {
     saved=json(stateFile);const {digest,...payload}=saved;
     if(digest!==rubricDigest(payload)||saved.requestDigest!==requestDigest)throw new Error('saved suite evidence or request changed; resume refused');
-    for(const item of saved.results)for(const [file,hash] of item.files)if(!fs.existsSync(file)||rubricDigest(fs.readFileSync(file,'utf8'))!==hash)throw new Error('saved suite evidence changed; resume refused');
+    for(const item of saved.results)for(const [file,hash] of item.files)if(!fs.existsSync(file)||fileDigest(file)!==hash)throw new Error('saved suite evidence changed; resume refused');
   } else {
     fs.mkdirSync(request.outputDir); // never overwrite an earlier run
     fs.writeFileSync(path.join(request.outputDir,'expected-items.json'),JSON.stringify(selection.expectedItems,null,2)+'\n',{flag:'wx'});
@@ -276,7 +279,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
       previousResult={...result,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};
       sessions.push({stage:scenario?.stage,session:result?.session,continuation:scenario?.continuation});
       const item={durationMs:Date.now()-stageStart,monotestTasks:result.records?.monotestTasks??null,unit:unit.id,scenario:key,host,status:result.status,outputDir,result};results.push(item);
-      const files=[outputDir+'-request.json',outputDir+'-project.json',result.records?.reviewEvidence,result.video].filter(file=>file&&fs.existsSync(file)).map(file=>[file,rubricDigest(fs.readFileSync(file,'utf8'))]);
+      const files=[outputDir+'-request.json',outputDir+'-project.json',result.records?.reviewEvidence,result.video].filter(file=>file&&fs.existsSync(file)).map(file=>[file,fileDigest(file)]);
       // A failed resume must not replace the original capture with a failed run.
       if(prior && result.status==='failed')checkpoints.push(prior);
       else checkpoints.push({unit:unit.id,scenario:key,host,run:stageRun,runRequest,project:observedProject??project??seedProject,reviewEvidence:result.records?.reviewEvidence??prior?.reviewEvidence,records:result.records,files});

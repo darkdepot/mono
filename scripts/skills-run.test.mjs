@@ -15,6 +15,16 @@ function workspaceEvidence(output,proof){
  return status==='unverified'?'missing':status;
 }
 const repo=process.cwd();
+test('MONO-1205 only one named workspace confirms, in every representation of the answer',()=>{
+ const proof={tool:'mcp__monotest__GetCurrentUser',path:['user','organization','name'],equals:'Mono Test'},mono={user:{organization:{name:'Mono Test'}}};
+ const statuses=value=>['codex','claude'].map(host=>nativeProof(host==='codex'
+  ?{host,kind:'workspace',proof,call:{type:'function_call',call_id:'w',name:proof.tool},result:{type:'function_call_output',call_id:'w',output:JSON.stringify(value)}}
+  :{host,kind:'workspace',proof,callId:'w',call:{type:'assistant',message:{content:[{type:'tool_use',id:'w',name:proof.tool,input:{}}]}},result:{type:'user',message:{content:[{type:'tool_result',tool_use_id:'w',content:JSON.stringify(value)}]}}}).status);
+ const both=(text,structuredContent)=>({content:[{type:'text',text:JSON.stringify(text)}],structuredContent});
+ for(const value of [mono,both(mono,mono)])assert.deepEqual(statuses(value),['confirmed','confirmed']);
+ for(const value of [{organization:{name:'Work'},...mono},{organization:{},...mono},{organization:null,...mono},both({user:{organization:{name:'Work'}}},mono),both(mono,{user:{organization:{name:'Work'}}}),{user:{organization:{name:''}}},{user:{}}])
+  assert(!statuses(value).includes('confirmed'),JSON.stringify(value));
+});
 function setup(t,host,mode='ok'){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'skills-run-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');

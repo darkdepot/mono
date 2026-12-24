@@ -12,7 +12,7 @@ import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount
 import { checkTrace, checkTraceSources, worstStatus, codexItems, codexWindows, visible, completedTrace, codexTerminals } from './skills-trace.mjs';
 import { traceRows, textStageTurns } from './skills-probe.mjs';
 import { isDeepStrictEqual } from 'node:util';
-import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, isWrite } from './skills-boundary.mjs';
+import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, shellQuote, isWrite } from './skills-boundary.mjs';
 
 import { dialogueMode, testedVersion, permittedStages, driverStageNames } from './skills-stage-driver.mjs';
 
@@ -110,7 +110,7 @@ export async function runClaude(request){
   const config=path.join(request.outputDir,'mcp.json');fs.writeFileSync(config,JSON.stringify(mcpConfig(request.mcpServers)));
   const toolPolicy=request.scenario.allowedTools??'*';
   const allowed=toolPolicy.includes('*')?null:toolPolicy.filter(n=>!n.startsWith('mcp__'));if(dialogueMode(request.testedVersion)==='windows'&&allowed&&!allowed.includes('AskUserQuestion'))allowed.push('AskUserQuestion');
-  const args=[...(request.writableRoots?.length?['--add-dir',...request.writableRoots]:[]),...(request.live?['--permission-mode','dontAsk']:['-p','--verbose','--input-format','stream-json','--output-format','stream-json',...(request.scenario.expectedReplies?['--replay-user-messages']:[]),'--permission-prompt-tool=stdio']),'--strict-mcp-config','--mcp-config',config,'--plugin-dir',request.packRoot,'--setting-sources','','--settings',JSON.stringify({enabledPlugins:{'mono@mono-marketplace':false},...(request.live?{hooks:{PreToolUse:[{matcher:'*',hooks:[{type:'command',command:[process.execPath,liveScript,'gate',gate].map(value=>JSON.stringify(value)).join(' ')}]}]}}:{})}),...(allowed?['--tools',allowed.join(',')]:[]),...modelArgs(request),...(request.continueSession?['--resume',request.continueSession.id]:request.live?['--session-id',randomUUID()]:[])];
+  const args=[...(request.writableRoots?.length?['--add-dir',...request.writableRoots]:[]),...(request.live?['--permission-mode','dontAsk']:['-p','--verbose','--input-format','stream-json','--output-format','stream-json',...(request.scenario.expectedReplies?['--replay-user-messages']:[]),'--permission-prompt-tool=stdio']),'--strict-mcp-config','--mcp-config',config,'--plugin-dir',request.packRoot,'--setting-sources','','--settings',JSON.stringify({enabledPlugins:{'mono@mono-marketplace':false},...(request.live?{hooks:{PreToolUse:[{matcher:'*',hooks:[{type:'command',command:[process.execPath,liveScript,'gate',gate].map(shellQuote).join(' ')}]}]}}:{})}),...(allowed?['--tools',allowed.join(',')]:[]),...modelArgs(request),...(request.continueSession?['--resume',request.continueSession.id]:request.live?['--session-id',randomUUID()]:[])];
   const calls=new Map(),receipts=new Map(),replies=[],freeReplies=[],nudges=[],seenRequests=new Set(),pendingWindows=[];const continued=Boolean(request.continueSession);let sessionId;
   // A continued stage resumes a conversation whose workspace an earlier stage already confirmed.
   let confirmed=continued,phase=continued?'stage':'confirm',seedEndLine,stageStartLine=continued?0:undefined,lastMessage='',freeIndex=0,waiting=false,violation=null,evidenceMissing=null,endLine,seedRoute,hostFailure=false;
@@ -324,8 +324,14 @@ export async function runCodex(request){
   let activeCodexProof=candidates.length===1?candidates[0]:request.workspaceProof;
   const turn=async(prompt,confirm=false,replyRecord=null)=>{
     let hostError;
-    const args=request.live?[...(thread?['resume']:[]),...codexCommon(request).filter(arg=>!['--json','--skip-git-repo-check'].includes(arg)),'-c','check_for_update_on_startup=false','-c',`projects={${JSON.stringify(request.cwd)}={trust_level="trusted"}}`,...(thread?[thread]:['-s','read-only','-C',request.cwd]),prompt]
-      :thread?['exec','resume',...codexCommon(request),thread,prompt]:['exec',...codexCommon(request),'-s','read-only','-C',request.cwd,prompt];
+    // Until the workspace is confirmed Codex has no other MCP tool than the read
+    // itself: each turn is a new process, so the next one opens the full list.
+    const readOnly=confirm?Object.keys(request.mcpServers).flatMap(name=>{
+      const tools=candidates.filter(cand=>cand.tool.startsWith(`mcp__${name}__`)).map(cand=>cand.tool.slice(`mcp__${name}__`.length));
+      return ['-c',`mcp_servers.${name}.${tools.length?`enabled_tools=${JSON.stringify(tools)}`:'enabled=false'}`];
+    }):[];
+    const args=request.live?[...(thread?['resume']:[]),...codexCommon(request).filter(arg=>!['--json','--skip-git-repo-check'].includes(arg)),'-c','check_for_update_on_startup=false','-c',`projects={${JSON.stringify(request.cwd)}={trust_level="trusted"}}`,...readOnly,...(thread?[thread]:['-s','read-only','-C',request.cwd]),prompt]
+      :thread?['exec','resume',...codexCommon(request),...readOnly,thread,prompt]:['exec',...codexCommon(request),...readOnly,'-s','read-only','-C',request.cwd,prompt];
     processResult=await hostProcess({binary:request.live?liveBinary(request,binary):binary,args,cwd:request.cwd,env,trace:stdout,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:Math.max(1,deadline-Date.now()),onEvent:(e,c)=>{if(e.type==='error'&&typeof e.message==='string')hostError=e.message;if(e.type==='thread.started'){if(thread&&thread!==e.thread_id)throw new Error('thread changed');thread=e.thread_id;}if(!request.scenario.expectedReplies&&replyRecord&&request.scenario.stopAfterExpectedWindows!==false&&targetsAnswered(request,replies)&&e.type==='turn.completed')c.complete();}});
     if(processResult.code!==0||processResult.failure){
       const reason=`Codex process failed: ${hostError??processResult.failure??processResult.code}`;

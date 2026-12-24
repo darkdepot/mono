@@ -9,18 +9,21 @@ import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkQaVideo, convertQaVideo, requireVideoTools } from './qa-video.mjs';
-import { MissingEvidence } from './skills-boundary.mjs';
+import { codexTerminals } from './skills-audit.mjs';
+import { MissingEvidence, shellQuote as quote } from './skills-boundary.mjs';
 import { readRecordDump } from './skills-records.mjs';
 import { childEnv, requestToolViolation, rolloutFiles } from './skills-run.mjs';
 
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
-const quote = value => `'${value.replaceAll("'","'\\''")}'`;
 const pane = ['-t','live'];
 function tmux(socket,...args){
   const result=spawnSync('tmux',['-S',socket,...args],{encoding:'utf8'});
   if(result.error||result.status!==0)throw new MissingEvidence(`живой терминал недоступен, tmux ${args[0]}: ${result.error?.code??result.stderr.trim()}`);
   return result.stdout.trimEnd();
 }
+
+const signals = ['SIGINT','SIGTERM'];
+const interrupted = signal => process.exit(128+os.constants.signals[signal]);
 
 export async function startRecording(dir){
   requireVideoTools('cast');
@@ -35,11 +38,18 @@ export async function startRecording(dir){
   const recorder=spawn('asciinema',['rec','--headless','--window-size','120x40','--quiet','-c',command,cast],{env,detached:true,stdio:['ignore',log,log]});
   fs.closeSync(log);
   const closed=new Promise(resolve=>{recorder.on('error',error=>resolve(error.code));recorder.on('exit',(code,signal)=>resolve(code??signal));});
+  // Only this recording's own host, terminal and recorder end here, on every way out.
+  const close=()=>{
+    process.off('exit',close);for(const signal of signals)process.off(signal,interrupted);
+    try{stopHost({socket});}catch{}
+    spawnSync('tmux',['-S',socket,'kill-server']);fs.rmSync(socket,{force:true});recorder.kill();
+  };
+  process.on('exit',close);for(const signal of signals)process.on(signal,interrupted);
   for(let n=0;n<100;n++){
-    if(spawnSync('tmux',['-S',socket,'has-session',...pane]).status===0)return {dir,cast,socket,closed};
+    if(spawnSync('tmux',['-S',socket,'has-session',...pane]).status===0)return {dir,cast,socket,closed,close};
     if(await Promise.race([closed.then(()=>true),pause(100)]))break;
   }
-  recorder.kill();
+  close();
   throw new Error('запись терминала не началась: нужны asciinema и tmux');
 }
 
@@ -55,14 +65,18 @@ export function resultCard(reviewEvidence){
     ...(latest?['','Последняя запись в проекте:',excerpt(latest.body)]:[])].join('\n');
 }
 
-export async function finishRecording({dir,cast,socket,closed},card){
+export async function finishRecording({dir,cast,socket,closed,close},card){
+  const end=`Конец записи ${socket.slice(-8)}.`;
   try{
     const file=path.join(dir,'result.txt');fs.writeFileSync(file,card.replace(/[^\P{Cc}\n]/gu,'')+'\n');
     tmux(socket,'set','-g','remain-on-exit','off');
-    tmux(socket,'respawn-pane','-k',...pane,`clear; cat ${quote(file)}; sleep 3; echo; echo 'Конец записи.'; sleep 3`);
+    tmux(socket,'respawn-pane','-k',...pane,`clear; cat ${quote(file)}; sleep 3; echo; echo ${quote(end)}; sleep 3`);
     const code=await Promise.race([closed,new Promise(resolve=>setTimeout(resolve,60_000,'timeout').unref())]);
     if(code!==0)throw new Error(`запись терминала не закрыта: ${code}`);
-  }finally{spawnSync('tmux',['-S',socket,'kill-server']);fs.rmSync(socket,{force:true});}
+  }finally{close();}
+  // A detached terminal ends the recorder with code 0 while the session goes on.
+  const shown=fs.readFileSync(cast,'utf8').split('\n').slice(1).filter(Boolean).map(line=>JSON.parse(line)).filter(event=>event[1]==='o').map(event=>event[2]).join('');
+  if(!shown.includes(end))throw new Error('запись оборвалась до карточки результата');
   const video=convertQaVideo({from:cast,to:path.join(dir,'session.mp4'),timeout:1_800_000});
   checkQaVideo(video);return video;
 }
@@ -120,7 +134,7 @@ function launch({socket,dir},argv){
 // A killed host leaves its last screen in the pane; the recording goes on.
 function stopHost({socket}){
   const pid=Number(tmux(socket,'display','-p',...pane,'#{pane_pid}'));
-  try{process.kill(-pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}
+  if(pid>1)try{process.kill(-pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}
 }
 function checkHost({socket},started){
   if(tmux(socket,'display','-p',...pane,'#{pane_dead}')==='1')throw new MissingEvidence('хост закрылся до конца хода');
@@ -158,23 +172,30 @@ async function runClaude(live,argv){
     if(typed&&Date.now()-typed>10_000){tmux(live.socket,'send-keys',...pane,'Enter');typed=Date.now();}
     await pause(200);
   }
-  stopHost(live);
+  checkHost(live);stopHost(live);
 }
 
 // One adapter process per Codex turn, as with codex exec. A long typed message
 // does not reach Codex, so every reply opens the same thread through resume.
 async function runCodex(live,argv){
-  const files=()=>rolloutFiles(process.env.CODEX_HOME),before=files(),read=reader(before),started=Date.now();
-  let thread=argv.includes('resume')?argv.at(-2):null,file=before.find(name=>thread&&name.includes(thread));
+  const files=()=>rolloutFiles(process.env.CODEX_HOME),before=files(),read=reader(before),started=Date.now(),own=new Map();
+  const id=argv.includes('resume')?argv.at(-2):null,resumed=before.find(name=>id&&name.includes(id));
+  if(resumed)own.set(resumed,{id,rows:[]});
   launch(live,argv);
   for(;;){
-    checkHost(live,file?0:started);
-    for(const name of file?[file]:files().filter(name=>!before.includes(name)))for(const {type,payload} of read(name)){
-      // A helper thread names its parent in source; the main one is plain text.
-      if(type==='session_meta'&&!file&&typeof payload.source==='string'){file=name;thread=payload.id;}
-      if(name!==file||type!=='event_msg')continue;
-      if(payload.type==='turn_aborted')throw new MissingEvidence('ход Codex прерван');
-      if(payload.type==='task_complete'){out({type:'thread.started',thread_id:thread});out({type:'turn.completed'});return;}
+    for(const name of resumed?[resumed]:files().filter(name=>!before.includes(name)))for(const value of read(name)){
+      // Only the interactive client writes source "cli": helpers and nested runs differ.
+      if(value.type==='session_meta'&&!own.has(name)&&value.payload.source==='cli')own.set(name,{id:value.payload.id,rows:[]});
+      const rows=own.get(name)?.rows;rows?.push({value,line:rows.length+1});
+    }
+    if(own.size>1)throw new MissingEvidence('поток этого терминала Codex неоднозначен');
+    const [turn]=own.values();
+    checkHost(live,turn?.rows.length?0:started);
+    if(turn?.rows.some(({value})=>value.type==='event_msg'&&value.payload.type==='turn_aborted'))throw new MissingEvidence('ход Codex прерван');
+    if(turn&&codexTerminals(turn.rows).length){
+      // The host must outlive its answer: from here on only the adapter closes it.
+      await pause(1000);checkHost(live);stopHost(live);
+      out({type:'thread.started',thread_id:turn.id});out({type:'turn.completed'});return;
     }
     await pause(200);
   }
@@ -192,7 +213,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
   if(mode==='gate')await gate(args[0]);
   else{
     const live=JSON.parse(args.shift());
-    process.on('SIGTERM',()=>{try{stopHost(live);}finally{process.exit(143);}});
+    for(const signal of signals)process.on(signal,()=>{try{stopHost(live);}finally{interrupted(signal);}});
     try{await (mode==='claude'?runClaude:runCodex)(live,args);process.exit(0);}
     catch(error){out({type:'error',message:error.message});try{stopHost(live);}catch{}process.exit(1);}
   }
