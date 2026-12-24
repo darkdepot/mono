@@ -262,6 +262,23 @@ test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly 
   assert.equal(readOperation(f.root), null);
 });
 
+test('MONO-1221: a background update serves the Codex home chosen by CODEX_HOME and says why the old plugin stayed', async t => {
+  const f = makeWorkspace(t, 'mono-1221-home-'), chosen = path.join(f.home, '.codex-other');
+  fs.mkdirSync(chosen);
+  fs.copyFileSync(path.join(f.codex, 'config.toml'), path.join(chosen, 'config.toml'));
+  fs.writeFileSync(path.join(f.binDir, 'codex'), '#!/bin/sh\necho "Error: codex is broken" >&2\nexit 1\n', { mode: 0o755 });
+  const { requestId } = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: { ...f.env, CODEX_HOME: chosen } }, { launchMode: 'none' });
+  // launchd starts the update with a clean environment.
+  const run = await runBackgroundUpdate({ root: f.root, requestId, home: f.home, env: f.env }, {
+    readClock: () => makeClock(100), installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  });
+  assert.equal(run.state, 'active', JSON.stringify(run));
+  assert.equal(fs.existsSync(path.join(chosen, 'skills/mono-entry/SKILL.md')), true);
+  assert.equal(fs.existsSync(path.join(f.codex, 'skills')), false, 'the default profile is not touched');
+  assert.match(run.summary, /^Mono обновлён до 1\.2\.0 \(старый плагин Mono в Codex не удалён.*codex is broken\)$/);
+});
+
 test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT defers Codex with 0 CLI calls, no new locks/sleeps', async t => {
   const f = makeWorkspace(t, 'mono-1088-chatgpt-');
   const launchCalls = [];
@@ -297,7 +314,8 @@ test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT def
   assert.equal(run12.status.codexCacheIntact, true);
   assert.equal(run12.summary, 'Mono обновлён до 1.2.0');
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true, 'stable mono-entry installed');
-  assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex'), [], 'zero codex CLI calls while ChatGPT/codex app-server run');
+  assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex').map(c => c.args.slice(0, 3).join(' ')),
+    ['plugin remove mono@mono-marketplace', 'plugin marketplace remove'], 'only the old plugin removal (MONO-1221)');
   assert.equal(inspectCodexLocalState(f.codex).activeVersion, '1.1.0', 'legacy plugin cache stays untouched for running sessions');
   assert.equal(fs.existsSync(updatePlistPath(f.root, enq12.requestId)), false);
   assert.ok(launchCalls.some(a => a[0] === 'bootout' && a[1] === `gui/501/${enq12.label}`));
@@ -399,6 +417,7 @@ test('MONO-1088: --commit validated for --source and --repo, monotonic sequence,
   assert.throws(() => normalizeUpdateRequest({ tag: 'bad', root: f.root }, { home: f.home }), /тег/);
   assert.throws(() => normalizeUpdateRequest({ tag: 'v1.0.0', commit: 'short', root: f.root }, { home: f.home }), /SHA/);
   assert.equal(formatUpdateSummary({ state: 'active', version: '0.76.0', codexDeferred: false }), 'Mono обновлён до 0.76.0');
+  assert.equal(formatUpdateSummary({ state: 'active', version: '0.76.0', codexDeferred: false, codexDeferredReason: 'старый плагин оставлен' }), 'Mono обновлён до 0.76.0 (старый плагин оставлен)');
   assert.ok(updateLabelFor(f.root, 'upd-1').startsWith('com.darkdepot.mono.update.'));
 });
 

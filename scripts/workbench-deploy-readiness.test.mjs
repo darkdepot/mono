@@ -461,7 +461,7 @@ test('T7.2: Live Codex admission and zero global product locks/halt (MONO-1090)'
 test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained profile mandatory fresh session on rollback)', async t => {
   // --- Stand Row 8: Revoked login with mixed place ---
   const f = makeFakeWorkbenchEnv(t, 'mono-t7-login-');
-  const r1 = await f.runInstall('v1.1.0');
+  const r1 = await f.runInstall('v1.1.0', { codexOutsideWorkbench: false });
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
 
   // Create mixed state by failing replacement on the second profile while login is revoked.
@@ -514,7 +514,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   atomicJson(path.join(extraProfile, 'plugins/installed_plugins.json'), { version: 2, plugins: {} });
 
   // Install v1.1.0 with 3 Claude profiles (.claude, .claude-depot, .claude-extra).
-  const r9Init = await f9.runInstall('v1.1.0', { profiles: [f9.depot, extraProfile] });
+  const r9Init = await f9.runInstall('v1.1.0', { codexOutsideWorkbench: false, profiles: [f9.depot, extraProfile] });
   assert.equal(r9Init.outcome, 'installed', JSON.stringify(r9Init));
 
   // Fail v1.2.0 replacement on extraProfile AND fail fresh session on extraProfile during rollback -> rollback-incomplete!
@@ -555,7 +555,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
 test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forward/rollback, verifyWorkbenchRelease passes, upgraded once Codex closes', async t => {
   const f = makeFakeWorkbenchEnv(t, 'mono-t7-p4-');
   // Initial baseline v1.1.0 with Codex installed on 1.1.0.
-  const r1 = await f.runInstall('v1.1.0');
+  const r1 = await f.runInstall('v1.1.0', { codexOutsideWorkbench: false });
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
   const codexCache110 = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0/VERSION');
   assert.equal(fs.readFileSync(codexCache110, 'utf8').trim(), '1.1.0');
@@ -740,7 +740,7 @@ test('T7.5: Probes 19, 27, 29 — Crash resume rows (intent-without-phase, post-
 test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-collection add fail and list fail', async t => {
   // --- Blocker #1: Post-collection Codex marketplace add failure after remove ---
   const f1 = makeFakeWorkbenchEnv(t, 'mono-t7-b1-');
-  assert.equal((await f1.runInstall('v1.1.0')).outcome, 'installed');
+  assert.equal((await f1.runInstall('v1.1.0', { codexOutsideWorkbench: false })).outcome, 'installed');
   // Case 1a: legacy plugin-cache path — marketplace add fails for v1.2.0 ONLY -> restores v1.1.0 registration and defers Codex!
   f1.setFault({ codexMarketplaceAddFail: 'v1.2.0' });
   const r1a = await f1.runInstall('v1.2.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
@@ -761,7 +761,7 @@ test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-co
 
   // Case 1c (round-2 #1): `plugin list` fails BEFORE remove + add fails -> MUST still restore config.toml and NEVER falsely claim installed/deferred when unverified!
   const f1c = makeFakeWorkbenchEnv(t, 'mono-t7-b1c-');
-  assert.equal((await f1c.runInstall('v1.1.0')).outcome, 'installed');
+  assert.equal((await f1c.runInstall('v1.1.0', { codexOutsideWorkbench: false })).outcome, 'installed');
   f1c.setFault({ codexListFail: true, codexMarketplaceAddFail: 'v1.2.0' });
   const r1c = await f1c.runInstall('v1.2.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
   assert.equal(r1c.outcome, 'stopped', 'Round-2 #1: failed list + failed add must NOT return installed: ' + JSON.stringify(r1c));

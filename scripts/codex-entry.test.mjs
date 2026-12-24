@@ -22,6 +22,7 @@ import {
   inspectLegacyCodexCache,
   installCodexStableEntry,
   isChatGptOrCodexProcess,
+  isVerifiedCodexEntryDir,
   releasesRootDir,
   resolveCodexSkill,
   resolveCodexTaskPack,
@@ -497,6 +498,16 @@ test('Round 2 regression: symlinked CODEX_HOME (/tmp vs /private/tmp) canonicali
   }
 });
 
+test('MONO-1221: without a release the restore command can be pasted into a shell', t => {
+  const f = makeIsolatedCodexHome(t, 'mono-codex-1221-');
+  assert.throws(() => resolveCodexTaskPack({ home: f.home, codexHome: path.join(f.tmp, 'empty'), env: {} }), error => {
+    const command = error.message.slice(error.message.indexOf('node scripts/'));
+    const parsed = spawnSync('bash', ['-n', '-c', command], { encoding: 'utf8' });
+    assert.equal(parsed.status, 0, `${command}: ${parsed.stderr}`);
+    return true;
+  });
+});
+
 test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across 0.81.0 and new packs and refreshes only verified Mono-owned resolvers', t => {
   const f = makeIsolatedCodexHome(t, 'mono-codex-1133-');
   const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
@@ -537,6 +548,14 @@ test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across
   assert.equal(refreshed.backupDir, undefined);
   assert.equal(refreshed.entryVersion, CODEX_ENTRY_VERSION);
   assert.equal(installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] }).outcome, 'unchanged');
+
+  // MONO-1221: a 1.0.0 entry has no digests; it is recognized by its original text, not by today's description.
+  const oldDir = path.join(f.tmp, 'entry-1.0.0');
+  write(path.join(oldDir, 'SKILL.md'), fs.readFileSync(path.join(entryDir, 'SKILL.md'), 'utf8').replaceAll(CODEX_ENTRY_VERSION, '1.0.0')
+    .replace(/^description: .*$/m, 'description: Stable Mono entrypoint for Codex and ChatGPT; resolves active release from current.json or task binding without restarting the app.'));
+  const { files, ...oldMeta } = readJson(path.join(entryDir, 'entry.json'));
+  atomicJson(path.join(oldDir, 'entry.json'), { ...oldMeta, entryVersion: '1.0.0' });
+  assert.equal(isVerifiedCodexEntryDir(oldDir, { allowMissingResolver: true }), true);
 
   const runStandalone = (packRoot, skill) => {
     const out = spawnSync(process.execPath, [
