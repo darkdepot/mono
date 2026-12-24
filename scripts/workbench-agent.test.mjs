@@ -507,15 +507,16 @@ test('MONO-1121: dead operation releases pack-install.lock across all three cras
   const installLock = path.join(path.dirname(f.root), 'pack-install.lock');
 
   // Add v1.3.0 to the fake release repo alongside v1.1.0 and v1.2.0.
+  const git = (...args) => execFileSync('git', ['-C', f.repo, ...args], { env: f.env, encoding: 'utf8' }).trim();
   fs.writeFileSync(path.join(f.repo, 'VERSION'), '1.3.0\n');
-  execFileSync('git', ['-C', f.repo, 'add', '.'], { env: fixtureGitEnv });
-  execFileSync('git', ['-C', f.repo, 'commit', '-q', '-m', 'v1.3.0'], { env: fixtureGitEnv });
-  execFileSync('git', ['-C', f.repo, 'tag', 'v1.3.0'], { env: fixtureGitEnv });
-  const sha13 = execFileSync('git', ['-C', f.repo, 'rev-parse', 'HEAD'], { env: fixtureGitEnv, encoding: 'utf8' }).trim();
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'v1.3.0');
+  git('tag', 'v1.3.0');
+  const sha13 = git('rev-parse', 'HEAD');
   const dir13 = path.join(f.tmp, 'releases/1.3.0');
   fs.mkdirSync(dir13, { recursive: true });
   execFileSync('tar', ['-xf', '-', '-C', dir13], {
-    input: execFileSync('git', ['archive', 'v1.3.0'], { cwd: f.repo, env: fixtureGitEnv, maxBuffer: 32 * 1024 * 1024 }),
+    input: execFileSync('git', ['archive', 'v1.3.0'], { cwd: f.repo, env: f.env, maxBuffer: 32 * 1024 * 1024 }),
   });
   const rels = readJson(path.join(f.tmp, 'releases.json'));
   rels['v1.3.0'] = { tag: 'v1.3.0', version: '1.3.0', sha: sha13, folder: dir13 };
