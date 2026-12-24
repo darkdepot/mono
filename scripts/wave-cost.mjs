@@ -539,9 +539,9 @@ function dispatchAnchor(entry) {
 }
 
 function collectIntervals(ledger, reports, issue) {
-  const dispatchEntries = ledger.entries.filter((entry) =>
-    /\bDISPATCHED\b|GATE-PHASE SPAWN/i.test(entry.text)
-  );
+  const isDispatchEntry = (entry) => /\bDISPATCHED\b|GATE-PHASE SPAWN/i.test(entry.text);
+  const dispatchEntries = ledger.entries.filter(isDispatchEntry);
+  const nonDispatchEntries = ledger.entries.filter((entry) => !isDispatchEntry(entry));
   const isoDispatchEntries = dispatchEntries.filter((entry) =>
     LEDGER_LINE_RE.test(entry.text) || /^-\s+\d{4}-\d{2}-\d{2}T\S+/.test(entry.text)
   );
@@ -550,10 +550,10 @@ function collectIntervals(ledger, reports, issue) {
     dispatchAnchor
   );
   const greenEntry = lastByTimestamp(
-    ledger.entries.filter((entry) => /\bSHIP GREEN\b|mono-ship[^\n]*\bgreen\b/i.test(entry.text))
+    nonDispatchEntries.filter((entry) => /\bSHIP GREEN\b|mono-ship[^\n]*\bgreen\b/i.test(entry.text))
   );
   const mergeEntry = lastByTimestamp(
-    ledger.entries.filter((entry) => /MERGED AND DEPLOYED|landed\/deployed|\bMERGED\b/i.test(entry.text))
+    nonDispatchEntries.filter((entry) => /MERGED AND DEPLOYED|landed\/deployed|\bMERGED\b/i.test(entry.text))
   );
   const implementReport = latestStageReport(reports, "mono-implement", issue);
   const deliverReport = latestStageReport(reports, "mono-deliver", issue);

@@ -258,3 +258,35 @@ test('MONO-1168: wave-cost parses dispatch.mjs DISPATCHED/AUTO-MERGED ledger lin
     assert.equal(legacy.intervals.dispatch_to_merge.seconds, 900);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MONO-1168 r1: DISPATCHED lines with merged main or ship green tail never count as merge or green_pr', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1168-r1-cost-'));
+  try {
+    fs.mkdirSync(path.join(root, 'logs'));
+    fs.writeFileSync(path.join(root, 'logs/MONO-999-mono-deliver-a1.jsonl'),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } }) + '\n');
+    const dispatches = [
+      '## 2026-12-24',
+      '- 2026-12-24T01:00:00Z DISPATCHED MONO-999 a1: dispatch/MONO-999-a1/dispatch.md; pins aaa; profile short; snapshot extracts',
+      '- 2026-12-24T01:05:00Z DISPATCHED MONO-999 a2: dispatch/MONO-999-a2/dispatch.md; pins bbb; profile full; merged main 1111111 as 2222222; snapshot extracts; approach changed: retry after ship green',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(root, 'ledger.md'), dispatches);
+
+    const beforeMergeOut = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const beforeMerge = JSON.parse(beforeMergeOut.slice(0, beforeMergeOut.lastIndexOf('\nЦена волны')));
+    const beforeLine = beforeMergeOut.slice(beforeMergeOut.lastIndexOf('\nЦена волны') + 1).trim();
+    assert.match(String(beforeMerge.intervals.dispatch_to_merge), /^unavailable:/, JSON.stringify(beforeMerge.intervals));
+    assert.match(String(beforeMerge.intervals.sources.merge), /^unavailable:/, JSON.stringify(beforeMerge.intervals.sources));
+    assert.match(String(beforeMerge.intervals.dispatch_to_green_pr), /^unavailable:/, JSON.stringify(beforeMerge.intervals));
+    assert.match(beforeLine, /до слияния н\/д/);
+
+    fs.appendFileSync(path.join(root, 'ledger.md'),
+      '- 2026-12-24T01:25:00Z AUTO-MERGED {"repo":"darkdepot/mono","issue":"MONO-999","pr":862}\n');
+    const afterMergeOut = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+    const afterMerge = JSON.parse(afterMergeOut.slice(0, afterMergeOut.lastIndexOf('\nЦена волны')));
+    assert.equal(afterMerge.intervals.sources.dispatch, 'ledger.md:2');
+    assert.equal(afterMerge.intervals.sources.merge, 'ledger.md:4');
+    assert.equal(afterMerge.intervals.dispatch_to_merge.seconds, 1500);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
