@@ -1,6 +1,7 @@
 // Installs a Mono release on the user's other machines over ssh. The list lives outside the pack in
 // ~/.mono-agent-workflow/machines.json; without it nothing here runs. Each machine updates itself with
 // its own background job, so an unreachable machine never affects the local update.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -9,6 +10,9 @@ import { parseGithubRepo, readAndValidateReleaseRecord, releaseVerificationFile,
 const SSH_TIMEOUT_MS = 15 * 60_000;
 // Set for the remote command, so machines that list each other do not start an endless exchange.
 const LOCAL_ONLY_ENV = 'MONO_UPDATE_THIS_MACHINE_ONLY';
+// Names the checkout made for this very `enqueue`; the update removes it once the version is installed.
+export const OWN_COPY_ENV = 'MONO_UPDATE_OWN_COPY';
+export const releaseCopiesDir = home => path.join(home, '.mono-agent-workflow/release-copies');
 
 const quote = value => `'${String(value).replaceAll("'", `'\\''`)}'`;
 export const machinesFile = home => path.join(home, '.mono-agent-workflow/machines.json');
@@ -51,7 +55,7 @@ const remoteRoot = machine => {
   return at >= 0 ? quote(machine.args[at + 1]) : '"$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"';
 };
 
-function deliveryScript(machine, request, { commit, tree, url, record }) {
+function deliveryScript(machine, request, { commit, tree, url, record }, copy) {
   const file = record && path.basename(releaseVerificationFile('/', tree));
   const args = [
     '--tag', request.tag, '--commit', commit,
@@ -61,19 +65,18 @@ function deliveryScript(machine, request, { commit, tree, url, record }) {
     ...(machine.args ?? []),
   ];
   return `
-copies="$HOME/.mono-agent-workflow/release-copies"
-copy="$copies/${commit}"
-if [ "$(git -C "$copy" rev-parse HEAD 2>/dev/null || true)" != ${commit} ]; then
-  rm -rf "$copy"
-  mkdir -p "$copies"
-  git clone -q --branch ${quote(request.tag)} ${quote(url)} "$copy" >&2
-fi
+copy="$HOME/.mono-agent-workflow/release-copies/${copy}"
+mkdir -p "\${copy%/*}"
+mkdir "$copy"
+trap 'rm -rf "$copy"' EXIT # nobody else knows this new folder until the request exists
+git clone -q --branch ${quote(request.tag)} ${quote(url)} "$copy" >&2
 [ "$(git -C "$copy" rev-parse HEAD)" = ${commit} ] || { echo ${quote(`${request.tag} на GitHub указывает на другой коммит`)} >&2; exit 1; }
 ${record ? `records=${remoteRoot(machine)}/landing/release-verification
 mkdir -p "$records"
 (umask 077; printf '%s\\n' ${quote(record)} > "$records/.${file}.$$")
 mv "$records/.${file}.$$" "$records/${file}"` : ''}
-node "$copy/scripts/pack-update.mjs" enqueue --repo "$copy" ${args.map(quote).join(' ')}`;
+trap - EXIT
+${OWN_COPY_ENV}="$copy" node "$copy/scripts/pack-update.mjs" enqueue --repo "$copy" ${args.map(quote).join(' ')}`;
 }
 
 // Sends the release to every listed machine at once: a checkout of the tag, the release verification
@@ -99,8 +102,9 @@ export async function updateMachines(request, { home, env = process.env }) {
   }
   return Promise.all(machines.map(async machine => {
     try {
-      const queued = await runRemote(machine, deliveryScript(machine, request, release), env);
-      return { machine: machine.ssh, ok: queued.code === 0, commit: release.commit, requestId: queued.requestId ?? null, reason: queued.reason ?? null };
+      const copy = `${release.commit}-${crypto.randomUUID()}`; // never shared, so removing it cannot break another update
+      const queued = await runRemote(machine, deliveryScript(machine, request, release, copy), env);
+      return { machine: machine.ssh, ok: queued.code === 0, commit: release.commit, copy, requestId: queued.requestId ?? null, reason: queued.reason ?? null };
     } catch (error) {
       return { machine: machine.ssh, ok: false, reason: error.message };
     }
@@ -115,7 +119,11 @@ export async function machineStatuses(sent, { home, env = process.env }) {
     const machine = machines.find(({ ssh }) => ssh === row.machine);
     if (!row.ok || !machine) return { machine: row.machine, state: null, summary: `не обновлена: ${row.reason ?? 'машины нет в списке'}` };
     try {
-      const status = await runRemote(machine, `node "$HOME/.mono-agent-workflow/release-copies/${row.commit}/scripts/pack-update.mjs" status --root ${remoteRoot(machine)} --request-id ${quote(row.requestId)} || true`, env);
+      // A finished update has removed its copy: then the installed version answers.
+      const status = await runRemote(machine, `
+ask() { node "$1/scripts/pack-update.mjs" status --root ${remoteRoot(machine)} --request-id ${quote(row.requestId)}; }
+ask "$HOME/.mono-agent-workflow/release-copies/${row.copy}" ||
+  ask "$(node -p 'require(process.env.HOME + "/.mono-agent-workflow/releases/current.json").packRoot')" || true`, env);
       return { machine: row.machine, requestId: row.requestId, state: status.state, selected: status.selected ?? null, summary: status.summary ?? status.reason };
     } catch (error) {
       return { machine: row.machine, requestId: row.requestId, state: null, summary: `состояние неизвестно: ${error.message}` };

@@ -2,7 +2,7 @@
 // Background Mono pack update runner via macOS user-domain launchd (gui/<uid>) (MONO-1088).
 // Structured requests only (no shell commands, chat env or secrets); reuses pack-install.mjs
 // serialization/recovery and workbench-agent.mjs launchd helpers; defers Codex while ChatGPT runs.
-import { machineStatuses, updateMachines } from './pack-machines.mjs';
+import { machineStatuses, OWN_COPY_ENV, releaseCopiesDir, updateMachines } from './pack-machines.mjs';
 import * as releases from './pack-releases.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -207,8 +207,10 @@ export function normalizeUpdateRequest(input = {}, { home = os.homedir() } = {})
     codexIncompatibleWithPrior: Boolean(input.codexIncompatibleWithPrior),
     breaking: Boolean(input.breaking),
     wave: Boolean(input.wave),
+    ...(input.ownCopy ? { ownCopy: true } : {}),
   };
-  return { ...normalized, key: sha(canonical(normalized)) };
+  // Every delivery brings a new copy, so its path does not tell one request from another.
+  return { ...normalized, key: sha(canonical(input.ownCopy ? { ...normalized, repo: null } : normalized)) };
 }
 
 function isPublisherLive(publisher, { isLockTreeDead = lockTreeDead, bootUuid = currentBootUuid() } = {}) {
@@ -272,8 +274,11 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
   const bootUuid = overrides.bootUuid ?? currentBootUuid();
   const effectiveMode = overrides.launchMode ?? (input.detached ? 'detached' : ((overrides.platform ?? process.platform) === 'darwin' ? 'launchd' : 'detached'));
 
-  const normalized = normalizeUpdateRequest(input, { home });
+  // Only a checkout that the sending machine made for this very call in `release-copies` belongs to the request.
+  const ownCopy = Boolean(input.repo) && env[OWN_COPY_ENV] === input.repo && resolvedLocation(path.dirname(input.repo)) === releaseCopiesDir(home);
+  const normalized = normalizeUpdateRequest({ ...input, ownCopy }, { home });
   const root = normalized.root;
+  const copyOf = id => readRegularJson(updateRequestPath(root, id))?.repo;
   durableDirectory(path.join(updatesRootDir(root), 'requests'));
   const indexFile = updateIndexPath(root);
   const reply = (reqId, seq, st, extra) => ({
@@ -291,7 +296,8 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
 
     if (existing && existing.key === normalized.key) {
       const unfinishedHost = existing.state === 'failed' && existing.deferredHost;
-      if (unfinishedHost || ['queued', 'preparing', 'waiting'].includes(existing.state)) {
+      const canContinue = !ownCopy || stat(copyOf(existing.requestId) ?? ''); // its copy may have been deleted by hand
+      if (canContinue && (unfinishedHost || ['queued', 'preparing', 'waiting'].includes(existing.state))) {
         if (!unfinishedHost && isPublisherLive(existing.publisher, { isLockTreeDead, bootUuid })) {
           return {
             early: reply(existing.requestId, existing.sequence, existing, {
@@ -343,13 +349,16 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
     return { action: 'created', requestId: reqId, sequence: seq, status: st };
   }, overrides.lockOptions);
 
+  // A repeated delivery joins the existing request, which keeps its own copy: the one just made is not needed.
+  const requestCopy = ownCopy ? copyOf((locked.early ?? locked).requestId) : null;
+  if (ownCopy && requestCopy !== normalized.repo) removeCopy(normalized.repo, updateLogPath(root, (locked.early ?? locked).requestId));
   if (locked.early) return locked.early;
   const { action, requestId, sequence, status } = locked;
 
   const label = status.label ?? updateLabelFor(root, requestId);
   const launched = launchUpdatePublisher({
     root, requestId, requestDir: updateRequestDir(root, requestId), label, home, env,
-    nodeBin: overrides.nodeBin ?? process.execPath, updateScript: overrides.updateScript ?? fileURLToPath(import.meta.url),
+    nodeBin: overrides.nodeBin ?? process.execPath, updateScript: overrides.updateScript ?? (ownCopy ? path.join(requestCopy, 'scripts/pack-update.mjs') : fileURLToPath(import.meta.url)),
     effectiveMode, uid: overrides.uid ?? process.getuid?.() ?? 0, launchctl: overrides.launchctl ?? defaultLaunchctl,
     continuing: action === 'continue-existing',
   });
@@ -428,6 +437,11 @@ function cleanupRequestLaunchd(realRoot, { requestId, label, plistPath = null, l
     } catch { /* best effort */ }
   }
 }
+
+const removeCopy = (copy, logFile) => {
+  try { fs.rmSync(copy, { recursive: true, force: true }); }
+  catch (error) { appendLog(logFile, `release copy left in place: ${error.message}`); }
+};
 
 // Pick the newest queued/waiting update request strictly newer than both finishedRequest and active.json,
 // marking any strictly older pending requests `superseded` so newer versions are never silently lost.
@@ -850,6 +864,9 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
     if (holdHost) primaryResult = { ...primaryResult, ...await holdHost() };
     return primaryResult;
   } finally {
+    // Last use of the copy; before bootout, which may stop this process.
+    const saved = request.ownCopy ? readRegularJson(statusFile) : null;
+    if (saved?.state === 'active' && saved.releaseStore) removeCopy(request.repo, logFile);
     if (shouldBootout) {
       cleanupRequestLaunchd(realRoot, { requestId, label, plistPath: status.plistPath ?? null, launchMode: status.launchMode, ...launchdOpts });
     }
