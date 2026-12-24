@@ -19,7 +19,6 @@ import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWork
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
-import { replay, timeline } from './workbench-log.mjs';
 import { NEW_LINEAR_READ_TOOLS, NEW_LINEAR_WRITE_TOOLS } from './linear-tools.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';

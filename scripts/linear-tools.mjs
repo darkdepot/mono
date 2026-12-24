@@ -613,8 +613,6 @@ export function normalizeInitiativeEntity(raw) {
   };
 }
 
-// Extract attachments from either an old Issue object or a new RetrieveEntities Issue.
-// Supports both plain arrays and windowed { page, items } lists.
 function flattenCommentItems(list, flattenReplies) {
   const out = [];
   let incompleteReplies = false;

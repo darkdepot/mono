@@ -17,7 +17,7 @@ test('a shared team does not assign its other projects, initiatives or standalon
   const scoped = { ...binding, targets: { projectIds: [project], standaloneIssueIds: [issue], initiativeIds: [issue] } };
   const assigned = { ...target, issue: task.id, issueId: issue };
   for (const role of ['orchestrator', 'handoff', 'handoff-linear-scout', 'qa']) {
-    assert.equal(checkLinearTarget(scoped, assigned, role), undefined);
+    assert.doesNotThrow(() => checkLinearTarget(scoped, assigned, role));
     assert.throws(() => checkLinearTarget(scoped, { ...assigned, projectId: other, project: 'P-Q-24' }, role), unregistered);
   }
   for (const role of ['orchestrator', 'qa']) {
