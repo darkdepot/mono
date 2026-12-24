@@ -1382,7 +1382,7 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
   const env={...process.env,HOME:path.join(root,'home'),MONO_WORKFLOW_STATE_ROOT:path.join(root,'state-root'),
     PATH:bin+path.delimiter+process.env.PATH,GIT_AUTHOR_NAME:'Fixture',GIT_AUTHOR_EMAIL:'fixture@example.invalid',GIT_COMMITTER_NAME:'Fixture',GIT_COMMITTER_EMAIL:'fixture@example.invalid'};
   fs.mkdirSync(env.HOME,{recursive:true});
-  recordProductCatalog(root,{home:env.HOME,env:{}});
+  recordProductCatalog(root,{home:env.HOME,env});
   try {
     copyPluginFixture(skills);
     const runtime=path.join(skills,'scripts');

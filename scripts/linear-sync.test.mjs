@@ -44,6 +44,8 @@ import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
 import { fixtureGitEnv } from "./fixtures/workbench.mjs";
 import { recordProductCatalog } from "./decision-storage.mjs";
 
+delete process.env.MONO_WORKFLOW_STATE_ROOT; // the state of a test lives in its own home
+
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const linearSyncScript = path.join(checkout, "scripts", "linear-sync.mjs");
 const watchScript = path.join(checkout, "scripts", "watch-workers.mjs");

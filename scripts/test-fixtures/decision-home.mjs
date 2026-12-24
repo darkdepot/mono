@@ -80,6 +80,7 @@ export function registerFixtureCatalog(productsRoot, { t, home = process.env.HOM
 }
 process.env.HOME = path.join(root, 'home');
 fs.mkdirSync(process.env.HOME);
+delete process.env.MONO_WORKFLOW_STATE_ROOT; // the state of a test lives in its own home
 process.env.TMPDIR = path.join(root, 'tmp');
 fs.mkdirSync(process.env.TMPDIR);
 recordProductCatalog(path.join(process.env.HOME, '.mono-agent-workflow', 'orchestrator'), { home: process.env.HOME, env: {} });

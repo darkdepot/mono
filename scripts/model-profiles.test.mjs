@@ -246,7 +246,8 @@ test('a broken or unknown file prints one line, launches go on, and no command o
     assert.equal(JSON.parse(ok(run)).model, defaults['second-voice'].gpt.model);
     assert.equal(run.stderr.trim().split('\n').length, 1);
     assert.match(run.stderr, /Личный профиль моделей: .*обычные настройки/);
-    for (const args of [['set', '--role', 'qa', '--effort', 'low'], ['off']]) {
+    // A wrong role stops only `set`; `off` is refused for a file whose structure is damaged.
+    for (const args of [['set', '--role', 'qa', '--effort', 'low'], ...(text === broken ? [] : [['off'], ['back'], ['unset', '--role', 'qa']])]) {
       const edit = f.cli(...args);
       assert.equal(edit.status, 1);
       assert.match(edit.stderr, /^.*Ничего не записано.*\n$/);
@@ -255,6 +256,18 @@ test('a broken or unknown file prints one line, launches go on, and no command o
     const shown = f.cli('show');
     assert.equal((ok(shown) + shown.stderr).split('Личный профиль моделей:').length, 2, 'one warning');
   }
+});
+
+test('MONO-1236: a wrong role in any profile does not stop off, back and unset', t => {
+  const f = workspace(t);
+  const seed = { active: 'astra', previous: 'night', profiles: { astra: { roles: { qa: 'BROKEN', scout: { effort: 'low' } } },
+    night: { roles: { qa: { effort: 4 }, 'stage-idea': { extra: true } } } } };
+  const run = (...args) => { f.write(f.file, seed); ok(f.cli(...args)); return f.saved(); };
+  assert.deepEqual(run('off'), { ...seed, active: null, previous: 'astra' });
+  ok(f.cli('back'));
+  assert.deepEqual(f.saved(), { ...seed, previous: null });
+  assert.deepEqual(run('back'), { ...seed, active: 'night', previous: 'astra' });
+  assert.deepEqual(run('unset', '--role', 'qa'), { ...seed, profiles: { ...seed.profiles, astra: { roles: { scout: { effort: 'low' } } } } });
 });
 
 test('settings-show marks the personal profile, and the product check does not see it', t => {
