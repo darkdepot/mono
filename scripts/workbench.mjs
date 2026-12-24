@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
-import { checkWorkbenchRole, isPluginRole, PLUGIN_ROLES, selectWorkbenchRole } from './workbench-roles.mjs';
+import { checkWorkbenchRole, currentRoute, isPluginRole, PLUGIN_ROLES, selectWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
@@ -635,9 +635,11 @@ function inspect(ctx, agent, name, input, expected, launch) {
   const target = expected?.target ?? null;
 
   let evidence;
-  if (rows.length && role.model) {
+  if (rows.length && role.role !== 'scout') {
     try {
-      evidence = { ...verifyAgentModel(rows, { ...role, engine: 'claude' }, { native: true, agentId: agent }), modelVerified: true };
+      // A QA pass keeps the model it was opened on; any other role is checked against the current one.
+      const { model, effort } = launch ?? currentRoute(ctx.bundle, role.role);
+      evidence = { ...verifyAgentModel(rows, { ...role, model, effort, engine: 'claude' }, { native: true, agentId: agent }), modelVerified: true };
     } catch (error) {
       evidence = { model: null, effort: null, session: ctx.session, modelVerified: false, modelVerificationError: error.message };
     }
@@ -670,12 +672,12 @@ export async function guard(name, input) {
   } catch { /* optional logging never blocks a call */ }
 }
 
-function launch(ctx, options, route) {
+function launch(ctx, options) {
   const { bundle } = ctx;
   const id = roleFor(bundle, options.name);
   if (isPluginRole(options.name)) {
     const info = PLUGIN_ROLES[options.name];
-    if (bundle.routeErrors?.[info.role]) throw new Error(bundle.routeErrors[info.role]);
+    currentRoute(bundle, info.role);
     need(info.role === options.role && (!options.kind || info.kind === options.kind) &&
       options.file === path.join(bundle.productRoot, CONFIG_FILE), 'не совпали роль, файл или настройки');
     return;
@@ -684,7 +686,6 @@ function launch(ctx, options, route) {
   need(options.definition && options.file, 'нужны определение роли и настройки продукта');
   if (options.definition !== file && role.bytes !== undefined) checkWorkbenchRole(bundle, options.name, rawBytes(options.definition));
   need(role.role === options.role && (!options.kind || id.endsWith('-' + options.kind + '-scout')) &&
-    role.model === route.model && role.effort === route.effort &&
     options.file === path.join(bundle.productRoot, CONFIG_FILE),
     'не совпали роль, файл или настройки');
 }
@@ -699,7 +700,7 @@ export function checkLaunch(options, route, budget) {
       return { adopted: Boolean(ctx.adopted), publication: null };
     }
     need(ctx.client !== 'antigravity', 'проверка определения роли Claude требует сессию Claude Workbench');
-    launch(ctx, { ...options, target: options.target && JSON.parse(options.target) }, route);
+    launch(ctx, { ...options, target: options.target && JSON.parse(options.target) });
     return { adopted: Boolean(ctx.adopted), publication: null };
   } catch (error) { throw diagnostic(options.role, error, ctx?.bundle.product); }
 }

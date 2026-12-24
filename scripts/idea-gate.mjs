@@ -14,6 +14,7 @@ import {
 } from './linear-tools.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { launchConfig } from './model-profiles.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
 
 // MONO-545 (U2): the rule dates live in the pack's defaults file (`rules` in scripts/settings-defaults.json).
@@ -1390,8 +1391,10 @@ function authoringMain(argv) {
     if (command === 'helper') {
       if (!['claude-code', 'codex'].includes(options['--host'])) fail('read-failed');
       // Preserve the inspect-only route and fingerprint. Launches use agent-launch.mjs check/scout.
-      const route = roleRoute('scout', config, { host: options['--host'], packRoot: path.resolve(import.meta.dirname, '..') });
-      console.log(JSON.stringify({ ...route, fingerprint: digest({ route, configDigest: digest(config) }) }));
+      const target = { host: options['--host'], packRoot: path.resolve(import.meta.dirname, '..') };
+      const launched = launchConfig(config, 'scout', target);
+      const route = roleRoute('scout', launched, target);
+      console.log(JSON.stringify({ ...route, fingerprint: digest({ route, configDigest: digest(launched) }) }));
       return;
     }
     result = verifyDump(options, config);

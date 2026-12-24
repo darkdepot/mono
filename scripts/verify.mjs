@@ -276,7 +276,7 @@ const steps = [
   { id: "linear-sync", weight: 5, label: "node --test Linear auto-sync and reconcile", cmd: "node", cmdArgs: ["--test", "scripts/linear-sync.test.mjs"] },
   { id: "remark-check", weight: 2, label: "node --test remark inputs and protected receipts", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
   { id: "fast-review-auto-merge", weight: [8, 2], shards: 2, label: "node --test fast review and auto-merge", cmd: "node", cmdArgs: ["--test", "scripts/fast-review-auto-merge.test.mjs"] },
-  { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/codex-warnings.test.mjs"] },
+  { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/model-profiles.test.mjs", "scripts/codex-warnings.test.mjs"] },
   { id: "orphan-guard", weight: 2, label: "node --test orphan process guard", cmd: "node", cmdArgs: ["--test", "scripts/orphan-guard.test.mjs"] },
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.

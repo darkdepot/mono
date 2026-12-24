@@ -47,6 +47,16 @@ export function normalizeRevokedRights(revokedRights = []) {
 
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
+const notNative = (role, route) => route.engine === 'claude' && isNativeRoute(route) ? null
+  : `${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`;
+// The role's model now, from the live settings and the personal profile, not the one recorded at install.
+export function currentRoute(bundle, role) {
+  const route = agentRoute({ role, host: 'claude-code', file: path.join(bundle.productRoot, CONFIG_FILE) });
+  const reason = notNative(role, route);
+  if (reason) throw new Error(reason);
+  return route;
+}
+
 // productRoot is the caller's trusted checkout. Shared plugin roles live in agents/*.md;
 // nothing is written to ~/.claude*/agents.
 export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work', connectors = DEFAULT_CONNECTORS, revokedRights = [] }) {
@@ -75,8 +85,8 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const warnings = [];
   for (const role of routeRoles) {
     const route = agentRoute({ role, host: 'claude-code' }, merged);
-    if (route.engine !== 'claude' || !isNativeRoute(route)) {
-      const reason = `${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`;
+    const reason = notNative(role, route);
+    if (reason) {
       routeErrors[role] = reason;
       warnings.push({ product, role, reason });
       continue;
@@ -95,14 +105,12 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
 
   const roles = {};
   for (const [id, role] of Object.entries(PLUGIN_WORKBENCH_ROLES)) {
-    const unavailable = routeErrors[role] ?? null;
     const { model = null, effort = null } = routes[role] ?? {};
     roles[id] = {
       name: 'mono:' + id,
       role,
       model,
       effort,
-      ...(unavailable ? { unavailable } : {}),
       helpers: PLUGIN_STAGE_IDS.includes(id) ? [...PLUGIN_SCOUTS] : [],
       plugin: true,
       file: path.join(pack, 'agents', id + '.md'),
@@ -118,8 +126,8 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
 export function selectWorkbenchRole(bundle, requestedRole) {
   if (!Object.hasOwn(bundle.roles, requestedRole)) throw new Error('неизвестная роль');
   const role = bundle.roles[requestedRole];
-  if (role.unavailable) throw new Error(role.unavailable);
-  return { id: requestedRole, role };
+  const { model, effort } = currentRoute(bundle, role.role);
+  return { id: requestedRole, role: { ...role, model, effort } };
 }
 
 // Legacy file-based role verification (used only when verifying/rolling back older releases).

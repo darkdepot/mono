@@ -811,6 +811,16 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
     path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'idea', '--session', wbEnv.CLAUDE_SESSION_ID,
   ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
   assert.equal(ideaBefore.status, 0, `idea must succeed after settings edit: ${ideaBefore.stderr}\n${ideaBefore.stdout}`);
+  // MONO-819: the personal profile changes the role without a reinstall, even one refused by the product's settings.
+  const profileEnv = { ...wbEnv, MONO_MODEL_PROFILES_FILE: path.join(f.tmp, 'model-profiles.json') };
+  atomicJson(profileEnv.MONO_MODEL_PROFILES_FILE, { active: 'p', previous: null, profiles: { p: { roles: {
+    'stage-idea': { effort: 'low' }, 'stage-handoff': { engine: 'claude', model: claudeIdea.model } } } } });
+  for (const [role, effort] of [['idea', 'low'], ['handoff', 'high']]) {
+    const run = spawnSync(process.execPath, [path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', role, '--session', wbEnv.CLAUDE_SESSION_ID],
+      { cwd: productDir, env: profileEnv, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual([JSON.parse(run.stdout).model, JSON.parse(run.stdout).effort], [claudeIdea.model, effort]);
+  }
   const handoffBefore = spawnSync(process.execPath, [
     path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'handoff', '--session', wbEnv.CLAUDE_SESSION_ID,
   ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
