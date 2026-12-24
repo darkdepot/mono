@@ -308,6 +308,17 @@ function resultFromBinding(bound, { defaultSource, surface, inherited, codexHome
   };
 }
 
+// The release a parent task passed on through MONO_BOUND_PACK_ROOT; null when the variable is not set.
+export function inheritedPack(env = process.env) {
+  const value = env?.[BOUND_PACK_ENV];
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const packRoot = path.resolve(value.trim());
+  if (!stat(packRoot)?.isDirectory()) throw new Error(`привязанный каталог Mono отсутствует: ${packRoot}`);
+  const version = readVersionFile(packRoot);
+  if (!version) throw new Error(`в привязанном каталоге Mono отсутствует VERSION: ${packRoot}`);
+  return { packRoot, version };
+}
+
 export function resolveCodexTaskPack({
   home = os.homedir(),
   codexHome = null,
@@ -328,12 +339,9 @@ export function resolveCodexTaskPack({
 
   // 1. Inherited task binding via MONO_BOUND_PACK_ROOT (Linear workers, subagents, resumed helpers).
   // Persist the inherited binding when a session/thread id is present, and always return the first writer's winning binding.
-  const envBound = typeof env?.[BOUND_PACK_ENV] === 'string' && env[BOUND_PACK_ENV].trim()
-    ? path.resolve(env[BOUND_PACK_ENV].trim()) : null;
+  const envBound = inheritedPack(env);
   if (envBound) {
-    if (!stat(envBound)?.isDirectory()) throw new Error(`привязанный каталог Mono отсутствует: ${envBound}`);
-    const version = readVersionFile(envBound);
-    if (!version) throw new Error(`в привязанном каталоге Mono отсутствует VERSION: ${envBound}`);
+    const { packRoot, version } = envBound;
     if (bind && resolvedSessionId) {
       const existing = readExistingBinding(resolvedHome, { profile: bindingProfile, rawProfile: rawBindingProfile, product, sessionId: resolvedSessionId });
       if (existing) {
@@ -343,14 +351,14 @@ export function resolveCodexTaskPack({
       }
       const bound = bindFirstWriter(resolvedHome, {
         surface, profile: bindingProfile, product, sessionId: resolvedSessionId,
-        packRoot: envBound, version, source: 'env-binding',
+        packRoot, version, source: 'env-binding',
       });
       return resultFromBinding(bound, {
         defaultSource: 'env-binding', surface, inherited: true, codexHome: resolvedCodex, sessionId: resolvedSessionId,
       });
     }
     return {
-      ok: true, packRoot: envBound, version, commit: null, source: 'env-binding',
+      ok: true, packRoot, version, commit: null, source: 'env-binding',
       surface, inherited: true, codexHome: resolvedCodex, sessionId: resolvedSessionId,
     };
   }

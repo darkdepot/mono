@@ -584,43 +584,75 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
   const f = fixture(t, 'claude');
   const home = f.env.HOME, hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
   delete f.env.CLAUDE_SESSION_ID;
-  const terminal = write(path.join(home, 'stub-terminal.mjs'), `
+  // The process table from the parent of the command upwards; `cut` denies `ps` after these rows.
+  let stubs = 0;
+  const chain = (comms, cut = false) => write(path.join(home, `stub-chain-${++stubs}.mjs`), `
 import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-const original = child.execFileSync;
-child.execFileSync = (bin, ...args) => bin === '/bin/ps' ? '1 /opt/homebrew/bin/codex' : original(bin, ...args);
+const original = child.execFileSync, comms = ${JSON.stringify(comms)}, first = 98765001;
+child.execFileSync = (bin, ...args) => {
+  if (bin !== '/bin/ps') return original(bin, ...args);
+  const pid = Number(args[0][1]), i = pid < first ? 0 : pid - first + 1;
+  if (i >= comms.length) throw Object.assign(new Error('spawnSync /bin/ps EPERM'), { code: 'EPERM' });
+  return (i === comms.length - 1 && !${cut} ? 1 : first + i) + ' ' + comms[i];
+};
 syncBuiltinESMExports();
 `);
-  const under = (comm, parentComm) => agyWorkerProcessStub(home, { comm, parentComm, file: 'stub-' + path.basename(comm) + '.mjs' });
-  const read = (stub, extra) => {
+  const worker = home + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  const cli = '/opt/homebrew/bin/codex', agyCli = '/Users/operator/.local/bin/agy';
+  const read = (stub, extra, cwd = f.cwd) => {
     const out = spawnSync(process.execPath, ['--input-type=module', '-e',
       `import { hostKind, workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify([hostKind(), workbenchClient()]));`],
-    { cwd: f.cwd, env: { ...f.env, TERM_PROGRAM: '', CLAUDECODE: '', ...extra, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href }, encoding: 'utf8' });
+    { cwd, env: { ...f.env, TERM_PROGRAM: '', CLAUDECODE: '', ...extra, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href }, encoding: 'utf8' });
     assert.equal(out.status, 0, out.stderr);
     return JSON.parse(out.stdout);
   };
   const thread = { CODEX_THREAD_ID: '019a0000-0000-7000-8000-000000000001' };
   const agy = { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session };
-  for (const [name, stub, extra, expected] of [
-    ['Codex in Workbench', under(codexApp), thread, ['workbench', 'codex']],
-    ['Codex in Workbench started from a terminal', under(codexApp), { ...thread, TERM_PROGRAM: 'ghostty' }, ['workbench', 'codex']],
-    ['Codex in Workbench with variables of a Claude chat', under(codexApp), { ...thread, CLAUDE_SESSION_ID: session }, ['workbench', 'codex']],
-    ['Codex in a terminal', terminal, { ...thread, TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
-    ['Codex outside Workbench without a terminal', terminal, { ...thread, CLAUDE_SESSION_ID: session }, ['legacy', 'codex']],
-    ['codex exec started by a Claude chat', under('claude', '/opt/homebrew/bin/codex'), thread, ['workbench', 'claude']],
-    ['codex exec started by Claude Code in a terminal', terminal, { ...thread, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'claude']],
-    ['Claude in Workbench', under('claude'), {}, ['workbench', 'claude']],
-    ['Antigravity in Workbench', under('/Users/operator/.local/bin/agy'), agy, ['workbench', 'antigravity']],
-  ]) assert.deepEqual(read(stub, extra), expected, name);
+  const outside = path.join(home, 'elsewhere');
+  fs.mkdirSync(outside);
+  for (const [name, stub, extra, expected, cwd] of [
+    ['Codex in Workbench', chain(['/bin/zsh', codexApp, worker]), thread, ['workbench', 'codex']],
+    ['Codex in Workbench started from a terminal', chain([codexApp, worker]), { ...thread, TERM_PROGRAM: 'ghostty' }, ['workbench', 'codex']],
+    ['Codex in Workbench with variables of a Claude chat', chain([codexApp, worker]), { ...thread, CLAUDE_SESSION_ID: session, CLAUDECODE: '1' }, ['workbench', 'codex']],
+    ...['codex.js', 'codex.mjs', 'Codex', 'node', 'codex-aarch64-apple-darwin'].map(comm =>
+      ['Codex in Workbench as ' + comm, chain(['/bin/zsh', '/opt/' + comm, worker]), thread, ['workbench', 'codex']]),
+    ['Codex in Workbench behind a node wrapper', chain([codexApp, 'node', worker]), thread, ['workbench', 'codex']],
+    ['Codex in a terminal', chain([cli, '/bin/zsh']), { ...thread, TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
+    ['Codex in a terminal that inherited CLAUDECODE', chain([cli, '/bin/zsh']), { ...thread, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
+    ['Codex outside Workbench without a terminal', chain([cli]), { ...thread, CLAUDE_SESSION_ID: session }, ['legacy', 'codex']],
+    ['ps denied in a worker folder', chain([]), thread, ['workbench', 'codex']],
+    ['a cut chain in a worker folder', chain(['/bin/zsh', cli], true), thread, ['workbench', 'codex']],
+    ['ps denied outside a worker folder', chain([]), thread, ['legacy', 'codex'], outside],
+    ['ps denied for codex exec started by a Claude chat', chain([]), { ...thread, CLAUDECODE: '1' }, ['workbench', 'claude']],
+    ['codex exec started by a Claude chat', chain([cli, 'claude', worker]), thread, ['workbench', 'claude']],
+    ['the same through shells and wrappers', chain(['/bin/zsh', cli, 'node', '/bin/zsh', 'claude', '/bin/sh', worker]), thread, ['workbench', 'claude']],
+    ['codex exec started by an Antigravity chat', chain([cli, 'node', '/bin/zsh', agyCli, '/bin/sh', worker]), { ...thread, ...agy }, ['workbench', 'antigravity']],
+    ['codex exec started by Claude Code in a terminal', chain([cli, '/bin/zsh', 'claude', '/bin/zsh']), { ...thread, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'claude']],
+    ['Claude in Workbench', chain(['claude', worker]), {}, ['workbench', 'claude']],
+    ['Antigravity in Workbench', chain([agyCli, worker]), agy, ['workbench', 'antigravity']],
+  ]) assert.deepEqual(read(stub, extra, cwd), expected, name);
 
   // An ordinary Codex chat gets the same product as the Workbench one.
-  Object.assign(f.env, thread, { CLAUDECODE: '', TERM_PROGRAM: 'ghostty', NODE_OPTIONS: '--import=' + pathToFileURL(terminal).href });
+  Object.assign(f.env, thread, { CLAUDECODE: '', TERM_PROGRAM: 'ghostty', NODE_OPTIONS: '--import=' + pathToFileURL(chain([cli, '/bin/zsh'])).href });
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'cli');
   const { product, config, root, teamKey } = ok(f.run([wb, 'product']));
   assert.deepEqual([product, config, root, teamKey], ['demo', f.file, f.root, 'Q']);
+
+  // A continued chat stays on its release. A release that is gone is named, never replaced by the running copy.
+  const install = path.join(pack, 'scripts/workbench-install.mjs');
+  f.env.MONO_BOUND_PACK_ROOT = pack;
+  assert.equal(f.run([install]).stdout.trim(), pack);
+  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
+  f.env.MONO_BOUND_PACK_ROOT = path.join(home, '.mono-agent-workflow/releases/gone');
+  for (const script of [[install], [wb, 'product']]) {
+    const gone = f.run(script);
+    assert.equal(gone.status, 1);
+    assert.match(gone.stderr, /привязанный каталог Mono отсутствует: .*releases\/gone/);
+  }
 });
 
-test('MONO-1227: a Codex lead in Workbench gets the same stage, helper, second voice and QA as a Claude lead', t => {
+test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and second voice as a Claude lead', t => {
   const f = fixture(t, 'claude');
   const agents = path.join(pack, 'scripts/agent-launch.mjs');
   const claude = { ...f.env };
@@ -636,8 +668,7 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper, second v
     ['antigravity', 'gemini-4-neon-high', 'agy-cli', 'agy-cli'],
   ]) {
     const choice = { engine, model, effort: 'high' };
-    write(f.file, { ...product, models: { roles: { scout: choice, 'idea-helper': choice, 'second-voice': choice, 'stage-research': choice,
-      ...(engine !== 'antigravity' && { qa: choice }) } } });
+    write(f.file, { ...product, models: { roles: { scout: choice, 'idea-helper': choice, 'second-voice': choice, 'stage-research': choice } } });
     for (const role of ['scout', 'idea-helper', 'second-voice']) {
       const { mode: one, ...left } = check(claude, 'claude-code', role, '--kind', 'code');
       const { mode: two, ...right } = check(codex, 'codex', role, '--kind', 'code');
@@ -649,18 +680,22 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper, second v
       '--title', 'Demo', '--lead', 'orchestrator', '--open-target', 'other', '--open-model', 'other'));
     assert.ok(stage(claude).spawnAgent);
     assert.deepEqual(stage(codex), stage(claude));
-    const qa = env => {
-      const out = call(env, '--input-type=module', '-e', `import { qaProfile } from ${JSON.stringify(pathToFileURL(path.join(pack, 'scripts/orchestrator/qa.mjs')).href)};
-import { agentRoute } from ${JSON.stringify(pathToFileURL(agents).href)};
-const profile = qaProfile({ root: ${JSON.stringify(f.root)}, issue: 'Q-1', scope: 'task' });
-console.log(JSON.stringify(agentRoute({ role: 'qa', host: 'claude-code', file: ${JSON.stringify(f.file)}, profile })));`);
-      return ok(out);
-    };
-    assert.deepEqual(qa(codex), qa(claude));
   }
-  const shown = call(codex, path.join(pack, 'scripts/model-profiles.mjs'), 'show', '--config', f.file);
-  assert.equal(shown.status, 0, shown.stderr);
-  assert.doesNotMatch(shown.stdout, /не запустятся/);
+  // The answer names the models of this chat, whatever CLAUDECODE it inherited.
+  write(f.file, product);
+  const profiles = write(path.join(f.env.HOME, 'model-profiles.json'), {});
+  fs.rmSync(profiles);
+  const show = (env, marker, ...args) => {
+    const out = call({ ...env, CLAUDECODE: marker, MONO_MODEL_PROFILES_FILE: profiles }, path.join(pack, 'scripts/model-profiles.mjs'), ...args, '--config', f.file);
+    assert.equal(out.status, 0, out.stderr);
+    return out.stdout;
+  };
+  show(claude, '1', 'set', '--role', 'scout', '--effort', 'high');
+  const { scout } = packDefaults().models.roles;
+  for (const marker of ['', '1']) {
+    assert.match(show(codex, marker, 'show'), new RegExp(`: ${scout.gpt.model}, глубина high`));
+    assert.match(show(claude, marker, 'show'), new RegExp(`: ${scout.claude.model}, глубина high`));
+  }
 });
 
 test('new private chats select the pinned clone, reject a neighboring project, and return to the first product', t => {

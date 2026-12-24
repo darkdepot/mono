@@ -2756,9 +2756,10 @@ Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
 (`MONO_HOST`, `MONO_WORKBENCH_CLIENT`, `CLAUDE_SESSION_ID`, `CLAUDE_CONFIG_DIR`,
 `ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, terminal/Desktop
 variables, registered checkouts and profile session files) without refusing commands by
-launch location. With `CODEX_THREAD_ID`, the program right under the Workbench worker (`ps`)
-decides: `codex` is a Codex chat in Workbench, another program keeps its own chat, no worker
-means ordinary Codex. A Codex chat ignores Claude session records and stays on the release
+launch location. With `CODEX_THREAD_ID`, the topmost client in the process chain (`ps`)
+owns the chat: a `codex exec` started from Claude or Antigravity stays with its parent,
+anything else is a Codex chat, in Workbench when the worker is above it. When the chain
+cannot be read, the variables of a parent chat and the worker folder decide. A Codex chat ignores Claude session records and stays on the release
 its commands run from; `packRoots` has no Codex entry.
 `verify.mjs`, `skills-run.mjs` and `skills-suite.mjs`
 run identically from Terminal and Workbench chats. Process-ownership checks before signaling foreign processes remain in

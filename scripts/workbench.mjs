@@ -11,6 +11,7 @@ import { home, root, hostKind, wbName, workbenchSession, processBudget, diagnost
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { checkLinearTarget, uuid } from './workbench-linear.mjs';
+import { inheritedPack } from './codex-entry.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -297,7 +298,7 @@ function sessionContext(requested, budget) {
     const ready = json(readyFile, Infinity);
     const codex = client === CODEX_PROFILE;
     const profile = codex ? client : antigravityProfile(ready, fs.realpathSync(home));
-    const bound = boundPackRoot(process.env) ?? (codex ? pack : null);
+    const bound = codex ? inheritedPack()?.packRoot ?? pack : boundPackRoot(process.env);
     const realPack = fs.realpathSync(pack);
     if (bound) {
       const boundReal = stat(bound) ? fs.realpathSync(bound) : null;

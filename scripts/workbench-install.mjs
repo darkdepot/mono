@@ -11,6 +11,7 @@ import { AGY_INSTALL_METADATA, agyTreeDigest, readAgyMetadata, verifyClaudeMarke
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
+import { inheritedPack } from './codex-entry.mjs';
 import { currentChatSession, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
@@ -1206,10 +1207,10 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   const pointer = expected ?? JSON.parse(saved);
   // MONO-1090 / side-by-side: respect MONO_BOUND_PACK_ROOT for continuing sessions even after
   // ready.json moves to a newer version (never redirect a bound session to the newer pack root).
-  // A Codex chat stays on the release its commands run from.
-  const ownPack = !expected && !boundPackRoot(process.env) && workbenchClient() === CODEX_PROFILE
-    ? path.resolve(import.meta.dirname, '..') : null;
-  const bound = readVerifiedBoundPack(options.boundPack ?? ownPack, process.env);
+  // A Codex chat stays on the release it was bound to, otherwise on the one its commands run from.
+  const codexPack = !expected && workbenchClient() === CODEX_PROFILE
+    ? inheritedPack()?.packRoot ?? path.resolve(import.meta.dirname, '..') : null;
+  const bound = readVerifiedBoundPack(options.boundPack ?? codexPack, process.env);
   if (bound) {
     requireState(pointer?.mode === 'work', 'не подтверждена рабочая установка');
     const selectedProduct = selectProduct(pointer, cwd);
