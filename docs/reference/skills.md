@@ -13,7 +13,7 @@ sources:
 | --- | --- | --- |
 | [`initiative`](../../skills/initiative/SKILL.md) | Делит замысел на проекты | Нужно несколько проектов |
 | [`idea`](../../skills/idea/SKILL.md) | Согласует цель проекта | Есть замысел |
-| [`research`](../../skills/research/SKILL.md) | Собирает факты и даёт совет | Идея утверждена и старт разрешён |
+| [`research`](../../skills/research/SKILL.md) | Собирает факты и даёт совет | Идея утверждена |
 | [`discovery`](../../skills/discovery/SKILL.md) | Сравнивает решения и пишет PRD | Исследование готово |
 | [`design`](../../skills/design/SKILL.md) | Готовит макеты и снимки | В требованиях указан дизайн |
 | [`tech-evaluation`](../../skills/tech-evaluation/SKILL.md) | Проверяет техническое решение | Есть открытый технический выбор или необратимое изменение |
