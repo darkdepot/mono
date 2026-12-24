@@ -3,7 +3,6 @@
 // journal replay, no mandatory readback ordering, and optional journal reading.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';

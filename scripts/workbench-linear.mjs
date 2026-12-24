@@ -15,7 +15,6 @@ import {
   normalizeTeamEntity,
   readToolsForInitial,
   selectionTruncatesComments,
-  selectionTruncatesField,
   unwrapSingleEntity,
 } from './linear-tools.mjs';
 

@@ -373,7 +373,6 @@ export async function runScout(options) {
   const args = ['--model', route.model, ...(options['mcp-config'] ? ['--mcp-config', options['mcp-config']] : [])];
   return runClaudePrint(route, options, args, prefix);
 }
-export const runClaudeScout = runScout;
 
 async function runStageProbe(options) {
   const route = await prepareAgentLaunch(options);
@@ -635,10 +634,6 @@ export function runCodexQa(route, { env, output, log, prompt, timeout }) {
   fs.writeFileSync(log, redactJournal(result.stdout ?? '', runEnv, route), { flag: 'wx', mode: 0o600 });
   const { events, ...proof } = verifyCodexExecution(result, route, log, runEnv);
   return proof;
-}
-
-export function requireQaCodexLinear() {
-  return { kind: 'mcp' };
 }
 
 export async function runCodexQaPublication(turn, temp, lockFd) {
