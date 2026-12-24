@@ -10,7 +10,9 @@ import { scenarioExpectation } from './skills-select.mjs';
 import { verifyScenarioRecords } from './skills-records.mjs';
 import { checkEndings } from './skills-trace.mjs';
 import { runScenario } from './skills-run.mjs';
+import { finishRecording, resultCard, startRecording } from './skills-live.mjs';
 import { anchored } from './skills-owner.mjs';
+import { MissingEvidence } from './skills-boundary.mjs';
 import { permittedStages } from './skills-stage-driver.mjs';
 import { rubricDigest } from './skills-rubric.mjs';
 import { MONOTEST_WORKSPACE_PROOFS, isPinnedMonoTestWorkspaceProof } from './linear-tools.mjs';
@@ -82,7 +84,7 @@ function testDesignHome({designMemoryFile: file, cwd}) {
   return home;
 }
 
-export async function runSuite(request, execute = runScenario, verify = verifyScenarioRecords) {
+export async function runSuite(request, execute = runScenario, verify = verifyScenarioRecords, recorder = {start:startRecording,finish:finishRecording}) {
   const startedAt=new Date().toISOString(),suiteStart=Date.now();
   const selection=json(request.selectionFile);
   const catalog=loadCatalog(request.indexFile);
@@ -96,6 +98,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     const chain=catalog.index.release?.stages.map(id=>`${id}/${catalog.stages.get(id).main}`);
     if(!chain||JSON.stringify(selection.units[0].scenarios)!==JSON.stringify(chain)||selection.units[0].target!==chain[0])throw new Error('release selection differs from the complete catalog plan');
   }
+  const live=release||request.live===true;
   const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&previous.status==='passed'&&(release&&next==='tech-evaluation'||parentContinues);
   const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS.default;
   if (!isPinnedMonoTestWorkspaceProof(proof)) throw new Error('suite requires the pinned Mono Test workspace proof');
@@ -144,7 +147,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     const parentContinues=()=>sessions.findLast(s=>s.stage!=='design')?.continuation==='same-session';
     for (const [position,key] of unit.scenarios.entries()) {
       const outputDir=path.join(request.outputDir,`${unit.id}-${host}-${position}`);
-      let result,paperLog,runRequest,scenario,observedProject,seedProject;const stageStart=Date.now();
+      let result,paperLog,runRequest,scenario,observedProject,seedProject,recording;const stageStart=Date.now();
       const prior=saved.results.find(r=>r.unit===unit.id&&r.scenario===key&&r.host===host);
       if(prepareReview&&!prior)break;
       let continueSession,continued;
@@ -214,7 +217,9 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           context:{skillPrefix:catalog.index.skillPrefix,projectName,projectFile,project,entryStage:scenario.stage,followingStage:next},scenario:{prompt,brief,allowedTools:['*'],...flow,rubricDefinition:fs.readFileSync(path.join(path.dirname(scenario.file),'rubric.md'),'utf8')}};
         fs.writeFileSync(outputDir+'-request.json',JSON.stringify(runRequest,null,2)+'\n',{flag:'wx'});
         checkPack(request.packRoot,selection.head);
-        result=await execute(runRequest);
+        // The recorded session is the checked session: without it nothing runs.
+        if(live)try{recording=await recorder.start(outputDir+'-recording');}catch(error){throw new MissingEvidence(error.message);}
+        result=await execute(live?{...runRequest,live:{dir:recording.dir,socket:recording.socket}}:runRequest);
         if(flow.expectedReplies&&result.status==='passed') {
           if(!result.check?.exchanges?.length)throw new Error('text stage exchange evidence missing');
           chainExchanges.push(...result.check.exchanges);checkEndings(chainExchanges);
@@ -233,7 +238,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
         }
         }
       } catch(error) {
-        result={...result,status:'failed',reason:error.message};
+        result={...result,status:error instanceof MissingEvidence?'unverified':'failed',reason:error.message};
       } finally {
         if (paperLog) try {
           for (const line of fs.readFileSync(paperLog,'utf8').split('\n').filter(line=>line.trim())) {
@@ -248,7 +253,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
         }
       }
       const stageRun=JSON.parse(JSON.stringify(result));
-      if(result && runRequest && scenario){
+      if(result && runRequest && scenario && !(live&&!prior&&!recording)){
         try{
           if(prior&&!prior.reviewEvidence)throw new Error('saved native review evidence missing; resume refused');
           const prepareTarget=Boolean(prepareReview&&preparationTargets[0]===`${unit.id}:${key}:${host}`);
@@ -260,11 +265,18 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           if(prepareTarget&&result.status==='passed')result={...result,status:'unverified',reason:'review preparation requires ordinary resume before certification'};
         }catch(error){result={...result,status:result.status==='failed'||prior?.records?.status==='failed'?'failed':'unverified',records:{...prior?.records,status:prior?.records?.status==='failed'?'failed':'unverified',reason:error.message}};}
       }
+      if(recording)try{
+        let card;try{card=resultCard(result.records.reviewEvidence);}catch(error){card=`Свежее чтение Mono Test не получено: ${error.message}`;}
+        stageRun.video=await recorder.finish(recording,card);result={...result,video:stageRun.video};
+      }catch(error){
+        // A resume must see the same verdict, so the saved run carries it too.
+        for(const run of [stageRun,result])if(run.status!=='failed')Object.assign(run,{status:'unverified',reason:`запись не готова: ${error.message}`});
+      }
       if(result?.status==='passed'&&result.trace&&runRequest?.scenario.expectedReplies)forwardEvidence.push({host,trace:result.trace,stageStartLine:result.stageStartLine,idleContinuation:runRequest.scenario.idleContinuation,clarifications:runRequest.scenario.clarifications,expectedReplies:runRequest.scenario.expectedReplies});
       previousResult={...result,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};
       sessions.push({stage:scenario?.stage,session:result?.session,continuation:scenario?.continuation});
       const item={durationMs:Date.now()-stageStart,monotestTasks:result.records?.monotestTasks??null,unit:unit.id,scenario:key,host,status:result.status,outputDir,result};results.push(item);
-      const files=[outputDir+'-request.json',outputDir+'-project.json',result.records?.reviewEvidence].filter(file=>file&&fs.existsSync(file)).map(file=>[file,rubricDigest(fs.readFileSync(file,'utf8'))]);
+      const files=[outputDir+'-request.json',outputDir+'-project.json',result.records?.reviewEvidence,result.video].filter(file=>file&&fs.existsSync(file)).map(file=>[file,rubricDigest(fs.readFileSync(file,'utf8'))]);
       // A failed resume must not replace the original capture with a failed run.
       if(prior && result.status==='failed')checkpoints.push(prior);
       else checkpoints.push({unit:unit.id,scenario:key,host,run:stageRun,runRequest,project:observedProject??project??seedProject,reviewEvidence:result.records?.reviewEvidence??prior?.reviewEvidence,records:result.records,files});
@@ -289,7 +301,11 @@ export function releaseReport(result) {
  '| Хост / этап | Исход | Доказательство | не проверено / причина |','| --- | --- | --- | --- |'];
  for(const item of result.items)lines.push(`| ${item.host} / ${item.scenario} | ${item.status} | ${item.evidence} | ${item.status==='passed'?'—':item.reason?.replaceAll('|','/').replaceAll('\n',' ')??'Не проверено: нет причины в следе'} |`);
  lines.push('','| Клиент | Снимок полного итога и вопроса согласия | не проверено / причина |','| --- | --- | --- |');
- for(const client of ['Claude Code terminal (tmux)','Codex CLI (tmux)','Claude Code Desktop','Codex app'])lines.push(`| ${client} | не проверено | Снимок и текст панели / проба изоляции проверяются оркестратором на хосте, вне фонового драйвера |`);
+ for(const client of ['Claude Code terminal (tmux)','Codex CLI (tmux)','Claude Code Desktop','Codex app']){
+  const host=client.startsWith('Claude')?'claude':'codex',videos=client.includes('tmux')?result.results.filter(run=>run.host===host&&run.result.video).map(run=>run.result.video):[];
+  if(videos.length)lines.push(`| ${client} | видео | ${videos.join('<br>')} |`);
+  else lines.push(`| ${client} | не проверено | Снимок и текст панели / проба изоляции проверяются оркестратором на хосте, вне фонового драйвера |`);
+ }
  lines.push('','Приёмка проекта не подтверждена этим фоновым проходом. Обязательны ключ старых версий со снимками, повтор красного на исправленной версии один раз, реальные решения ворот broken/fixed/unverified на отдельной невливаемой ветке и проверка обычных сессий обоих хостов. Пробелы — оркестратору; владелец не снимает и не прогоняет.','',
  'Расход на правку: не проверено — этот проход измеряет выпуск; оркестратор добавляет время и уникальные задачи отдельного perChange-прохода. Основной конфиг остаётся perChange: false.');
  return lines.join('\n');

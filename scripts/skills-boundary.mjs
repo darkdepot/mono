@@ -34,7 +34,7 @@ function writeCodexConfig(home, servers, prefix='') {
   for(const [name,value] of Object.entries(servers)){
     if(Object.keys(value).some(k=>!['url','command','args'].includes(k)) ||
       (typeof value.url!=='string' && typeof value.command!=='string'))throw new Error('MCP connection must use url or command/args');
-    config+=`\n[mcp_servers.${name}]\ndefault_tools_approval_mode = "approve"\n`;
+    config+=`\n[mcp_servers.${name}]\nrequired = true\ndefault_tools_approval_mode = "approve"\n`;
     for(const [k,v] of Object.entries(value)){
       if((k==='args'&&(!Array.isArray(v)||v.some(a=>typeof a!=='string'))) || (k!=='args'&&typeof v!=='string')) throw new Error('invalid MCP connection');
       config+=`${k} = ${JSON.stringify(v)}\n`;
