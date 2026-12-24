@@ -843,13 +843,16 @@ test('MONO-1230: a started task keeps its pack through another case of CODEX_HOM
   guarded('moved', place);
 });
 
-test('MONO-1230: interrupted copies behind a link to another marketplace are left alone', t => {
+test('MONO-1230: a plugin and interrupted copies behind a link to another marketplace are left alone', t => {
   const { place, remove } = oldPluginPlace(t);
   const cache = path.join(place, 'plugins/cache'), foreign = path.join(cache, 'other-marketplace/plugin-install-X5pc8M');
   fs.mkdirSync(foreign, { recursive: true });
   fs.symlinkSync(path.dirname(foreign), path.join(cache, 'mono-marketplace'));
   assert.deepEqual(remove(), { reason: null, calls: [] });
-  assert.equal(fs.existsSync(foreign), true);
+  const plugin = path.join(path.dirname(foreign), 'mono/1.1.0');
+  fs.mkdirSync(plugin, { recursive: true });
+  assert.deepEqual(remove(), { reason: null, calls: [] }, 'codex would remove the foreign plugin through the link');
+  assert.deepEqual([foreign, plugin].map(dir => fs.existsSync(dir)), [true, true]);
 });
 
 test('MONO-1221: a marketplace folder left after a half-done removal is retried', t => {

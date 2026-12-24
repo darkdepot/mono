@@ -787,11 +787,12 @@ export function removeOldCodexPlugin(place, options) {
   try {
     const cache = path.join(place, 'plugins/cache', marketplace), config = path.join(place, 'config.toml');
     const toml = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
+    // Behind a link the section may belong to another marketplace, and Codex would remove its plugin.
+    const ownSection = !fs.existsSync(cache) || resolvedLocation(cache) === path.join(resolvedLocation(place), 'plugins/cache', marketplace);
+    if (!ownSection) return null;
     const registered = [path.join(cache, 'mono'), path.join(place, '.tmp/marketplaces', marketplace)].some(dir => fs.existsSync(dir)) || oldPluginInToml.test(toml);
     // Codex leaves its interrupted `plugin-install-*` copies of Mono here and never removes them.
-    // Behind a link the section may belong to another marketplace, so nothing is cleaned there.
-    const ownSection = fs.existsSync(cache) && resolvedLocation(cache) === path.join(resolvedLocation(place), 'plugins/cache', marketplace);
-    const leftovers = ownSection ? fs.readdirSync(cache).filter(name => name.startsWith('plugin-install-')) : [];
+    const leftovers = fs.existsSync(cache) ? fs.readdirSync(cache).filter(name => name.startsWith('plugin-install-')) : [];
     if (!registered && !leftovers.length) return null;
     // `codex plugin remove` (0.179.0) turns an inline table into a header that Codex itself cannot read.
     if (registered && /^\s*(["']?)plugins\1\s*=\s*\{/m.test(toml))
