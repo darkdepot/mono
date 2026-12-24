@@ -315,7 +315,7 @@ const LEADS = { owner: 'Ведёт владелец.', orchestrator: 'Ведёт
 
 // MONO-1220: whether a stage stays in the open Workbench session or needs its own, with the ready spawn_agent
 // parameters. The orchestrator opens the session; this only answers. Another effort alone never splits a chat.
-// A new idea has no project or lead yet: `task` is a file with the owner's own words instead.
+// `task` is a file with the owner's own words; a new idea has no project or lead yet and cannot go without it.
 export function stageSession({ role, file, project, title, lead, task, openTarget, openModel }) {
   if (!Object.hasOwn(STAGE_LABELS, role)) throw new Error('укажите роль этапа: ' + Object.keys(STAGE_LABELS).join(', '));
   const newIdea = role === 'stage-idea' && !project;
@@ -349,8 +349,9 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     : `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`;
   return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...session, ...(sameProgram ? { target: openTarget } : {}),
     task: [`Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`,
-      newIdea ? `Ты ведёшь этап «${label}» новой идеи: проекта в Linear ещё нет, его создаёт этот этап.${lead ? ' ' + LEADS[lead] : ''}\n\nСлова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`
+      newIdea ? `Ты ведёшь этап «${label}» новой идеи: проекта в Linear ещё нет, его создаёт этот этап.${lead ? ' ' + LEADS[lead] : ''}`
         : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
+      ...(task ? [`Слова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`] : []),
       `Прочитай целиком и выполни скилл этапа: ${path.join(packRoot, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${packRoot}, файлы Mono бери только оттуда.`,
       `Настройки продукта: ${path.resolve(file)}`,
       (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап: следующий откроет оркестратор.',
@@ -390,23 +391,27 @@ export function checkOwnerQaSession({ file, family, model, effort, launch, profi
 
 const sessionId = event => event?.session_id ?? event?.sessionId;
 
+// Every effort the journal records for one response.
+function recordedClaudeEfforts(events, response, transcript = []) {
+  const sameAgent = row => sessionId(row) === sessionId(response) && row.agentId === response.agentId;
+  // stream-json can omit effort. Only the transcript's copy of this response
+  // and its linked API request can attest what Claude recorded for it.
+  const copies = response.uuid ? transcript.filter(row =>
+    row.type === 'assistant' && row.uuid === response.uuid && sameAgent(row) &&
+    row.message?.model === response.message?.model) : [];
+  const rows = [response, ...copies];
+  const effort = rows.map(row => row.effort);
+  const refs = new Set(rows.map(row => row.requestRef).filter(Boolean));
+  for (const row of [...events, ...transcript]) {
+    if (row.type === 'api-request' && refs.has(row.id) && sameAgent(row)) effort.push(row.params?.output_config?.effort);
+  }
+  return effort.filter(value => value != null);
+}
+
 function observedClaudeEffort(events, responses, transcript, route) {
-  const checks = [...events, ...transcript];
   let observed = route.effort;
   for (const response of responses) {
-    const sameAgent = row => sessionId(row) === sessionId(response) && row.agentId === response.agentId;
-    // stream-json can omit effort. Only the transcript's copy of this response
-    // and its linked API request can attest what Claude recorded for it.
-    const copies = response.uuid ? transcript.filter(row =>
-      row.type === 'assistant' && row.uuid === response.uuid && sameAgent(row) &&
-      row.message?.model === response.message?.model) : [];
-    const rows = [response, ...copies];
-    const effort = rows.map(row => row.effort);
-    const refs = new Set(rows.map(row => row.requestRef).filter(Boolean));
-    for (const row of checks) {
-      if (row.type === 'api-request' && refs.has(row.id) && sameAgent(row)) effort.push(row.params?.output_config?.effort);
-    }
-    const recorded = effort.filter(value => value != null);
+    const recorded = recordedClaudeEfforts(events, response, transcript);
     if (!recorded.length) observed = null;
     const mismatch = recorded.find(value => value !== route.effort);
     if (mismatch !== undefined) reject(route.role, route, `усилие не совпадает (записано ${mismatch}, ожидалось ${route.effort})`);
@@ -421,6 +426,17 @@ function parseJson(text) {
   catch { return undefined; }
 }
 
+// A running session may still be writing its last line. That line is skipped, but one that opens a new turn still ends
+// the reply before it.
+function liveLog(text) {
+  const end = text.lastIndexOf('\n') + 1, last = text.slice(end);
+  if (!last.trim() || parseJson(last)) return parseLog(text);
+  const events = parseLog(text.slice(0, end));
+  if (/"type":\s*"task_started"/u.test(last)) events.push({ type: 'event_msg', payload: { type: 'task_started' } });
+  else if (/"type":\s*"user"/u.test(last) && !/"tool_use_id"|"role":\s*"assistant"|"isSidechain":\s*true/u.test(last)) events.push({ type: 'user' });
+  return events;
+}
+
 // What a session's journal records for its current reply, for the «работало» line; null is unknown. Compares nothing.
 export function recordedModel(events) {
   const codex = events.findLastIndex(codexTaskStart);
@@ -432,7 +448,7 @@ export function recordedModel(events) {
   const asked = own.findLastIndex(event => event.type === 'user' && !event.isMeta &&
     !(Array.isArray(event.message?.content) && event.message.content.some(part => part.type === 'tool_result')));
   const reply = own.slice(asked + 1).findLast(event => event.type === 'assistant' && event.message?.model !== '<synthetic>');
-  return { model: reply?.message?.model ?? null, effort: reply?.effort ?? null };
+  return { model: reply?.message?.model ?? null, effort: (reply && recordedClaudeEfforts(events, reply)[0]) ?? null };
 }
 
 export function verifyAgentModel(events, route, { turn, native = false, transcript = [], agentId } = {}) {
@@ -834,7 +850,7 @@ async function main(argv) {
       console.log(JSON.stringify(stageSession({ ...options, openTarget: options['open-target'], openModel: options['open-model'] })));
       break;
     case 'recorded':
-      console.log(JSON.stringify(recordedModel(parseLog(fs.readFileSync(options.log, 'utf8')))));
+      console.log(JSON.stringify(recordedModel(liveLog(fs.readFileSync(options.log, 'utf8')))));
       break;
     case 'scout':
       console.log(JSON.stringify(await runScout(options)));

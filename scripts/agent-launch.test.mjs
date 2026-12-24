@@ -498,6 +498,8 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.equal(opened.name, 'Идея: Счета');
   assert.match(opened.task, /Слова владельца:\nХочу напоминания о счетах/);
   assert.doesNotMatch(opened.task, /undefined|по ссылке проекта/);
+  const existing = stageSession({ role: 'stage-idea', ...open, task: words, file: f.write(CONFIG_FILE, config({ 'stage-idea': { engine: 'codex' } })) }).spawnAgent.task;
+  assert.ok(existing.includes(open.project) && existing.includes('Хочу напоминания о счетах'), 'an existing project keeps the new words');
   assert.equal(idea(null, words), null);
   assert.throws(() => idea({ engine: 'codex' }), /--task/);
 
@@ -546,6 +548,21 @@ test('MONO-1220: the CLI answers for a stage and reads the model of the current 
   assert.deepEqual(recordedModel([asked, reply('claude-old', 'max'), asked, reply('claude-new', 'low'), result]), { model: 'claude-new', effort: 'low' });
   assert.deepEqual(recordedModel([asked, reply('claude-old', 'max'), asked, reply('claude-new')]), { model: 'claude-new', effort: null });
   assert.deepEqual(recordedModel([asked, reply('claude-old', 'max'), asked]), { model: null, effort: null });
+  const request = { type: 'api-request', id: 'r', params: { output_config: { effort: 'low' } } };
+  assert.deepEqual(recordedModel([asked, request, { ...reply('claude-new'), requestRef: 'r' }]), { model: 'claude-new', effort: 'low' });
+
+  // The running session may be writing its last line; an unfinished new question still ends the reply before it.
+  const live = (rows, tail) => {
+    const answer = cli('recorded', '--log', f.write('live.jsonl', rows.map(row => JSON.stringify(row) + '\n').join('') + tail));
+    assert.equal(answer.status, 0, answer.stderr);
+    return JSON.parse(answer.stdout).model;
+  };
+  const claudeRows = [asked, reply('claude-new', 'low')];
+  assert.equal(live(claudeRows, '{"type":"assis'), 'claude-new');
+  assert.equal(live(claudeRows, '{"type":"user","message":{"content":[{"tool_use_id":"x"'), 'claude-new');
+  assert.equal(live(claudeRows, '{"type":"user","message":{"role":"user","content":"Даль'), null);
+  assert.equal(live([], '{"type":"assis'), null);
+  assert.equal(live(turn('b', model), '{"type":"event_msg","payload":{"type":"task_started","turn'), null);
 });
 
 const codexToolError = error => error.message.startsWith(`scout (${codexScoutRoute.model}): инструмент Codex вернул ошибку`);
