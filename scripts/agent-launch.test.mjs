@@ -1354,11 +1354,11 @@ const after = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
 const input = engine === 'agy' ? after('--print') : fs.readFileSync(0, 'utf8');
 const mode = fs.existsSync(dir + '/mode') ? fs.readFileSync(dir + '/mode', 'utf8') : '';
 const resumed = engine === 'codex' ? after('resume') : after(engine === 'claude' ? '--resume' : '--conversation');
-const session = (mode === 'moved' ? null : resumed ?? after('--session-id')) ?? require('node:crypto').randomUUID();
+const session = (mode.startsWith('moved') ? null : resumed ?? after('--session-id')) ?? require('node:crypto').randomUUID();
 fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ engine, args, input, resumed, session, pid: process.pid, cwd: process.cwd(), pack: process.env.MONO_BOUND_PACK_ROOT }) + '\\n');
 if (mode === 'broken') { console.error('not signed in ' + process.env.GH_TOKEN); process.exit(3); }
 if (mode === 'nameless-hang') { fs.writeFileSync(dir + '/ready', ''); setInterval(() => {}, 1000); return; }
-const model = after('--model'), answer = mode === 'secret' ? 'Ключ "lin_api_fixtureStageKey12345", GH ' + process.env.GH_TOKEN : resumed ? 'Записал: ' + input : 'Какой срок?';
+const model = after('--model'), answer = mode === 'secret' ? 'Design tokens: оставить прежние? Basic Settings. Session: https://linear.app/one. Ключ "lin_api_fixtureStageKey12345", GH ' + process.env.GH_TOKEN : resumed ? 'Записал: ' + input : 'Какой срок?';
 const effort = engine === 'codex' ? args.find(arg => arg.startsWith('model_reasoning_effort=')).split('"')[1] : after('--effort');
 const emit = row => console.log(JSON.stringify(row));
 const journal = (file, rows) => { if (mode === 'silent') return; fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1378,7 +1378,7 @@ else if (engine === 'codex') {
   emit({ type: 'item.completed', item: { type: 'agent_message', text: answer } });
   if (mode === 'second-turn') emit({ type: 'turn.started' });
   emit({ type: 'turn.completed' });
-  if (mode === 'late-exit') process.exitCode = 4;
+  if (mode.endsWith('late-exit')) process.exitCode = 4;
 } else if (engine === 'claude') {
   journal(path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), session + '.jsonl'),
     [{ type: 'user', message: { content: input } }, { type: 'assistant', session_id: session, effort, message: { model } }]);
@@ -1497,7 +1497,9 @@ test('MONO-1223: a killed command leaves no second process on the session, and a
   assert.equal(nameless.alive(), false);
   const { session } = f.saved();
   const left = await f.interrupt('hang', 'SIGKILL', ['--resume', session, '--prompt', f.write('reply.md', 'да')]);
-  assert.equal(left.alive(), true);
+  assert.match(f.run(choice).stderr, /уже начат, продолжение: --resume/);
+  assert.match(f.reply(session, ' \n').stderr, /передайте ответ владельца/);
+  assert.equal(left.alive(), true, 'a refused command stops nothing');
   assert.equal(ok(f.reply(session, 'Продолжай')).session, session);
   assert.equal(left.alive(), false);
 });
@@ -1517,7 +1519,7 @@ test('MONO-1223: secrets stay out of the answer and the journal, which is still 
   const f = stageFixture(t);
   f.write('mode', 'secret');
   const done = ok(f.run(f.first({ engine: 'codex' })));
-  assert.equal(done.result, 'Ключ "[REDACTED]", GH [REDACTED]');
+  assert.equal(done.result, 'Design tokens: оставить прежние? Basic Settings. Session: https://linear.app/one. Ключ "[REDACTED]", GH [REDACTED]');
   const rows = fs.readFileSync(f.log, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(rows.find(row => row.item?.type === 'agent_message').item.text, done.result);
   assert.equal(rows[0].thread_id, done.session);
@@ -1529,6 +1531,9 @@ test('MONO-1223: the session returned is the one the program named', t => {
   assert.match(f.run(choice).stderr, /Codex не назвал сессию/);
   f.write('mode', '');
   const { session } = ok(f.run(choice));
+  f.write('mode', 'moved late-exit');
+  assert.match(f.reply(session, 'да').stderr, new RegExp(`Продолжить: --resume ${session}`));
+  assert.equal(f.saved().session, session, 'a failed turn does not move the stage');
   f.write('mode', 'moved');
   const moved = ok(f.reply(session, 'да'));
   assert.notEqual(moved.session, session);
@@ -1540,6 +1545,11 @@ test('MONO-1223: an earlier turn gives neither the model nor the answer of this 
   f.write('mode', 'silent');
   const quiet = ok(f.reply(session, 'да'));
   assert.deepEqual([quiet.model, quiet.effort], ['не подтверждено', 'не подтверждено']);
+  const claude = stageFixture(t);
+  claude.write('mode', 'silent');
+  const { session: id } = ok(claude.run(claude.first({ engine: 'claude', model: other })));
+  fs.mkdirSync(path.join(claude.env.CLAUDE_CONFIG_DIR, 'projects', claude.cwd.replace(/[^a-zA-Z0-9]/g, '-'), id + '.jsonl'), { recursive: true });
+  assert.equal(ok(claude.reply(id, 'да')).model, 'не подтверждено', 'an unreadable journal does not stop the stage');
   f.write('mode', 'second-turn');
   assert.match(f.reply(session, 'да').stderr, /Codex не вернул ответ/);
 });

@@ -15,7 +15,7 @@ import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
@@ -821,12 +821,6 @@ async function runStage(options) {
   const { resume } = options, log = path.resolve(options.log), file = log + '.session.json';
   const old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
   if (resume && old?.session !== resume) throw new Error(`stage: в ${file} другая сессия: ${old?.session ?? 'нет'}`);
-  if (old?.process) {
-    // A killed command leaves its program running; two of them must not share a session.
-    const { pid, procStart, procStartEpoch } = old.process;
-    const failure = await stopHostGroup(pid, procStart, { procStartEpoch });
-    if (failure && processStart(pid)) throw new Error(`stage: не удалось остановить прошлый процесс этапа (pid ${pid}): ${failure}`);
-  }
   if (!resume && old?.session) throw new Error(`stage: этап в этом журнале уже начат, продолжение: --resume ${old.session}`);
   const saved = resume ? old : { packRoot, cwd: process.cwd() }, text = [];
   if (options.role || !resume) {
@@ -842,12 +836,12 @@ async function runStage(options) {
   const { command, args, stdin } = route.engine === 'codex' ? { command: 'codex', args: [...codexArguments(route, resume), '-'], stdin: prompt }
     : program.invocation({ thread_id: resume ?? (route.engine === 'claude' ? randomUUID() : null), packRoot: saved.packRoot,
       model_launch: { model_parameter: route.model, effort_parameter: route.effort } }, { prompt, resume });
-  const earlier = resume ? stageJournal(saved).length : 0;
   fs.mkdirSync(path.dirname(log), { recursive: true });
   const fd = fs.openSync(log, 'a', 0o600);
-  const redact = value => typeof value === 'string' ? redactSecrets(value, env, route) : value;
+  const redact = value => typeof value === 'string' ? redactSecrets(value, env, route, SECRET_FORMATS) : value;
   const decoder = new StringDecoder('utf8'), events = [];
-  let rest = '', start = {};
+  let rest = '', start = {}, session = saved.session, earlier = 0;
+  const save = change => atomicJson(file, Object.assign(saved, change));
   const take = line => {
     if (!line.trim()) return;
     const event = parseJson(line);
@@ -858,12 +852,21 @@ async function runStage(options) {
     const id = program.startIdentity(event)?.thread_id;
     if (!id) return;
     start = event;
-    if (id !== saved.session) atomicJson(file, Object.assign(saved, { session: id }));
+    session = id;
+    if (!saved.session) save({ session });
   };
   let result;
   try {
+    if (old?.process) {
+      // Every refusal is behind. A killed command leaves its program running; two of them must not share a session.
+      const { pid, procStart, procStartEpoch } = old.process;
+      const failure = await stopHostGroup(pid, procStart, { procStartEpoch });
+      if (failure && processStart(pid)) throw new Error(`stage: не удалось остановить прошлый процесс этапа (pid ${pid}): ${failure}`);
+    }
+    // An unreadable journal leaves the model unconfirmed, it does not stop the stage.
+    if (resume) try { earlier = stageJournal(saved).length; } catch { earlier = Infinity; }
     result = await runSecondVoiceProcess(command, args, { cwd, env, input: stdin, stallNotifyMs: 0, maxBuffer: Infinity,
-      onSpawn: started => atomicJson(file, Object.assign(saved, { process: started })),
+      onSpawn: started => save({ process: started }),
       onStdout: data => {
         const lines = (rest + decoder.write(data)).split('\n');
         rest = lines.pop();
@@ -883,8 +886,10 @@ async function runStage(options) {
             : !saved.session ? `${program.name} не назвал сессию` : `${program.name} завершил ход с ошибкой`;
     reject(route.role, route, `${reason}. ${answered ? 'Ответ этапа сохранён в журнале' : 'Журнал'}: ${log}` + (saved.session ? `. Продолжить: --resume ${saved.session}` : ''));
   }
+  // A failed turn leaves the session it was resumed from.
+  if (session !== saved.session) save({ session });
   return { role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort,
-    session: saved.session, ...stageModel(saved, start, saved.session === resume ? earlier : 0), log, result: redact(answer) };
+    session, ...stageModel(saved, start, session === resume ? earlier : 0), log, result: redact(answer) };
 }
 
 async function runSecondVoice(options) {
