@@ -1054,7 +1054,9 @@ unavailable rather than silently passing.
 
 Draft exit (`ship-pr.mjs ready`) also makes `--preflight` optional, evaluates
 the latest `HEAD` checks once (`checkReadyChecks`) without polling loops, and
-never waits for Greptile or holds a per-PR lock across network calls. Optional
+never waits for Greptile or holds a per-PR lock across network calls. When GitHub
+refuses a Greptile comment with 403 or 422 (rate limits aside), the collector stops
+retrying on that head and `ready` returns the reason in `greptileRefused`. Optional
 bot checks (including `Greptile Review` and Greptile app security checks) never
 block Ready or Ship unless GitHub branch protection requires them; any bot
 remarks already on the PR remain visible in `ship-pr.mjs remarks`. `ship-pr.mjs ready`
