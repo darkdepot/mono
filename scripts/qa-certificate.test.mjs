@@ -390,7 +390,7 @@ function secondBuildFixture(t) {
     certA, expectedA, certB, expectedB, check };
 }
 
-test('MONO-1135: a new build is checked in full; a result of another build is refused', t => {
+test('MONO-1135: a new build is checked live; a result of another build is refused', t => {
   const f = secondBuildFixture(t);
   f.save(f.heads.A, f.certA, f.expectedA);
   assert.equal(f.check().verdict, 'passed');
@@ -399,6 +399,35 @@ test('MONO-1135: a new build is checked in full; a result of another build is re
     assert.throws(() => f.check(taken, expected), /C1 comes from another build: check it live/);
   delete taken.items[0].carriedFrom;
   assert.throws(() => f.check(taken), /escapes/);
+});
+
+// MONO-1203: a check after a fix has its own shorter list. The rule picks the baseline and the list; the code keeps
+// every result on the build under test. Withdrawn and closed passes: qa-gate.test.mjs (MONO-1135).
+test('MONO-1203: a narrow check states only what it checked live, along a chain of builds too', t => {
+  const f = secondBuildFixture(t);
+  const scenario = { id: 'S1', source: 'scenario', expectation: 'A draft goes from input to a saved note' };
+  const list = [f.items[2], scenario];
+  const narrow = head => ({
+    expected: f.expectedFor(head, { purpose: 'change', expectedItems: list, taskCriteria: ['C3', 'S1'] }),
+    cert: { ...f.certB, head, items: list.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(head, `${item.id}.cast`)] })) } });
+  const B = narrow(f.heads.B), C = narrow(f.heads.C);
+  f.save(f.heads.B, B.cert, B.expected);
+  const result = f.check(C.cert, C.expected);
+  assert.equal(result.verdict, 'passed');
+  assert.deepEqual(qaLists(result).passed.map(row => [row.item, row.head]), [['C3', f.heads.C], ['S1', f.heads.C]]);
+  // Neither the full pass A nor the narrow pass B lends a result to C, marked or not.
+  for (const [head, source] of [[f.heads.A, f.certA.items[0]], [f.heads.B, B.cert.items[0]]]) {
+    const expected = { ...C.expected, expectedItems: [f.items.find(item => item.id === source.id), scenario], taskCriteria: [source.id, 'S1'] };
+    const cert = { ...C.cert, items: [{ ...source, carriedFrom: head }, C.cert.items[1]] };
+    assert.throws(() => f.check(cert, expected), /comes from another build: check it live/);
+    delete cert.items[0].carriedFrom;
+    assert.throws(() => f.check(cert, expected), /escapes/);
+  }
+  // C3 passed on B: its own failure on C holds, and it cannot be left out of the report.
+  const failed = structuredClone(C.cert);
+  Object.assign(failed.items[0], { outcome: 'failed', reason: 'Draft is lost again' });
+  assert.throws(() => f.check(failed, C.expected), /green verdict/);
+  assert.throws(() => f.check({ ...C.cert, items: [C.cert.items[1]] }, C.expected), /expectation list missing or incomplete/);
 });
 
 // MONO-503: only blocking bugs hold merge; successor bugs are listed for new issues.

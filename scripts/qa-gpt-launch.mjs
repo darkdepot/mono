@@ -220,7 +220,7 @@ function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFil
     ...(progress?.proved ? [`Уже проверены, не повторяй: ${progress.proved.join(', ')}. Их исход и доказательства перенеси в сертификат из ${progress.file}`] : []),
     'Сценарии qa.skills вживую ведёт оркестратор. Покрытие подтверждается только предоставленными результатами.',
     `Запиши в ${path.join(output, 'report.json')} отчёт с текстом в поле report, launchId, family: "gpt", mainVideo и certificate по шаблону mono:qa.`,
-    'Для полного прохода укажи выданный pass в сертификате. Для no-behavior укажи согласованную причину пропуска видео. Верни файлы хосту.',
+    'Для прохода с поведением укажи выданный pass в сертификате. Для no-behavior укажи согласованную причину пропуска видео. Верни файлы хосту.',
     'Полный текст задачи из Linear следует ниже.',
     issueBody,
   ].join('\n\n');
