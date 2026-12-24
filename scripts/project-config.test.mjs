@@ -357,20 +357,21 @@ test('MONO-1207: a review model without an engine runs on its own family; an exp
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...base, models: { roles } }));
     return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
   };
-  const pinned = { 'code-review-checker': { model: 'claude-opus-5-5', effort: 'high' } };
+  const claude = runtime.roleDefaults()['code-review'].model;
+  const pinned = { 'code-review-checker': { model: claude, effort: 'high' } };
   const accepted = check(pinned); assert.equal(accepted.status, 0, accepted.stderr);
   for (const host of ['codex', 'claude-code']) for (const role of ['code-review', 'code-review-checker'])
-    for (const [model, engine] of [['claude-opus-5-5', 'claude'], ['sonnet', 'claude'], ['claude-latest', 'claude'], ['gpt-fixture', 'codex'], ['gpt-latest', 'codex']])
+    for (const [model, engine] of [[claude, 'claude'], ['sonnet', 'claude'], ['claude-latest', 'claude'], ['gpt-fixture', 'codex'], ['gpt-latest', 'codex']])
       assert.equal(runtime.resolveRole(role, { models: { roles: { [role]: { model, effort: 'high' } } } }, { host }).engine, engine, `${host} ${role} ${model}`);
   // Workers keep the role's default engine: their launch pins and transport depend on it.
-  assert.equal(runtime.resolveRole('worker-default', { models: { roles: { 'worker-default': { model: 'claude-opus-5-5' } } } }).engine, 'codex');
+  assert.equal(runtime.resolveRole('worker-default', { models: { roles: { 'worker-default': { model: claude } } } }).engine, 'codex');
   const refused = check({ 'code-review-checker': { ...pinned['code-review-checker'], engine: 'codex' } });
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /code-review-checker: model claude-opus-5-5 does not run on engine codex; set engine to claude/);
+  assert.match(refused.stderr, new RegExp(`code-review-checker: model ${claude} does not run on engine codex; set engine to claude`));
   const refuses = (route, message) => assert.throws(() => runtime.resolveRole('code-review', { models: { roles: { 'code-review': route } } }), message);
   refuses({ engine: 'claude', model: 'gpt-fixture' }, /code-review: model gpt-fixture does not run on engine claude; set engine to codex/);
   refuses({ model: 'mystery' }, /code-review: model mystery on engine claude is of no known review family/);
-  refuses({ model: 'claude-opus-5-5', provider: { id: 'anthropic', endpoint: null, credentialEnv: 'REVIEW_KEY' } }, /code-review: .*requires the native subscription; remove provider/);
+  refuses({ model: claude, provider: { id: 'anthropic', endpoint: null, credentialEnv: 'REVIEW_KEY' } }, /code-review: .*requires the native subscription; remove provider/);
 });
 test('provider endpoints reject credential-shaped path segments before route persistence', () => {
   const config = accepted({ models: { roles: { autoreview: reviewer() } } });
