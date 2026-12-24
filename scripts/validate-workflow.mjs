@@ -3140,7 +3140,8 @@ async function validateWatcherInactiveGateSpawnBehavior() {
         thread_id: "one-shot-thread",
       })}\n`
     );
-    const stale = new Date(Date.now() - 181_000);
+    const fixedNow = Date.now();
+    const stale = new Date(fixedNow - 181_000);
     // Deliberately invert log age and registration age: startup timeout must
     // follow the durable registry publication, not a prepared log's mtime.
     fs.utimesSync(freshLog, stale, stale);
@@ -3148,9 +3149,9 @@ async function validateWatcherInactiveGateSpawnBehavior() {
     fs.utimesSync(futureLog, stale, stale);
     fs.utimesSync(expiredPartialLog, stale, stale);
     fs.utimesSync(nonStartJsonLog, stale, stale);
-    const registeredNow = new Date().toISOString();
+    const registeredNow = new Date(fixedNow).toISOString();
     const registeredStale = stale.toISOString();
-    const registeredAlmostExpired = new Date(Date.now() - 89_000).toISOString();
+    const registeredAlmostExpired = new Date(fixedNow - 89_000).toISOString();
     const identity = {
       packVersion: "0.20.1",
       sourceCommit: "a".repeat(40),
@@ -3194,7 +3195,7 @@ async function validateWatcherInactiveGateSpawnBehavior() {
           thread_id: null,
           pid: null,
           gates: ["pack-identity"],
-          spawned_at: new Date(Date.now() + 3_600_000).toISOString(),
+          spawned_at: new Date(fixedNow + 3_600_000).toISOString(),
           ...identity,
         },
         "MONO-366": {
@@ -3290,10 +3291,17 @@ async function validateWatcherInactiveGateSpawnBehavior() {
       })
     );
 
+    // MONO-1183: pin Date.now() for the one-shot scan so the 89s vs 90s boundary
+    // (MONO-375) stays exact regardless of Node startup and large-log scan time under load.
+    const clockFile = path.join(fixtureRoot, "fixed-clock.mjs");
+    fs.writeFileSync(
+      clockFile,
+      "if (process.env.MONO_TEST_NOW) { const fixed = Number(process.env.MONO_TEST_NOW); Date.now = () => fixed; }\n"
+    );
     const result = spawnSync(
       process.execPath,
-      ["scripts/watch-workers.mjs", "--root", fixtureRoot, "--stall-sec", "90", ...watcherClockFixture(fixtureRoot), "--once"],
-      { cwd: root, encoding: "utf8" }
+      ["--import", clockFile, "scripts/watch-workers.mjs", "--root", fixtureRoot, "--stall-sec", "90", ...watcherClockFixture(fixtureRoot), "--once"],
+      { cwd: root, encoding: "utf8", env: { ...process.env, MONO_TEST_NOW: String(fixedNow) } }
     );
     const stdout = result.stdout || "";
     if (result.status !== 0) {
@@ -7462,12 +7470,24 @@ if (!inShardOrCi && !wantsSerial) {
   await runParallelLocalShards(3);
 }
 
+const activeDir = process.env.MONO_VERIFY_ACTIVE_DIR;
+const activeStep = process.env.MONO_VERIFY_ACTIVE_STEP;
+const activeRecord = activeDir && activeStep ? path.join(activeDir, `${activeStep}.${process.pid}.json`) : null;
+if (activeRecord) {
+  delete process.env.MONO_VERIFY_ACTIVE_DIR;
+  delete process.env.MONO_VERIFY_ACTIVE_STEP;
+  process.on("exit", () => { try { fs.unlinkSync(activeRecord); } catch {} });
+}
 const sectionTimings = {};
 for (const { name, run } of shardSections(SECTIONS.map(([name, weight, run]) => ({ name, weight, run })))) {
   const started = Date.now();
+  if (activeRecord) {
+    try { fs.writeFileSync(activeRecord, JSON.stringify({ step: activeStep, pid: process.pid, file: "scripts/validate-workflow.mjs", test: name, startedAt: started })); } catch {}
+  }
   await run();
   sectionTimings[name] = Date.now() - started;
 }
+if (activeRecord) { try { fs.unlinkSync(activeRecord); } catch {} }
 if (SECTION_TIMINGS) fs.writeFileSync(SECTION_TIMINGS, `${JSON.stringify(sectionTimings, null, 2)}\n`);
 
 if (failures.length > 0) {

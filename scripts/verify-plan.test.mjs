@@ -527,3 +527,65 @@ test("MONO-1073: validate-workflow.mjs --fast runs static and structural checks 
   assert.match(result.stdout, /Mono workflow fast validation passed \(\d+ skills checked in /);
   assert.ok(elapsedMs < 60_000, `expected --fast to complete well under 60s, took ${elapsedMs}ms`);
 });
+
+test("MONO-1183: verify.mjs stays quiet on fast runs and names the active test on slow steps and SIGTERM", async (t) => {
+  const { spawn } = await import("node:child_process");
+  // Fast runs stay completely free of SLOW/INTERRUPTED lines.
+  const fast = fixture(t);
+  const fastRun = fast.run("--machine", "1/1", "--scope", "docs-only");
+  assert.equal(fastRun.status, 0, fastRun.stdout + fastRun.stderr);
+  assert.doesNotMatch(fastRun.stdout + fastRun.stderr, /\bSLOW\b|\bINTERRUPTED\b/);
+
+  // Slow/hanging test: verify.mjs reports the exact test name on slow threshold and on SIGTERM.
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-hang-vis-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const hangTest = path.join(scratch, "hang.test.mjs");
+  fs.writeFileSync(hangTest, `import { test } from "node:test";
+test("fast precursor", () => {});
+test("stalled target test name", () => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+});
+`);
+  const bin = path.join(scratch, "bin");
+  fs.mkdirSync(bin);
+  // Real node runs our hanging test when invoked for docs-check-test; other steps pass instantly.
+  fs.writeFileSync(path.join(bin, "node"), `#!/bin/sh
+case "$*" in
+  *docs-check.test.mjs*)
+    tracker=""
+    for arg in "$@"; do
+      case "$arg" in --import=*) tracker="$arg";; esac
+    done
+    exec ${JSON.stringify(process.execPath)} "$tracker" --test ${JSON.stringify(hangTest)}
+    ;;
+esac
+exit 0
+`, { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo ${SHA}; fi\nexit 0\n`, { mode: 0o700 });
+  const env = {
+    ...process.env,
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    TMPDIR: scratch,
+    MONO_VERIFY_JOBS: "1",
+    MONO_VERIFY_SLOW_SEC: "0.3",
+  };
+  delete env.GITHUB_BASE_REF;
+  const child = spawn(process.execPath, [verify, "--machine", "1/1", "--scope", "docs-only"], { cwd: scratch, env, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  child.stdout.on("data", (chunk) => { out += chunk; });
+  child.stderr.on("data", (chunk) => { err += chunk; });
+  const exited = new Promise((resolve) => child.once("close", (code, signal) => resolve({ code, signal })));
+  try {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && !out.includes("stalled target test name")) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.match(out, /SLOW node --test docs check \(\d+s\): .*hang\.test\.mjs :: stalled target test name \(\d+s, pid \d+\)/, out + err);
+    child.kill("SIGTERM");
+    const closed = await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve(null), 10_000))]);
+    assert.ok(closed, "verify.mjs must exit promptly on SIGTERM");
+    assert.match(out, /INTERRUPTED \(SIGTERM\) SLOW node --test docs check \(\d+s\): .*hang\.test\.mjs :: stalled target test name/, out + err);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) { try { child.kill("SIGKILL"); } catch {} }
+  }
+});
