@@ -154,7 +154,7 @@ test("MONO-848: wait.mjs run closes wait and appends EVENT:wait-done on any exit
 
 test("MONO-848: events between watcher restarts are preserved with monotonic seq; until returns on event and on deadline", async t => {
   const root = makeRoot(t);
-  const e1 = appendEvent(root, { event: "gate-ack", target: "MONO-100", detail: "first" });
+  const e1 = appendEvent(root, { event: "phase", target: "MONO-100", detail: "first" });
   const e2 = appendEvent(root, { event: "report", target: "MONO-100", detail: "second" });
   assert.equal(e1.seq, 1);
   assert.equal(e2.seq, 2);
@@ -462,7 +462,7 @@ test("MONO-848 regression (blocker 3): dead holder of waits.lock is reclaimed au
 
 test("MONO-848 regression (blocker 4): torn last line in events.jsonl never glues or loses the next event", t => {
   const root = makeRoot(t);
-  const e1 = appendEvent(root, { event: "gate-ack", target: "MONO-1", detail: "clean-1" });
+  const e1 = appendEvent(root, { event: "phase", target: "MONO-1", detail: "clean-1" });
   assert.equal(e1.seq, 1);
 
   // Simulate a mid-write crash leaving a torn JSON line WITHOUT a trailing newline.
@@ -475,7 +475,7 @@ test("MONO-848 regression (blocker 4): torn last line in events.jsonl never glue
   const readBack = readEvents(root, { since: 0 });
   assert.equal(readBack.lastSeq, 2);
   assert.deepEqual(readBack.events.map(e => [e.seq, e.event, e.target]), [
-    [1, "gate-ack", "MONO-1"],
+    [1, "phase", "MONO-1"],
     [2, "wait-done", "MONO-2"],
   ]);
 });

@@ -99,7 +99,7 @@ test("standalone read-budget CLI warns without failing on oversized fixtures, mi
 
 // Each path installs a clean pack, obtains a real receipt from the collector
 // and reads it through the installed gate before changing the fixture.
-test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and durable ack", t => installedRuntime(t, false));
+test("clean installed runtime: tool evidence, spawn/resume, halt and attempts", t => installedRuntime(t, false));
 test("clean installed runtime: Ship checks receipts, remote bases and live GitHub evidence", t => installedRuntime(t, true));
 
 async function installedRuntime(t, ship) {
@@ -119,7 +119,7 @@ async function installedRuntime(t, ship) {
   try {
     copyPluginFixture(skills);
     const runtime = path.join(skills, "scripts");
-    for (const script of ["gate.mjs", "delivery-state.mjs", "orchestrator/spawn.mjs", "orchestrator/resume.mjs", "orchestrator/consume-gate-ack.mjs"]) {
+    for (const script of ["gate.mjs", "delivery-state.mjs", "orchestrator/spawn.mjs", "orchestrator/resume.mjs"]) {
       pass(run(process.execPath, [path.join(runtime, script), "--help"], root, env));
     }
     assert.ok(fs.existsSync(path.join(skills, "skills/delivery/SKILL.md")));
@@ -405,7 +405,7 @@ fs.writeSync(1,JSON.stringify({type:'startup-noise',text:'x'.repeat(2*1024*1024)
 const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){clearInterval(wait);console.log(JSON.stringify({type:'thread.started',thread_id:'fixture-thread'}));}},10);setInterval(()=>{},1000);
 `); fs.chmodSync(path.join(bin, "codex"), 0o700);
     const dispatchFile = path.join(root, "dispatch.md"); write(dispatchFile, "fixture prompt with literal $(do-not-execute) and `backticks`");
-    const request = { ...baseRequest, evidenceRoot: preflight.evidenceRoot, workerWritableRoots: [repo, mailbox, path.join(repo, ".git")], role: "worker-default", dispatchFile, writable_roots: [repo], gates: ["identity", "context"], lifecycle_moves: [] };
+    const request = { ...baseRequest, evidenceRoot: preflight.evidenceRoot, workerWritableRoots: [repo, mailbox, path.join(repo, ".git")], role: "worker-default", dispatchFile, writable_roots: [repo], lifecycle_moves: [] };
     process.env.PATH = env.PATH;
     const { spawnWorker, resumeWorker } = await import(pathToFileURL(path.join(runtime, "orchestrator/launch.mjs")));
     const policyFile = path.join(skills, "references/model-policy.md");
@@ -461,28 +461,18 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     const watch = pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env));
     assert.match(watch.stdout, /EVENT:halt/);
     write(path.join(state, "control.json"), { state: "active", halt: false }); writeWatcherFixture(state, env);
-    write(path.join(state, "reports/MONO-999-gate-ack-a1.json"), { issue: request.issue, phase: "gate", status: "gates-passed",
-      gates: request.gates.map(gate => ({ gate, status: "pass", evidence: "fixture" })) });
-    const { consumeAck } = await import(pathToFileURL(path.join(runtime, "orchestrator/consume-gate-ack.mjs")));
-    await assert.rejects(consumeAck({ root: state, issue: request.issue, attempt: 1, outcome: "applied", readback: [] }), /resumed writer registration for this ack/);
     process.kill(livePid, "SIGTERM"); livePid = null;
     await new Promise(resolve => setTimeout(resolve, 100));
-    await assert.rejects(consumeAck({ root: state, issue: request.issue, attempt: 1, outcome: "applied", readback: [] }), /resumed writer registration for this ack/);
-    const ackPath = path.join(state, "reports/MONO-999-gate-ack-a1.json"), ackBytes = fs.readFileSync(ackPath);
-    fs.unlinkSync(ackPath);
-    writeWatcherFixture(state);
-    const gateRecovery = await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }); livePid = gateRecovery.pid;
-    assert.equal(json(path.join(state, "workers.json"))[request.issue].last_resume.gateAckDigest, null);
-    fs.writeFileSync(ackPath, ackBytes);
-    await assert.rejects(consumeAck({ root: state, issue: request.issue, attempt: 1, outcome: "applied", readback: [] }), /resumed writer registration for this ack/);
-    process.kill(livePid, "SIGTERM"); livePid = null;
-    await new Promise(resolve => setTimeout(resolve, 100));
-    const postGate = await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }); livePid = postGate.pid;
+    // MONO-1163: an attempt recorded before the paused start was removed resumes and is watched like any other.
+    const recorded = json(path.join(state, "workers.json")), digestOfAck = "a".repeat(64);
+    Object.assign(recorded[request.issue], { handshake: "wait", gates: ["identity"],
+      last_wait: { pid: 2147483647, procStart: "old", thread_id: entry.thread_id, gateAckDigest: digestOfAck, consumedAt: "2026-12-15T00:00:00.000Z" },
+      last_resume: { pid: 2147483647, thread_id: entry.thread_id, gateAckDigest: digestOfAck, registeredAt: "2026-12-15T00:00:00.000Z" } });
+    write(path.join(state, "workers.json"), recorded);
+    write(path.join(state, "reports/MONO-999-gate-ack-a1.json"), { issue: request.issue, phase: "gate", status: "gates-passed", gates: [] });
+    const oldForm = await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }); livePid = oldForm.pid;
+    assert.equal(oldForm.thread_id, entry.thread_id);
     assert.equal(json(path.join(state, "workers.json"))[request.issue].last_resume.pid, livePid);
-    await consumeAck({ root: state, issue: request.issue, attempt: 1, outcome: "applied", readback: [] });
-    await consumeAck({ root: state, issue: request.issue, attempt: 1, outcome: "applied", readback: [] });
-    assert.equal(json(path.join(state, "workers.json"))[request.issue].gates, undefined);
-    assert.equal(json(path.join(state, "consumed/MONO-999-gate-ack-a1.json")).outcome, "applied");
     const { publishPhase } = await import(pathToFileURL(path.join(runtime, "delivery-state.mjs")));
     const report = publishPhase({ ...baseRequest, stage: "mono-deliver", attempt: 1, phase: "code", head,
       sequence: 1, kind: "phase", capsule: { phase: "code", head, decisions: [], writable_roots: [repo, mailbox] } }, path.join(state, "reports/MONO-999-phase-code.json"));
@@ -1428,60 +1418,7 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 
-test('wait-mode consumption verifies the live writer incarnation and outstanding command', async () => {
-  const { consumeAck } = await import('./orchestrator/consume-gate-ack.mjs');
-  const { digest } = await import('./runtime.mjs');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-live-wait-'));
-  const issue = 'MONO-993', log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`);
-  // Process inspection is denied inside the worker sandbox; model the outside
-  // orchestrator's ps boundary without making a provider/process-inspection call.
-  const procStart = 'Mon Jan  1 00:00:00 2024', oldPath = process.env.PATH;
-  const bin = path.join(root, 'bin');
-  write(path.join(bin, 'ps'), `#!/usr/bin/env node\nconsole.log(${JSON.stringify(procStart)});\n`);
-  fs.chmodSync(path.join(bin, 'ps'), 0o700); process.env.PATH = bin + path.delimiter + oldPath;
-  const ack = { issue, phase: 'gate', status: 'gates-passed', gates: [{ gate: 'identity', status: 'pass', evidence: 'fixture' }] };
-  const entry = { issue, stage: 'mono-deliver', attempt: 1, handshake: 'wait', pid: process.pid, procStart, thread_id: 'fixture-thread', log,
-    worktree: path.join(root, 'repo'), gates: ['identity'], lifecycle_moves: [{ entity: 'issue', key: issue, from: 'Backlog', to: 'In Progress' }] };
-  const started = { type: 'item.started', item: { id: 'item_18', type: 'command_execution', command: `/bin/zsh -lc 'node /fixture/skills/scripts/delivery-state.mjs wait-ack --root /fixture/state --issue ${issue} --attempt 1 --ack /fixture/ack.json --moves /fixture/moves.json'`, aggregated_output: '', exit_code: null, status: 'in_progress' } };
-  const events = [{ type: 'thread.started', thread_id: entry.thread_id }, started, { type: 'item.completed', item: { id: 'item_19', type: 'agent_message', text: 'Waiting for gate-ack consumption.' } }];
-  const setLog = list => write(log, list.map(e => JSON.stringify(e)).join('\n') + '\n');
-  const request = { root, issue, attempt: 1, outcome: 'applied', readback: [{ moveDigest: digest(entry.lifecycle_moves[0]), evidence: { state: 'In Progress' } }] };
-  try {
-    setLog(events); write(path.join(root, 'reports', `${issue}-gate-ack-a1.json`), ack);
-    for (const change of [{ pid: 2147483647 }, { procStart: procStart + ' foreign' }, { thread_id: 'other' }]) {
-      write(path.join(root, 'workers.json'), { [issue]: { ...entry, ...change } });
-      await assert.rejects(consumeAck(request), /waiting writer not verified/);
-    }
-    write(path.join(root, 'workers.json'), { [issue]: entry });
-    for (const list of [events.slice(0, 1), [...events, { type: 'item.completed', item: { ...started.item, status: 'completed', exit_code: 0 } }],
-      [started, events[0]], [...events, { type: 'thread.started', thread_id: 'other' }],
-      [events[0], { ...started, item: { ...started.item, command: started.item.command.replace('--attempt 1', '--attempt 2') } }]]) {
-      setLog(list); await assert.rejects(consumeAck(request), /waiting writer not verified/);
-    }
-    setLog(events);
-    await consumeAck(request);
-    const registered = json(path.join(root, 'workers.json'))[issue];
-    assert.equal(registered.last_wait.pid, entry.pid);
-    assert.equal(registered.last_wait.procStart, procStart);
-    assert.equal(registered.last_wait.thread_id, entry.thread_id);
-    assert.equal(registered.last_wait.gateAckDigest, digest(ack));
-    assert.ok(Number.isFinite(Date.parse(registered.last_wait.consumedAt)));
-    const consumedAt = registered.last_wait.consumedAt;
-    // Recover the earlier crash window too: registry persisted, private record absent.
-    fs.unlinkSync(path.join(root, 'consumed', `${issue}-gate-ack-a1.json`));
-    fs.renameSync(path.join(root, 'reports', `${issue}-gate-ack-a1.applied.json`), path.join(root, 'reports', `${issue}-gate-ack-a1.json`));
-    write(path.join(root, 'workers.json'), { [issue]: { ...registered, gates: entry.gates } });
-    await consumeAck(request);
-    assert.equal(json(path.join(root, 'workers.json'))[issue].last_wait.consumedAt, consumedAt);
-    // Recover after private-record publication with no live writer: prior identical intent wins.
-    write(path.join(root, 'workers.json'), { [issue]: { ...registered, pid: 2147483647, gates: entry.gates } });
-    await consumeAck(request);
-    assert.equal(json(path.join(root, 'workers.json'))[issue].last_wait.consumedAt, consumedAt);
-    assert.equal(json(path.join(root, 'workers.json'))[issue].gates, undefined);
-  } finally { process.env.PATH = oldPath; fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('scratch short launch pins profile, handshake, pins digest, version and process start', async () => {
+test('scratch short launch pins profile, pins digest, version and process start', async () => {
   const { spawnWorker } = await import('./orchestrator/launch.mjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-short-launch-')));
   const catalog = registerFixtureCatalog(root);
@@ -1496,7 +1433,7 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
     const identity = packLayout(skills).identity();
     const dispatchFile = path.join(root, 'dispatch.md'), pinsFile = path.join(root, 'pins.json');
     const idea = ideaAttemptFixture(path.join(root, 'snapshot'), 'MONO-993');
-    write(dispatchFile, 'fixture'); write(pinsFile, { profile: 'short', handshake: 'wait', idea });
+    write(dispatchFile, 'fixture'); write(pinsFile, { profile: 'short', idea });
     const pins = { file: pinsFile, digest: crypto.createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') };
     write(path.join(state, 'control.json'), { state: 'active', halt: false }); write(path.join(state, 'workers.json'), {});
     fs.mkdirSync(path.join(state, 'reports'));
@@ -1508,16 +1445,16 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
     const request = { root: state, issue: 'MONO-993', worktree: repo, branch: 'delivery', base, packRoot: skills, skillsRoot: skills, ...identity,
       role: 'worker-default', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
       workerWritableRoots: [repo, path.join(repo, '.git'), path.join(state, 'reports')], lifecycle_moves: [],
-      handshake: 'wait', profile: 'short', risk: 'standard', critical: null, afk: true, openDecisions: 0, pins };
+      profile: 'short', risk: 'standard', critical: null, afk: true, openDecisions: 0, pins };
     for (const change of [{ risk: 'deep' }, { risk: 'risky' }, { critical: 'release blocker' }, { critical: undefined }, { afk: false },
-      { afk: undefined }, { openDecisions: 1 }, { openDecisions: undefined }, { handshake: 'unknown' }, { profile: 'unknown' },
+      { afk: undefined }, { openDecisions: 1 }, { openDecisions: undefined }, { profile: 'unknown' },
       { pins: { ...pins, digest: '0'.repeat(64) } }]) {
-      await assert.rejects(spawnWorker({ ...request, ...change }), /short|handshake|profile|pins/);
+      await assert.rejects(spawnWorker({ ...request, ...change }), /short|profile|pins/);
       assert.deepEqual(json(path.join(state, 'workers.json')), {}, 'refusal never registers an attempt');
     }
     ({ pid } = await spawnWorker(request));
     const entry = json(path.join(state, 'workers.json'))[request.issue];
-    assert.equal(entry.profile, 'short'); assert.equal(entry.handshake, 'wait');
+    assert.equal(entry.profile, 'short');
     assert.deepEqual(entry.pins, pins); assert.equal(entry.pinsVersion, undefined);
     assert.equal(entry.procStart, 'Mon Jan  1 00:00:00 2024');
   } finally { process.env.PATH = oldPath; if (pid) { try { process.kill(pid, 'SIGTERM'); } catch {} } catalog.unregister(); fs.rmSync(root, { recursive: true, force: true }); }
@@ -1766,144 +1703,51 @@ test('watcher names the cause a dead worker died of: capacity, rate-limit, netwo
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('watcher shares configured clocks and bounds wait continuation after consumption', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wait-watch-'));
-  const env = watcherProcessFixture(root);
-  const issue = 'MONO-993', log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`);
-  const config = path.join(root, 'config.json'), ackFile = path.join(root, 'reports', `${issue}-gate-ack-a1.json`);
-  const applied = ackFile.replace('.json', '.applied.json');
-  const events = json(path.join(checkout, 'scripts/fixtures/blocked-command-events.json'));
-  const ack = { issue, phase: 'gate', status: 'gates-passed', gates: [{ gate: 'identity', status: 'pass', evidence: 'fixture' }] };
-  const entry = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1, packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4,
-    pid: process.pid, procStart: 'fixture-start', thread_id: 'fixture-thread', handshake: 'wait', worktree: path.join(root, 'repo'), log, gates: ['identity'] };
-  const registry = change => write(path.join(root, 'workers.json'), { [issue]: { ...entry, ...change } });
-  const clockFile = path.join(root, 'fixed-clock.mjs');
-  write(clockFile, 'if (process.env.MONO_TEST_NOW) { const fixed = Number(process.env.MONO_TEST_NOW); Date.now = () => fixed; }\n');
-  const watch = (extra = [], fixedNow = null) => run(process.execPath,
-    ['--import', pathToFileURL(clockFile).href, 'scripts/watch-workers.mjs', '--root', root, '--config', config, '--once', ...extra],
-    checkout, fixedNow === null ? env : { ...env, MONO_TEST_NOW: String(fixedNow) });
-  const silence = (seconds, now = Date.now()) => { const past = new Date(now - seconds * 1000); fs.utimesSync(log, past, past); };
+test('watcher takes the stall clock from the product config and the flag overrides it', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-stall-clock-'));
+  const env = watcherProcessFixture(root), issue = 'MONO-993';
+  const log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`), config = path.join(root, 'config.json');
+  const watch = (...extra) => pass(run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--config', config, '--once', ...extra], checkout, env));
+  const silence = seconds => { const past = new Date(Date.now() - seconds * 1000); fs.utimesSync(log, past, past); };
   try {
-    const defaultClock = run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--stall-sec', '90', '--once'], checkout);
-    assert.equal(defaultClock.status, 0, defaultClock.stderr);
-    write(config, { orchestration: { delivery: { stallSec: 150, ackWaitSec: 500, pollSec: 10 } } });
-    write(log, events.slice(0, 3).map(e => JSON.stringify(e)).join('\n') + '\n'); registry();
-    write(path.join(root, 'control.json'), { state: 'active' }); write(ackFile, ack);
-    const pendingNow = Date.now();
-    silence(400, pendingNow);
-    const pending = pass(watch([], pendingNow)); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(deadline|dead)\b/);
-    const widerAck = watch(['--stall-sec', '120'], pendingNow); assert.equal(widerAck.status, 0, widerAck.stderr);
-    write(config, { orchestration: { delivery: { stallSec: 120, ackWaitSec: 420, pollSec: 10 } } });
-    const warnNow = Date.now();
-    silence(481, warnNow);
-    const past = new Date(warnNow - 421_000); fs.utimesSync(ackFile, past, past);
-    const warning = pass(watch([], warnNow)).stdout;
-    assert.match(warning, /EVENT:deadline MONO-993 ackWaitSec exceeded.*начало .*Z, прошло \d+ мин/u);
-    assert.doesNotMatch(warning, /EVENT:(stall|dead|parked)\b/);
-    if (process.platform === 'darwin') {
-      const pmset = path.join(root, 'bin', 'pmset'), start = past.getTime();
-      const stamp = offset => new Date(start + offset * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' +0000';
-      const journal = [[-10, 'Sleep'], [10, 'Wake'], [250, 'Sleep'], [260, 'Wake']]
-        .map(([offset, type]) => stamp(offset) + ' ' + type + '\tfixture').join('\n');
-      fs.writeFileSync(pmset, "#!/bin/sh\ncat <<'EOF'\n" + journal + "\nEOF\n", { mode: 0o700 });
-      // The watcher asks the kernel first (sysctl kern.sleeptime/waketime) and reads pmset only when a
-      // sleep happened inside the window, so the fixture fakes the kernel stamps for the last journal pair.
-      const timeval = offset => `{ sec = ${Math.floor((start + offset * 1000) / 1000)}, usec = 0 }`;
-      fs.writeFileSync(path.join(root, 'bin', 'sysctl'), `#!/bin/sh\necho '${timeval(250)}'\necho '${timeval(260)}'\n`, { mode: 0o700 });
-      assert.doesNotMatch(pass(watch([], warnNow)).stdout, /ackWaitSec exceeded/u);
-      fs.writeFileSync(pmset, '#!/bin/sh\nexit 1\n');
-      assert.match(pass(watch([], warnNow)).stdout, /ackWaitSec exceeded.*сон не учтён/u);
-    }
-    fs.renameSync(ackFile, applied);
-    for (const age of [0, 100, 119]) {
-      const contNow = Date.now();
-      silence(481, contNow);
-      registry({ gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update('fixture').digest('hex'), consumedAt: new Date(contNow - age * 1000).toISOString() } });
-      assert.doesNotMatch(pass(watch([], contNow)).stdout, /EVENT:(deadline|dead)/, `bounded continuation at age ${age}`);
-    }
-    for (const change of [{ pid: 2147483647 }, { procStart: 'reused-pid-start' }]) {
-      const writer = { ...entry, ...change };
-      const checkNow = Date.now();
-      silence(481, checkNow);
-      registry({ ...change, gates: undefined, last_wait: { pid: writer.pid, procStart: writer.procStart, thread_id: writer.thread_id, consumedAt: new Date(checkNow).toISOString() } });
-      assert.match(pass(watch([], checkNow)).stdout, /EVENT:(deadline|dead)/, 'continuation must not hide a dead or reused writer');
-    }
-    const edgeNow = Date.now();
-    silence(481, edgeNow);
-    for (const stamp of [new Date(edgeNow - 120_500).toISOString(), new Date(edgeNow + 30_000).toISOString(), 'invalid']) {
-      registry({ gates: undefined, last_wait: { consumedAt: stamp } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:deadline/);
-    }
-    registry({ gates: undefined, handshake: 'resume', last_wait: { consumedAt: new Date(edgeNow).toISOString() } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:deadline/);
-    registry({ gates: undefined, last_wait: { consumedAt: new Date(edgeNow).toISOString() } });
-    fs.unlinkSync(applied); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:deadline/, 'no tombstone, no continuation');
-    write(applied, ack);
-    fs.appendFileSync(log, JSON.stringify(events[3]) + '\n');
-    assert.doesNotMatch(pass(watch()).stdout, /EVENT:(deadline|dead)/, 'completed command makes the log live');
+    write(config, { orchestration: { delivery: { stallSec: 300, ackWaitSec: 'removed setting', pollSec: 10 } } });
+    write(log, JSON.stringify({ type: 'thread.started', thread_id: 'fixture-thread' }) + '\n');
+    write(path.join(root, 'workers.json'), { [issue]: { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1,
+      pid: process.pid, procStart: 'fixture-start', thread_id: 'fixture-thread', log } });
+    write(path.join(root, 'control.json'), { state: 'active' });
+    silence(200);
+    const quiet = watch(); assert.match(quiet.stderr, /stall-sec=300/); assert.doesNotMatch(quiet.stdout, /EVENT:(deadline|dead)\b/);
+    assert.match(watch('--stall-sec', '120').stdout, /EVENT:deadline MONO-993/);
+    silence(400);
+    assert.match(watch().stdout, /EVENT:deadline MONO-993/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('watcher consumption between scans suppresses only one fixed continuation window', async () => {
-  const { spawn } = await import('node:child_process');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wait-scans-'));
-  const env = watcherProcessFixture(root);
-  const issue = 'MONO-993', log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`);
-  const config = path.join(root, 'config.json'), ack = path.join(root, 'reports', `${issue}-gate-ack-a1.json`);
-  const entry = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1, packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4,
-    handshake: 'wait', pid: process.pid, procStart: 'fixture-start', thread_id: 'fixture-thread', log, worktree: path.join(root, 'repo'), gates: ['identity'] };
-  let watcher; let output = ''; let errors = ''; let launchError;
-  const waitFor = async (predicate, description) => {
-    const deadline = Date.now() + 5000;
-    while (!predicate()) {
-      assert.ok(!launchError && watcher.exitCode === null && watcher.signalCode === null && Date.now() < deadline,
-        `Timed out or watcher stopped waiting for ${description}\n${launchError ?? ''}\nstdout:\n${output}\nstderr:\n${errors}`);
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
+test('watcher judges the attempt the registry names while a superseded attempt keeps writing', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-superseded-log-'));
+  const env = watcherProcessFixture(root), silent = 'MONO-332', reported = 'MONO-334';
+  const identity = { packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4 };
+  const journal = (issue, attempt, ageSec) => {
+    const log = path.join(root, 'logs', `${issue}-mono-deliver-a${attempt}.jsonl`);
+    write(log, JSON.stringify({ type: 'thread.started', thread_id: 'fixture-thread' }) + '\n');
+    const at = new Date(Date.now() - ageSec * 1000); fs.utimesSync(log, at, at);
+    return log;
   };
   try {
-    const events = json(path.join(checkout, 'scripts/fixtures/blocked-command-events.json'));
-    write(log, events.slice(0, 3).map(e=>JSON.stringify(e)).join('\n')+'\n');
-    const quiet = new Date(Date.now()-400_000); fs.utimesSync(log, quiet, quiet);
-    write(config, { orchestration: { delivery: { stallSec: 120, ackWaitSec: 420, pollSec: 10 } } });
-    write(path.join(root, 'workers.json'), { [issue]: entry }); write(path.join(root, 'control.json'), { state: 'active' });
-    write(ack, { issue, phase: 'gate', status: 'gates-passed', gates: [{ gate: 'identity', status: 'pass', evidence: 'fixture' }] });
-    // The pulse is written at scan START. A callback in the watcher's event loop
-    // sees it only after that synchronous scan returns; its stdout marker also
-    // orders delivery of every event emitted by that scan before our assertion.
-    const runner = path.join(root, 'watcher-runner.mjs');
-    write(runner, `import fs from 'node:fs';
-await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-workers.mjs')).href)});
-let previousBeat;
-setInterval(() => {
-  const { beatAt } = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(root, 'watcher.json'))}, 'utf8'));
-  if (beatAt !== previousBeat) { previousBeat = beatAt; console.log('fixture:scan-complete ' + beatAt); }
-}, 25);
-`);
-    watcher = spawn(process.execPath, [runner, '--root', root, '--config', config, '--interval-sec', '1'], { cwd: checkout, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    watcher.stdout.on('data', chunk => { output += chunk.toString(); });
-    watcher.stderr.on('data', chunk => { errors += chunk.toString(); });
-    watcher.on('error', error => { launchError = error; });
-    await waitFor(() => /EVENT:gate-ack/.test(output), 'EVENT:gate-ack');
-    assert.doesNotMatch(output, /EVENT:(deadline|dead)/);
-    // The consumer publishes last_wait before renaming, between watcher scans.
-    const consumedAt = new Date().toISOString();
-    const continued = { ...entry, gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart,
-      thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update(canonical(json(ack))).digest('hex'), consumedAt } };
-    write(path.join(root, 'workers.json'), { [issue]: continued });
-    fs.renameSync(ack, ack.replace('.json', '.applied.json'));
-    const publishedAt = Date.now();
-    await waitFor(() => {
-      assert.doesNotMatch(output, /EVENT:(deadline|dead)/);
-      return [...output.matchAll(/^fixture:scan-complete (.+)\n/gm)].some(([, beat]) => Date.parse(beat) > publishedAt);
-    }, 'completed scan of consumed state and its stdout');
-    assert.doesNotMatch(output, /EVENT:(deadline|dead)/);
-    assert.equal(json(path.join(root, 'workers.json'))[issue].last_wait.consumedAt, consumedAt);
-    write(path.join(root, 'workers.json'), { [issue]: { ...continued,
-      last_wait: { ...continued.last_wait, consumedAt: new Date(Date.now()-121_000).toISOString() } } });
-    await waitFor(() => /EVENT:deadline/.test(output), 'EVENT:deadline after continuation expiry');
-  } finally {
-    if (watcher && watcher.exitCode === null) { watcher.kill('SIGTERM'); await new Promise(resolve=>watcher.once('exit',resolve)); }
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+    const workers = {};
+    for (const issue of [silent, reported]) {
+      const log = journal(issue, 2, 900); journal(issue, 1, 5); // the superseded a1 is the newest file
+      workers[issue] = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 2, ...identity,
+        pid: 2147483647, procStart: 'fixture-start', thread_id: 'fixture-thread', worktree: path.join(root, 'repo'), log };
+    }
+    write(path.join(root, 'workers.json'), workers); write(path.join(root, 'control.json'), { state: 'active' });
+    write(path.join(root, 'reports', `${reported}-mono-deliver.json`), { issue: reported, stage: 'mono-deliver', attempt: 2, ...identity,
+      status: 'parked', reason: 'blocked', text: 'fixture' });
+    const out = pass(run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--once'], checkout, env)).stdout;
+    assert.match(out, /EVENT:dead MONO-332 .*mono-deliver-a2/, 'a live superseded log must not hide the dead current attempt');
+    assert.match(out, /EVENT:report MONO-334 /, 'the current attempt keeps its report');
+    assert.doesNotMatch(out, /EVENT:dead MONO-334/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('watcher defers a silent live Codex command but still detects an idle CLI and dead writer', () => {
@@ -1991,15 +1835,13 @@ test('watcher protocol deadlines take priority on the first scan of a large comm
     const entry = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1,
       packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4,
       pid: process.pid, procStart: 'fixture-start', thread_id: 'fixture-thread', log,
-      worktree: path.join(root, 'repo'), gates: ['identity'] };
+      worktree: path.join(root, 'repo') };
     write(log, [{ type: 'thread.started', thread_id: entry.thread_id },
       { type: 'item.started', item: { type: 'command_execution', id: 'running' } },
       { type: 'item.completed', item: { type: 'agent_message', id: 'message', text: 'x'.repeat(600_000) } }
     ].map(e => JSON.stringify(e)).join('\n') + '\n');
     const quiet = new Date(Date.now() - 600_000); fs.utimesSync(log, quiet, quiet);
     write(path.join(root, 'workers.json'), { [issue]: entry }); write(path.join(root, 'control.json'), { state: 'active' });
-    write(path.join(root, 'reports', `${issue}-gate-ack-a1.json`), { issue, phase: 'gate', status: 'gates-passed',
-      gates: [{ gate: 'identity', status: 'pass', evidence: 'fixture' }] });
     const runner = path.join(root, 'first-scan.mjs');
     write(runner, `globalThis.setInterval = () => console.log('fixture:after-first-scan');
 await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-workers.mjs')).href)});
@@ -2009,14 +1851,6 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
       assert.match(output.split('fixture:after-first-scan')[0], /EVENT:deadline/,
         description + ' must not wait for log catch-up');
     };
-    check('expired gate wait');
-    const ackFile = path.join(root, 'reports', `${issue}-gate-ack-a1.json`);
-    fs.renameSync(ackFile, ackFile.replace('.json', '.applied.json'));
-    write(path.join(root, 'workers.json'), { [issue]: { ...entry, gates: undefined, handshake: 'wait',
-      last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id,
-        consumedAt: new Date(Date.now() - 121_000).toISOString() } } });
-    check('expired continuation window');
-    write(path.join(root, 'workers.json'), { [issue]: { ...entry, gates: undefined } });
     const head = 'b'.repeat(40);
     write(path.join(root, 'reports', `${issue}-phase-code.json`), { ...entry, head, phase: 'code', sequence: 1,
       kind: 'phase', publishedAt: new Date(Date.now() - 1_300_000).toISOString(), capsule: { phase: 'code', head, decisions: [], writable_roots: [entry.worktree] } });
@@ -2034,7 +1868,7 @@ test('watcher releases the bounded startup snapshot after thread.started', async
       const entry = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1,
         packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4,
         pid: process.pid, procStart: 'fixture-start', thread_id: null, log,
-        worktree: path.join(root, 'repo'), gates: ['identity'], spawned_at: new Date(Date.now() - 600_000).toISOString() };
+        worktree: path.join(root, 'repo'), spawned_at: new Date(Date.now() - 600_000).toISOString() };
       const event = value => JSON.stringify(value) + '\n';
       write(log, event({ type: 'startup-progress', text: 'x'.repeat(300_000) }) +
         event({ type: 'thread.started', thread_id: 'fixture-thread' }) +
@@ -2052,7 +1886,7 @@ test('watcher releases the bounded startup snapshot after thread.started', async
 const log = ${JSON.stringify(f.log)}, quiet = new Date(${JSON.stringify(f.quiet)});
 globalThis.setInterval = scan => {
   scan(); // Discover thread.started inside the fixed startup snapshot.
-  fs.writeFileSync(${JSON.stringify(path.join(f.root, 'workers.json'))}, JSON.stringify({[${JSON.stringify(f.issue)}]: ${JSON.stringify({ ...f.entry, gates: undefined, thread_id: 'fixture-thread' })}}));
+  fs.writeFileSync(${JSON.stringify(path.join(f.root, 'workers.json'))}, JSON.stringify({[${JSON.stringify(f.issue)}]: ${JSON.stringify({ ...f.entry, thread_id: 'fixture-thread' })}}));
   fs.appendFileSync(log, ${JSON.stringify(f.start)}); fs.utimesSync(log, quiet, quiet);
   scan(); scan(); console.log('fixture:command-running');
   fs.appendFileSync(log, ${JSON.stringify(f.done)}); fs.utimesSync(log, quiet, quiet);

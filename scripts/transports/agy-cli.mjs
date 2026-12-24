@@ -293,25 +293,6 @@ function scanConversationState(entry, { verifyTerminal = false } = {}) {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-function waitingCommand(entry, issue, attempt) {
-  if (entry?.startup?.status === "refused") return false;
-  const state = scanConversationState(entry);
-  if (!state || state.currentConversation !== entry.thread_id) return false;
-  if (entry.model_launch?.model_parameter) {
-    try { verifyIdentity(state.lastInit ?? {}, entry); }
-    catch { return false; }
-  }
-  for (const command of state.activeCommands.values()) {
-    const flag = name => [...command.matchAll(new RegExp(`--${name}\\s+["']?([A-Za-z0-9-]+)(?=[\\s"']|$)`, "g"))].map(match => match[1]);
-    const issues = flag("issue"), attempts = flag("attempt");
-    if (/delivery-state\.mjs["']?\s+wait-ack(?=\s|$)/.test(command) &&
-        issues.length === 1 && issues[0] === issue && attempts.length === 1 && attempts[0] === String(attempt)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function runningCommandState(entry) {
   const state = scanConversationState(entry);
   if (!state || state.currentConversation !== entry.thread_id || state.activeCommands.size === 0) return null;
@@ -474,7 +455,6 @@ export const agyCli = Object.freeze({
   transport: "agy-cli",
   workerRoles: Object.freeze(["worker-default", "worker-complex"]),
   complexRole: "worker-complex",
-  handshakeModes: Object.freeze(["direct", "wait", "resume"]),
   linearWrites: true,
   correlatesReports: true,
   logLiveness: true,
@@ -482,7 +462,6 @@ export const agyCli = Object.freeze({
   invocation,
   startIdentity,
   verifyIdentity,
-  waitingCommand,
   runningCommandState,
   turnState,
   activityTime: stat => stat.mtimeMs,

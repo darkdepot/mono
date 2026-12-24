@@ -33,7 +33,6 @@
     "stage": "mono-deliver",
     "attempt": "<positive integer>",
     "product_name": "<product-language name for owner-facing statuses, or omitted>",
-    "gates": ["<dispatched gate name>"],
     "packVersion": "<installed plugin packVersion>",
     "sourceCommit": "<optional plugin sourceCommit; omit when absent>",
     "surfaceRevision": <repeat the dispatch pin, integer>,
@@ -52,7 +51,7 @@
 - `fallback`: псевдоним в `model_parameter`, `effort_parameter: null`, `effort_source: "runtime-default"`, `actual_model: null`.
 - `claude-code-desktop`: неизвестные параметры `null`, `effort_source: "unknown"`, `actual_model: null`, `evidence: "manually selected, actual model unverified"`.
 
-Старые записи не дозаполняй. `product_name` хранит имя задачи словами продукта для статусов. `gates` используется только в старом handshake и очищается после подтверждения; при намеренной остановке `stop.mjs` / `retire.mjs` пишут `stopRequested`.
+Старые записи не дозаполняй. `product_name` хранит имя задачи словами продукта для статусов. При намеренной остановке `stop.mjs` / `retire.mjs` пишут `stopRequested`.
 
 ## Управление продуктом (control.json)
 

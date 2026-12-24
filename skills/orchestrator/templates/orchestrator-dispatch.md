@@ -9,7 +9,6 @@
 - Issue: {{issue}} ({{title}})
 - Скилл доставки: mono:delivery
 - Попытка: {{attempt}}
-- handshake: {{handshake}} (по умолчанию direct; опционально legacy wait|resume)
 - profile: {{profile}} (по умолчанию full; short: tiny/standard, critical null, afk true, openDecisions 0)
 - pins: {{pins_file}} / {{pins_digest}} (неизменны; передавай `--pins {{pins_file}}` в `ship-pr.mjs check`)
 - Gate request: {{gate_request}} (lock/pins/worktree/branch/base)
@@ -110,17 +109,17 @@
 
 ## Фаза старта
 
-Прямой старт: начинай сразу после проверки пака и `gate.mjs start --request {{gate_request}}`.
-- {{wait_or_resume}} | Переходы: {{moves}} | Gates: {{gates}} | Старый ack: {{gate_ack}} (запасной {{fallback}}/{{issue}}-gate-ack-a{{attempt}}.json)
+Начинай сразу после проверки пака и `gate.mjs start --request {{gate_request}}`.
+- Переходы: {{moves}}
 
 ## Договор AFK
 
-Следуй `{{pack_root}}/references/worker-contract.md`: одна задача, без передачи работы дальше другим агентам и без вопросов пользователю (`AskUserQuestion` / `request_user_input*`, блокеры в почтовый ящик), отчёт перед остановкой. Ты единственный писатель отчётов, комментариев и статусов своей задачи в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением. Оркестратор пишет только стартовые переходы старого handshake, «Изменение задачи», «Живой прогон: ...» и свои публикации QA.
+Следуй `{{pack_root}}/references/worker-contract.md`: одна задача, без передачи работы дальше другим агентам и без вопросов пользователю (`AskUserQuestion` / `request_user_input*`, блокеры в почтовый ящик), отчёт перед остановкой. Ты единственный писатель отчётов, комментариев и статусов своей задачи в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) с обратным чтением. Оркестратор пишет только стартовые `In Progress` и `dueDate`, «Изменение задачи», «Живой прогон: ...» и свои публикации QA.
 
 ## Почтовый ящик
 
 - Отчёт попытки (один файл, пополняется по фазам через `delivery-state.mjs publish`): {{mailbox}}/{{issue}}-mono-deliver.json (запасной {{fallback}}/{{issue}}-mono-deliver.json), формат в `{{pack_root}}/references/worker-contract.md`.
-- Пиши при завершении, блокере или остановке (кроме пройденного ack). Никогда не коммить `.orchestrator/`.
+- Пиши при завершении, блокере или остановке. Никогда не коммить `.orchestrator/`.
 
 ## Права и восстановление
 
