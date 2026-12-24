@@ -395,7 +395,7 @@ async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, 
   return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
 }
 
-async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, verdict }) {
+async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, verdict, busy }) {
   const out = (action, reason, extra = {}) => ({ action, reason, path: targetWorktree, files: 0, bytes: 0, trim: [], ...extra });
   if (safeLstat(trimDir)) return out("keep", "trim staging path already exists");
   let abortReason = null, files = 0, bytes = 0, movedDirs = 0;
@@ -408,6 +408,8 @@ async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, v
     if (!clean.ok) { abortReason = clean.reason; return; }
     const ignored = classifyIgnored(targetWorktree);
     if (!ignored.ok) { abortReason = ignored.reason; return; }
+    const freshBusy = checkBusy(targetWorktree, busy === undefined ? readBusySnapshot() : busy);
+    if (!freshBusy.ok) { abortReason = freshBusy.reason; return; }
     const allowed = new Set(ignored.knownDirs);
     for (const rel of verdict.trim) {
       if (!allowed.has(rel)) continue;
@@ -465,7 +467,7 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
       }
       const verdict = worktreeVerdict({ worktree: trash, mergedHead, busy: snapshot });
       if (verdict.action === "keep" || dryRun) return out(verdict.action, verdict.reason, { path: trash, trim: verdict.trim });
-      if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: trash, trimDir, mergedHead, verdict });
+      if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: trash, trimDir, mergedHead, verdict, busy });
       let abortReason = null;
       const locked = await tryWithAttemptLock(root, issue, () => {
         const w = checkWorkersAbsent(root, issue);
@@ -485,7 +487,7 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
     }
     if (dryRun) return out(verdict.action, verdict.reason, { trim: verdict.trim });
     if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "")) return out("keep", "invalid root or issue");
-    if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: worktree, trimDir, mergedHead, verdict });
+    if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: worktree, trimDir, mergedHead, verdict, busy });
 
     const entries = listWorktrees(worktree), mainWorktree = entries ? safeRealpath(entries[0].path) : null;
     if (!mainWorktree) return out("keep", "git worktree list failed");
@@ -499,6 +501,8 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
       if (!clean.ok) { abortReason = clean.reason; return; }
       const ignored = classifyIgnored(worktree);
       if (!ignored.ok || ignored.unknown.length) { abortReason = ignored.ok ? "unknown ignored files appeared" : ignored.reason; return; }
+      const freshBusy = checkBusy(worktree, busy === undefined ? readBusySnapshot() : busy);
+      if (!freshBusy.ok) { abortReason = freshBusy.reason; return; }
       const mv = runGit(mainWorktree, ["worktree", "move", worktree, trash]);
       if (mv.error || mv.status !== 0) { abortReason = `git worktree move failed: ${oneLine(mv.stderr || mv.error || mv.status)}`; return; }
       moved = true;
