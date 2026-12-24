@@ -60,7 +60,7 @@ export async function finishRecording({dir,cast,socket,closed},card){
     const file=path.join(dir,'result.txt');fs.writeFileSync(file,card.replace(/[^\P{Cc}\n]/gu,'')+'\n');
     tmux(socket,'set','-g','remain-on-exit','off');
     tmux(socket,'respawn-pane','-k',...pane,`clear; cat ${quote(file)}; sleep 3; echo; echo 'Конец записи.'; sleep 3`);
-    const code=await Promise.race([closed,pause(60_000).then(()=>'timeout')]);
+    const code=await Promise.race([closed,new Promise(resolve=>setTimeout(resolve,60_000,'timeout').unref())]);
     if(code!==0)throw new Error(`запись терминала не закрыта: ${code}`);
   }finally{spawnSync('tmux',['-S',socket,'kill-server']);fs.rmSync(socket,{force:true});}
   const video=convertQaVideo({from:cast,to:path.join(dir,'session.mp4'),timeout:1_800_000});

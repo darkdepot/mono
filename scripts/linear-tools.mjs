@@ -1024,7 +1024,7 @@ export function stripLinearPaginationArgs(toolName, input = {}) {
 const MONOTEST_PROOF = Object.freeze({
   tool: 'mcp__monotest__GetCurrentUser',
   input: Object.freeze({ select: Object.freeze({ organization: true }) }),
-  path: Object.freeze(['organization', 'name']),
+  path: Object.freeze(['user', 'organization', 'name']),
   equals: 'Mono Test',
 });
 export const MONOTEST_WORKSPACE_PROOFS = Object.freeze({
