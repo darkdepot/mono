@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState } from './qa-gate.mjs';
-import { openQaPass, publishPassFile, recordStep, settlePass, startPass } from './qa-progress.mjs';
+import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
 import { checkQaVideo, convertQaVideo, recordingBeside, RECORDINGS, requireVideoTools } from './qa-video.mjs';
 import { fixtureReport, HOST_PATH, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
