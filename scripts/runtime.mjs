@@ -1958,7 +1958,8 @@ export function redactEnvSecrets(text, env = process.env, route = null) {
 
 export const SECRET_QUERY_PARAM_RE = /^(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)$/i;
 
-const LOG_SECRET_PATTERNS = [
+// Shapes only a secret has: safe on prose.
+export const SECRET_FORMATS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, '$1[REDACTED]@'],
   [/([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)=)[^&#\s"'<>)]+/gi, '$1[REDACTED]'],
@@ -1970,15 +1971,18 @@ const LOG_SECRET_PATTERNS = [
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
   [/\blin_api_[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.?[A-Za-z0-9_-]*/g, '[REDACTED]'],
+];
+// Logs also lose whatever follows a secret-like name, at the price of ordinary words.
+const LOG_SECRET_PATTERNS = [...SECRET_FORMATS,
   [/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
   [/\b((?:[A-Za-z_-]*(?:api[_-]?key|token|secret|passw(?:or)?d|authorization|credential|session)[A-Za-z_-]*)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s;,&)]+)/gi, '$1[REDACTED]'],
 ];
 
 // Mask both live environment/auth secrets and well-known token shapes before writing findings or logs.
-export function redactSecrets(text, env = process.env, route = null) {
+export function redactSecrets(text, env = process.env, route = null, patterns = LOG_SECRET_PATTERNS) {
   let out = redactEnvSecrets(text, env, route);
   if (!out) return out;
-  for (const [pattern, replacement] of LOG_SECRET_PATTERNS) {
+  for (const [pattern, replacement] of patterns) {
     out = out.replace(pattern, replacement);
   }
   return out;

@@ -23,7 +23,7 @@ node "$pack/scripts/workbench.mjs" product
 
 После утверждения идеи открой одну дочернюю сессию проекта через `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя по проекту; в `task` ссылка на проект, кто ведёт, до какого места вести и что вернуть) и скажи владельцу, где она (`skills/orchestrator/references/stages.md`).
 
-Если для этапа выбрана другая программа или модель, его открывает оркестратор отдельной сессией: [этап на другой модели](../skills/orchestrator/references/stages.md#этап-на-другой-модели). Модель Claude в Antigravity требует явного `engine`; этап на Antigravity открывается только в Workbench.
+Если для этапа выбрана другая программа или модель, его открывает оркестратор отдельной сессией: [этап на другой модели](../skills/orchestrator/references/stages.md#этап-на-другой-модели). Модель Claude в Antigravity требует явного `engine`.
 
 Перед запуском или продолжением помощника этапа в Claude Workbench (`mode: "workbench-session"` в ответе `check` значит, что этап идёт отдельной сессией):
 
