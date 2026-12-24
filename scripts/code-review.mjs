@@ -1851,7 +1851,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, promptLimit
     return { ...summary, verdicts: remarks.map(remark => verdicts.get(remark.id)), groups: groups.length, elapsedMs, usage };
   } finally { if (exported) removeReviewTree(exported.root); }
 }
-export function formatReviewReport(record) {
+export function formatReviewReport(record, passed = record.outcome === 'clean') {
   const open = record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status));
   const separate = record.findings.filter(finding => finding.section === 'separate-issue');
   const regular = record.findings.filter(finding => finding.section !== 'separate-issue');
@@ -1870,7 +1870,7 @@ export function formatReviewReport(record) {
     ...(simplifications.length ? ['Можно проще:', ...simplifications.map(item => `- ${item.file}:${item.line}: ${item.title} — ${item.suggestion}`)] : []),
     `Осталось: ${open.length} открытых замечаний; ${record.failures.length} технических сбоев.`,
     ...record.failures.map(failure => `- ${failure.reason}`),
-    record.outcome === 'clean' ? 'Можно идти дальше по обычным проверкам задачи.' : 'Идти дальше пока нельзя: нужны исправления или завершённая проверка.',
+    passed ? 'Можно идти дальше по обычным проверкам задачи.' : 'Идти дальше пока нельзя: нужны исправления или завершённая проверка.',
     'Это ручной отчёт: без допуска ворот, записи в Linear и запуска verify.',
   ].join('\n');
 }
@@ -1890,7 +1890,10 @@ export async function main(argv) {
   const packRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   // The executable pack, never repository/request code, owns prompts and transports.
   const record = await runReviewRound({ ...manualReviewInput(request), packRoot });
-  console.log(argv.includes('--json') ? JSON.stringify(record, null, 2) : formatReviewReport(record));
-  process.exitCode = record.outcome === 'clean' ? 0 : record.outcome === 'not-reviewed' ? 2 : 1;
+  // MONO-1166: the gate's own admission decides; loaded here because gate.mjs imports this module.
+  const { roundOutcome } = await import('./gate.mjs');
+  const passed = ['clean', 'clean-with-successors'].includes(roundOutcome(record, record.round?.number ?? 1, request.risk === 'risky').outcome);
+  console.log(argv.includes('--json') ? JSON.stringify(record, null, 2) : formatReviewReport(record, passed));
+  process.exitCode = passed ? 0 : record.outcome === 'not-reviewed' ? 2 : 1;
 }
 if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 2; });

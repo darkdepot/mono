@@ -1293,6 +1293,30 @@ let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
  assert.equal(f.git('branch','--format=%(refname:short)'),branchesBefore);
 });
 
+// MONO-1166: the manual report uses the gate's own admission, so minor remarks the gate lets through are not a failure.
+test('manual review CLI exits 0 for P3-only remarks and 1 for a proven P1',t=>{
+ const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-review-manual-exit-'));
+ t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
+ const requestFile=path.join(bin,'request.json');fs.writeFileSync(requestFile,JSON.stringify({...f.request,risk:'standard'}));
+ const manual=finding=>{
+  fs.writeFileSync(path.join(bin,'claude'),`#!/usr/bin/env node
+process.stdin.resume();process.stdin.on('end',()=>{
+ console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Bash'],mcp_servers:[]}));
+ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:${JSON.stringify(review([finding]))},usage:{input_tokens:1,output_tokens:1}}));
+});
+`,{mode:0o700});
+  return spawnSync(process.execPath,[path.join(packRoot,'scripts/code-review.mjs'),'--request',requestFile],
+   {cwd:bin,env:{...process.env,PATH:bin+path.delimiter+process.env.PATH},encoding:'utf8'});
+ };
+ const minor=manual({...sample,weight:'P3',danger:false});
+ assert.match(minor.stdout,/Найдено: 1 замечаний/,minor.stderr+minor.stdout);
+ assert.equal(minor.status,0,minor.stderr+minor.stdout);
+ assert.match(minor.stdout,/Можно идти дальше/);
+ const serious=manual({...sample,weight:'P1',danger:true});
+ assert.equal(serious.status,1,serious.stderr+serious.stdout);
+ assert.match(serious.stdout,/Идти дальше пока нельзя/);
+});
+
 // Host round 1 regressions, captured before the D1-D7 repair.
 test('D1: native Claude auth retains Unix login identity without inheriting worker credentials',()=>{
  const old={USER:process.env.USER,LOGNAME:process.env.LOGNAME};
