@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   atomicJson,
@@ -499,4 +499,133 @@ test('Owner halt enforcement, reboot closeout, detached cross-tag rollback recov
   const pubAfterRb = readPublication(f7.root, { home: f7.home, mode: 'work', allowLegacyPub0: false });
   assert.equal(pubAfterRb.number, 2);
   assert.equal(pubAfterRb.version, '1.1.0');
+});
+
+test('MONO-1121: dead operation releases pack-install.lock across all three crash points while keeping a live lock intact', async t => {
+  const f = makeFakeInstallEnv(t, 'mono-1121-lock-reclaim-');
+  const PACK_INSTALL_URL = new URL('./pack-install.mjs', import.meta.url).href;
+  const installLock = path.join(path.dirname(f.root), 'pack-install.lock');
+
+  // Add v1.3.0 to the fake release repo alongside v1.1.0 and v1.2.0.
+  fs.writeFileSync(path.join(f.repo, 'VERSION'), '1.3.0\n');
+  execFileSync('git', ['-C', f.repo, 'add', '.'], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', f.repo, 'commit', '-q', '-m', 'v1.3.0'], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', f.repo, 'tag', 'v1.3.0'], { env: fixtureGitEnv });
+  const sha13 = execFileSync('git', ['-C', f.repo, 'rev-parse', 'HEAD'], { env: fixtureGitEnv, encoding: 'utf8' }).trim();
+  const dir13 = path.join(f.tmp, 'releases/1.3.0');
+  fs.mkdirSync(dir13, { recursive: true });
+  execFileSync('tar', ['-xf', '-', '-C', dir13], {
+    input: execFileSync('git', ['archive', 'v1.3.0'], { cwd: f.repo, env: fixtureGitEnv, maxBuffer: 32 * 1024 * 1024 }),
+  });
+  const rels = readJson(path.join(f.tmp, 'releases.json'));
+  rels['v1.3.0'] = { tag: 'v1.3.0', version: '1.3.0', sha: sha13, folder: dir13 };
+  atomicJson(path.join(f.tmp, 'releases.json'), rels);
+
+  const r11 = await f.runInstall('v1.1.0');
+  assert.equal(r11.outcome, 'installed', JSON.stringify(r11));
+  assert.equal(fs.existsSync(installLock), false);
+
+  const spawnCrashingInstall = (tag, hookCode) => new Promise((resolve, reject) => {
+    const script = `
+      import { installPack } from ${JSON.stringify(PACK_INSTALL_URL)};
+      await installPack({
+        root: ${JSON.stringify(f.root)},
+        repo: ${JSON.stringify(f.repo)},
+        tag: ${JSON.stringify(tag)},
+        config: ${JSON.stringify(f.config)},
+        home: ${JSON.stringify(f.home)},
+        env: process.env,
+        profiles: [${JSON.stringify(f.depot)}],
+        checkLiveClaudeAlive: false,
+        readClock: () => ({ ticks: '2400000000', freq: '24000000', bootUuid: ${JSON.stringify(BOOT_A)} }),
+        ${hookCode}
+      }, { processes: () => [], cwdOf: () => ${JSON.stringify(f.product)}, restartWatcher: async () => {} });
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      env: f.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stderr }));
+  });
+
+  // Crash point 1: before first replacement (onBeforeInspect) -> next install reclaims dead op lock and installs cleanly.
+  const crash1 = await spawnCrashingInstall('v1.2.0', 'onBeforeInspect: () => process.exit(137),');
+  assert.equal(crash1.status, 137, crash1.stderr);
+  assert.equal(fs.existsSync(installLock), true, 'crash 1 must leave pack-install.lock on disk');
+  const lock1 = readJson(installLock);
+  assert.ok(lock1.operationId, 'crash 1 lock must carry operationId');
+  const after1 = await f.runInstall('v1.2.0');
+  assert.equal(after1.outcome, 'installed', `crash 1 recovery failed: ${JSON.stringify(after1)}`);
+  assert.equal(fs.existsSync(installLock), false, 'crash 1 lock must be released');
+
+  // Crash point 2: after readyAt (onAfterBanStep write-readyAt) -> resumedPostReadyAt releases lock and unblocks next install.
+  const crash2 = await spawnCrashingInstall('v1.3.0', 'onAfterBanStep: ({ step }) => { if (step === "write-readyAt") process.exit(137); },');
+  assert.equal(crash2.status, 137, crash2.stderr);
+  assert.equal(fs.existsSync(installLock), true, 'crash 2 must leave pack-install.lock on disk');
+  const lock2 = readJson(installLock);
+  assert.ok(lock2.operationId, 'crash 2 lock must carry operationId');
+  const after2 = await f.runInstall('v1.3.0');
+  assert.equal(after2.outcome, 'installed', `crash 2 recovery failed: ${JSON.stringify(after2)}`);
+  assert.equal(after2.finalizedWithoutReplacement, true);
+  assert.equal(fs.existsSync(installLock), false, 'crash 2 recovery must release pack-install.lock');
+
+  // Crash point 3a: between final progress write (write-progress-outcome) and lock release.
+  const crash3a = await spawnCrashingInstall('v1.2.0', 'onAfterBanStep: ({ step }) => { if (step === "write-progress-outcome") process.exit(137); },');
+  assert.equal(crash3a.status, 137, crash3a.stderr);
+  assert.equal(fs.existsSync(installLock), true, 'crash 3a must leave pack-install.lock on disk');
+  const after3a = await f.runInstall('v1.3.0');
+  assert.equal(after3a.outcome, 'installed', `crash 3a recovery failed: ${JSON.stringify(after3a)}`);
+  assert.equal(fs.existsSync(installLock), false, 'crash 3a lock must be released');
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.3.0');
+
+  // Crash point 3b: after closeOperation removed operation.json, before finally released pack-install.lock.
+  const closedOp = readOperationById(f.root, after3a.operationId);
+  assert.equal(closedOp?.open, false);
+  atomicJson(installLock, {
+    pid: 999791, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999791,
+    lockId: 'dead-closed-lock-3b', operationId: closedOp.id, bootUuid: BOOT_A,
+  });
+  const after3b = await f.runInstall('v1.2.0');
+  assert.equal(after3b.outcome, 'installed', `crash 3b recovery failed: ${JSON.stringify(after3b)}`);
+  assert.equal(fs.existsSync(installLock), false, 'crash 3b lock must be released');
+
+  // Live lock protection: a real live process holding pack-install.lock MUST NEVER be evicted even if its operation is closed.
+  const liveChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true, stdio: 'ignore',
+  });
+  t.after(() => { try { process.kill(-liveChild.pid, 'SIGKILL'); } catch {} });
+  const liveStart = processStart(liveChild.pid);
+  const liveGroup = processGroupOf(liveChild.pid) ?? liveChild.pid;
+  const closedOp2 = readOperationById(f.root, after3b.operationId);
+  const liveLockRecord = {
+    pid: liveChild.pid, procStart: liveStart, processGroup: liveGroup,
+    lockId: 'live-holder-must-stay', operationId: closedOp2.id, bootUuid: BOOT_A,
+  };
+  atomicJson(installLock, liveLockRecord);
+  const blockedByLive = await f.runInstall('v1.3.0');
+  assert.equal(blockedByLive.code, 1, `live lock must block install: ${JSON.stringify(blockedByLive)}`);
+  assert.equal(blockedByLive.outcome, 'stopped');
+  assert.match(blockedByLive.reason ?? '', /operation locked/i);
+  assert.equal(fs.existsSync(installLock), true, 'live lock file must remain on disk');
+  assert.equal(readJson(installLock).lockId, liveLockRecord.lockId, 'live lock holder must be untouched');
+
+  // Live lock + open collecting operation: createOperation must keep BOTH operation.json and pack-install.lock intact.
+  const liveCollectOp = createOperation(f.root, {
+    id: 'op-live-collecting', tag: 'v1.2.0', version: '1.2.0', sha: rels['v1.2.0'].sha,
+    productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: liveChild.pid, procStart: liveStart, processGroup: liveGroup },
+  }).operation;
+  updateOperation(f.root, liveCollectOp.id, d => {
+    d.phase = 'collecting';
+    d.outcome = 'installed';
+    d.readyAt = new Date().toISOString();
+  });
+  atomicJson(installLock, { ...liveLockRecord, lockId: 'live-collecting-lock', operationId: liveCollectOp.id });
+  const blockedByLiveCollect = await f.runInstall('v1.3.0');
+  assert.equal(blockedByLiveCollect.code, 1, JSON.stringify(blockedByLiveCollect));
+  assert.equal(blockedByLiveCollect.errorCode, 'EOPOPEN');
+  assert.equal(readOperation(f.root)?.id, liveCollectOp.id, 'live collecting operation.json must stay open');
+  assert.equal(readJson(installLock).lockId, 'live-collecting-lock', 'live collecting lock must stay untouched');
 });

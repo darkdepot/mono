@@ -689,3 +689,75 @@ test('MONO-1090 Astra #6: EOPOPEN race during installPack puts B into waiting (n
   assert.equal(resC.code, 0);
   assert.equal(resC.state, 'active');
 });
+
+test('MONO-1121: post-decision crash on v1.2.0 followed by v1.3.0 finishes v1.2.0, installs v1.3.0, and never marks a mismatched tag active', async t => {
+  const f = makeWorkspace(t, 'mono-1121-post-decision-next-');
+  const commonOverrides = {
+    uid: 501,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+    readClock: () => makeClock(100),
+    installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  };
+
+  // 1. Start from clean v1.1.0.
+  const r11 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const run11 = await runBackgroundUpdate({ root: f.root, requestId: r11.requestId, home: f.home, env: f.env }, commonOverrides);
+  assert.equal(run11.code, 0, JSON.stringify(run11));
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.1.0');
+
+  // 2. Crash v1.2.0 right after decision `installed` and BEFORE readyAt.
+  const r12 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const crashScript = `
+    import { runBackgroundUpdate } from ${JSON.stringify(PACK_UPDATE_SCRIPT)};
+    await runBackgroundUpdate(
+      { root: ${JSON.stringify(f.root)}, requestId: ${JSON.stringify(r12.requestId)}, home: ${JSON.stringify(f.home)}, env: process.env },
+      {
+        readClock: () => ({ ticks: '200000', freq: '1000', bootUuid: ${JSON.stringify(BOOT_A)} }),
+        installInputExtra: { jqBin: ${JSON.stringify(f.jqBin)}, onAfterDecision: () => process.exit(137) },
+        installOverrides: { processes: () => [], cwdOf: () => ${JSON.stringify(f.tmp)}, restartWatcher: async () => {}, checkLogin: false },
+      }
+    );
+  `;
+  const crashed = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', crashScript], { env: f.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stderr }));
+  });
+  assert.equal(crashed.status, 137, crashed.stderr);
+  assert.equal(readOperation(f.root)?.tag, 'v1.2.0');
+  assert.equal(readOperation(f.root)?.outcome, 'installed');
+  assert.equal(readOperation(f.root)?.readyAt, null);
+
+  // 3. Request v1.3.0: must finish v1.2.0 AND continue to install v1.3.0 so active reflects actual v1.3.0!
+  const r13 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v13.tag, commit: f.v13.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const run13 = await runBackgroundUpdate({ root: f.root, requestId: r13.requestId, home: f.home, env: f.env }, {
+    ...commonOverrides,
+    readClock: () => makeClock(205),
+  });
+  assert.equal(run13.code, 0, JSON.stringify(run13));
+  assert.equal(run13.state, 'active');
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.3.0', 'must actually install requested v1.3.0, not stop at v1.2.0');
+  assert.equal(readJson(path.join(f.root, 'workbench/ready.json')).version, '1.3.0');
+  assert.equal(readJson(updateActivePath(f.root)).version, '1.3.0');
+  assert.equal(readOperation(f.root), null);
+  assert.equal(fs.existsSync(path.join(path.dirname(f.root), 'pack-install.lock')), false);
+
+  // 4. Direct pack-update guard: if installPack reports installed for a different tag/version, NEVER write active for the requested tag.
+  const f2 = makeWorkspace(t, 'mono-1121-mismatch-guard-');
+  const reqMismatch = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v13.tag, commit: f2.v13.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  const resMismatch = await runBackgroundUpdate({ root: f2.root, requestId: reqMismatch.requestId, home: f2.home, env: f2.env }, {
+    installPack: async () => ({
+      code: 0, outcome: 'installed', tag: f2.v12.tag, version: '1.2.0', sha: f2.v12.sha,
+      places: [{ kind: 'claude', place: f2.claude, expected: '1.2.0', actual: '1.2.0', verified: true, folders: [] }],
+    }),
+  });
+  assert.equal(resMismatch.code, 1, `mismatched installed version must fail, not mark active: ${JSON.stringify(resMismatch)}`);
+  assert.equal(resMismatch.state, 'failed');
+  assert.equal(fs.existsSync(updateActivePath(f2.root)), false, 'active.json must NOT be written for unapplied tag');
+  const retryEnq = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v13.tag, commit: f2.v13.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  assert.equal(retryEnq.alreadyActive ?? false, false, 'repeat enqueue must not claim alreadyActive after mismatch failure');
+  assert.notEqual(retryEnq.requestId, reqMismatch.requestId, 'repeat enqueue must create a new request after failed mismatch');
+});

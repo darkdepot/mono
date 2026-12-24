@@ -1254,6 +1254,8 @@ async function installMultiPlace(input, overrides = {}) {
     if (options.commit && expected.sha.toLowerCase() !== String(options.commit).toLowerCase()) {
       throw new Error(`тег ${expected.tag} указывает на ${expected.sha}, ожидался коммит ${options.commit}`);
     }
+    result.tag = expected.tag;
+    result.version = expected.version;
     result.sha = expected.sha;
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
     const activeCodex = path.resolve(options.codexHome || options.env.CODEX_HOME || path.join(options.home, '.codex'));
@@ -1304,6 +1306,7 @@ async function installMultiPlace(input, overrides = {}) {
     let resumedIncompleteRollback = false;
     let resumedPostDecision = false;
     let resumedPostReadyAt = false;
+    let switchedToPriorOp = false;
     let u5Selection = null;
     // Persist ONLY the actually used source (never MONO_PACK_SOURCE or unused --source when `--repo` was used)
     // and always strip embedded URL credentials (userinfo and secret query params) before writing to disk.
@@ -1431,8 +1434,15 @@ async function installMultiPlace(input, overrides = {}) {
       }
       // Blocker #7 & T7 Probe 19: when resuming a dead prior operation of another tag (rollback or post-decision),
       // finish that prior tag FIRST before installing any new tag!
-      if ((resumedIncompleteRollback || resumedPostDecision || resumedPostReadyAt || activeOp.rollbackIntent) && activeOp.tag && activeOp.tag !== expected.tag) {
+      switchedToPriorOp = Boolean(
+        (resumedIncompleteRollback || resumedPostDecision || resumedPostReadyAt || activeOp.rollbackIntent) &&
+        activeOp.tag && activeOp.tag !== expected.tag,
+      );
+      if (switchedToPriorOp) {
         expected = target(activeOp.tag);
+        result.tag = expected.tag;
+        result.version = expected.version;
+        result.sha = expected.sha;
         result.finishedPriorOperation = activeOp.id;
       }
       result.operationId = activeOp.id;
@@ -1513,38 +1523,82 @@ async function installMultiPlace(input, overrides = {}) {
       }
     };
 
+    // Release pack-install.lock left behind by a previously closed, proven-dead operation.
+    // Never touches a live holder (reclaimLock checks lockTreeDead) or an open operation's lock.
+    const releaseDeadClosedOperationLock = (lockFile, opRoot, currentOpId = null) => {
+      if (!opRoot || !fs.existsSync(lockFile)) return;
+      let holder = null;
+      try { holder = readJson(lockFile); } catch { return; }
+      if (!holder?.operationId || holder.operationId === currentOpId) return;
+      const lockOp = (() => { try { return readOperationById(opRoot, holder.operationId); } catch { return null; } })();
+      if (!lockOp || lockOp.open !== false) return;
+      reclaimLock(lockFile, { callerOperationId: lockOp.id, operation: lockOp });
+    };
+    const continueRequestedTag = async priorOpId => {
+      if (!switchedToPriorOp || options.operationId || options.mode === 'rollback') return null;
+      if (!wb || readOperation(wb.root)) return null;
+      releaseRepo?.cleanup();
+      releaseRepo = null;
+      const next = await installMultiPlace(input, overrides);
+      if (next && !next.finishedPriorOperation) next.finishedPriorOperation = priorOpId;
+      return next;
+    };
+    if (!options.checkAdmission) {
+      releaseDeadClosedOperationLock(installLock, wb?.root ?? root, activeOp?.id ?? null);
+    }
+
     // T7 (Probe 19, «Фаза отката в файле» row 5): crash between readyAt and writing progress.outcome.
     // Finish writing progress.outcome, progress.workbench.active and verified places with 0 replacement commands and return cleanly.
     if (activeOp && resumedPostReadyAt) {
       const pf = path.join(root, 'landing/install', `${expected.tag}.progress.json`);
-      const prog = fs.existsSync(pf) ? readJson(pf) : null;
-      let resolvedPlaces = hydrateFinalPlaces(activeOp, prog);
-      const resolvedWorkbench = prog?.workbench?.active ?? (fs.existsSync(wb.file) ? readJson(wb.file) : null);
-      ensureRecoveredProgress(pf, prog, { outcome: activeOp.outcome, resolvedPlaces, resolvedWorkbench });
-      let releaseStore = null;
-      let codexMeta = null;
-      if (activeOp.outcome === 'installed') {
-        releaseStore = publishToReleaseStore(options, expected, { places: resolvedPlaces });
-        const recCodex = finalizeRecoveredStoreCodex(pf, prog, resolvedPlaces, releaseStore);
-        resolvedPlaces = recCodex.places;
-        codexMeta = recCodex.codexMeta;
-      }
-      if (resolvedPlaces.length && (!Array.isArray(activeOp.places) || !activeOp.places.length || codexMeta)) {
+      const recovered = await withLock(installLock, async () => {
+        const prog = fs.existsSync(pf) ? readJson(pf) : null;
+        let resolvedPlaces = hydrateFinalPlaces(activeOp, prog);
+        const resolvedWorkbench = prog?.workbench?.active ?? (fs.existsSync(wb.file) ? readJson(wb.file) : null);
+        ensureRecoveredProgress(pf, prog, { outcome: activeOp.outcome, resolvedPlaces, resolvedWorkbench });
+        let releaseStore = null;
+        let codexMeta = null;
+        if (activeOp.outcome === 'installed') {
+          releaseStore = publishToReleaseStore(options, expected, { places: resolvedPlaces });
+          const recCodex = finalizeRecoveredStoreCodex(pf, prog, resolvedPlaces, releaseStore);
+          resolvedPlaces = recCodex.places;
+          codexMeta = recCodex.codexMeta;
+        }
+        if (resolvedPlaces.length && (!Array.isArray(activeOp.places) || !activeOp.places.length || codexMeta)) {
+          try {
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.places = resolvedPlaces;
+              if (resolvedWorkbench) op.workbench = resolvedWorkbench;
+              if (codexMeta) Object.assign(op, codexMeta);
+            });
+          } catch { /* ignore */ }
+        }
+        return { resolvedPlaces, resolvedWorkbench, releaseStore, codexMeta };
+      }, {
+        reclaim: true,
+        operationId: activeOp.id,
+        bootUuid: activeOp.bootUuid,
+        reclaimOptions: { callerOperationId: activeOp.id, operation: activeOp },
+      });
+      if (switchedToPriorOp && !options.operationId && options.mode !== 'rollback') {
         try {
-          activeOp = updateOperation(wb.root, activeOp.id, op => {
-            op.places = resolvedPlaces;
-            if (resolvedWorkbench) op.workbench = resolvedWorkbench;
-            if (codexMeta) Object.assign(op, codexMeta);
+          closeOperation(wb.root, activeOp.id, {
+            outcome: activeOp.outcome,
+            exitKind: 'handedOver',
+            collected: true,
+            removeActiveFile: true,
           });
         } catch { /* ignore */ }
+        const next = await continueRequestedTag(activeOp.id);
+        if (next) return next;
       }
       return {
         ...result,
-        places: resolvedPlaces,
-        ...(resolvedWorkbench ? { workbench: resolvedWorkbench } : {}),
-        ...(releaseStore ? { releaseStore } : {}),
-        ...(releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: releaseStore.entrypointWarnings } : {}),
-        ...(codexMeta ?? {}),
+        places: recovered.resolvedPlaces,
+        ...(recovered.resolvedWorkbench ? { workbench: recovered.resolvedWorkbench } : {}),
+        ...(recovered.releaseStore ? { releaseStore: recovered.releaseStore } : {}),
+        ...(recovered.releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: recovered.releaseStore.entrypointWarnings } : {}),
+        ...(recovered.codexMeta ?? {}),
         code: activeOp.outcome === 'installed' || (options.mode === 'rollback' && activeOp.outcome === 'rolled-back') ? 0 : 1,
         outcome: activeOp.outcome,
         readyAt: activeOp.readyAt,
@@ -1607,6 +1661,8 @@ async function installMultiPlace(input, overrides = {}) {
             removeActiveFile: true,
           });
         }
+        const next = await continueRequestedTag(activeOp.id);
+        if (next) return next;
         return {
           ...result,
           places: resolvedPlaces,
@@ -3080,6 +3136,10 @@ async function installMultiPlace(input, overrides = {}) {
       bootUuid: activeOp?.bootUuid,
       reclaimOptions: activeOp ? { callerOperationId: activeOp.id, operation: activeOp } : null,
     });
+    if (lockOutcome?.outcome === 'rolled-back' || lockOutcome?.outcome === 'installed') {
+      const next = await continueRequestedTag(activeOp?.id ?? result.finishedPriorOperation);
+      if (next) return next;
+    }
     return lockOutcome;
   } catch (error) {
     let restoreError;

@@ -467,8 +467,13 @@ export function createOperation(root, {
       }
       // MONO-1090: Adoption collection is removed — any legacy open operation left in
       // `collecting` (readyAt already written) is archived and closed immediately so the
-      // next update proceeds without EOPOPEN.
-      if (existing.phase === 'collecting' && !existing.collected) {
+      // next update proceeds without EOPOPEN, unless a live installer still holds its lock.
+      const lockBelongsToExisting = (() => {
+        const rawLock = readRegularFile(path.join(resolvedProductsRoot, 'pack-install.lock'));
+        if (!rawLock) return false;
+        try { return JSON.parse(rawLock)?.operationId === existing.id; } catch { return false; }
+      })();
+      if (existing.phase === 'collecting' && !existing.collected && (dead || !lockBelongsToExisting)) {
         const closed = {
           ...existing,
           phase: 'closed',
