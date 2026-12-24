@@ -35,7 +35,7 @@ description: >-
 
 2. **Проверка и коммит**: прогони целевую проверку или выбранный сценарий на текущем diff и закоммить изменения.
 3. **Черновик PR**: открой или обнови черновик PR командой `scripts/ship-pr.mjs open` (или `push`).
-4. **Запрос круга ревью**: запиши `reports/<ISSUE>-round-a<N>.json` для ролей [role:code-review](<корень>/references/model-policy.md#roles) и [role:code-review-checker](<корень>/references/model-policy.md#roles) (при `ciVerification` передавай `workerVerification` только на запасном пути `fallback`).
+4. **Запрос круга ревью**: запиши `reports/<ISSUE>-round-a<N>.json` для роли [role:code-review](<корень>/references/model-policy.md#roles) (при `ciVerification` передавай `workerVerification` только на запасном пути `fallback`).
 5. **Ожидание результата**: дождись ответа коллектора одной прямой командой `delivery-state.mjs wait-round`.
 6. **Подтверждение квитанции**: проверь квитанцию командой `gate.mjs preflight` (`collect: false`) на точном `HEAD`. Лимит: 2 строгих круга + 1 перепроверка `recheck-only`, остаток уходит в одну задачу Triage; ручной сертификат в Linear не нужен.
 

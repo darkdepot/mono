@@ -5325,7 +5325,7 @@ const REVIEW_ROUTES = new Map([
   ["tiny", "low"], ["standard", "medium"], ["deep", "high"],
   ["risky", "high"], ["risky with critical escalation", "xhigh"],
 ]);
-const REVIEW_ROUND_ROLES = ["code-review", "code-review-checker"];
+const REVIEW_ROUND_ROLES = ["code-review"];
 // The legacy autoreview role keeps its routes in its policy effort cell (old pins must re-resolve byte for byte).
 const LEGACY_REVIEW_EFFORT = [...REVIEW_ROUTES].map(([key, effort]) => `${key === "risky with critical escalation" ? "riskyCritical" : key}: ${effort}`).join("; ");
 const NORMATIVE_MODEL_SECTIONS = [
@@ -5522,7 +5522,7 @@ function checkModelPolicy(base) {
   }
   for (const [file, section, roles] of NORMATIVE_MODEL_SECTIONS) binding(file, modelSection(body(file), section), roles);
   const deliveryFile = "skills/delivery/SKILL.md";
-  binding("skills/review/references/code.md", body("skills/review/references/code.md"), ["code-review", "code-review-checker"]);
+  binding("skills/review/references/code.md", body("skills/review/references/code.md"), REVIEW_ROUND_ROLES);
   const delivery = body(deliveryFile);
   const reviewStep = modelSection(delivery, "Порядок работы") ?? "";
   binding(deliveryFile, reviewStep, REVIEW_ROUND_ROLES);
@@ -5735,7 +5735,7 @@ async function validateModelPolicyFixtures() {
       change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "b")));
       change("skills/delivery/SKILL.md", (text) => text + `\n${roles.get("worker-default").model}\n`);
     }, "skills/delivery/SKILL.md: executable model id outside policy");
-    negative("AE3 wrong existing role", () => change("skills/delivery/SKILL.md", (text) => text.replace(marker("code-review"), marker("worker-default"))), "role binding must be code-review, code-review-checker");
+    negative("AE3 wrong existing role", () => change("skills/delivery/SKILL.md", (text) => text.replace(marker("code-review"), marker("worker-default"))), "role binding must be code-review;");
     negative("AE4 duplicate role", () => change(MODEL_POLICY_PATH, (text) => row(text, "worker-default", (line) => `${line}\n${line}`)), "duplicate role worker-default");
     negative("AE4 unknown role", () => change("README.md", (text) => text + `\n${link("unknown-reviewer")}\n`), "unknown role unknown-reviewer");
     const legacyCell = roles.get("autoreview").effort;
