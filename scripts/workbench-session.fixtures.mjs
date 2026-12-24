@@ -973,14 +973,14 @@ test('MONO-1216: a QA session of its own opens, runs, reports and continues a pa
   fs.copyFileSync(launch.mainVideo, attachment);
   assert.equal(ok(cmd('confirm-publication', ...id, '--comment-id', 'c1', '--body-file', write(path.join(f.root, 'body.md'), body.stdout),
     '--attachment-id', 'v1', '--downloaded-file', attachment)).commentId, 'c1');
+  assert.equal(ok(open('--session', f.registration.sessionId)).launch.session, f.registration.sessionId);
 });
 
 test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to a confirmed publication', t => {
-  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
-  // A Codex process: no Claude registration and no Claude profile, only the thread id that the QA instruction passes on.
+  const f = fixture(t, 'claude-depot', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
+  // A Codex process: no Claude registration. The QA instruction passes on its thread id and the profile folder of the orchestrator.
   const thread = '019a0000-0000-7000-8000-000000000001';
   fs.rmSync(f.sessionFile);
-  delete f.env.CLAUDE_CONFIG_DIR;
   f.env.CODEX_THREAD_ID = f.env.CLAUDE_SESSION_ID = thread;
   const head = '1'.repeat(40);
   const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });

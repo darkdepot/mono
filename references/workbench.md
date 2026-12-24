@@ -90,14 +90,14 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 3. **Запуск**: `spawn_agent` с `relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target` (программа) и `model` (`id`) из списка, `effort` роли. Свою копию продукта QA создаст сама через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
    - прочитать целиком и выполнить `<корень>/skills/qa/SKILL.md` и этот раздел, скрипты Mono запускать только из этого корня;
-   - корень пака, `root`, `config`, ссылка на задачу, её `issueId` и `projectId`, `head`, `base`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки, если она идёт, для `mobile` id заявки `sim-seats.mjs hold`;
+   - корень пака, для Codex папка своего профиля (`$CLAUDE_CONFIG_DIR`, без неё `~/.claude`), `root`, `config`, ссылка на задачу, её `issueId` и `projectId`, `head`, `base`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки, если она идёт, для `mobile` id заявки `sim-seats.mjs hold`;
    - тестовый адрес, аккаунт и пространство из рецепта и строка «Никаких тестовых записей на боевом»;
    - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
 4. **Архив**: после ответа сессии проверь результат `confirm-publication` и комментарий в Linear, затем вызови `archive_agent` с `stop: true`. Не опубликовано: напиши в ту же сессию через `message_agent`, в архив не убирай. Перепроверка новой сборки идёт новой сессией.
 
 Дальше работает сессия QA:
 
-1. На Codex ставь `CLAUDE_SESSION_ID="$CODEX_THREAD_ID"` перед каждой командой Mono: по этой переменной Mono узнаёт сессию Workbench. Назови сессию, войди по началу этого файла и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
+1. На Codex ставь `CLAUDE_SESSION_ID="$CODEX_THREAD_ID" CLAUDE_CONFIG_DIR="<папка профиля из задания>"` перед каждой командой Mono: по ним Mono узнаёт сессию Workbench и её пак. Назови сессию, войди по началу этого файла и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
 2. Подготовь ожидания по [правилам выше](#worker-and-qa-assignments) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани через `qa.mjs publish --part expected`.
 3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход: `qa.mjs open --config <config> --family <claude|gpt> --model <модель> --effort <усилие> --session <id> --target <target> --main-video <evidenceRoot>/<scope>-main.mp4` (для `no-behavior` вместо видео `--video-omission-reason <причина>`). `<id>` это `$CLAUDE_CODE_SESSION_ID` или `$CODEX_THREAD_ID`, он остаётся в записи запуска. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
 4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web` или `mobile`, с записью видео. Передавай `--launch-id <launch.id>` в `copy`, `progress` и `publish --part report`. После паузы или остановки сначала выполни `check-owner` с теми же `--config`, `--family`, `--model`, `--effort`, `--session`, `--target` и `--launch-id <launch.id>`, затем `progress start` (кроме короткой проверки).
