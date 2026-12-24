@@ -263,7 +263,7 @@ test('MONO-1224: Workbench opens QA and a scout on GPT', async t => {
   const view = role => launchView({ role, host: 'claude-code', file, workbench: true });
   assert.equal((await view('qa')).problem, null);
   assert.equal((await view('scout')).problem, null);
-  liveProfile(t, root)({ a: { roles: { qa: { engine: 'claude', model: 'claude-fixture-9' } } } });
+  liveProfile(t, root)({ a: { roles: { qa: { engine: 'claude', model: REVIEWER } } } });
   assert.equal((await view('qa')).problem, null, 'the QA session takes a full model name');
 });
 
