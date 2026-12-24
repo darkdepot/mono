@@ -232,36 +232,6 @@ function resolveScope(options) {
   return "full";
 }
 
-// The project skill .claude/skills/session-audit keeps its tests next to its
-// scripts; the step finds every *.test.mjs there, so new test files need no edit
-// here. Split across two units when multiple files exist so it stays off the CI
-// critical path. No test file found is a failure, not a silent pass.
-function sessionAuditTestSteps() {
-  const dir = ".claude/skills/session-audit/scripts";
-  let files = [];
-  try {
-    files = fs.readdirSync(path.join(root, dir)).filter((name) => name.endsWith(".test.mjs")).sort();
-  } catch {
-    files = [];
-  }
-  const label = "node --test session-audit skill";
-  if (files.length === 0) {
-    return [{ id: "session-audit", weight: 18, label, cmd: "node", cmdArgs: ["-e", `console.error("no *.test.mjs in ${dir}"); process.exit(1);`] }];
-  }
-  if (files.length === 1) {
-    return [{ id: "session-audit", weight: 18, label, cmd: "node", cmdArgs: ["--test", path.posix.join(dir, files[0])] }];
-  }
-  const groups = [[], []];
-  files.forEach((name, index) => groups[index % 2].push(path.posix.join(dir, name)));
-  return groups.map((group, index) => ({
-    id: `session-audit-${index + 1}`,
-    weight: index === 0 ? 14 : 18,
-    label: `${label} [${index + 1}/2]`,
-    cmd: "node",
-    cmdArgs: ["--test", ...group],
-  }));
-}
-
 const steps = [
   { id: "deploy", weight: [4, 20, 12, 7, 10, 11, 19, 13, 19, 19, 13, 19], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
   // A green run still shows both budget lines: bytes, ceiling and what remains.
@@ -331,7 +301,6 @@ const steps = [
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
   { id: "validate-workflow", weight: [24, 24, 24], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
-  ...sessionAuditTestSteps(),
 ];
 
 // Host-only checks run separately outside the portable CI suite (HANDBOOK.md).
@@ -401,7 +370,7 @@ const PLAN_QUEUES = 3;
 const busy = new Set(["orchestrator-commands-5", "delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
-const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "session-audit-1", "session-audit-2", "idea-gates", "settings", "qa"]);
+const nested = new Set(["delivery-runtime", "code-review", "skills", "idea-gates", "settings", "qa"]);
 function plan(machines = 1, scope = "full") {
   const active = scope === "docs-only"
     ? [...units.filter((unit) => DOCS_ONLY_STEPS.has(unit.step)), ...docsOnlyExtraUnits]

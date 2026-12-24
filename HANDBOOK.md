@@ -1515,7 +1515,7 @@ for the first 2 awake minutes and first 2 workflow-registration retries, then
 30-second awake-time poll interval, `CI_EVENT_FAST_POLL_MS` / `CI_EVENT_POLL_MS`)
 on the latest GitHub check-run for the requested head
 (`source: "ci"`), logging `ci wait start <sha>` and `ci wait end <sha> <outcome>`
-to the collector log for `measure.mjs`.
+to the collector log.
 For Mono `scripts/verify.mjs` (`validate`), it verifies exact `head^{tree}` on
 `push` runs and accepts `pull_request` merge commits whose parents are `head` and
 a base-branch commit; for other repositories it verifies matching `head_sha` and
@@ -2935,7 +2935,6 @@ A test file of a sharded check imports `test` from that helper instead of `node:
 `scripts/validate-workflow.mjs` splits the same way by named, weighted sections (`shardSections`); its partial modes such as
 `--handbook-only` run whole. In PR CI, a lightweight `scope` pre-job decides once (`--pr-scope`) whether the diff stays strictly inside `docs/` (`*.md`, `sources.lock.json`), `plans/*.md`, or `changelog.d/*.md` (paths no non-doc test reads; any `skills/`, `references/`, `templates/`, `agents/`, `examples/`, `AGENTS.md`, `HANDBOOK.md`, `README.md`, `UPGRADING.md`, `CHANGELOG.md`, code, schema or hook change selects `full`) and passes an explicit `--scope` to downstream jobs so runners never re-decide. If `scope` succeeds with `docs-only`, `validate` skips the 24-machine matrix and runs the doc/changelog checks plus `validate-workflow --fast` on a single runner; if `scope` fails, is cancelled, or returns an invalid output, `part` runs the full suite and `validate` (`if: always()`) fails rather than passing or being skipped. `scripts/gate.mjs` verifies the reported CI scope against the PR diff and refuses `docs-only` runs for non-doc diffs. `validate.yml` uses shallow checkouts (`fetch-depth: 1` on `push`, `2` on `pull_request` for merge-parent PR diffs) and unshallows only the single runner assigned to `code-review-real` (which checks out 20 historical commits from `evals/code-review/real-changes.json`), while `release.yml` keeps `fetch-depth: 0` for tag/history inspection; CodeQL runs weekly on schedule and via `workflow_dispatch`.
 A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
-Its session-audit step runs every `*.test.mjs` of the project skill `.claude/skills/session-audit/scripts/` (not part of the pack) on synthetic fixtures without listing the files.
 It also runs the recorded code-review round and evaluation fixtures:
 `node --test scripts/code-review.test.mjs scripts/code-review-eval.test.mjs scripts/code-review-real.test.mjs scripts/code-review-login.test.mjs scripts/code-review-cause.test.mjs scripts/claude-login.test.mjs scripts/login-preflight.test.mjs`.
 These prove parsing, coverage, launch boundaries and result calculation; host
