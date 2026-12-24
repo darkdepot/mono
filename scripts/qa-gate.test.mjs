@@ -966,19 +966,19 @@ test('MONO-521 AE3: a pass cut by the request limit waits, resumes from the firs
   assert.deepEqual(readRemarks(f.root, f.issue).map(remark => [remark.id, remark.item, remark.artboard, remark.mode]), [[`V-${f.head.slice(0, 12)}-p1-R1`, 'L1', '01', 'light']]);
 });
 
-test('MONO-521 another key (recipe, expectations) starts a full pass with a new number; the old file is kept closed', t => {
+test('MONO-521 another key (recipe, expectations) starts the current list from nothing under a new number; the old file is kept closed', t => {
   const f = passGate(t);
   startPass({ ...f.base, config: f.config, now: at(0) });
   recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(1) });
   pausePass({ ...f.base, reason: 'stand', now: at(2), journal: null });
   const config = { ...f.config, qa: { ...f.config.qa, start: 'node --version --changed' } };
   const restarted = startPass({ ...f.base, config, now: at(10) });
-  assert.deepEqual([restarted.action, restarted.pass, restarted.next], ['start', 2, 'A1'], 'a changed recipe: full pass');
+  assert.deepEqual([restarted.action, restarted.pass, restarted.next], ['start', 2, 'A1'], 'a changed recipe: nothing is kept');
   const old = JSON.parse(fs.readFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-progress-1.json'), 'utf8'));
   assert.deepEqual([old.closedBy, old.closedAt, Object.keys(old.results)], ['key-changed', at(10), ['A1']]);
   f.expected.expectedItems[2].expectation = 'The total shows the sum in the account currency.'; f.save();
   const third = startPass({ ...f.base, config, now: at(20) });
-  assert.deepEqual([third.action, third.pass, third.next], ['start', 3, 'A1'], 'changed expectations: full pass');
+  assert.deepEqual([third.action, third.pass, third.next], ['start', 3, 'A1'], 'changed expectations: nothing is kept');
   // A complete report of pass 2 on the same build does not close pass 3.
   for (const item of f.cert.items) if (item.id === 'V2') item.expectation = f.expected.expectedItems[2].expectation;
   f.publish(2);
