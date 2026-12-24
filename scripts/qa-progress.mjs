@@ -264,8 +264,7 @@ function stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result
   need(stand === "failed" ? result === undefined : (item === undefined) === (result === undefined), "a step with a result names its item");
   if (result !== undefined) {
     need(RESULTS.includes(result), `result must be ${RESULTS.join(", ")}`);
-    const known = expectedOf(root, issue, head, scope).expectedItems.find(entry => entry.id === item);
-    need(known, `unknown item ${item}`);
+    need(expectedOf(root, issue, head, scope).expectedItems.some(entry => entry.id === item), `unknown item ${item}`);
     const files = (evidence ?? []).map(name => path.resolve(name));
     for (const name of files) need(fs.statSync(name, { throwIfNoEntry: false })?.size > 0, `evidence is missing or empty: ${name}`);
     progress.results[item] = { result, at: now, ...(files.length ? { evidence: files } : {}), ...(reason ? { reason } : {}) };
