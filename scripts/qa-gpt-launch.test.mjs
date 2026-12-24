@@ -196,6 +196,11 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     assert.equal(fs.readFileSync(path.join(inputs.copy, 'product.txt'), 'utf8'), 'exact checked head');
     fs.writeFileSync(${JSON.stringify(modelCalls)}, JSON.stringify({ args, cwd: process.cwd(), temp: process.env.TMPDIR,
       launch, inputs, prompt, home: process.env.CODEX_HOME, keyReceived: Boolean(process.env.OPENAI_API_KEY) }));
+    if (process.env.MONO_TEST_CODEX_HOLD && fs.existsSync(process.env.MONO_TEST_CODEX_HOLD)) {
+      fs.writeFileSync(process.env.MONO_TEST_CODEX_HOLD + '.ready', JSON.stringify({ pid: process.pid, workspace: path.dirname(inputs.copy), launchId: launch.id }));
+      setInterval(() => {}, 1000);
+      return;
+    }
     const thread = '12345678-9012-3456-7890-123456789012', turn = 'fixture-turn';
     const rollout = [
       { type: 'session_meta', payload: { id: thread } },
@@ -714,4 +719,40 @@ test('MONO-669: publication returns a safe Codex startup reason without publishi
     assert.doesNotMatch(result.stdout + result.stderr, /do-not-expose|linear\.invalid/);
     assert.equal(reportCertificate(f.read(outcome.reportFile)).verdict, 'passed');
   }
+});
+
+test('MONO-1179: SIGKILL of launch-gpt during Codex leaves workspace that the next launch removes even when it fails', async t => {
+  const f = fixture(t, { tester: 'bad expectation' }), hold = f.write('hold-codex', ''), ready = hold + '.ready', pids = [], dirs = [];
+  t.after(() => { for (const p of pids) try { process.kill(p, 'SIGKILL'); } catch {} for (const d of dirs) try { fs.rmSync(d, { recursive: true, force: true }); } catch {} });
+  const env = { ...f.env, MONO_HOUSEKEEP_BACKGROUND: '1', MONO_TEST_CODEX_HOLD: hold, MONO_FAKE_LOGIN: '{}' };
+  const run1 = spawn(process.execPath, f.launchArgs, { env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let err1 = ''; run1.stderr.on('data', chunk => { err1 += chunk; }); pids.push(run1.pid);
+  const exit1 = once(run1, 'close');
+  const wait = async (fn, ms = 20_000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await delay(25); } return Boolean(fn()); };
+  assert.equal(await wait(() => fs.existsSync(ready) || run1.exitCode !== null, 30_000), true, err1);
+  assert.equal(fs.existsSync(ready), true, `run1 exited early: ${err1}`);
+  const first = JSON.parse(fs.readFileSync(ready, 'utf8')); pids.push(first.pid); dirs.push(first.workspace);
+  process.kill(run1.pid, 'SIGKILL'); assert.deepEqual(await exit1, [null, 'SIGKILL']);
+  try { process.kill(first.pid, 'SIGKILL'); } catch {}
+  assert.equal(await wait(() => { try { process.kill(first.pid, 0); return false; } catch { return true; } }), true);
+  assert.equal(fs.existsSync(first.workspace), true);
+  fs.unlinkSync(hold);
+  const run2 = spawnSync(process.execPath, f.launchArgs, { env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(run2.status, 1, run2.stderr);
+  const rec1 = path.join(f.dir, `workspace-${first.launchId}.json`);
+  assert.equal(await wait(() => !fs.existsSync(first.workspace) && !fs.existsSync(rec1)), true);
+  assert.equal(fs.readFileSync(path.join(f.root, 'cleanup.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).some(r => r.path === first.workspace && r.action === 'remove'), true);
+});
+
+test('MONO-1179: a workspace that cannot be removed does not fail a finished check', t => {
+  const f = fixture(t, { recipeStart: () => 'mkdir -p cached && touch cached/item && chmod 555 cached' });
+  const run = f.launch();
+  const record = fs.readdirSync(f.dir).find(name => name.startsWith('workspace-'));
+  if (record) {
+    const { path: left } = f.read(path.join(f.dir, record));
+    fs.chmodSync(path.join(left, 'copy/cached'), 0o755);
+    fs.rmSync(left, { recursive: true, force: true });
+  }
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(Boolean(JSON.parse(run.stdout).launch.id && record), true);
 });

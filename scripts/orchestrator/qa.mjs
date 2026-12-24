@@ -17,6 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
+import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
 import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
@@ -111,7 +112,11 @@ function progress(action, args, resumeLaunch) {
   // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
   if (action === 'settle') {
     const ship = args['ship-report'] ? normalizeShipBinding(readJson(args['ship-report']), { issue: base.issue, head: base.head }) : undefined;
-    return settlePass({ ...base, config: readGateConfig(args.config), ...(ship ? { ship } : {}) });
+    const launchFile = path.join(path.dirname(progressFile(base.root, base.issue, base.head, scope)), `${scope}-launch.json`);
+    const launchId = fs.existsSync(launchFile) ? readJson(launchFile).id : undefined;
+    const settled = settlePass({ ...base, config: readGateConfig(args.config), ...(ship ? { ship } : {}) });
+    if (settled.action === 'closed') spawnQaWorkspaceCleanup({ ...base, launchId });
+    return settled;
   }
   throw new Error('progress: action must be start, step, pause or settle');
 }
@@ -169,6 +174,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--launch-id <id> (Workbench report)]' +
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
       ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
+      ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
       ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
@@ -214,10 +220,11 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args, checkedState)));
-    } else if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
+    } else if (['open', 'copy', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
         open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
+        copy: ['launch-id', 'source', 'name', 'version'],
         'check-owner': ['config', 'family', 'model', 'effort', 'launch-id'],
         'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
         'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason'],
@@ -250,6 +257,11 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
               { active: command === 'publication-claude-active', budget });
           console.log(JSON.stringify(result));
         } catch (error) { throw new Error(`не опубликовано: ${error.message}`, { cause: error }); }
+      } else if (command === 'copy') {
+        for (const key of ['launch-id', 'source']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+        console.log(JSON.stringify(createQaCopy({ ...identity, launchId: args['launch-id'], repo: args.source,
+          ...(args.name !== undefined ? { name: args.name } : {}),
+          ...(args.version !== undefined ? { version: args.version } : {}) })));
       } else if (command === 'open' || command === 'check-owner') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         const launch = command === 'check-owner' ? readQaLaunch({ ...identity, launchId: args['launch-id'] }) : undefined;
@@ -262,13 +274,18 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState, budget)));
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-        console.log(JSON.stringify(await launchGptQa(identity, args, budget)));
+        // A pass that fails after opening has replaced the previous launch all the same.
+        try { console.log(JSON.stringify(await launchGptQa(identity, args, budget))); } finally { spawnQaWorkspaceCleanup(identity); }
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
         console.log(JSON.stringify({ launchId: launch.id, ...verifyClaudeQaLog(args.log, args['agent-id'], launch, false, budget) }));
-      } else console.log(JSON.stringify(confirmQaPublication({ ...identity, launchId: args['launch-id'], commentId: args['comment-id'],
-        bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] }, budget)));
+      } else {
+        console.log(JSON.stringify(confirmQaPublication({ ...identity, launchId: args['launch-id'], commentId: args['comment-id'],
+          bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] }, budget)));
+        spawnQaWorkspaceCleanup(publication);
+      }
+      if (['open', 'launch-claude'].includes(command)) spawnQaWorkspaceCleanup(identity);
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);
