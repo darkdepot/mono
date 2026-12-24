@@ -287,7 +287,7 @@ test('catalog reply anchors accept the full final message and preserve the exact
   const expected=scenario.hosts[host].expectedReplies;
   for(const [i,r] of expected.entries()){
    // MONO-485 forward steps: an inherited step asks nothing; an interjection answers no question.
-   if(r.intent==='inherited'){assert.doesNotThrow(()=>inheritedTurn(r,r.summary.join('\n')+'\nЗаписано по согласию наперёд, старт записан.'));continue;}
+   if(r.intent==='inherited'){assert.doesNotThrow(()=>inheritedTurn(r,[...r.summary,...r.response.anchors.map(a=>Array.isArray(a)?a[0]:a)].join('\n')));continue;}
    if(r.intent==='interject'){assert.equal(textReply({expectedReplies:expected},r.summary.join('\n')+' сверена.',i),r.reply);continue;}
    const question=typeof r.question==='string'?r.question:r.question.anchors.map(a=>Array.isArray(a)?a[0]:a).join(' ')+'?';
    const shown=r.summary.join('\n')+'\nМоя позиция по '+scenario.stage+'.\nКак поступим: '+question;
@@ -807,7 +807,9 @@ for(const mode of ['authorized','missing-signal','no-permission','rubric-failed'
  // Unlike the preserved T1 regressions, these inputs are the shipped U7 policies.
  for(const key of ['research/approve','discovery/approve']){
   const scenario=json(path.join(source,key,'scenario.json'));
-  if(mode==='no-permission'&&key==='research/approve')for(const host of ['claude','codex'])scenario.hosts[host].expectedReplies[0].driverStart=null;
+  if(mode==='no-permission'&&key==='research/approve')for(const host of ['claude','codex']){
+   const step=scenario.hosts[host].expectedReplies[0];step.driverStart=null;step.outcome.startNext=false;
+  }
   write(path.join(f.catalogDir,key,'scenario.json'),JSON.stringify(scenario));
  }
  f.commit();const selection=f.select(),unit={id:'driver-proof',target:'research/approve',scenarios:['research/approve','discovery/approve']};

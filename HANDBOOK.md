@@ -2524,7 +2524,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | Linear artifact templates | [Project](templates/project.md), [PRD](templates/prd.md), [Tech Spec](templates/tech-spec.md), [Issue](templates/issue.md), [project updates](templates/project-update.md); templates define form, contracts define obligations |
 | Review, check and delivery output | [Review](skills/review/templates/review-output.md), [check](skills/review/templates/check-output.md), [ship](skills/ship/templates/ship-output.md), [interactive ship status](skills/ship/templates/ship-status-ux.md), [deploy](skills/deploy/references/output.md); examples are placeholders, not evidence |
 | Installation and policy | [Install](references/install.md), [versioning](references/install.md), [models](references/model-policy.md), [risk classes](references/readiness-gates.md#классификация-риска) |
-| Worked examples and history | [Consumer dogfood](examples/consumer-dogfood.md), [profile regression](examples/profile-workbench-regression.md), [CHANGELOG](CHANGELOG.md) |
+| Worked examples and history | [Profile regression](examples/profile-workbench-regression.md), [CHANGELOG](CHANGELOG.md) |
 
 The [writing guide](references/writing.md) gives the form of every text kind for people (project description, brief, Research, PRD, Tech Spec, Issue body, Issue comment, stage record, project update, PR, PR thread reply, commit), before/after pairs on a neutral product, and the owner-words paraphrase rule whose record line comes from [owner dialog](references/owner-dialog.md). It stays outside the delivery read: `human-friendly-output.md` names it by path only, and delivery workers take their forms from the PR template and the comment generator.
 

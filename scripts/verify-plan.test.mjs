@@ -326,7 +326,7 @@ exit 0
     ["SECURITY.md", ["SECURITY.md"], {}],
     ["template markdown", ["templates/issue.md"], {}],
     ["agent markdown", ["agents/code-scout.md"], {}],
-    ["example markdown", ["examples/consumer-dogfood.md"], {}],
+    ["example markdown", ["examples/profile-workbench-regression.md"], {}],
     ["code file", ["docs/a.md", "scripts/verify.mjs"], {}],
     ["non-doc file inside docs", ["docs/helper.mjs"], {}],
     ["plugin agent markdown", ["agents/idea.md"], {}],

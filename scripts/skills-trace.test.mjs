@@ -176,6 +176,7 @@ for(const host of ['claude','codex'])test(`${host}: late service work and a cut 
 const liveContext=JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-host-context-regressions.json',import.meta.url)));
 for(const syntheticReply of [false,true])test(`continue8 saved Claude Skill body is never an owner reply (${syntheticReply})`,t=>{
  const rows=structuredClone(liveContext.synthetic.events),expected=JSON.parse(fs.readFileSync('evals/scenarios/idea/approve/scenario.json')).hosts.claude.expectedReplies;
+ expected[0].reply='принимаю'; // the saved trace predates the project-lead answer
  if(syntheticReply){rows[7].message.content[0].text=expected[0].reply;rows.splice(3,1);}
  const checked=textTrace({host:'claude',testedVersion:'0.45.0',trace:scratch(t)(rows),expectedReplies:expected});
  assert.equal(checked.status,syntheticReply?'failed':'passed',JSON.stringify(checked));
