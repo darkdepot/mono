@@ -23,7 +23,7 @@ import {
 } from './runtime.mjs';
 import { inspectCodexLocalState, isChatGptOrCodexProcess } from './pack-catalog.mjs';
 import { installPack, parsePackCliArgs } from './pack-install.mjs';
-import { withPointerLock } from './pack-releases.mjs';
+import { defaultReleasesRoot, readCurrentRelease, withPointerLock } from './pack-releases.mjs';
 import {
   AGENT_MAX_BOOTOUT_ATTEMPTS,
   AGENT_THROTTLE_INTERVAL_S,
@@ -792,15 +792,25 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
   return { ...local, code: machines.every(row => row.ok) ? local.code : 1, machines };
 }
 
+// `selected` is the version this machine uses now: a request stays `active` after a rollback, the pointer does not.
 export async function readUpdateStatusEverywhere(root, requestId = null, { home = os.homedir(), env = process.env } = {}) {
-  const local = readBackgroundUpdateStatus(root, requestId);
+  const realHome = resolvedLocation(path.resolve(home));
+  let selected = null;
+  try {
+    const current = readCurrentRelease(defaultReleasesRoot(realHome), { verify: false });
+    if (current) selected = { tag: current.tag, commit: current.commit };
+  } catch { /* a damaged pointer confirms no version */ }
+  const local = { ...readBackgroundUpdateStatus(root, requestId), selected };
   const sent = local.found ? readRegularJson(updateMachinesPath(root, local.requestId)) : null;
   if (!sent) return local;
-  const machines = await machineStatuses(sent, { home: resolvedLocation(path.resolve(home)), env });
+  const machines = await machineStatuses(sent, { home: realHome, env });
+  const { tag, commit } = local.status;
+  const isSelected = row => row.selected?.tag === tag && row.selected.commit === commit;
+  const summaryOf = row => (row.state !== 'active' || isSelected(row) ? row.summary : `сейчас выбрана ${row.selected?.tag ?? 'неизвестная версия'}, а не ${tag}`);
   return {
     ...local, machines,
-    installedEverywhere: local.state === 'active' && machines.every(row => row.state === 'active'),
-    summary: [local.summary, ...machines.map(row => `${row.machine ?? 'другие машины'}: ${row.summary}`)].join('; '),
+    installedEverywhere: [local, ...machines].every(row => row.state === 'active' && isSelected(row)),
+    summary: [summaryOf(local), ...machines.map(row => `${row.machine ?? 'другие машины'}: ${summaryOf(row)}`)].join('; '),
   };
 }
 

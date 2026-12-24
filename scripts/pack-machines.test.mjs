@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
+import { defaultReleasesRoot } from './pack-releases.mjs';
 import { machinesFile } from './pack-machines.mjs';
 import { parsePackCliArgs } from './pack-install.mjs';
 import { enqueueUpdateEverywhere, normalizeUpdateRequest, readUpdateStatusEverywhere } from './pack-update.mjs';
@@ -28,6 +29,8 @@ const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, localOnly: process.env.MONO_UPDATE_THIS_MACHINE_ONLY }) + '\\n');
 console.log(args[0] === 'enqueue' ? JSON.stringify({ code: 0, requestId: 'upd-7-remote' }) : fs.readFileSync(${JSON.stringify(answer)}, 'utf8'));
 `);
+  const verification = { command: 'node', args: ['check.mjs'] };
+  atomicJson(path.join(repo, '.agents/mono-workflow.config.json'), { orchestration: { dispatch: { verification } } });
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { env: fixtureGitEnv, encoding: 'utf8' }).trim();
   git('init', '-q', '-b', 'main'); git('config', 'user.email', 'test@example.com'); git('config', 'user.name', 'Test');
   git('remote', 'add', 'origin', 'https://github.com/example/pack.git');
@@ -42,8 +45,12 @@ exec /bin/sh -c "$last"
 `, { mode: 0o755 });
   const env = { HOME: home, PATH: `${bin}:${process.env.PATH}`, TMPDIR: tmp };
   const input = { root, repo, tag: TAG, home, env, issue: 'MONO-1', antigravity: true };
+  const commit = git('rev-parse', 'HEAD'), tree = git('rev-parse', 'HEAD^{tree}'), selected = { tag: TAG, commit };
+  const at = '2026-01-01T00:00:00Z';
   return {
-    remoteHome, root, commit: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), nodeBin,
+    remoteHome, root, commit, tree, nodeBin, selected,
+    record: { tree, commit, ...verification, result: 'green', failed: [], startedAt: at, finishedAt: at, history: [] },
+    select: (value = selected) => atomicJson(path.join(defaultReleasesRoot(home), 'current.json'), { schema: 1, sequence: 1, packRoot: repo, ...value }),
     list: value => atomicJson(machinesFile(home), value),
     answer: value => fs.writeFileSync(answer, JSON.stringify(value)),
     calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []),
@@ -65,12 +72,12 @@ test('MONO-1123: a release reaches every listed machine with its verification re
   const f = fixture(t);
   const remoteState = path.join(f.remoteHome, 'state');
   f.list([{ ssh: 'second', path: f.nodeBin, args: ['--root', remoteState, '--config', "/srv/it's/config.json"] }]);
-  const record = { tree: f.tree, result: 'green', log: "it's fine" };
+  const record = { ...f.record, log: "it's fine" };
   const recordPath = root => path.join(root, 'landing/release-verification', `${f.tree}.json`);
   atomicJson(recordPath(f.root), record);
-  const [stale, recent] = ['stale', 'recent'].map(name => path.join(f.remoteHome, '.mono-agent-workflow/release-copies', name));
-  for (const dir of [stale, recent]) fs.mkdirSync(dir, { recursive: true });
-  fs.utimesSync(stale, new Date(0), new Date(0));
+  const other = path.join(f.remoteHome, '.mono-agent-workflow/release-copies/other');
+  fs.mkdirSync(other, { recursive: true });
+  fs.utimesSync(other, new Date(0), new Date(0));
 
   const queued = await f.enqueue();
   assert.equal(queued.code, 0, JSON.stringify(queued));
@@ -83,16 +90,53 @@ test('MONO-1123: a release reaches every listed machine with its verification re
       '--root', remoteState, '--config', "/srv/it's/config.json"],
     localOnly: '1',
   }]);
-  assert.deepEqual([stale, recent].map(dir => fs.existsSync(dir)), [false, true], 'an update may still run from a recent copy');
+  assert.ok(fs.existsSync(other), 'other copies are left alone');
 
-  atomicJson(path.join(f.root, 'workbench/updates/requests', queued.requestId, 'status.json'), { requestId: queued.requestId, state: 'active', version: '1.2.0' });
+  atomicJson(path.join(f.root, 'workbench/updates/requests', queued.requestId, 'status.json'), { requestId: queued.requestId, state: 'active', version: '1.2.0', tag: TAG, commit: f.commit });
+  f.select();
   f.answer({ code: 0, state: 'waiting', summary: 'ждёт' });
   const waiting = await f.status(queued.requestId);
   assert.equal(waiting.installedEverywhere, false);
   assert.equal(waiting.summary, 'Mono обновлён до 1.2.0; second: ждёт');
   assert.deepEqual(f.calls().at(-1).args, ['status', '--root', remoteState, '--request-id', 'upd-7-remote']);
-  f.answer({ code: 0, state: 'active', summary: 'Mono обновлён до 1.2.0' });
+  const done = { code: 0, state: 'active', summary: 'Mono обновлён до 1.2.0' };
+  f.answer({ ...done, selected: f.selected });
   assert.equal((await f.status(queued.requestId)).installedEverywhere, true);
+
+  // An old "active" request proves nothing once another version is selected on any machine.
+  const another = { tag: 'v1.1.0', commit: 'a'.repeat(40) };
+  f.answer({ ...done, selected: another });
+  const rolledBack = await f.status(queued.requestId);
+  assert.equal(rolledBack.installedEverywhere, false);
+  assert.match(rolledBack.summary, /second: сейчас выбрана v1\.1\.0/);
+  f.answer(done);
+  assert.equal((await f.status(queued.requestId)).installedEverywhere, false, 'an unknown version is not a confirmed one');
+  f.answer({ ...done, selected: { ...f.selected, tag: 'v1.1.0' } });
+  assert.equal((await f.status(queued.requestId)).installedEverywhere, false);
+  f.answer({ ...done, selected: f.selected });
+  f.select(another);
+  assert.equal((await f.status(queued.requestId)).installedEverywhere, false);
+
+  // A failed Antigravity step leaves the new version selected but the request failed.
+  f.select();
+  f.answer({ code: 0, state: 'failed', summary: 'Antigravity не обновлён', selected: f.selected });
+  assert.equal((await f.status(queued.requestId)).installedEverywhere, false);
+});
+
+test('MONO-1123: a damaged verification record is not sent over a good one', async t => {
+  const f = fixture(t);
+  f.list([{ ssh: 'second', path: f.nodeBin }]);
+  const file = home => path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow/landing/release-verification', `${f.tree}.json`);
+  atomicJson(file(f.remoteHome), f.record);
+  fs.mkdirSync(path.dirname(file(path.join(f.root, '../../..'))), { recursive: true });
+  for (const damaged of [JSON.stringify(f.record).slice(0, 80), JSON.stringify({ ...f.record, history: undefined })]) {
+    fs.writeFileSync(file(path.join(f.root, '../../..')), damaged);
+    const queued = await f.enqueue();
+    assert.deepEqual([queued.started || queued.continued, queued.code, queued.machines[0].ok], [true, 1, false], JSON.stringify(queued));
+    assert.match(queued.machines[0].reason, /проверк[аи] выпуска/);
+    assert.deepEqual(readJson(file(f.remoteHome)), f.record);
+  }
+  assert.deepEqual(f.calls(), []);
 });
 
 test('MONO-1123: an unreachable machine or a broken list is named and does not stop the others', async t => {
@@ -103,7 +147,7 @@ test('MONO-1123: an unreachable machine or a broken list is named and does not s
   assert.equal(queued.code, 1);
   assert.deepEqual(queued.machines.map(row => row.ok), [false, true]);
   assert.match(queued.machines[0].reason, /host is down/);
-  f.answer({ code: 0, state: 'active', summary: 'готово' });
+  f.answer({ code: 0, state: 'active', summary: 'готово', selected: f.selected });
   const status = await f.status(queued.requestId);
   assert.equal(status.installedEverywhere, false);
   assert.match(status.summary, /offline: не обновлена: connect: host is down; second: готово/);
@@ -120,7 +164,7 @@ test('MONO-1123: an unreachable machine or a broken list is named and does not s
 test('MONO-1123: the real updater accepts the command sent to a machine and looks for the record in the same place', async t => {
   const f = fixture(t);
   f.list([{ ssh: 'second', path: f.nodeBin }]);
-  atomicJson(path.join(f.root, 'landing/release-verification', `${f.tree}.json`), { result: 'green' });
+  atomicJson(path.join(f.root, 'landing/release-verification', `${f.tree}.json`), f.record);
   const queued = await f.enqueue({ breaking: true, wave: true, codexOutsideWorkbench: false });
   assert.equal(queued.code, 0, JSON.stringify(queued));
   const [{ args: [command, ...rest] }] = f.calls();
@@ -129,5 +173,5 @@ test('MONO-1123: the real updater accepts the command sent to a machine and look
   assert.deepEqual(
     [request.tag, request.commit, request.issue, request.antigravity, request.breaking, request.wave, request.codexOutsideWorkbench],
     [TAG, f.commit, 'MONO-1', true, true, true, false]);
-  assert.deepEqual(readJson(path.join(request.root, 'landing/release-verification', `${f.tree}.json`)), { result: 'green' });
+  assert.deepEqual(readJson(path.join(request.root, 'landing/release-verification', `${f.tree}.json`)), f.record);
 });

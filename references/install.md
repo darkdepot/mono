@@ -309,8 +309,9 @@ release verification record of this machine and starts the same background updat
 there. With a list, `enqueue` returns after every machine has answered (up to 15
 minutes). An unreachable machine does not affect the others: `enqueue` exits with 1
 and names it in `machines`; repeat the same `enqueue` to send again. `status`
-asks every machine and sets `installedEverywhere: true` only when all of them run
-the new version; until then the release is not finished.
+asks every machine and sets `installedEverywhere: true` only when the version
+selected now on every machine, this one included, is the new one; until then the
+release is not finished.
 
 ### Mono in Linear Workbench
 
