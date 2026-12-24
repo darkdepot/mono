@@ -16,7 +16,7 @@ export function writeQaFixtureInputs({ root, issue, head, base, kind = 'behavior
   const scope = 'task';
   const expected = { issue, head, base, scope, mode, kind, recipeSource: 'config', evidenceRoot: dir,
     expectedItems: [item], taskCriteria: ['C1'], shipCertificate, ...(mode === 'main-final' ? { polish: true, screenNoiseOnly: true } : {}) };
-  const mainVideo = path.join(dir, 'fixture.cast');
+  const mainVideo = path.join(dir, 'fixture.mp4');
   const configFile = path.join(root, 'fixture-config.json'), shipReport = path.join(root, 'fixture-ship.json');
   atomicJson(configFile, config);
   atomicJson(shipReport, { issue, head, certificate: shipCertificate });
@@ -37,6 +37,18 @@ export function writeFixtureVideo(file, output = 'ready') {
     JSON.stringify([0.1, 'o', output + '\r\n']),
     JSON.stringify([0.2, 'x', '0']), '',
   ].join('\n'));
+}
+
+// Stand-ins for agg and ffmpeg: CI has neither. Each logs its arguments and copies the input to the output.
+export function writeVideoTools(dir, tools = ['agg', 'ffmpeg']) {
+  fs.mkdirSync(dir, { recursive: true });
+  for (const tool of tools) fs.writeFileSync(path.join(dir, tool), `#!${process.execPath}
+    const fs = require('node:fs'), args = process.argv.slice(2);
+    if (/^--?version$/.test(args[0])) process.exit(0);
+    fs.appendFileSync(${JSON.stringify(path.join(dir, 'video-calls.jsonl'))}, JSON.stringify(['${tool}', ...args]) + '\\n');
+    fs.copyFileSync('${tool}' === 'agg' ? args.at(-2) : args[args.indexOf('-i') + 1], args.at(-1));
+  `, { mode: 0o700 });
+  return dir;
 }
 
 export function fixtureReport(fixture, { verdict = 'passed', launch, progress } = {}) {

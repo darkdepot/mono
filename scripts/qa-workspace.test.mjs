@@ -104,7 +104,7 @@ test('5: live process in copy blocks settle cleanup; confirm-publication removes
   assert.equal(await waitFor(() => readCleanup(f.root).some(r => r.path === out.workspace && r.action === 'keep')), true);
   assert.equal(fs.existsSync(out.workspace), true); assert.equal(fs.existsSync(recFile), true);
   const stopped = once(holder, 'close'); holder.kill('SIGKILL'); await stopped;
-  const bodyFile = path.join(f.scratch, 'body.md'), dlFile = path.join(f.scratch, 'dl.cast');
+  const bodyFile = path.join(f.scratch, 'body.md'), dlFile = path.join(f.scratch, 'dl.mp4');
   fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: f.opened.launch.id })); fs.copyFileSync(f.mainVideo, dlFile);
   assert.equal(qaCli(['confirm-publication', ...f.commonArgs, '--launch-id', f.opened.launch.id, '--comment-id', 'c1', '--body-file', bodyFile, '--attachment-id', 'a1', '--downloaded-file', dlFile]).status, 0);
   assert.equal(await waitFor(() => readCleanup(f.root).at(-1).action === 'remove'), true);

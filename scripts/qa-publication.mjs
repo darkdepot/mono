@@ -113,6 +113,9 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
     ...(workbench && { workbench }),
     ...(agent === undefined ? {} : { agent, claudeVerificationVersion: CLAUDE_VERIFICATION_VERSION }) };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
+  // Only a new pass: launches recorded with .cast or .webm stay readable and confirmed.
+  need(launch.mainVideo === null || path.extname(launch.mainVideo) === '.mp4',
+    'главное видео нового прохода должно быть .mp4: переведите запись через qa.mjs video');
   clearConfirmation(paths.confirmation);
   atomicJson(paths.launch, launch);
   return { launch, launchFile: paths.launch };

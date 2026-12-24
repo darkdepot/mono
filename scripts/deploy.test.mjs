@@ -12,7 +12,7 @@ import { affected } from './deploy-config.mjs';
 import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
 import { digest, readJson } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
-import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
+import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { prepareQa } from './orchestrator/qa.mjs';
 import { openQaPass, publishPassFile } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
@@ -767,8 +767,10 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
   const config = readJson(deploy.config);
   config.qa = f.config.qa; atomicJson(deploy.config, config);
+  const tools = writeVideoTools(path.join(deploy.root, 'video-tools'));
   const cli = (action, ...flags) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...action.split(' '),
-    '--root', f.root, '--issue', f.issue, '--head', f.head, ...flags], { encoding: 'utf8' });
+    '--root', f.root, '--issue', f.issue, '--head', f.head, ...flags], { encoding: 'utf8',
+    env: { ...process.env, PATH: tools + path.delimiter + process.env.PATH } });
   const { model, effort } = packDefaults().models.roles.qa.claude;
   const opened = cli('open', '--config', deploy.config, '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
   assert.equal(opened.status, 0, opened.stderr);
@@ -793,7 +795,7 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   await expectRefused();
   const formatted = cli('publication-body', '--launch-id', run.launch.id);
   assert.equal(formatted.status, 0, formatted.stderr);
-  const body = path.join(f.root, 'comment-readback.md'), downloaded = path.join(f.root, 'download.cast');
+  const body = path.join(f.root, 'comment-readback.md'), downloaded = path.join(f.root, 'download.mp4');
   fs.writeFileSync(body, formatted.stdout); fs.copyFileSync(f.mainVideo, downloaded);
   const confirm = (...flags) => cli('confirm-publication', '--launch-id', run.launch.id, '--comment-id', 'comment-id', '--body-file', body, ...flags);
   const attachment = ['--attachment-id', 'file-from-readback', '--downloaded-file', downloaded];

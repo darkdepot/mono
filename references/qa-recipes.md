@@ -187,14 +187,12 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 Наблюдённый сценарий: открыть главную (редирект на счета), операции и отчёт
 денежного потока, без кнопок записи. Проход занял 7 с, 1 из 1. Получены
-`video.webm` (VP8, 1280×800, 4,76 с, 272 599 байт) и `trace.zip` (125 файлов).
+`video.webm` (VP8, 1280×800, 4,76 с) и `trace.zip` (125 файлов).
+Главное видео из WebM делает та же команда `qa.mjs video`.
 Для дальнейшего отчёта привязывать главы видео/трассы к проверяемым пунктам.
 
-Открываемость проверили извлечением кадров встроенным ffmpeg Playwright;
+Встроенный ffmpeg Playwright не пишет и не читает MP4, нужен системный.
 `unzip -l trace.zip` показал `test.trace`, `0-trace.trace`, `0-trace.network`.
-У этого ffmpeg только мультиплексоры `image2` и `webm`: `-f null` и MP4
-недоступны, ffprobe не поставляется. Нельзя считать ошибку такого инструмента
-ошибкой видео.
 
 Первая попытка упала из-за селектора: первый найденный элемент был скрыт,
 потребовался `filter({ visible: true })`. Во второй браузер поймал
@@ -212,8 +210,8 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 Для оркестратора с тестировщиком на GPT [qa.mjs launch-gpt](qa-gpt-launch.md)
 запускает сам рецепт на хосте. Он читает блок `qa` из `origin/main`,
-записывает `install`, `ready.command` и `start` в одном `.cast`, сохраняет
-коды шагов и текст проигрывания. При расхождении блока `qa` в копии пак
+записывает `install`, `ready.command` и `start` в одном `.cast`, переводит его
+в MP4, сохраняет коды шагов и текст проигрывания. При расхождении блока `qa` в копии пак
 выставляет `unverified`. Ожидания, требующие других действий на хосте, остаются
 `unverified`, пока у тестировщика нет подтверждённых результатов.
 
@@ -235,16 +233,16 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 После проверки копии для выбранного режима:
 
 ```bash
-brew install asciinema
+brew install asciinema agg ffmpeg
 cd <qa-copy>
 asciinema rec --headless --overwrite \
-  -c "bash -c 'echo worktree=\$PWD; git rev-parse --short HEAD; node scripts/read-budget.mjs | tail -15; echo exit=\$?'" \
-  <evidence>/mono-pack-session.cast
+  -c "bash -c 'cat VERSION; git rev-parse --short HEAD; sleep 3; node scripts/read-budget.mjs | tail -15; echo exit=\$?; sleep 3'" \
+  <recording>
 ```
 
 Это запись живого выполнения, не склейка подготовленного вывода. `--headless`
 работает без TTY; asciinema 3.2.1 создала asciicast v3: JSON-заголовок, события
-`o`, завершающее `x` с кодом `0`. В записи были cwd копии, её head и
+`o`, завершающее `x` с кодом `0`. В записи были head копии и
 `Read budget: 99770 bytes / ~24942.5 tokens; 25 files; ceiling 99882 bytes; PASS`.
 Это замер пробы, не требуемое значение.
 `exit` относится к последней команде конвейера.
@@ -258,18 +256,15 @@ node scripts/pack-release.mjs check-record --root <корень оркестра
 либо сначала `verify` ([причины повтора](install.md#release-verification-and-publication-releaseverification)).
 Не запускать команды публикации, изменения Linear или настоящих данных.
 
-Проверить воспроизведение и получить текст:
+Перевести в главное видео, открыть несколько кадров и получить текст:
 
 ```bash
-script -q <evidence>/mono-playback.typescript asciinema play <evidence>/mono-pack-session.cast
-asciinema convert --overwrite <evidence>/mono-pack-session.cast <evidence>/mono-pack-session.txt
+node <pack>/scripts/orchestrator/qa.mjs video --from <recording> --to <launch.mainVideo>
+ffmpeg -ss <секунда> -i <launch.mainVideo> -frames:v 1 <evidence>/frame.png
+asciinema convert --overwrite <recording> <evidence>/mono-pack-session.txt
 ```
 
-Прямой `asciinema play -i 0.01 file.cast` без TTY падал с
-`Device not configured (os error 6)`. Через `script` запись проигралась целиком:
-20 строк, включая `PASS`, `exit=0`, затем `::: Playback ended`.
-Считать файл typescript: если вывод `script` пустить трубой в инструмент агента,
-часть теряется. `convert` дал чистый текст; `asciinema cat` в версии 3 склеивает
+`convert` дал чистый текст; `asciinema cat` в версии 3 склеивает
 минимум две записи и для одной не подходит. После сохранения доказательств
 останови свои процессы в `workspace`; рабочую папку Mono удалит автоматически
 при закрытии прохода или подтверждении публикации.
@@ -341,7 +336,7 @@ xcrun simctl io <udid> recordVideo --codec h264 --force <evidence>/mobile-sim.mp
 Остановить **SIGINT**: `kill -INT <recording-pid>`, дождаться завершения
 «Recording completed. Writing to disk.». Полученный MP4: H.264, 61 с,
 1206×2622, 990 610 байт. Через AVFoundation (Swift) извлечены кадры на
-3,1 / 30,6 / 58,1 с; встроенный ffmpeg Playwright MP4 не читает.
+3,1 / 30,6 / 58,1 с.
 После прохода останови свои серверы, выключи и удали только свой симулятор;
 копию и `DerivedData` в `workspace` Mono удалит при закрытии прохода, сохранив
 доказательства в постоянной папке.
@@ -412,26 +407,18 @@ idb на хосте отсутствовал. XCUITest (`xcodebuild test -only-t
 
 ## Linear: что проверено при загрузке
 
-Проба сделала одну разрешённую запись в задачу Mono: главное WebM-видео
-вложением. Последовательность:
+Последовательность для главного видео:
 
-1. `PrepareFileUpload` для `video.webm`, MIME `video/webm`.
+1. `PrepareFileUpload` для файла MP4, MIME `video/mp4`.
 2. `curl -X PUT --data-binary @file` со всеми подписанными заголовками дословно:
    HTTP `200`, около 1 с; подписанная ссылка жила 60 с.
 3. `CreateAttachmentFromUpload`, затем `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"attachments":true,"comments":true}}`) для обратного чтения.
-4. Скачать вложение: SHA-256 совпал с исходным файлом. Заголовки:
-   `content-type: video/webm`, `content-disposition: inline`, `accept-ranges: bytes`.
-5. Открыть задачу: в Resources строка-ссылка, элемента `<video>` нет. По клику
-   видео играет в Chrome: `currentTime` меняется, 1280×800, 4,76 с.
+4. Скачать вложение: SHA-256 совпал с исходным файлом.
+5. В Resources задачи это строка-ссылка, элемента `<video>` нет.
 
-На файле 272 599 байт ограничения размера не встретили; инструмент заявлял
-лимит 2 ГБ, но загрузку такого размера не проверяли. Это доказательство
-открываемости WebM **по ссылке**, не встроенного плеера в карточке. MP4 мобильной
-записи проверили отдельной пробой вместе с `.cast` в Mono Test 06.12.2026.
-Оба файла прошли ту же цепочку, и SHA-256 скачанных файлов совпали.
-Для `.cast` использовали `application/x-asciicast`, для MP4 — `video/mp4`.
-Ссылка на PUT в этой пробе жила 60 с. Вставка вложения прямо в
-Markdown комментария или описания и проигрывание в Safari остаются непроверенными.
+Инструмент заявлял лимит 2 ГБ, загрузку такого размера не проверяли. WebM по
+ссылке играл в Chrome, но проигрыватель macOS его не открыл, MP4 открыл
+(24.12.2026). Просмотр MP4 прямо внутри задачи не проверен.
 
 Шаг публикации `mono:qa` загружает главное видео в ресурсы проверенной задачи
 в Linear продукта по постоянному разрешению владельца от 07.12.2026, в сессии
@@ -445,7 +432,7 @@ Markdown комментария или описания и проигрыван�
 Нужны Git, pnpm 10, Python 3, Docker с `postgres:17`, `pg_isready`/`psql`
 (libpq), Xcode с рантаймом iOS 26.5, CocoaPods с UTF-8 локалью, asciinema 3
 и инструмент управления симулятором. Playwright 1.61.1 использовал кеш
-Chromium 1228 и ffmpeg 1011. Системные ffmpeg/ffprobe и idb не понадобились;
+Chromium 1228 и ffmpeg 1011. Для видео нужны системные `agg` и `ffmpeg`;
 MP4 проверяли через AVFoundation.
 
 Времена из отчёта, не норматив: зависимости были в кеше, хост одновременно
@@ -456,7 +443,6 @@ MP4 проверяли через AVFoundation.
 |---|---|---|
 | Установить asciinema 3.2.1 | `brew install asciinema` | 27 с |
 | Живая запись | `asciinema rec --headless -c "<cmd>" file.cast` | длительность команды |
-| Проигрывание | `script -q <file> asciinema play file.cast` | длительность записи |
 | Зависимости продукта | `pnpm install --frozen-lockfile` | 22 с, кеш |
 | Веб-сборка с пустым `.env` | `pnpm build` | 153 с |
 | Одноразовый стенд | `stand.mjs --investment-subledger --port=<p>` | 56–64 с до READY, около минуты |

@@ -18,6 +18,7 @@ import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
+import { RECORDINGS, convertQaVideo, recordingBeside, requireVideoTools } from '../qa-video.mjs';
 import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
 import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
 
@@ -153,17 +154,19 @@ async function launchClaudeQa(identity, args, checkExpected, budget) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
     definition: args.definition, name, 'session-started': args['session-started'] }, {}, budget);
-  const recordingExtension = args.recording;
+  const { recording } = args;
   const videoOmissionReason = args['video-omission-reason'];
-  if ((recordingExtension === undefined) === (videoOmissionReason === undefined) ||
-      (recordingExtension !== undefined && !['cast', 'webm', 'mp4'].includes(recordingExtension))) {
+  if ((recording === undefined) === (videoOmissionReason === undefined) ||
+      (recording !== undefined && !RECORDINGS.includes(recording))) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
+  if (recording) requireVideoTools(recording);
   const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: name,
     ...(isWorkbench ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
-    model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
+    model: route.model, effort: route.effort, ...(recording && { recordingExtension: 'mp4' }), videoOmissionReason });
   const opened = checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
-  return route.agentParams ? { ...opened, agentParams: route.agentParams } : opened;
+  return { ...opened, ...(recording && { recording: recordingBeside(opened.launch.mainVideo, recording) }),
+    ...(route.agentParams && { agentParams: route.agentParams }) };
 }
 
 function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
@@ -204,6 +207,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
       ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
+      ' | video --from <recording.cast|webm> --to <main video.mp4>' +
       ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
@@ -218,6 +222,10 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       allowedFlags(args, ['config']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify({ recipeDigest: qaRecipeDigest(readGateConfig(args.config)) }));
+    } else if (command === 'video') {
+      allowedFlags(args, ['from', 'to']);
+      if (!args.from || !args.to) throw new Error(`${usage}\nmissing --from or --to`);
+      console.log(JSON.stringify({ mainVideo: convertQaVideo(args) }));
     } else if (command === 'release-scope') {
       allowedFlags(args, ['root', 'repo', 'from', 'to']);
       for (const key of ['root', 'repo', 'from', 'to']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
@@ -299,7 +307,9 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         const launch = command === 'check-owner' ? readQaLaunch({ ...identity, launchId: args['launch-id'] }) : undefined;
         const session = { family: args.family, model: args.model, effort: args.effort };
         checkOwnerQaSession({ ...session, file: args.config, launch });
-        console.log(JSON.stringify(launch ? { launch } : openQaPass({ ...identity, ...session, config: readGateConfig(args.config),
+        const config = readGateConfig(args.config);
+        if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
+        console.log(JSON.stringify(launch ? { launch } : openQaPass({ ...identity, ...session, config,
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] })));
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);

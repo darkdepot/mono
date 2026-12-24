@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
-import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
+import { convertQaVideo, recordingBeside } from './qa-video.mjs';
+import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
 import { packDefaults } from './settings.mjs';
@@ -38,7 +39,7 @@ function save(f, opened, verdict = 'passed') {
 }
 
 function readback(f, launch) {
-  const bodyFile = path.join(f.root, 'readback.md'), downloadedFile = path.join(f.root, 'download.cast');
+  const bodyFile = path.join(f.root, 'readback.md'), downloadedFile = path.join(f.root, 'download.mp4');
   fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: launch.id }));
   if (!f.short) fs.copyFileSync(f.mainVideo, downloadedFile);
   return { launchId: launch.id, commentId: 'comment-from-linear', bodyFile,
@@ -131,7 +132,7 @@ test('MONO-657: only the completed Claude check with its full fenced report cove
     [qa.assignment, { ...final, sessionId: 'other-session' }],
     [qa.assignment, final, qa.assignment],
     [qa.assignment, final, qa.message('user', 'Выполни проверку ещё раз.')],
-    [{ ...qa.assignment, message: { content: qa.assignment.message.content[0].text.replace(opened.launch.mainVideo, '/other.cast') } }, final],
+    [{ ...qa.assignment, message: { content: qa.assignment.message.content[0].text.replace(opened.launch.mainVideo, '/other.mp4') } }, final],
     [qa.assignment, qa.message('user', [{ type: 'tool_result', content: final.message.content }])],
     [qa.assignment, final, qa.message('assistant', [{ type: 'tool_use', name: 'Read' }])],
   ]) {
@@ -316,7 +317,7 @@ test('only a read-back body and a separately downloaded matching file can confir
   assert.throws(() => confirmQaPublication({ ...f, ...evidence, attachmentId: undefined }), /attachment is missing/);
   assert.equal(fs.existsSync(f.files.publication), false);
   assert.match(f.gate().reason, /не опубликовано/);
-  const otherVideo = path.join(f.dir, 'other.cast');
+  const otherVideo = path.join(f.dir, 'other.mp4');
   atomicJson(f.files.report, { ...report, mainVideo: otherVideo });
   assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }), /main video path differs/);
   assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /main video path differs/);
@@ -628,4 +629,54 @@ test('MONO-721: formatQaPublication rejects malformed certificate inputs', t => 
     atomicJson(f.files.report, { ...report, certificate });
     assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }));
   }
+});
+
+test('MONO-1204: a new pass takes only MP4 as its main video and a refusal keeps the previous confirmation', t => {
+  const f = fixture(t), opened = f.open();
+  save(f, opened);
+  confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+  for (const format of ['cast', 'webm'])
+    assert.throws(() => f.open('claude', { mainVideo: recordingBeside(f.mainVideo, format) }), /должно быть \.mp4/);
+  assert.equal(f.gate().state, 'passed');
+});
+
+test('MONO-1204: passes launched with .cast or WebM before the update can be confirmed and stay valid', t => {
+  for (const format of ['cast', 'webm']) {
+    const f = fixture(t), { launch, ...opened } = f.open();
+    f.mainVideo = recordingBeside(f.mainVideo, format);
+    const old = { ...opened, launch: { ...launch, mainVideo: f.mainVideo } };
+    atomicJson(f.files.launch, old.launch);
+    save(f, old);
+    const evidence = readback(f, launch);
+    confirmQaPublication({ ...f, ...evidence });
+    assert.equal(f.gate().state, 'passed');
+    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: fs.readFileSync(evidence.bodyFile, 'utf8') });
+  }
+});
+
+test('MONO-1204: a recording becomes MP4 beside its source; a failed conversion leaves nothing to publish', t => {
+  const f = fixture(t), opened = f.open(), PATH = process.env.PATH;
+  save(f, opened);
+  const bin = writeVideoTools(path.join(f.root, 'bin')), log = path.join(bin, 'video-calls.jsonl');
+  t.after(() => { process.env.PATH = PATH; });
+  process.env.PATH = bin + path.delimiter + PATH;
+  const evidence = readback(f, opened.launch), kept = fs.readdirSync(f.dir);
+  for (const format of ['cast', 'webm']) {
+    const from = recordingBeside(f.mainVideo, format);
+    fs.writeFileSync(from, `source ${format}`); fs.rmSync(f.mainVideo); fs.rmSync(log, { force: true });
+    const run = cli('./orchestrator/qa.mjs', 'video', '--from', from, '--to', f.mainVideo);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(fs.readFileSync(from, 'utf8'), fs.readFileSync(f.mainVideo, 'utf8'));
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(calls.map(call => call[0]), format === 'cast' ? ['agg', 'ffmpeg'] : ['ffmpeg']);
+    if (format === 'cast') assert.match(calls[0].join(' '), /--idle-time-limit 3 --font-size 16 --fps-cap 10 --last-frame-duration 5/);
+    assert.match(calls.at(-1).join(' '), /-c:v libx264 -pix_fmt yuv420p -movflags \+faststart/);
+  }
+  fs.rmSync(f.mainVideo);
+  // ffmpeg dies after it has written a part of the file.
+  fs.writeFileSync(path.join(bin, 'ffmpeg'), '#!/bin/sh\nfor out; do :; done\necho cut > "$out"\necho "bad stream" >&2\nexit 1\n');
+  assert.throws(() => convertQaVideo({ from: recordingBeside(f.mainVideo, 'cast'), to: f.mainVideo }), /не переведено в MP4, ffmpeg: bad stream/);
+  assert.deepEqual(fs.readdirSync(f.dir).sort(), [...kept.filter(name => name !== path.basename(f.mainVideo)), 'fixture.cast', 'fixture.webm'].sort());
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /не опубликовано/);
+  assert.notEqual(f.gate().state, 'passed');
 });
