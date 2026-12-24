@@ -1652,7 +1652,7 @@ export function validatePreflight(receipt, head, base, options = {}) {
 }
 // Unified post-work size rule (P-MONO-425 U4, U6): counts lines with tests (excluding lockfiles,
 // snapshots, generated and binary files), reports forecast/actual/test share on every review line,
-// and warns separately on lines > 1000 («больше XL»), files > 50, and taskChanges > 2 without blocking.
+// and warns separately on lines > 600, files > 50, and taskChanges > 2 without blocking.
 export { SIZE_THRESHOLDS };
 function changeSize(repo, base, head, taskChangeCount, forecast = null) {
   return measureChangeSize(repo, base, head, { taskChanges: taskChangeCount, forecast });
@@ -1701,7 +1701,7 @@ export function issuePasses(root, issue, used) {
 }
 // Why the work makes no progress, or null: open blockers (of the latest review plus the latest QA) did not decrease over two
 // consecutive passes while some stayed open, a blocker still open came back twice (open in three passes), or the last reviewed
-// change triggered size warning thresholds (lines > 1000, files > 50, taskChanges > 2, or legacy oversized flag).
+// change triggered size warning thresholds (lines > 600, files > 50, taskChanges > 2, or legacy oversized flag).
 export function progressStop(passes) {
   const latest = {}, totals = [], seen = new Map();
   for (const pass of passes) {
@@ -1712,13 +1712,14 @@ export function progressStop(passes) {
   }
   const lastReview = passes.findLast(pass => pass.kind === "review");
   const lastReasons = lastReview?.size ? sizeReasons(lastReview.size) : lastReview?.oversized ? ["oversized"] : [];
-  if (lastReasons.length) {
-    return lastReview?.size ? `предупреждение по размеру: ${formatSizeWarningReasons(lastReview.size)}` : "the change is oversized";
-  }
   const [a, b, c] = totals.slice(-3), open = [...(latest.review ?? []), ...(latest.qa ?? [])];
   if (totals.length >= 3 && a > 0 && c >= b && b >= a) return `open blockers did not decrease over the last two passes (${a}, ${b}, ${c})`;
   const back = open.find(item => seen.get(item.id) >= 3);
-  return back ? `blocker ${back.id} came back twice` : null;
+  if (back) return `blocker ${back.id} came back twice`;
+  if (lastReasons.length) {
+    return lastReview?.size ? `предупреждение по размеру: ${formatSizeWarningReasons(lastReview.size)}` : "the change is oversized";
+  }
+  return null;
 }
 
 // MONO-483: the refusal names the cause and the next step. The environment (a role timeout, a sleeping host, the network,

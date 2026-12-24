@@ -11,6 +11,7 @@ import { uncountedFile } from './orchestrator/command-state.mjs';
 import { confirmedLinearWrites, DEATH_EXITS, recordWorkerDeath, RESUME_RECONCILIATION, workerDeaths } from './orchestrator/worker-deaths.mjs';
 import { QA_MARKER } from './qa-certificate.mjs';
 import { validatePreflight, progressStop } from './gate.mjs';
+import { summarizeEntries } from './change-size.mjs';
 
 // The attempt threshold and repeated review/QA progress checks are advisory.
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'orchestrator/attempt-cap.mjs');
@@ -110,25 +111,34 @@ test('progressStop warns on blockers that do not decrease, repeat or make the ch
   const h = fixture();
   try {
     // Legacy receipt carrying only `oversized: true` (no `reasons` array) stays readable.
-    h.round(1, [], { size: { lines: 900, files: 10, taskChanges: 0, oversized: true } });
+    h.round(1, [], { size: { lines: 500, files: 10, taskChanges: 0, oversized: true } });
     assert.match(h.spawnCheck().warnings.join(' '), /progressStop: предупреждение по размеру: прежний флаг oversized/);
     assert.equal(h.spawnCheck().used, 1, 'size warning never blocks the next attempt');
   } finally { h.cleanup(); }
 });
 
-test('MONO-977: review line and progressStop report forecast/actual and warn separately above 1000 lines, 50 files, or 2 task changes without blocking', () => {
+test('MONO-977: review line and progressStop report forecast/actual and warn separately above 600 lines, 50 files, or 2 task changes without blocking', () => {
   const head = 'a'.repeat(40), base = 'b'.repeat(40);
   const receipt = size => ({ producer: REVIEW_PRODUCER, head, base, risk: 'standard', review: { outcome: 'clean', round: 1, limit: 1, successors: [] },
     consistency: { passed: true, error: null }, verification: { exitCode: null }, workerVerification: { head, exitCode: 0 }, size });
 
-  // Boundary: 1000 lines (XL), 50 files, 2 task changes -> no warning; forecast & actual always shown.
-  const atLimit = validatePreflight(receipt({ lines: 1000, testLines: 400, testShare: 40, files: 50, taskChanges: 2, forecast: 'XL', actual: 'XL', reasons: [], oversized: false }), head, base);
-  assert.match(atLimit, /; Размер: прогноз XL, факт 1000 строк \(тесты 40%\), XL$/);
+  // Boundary: 600 lines (L), 50 files, 2 task changes -> no warning; forecast & actual always shown.
+  const atLimit = validatePreflight(receipt({ lines: 600, testLines: 240, testShare: 40, files: 50, taskChanges: 2, forecast: 'L', actual: 'L', reasons: [], oversized: false }), head, base);
+  assert.match(atLimit, /; Размер: прогноз L, факт 600 строк \(тесты 40%\), L$/);
   assert.doesNotMatch(atLimit, /предупреждение по размеру/);
+
+  // MONO-1169: the lines warning starts above the 600-line target; «больше XL» is named only above 1000.
+  const lineEntry = lines => [{ path: 'src/a.mjs', lines, binary: false }];
+  assert.deepEqual([600, 601, 1000].map(lines => summarizeEntries(lineEntry(lines)).reasons), [[], ['lines'], ['lines']]);
+  const overTarget = validatePreflight(receipt({ lines: 601, testLines: 0, testShare: 0, files: 1, taskChanges: 0, forecast: 'L', actual: 'L', reasons: ['lines'], oversized: true }), head, base);
+  assert.match(overTarget, /; Размер: прогноз L, факт 601 строк \(тесты 0%\), L; предупреждение по размеру: строк 601 > 600$/);
+  // A size warning never hides a returning blocker.
+  const stuck = Array.from({ length: 3 }, () => ({ kind: 'review', size: { lines: 700, files: 1, taskChanges: 0, reasons: ['lines'] }, blockers: [{ id: 'same', critical: true }] }));
+  assert.match(progressStop(stuck), /open blockers did not decrease/);
 
   // 1001 lines -> «больше XL» and lines warning only.
   const overLines = validatePreflight(receipt({ lines: 1001, testLines: 300, testShare: 30, files: 10, taskChanges: 0, forecast: 'XL', actual: 'больше XL', reasons: ['lines'], oversized: true }), head, base);
-  assert.match(overLines, /; Размер: прогноз XL, факт 1001 строк \(тесты 30%\), больше XL; предупреждение по размеру: строк 1001 > 1000 \(больше XL\)$/);
+  assert.match(overLines, /; Размер: прогноз XL, факт 1001 строк \(тесты 30%\), больше XL; предупреждение по размеру: строк 1001 > 600 \(больше XL\)$/);
 
   // AE3: 150 lines in 40 files -> silent on both lines and files (threshold 50).
   const ae3 = validatePreflight(receipt({ lines: 150, testLines: 75, testShare: 50, files: 40, taskChanges: 0, forecast: 'S', actual: 'S', reasons: [], oversized: false }), head, base);
@@ -143,25 +153,25 @@ test('MONO-977: review line and progressStop report forecast/actual and warn sep
   // Combination of all three reasons on a projectless task (`forecast: null` -> «прогноза нет»).
   const comboSize = { lines: 1001, testLines: 0, testShare: 0, files: 51, taskChanges: 3, forecast: null, actual: 'больше XL', reasons: ['lines', 'files', 'taskChanges'], oversized: true };
   const comboLine = validatePreflight(receipt(comboSize), head, base);
-  assert.match(comboLine, /; Размер: прогноза нет, факт 1001 строк \(тесты 0%\), больше XL; предупреждение по размеру: строк 1001 > 1000 \(больше XL\), файлов 51 > 50, смен задачи 3 > 2$/);
+  assert.match(comboLine, /; Размер: прогноза нет, факт 1001 строк \(тесты 0%\), больше XL; предупреждение по размеру: строк 1001 > 600 \(больше XL\), файлов 51 > 50, смен задачи 3 > 2$/);
 
   // progressStop carries the exact same reason list and never blocks spawnCheck.
   const f = fixture();
   try {
     f.round(1, [], { size: comboSize });
     const check = f.spawnCheck();
-    assert.match(check.warnings.join(' '), /progressStop: предупреждение по размеру: строк 1001 > 1000 \(больше XL\), файлов 51 > 50, смен задачи 3 > 2/);
+    assert.match(check.warnings.join(' '), /progressStop: предупреждение по размеру: строк 1001 > 600 \(больше XL\), файлов 51 > 50, смен задачи 3 > 2/);
     assert.equal(check.used, 1, 'next attempt remains permitted');
   } finally { f.cleanup(); }
 
-  // Task without forecast at 1000 vs 1001 lines (issue-only).
-  const projectlessOk = validatePreflight(receipt({ lines: 1000, testLines: 200, testShare: 20, files: 12, taskChanges: 0, forecast: null, actual: 'XL', reasons: [], oversized: false }), head, base);
-  assert.match(projectlessOk, /; Размер: прогноза нет, факт 1000 строк \(тесты 20%\), XL$/);
+  // Task without forecast (issue-only).
+  const projectlessOk = validatePreflight(receipt({ lines: 600, testLines: 120, testShare: 20, files: 12, taskChanges: 0, forecast: null, actual: 'L', reasons: [], oversized: false }), head, base);
+  assert.match(projectlessOk, /; Размер: прогноза нет, факт 600 строк \(тесты 20%\), L$/);
   assert.doesNotMatch(projectlessOk, /предупреждение по размеру/);
 
   // Legacy receipt with only `{ lines, files, taskChanges, oversized }` still renders cleanly.
-  const legacy = validatePreflight(receipt({ lines: 700, files: 12, taskChanges: 3, oversized: true }), head, base);
-  assert.match(legacy, /; Размер: прогноза нет, факт 700 строк, L; предупреждение по размеру: смен задачи 3 > 2$/);
+  const legacy = validatePreflight(receipt({ lines: 500, files: 12, taskChanges: 3, oversized: true }), head, base);
+  assert.match(legacy, /; Размер: прогноза нет, факт 500 строк, M; предупреждение по размеру: смен задачи 3 > 2$/);
 });
 
 for (const [cause, message] of [['other', 'progress ended'], ['rate-limit', 'HTTP 429 Too Many Requests']])

@@ -769,7 +769,7 @@ function validateArtifactContractParity() {
       prefix: "PC",
       contractPath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "2c7701bf8817a4633e0b7189c46c25067d311c6d0e26998b13ae36aa330fb930",
+      contractFingerprint: "8b112cc2d88dfc8480d4f4d031f340ef2b5eeb79bc0d1bff703ad12ce34d7de4",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -802,7 +802,7 @@ function validateArtifactContractParity() {
       prefix: "IS",
       contractPath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "6015b0d6f13b2800cc728ec0a603d6733601fad1a845fff069c270b5d39e9468",
+      contractFingerprint: "78b758898496382381cdddfb24b2a09b95351cd3a5adfd6dae1442f01569eedf",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };

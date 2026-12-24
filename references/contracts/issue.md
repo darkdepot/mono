@@ -157,7 +157,7 @@ Do not attach PRD or Tech Spec documents to the Issue.
 
 Only `mono:handoff` may slice work, by independent verifiable goal, never by
 layer. Each Issue carries one recorded reason: `цель` (an independent verifiable
-goal, ceiling about 1000 counted lines including tests), `shared-base` (a shared
+goal, target up to 600 counted lines including tests, occasionally 1000), `shared-base` (a shared
 base several parts wait for), or `probe` (an external service needs a live
 sample first). Every new package Issue except `доводка` carries a T-shirt size
 forecast (`XS`–`XL`) by the shared counting categories (tests included;

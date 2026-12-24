@@ -85,7 +85,7 @@ document: one current version holds input versions, shared decisions, «Реши
 ## PC-009 — Goal-based Issue plan
 
 Plan one active execution Issue per independent verifiable goal (reason `цель`),
-with a ceiling of about 1000 counted lines including tests. Additional recorded
+with a target of up to 600 counted lines including tests, occasionally 1000. Additional recorded
 reasons remain `shared-base` (a shared base several parts wait for), `probe` (an
 external service needs a live sample first), and `доводка` (one final polish
 Issue for a mockup package on the polish rules); the Issue count is not capped.
