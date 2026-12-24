@@ -61,7 +61,7 @@ const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(
   : value !== null && typeof value === 'object'
     ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 
-// MONO-484: carried QA items are bound to the effective recipe, not only to its source category.
+// MONO-484: a pass is bound to the effective recipe, not only to its source category.
 // Gate switches (enabled, beforeMerge, earlyStart, screenCheck) are not part of the recipe.
 export function qaRecipeDigest(config) {
   const source = qaRecipeSource(config);
@@ -273,11 +273,9 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
       expected.polish = (targetPolish && (kinded(taskItems) || saved.screenNoiseOnly === true))
         || (scope === 'project' && (carriedPolish(target) || saved?.polish === true));
       if (scope === 'task' && target.issue === issue) taskPolish = expected.polish;
-      // The saved fingerprint is verified against the live recipe, never replaced by it;
-      // the certificate check then compares it with the prior pass.
-      if (expected.recheck !== undefined || expected.recipeDigest !== undefined)
+      // The saved fingerprint is verified against the live recipe, never replaced by it.
+      if (expected.recipeDigest !== undefined)
         need(expected.recipeDigest === qaRecipeDigest(config), 'recipe changed since the expectations were saved');
-      // A scoped recheck (MONO-484) reads its prior pass only from this task's qa/<KEY>/ folder.
       // One read of the report: the bytes a closed pass is bound to are the bytes validated.
       const reportFile = path.join(dir, `${scope}-report.json`);
       const reportBytes = fs.readFileSync(reportFile);

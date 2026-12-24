@@ -740,14 +740,14 @@ test('none checks need observed version, merge id and a none target',async t=>{
 });
 
 // MONO-520: QA before merge runs first; a refusal leaves no run and no repair binding, gate.json keeps the lists.
-function qaGate(f, issue, head, { green = false, fullPass } = {}) {
+function qaGate(f, issue, head, { green = false } = {}) {
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
   registerRisk(f.root, issue, 'risky');
   const data = JSON.parse(fs.readFileSync(new URL('./fixtures/qa-kinds/ae4.json', import.meta.url)));
   const dir = path.join(f.root, 'qa', issue, head);
   const abs = rel => { const file = path.join(dir, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'evidence'); return file; };
   const expected = { scope: 'task', issue, head, base: OLD, kind: 'behavior', mode: 'ship', recipeSource: 'config', evidenceRoot: dir,
-    ...data.expected, ...(fullPass ? { fullPass: { reason: fullPass } } : {}) };
+    ...data.expected };
   const qaCert = { scope: 'task', issue, head, base: OLD, mode: 'ship', recipeSource: 'config', gateEligible: true, kind: 'behavior', ...data.certificate };
   for (const item of qaCert.items) {
     item.evidence = item.evidence.map(abs);
@@ -1077,7 +1077,7 @@ test('MONO-520 a refused repair build never binds the repair; the next build of 
   assert.equal(r.state, 'blocked'); assert.ok(fs.existsSync(gate));
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null);
   assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${F}.json`)), false);
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
   assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });
@@ -1108,7 +1108,7 @@ test('MONO-529 finding 6: a repair head refused after green QA never binds; the 
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null, 'QA was green, Ship checks were not: no binding');
   // A binding left on an unmerged head of the same PR (an earlier pack bound before its checks) gives way too.
   const rb = JSON.parse(fs.readFileSync(f.rbFile())); rb.fix = { issue: 'MONO-424', pr: 1, head: F }; fs.writeFileSync(f.rbFile(), JSON.stringify(rb));
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
   assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });
@@ -1124,7 +1124,7 @@ test('MONO-529 review: gh refusing the merge of a repair head leaves its run; th
   f.mutate(s => { s.mergeFail = true; });
   await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /merge refused/);
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, F, 'bound right before the refused merge');
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
   assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
   const stale = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));
@@ -1141,11 +1141,11 @@ test('MONO-529 review 2: a superseded head that returns gets a fresh run; a next
   toHead(F); qaGate(f, 'MONO-424', F, { green: true });
   f.mutate(s => { s.mergeFail = true; });
   await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /merge refused/);
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
   f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
   await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /checks unfinished or red/);
   // The PR goes back to F: its superseded run is replaced by a fresh one and the merge reaches its outcome.
-  toHead(F); qaGate(f, 'MONO-424', F, { green: true, fullPass: 'The PR is back on its first head' });
+  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
   const back = await f.call('merge', { fix: 'MONO-424' });
   assert.equal(back.state, 'merged', back.reason);
   const fresh = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));

@@ -6,14 +6,14 @@
 // remarks into qa/<KEY>/remarks.json, then closes the file with closedAt and the report digest; a crash in between
 // is settled by the next host step. A closed file stays as the record of pauses, repeats and artboards checked.
 // MONO-1135: every behavior pass keeps this file, whatever its items carry. An item's result is saved with its evidence
-// at once; a new launch on the same key takes over what an interrupted pass proved, and a pass with a recheck block starts
-// with the items its rules carry from an earlier build.
+// at once; a new launch on the same key continues an unfinished pass by its own records. A closed pass is never continued
+// and a new build is checked in full.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicJson, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
-import { carriedItems, qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, savedResults, validateQaCertificate } from "./qa-certificate.mjs";
+import { qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
 import { hasShipEvidence } from "./ship-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
@@ -66,8 +66,7 @@ export function progressKey({ config, issue, head, scope, expected }) {
     ? publicationDigest(readQaRecipeFile(expected.recipeFile)) : qaRecipeDigest(config);
   return { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe,
     expectations: digest({ expectedItems: expected.expectedItems, taskCriteria: expected.taskCriteria ?? [], remarks: expected.remarks ?? [],
-      base: expected.base ?? null, kind: expected.kind ?? null, purpose: expected.purpose ?? null, recheck: expected.recheck ?? null,
-      fullPass: expected.fullPass ?? null,
+      base: expected.base ?? null, kind: expected.kind ?? null, purpose: expected.purpose ?? null,
       ...(expected.screenNoiseOnly === true ? { screenNoiseOnly: true } : {}),
       ...(expected.screenDesigns !== undefined ? { screenDesigns: expected.screenDesigns, screenAccepted: expected.screenAccepted ?? [] } : {}) }) };
 }
@@ -194,23 +193,37 @@ function startLocked({ file, expected, key, issue, head, scope, now, fresh = fal
     return { action: "resume", pass: current.pass, next: pending[0] ?? null, pending, file };
   }
   if (current) archiveProgress(file, scope, now, current);
-  // Carrying happens once, when the first pass on this key is created. A restart reads only the pass's own file.
-  const results = unfinished ? keptResults(current)
-    : expected.recheck === undefined ? {} : carriedResults(expected, path.dirname(path.dirname(file)), now);
+  // Only an unfinished pass on this very key is continued. After a closed one, or on a new build, everything is checked.
+  const results = unfinished ? keptResults(current) : {};
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
-  const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), ...(itemsFile && { itemsFile, items: expected.expectedItems }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
+  const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), ...(itemsFile && { itemsFile, items: expected.expectedItems.map(item => item.id) }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
-  const pending = nextItems(progress, expected), carried = Object.keys(results);
-  return { action: "start", pass, next: pending[0] ?? null, pending, file, ...(carried.length ? { carried } : {}) };
+  const pending = nextItems(progress, expected), proved = Object.keys(results);
+  return { action: "start", pass, next: pending[0] ?? null, pending, file, ...(proved.length ? { proved } : {}) };
 }
-// What a restart keeps. An own record of any status has replaced the carried one, so an item left without proof goes live.
-// `inherited` marks a result of the interrupted launch: the certificate may lower it, never raise it.
+// What a restart of an interrupted pass keeps. `inherited` marks a result of the interrupted launch: the certificate may
+// lower it, never raise it.
 const keptResults = progress => Object.fromEntries(Object.entries(savedResults(progress))
   .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length)
   .map(([id, entry]) => [id, { ...entry, inherited: true }]));
-const carriedResults = (expected, taskDir, now) => Object.fromEntries(carriedItems(expected, taskDir)
-  .map(({ id, evidence, carriedFrom }) => [id, { result: "passed", at: now, evidence, carriedFrom, inherited: true,
-    item: expected.expectedItems.find(item => item.id === id) }]));
+
+// The results of a pass: recorded by the host, then the lines a GPT tester wrote as it decided each item. The host that
+// ran that tester may be dead, so whoever continues the pass reads them. The last whole line of an item stands: a result
+// without its evidence replaces an earlier one and is checked again.
+function savedResults(progress) {
+  const results = { ...progress.results };
+  let lines = [];
+  try { lines = fs.readFileSync(progress.itemsFile, "utf8").split("\n"); } catch { /* no such tester */ }
+  for (const line of lines) {
+    try {
+      const { id, outcome, evidence, reason } = JSON.parse(line);
+      const proved = Array.isArray(evidence) && evidence.length > 0
+        && evidence.every(name => typeof name === "string" && path.isAbsolute(name) && fs.statSync(name, { throwIfNoEntry: false })?.size > 0);
+      if (progress.items.includes(id)) results[id] = { result: outcome, at: progress.startedAt, ...(proved ? { evidence } : {}), ...(reason ? { reason } : {}) };
+    } catch { /* not a finished line */ }
+  }
+  return results;
+}
 
 function archiveProgress(file, scope, now, current = readFile(file)) {
   if (!current) return false;
@@ -255,7 +268,7 @@ function stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result
     need(known, `unknown item ${item}`);
     const files = (evidence ?? []).map(name => path.resolve(name));
     for (const name of files) need(fs.statSync(name, { throwIfNoEntry: false })?.size > 0, `evidence is missing or empty: ${name}`);
-    progress.results[item] = { result, at: now, item: known, ...(files.length ? { evidence: files } : {}), ...(reason ? { reason } : {}) };
+    progress.results[item] = { result, at: now, ...(files.length ? { evidence: files } : {}), ...(reason ? { reason } : {}) };
   }
   progress.steps.push({ at: now, ...(item !== undefined ? { item } : {}), ...(result !== undefined ? { result } : {}), stand });
   atomicJson(file, progress);
@@ -333,11 +346,8 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
       earlyShip: !hasShip && qaEarlyStart(config),
     });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
-  // Every result the pass recorded is the one its certificate states, and only what this pass still holds as carried is
-  // stated as carried.
+  // Every result the pass recorded is the one its certificate states.
   const own = savedResults(progress);
-  const taken = [...items.values()].filter(item => item.carriedFrom !== undefined && own[item.id]?.carriedFrom !== item.carriedFrom).map(item => item.id);
-  if (taken.length) return { action: "waiting", reason: `pass ${progress.pass} did not carry ${taken.join(", ")}; check live` };
   const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => {
     const { outcome } = items.get(id) ?? {};
     return entry.inherited ? !["failed", "unverified"].includes(outcome) && outcome !== own[id].result : outcome !== entry.result;
@@ -350,7 +360,7 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
   if (newRulesBuild(path.dirname(file), scope, expected) === true)
     transferCertificateRemarks(root, issue, cert, expected);
   const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
-  const artboards = [...new Set((cert.items ?? []).filter(item => item.carriedFrom === undefined)
+  const artboards = [...new Set((cert.items ?? [])
     .map(item => marks.get(item.id)?.artboard).filter(Boolean))].sort();
   Object.assign(progress, { closedAt: now, closedBy: "certificate", certificate: crypto.createHash("sha256").update(report).digest("hex"), artboards });
   atomicJson(file, progress);

@@ -216,7 +216,7 @@ function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFil
     'Читай только материал разрешённой версии. Помощники, сеть, MCP, приложения и веб недоступны.',
     'Если входы и копия не подтверждают ожидание, выставь пункту unverified с причиной. Не превращай отсутствие подтверждения в passed или failed.',
     ...(progress && !refusal ? [`Решив пункт, сразу допиши его строкой JSON {"id","outcome","evidence":[пути],"reason"} в ${path.join(output, 'items.jsonl')}: при обрыве следующий запуск возьмёт эти результаты.`] : []),
-    ...(progress?.carried ? [`Уже проверены, не повторяй: ${progress.carried.join(', ')}. Их исход, доказательства и carriedFrom перенеси в сертификат из ${progress.file}`] : []),
+    ...(progress?.proved ? [`Уже проверены, не повторяй: ${progress.proved.join(', ')}. Их исход и доказательства перенеси в сертификат из ${progress.file}`] : []),
     'Сценарии qa.skills вживую ведёт оркестратор. Покрытие подтверждается только предоставленными результатами.',
     `Запиши в ${path.join(output, 'report.json')} отчёт с текстом в поле report, launchId, family: "gpt", mainVideo и certificate по шаблону mono:qa.`,
     'Для полного прохода укажи выданный pass в сертификате. Для no-behavior укажи согласованную причину пропуска видео. Верни файлы хосту.',
@@ -229,9 +229,9 @@ function refusedVerdict(report, reason, evidence) {
   const cert = reportCertificate(report);
   cert.verdict = 'unverified';
   if (cert.kind === 'behavior') {
-    cert.items = cert.items.map(item => item.carriedFrom ? item : {
+    cert.items = cert.items.map(item => ({
       id: item.id, source: item.source, expectation: item.expectation, outcome: 'unverified', reason, evidence: [evidence],
-    });
+    }));
     delete cert.bugs;
   }
   return { ...report, report: `Вердикт хоста unverified. ${reason} Доказательства: ${evidence}`,
