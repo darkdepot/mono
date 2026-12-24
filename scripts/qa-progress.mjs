@@ -186,30 +186,33 @@ export function startPass({ root, config, issue, head, scope, resumeLaunch, now 
 function startLocked({ file, expected, key, issue, head, scope, now, fresh = false, launchId, itemsFile }) {
   const current = readFile(file);
   const unfinished = current && !current.closedAt && sameKey(current.key, key);
+  // Only an unfinished pass on this very key is continued. After a closed one, or on a new build, everything is checked.
+  const results = unfinished ? keptResults(current) : {};
   if (!fresh && unfinished) {
+    current.results = results;
     current.resumes = [...(current.resumes ?? []), { at: now }];
     atomicJson(file, current);
     const pending = nextItems(current, expected);
     return { action: "resume", pass: current.pass, next: pending[0] ?? null, pending, file };
   }
   if (current) archiveProgress(file, scope, now, current);
-  // Only an unfinished pass on this very key is continued. After a closed one, or on a new build, everything is checked.
-  const results = unfinished ? keptResults(current) : {};
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
   const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), ...(itemsFile && { itemsFile, items: expected.expectedItems.map(item => item.id) }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
   const pending = nextItems(progress, expected), proved = Object.keys(results);
   return { action: "start", pass, next: pending[0] ?? null, pending, file, ...(proved.length ? { proved } : {}) };
 }
-// What a restart of an interrupted pass keeps. `inherited` marks a result of the interrupted launch: the certificate may
-// lower it, never raise it.
+// The one rule of a continuation: `passed` with every evidence file in place stays, anything else is checked again.
+// `inherited` marks what stayed: the certificate may lower it.
+const evidenceInPlace = evidence => Array.isArray(evidence) && evidence.length > 0
+  && evidence.every(name => typeof name === "string" && path.isAbsolute(name) && fs.statSync(name, { throwIfNoEntry: false })?.size > 0);
 const keptResults = progress => Object.fromEntries(Object.entries(savedResults(progress))
-  .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length)
+  .filter(([, entry]) => entry.result === "passed" && evidenceInPlace(entry.evidence))
   .map(([id, entry]) => [id, { ...entry, inherited: true }]));
 
 // The results of a pass: recorded by the host, then the lines a GPT tester wrote as it decided each item. The host that
-// ran that tester may be dead, so whoever continues the pass reads them. The last whole line of an item stands: a result
-// without its evidence replaces an earlier one and is checked again.
+// ran that tester may be dead, so whoever continues the pass reads them. The last line of an item stands; `passed`
+// without its evidence is not a result.
 function savedResults(progress) {
   const results = { ...progress.results };
   let lines = [];
@@ -217,9 +220,8 @@ function savedResults(progress) {
   for (const line of lines) {
     try {
       const { id, outcome, evidence, reason } = JSON.parse(line);
-      const proved = Array.isArray(evidence) && evidence.length > 0
-        && evidence.every(name => typeof name === "string" && path.isAbsolute(name) && fs.statSync(name, { throwIfNoEntry: false })?.size > 0);
-      if (progress.items.includes(id)) results[id] = { result: outcome, at: progress.startedAt, ...(proved ? { evidence } : {}), ...(reason ? { reason } : {}) };
+      if (progress.items.includes(id) && (outcome !== "passed" || evidenceInPlace(evidence)))
+        results[id] = { result: outcome, at: progress.startedAt, evidence, ...(reason ? { reason } : {}) };
     } catch { /* not a finished line */ }
   }
   return results;
@@ -267,6 +269,7 @@ function stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result
     need(expectedOf(root, issue, head, scope).expectedItems.some(entry => entry.id === item), `unknown item ${item}`);
     const files = (evidence ?? []).map(name => path.resolve(name));
     for (const name of files) need(fs.statSync(name, { throwIfNoEntry: false })?.size > 0, `evidence is missing or empty: ${name}`);
+    need(result !== "passed" || files.length, "passed needs its evidence (--evidence <file,file>)");
     progress.results[item] = { result, at: now, ...(files.length ? { evidence: files } : {}), ...(reason ? { reason } : {}) };
   }
   progress.steps.push({ at: now, ...(item !== undefined ? { item } : {}), ...(result !== undefined ? { result } : {}), stand });

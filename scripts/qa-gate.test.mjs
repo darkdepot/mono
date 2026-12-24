@@ -932,9 +932,10 @@ const at = minutes => new Date(Date.parse('2026-11-29T17:51:00Z') + minutes * 60
 function passGate(t) {
   const f = kindGate(t, structuredClone(passData));
   // Steps and pauses name their pass (MONO-529 review 3); every pass of these tests is pass 1 when it steps.
-  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task', pass: 1, shipCertificate: f.input.shipCertificate };
+  const proof = path.join(f.root, 'proof.txt'); fs.writeFileSync(proof, 'seen');
+  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task', pass: 1, shipCertificate: f.input.shipCertificate, evidence: [proof] };
   const publish = pass => { f.cert.pass = pass; f.save(); };
-  return { ...f, base, publish, progress: () => JSON.parse(fs.readFileSync(progressFile(f.root, f.issue, f.head, 'task'), 'utf8')) };
+  return { ...f, proof, base, publish, progress: () => JSON.parse(fs.readFileSync(progressFile(f.root, f.issue, f.head, 'task'), 'utf8')) };
 }
 
 test('MONO-521 AE3: a pass cut by the request limit waits, resumes from the first item without a result and closes on its own certificate', t => {
@@ -985,20 +986,26 @@ test('MONO-521 another key (recipe, expectations) starts a full pass with a new 
   assert.equal(qaDeliveryState({ ...f.input, config }).state, 'waiting');
 });
 
-test('MONO-1135: a new launch on the same build takes over proved items; an invalid pass gives nothing', t => {
-  const f = passGate(t), proof = path.join(f.root, 'proof.txt');
-  fs.writeFileSync(proof, 'seen');
+test('MONO-1135: a continued pass keeps only passed items with their evidence in place; the rest is checked again', t => {
+  const f = passGate(t), gone = path.join(f.root, 'gone.txt');
   const launch = now => openQaPass({ ...f.base, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
     mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.cast'), now }).progress;
+  const step = (item, result, evidence = [f.proof], pass = 1) => recordStep({ ...f.base, pass, item, result, evidence, now: at(1) });
+  const resume = pass => startPass({ ...f.base, pass, config: f.config, now: at(5) });
   launch(at(0));
-  assert.throws(() => recordStep({ ...f.base, item: 'A1', result: 'passed', evidence: [proof + '.none'], now: at(1) }), /evidence is missing or empty/);
-  recordStep({ ...f.base, item: 'A1', result: 'passed', evidence: [proof], now: at(1) });
-  recordStep({ ...f.base, item: 'L1', result: 'unverified', evidence: [proof], now: at(2) });
-  recordStep({ ...f.base, item: 'V2', result: 'passed', now: at(3) });
+  assert.throws(() => step('A1', 'passed', [f.proof + '.none']), /evidence is missing or empty/);
+  assert.throws(() => step('A1', 'passed', []), /passed needs its evidence/);
+  for (const result of ['failed', 'unverified']) {
+    step('A1', result);
+    assert.deepEqual(resume().pending, ['A1', 'L1', 'V2'], `${result} is not a proof`);
+  }
+  step('A1', 'passed'); step('L1', 'failed');
+  fs.writeFileSync(gone, 'seen'); step('V2', 'passed', [gone]); fs.rmSync(gone);
+  assert.deepEqual(resume().pending, ['L1', 'V2'], 'the evidence of V2 is gone');
+  step('L1', 'failed');
   const second = launch(at(10));
-  assert.deepEqual([second.action, second.pass, second.proved, second.pending], ['start', 2, ['A1'], ['L1', 'V2']],
-    'an unverified item and one without evidence are checked again');
-  assert.deepEqual([f.progress().results.A1.evidence, f.progress().results.A1.inherited], [[proof], true]);
+  assert.deepEqual([second.action, second.pass, second.proved, second.pending], ['start', 2, ['A1'], ['L1', 'V2']]);
+  assert.deepEqual(f.progress().results, { A1: { result: 'passed', at: at(1), evidence: [f.proof], inherited: true } });
   pausePass({ ...f.base, pass: 2, reason: 'invalid', now: at(11), journal: null });
   const dead = { ...f.base, pass: 2, now: at(11), journal: null };
   assert.throws(() => pausePass({ ...dead, reason: 'limit' }), /no open pass/, 'nothing brings an invalid pass back');
@@ -1008,14 +1015,29 @@ test('MONO-1135: a new launch on the same build takes over proved items; an inva
   assert.deepEqual(launch(at(12)).pending, ['A1', 'L1', 'V2']);
 });
 
+test('MONO-1135: a GPT line `passed` without evidence is no result: it neither proves an item nor lifts a failure', t => {
+  const f = passGate(t);
+  const launch = now => openQaPass({ ...f.base, config: f.config, family: 'gpt', model: 'fixture-model', effort: 'high',
+    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.cast'), now }).progress;
+  const write = (...lines) => { const file = f.progress().itemsFile; fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, lines.map(line => JSON.stringify(line)).join('\n')); };
+  const line = (id, outcome, evidence) => ({ id, outcome, evidence });
+  launch(at(0));
+  write(line('A1', 'failed', [f.proof]), line('A1', 'passed', []), line('V2', 'passed', [f.proof]));
+  assert.deepEqual(launch(at(1)).pending, ['A1', 'L1']);
+  // The second launch fails the kept item: an empty `passed` after it does not make the certificate green.
+  write(line('V2', 'failed', [f.proof]), line('V2', 'passed', []));
+  f.publish(2);
+  assert.match(settlePass({ ...f.base, pass: 2, config: f.config, now: at(2) }).reason, /other results than the pass recorded for V2/);
+});
+
 test('MONO-1135: a pass closed with a certificate is never continued, and another build starts from nothing', t => {
-  const f = passGate(t), proof = path.join(f.root, 'proof.txt');
-  fs.writeFileSync(proof, 'seen');
+  const f = passGate(t);
   const launch = (now, head = f.head) => openQaPass({ ...f.base, head, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
     mainVideo: path.join(f.root, 'qa', f.issue, head, 'pass.cast'), now }).progress;
   launch(at(0));
   for (const [n, item] of ['A1', 'L1', 'V2'].entries())
-    recordStep({ ...f.base, item, result: item === 'L1' ? 'failed' : 'passed', evidence: [proof], now: at(n + 1) });
+    recordStep({ ...f.base, item, result: item === 'L1' ? 'failed' : 'passed', now: at(n + 1) });
   // The interrupted pass has proved items; a new build does not take them.
   const next = 'c'.repeat(40), nextDir = path.join(f.root, 'qa', f.issue, next);
   fs.mkdirSync(nextDir, { recursive: true });
