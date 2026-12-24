@@ -485,7 +485,6 @@ export async function collectOnce(options, io = {}) {
     }
   }
   const clean = cleanRounds(readLedger(root, issue, attempt));
-  // MONO-1101: remark-check third model pass dropped (single-pass code review handles findings; structured dispositions need no extra LLM).
   const observe = observationRequest(root, `${issue}-a${attempt}`);
   const requested = fs.lstatSync(observe, { throwIfNoEntry: false })?.isFile();
   if (!clean.length && !requested) return;

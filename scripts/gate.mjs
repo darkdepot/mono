@@ -9,7 +9,7 @@ import { atomicJson, canonical, digest, readJson, flags, identity, isMain, proce
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
-import { runReviewRound, prRemarkFindings, isOwnerOrCiRemark, remarkCheckEscalates, ROUND_LIMIT, RECHECK_ROUND } from './code-review.mjs';
+import { runReviewRound, prRemarkFindings, isOwnerOrCiRemark, ROUND_LIMIT, RECHECK_ROUND } from './code-review.mjs';
 import { roundLimit, elapsed, timestamp } from './timing.mjs';
 import { powerEvents, awakeWindow, createAwakeDeadlineChecker } from './qa-sleep.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
@@ -422,100 +422,47 @@ function remarkSettled(remark, cleanReceipts, record, urgent = Boolean(remark.ur
       finding.key === key && ['closed', 'rejected'].includes(finding.status) &&
       finding.evidence === remark.body));
 }
-function loadRemarkChecks(heads, { remarkChecks = null, remarkCheck = null, root = null, worktree = null, pins = null, binding = null } = {}) {
-  const out = [];
-  const addEntry = entry => {
-    if (!entry) return;
-    if (typeof entry === 'string') {
-      try {
-        if (fs.lstatSync(entry).isFile()) out.push(readJson(entry));
-      } catch { /* unreadable or missing check file */ }
-    } else if (typeof entry === 'object') {
-      out.push(entry);
-    }
-  };
-  for (const item of Array.isArray(remarkChecks) ? remarkChecks : remarkChecks ? [remarkChecks] : []) addEntry(item);
-  addEntry(remarkCheck);
-  // U16: host-owned remark check verdict in evidenceRoot/remark-checks/<digest(binding)>.json.
-  if (binding?.file && binding?.digest && path.isAbsolute(pins?.evidenceRoot ?? '')) {
-    try {
-      const grants = [pins.root, pins.worktree, ...(pins.workerWritableRoots ?? []), ...workerGrants(pins.root)].filter(Boolean);
-      const transport = pins.modelRoutes?.workerTransport ?? pins.workerTransport ?? pins.transport;
-      const evRoot = evidenceStorage(pins.evidenceRoot, grants, transport);
-      const hostFile = path.join(evRoot, 'remark-checks', `${digest(binding)}.json`);
-      if (fs.existsSync(hostFile)) {
-        protectedInput(hostFile, 'PR remark receipt', grants);
-        const { receipt, checksum } = readJson(hostFile);
-        if (receipt && digest(receipt) === checksum && !receipt.pending && !receipt.error && receipt.result) {
-          out.push({ ...receipt.result, checker: receipt.checker ?? null });
-        }
-      }
-    } catch { /* unreadable or foreign remark receipt ignored here; ready/Ship still verify strictly */ }
-  }
-  // When a managed attempt pins a checker (U16), do not trust worker-writable reports/*.u6-*.json files.
-  if (binding?.file && pins?.modelRoutes?.roles?.['code-review-checker']?.fingerprint) return out;
-  const dirs = [root && path.join(root, 'reports'), worktree && path.join(worktree, '.orchestrator')].filter(Boolean);
-  const suffixes = [...new Set(heads.filter(head => /^[a-f0-9]{40}$/.test(head ?? '')))].map(head => `.u6-${head}.json`);
-  if (!suffixes.length) return out;
-  for (const dir of dirs) {
-    let entries = [];
-    try { entries = fs.readdirSync(dir).sort(); } catch { continue; }
-    for (const name of entries) {
-      if (!suffixes.some(suffix => name.endsWith(suffix))) continue;
-      addEntry(path.join(dir, name));
-    }
-  }
-  return out;
-}
 // Clean is final for its head on the current base and contract; within the hard cap
 // (ROUND_LIMIT strict rounds + 1 recheck), only an unsettled urgent remark, red CI,
 // an owner remark, or a failed live run may open another round. At RECHECK_ROUND clean is final.
-export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null, remarkChecks = null, remarkCheck = null, root = null, worktree = null }) {
+export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null }) {
   const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
     (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
   const cleanReceipts = sameScope
     .filter(receipt => isCleanReceipt(receipt, base, contractDigest))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
-  if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [], escalatedIds: new Set() };
+  if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [] };
   const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
   const spentTotal = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true).length;
   const isCiOnlyFix = Boolean(prRemarks?.length) && prRemarks.every(item => item?.source === 'ci');
   if (spentTotal >= RECHECK_ROUND) {
     if (isCiOnlyFix && prRemarks.some(item => !remarkSettled(item, cleanReceipts, record, false))) {
-      return { cleanHead, reason: 'red-ci', cleanReceipts, escalatedIds: new Set() };
+      return { cleanHead, reason: 'red-ci', cleanReceipts };
     }
-    return { cleanHead, reason: 'frozen', cleanReceipts, escalatedIds: new Set() };
+    return { cleanHead, reason: 'frozen', cleanReceipts };
   }
-  const cleanHeads = [...new Set(cleanReceipts.map(receipt => receipt.head))];
   const latestSpent = sameScope
     .filter(receipt => receipt.review?.spent === true)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)))
     .at(-1);
-  const checks = loadRemarkChecks(cleanHeads, { remarkChecks, remarkCheck, root: root ?? pins?.root ?? null, worktree: worktree ?? pins?.worktree ?? null, pins, binding });
-  const pinnedChecker = pins?.modelRoutes?.roles?.['code-review-checker']?.fingerprint ?? null;
-  const escalatedIds = new Set(
-    (prRemarks ?? [])
-      .filter(item => item?.source === 'bot' && !item.urgent && remarkCheckEscalates(item, checks, { heads: cleanHeads, base, checker: pinnedChecker }))
-      .map(item => item.id),
-  );
-  const isUrgentBot = item => item.source === 'bot' && (item.urgent === true || escalatedIds.has(item.id));
+  const isUrgentBot = item => item.source === 'bot' && item.urgent === true;
   const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, record, isUrgentBot(item)));
   if (unsettled.some(isUrgentBot))
-    return { cleanHead, reason: 'dangerous-finding', cleanReceipts, escalatedIds };
+    return { cleanHead, reason: 'dangerous-finding', cleanReceipts };
   if (unsettled.some(item => item.source === 'ci'))
-    return { cleanHead, reason: 'red-ci', cleanReceipts, escalatedIds };
+    return { cleanHead, reason: 'red-ci', cleanReceipts };
   if (unsettled.some(item => item.source === 'owner'))
-    return { cleanHead, reason: 'owner-remark', cleanReceipts, escalatedIds };
+    return { cleanHead, reason: 'owner-remark', cleanReceipts };
   const failedLiveRun = liveRunFailed === true ||
     Boolean(pins?.liveRun === true && binding && readLiveRun(cleanHead, binding)?.outcome === 'failed');
   if (failedLiveRun)
-    return { cleanHead, reason: 'live-run-failed', cleanReceipts, escalatedIds };
+    return { cleanHead, reason: 'live-run-failed', cleanReceipts };
   if (latestSpent && !ACCEPTED.includes(latestSpent.review?.outcome) && String(latestSpent.recordedAt) > String(latestClean.recordedAt))
-    return { cleanHead, reason: 'open-round', cleanReceipts, escalatedIds };
-  return { cleanHead, reason: 'frozen', cleanReceipts, escalatedIds };
+    return { cleanHead, reason: 'open-round', cleanReceipts };
+  return { cleanHead, reason: 'frozen', cleanReceipts };
 }
-export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null, remarkChecks = null, remarkCheck = null, root = null, worktree = null }) {
-  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record, liveRunFailed, pins, binding, remarkChecks, remarkCheck, root, worktree });
+export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null }) {
+  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record, liveRunFailed, pins, binding });
   if (state.reason !== 'frozen') return null;
   const cleanOnHead = state.cleanReceipts.findLast(receipt => receipt.head === head);
   const remarksDiffer = cleanOnHead && canonical(cleanOnHead.prRemarks ?? null) !== canonical(prRemarks?.length ? prRemarks : null);
@@ -2137,7 +2084,6 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   let { head, base, contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = reviewContext(request, pins, live?.baseRefOid);
   const postCleanOf = (prior, receipts = attemptReceipts) => postCleanReason({
     receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record, pins, binding: request.pins,
-    remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
   });
   const hasVerifiedBotRemark = record => Boolean(record?.findings?.some(finding =>
     finding.class === 'pr-remark' && finding.source === 'bot' && finding.status === 'closed' &&
@@ -2253,7 +2199,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       if (prior) {
         const freeze = postCleanFreeze({
           receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
-          pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
+          pins, binding: request.pins,
         });
         requireThat(!freeze, freeze?.reason);
       }
@@ -2349,7 +2295,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     };
     const cleanFreeze = () => postCleanFreeze({
       receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
-      pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
+      pins, binding: request.pins,
     });
     remarkReuse();
     // MONO-1102: every ciVerification repo checks the latest live CI run in parallel with review,
@@ -2389,7 +2335,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       return result;
     };
     const ciParallel = ciPinned && !ciWorkerRequest && !ciHostFallback;
-    const executeReview = async (reviewPriorRecord, reviewPrior = prior, { signal = null, greenCiChecks = null } = {}) => {
+    const executeReview = async (reviewPriorRecord, { signal = null, greenCiChecks = null } = {}) => {
       // MONO-1101: keep reviewGroupStore and reviewSessionStore enabled on all CI-verified and non-host-verified runs
       // (including Mono where hostVerification is only a fallback) so finished review answers survive red CI or retries.
       const effectiveHostVerify = hostVerify && !ciParallel;
@@ -2402,15 +2348,12 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       const startedAt = new Date().toISOString();
       const roundNumber = prior.spent + 1;
       const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
-      const escalated = postCleanOf(reviewPrior, attemptReceipts).escalatedIds;
-      const hasEscalatedBot = Boolean(request.prRemarks?.some(item => escalated.has(item.id)));
-      const checkBotRemarks = Boolean((pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord))) || hasEscalatedBot);
-      const rawRoundRemarks = request.prRemarks?.length
+      const checkBotRemarks = Boolean(pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord)));
+      const roundRemarks = request.prRemarks?.length
         ? (greenCiChecks
           ? dropGreenCiRemarks(request.prRemarks, greenCiChecks, head)
           : hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
-      const roundRemarks = rawRoundRemarks?.map(item => escalated.has(item.id) ? { ...item, urgent: true } : item);
       const record = await (io.runReviewRound ?? runReviewRound)({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
@@ -2476,7 +2419,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         sleep: io.sleep,
         signal: ciAbort.signal,
       });
-      const reviewPromise = startReview ? executeReview(reviewStartRecord, reviewStartPrior, { signal: reviewAbort.signal, greenCiChecks: pinnedGreenChecks }) : null;
+      const reviewPromise = startReview ? executeReview(reviewStartRecord, { signal: reviewAbort.signal, greenCiChecks: pinnedGreenChecks }) : null;
       // Avoid unhandled rejection if review rejects before ciPromise settles or after abort.
       reviewPromise?.catch(() => {});
       let ci;
@@ -2561,7 +2504,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           }
           return result;
         }, error => { ciAbort.abort(); reviewAbort.abort(); throw error; });
-        const reviewPromise = startReview ? executeReview(prior.record, prior, { signal: reviewAbort.signal }) : null;
+        const reviewPromise = startReview ? executeReview(prior.record, { signal: reviewAbort.signal }) : null;
         reviewPromise?.catch(() => {});
         const [ciRes, macRes, reviewRes] = await Promise.allSettled([ciPromise, macPromise, reviewPromise]);
         ciAbort.abort();
@@ -2583,7 +2526,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         const reviewAbort = new AbortController();
         const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
         parallelReviewDigest = startReview ? reviewContextDigest() : null;
-        const reviewPromise = startReview ? executeReview(prior.record, prior, { signal: reviewAbort.signal }) : null;
+        const reviewPromise = startReview ? executeReview(prior.record, { signal: reviewAbort.signal }) : null;
         reviewPromise?.catch(() => {});
         try {
           verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
@@ -2668,7 +2611,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         if (parallelReview.status === 'rejected') throw parallelReview.reason;
         ran = parallelReview.value;
       } else {
-        ran = await executeReview(priorRecord, effectivePrior);
+        ran = await executeReview(priorRecord);
       }
       review = finalizeReview(ran);
     }
@@ -3250,9 +3193,8 @@ ship request: {repo:"owner/repo", number:123, head:"<sha>", preflight?:<prefligh
       } else console.log(`gate ${name}: pass: ${reason}`);
     }
   } catch (error) {
-    const pending = name === "ship" && error instanceof ShipPending && error.liveRun;
-    console.log(`gate ${name}: ${pending ? "pending" : "fail"}: ${error.message.replace(/\s+/g, " ")}`);
-    process.exitCode = pending ? 2 : 1;
+    console.log(`gate ${name}: fail: ${error.message.replace(/\s+/g, " ")}`);
+    process.exitCode = 1;
   }
 }
 

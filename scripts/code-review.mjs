@@ -759,7 +759,7 @@ export function roleFailureCause(error, { answered = false, slept = false } = {}
 // Wall clock against monotonic clock: on macOS the monotonic clock stands still while the host sleeps.
 const systemClock = { wall: () => Date.now(), mono: () => performance.now() };
 const hostLoad = () => ({ load1: os.loadavg()[0], cpus: os.cpus().length });
-const ROLE_FILES = { 'code-review': 'reviewer', 'code-review-checker': 'checker', 'remark-check': 'remark-check' };
+const ROLE_FILES = { 'code-review': 'reviewer', 'code-review-checker': 'checker' };
 export function reviewRoleAsset(packRoot, filename) {
   const current = path.join(packRoot, 'scripts/code-review', filename);
   if (fs.existsSync(current)) return current;
@@ -886,7 +886,6 @@ function pinnedDiff(worktree, base, head, files, grants = [], makeScratch = pref
 }
 const GROUP_NOTE = 'The change is too large for one request, so it is reviewed in file groups. This request carries one group: review its files and diff completely, reading any other repository file as needed, list them in reviewedFiles, and check every open finding. A file whose diff is split by hunks appears in parts (partialFiles). changeMap lists every file of the whole change with its added and removed lines and the headers of its changed places: use it to see how this group fits the change.';
 const jsonBytes = value => Buffer.byteLength(JSON.stringify(value));
-const REMARK_GROUP_NOTE = 'The change is too large for one request, so it is checked in file groups. This request carries one group of the diff: judge every remark against this part and any repository file you read; answer needs-fix whenever this part or the files show the decision does not hold. A file whose diff is split by hunks appears in parts (partialFiles).';
 // A file diff: its header lines, then hunks that each start with «@@ ». Concatenation gives the diff back exactly.
 export function splitHunks(text) {
   const starts = [...text.matchAll(/^@@ /gm)].map(match => match.index);
@@ -909,24 +908,6 @@ function hunkPieces(unit, budget, cost, where, hardBudget = budget) {
   }
   if (current.length) chunks.push(current);
   return chunks.map((list, index) => ({ file: unit.file, diff: header + list.join(''), part: index + 1, of: chunks.length }));
-}
-// Pieces packed in order into groups under the budget; an indivisible piece over budget still within hardBudget goes alone.
-function packGroups(units, budget, cost, where, hardBudget = budget) {
-  const groups = [];
-  let current = [], used = 0;
-  for (const unit of units) {
-    const size = cost(unit);
-    requireValue(size <= hardBudget, `file ${unit.file}: its diff does not fit the ${where}`);
-    if (size > budget) {
-      if (current.length) { groups.push(current); current = []; used = 0; }
-      groups.push([unit]);
-      continue;
-    }
-    if (current.length && used + size > budget) { groups.push(current); current = []; used = 0; }
-    current.push(unit); used += size;
-  }
-  if (current.length) groups.push(current);
-  return groups;
 }
 // MONO-494 & MONO-1101: a genuinely huge change (>700 KB) is reviewed in coherent directory groups up to 8 at a time.
 export const GROUP_DIFF_BYTES = 700_000, GROUP_CONCURRENCY = 8, CHANGE_MAP_BYTES = 40_000, BINARY_OBJECTS_BYTES = 40_000, CHECKER_RADIUS = 80;
@@ -1020,146 +1001,6 @@ export async function boundedQueue(tasks, limit = GROUP_CONCURRENCY) {
   };
   await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
   return results;
-}
-// The base range a head line stands for, walking the hunk that holds it. Context rows advance both sides, removed rows
-// the base side, added rows the head side. An added line in a run that directly replaces a removed run stands for that
-// whole removed run: which old line it replaces is ambiguous, so the whole run is kept (centre placed proportionally).
-// A pure insertion stands for the base line it follows.
-function baseRange(fileDiff, line) {
-  let offset = 0;
-  for (const hunk of splitHunks(fileDiff ?? '').hunks) {
-    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(hunk);
-    if (!match) continue;
-    const [oldStart, oldCount, newStart, newCount] = [match[1], match[2] ?? 1, match[3], match[4] ?? 1].map(Number);
-    if (line < newStart) break;
-    if (line >= newStart + newCount) { offset += oldCount - newCount; continue; }
-    const rows = hunk.replace(/\n$/, '').split('\n').slice(1).filter(row => !row.startsWith('\\'));
-    let oldLine = oldStart, newLine = newStart, removedStart = null, removed = 0;
-    for (let index = 0; index < rows.length; index++) {
-      const row = rows[index];
-      if (row.startsWith('-')) {
-        if (index === 0 || !rows[index - 1].startsWith('-')) { removedStart = oldLine; removed = 0; }
-        removed++; oldLine++; continue;
-      }
-      if (row.startsWith('+')) {
-        const runStart = rows.slice(0, index).findLastIndex(item => !item.startsWith('+')) + 1;
-        const replaces = runStart > 0 && rows[runStart - 1].startsWith('-');
-        if (newLine === line) {
-          if (!replaces) { const at = Math.max(1, oldLine - 1); return { center: at, from: at, to: at }; }
-          let added = 0; while (runStart + added < rows.length && rows[runStart + added].startsWith('+')) added++;
-          const from = removedStart, to = removedStart + removed - 1;
-          return { center: Math.max(1, from + Math.floor((index - runStart) * removed / added)), from: Math.max(1, from), to: Math.max(1, to) };
-        }
-        newLine++; continue;
-      }
-      if (newLine === line) return { center: oldLine, from: oldLine, to: oldLine };
-      newLine++; oldLine++;
-    }
-    const at = Math.max(1, oldLine); return { center: at, from: at, to: at };
-  }
-  const at = Math.max(1, line + offset); return { center: at, from: at, to: at };
-}
-// Evidence cut to the regions around each finding, for the prompt only: a distinct shape, never content:null.
-// rangesFor gives each finding's [from, to] lines on this side; the radius widens each of them.
-function evidenceExcerpts(evidence, findings, radius, rangesFor) {
-  return evidence.map(item => {
-    if (typeof item.content !== 'string') return item;
-    const lines = item.content.split('\n'), windows = [];
-    const ranges = findings.filter(finding => finding.file === item.file).flatMap(finding => rangesFor(item.file, finding.line))
-      .map(([from, to]) => [Math.max(1, from - radius), Math.min(lines.length, to + radius)]).filter(([from, to]) => from <= to).sort((x, y) => x[0] - y[0]);
-    for (const [from, to] of ranges) {
-      if (windows.length && from <= windows.at(-1)[1] + 1) windows.at(-1)[1] = Math.max(windows.at(-1)[1], to); else windows.push([from, to]);
-    }
-    return { file: item.file, trimmed: true, totalLines: lines.length, excerpts: windows.map(([from, to]) => ({ fromLine: from, toLine: to, text: lines.slice(from - 1, to).join('\n') })),
-      ...(item.deletionEvidence ? { deletionEvidence: item.deletionEvidence } : {}) };
-  });
-}
-// Each file's diff kept only around its findings: whole hunks near a finding on either side, a long hunk cut to its rows near it.
-function diffAroundFindings(result, findings, radius, binary) {
-  const findingFiles = new Set(findings.map(finding => finding.file));
-  const baseRanges = (fileDiff, line) => { const range = baseRange(fileDiff, line); return [[line, line], [range.from, range.to], [range.center, range.center]]; };
-  return result.parts.filter(part => !binary.has(part.file) && findingFiles.has(part.file)).map(part => {
-    const lines = findings.filter(finding => finding.file === part.file).map(finding => finding.line);
-    const headWindows = lines.map(line => [line - radius, line + radius]), baseWindows = lines.flatMap(line => baseRanges(part.diff, line)).map(([from, to]) => [from - radius, to + radius]);
-    const near = (windows, line) => windows.some(([from, to]) => line >= from && line <= to);
-    const overlaps = (windows, start, count) => count > 0 && windows.some(([from, to]) => start <= to && start + count - 1 >= from);
-    const { header, hunks } = splitHunks(part.diff);
-    return header + hunks.flatMap(hunk => {
-      const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(hunk);
-      if (!match) return [];
-      const [oldStart, oldCount, newStart, newCount] = [match[1], match[2] ?? 1, match[3], match[4] ?? 1].map(Number);
-      if (!overlaps(headWindows, newStart, newCount) && !overlaps(baseWindows, oldStart, oldCount)) return [];
-      const rows = hunk.replace(/\n$/, '').split('\n'), kept = [rows[0]];
-      // Context rows advance both sides, removed rows the base side, added rows the head side.
-      let oldLine = oldStart, newLine = newStart, skipped = false;
-      for (const row of rows.slice(1)) {
-        const removed = row.startsWith('-'), added = row.startsWith('+'), marker = row.startsWith('\\');
-        const keep = marker ? !skipped : (!removed && near(headWindows, newLine)) || (!added && near(baseWindows, oldLine));
-        if (keep) { if (skipped) kept.push('… (lines cut to fit the input limit)'); kept.push(row); skipped = false; }
-        else skipped = true;
-        if (!marker && !added) oldLine++;
-        if (!marker && !removed) newLine++;
-      }
-      if (skipped) kept.push('… (lines cut to fit the input limit)');
-      return [kept.join('\n') + '\n'];
-    }).join('');
-  }).join('');
-}
-// The checker's input stays under its engine limit: least lossy cuts first, then a named failure.
-function boundedCheckerPrompt({ build, extra, limit, engine, findings, scopedDiff, full, scoped, binary, narrowBase = false, rawEvidence = extra, fitBinary = null }) {
-  let current = { ...extra }, binaryExtra, prompt;
-  const fits = () => promptSize(prompt = build('code-review-checker', current, binaryExtra)) <= limit;
-  if (fits()) return prompt;
-  const findingFiles = new Set(findings.map(finding => finding.file));
-  const onlyFindingFiles = result => result.parts.filter(part => !binary.has(part.file) && findingFiles.has(part.file)).map(part => part.diff).join('');
-  const fullDiff = file => full.parts.find(part => part.file === file)?.diff;
-  // A finding's line is a head line, or a base line when it points at removed code (a deleted file has only base lines):
-  // the head side keeps the line itself, the base side the line itself and its head line mapped through the hunks.
-  // The base side keeps the finding line itself (it may name removed code) and the whole base range its head line stands for.
-  const baseRanges = (fileDiff, line) => { const range = baseRange(fileDiff, line); return [[line, line], [range.from, range.to], [range.center, range.center]]; };
-  const aroundFindings = (result, radius) => diffAroundFindings(result, findings, radius, binary);
-  const head = radius => evidenceExcerpts(rawEvidence.headEvidence, findings, radius, (file, line) => [[line, line]]);
-  const base = radius => evidenceExcerpts(rawEvidence.baseEvidence, findings, radius, (file, line) => baseRanges(fullDiff(file), line));
-  const note = 'Input limit: evidence and diffs are cut to fit; read head files directly for more context.';
-  const steps = [
-    // Lossless: on a full-scope round the scoped diff is the same text as baseDiff.
-    () => { if (scopedDiff === extra.baseDiff) current = { ...current, diff: '', diffNote: 'Same as baseDiff; sent once to fit the input limit.' }; },
-    () => { current = { ...current, inputLimitNote: note, headEvidence: head(80) }; },
-    () => { current = { ...current, baseEvidence: base(80) }; },
-    () => { current = { ...current, ...(current.diff === '' ? {} : { diff: onlyFindingFiles(scoped) }), ...(narrowBase ? {} : { baseDiff: onlyFindingFiles(full), diffScope: 'files with findings only' }) }; },
-    () => { current = { ...current, ...(current.diff === '' ? {} : { diff: aroundFindings(scoped, 80) }), baseDiff: aroundFindings(full, 80), diffScope: 'hunks around findings only' }; },
-    () => { current = { ...current, headEvidence: head(20), baseEvidence: base(20) }; },
-    () => { current = { ...current, ...(current.diff === '' ? {} : { diff: aroundFindings(scoped, 20) }), baseDiff: aroundFindings(full, 20) }; },
-    () => { if (fitBinary) binaryExtra = fitBinary(promptSize(build('code-review-checker', current, {})), limit); },
-  ];
-  for (const step of steps) { step(); if (fits()) return prompt; }
-  throw Object.assign(new Error(`code-review-checker input of ${promptSize(prompt)} bytes is over the ${engine} input limit of ${limit} bytes even with evidence cut to the regions of its ${findings.length} findings`), { inputLimit: true });
-}
-// MONO-500: the checker answers at most CHECKER_BATCH_FINDINGS findings per call. Measured on 235 production checker
-// calls (Claude, 2026-11): 9-12 findings took median 262 s, p90 385 s, max 500 s; 13-16 median 260 s, p90 382 s,
-// max 477 s; from 17 on p90 passes 500 s and the slowest reach 591 s of the fixed 600 s limit. 16 trades call count
-// (each batch rereads its evidence) against a measured worst case of about 80% of the limit. Up to 16 findings go in
-// one call as before (same prompt, byte for byte); more are packed whole file by file, one directory together, so the
-// same defect reported twice in one file shares a batch (a file with over 16 is cut in line order); a batch over the
-// input limit is halved until it fits.
-export const CHECKER_BATCH_FINDINGS = 16;
-export function checkerBatches(findings, promptFor, limit = CHECKER_BATCH_FINDINGS) {
-  const fit = subset => {
-    try { return [{ findings: subset, prompt: promptFor(subset) }]; } catch (error) {
-      if (error?.inputLimit !== true || subset.length < 2) throw error;
-      const half = Math.ceil(subset.length / 2);
-      return [...fit(subset.slice(0, half)), ...fit(subset.slice(half))];
-    }
-  };
-  if (findings.length <= limit) return fit(findings);
-  const byFile = new Map();
-  for (const finding of findings) byFile.set(finding.file, [...(byFile.get(finding.file) ?? []), finding]);
-  const files = [...byFile].map(([file, items]) => ({ file, items: items.sort((x, y) => x.line - y.line) }));
-  return packCoherent(files, limit, unit => unit.items.length, 'checker batch', Infinity).flatMap(group => {
-    const items = group.flatMap(unit => unit.items);
-    // A file with more findings than one batch holds is cut in line order.
-    return Array.from({ length: Math.ceil(items.length / limit) }, (_, index) => items.slice(index * limit, (index + 1) * limit));
-  }).flatMap(fit);
 }
 // MONO-1087: live review roles are not aborted by a total wall-clock timer; notify only after 1800 s without progress,
 // and run without waiting on host-slots. secondMs scales seconds in tests.
@@ -1713,144 +1554,8 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
   } catch (error) { return fail(clipped(String(error?.message ?? error)).text, !!error?.interrupted); }
   finally { if (exported) removeReviewTree(exported.root); }
 }
-// The read-only pass for PR remarks settled without a code change (rejected, deferred, informational).
-// One fresh session on the checker's engine reads the change from base to head and every proposed
-// decision with its evidence; each remark comes back confirmed or needs-fix with weight P0..P3 and harm flag.
-const blocksRemarkSettlement = (verdict, remark) =>
-  verdict.harm === true || (remark.decision === 'deferred' && ['P0', 'P1'].includes(verdict.weight));
-export function parseRemarkCheck(value, remarks) {
-  value = readRoleAnswer(value);
-  exact(value, ['completed', 'verdicts']);
-  requireValue(value.completed === true && Array.isArray(value.verdicts), 'remark check incomplete');
-  const byId = new Map(remarks.map(remark => [remark.id, remark])), seen = new Set();
-  const normalized = [];
-  for (const verdict of value.verdicts) {
-    exact(verdict, ['id', 'verdict', 'weight', 'harm', 'reason']);
-    requireValue(byId.has(verdict.id) && !seen.has(verdict.id), 'unknown or repeated remark id'); seen.add(verdict.id);
-    requireValue(['confirmed', 'needs-fix'].includes(verdict.verdict) && WEIGHTS.includes(verdict.weight) && typeof verdict.harm === 'boolean' && text(verdict.reason), 'invalid remark verdict');
-    const remark = byId.get(verdict.id);
-    normalized.push(verdict.verdict === 'confirmed' && blocksRemarkSettlement(verdict, remark)
-      ? { ...verdict, verdict: 'needs-fix' } : verdict);
-  }
-  requireValue(seen.size === byId.size, 'remark without verdict');
-  return { verdicts: normalized };
-}
 // The digest of what was checked: the remark's own text, never a value the worker supplies.
 export const remarkDigest = remark => digest([remark.id, remark.source, remark.title, remark.body, remark.urgent, remark.head]);
-// A bot remark labeled non-urgent (P2) that remark-check upgraded to P0/P1 or harm=true must
-// lift post-clean freeze and be verified as urgent in the fix round.
-export const remarkCheckEscalates = (remark, checks = [], { heads = null, base = null, checker = null } = {}) => {
-  if (!remark || remark.source !== 'bot') return false;
-  const list = Array.isArray(checks) ? checks : checks ? [checks] : [];
-  if (!list.length) return false;
-  const headSet = heads ? new Set(Array.isArray(heads) ? heads : [heads]) : null;
-  const wantDigest = remarkDigest(remark);
-  return list.some(check => {
-    if (!check || typeof check !== 'object' || !Array.isArray(check.remarks) || !Array.isArray(check.verdicts)) return false;
-    if (headSet && !headSet.has(check.head)) return false;
-    if (base && check.base && check.base !== base) return false;
-    if (checker && check.checker !== checker) return false;
-    if (!check.remarks.some(item => item?.id === remark.id && item?.digest === wantDigest)) return false;
-    return check.verdicts.some(verdict =>
-      verdict?.id === remark.id &&
-      verdict.verdict === 'needs-fix' &&
-      (verdict.harm === true || ['P0', 'P1'].includes(verdict.weight)));
-  });
-};
-export async function runRemarkCheck(input, { runRole = executeRole, promptLimits = {}, secondMs = 1000, onStall, signal } = {}) {
-  const start = Date.now();
-  const timing = () => helperTiming({ start, delivery: input.delivery, stallSeconds: ROLE_STALL_NOTIFY_SEC }) + '\n\n';
-  const { worktree, head, base, remarks = [], config = {}, packRoot = runtimePackRoot() } = input;
-  requireValue(path.isAbsolute(worktree ?? '') && /^[a-f0-9]{40}$/.test(head) && /^[a-f0-9]{40}$/.test(base), 'absolute worktree and immutable head/base required');
-  requireValue(Array.isArray(remarks) && remarks.length > 0 && remarks.length <= 100, 'remarks required');
-  for (const remark of remarks) {
-    exact(remark, ['id', 'source', 'title', 'body', 'urgent', 'head', 'decision', 'evidence']);
-    requireValue(/^[A-Za-z0-9_.:/-]{1,200}$/.test(remark.id ?? '') && ['bot', 'ci'].includes(remark.source) && typeof remark.urgent === 'boolean' && /^[a-f0-9]{40}$/.test(remark.head ?? '') &&
-      ['rejected', 'deferred', 'informational'].includes(remark.decision) && [remark.title, remark.body, remark.evidence].every(text), 'invalid remark decision');
-    // A P0/P1 remark may be rejected with this pass, never deferred; an owner instruction is never declined here.
-    requireValue(!remark.urgent || remark.decision !== 'deferred', 'an urgent remark cannot be deferred');
-  }
-  requireValue(new Set(remarks.map(remark => remark.id)).size === remarks.length, 'repeated remark id');
-  const remarkPolicy = gitReadPolicy(worktree);
-  const remarkGit = (args, opts) => runPolicyGit(worktree, remarkPolicy, args, {}, false, opts);
-  requireValue(remarkGit(['rev-parse', 'HEAD']).trim() === head && !remarkGit(['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'remark check requires the clean pinned HEAD');
-  requireValue(remarkGit(['merge-base', base, head]).trim() === base, 'base must be an ancestor of the checked head');
-  const route = resolveReviewRoles(config, packRoot, input.roles)['code-review-checker'];
-  const stall = roleStall(secondMs);
-  const files = remarkGit(['diff', '--name-only', '--no-renames', '-z', base, head, '--'], { checkIndex: false }).split('\0').filter(Boolean);
-  const grants = [worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])];
-  decisionRoots(grants);
-  const changed = pinnedDiff(worktree, base, head, files, grants), binary = new Set(changed.binary);
-  let exported;
-  try {
-    exported = exportReviewTree(worktree, head, binary, grants);
-    const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
-    const defaultBinary = hasBinaryContext ? { binaryObjects: binaryObjectsSummary(exported.binaryObjects, binary) } : {};
-    const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], remarks };
-    const own = promptLimits?.[route.engine], limit = Math.min(PROMPT_LIMITS[route.engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity) - promptSize(timing()) - 16;
-    const buildRemark = (payload, binaryExtra = defaultBinary) => promptFor(packRoot, 'remark-check', { ...payload, ...binaryExtra });
-    const buildBoundedRemark = payload => {
-      const fullPrompt = buildRemark(payload);
-      if (!hasBinaryContext || promptSize(fullPrompt) <= limit) return fullPrompt;
-      const bare = buildRemark(payload, {});
-      if (promptSize(bare) > limit) return bare;
-      const fitted = fitBinaryObjects(exported.binaryObjects, binary, limit - promptSize(bare));
-      return buildRemark(payload, fitted ? { binaryObjects: fitted } : {});
-    };
-    const launch = prompt => runRole({ role: 'remark-check', route, worktree: exported.root, sourceRepo: worktree, head, packRoot, prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants });
-    const run = async prompt => {
-      requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
-      return await launch(prompt);
-    };
-    const summary = { head, base, engine: route.engine, model: route.model, remarks: remarks.map(remark => ({ id: remark.id, digest: remarkDigest(remark), decision: remark.decision })) };
-    const whole = buildBoundedRemark(context);
-    if (promptSize(whole) <= limit) {
-      const result = await run(whole);
-      return { ...summary, ...parseRemarkCheck(result.response, remarks), elapsedMs: result.elapsedMs ?? null, usage: result.usage ?? null };
-    }
-    // An oversize change is checked in file groups, each with every remark and decision; every changed piece is sent once.
-    // A remark is confirmed only when every group confirms it; one needs-fix decides.
-    const groupContext = (group, number, of) => {
-      const parts = group.filter(unit => unit.of > 1).map(({ file, part, of: total }) => ({ file, part, of: total }));
-      return { ...context, diff: group.map(unit => unit.diff).join(''),
-        group: { number, of, note: REMARK_GROUP_NOTE, files: [...new Set(group.map(unit => unit.file))], ...(parts.length ? { partialFiles: parts } : {}) } };
-    };
-    const bareOverhead = promptSize(buildRemark(groupContext([], 99999, 99999), {})) + jsonBytes({ partialFiles: [] });
-    const fullOverhead = promptSize(buildRemark(groupContext([], 99999, 99999))) + jsonBytes({ partialFiles: [] });
-    const hard = limit - bareOverhead, budget = limit - fullOverhead > 0 ? limit - fullOverhead : hard;
-    requireValue(hard > 0, `remark-check input without any diff is ${bareOverhead} bytes, over the ${route.engine} input limit of ${limit} bytes (remarks and their evidence)`);
-    const cost = unit => jsonBytes(unit.diff) - 2 + jsonBytes(unit.file) + 1 + (unit.of > 1 ? jsonBytes({ file: unit.file, part: 999999, of: 999999 }) + 1 : 0);
-    const where = `${route.engine} input limit of ${limit} bytes for remark-check`;
-    const units = changed.parts.filter(part => !binary.has(part.file)).flatMap(part => hunkPieces({ file: part.file, diff: part.diff, part: 1, of: 1 }, budget, cost, where, hard));
-    const groups = packGroups(units, budget, cost, where, hard);
-    requireValue(groups.flat().length === units.length, 'remark check groups do not cover the change');
-    const byId = new Map(remarks.map(remark => [remark.id, remark]));
-    const verdicts = new Map(), usage = [];
-    let elapsedMs = 0;
-    for (const [index, group] of groups.entries()) {
-      const result = await run(buildBoundedRemark(groupContext(group, index + 1, groups.length)));
-      const parsed = parseRemarkCheck(result.response, remarks), label = `group ${index + 1}/${groups.length}`;
-      elapsedMs += result.elapsedMs ?? 0; usage.push(result.usage ?? null);
-      for (const verdict of parsed.verdicts) {
-        const prior = verdicts.get(verdict.id), reason = `${label}: ${verdict.reason}`;
-        if (!prior) verdicts.set(verdict.id, { ...verdict, reason });
-        else {
-          const weight = heaviest(prior.weight, verdict.weight);
-          const harm = prior.harm || verdict.harm;
-          const remark = byId.get(verdict.id);
-          const nextVerdict = prior.verdict === 'needs-fix' || verdict.verdict === 'needs-fix' || blocksRemarkSettlement({ weight, harm }, remark)
-            ? 'needs-fix' : 'confirmed';
-          const upgraded = weight !== prior.weight || harm !== prior.harm;
-          const nextReason = prior.verdict === verdict.verdict || (prior.verdict === 'needs-fix' && upgraded)
-            ? `${prior.reason} | ${reason}`
-            : verdict.verdict === 'needs-fix' ? reason : prior.reason;
-          verdicts.set(verdict.id, { id: verdict.id, verdict: nextVerdict, weight, harm, reason: nextReason });
-        }
-      }
-    }
-    return { ...summary, verdicts: remarks.map(remark => verdicts.get(remark.id)), groups: groups.length, elapsedMs, usage };
-  } finally { if (exported) removeReviewTree(exported.root); }
-}
 export function formatReviewReport(record, passed = record.outcome === 'clean') {
   const open = record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status));
   const separate = record.findings.filter(finding => finding.section === 'separate-issue');

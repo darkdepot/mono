@@ -57,7 +57,7 @@ Research, Discovery, Design, Tech Evaluation и Handoff (включая ремо
 
 Внутри `mono:delivery` перед `mono:ship` обязателен круг код-ревью (`gate.mjs preflight`):
 - сверяет локальный дифф с проектом, PRD, Tech Spec, задачей и проверками;
-- запускает read-only ревью через [role:code-review](model-policy.md#roles) ([role:code-review-checker](model-policy.md#roles) для P0/P1 задачи `risky`, срочных замечаний ботов в управляемой попытке Greptile или эскалированных `remark-check`, а также серьёзных замечаний PR из «Изменения задачи»): круги, допуск и остаток по [правилам ревью](review-admission.md);
+- запускает read-only ревью через [role:code-review](model-policy.md#roles): круги, допуск и остаток по [правилам ревью](review-admission.md);
 - публикует квитанцию ревью и статус фазы (`ready`, `blocked`, `drift-candidate`, `needs-human`; ручной сертификат в Linear не нужен; самостоятельный `gate.mjs ship` принимает опциональный `preflight` в JSON).
 
 В оркестрации `mono:delivery` идёт в одном контексте: фазы `code`, `preflight`, `ship` сохраняют владельцев и барьеры (дрейф до `ready`, `ready` до ревью, `In Review` после `ready`), каждая публикует капсулу и читает записи обратно, запрос ревью ждёт итог через `wait-round`. После прерывания восстанавливается та же фаза; финал `green` или парковка со словарной причиной.

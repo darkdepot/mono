@@ -1,7 +1,7 @@
 import './test-fixtures/decision-home.mjs';
 import { atomicJson, digest, readJson, runtimePackRoot } from './runtime.mjs';
 import { promisify } from 'node:util';
-import { channel, checkedRemarks, collectRemarksOnce, submitRemarks, withRemarkLock, aliveFile } from './remark-check.mjs';
+import { withRemarkLock } from './remark-check.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
@@ -448,112 +448,47 @@ test('a marked reply must publish the confirmed decision and rationale together'
   assert.equal(matchesThreadReply(undefined, row), false);
 });
 
-test('pinned check and ready bind the protected collector verdict to the current PR, reasoning and attempt', async t => {
+test('recorded remark decisions bind ready to the current PR, reasoning and commits', async t => {
   const { recordProductCatalog } = await import('./decision-storage.mjs');
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   recordProductCatalog(dir, { home: process.env.HOME, env: {} });
   const root = path.join(dir, 'control'), worktree = path.join(dir, 'work');
   const pinsFile = path.join(root, 'dispatch', 'TEST-1-a2', 'pins.json');
-  const input = path.join(worktree, 'proposal.json'), state = u6File(path.join(worktree, 'state'), head);
-  const checker = { model: 'fixture', engine: 'claude', fingerprint: 'f'.repeat(64) };
-  const pins = { root, packRoot: runtimePackRoot(), evidenceRoot: path.join(dir, 'evidence'), worktree,
-    workerWritableRoots: [worktree, path.join(root, 'reports')], modelRoutes: { roles: { 'code-review-checker': checker } } };
-  atomicJson(pinsFile, pins);
-  const binding = { file: pinsFile, digest: sha256File(pinsFile) }, box = channel(binding);
-  const request = { ...pins, pins: binding, head, collectionId: 'preflight-collect:' + head + ':3' };
+  const input = path.join(worktree, 'proposal.json'), stateFile = path.join(worktree, 'state'), state = u6File(stateFile, head);
+  atomicJson(pinsFile, { root, worktree });
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
   const remark = { id: 'bot-1', source: 'bot', title: 'remark', body: 'old text', urgent: false, head };
   const live = [{ ...remark, digest: remarkDigest(remark) }];
   const remarks = [{ ...remark, decision: 'rejected', evidence: 'line 1' }];
   atomicJson(input, remarks);
-  const context = { request, proof: { receipt: { digest: 'review' } }, repo: 'o/r', number: 1, base: older, live, snapshot: { baseRefOid: older } };
-  let calls = 0;
-  const collect = verdict => collectRemarksOnce(binding, () => context, async options => {
-    calls++;
-    assert.deepEqual(options.roles['code-review-checker'], checker);
-    assert.equal(options.worktree, worktree);
-    return { head, base: older, model: checker.model, engine: checker.engine,
-      remarks: [{ id: remark.id, digest: live[0].digest, decision: remarks[0].decision }],
-      verdicts: [{ id: remark.id, verdict, weight: 'P3', harm: false, reason: 'checked' }] };
-  });
-  const run = (verdict, extra = {}) => submitRemarks({ pinsFile, worktree, base: older, head, input, state, remarks, ...extra }, () => collect(verdict));
-  const ready = (extra = {}) => checkedRemarks({ ...context, ...extra }, state);
-  const hostFile = path.join(root, 'consumed', 'TEST-1-a2', 'collector.json');
-  const lockId = '00000000-0000-4000-8000-000000000002';
-  const holder = { pid: process.pid, procStart: 'fixture', lockId, ready: true };
-  atomicJson(path.join(root, 'reports', 'TEST-1-collector-a2.lock'), holder);
-  atomicJson(hostFile, holder); // 0.75.0 advertises no remark protocol
-  await assert.rejects(run('confirmed'), /incompatible.*collector.mjs start/);
-  assert.equal(fs.existsSync(box.signal), false);
-  atomicJson(hostFile, { ...holder, remarkProtocol: 1, packRoot: pins.packRoot });
-  atomicJson(aliveFile(root, 'TEST-1', 2), { pid: process.pid, procStart: 'fixture', lockId, issue: 'TEST-1', attempt: 2, packRoot: pins.packRoot, requestId: null, counter: 1 });
-  // MONO-1101: ship-pr.mjs check records dispositions directly without launching a collector/LLM remark-check pass,
-  // while submitRemarks/collectRemarksOnce/checkedRemarks retain their protocol invariants directly.
-  const cliCheck = spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
-    'check', '--pins', pinsFile, '--worktree', worktree, '--head', head, '--base', older,
-    '--state-file', path.join(worktree, 'state-direct'), '--remarks', input],
+  const context = { request: { pins: binding, worktree, head }, base: older, live };
+  const ready = (extra = {}) => verdictFor({ ...context, ...extra }, state);
+  assert.equal(ready({ live: [] }), null, 'nothing recorded and nothing to settle');
+  assert.throws(() => ready(), /unreadable direct remark verdict/);
+  // MONO-1101: ship-pr.mjs check records dispositions directly, without a model call or a running collector.
+  const check = (...args) => spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
+    'check', '--worktree', worktree, '--head', head, '--base', older, '--remarks', input, ...args],
     { cwd: worktree, env: { ...process.env, PATH: worktree + ':/usr/bin:/bin' }, encoding: 'utf8', timeout: 15000 });
-  assert.equal(cliCheck.status, 0, cliCheck.stderr + cliCheck.stdout);
-  assert.deepEqual(JSON.parse(cliCheck.stdout).needsFix, []);
-  await run('confirmed');
-  withRemarkLock(binding, () => assert.throws(() => withRemarkLock(binding, () => {}), /in progress/));
-  const good = ready();
-  assert.deepEqual(ready({ repo: 'O/R' }), good);
-  assert.deepEqual(ready(), good);
+  const recorded = check('--pins', pinsFile, '--state-file', stateFile);
+  assert.equal(recorded.status, 0, recorded.stderr + recorded.stdout);
+  assert.deepEqual(JSON.parse(recorded.stdout), { file: state, needsFix: [] });
   assert.deepEqual(readyBlockers({ head, remarks: live, check: ready() }), []);
-  assert.ok(!JSON.stringify(readJson(state)).includes('confirmed'));
-  await collect('needs-fix');
-  assert.equal(calls, 1, 'a polled request never spends a second call');
-  for (const change of [{ live: [] }, { live: [...live, live[0]] }, { live: [{ ...live[0], body: 'edited' }] },
-    { base: head }, { number: 2 }, { snapshot: { baseRefOid: head } }, { proof: { receipt: { digest: 'later' } } },
-    ...[{ head: older }, { packRoot: dir }, { modelRoutes: {} }, { collectionId: 'another' },
-      { pins: { ...binding, digest: '0'.repeat(64) } }].map(changes => ({ request: { ...request, ...changes } }))])
-    assert.throws(() => ready(change));
+  withRemarkLock(binding, () => assert.throws(() => withRemarkLock(binding, () => {}), /in progress/));
+  for (const change of [{ live: [] }, { live: [...live, live[0]] }, { live: [{ ...live[0], digest: 'edited' }] }])
+    assert.throws(() => ready(change), /live PR remarks differ/);
+  for (const change of [{ base: head }, { request: { ...context.request, head: older } }])
+    assert.throws(() => ready(change), /stale/);
   for (const change of [{ evidence: 'different' }, { decision: 'deferred' }, { body: 'new text' }]) {
     atomicJson(input, [{ ...remarks[0], ...change }]);
     assert.throws(() => ready(), /changed decisions/);
   }
   atomicJson(input, remarks);
-  const marker = readJson(state), sealed = readJson(box.file);
-  atomicJson(state, { ...marker, verdicts: good.verdicts });
-  assert.throws(() => ready(), /worker verdict/);
-  atomicJson(state, marker);
-  fs.unlinkSync(box.file);
-  assert.throws(() => ready(), /missing/);
-  const edited = structuredClone(sealed);
-  edited.receipt.result.verdicts[0].verdict = 'needs-fix';
-  atomicJson(box.file, edited);
-  assert.throws(() => ready(), /damaged/);
-  atomicJson(box.file, sealed);
-  await run('needs-fix');
-  assert.equal(readyBlockers({ head, remarks: live, check: ready() }).length, 1);
-  atomicJson(state, marker);
-  assert.throws(() => ready(), /stale/);
-  await assert.rejects(run('confirmed', { head: older }), /stale attempt/);
-  const changedInput = path.join(worktree, 'changed-proposal.json');
-  const changedRemarks = [{ ...remarks[0], body: 'changed' }];
-  atomicJson(changedInput, changedRemarks);
-  await assert.rejects(run('confirmed', { input: changedInput, remarks: changedRemarks }), /PR remarks changed/);
-  assert.equal(calls, 2);
-  const peer = path.join(dir, 'other-product', 'workers.json');
-  atomicJson(peer, { legacy: { workerWritableRoots: [path.dirname(box.file)] } });
-  assert.throws(() => channel(binding), /overlapping grants/);
-  assert.throws(() => ready(), /overlapping grants/);
-  fs.unlinkSync(peer);
-  atomicJson(path.join(root, 'workers.json'), { peer: { workerWritableRoots: [pins.evidenceRoot] } });
-  assert.throws(() => channel(binding), /overlapping grants/);
-  fs.unlinkSync(path.join(root, 'workers.json'));
-  const manualRequest = { ...request, pins: undefined, workerWritableRoots: [path.join(dir, 'manual-grant')] };
-  for (const folder of [worktree, pins.evidenceRoot, ...manualRequest.workerWritableRoots]) {
-    const file = path.join(folder, 'verdict.json');
-    atomicJson(file, {});
-    assert.throws(() => verdictFor({ ...context, request: manualRequest }, file), /manual remark verdict must be outside/);
-  }
-  const manual = spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
-    'check', '--worktree', worktree, '--head', head, '--base', older,
-    '--state-file', path.join(dir, 'manual'), '--remarks', input], { encoding: 'utf8' });
+  atomicJson(state, {});
+  assert.throws(() => ready(), /no recorded remark decisions/);
+  const manual = check('--state-file', path.join(dir, 'manual'));
   assert.equal(manual.status, 1);
-  assert.match(manual.stdout, /overlapping grants/);
+  assert.match(manual.stdout, /must be outside|overlapping grants/);
 });
 
 test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non-Greptile review bots (e.g. Devin) and rejects unreviewed/non-bot ones', () => {

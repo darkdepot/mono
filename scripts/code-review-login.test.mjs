@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, runRemarkCheck, resolveReviewRoles } from './code-review.mjs';
+import { runReviewRound, resolveReviewRoles } from './code-review.mjs';
 
 // Expired Claude login during review roles. The login check and refresh are injected;
 // the real keychain and CLI are never touched (defaults are off under node --test).
@@ -34,9 +34,8 @@ test('login failure in a round reports not-reviewed with login diagnosis and no 
   assert.match(record.failures[0].reason, /^вход Claude истёк или не найден: role failed \(1\)/);
 });
 
-test('remark check run by a Claude role classifies real auth failure without misclassifying an answer mentioning 401', async t => {
+test('a review round run by a Claude role classifies real auth failure without misclassifying an answer mentioning 401', async t => {
   const f = fixture(t), bin = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-login-role-')); t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
-  const remarks = [{ id: 'B1', source: 'bot', title: 'Summary', body: 'Greptile summary', urgent: false, head: f.request.head, decision: 'informational', evidence: 'No change requested.' }];
   const counter = path.join(bin, 'launches'), mode = path.join(bin, 'mode');
   fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
 const fs=require('node:fs');
@@ -49,17 +48,17 @@ let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
 });
 `, { mode: 0o700 });
   const prior = process.env.PATH; process.env.PATH = bin + path.delimiter + prior;
-  const input = { worktree: f.worktree, head: f.request.head, base: f.request.base, remarks, packRoot,
-    config: { models: { roles: { 'code-review-checker': { engine: 'claude', model: resolveReviewRoles({}, packRoot)['code-review'].model, effort: 'high' } } } } };
+  const input = { ...f.request, packRoot,
+    config: { models: { roles: { 'code-review': { engine: 'claude', model: resolveReviewRoles({}, packRoot)['code-review'].model, effort: 'high' } } } } };
   try {
     fs.writeFileSync(mode, 'always-expired');
-    await assert.rejects(runRemarkCheck(input), error => {
-      assert.match(error.message, /^вход Claude истёк или не найден: role failed \(1\)/);
-      assert.equal(fs.readFileSync(counter, 'utf8'), '1'); return true; });
+    const expired = await runReviewRound(input);
+    assert.equal(expired.outcome, 'not-reviewed');
+    assert.match(expired.failures[0].reason, /^вход Claude истёк или не найден: role failed \(1\)/);
 
-    fs.writeFileSync(mode, 'answer-mentions-401'); fs.rmSync(counter);
-    await assert.rejects(runRemarkCheck(input), error => {
-      assert.match(error.message, /^role failed \(1\)/); return true; });
-    assert.equal(fs.readFileSync(counter, 'utf8'), '1');
+    fs.writeFileSync(mode, 'answer-mentions-401');
+    const mentioned = await runReviewRound(input);
+    assert.equal(mentioned.outcome, 'not-reviewed');
+    assert.match(mentioned.failures[0].reason, /^role failed \(1\)/);
   } finally { process.env.PATH = prior; }
 });
