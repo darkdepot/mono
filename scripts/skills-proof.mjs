@@ -33,6 +33,35 @@ export function unwrap(value) {
   if (['text','input_text'].includes(value?.type) && typeof value.text === 'string') return unwrap(at(value, ['text']));
   return value;
 }
+// Every workspace the answer names, in any of its representations. An
+// organization without a name or a text block that names none counts as a
+// disagreement; only the header Codex exec puts before its output does not.
+const execHeader = /^Script completed(\nWall time [\d.]+ seconds\nOutput:\n?)?$/;
+// Linear repeats the structured answer to Codex as "key: value" lines nested by
+// indentation. Any other line makes the text unreadable.
+function outline(text) {
+  const root = {}, open = [[-1,root]];
+  for (const line of text.split('\n')) {
+    const [,indent,key,value] = /^( *)([\w-]+):(?: (.*))?$/.exec(line) ?? [];
+    if (!key) return null;
+    while (open.at(-1)[0] >= indent.length) open.pop();
+    const parent = open.at(-1)[1];
+    if (Object.hasOwn(parent,key)) return null;
+    parent[key] = value ?? {};
+    if (value === undefined) open.push([indent.length,parent[key]]);
+  }
+  return root;
+}
+function named(value, path, field) {
+  if (typeof value === 'string') try { return named(JSON.parse(value), path, field); } catch {
+    if (!['text','content','output'].includes(field) || execHeader.test(value)) return [];
+    const names = named(outline(value), path);
+    return names.length ? names : [undefined];
+  }
+  if (!value || typeof value !== 'object') return [];
+  const [parent, leaf] = path.length > 1 ? path.slice(-2) : [path[0]];
+  return Object.entries(value).flatMap(([key, item]) => [...(key === parent ? [leaf ? item?.[leaf] : item] : []), ...named(item, path, Array.isArray(value) ? field : key)]);
+}
 function native(value) {
   guarded(value);
   return value?.type === 'response_item' ? at(value, ['payload']) : value;
@@ -63,7 +92,7 @@ function claudeAnswer(sent) {
 
 export function nativeProof({host, kind, call, result, proof, reply, prompt, callId}) {
   try {
-    let value,raw;
+    let value,raw,answer;
     if (!['claude','codex'].includes(host)) absent();
     guarded(call); guarded(result);
     if (kind === 'text-message') {
@@ -131,7 +160,7 @@ export function nativeProof({host, kind, call, result, proof, reply, prompt, cal
       }
       const outputType = c?.type === 'function_call' ? 'function_call_output' : c?.type === 'custom_tool_call' ? 'custom_tool_call_output' : null;
       if (!outputType || typeof c.call_id !== 'string' || !c.call_id || r?.type !== outputType || r.call_id !== c.call_id) absent();
-      const output = at(r, ['output']);
+      const output = answer = at(r, ['output']);
       if (kind === 'window') {
         if (c.type !== 'function_call' || name !== 'request_user_input_async') absent();
         if (typeof output !== 'string') absent();
@@ -190,7 +219,7 @@ export function nativeProof({host, kind, call, result, proof, reply, prompt, cal
         if (c.name !== 'Bash' || typeof at(r,['content']) !== 'string') absent();
         return {status:'confirmed'};
       }
-      const content=at(r,['content']);value = unwrap(content);if(kind==='record')raw=typeof content==='string'?JSON.parse(content):content;
+      const content=answer=at(r,['content']);value = unwrap(content);if(kind==='record')raw=typeof content==='string'?JSON.parse(content):content;
     } else absent();
     if (kind === 'record') {
       if (!value || typeof value !== 'object') absent();
@@ -198,6 +227,6 @@ export function nativeProof({host, kind, call, result, proof, reply, prompt, cal
     }
     if (kind !== 'workspace' || !Array.isArray(proof?.path)) absent();
     const leaf = at(value,proof.path);
-    return {status:leaf === proof.equals ? 'confirmed':'mismatch'};
+    return {status:leaf === proof.equals && named({content:answer,extra:result.tool_use_result},proof.path).every(name=>name===proof.equals) ? 'confirmed':'mismatch'};
   } catch { return {status:'unverified'}; }
 }

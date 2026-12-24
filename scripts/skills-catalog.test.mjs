@@ -15,11 +15,12 @@ import { runRecordGate } from './skills-records.mjs';
 
 // These fixtures isolate suite orchestration. Native response/record verification
 // has separate real-consumer fixtures. Only mocked hosts get constructed exchanges.
-const runSuiteWithRecords=(request,execute,verify)=>actualSuite(request,async r=>{
+const recorder={start:async dir=>({dir,socket:dir+'.socket'}),finish:async({dir})=>dir+'.mp4'};
+const runSuiteWithRecords=(request,execute,verify,recording=recorder)=>actualSuite(request,async r=>{
  const result=await execute(r);
  if(result.status==='passed'&&!result.check)result.check={exchanges:r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}))};
  return result;
-},verify);
+},verify,recording);
 const runSuite=(request,execute)=>runSuiteWithRecords(request,execute,async input=>({status:'passed',monotestTasks:0,starts:input.runRequest.scenario.expectedReplies.flatMap(r=>(r.driverStart===null||r.driverStart===undefined)?[]:(Array.isArray(r.driverStart)?r.driverStart:[r.driverStart]).map(stage=>({stage,replyId:r.id})))}));
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const source=path.join(root,'evals/scenarios');
@@ -475,7 +476,7 @@ test('regression(astra-r1 #10): runSuite accepts pinned new-set GetCurrentUser w
   const baseSel=f.select();
   const selection={...baseSel,hosts:['codex'],expectedItems:baseSel.expectedItems.filter(i=>i.host==='codex')};
   const baseReq=suiteRequest(f,selection);
-  const newProof={tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Mono Test'};
+  const newProof={tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['user','organization','name'],equals:'Mono Test'};
   const seenProofs=[];
   const ok=await runSuite({...baseReq,workspaceProof:newProof},async r=>{
     seenProofs.push(r.workspaceProof);
@@ -486,10 +487,10 @@ test('regression(astra-r1 #10): runSuite accepts pinned new-set GetCurrentUser w
   assert(seenProofs.length>0&&seenProofs.every(p=>p.tool==='mcp__monotest__GetCurrentUser'&&p.input?.select?.organization===true));
   // Missing select.organization or wrong path/equals MUST be rejected before launching any host.
   for(const badProof of [
-    {tool:'mcp__monotest__GetCurrentUser',input:{},path:['organization','name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{},path:['user','organization','name'],equals:'Mono Test'},
     {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['name'],equals:'Mono Test'},
-    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Prod Space'},
-    {tool:'mcp__monotest__SearchEntities',input:{},path:['organization','name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['user','organization','name'],equals:'Prod Space'},
+    {tool:'mcp__monotest__SearchEntities',input:{},path:['user','organization','name'],equals:'Mono Test'},
   ]){
     await assert.rejects(()=>runSuite({...baseReq,workspaceProof:badProof},()=>{throw new Error('must not run');}),/workspace proof/);
   }
@@ -901,6 +902,26 @@ for(const state of ['passed','unverified'])test(`MONO-291 release selects one se
  assert(fs.readFileSync(path.join(request.outputDir,'release-report.md'),'utf8').includes('не проверено'));
 });
 
+for(const broken of [null,'start','finish'])test(`MONO-1205 the live session and its video decide together, broken=${broken}`,async t=>{
+ const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed Idea\n');f.commit();
+ const selection=f.select(),key=selection.units[0].scenarios[0];
+ selection.units=[{...selection.units[0],scenarios:[key]}];selection.hosts=['codex'];
+ selection.expectedItems=selection.expectedItems.filter(item=>item.host==='codex'&&item.unit===selection.units[0].id&&item.scenario===key);
+ const request=suiteRequest(f,selection,{live:true}),calls=[];
+ const execute=async r=>{calls.push(r.live);write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);};
+ const verify=async input=>{const file=input.outputDir+'-evidence.json';assert.equal(input.runRequest.live,undefined,'the independent read stays headless');if(!input.resumeEvidence)write(file,'{}');return {status:'passed',reviewEvidence:file,monotestTasks:0,starts:[]};};
+ const video=[0xff,0x00],recording={...recorder,finish:async live=>{fs.writeFileSync(live.dir+'.mp4',Buffer.from(video));return live.dir+'.mp4';},...(broken?{[broken]:async()=>{throw new Error('диск полон');}}:{})};
+ const result=await runSuiteWithRecords(request,execute,verify,recording),[stage]=result.results;
+ assert.equal(calls.length,broken==='start'?0:1);
+ assert.equal(result.status,broken?'unverified':'passed',JSON.stringify(result.items));
+ if(!broken){assert.equal(calls[0].dir,stage.outputDir+'-recording');assert.equal(stage.result.video,calls[0].dir+'.mp4');
+  fs.writeFileSync(stage.result.video,Buffer.from([0xfe,0x00]));
+  await assert.rejects(runSuiteWithRecords({...request,resume:true},execute,verify,recording),/evidence changed/,'one changed byte of the video is seen');return;}
+ assert.match(stage.result.reason,/диск полон/);
+ assert.equal((await runSuiteWithRecords({...request,resume:true},execute,verify,recording)).status,'unverified','a resume keeps the verdict');
+ assert.equal(calls.length,broken==='start'?0:1);
+});
+
 test('MONO-291 a truncated saved release cannot drop a stage from its frozen expectations',async t=>{
  const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
  const selection=selectScenarios({indexFile:path.join(f.catalogDir,'index.json'),worktree:f.dir,base:f.base,purpose:'release'});
@@ -1116,7 +1137,7 @@ test('regression(astra-r2 #10): runSuite defaults to pinned GetCurrentUser works
   for(const proof of seen){
     assert.equal(proof.tool,'mcp__monotest__GetCurrentUser');
     assert.deepEqual(proof.input,{select:{organization:true}});
-    assert.deepEqual(proof.path,['organization','name']);
+    assert.deepEqual(proof.path,['user','organization','name']);
     assert.equal(proof.equals,'Mono Test');
   }
 });
