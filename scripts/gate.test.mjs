@@ -2034,6 +2034,13 @@ test("a Mono release reuses only a settled full pass for the same attempt, head 
   assert.equal(releasePass(root, pins, head, base), undefined);
 });
 
+test("every macOS test the release check requires still exists in the selected files", () => {
+  const titles = MAC_TESTS.filter(arg => arg.endsWith(".test.mjs")).flatMap(file =>
+    [...fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8").matchAll(/^\s*test\((["'`])(.+?)\1/gm)].map(match => match[2]));
+  const names = MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|");
+  assert.deepEqual(names.filter(name => !titles.some(title => title.startsWith(name))), []);
+});
+
 test("macOS review fails when the selected files have no matching tests", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-empty-mac-tests-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
