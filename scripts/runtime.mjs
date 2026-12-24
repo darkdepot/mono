@@ -1729,7 +1729,10 @@ function modelState(config, skillsRoot, host = 'codex') {
         : override.provider?.id === NATIVE_PROVIDERS[defaultEngine]
     );
     const implicitEngine = spec.hostFamily === 'other' && (override.model !== undefined || override.provider !== undefined) && !keepsClaude
-      ? models.families[spec.defaultFamily] : defaultEngine;
+      ? models.families[spec.defaultFamily]
+      // A review role named by model alone keeps that model's engine when the pack default changes family (MONO-1207).
+      // Other roles keep the default engine: they already run this way, and their pins and transport depend on it.
+      : (REVIEW_ROUND_ROLES.includes(role) && reviewEngine(override.model, models.claudeModels)) || defaultEngine;
     const engine = override.transport === undefined ? override.engine ?? implicitEngine : TRANSPORT_ENGINES[override.transport];
     const family = Object.keys(models.families).find(name => models.families[name] === engine);
     const pack = spec[family];
@@ -1783,13 +1786,20 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
 }
 // Pairing records do not change the native-subscription requirement.
 export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude', antigravity: 'antigravity' })[engine] ?? null;
+// The engine that runs a review model; null for a name of neither family.
+function reviewEngine(model, claudeModels = {}) {
+  if (/^gpt-/.test(model)) return 'codex';
+  return /^claude-/.test(model) || Object.hasOwn(claudeModels, model) ? 'claude' : null;
+}
 export function reviewFamilies(roles, packRoot) {
-  const routes = ['code-review', 'code-review-checker'].map(role => roles[role]);
-  const { claudeModels = {} } = modelPolicy(packRoot);
-  const known = route => (route.engine === 'codex' && /^gpt-/.test(route.model)) ||
-    (route.engine === 'claude' && (/^claude-/.test(route.model) || Object.hasOwn(claudeModels, route.model)));
-  need(routes.every(route => known(route) && route.provider.id === NATIVE_PROVIDERS[route.engine] &&
-    route.provider.endpoint === null && route.credentialEnv === null), 'code-review and code-review-checker require native subscriptions and a known family (gpt-… on Codex, Claude model or alias on Claude)');
+  const { claudeModels } = modelPolicy(packRoot);
+  for (const role of REVIEW_ROUND_ROLES) {
+    const { engine, model, provider, credentialEnv } = roles[role], expected = reviewEngine(model, claudeModels);
+    need(expected, `${role}: model ${model} on engine ${engine} is of no known review family; name a gpt-… model, a claude-… model or a Claude alias`);
+    need(engine === expected, `${role}: model ${model} does not run on engine ${engine}; set engine to ${expected}, or name a model for ${engine}`);
+    need(provider.id === NATIVE_PROVIDERS[engine] && provider.endpoint === null && credentialEnv === null,
+      `${role}: model ${model} on engine ${engine} requires the native subscription; remove provider`);
+  }
 }
 export function validateModels(config, { packRoot, skillsRoot, host, reviewerRole = 'autoreview' } = {}) {
   need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');

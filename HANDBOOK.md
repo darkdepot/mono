@@ -2290,6 +2290,7 @@ routing via `OPENAI_BASE_URL`; unsupported endpoint mappings are refused.
 Routes that authenticate from the environment must declare `provider.credentialEnv`.
 
 Second Voice and both code review roles require native subscriptions.
+A review role with `model` and no `engine` runs on that model's family, whatever the pack default is.
 [Second Voice launch](references/second-voice.md) checks the settings and starts
 a fresh session. A family match with the content author adds «противовес той же
 семьи» to the record for either verdict. In Codex, Second Voice uses the code
