@@ -10,7 +10,7 @@ import { checkWorkbenchRole, isPluginRole, PLUGIN_ROLES, selectWorkbenchRole } f
 import { home, root, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
-import { linearScope, uuid } from './workbench-linear.mjs';
+import { checkLinearTarget, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -379,11 +379,11 @@ function verifyState(ctx, state) {
           'не совпадает коммит участника проекта QA');
       }
       members.add(issue);
-      linearScope(ctx.bundle.binding, { issue, issueId: task?.issueId ?? issueId, projectId }, 'orchestrator');
+      checkLinearTarget(ctx.bundle.binding, { issue, issueId: task?.issueId ?? issueId, projectId }, 'orchestrator');
     }
   }
   for (const [issue, task] of Object.entries(state.tasks)) {
-    if (task.project === null) linearScope(ctx.bundle.binding, { issue, issueId: task.issueId, projectId: null }, 'orchestrator');
+    if (task.project === null) checkLinearTarget(ctx.bundle.binding, { issue, issueId: task.issueId, projectId: null }, 'orchestrator');
     else need(members.has(issue), 'нет задачи в составе проекта QA');
   }
 }
@@ -398,7 +398,7 @@ function checkExpected(ctx, args, expected, target) {
   const { issue, issueId, projectId } = expected;
   need(issueId && (projectId === null || projectId) && (!target || target.issueId === issueId && target.projectId === projectId),
     'другая цель ожиданий QA');
-  linearScope(ctx.bundle.binding, { issue, issueId, projectId }, 'orchestrator');
+  checkLinearTarget(ctx.bundle.binding, { issue, issueId, projectId }, 'orchestrator');
   if (scope !== 'project') return;
   const state = json(path.join(current.root, 'qa/state.json'));
   const task = state.tasks?.[issue], members = state.projects?.[projectId]?.issues;
@@ -416,7 +416,7 @@ function checkExpected(ctx, args, expected, target) {
       (!member || member.project === projectId && (!row.issueId || row.issueId === member.issueId)),
       'другая задача в составе сборки QA');
     need(!member || member.head === row.head, 'не совпадает коммит участника сборки QA');
-    linearScope(ctx.bundle.binding, { issue: row.issue, issueId: member?.issueId ?? row.issueId, projectId }, 'orchestrator');
+    checkLinearTarget(ctx.bundle.binding, { issue: row.issue, issueId: member?.issueId ?? row.issueId, projectId }, 'orchestrator');
     build.set(row.issue, row.head);
   }
   for (const [key, member] of Object.entries(state.tasks ?? {})) {
@@ -464,7 +464,7 @@ function dispatchTarget(ctx, args) {
       const mismatch = checkIssueContext(ctx.bundle.binding, args.issue, issueId, context);
       if (mismatch) throw diagnostic('dispatch', new Error(mismatch), ctx.bundle.product);
     }
-    try { linearScope(ctx.bundle.binding, target, 'orchestrator'); }
+    try { checkLinearTarget(ctx.bundle.binding, target, 'orchestrator'); }
     catch (error) { throw diagnostic('dispatch', error, ctx.bundle.product); }
     return {
       binding: assignment(ctx).workbench, target, description: digest(body.trimEnd()),
@@ -572,7 +572,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
             : 'повторите dispatch после сверки задачи в Workbench');
         need(saved.workbenchDispatch === worker.workbenchDispatch && saved.workbenchDispatch === digest(bytes(saved.dispatchFile)),
           'изменился dispatch.md. Сверьте поручение и подготовьте его заново');
-        linearScope(binding, order.target, 'orchestrator');
+        checkLinearTarget(binding, order.target, 'orchestrator');
         if (role === 'spawn') {
           const { ownerComments, sourceComments, ...request } = args;
           need(isDeepStrictEqual(JSON.parse(JSON.stringify(request)), saved) &&
