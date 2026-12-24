@@ -26,7 +26,7 @@ import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { diagnostic, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, ProcessTimeout } from './workbench-host.mjs';
-import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
+import { writeQaFixtureInputs, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
