@@ -4195,9 +4195,9 @@ async function runPackInstallCli() {
         }
       } else if (options.background) {
         shouldCleanOneShot = true;
-        const { enqueueBackgroundUpdate } = await import('./pack-update.mjs');
+        const { enqueueUpdateEverywhere } = await import('./pack-update.mjs');
         const opRoot = resolvedRoot;
-        const queued = enqueueBackgroundUpdate({
+        const queued = await enqueueUpdateEverywhere({
           ...options,
           root: opRoot,
           codexOutsideWorkbench: options.codexOutsideWorkbench !== false,
