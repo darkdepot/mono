@@ -1631,11 +1631,21 @@ test('watcher wakes the orchestrator on a parked or green attempt and repeats wh
 
     // Repeat: a live watcher reminds again after --repeat-sec while the state stands.
     const { spawn } = await import('node:child_process');
-    const child = spawn(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--interval-sec', '1', '--repeat-sec', '1'], { cwd: checkout, env });
+    const child = spawn(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--interval-sec', '1', '--repeat-sec', '1'], { cwd: checkout, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise(resolve => child.once('exit', resolve));
     let out = ''; child.stdout.on('data', chunk => { out += chunk; });
     try {
       for (let waited = 0; waited < 30000 && (out.match(/EVENT:parked/g) ?? []).length < 2; waited += 100) await new Promise(resolve => setTimeout(resolve, 100));
-    } finally { child.kill('SIGTERM'); }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+        let timer;
+        await Promise.race([
+          exited,
+          new Promise(resolve => { timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 5000); }),
+        ]).finally(() => clearTimeout(timer));
+      }
+    }
     assert.ok((out.match(new RegExp(`EVENT:parked ${issue}`, 'g')) ?? []).length >= 2, out);
 
     // A worker that runs again after the stop (log grows past the shutdown tail) is not reminded.

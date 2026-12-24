@@ -13,7 +13,7 @@ function validatedAck(root, issue, attempt, outcome) {
   const prior = fs.existsSync(file) ? readJson(file) : null;
   const candidates = [path.join(root, "reports", `${issue}-gate-ack-a${attempt}.json`), path.join(entry.worktree, ".orchestrator", `${issue}-gate-ack-a${attempt}.json`)].filter(name => fs.existsSync(name));
   if (candidates.length > 1 || (!prior && candidates.length !== 1)) throw new Error("ack absent or in both locations");
-  if (candidates.some(name => fs.statSync(name).mtimeMs > Date.now())) throw new Error("future-dated ack");
+  if (candidates.some(name => fs.statSync(name).mtimeMs > Date.now() + 5000)) throw new Error("future-dated ack");
   const ack = candidates.length ? readJson(candidates[0]) : prior.ack;
   const gates = prior?.gates ?? entry.gates;
   if (ack.issue !== issue || ack.phase !== "gate") throw new Error("ack identity mismatch");

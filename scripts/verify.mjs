@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DOCS_ONLY_PATH, disableGitAutoMaintenance, isDocsOnlyDiff, isMain, verificationEnvironment } from "./runtime.mjs";
 export { DOCS_ONLY_PATH, isDocsOnlyDiff };
 
@@ -83,8 +83,10 @@ export function localFileConcurrency(cores, jobs, testFiles = 2, sharded = true)
 }
 
 // --timings adds a JUnit reporter next to the usual one; node --test options
-// must come before the test files.
-export function stepCommandArgs(step, { machine, timings, cores, jobs, fileConcurrency } = {}) {
+// must come before the test files. activeTracker preloads active-test tracking
+// via `--import=<url>?mono-active` (which does not end in `.mjs`) so hanging or
+// cancelled runs can report the exact active test without changing normal output.
+export function stepCommandArgs(step, { machine, timings, cores, jobs, fileConcurrency, activeTracker } = {}) {
   if (step.cmd !== "node" || step.cmdArgs[0] !== "--test") return step.cmdArgs;
   let args = step.cmdArgs;
   if (machine === undefined) {
@@ -97,9 +99,11 @@ export function stepCommandArgs(step, { machine, timings, cores, jobs, fileConcu
       args = ["--test", `--test-concurrency=${limit}`, ...args.slice(1).filter((arg) => !arg.startsWith("--test-concurrency="))];
     }
   }
-  if (!timings) return args;
-  return ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout",
-    "--test-reporter=junit", `--test-reporter-destination=${path.join(timings, `${step.id}.xml`)}`, ...args.slice(1)];
+  if (timings) {
+    args = ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout",
+      "--test-reporter=junit", `--test-reporter-destination=${path.join(timings, `${step.id}.xml`)}`, ...args.slice(1)];
+  }
+  return activeTracker ? [`--import=${activeTracker}`, ...args] : args;
 }
 
 function usage(exitCode = 2) {
@@ -579,6 +583,65 @@ const stepEnv = {
 if (options.timings) fs.mkdirSync(options.timings, { recursive: true });
 const shardReports = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-shards-"));
 process.on("exit", () => fs.rmSync(shardReports, { recursive: true, force: true }));
+const activeTestsDir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-active-"));
+process.on("exit", () => fs.rmSync(activeTestsDir, { recursive: true, force: true }));
+const activeTrackerUrl = `${pathToFileURL(path.join(root, "scripts/test-fixtures/active-test-tracker.mjs")).href}?mono-active`;
+const requestedSlowSec = Number(verificationEnv.MONO_VERIFY_SLOW_SEC);
+const slowReportMs = (Number.isFinite(requestedSlowSec) && requestedSlowSec > 0 ? requestedSlowSec : 60) * 1000;
+const runningSteps = new Map();
+
+function readActiveStepTests(stepId, nowMs = Date.now()) {
+  let names = [];
+  try { names = fs.readdirSync(activeTestsDir).filter((name) => name.startsWith(`${stepId}.`) && name.endsWith(".json")).sort(); }
+  catch { return []; }
+  const entries = [];
+  for (const name of names) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(activeTestsDir, name), "utf8"));
+      if (record && typeof record.test === "string") entries.push(record);
+    } catch {}
+  }
+  entries.sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0));
+  return entries.map((entry) => {
+    const age = Number.isFinite(entry.startedAt) ? `${Math.max(0, Math.round((nowMs - entry.startedAt) / 1000))}s` : "?s";
+    return `${entry.file} :: ${entry.test} (${age}, pid ${entry.pid})`;
+  });
+}
+
+function clearActiveStepTests(stepId) {
+  try {
+    for (const name of fs.readdirSync(activeTestsDir)) {
+      if (name.startsWith(`${stepId}.`) && name.endsWith(".json")) {
+        try { fs.unlinkSync(path.join(activeTestsDir, name)); } catch {}
+      }
+    }
+  } catch {}
+}
+
+function formatRunningStep(entry, nowMs = Date.now()) {
+  const sec = Math.max(0, Math.round((nowMs - entry.started) / 1000));
+  const active = readActiveStepTests(entry.step.id, nowMs);
+  const detail = active.length ? active.join("; ") : `pid ${entry.child.pid ?? "?"}`;
+  return `SLOW ${entry.step.label} (${sec}s): ${detail}`;
+}
+
+let interrupted = false;
+function handleInterrupt(signal, code) {
+  if (interrupted) return;
+  interrupted = true;
+  const nowMs = Date.now();
+  const lines = [];
+  for (const entry of runningSteps.values()) {
+    lines.push(`INTERRUPTED (${signal}) ${formatRunningStep(entry, nowMs)}`);
+    try { entry.child.kill("SIGTERM"); } catch {}
+  }
+  if (lines.length) {
+    try { fs.writeSync(1, `${lines.join("\n")}\n`); } catch {}
+  }
+  process.exit(code);
+}
+process.on("SIGTERM", () => handleInterrupt("SIGTERM", 143));
+process.on("SIGINT", () => handleInterrupt("SIGINT", 130));
 
 function readShardReports(dir) {
   let names = [];
@@ -598,18 +661,43 @@ function runStep(step) {
     const out = [], err = [];
     const started = Date.now();
     const reportDir = step.shard ? path.join(shardReports, step.id) : null;
-    const env = step.shard ? { ...stepEnv, MONO_TEST_SHARD: `${step.shard.k}/${step.shard.n}`, MONO_TEST_SHARD_REPORT: reportDir } : { ...stepEnv };
+    const env = {
+      ...stepEnv,
+      ...(step.shard ? { MONO_TEST_SHARD: `${step.shard.k}/${step.shard.n}`, MONO_TEST_SHARD_REPORT: reportDir } : {}),
+      MONO_VERIFY_ACTIVE_DIR: activeTestsDir,
+      MONO_VERIFY_ACTIVE_STEP: step.id,
+    };
+    delete env.NODE_TEST_CONTEXT;
     // A script that splits into named sections records their seconds next to the test timings.
     if (options.timings) env.MONO_SECTION_TIMINGS = path.join(options.timings, `${step.id}.sections.json`);
-    const child = spawn(step.cmd, stepCommandArgs(step, { machine: options.machine, timings: options.timings, cores, jobs }), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(
+      step.cmd,
+      stepCommandArgs(step, { machine: options.machine, timings: options.timings, cores, jobs, activeTracker: activeTrackerUrl }),
+      { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const entry = { step, started, child };
+    runningSteps.set(step.id, entry);
+    const slowTimer = setInterval(() => {
+      if (!runningSteps.has(step.id)) return;
+      console.log(formatRunningStep(entry));
+    }, slowReportMs);
+    slowTimer.unref?.();
     child.stdout.on("data", (chunk) => out.push(chunk));
     child.stderr.on("data", (chunk) => err.push(chunk));
-    const finish = (ok, extra = "") => resolve({
-      ok,
-      ms: Date.now() - started,
-      ...(reportDir ? { shards: readShardReports(reportDir) } : {}),
-      output: [Buffer.concat(out).toString().trimEnd(), Buffer.concat(err).toString().trimEnd(), extra].filter(Boolean).join("\n"),
-    });
+    let settled = false;
+    const finish = (ok, extra = "") => {
+      if (settled) return;
+      settled = true;
+      clearInterval(slowTimer);
+      runningSteps.delete(step.id);
+      clearActiveStepTests(step.id);
+      resolve({
+        ok,
+        ms: Date.now() - started,
+        ...(reportDir ? { shards: readShardReports(reportDir) } : {}),
+        output: [Buffer.concat(out).toString().trimEnd(), Buffer.concat(err).toString().trimEnd(), extra].filter(Boolean).join("\n"),
+      });
+    };
     child.on("error", (error) => finish(false, String(error)));
     child.on("close", (code) => finish(code === 0));
   });

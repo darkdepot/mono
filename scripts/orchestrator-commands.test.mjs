@@ -736,6 +736,30 @@ test("accept-rejected-incomplete-ack: rejection consumes without allowing applie
     });
 });
 
+test("MONO-1183: acceptAck tolerates same-millisecond fs mtime jitter and still rejects genuinely future-dated acks", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-accept-mtime-")), issue = "MONO-999";
+  const ackFile = path.join(root, "reports", `${issue}-gate-ack-a1.json`);
+  const ack = { issue, phase: "gate", status: "gates-passed", gates: [{ gate: "identity", status: "pass", evidence: "checked" }] };
+  const entry = { issue, stage: "mono-deliver", attempt: 1, packVersion: "0.42.0", surfaceRevision: 5,
+    worktree: path.join(root, "worktree"), log: path.join(root, `${issue}-mono-deliver-a1.jsonl`),
+    gates: ["identity"], lifecycle_moves: [] };
+  const args = { root, issue, attempt: "1" };
+  try {
+    atomicJson(path.join(root, "workers.json"), { [issue]: entry });
+    // Tight-loop writes frequently produce fractional mtimeMs slightly ahead of integer Date.now().
+    for (let i = 0; i < 20; i += 1) {
+      atomicJson(ackFile, ack);
+      const planned = [];
+      await acceptAck(args, value => planned.push(value));
+      assert.equal(planned.length, 1);
+      assert.ok(planned[0].planDigest);
+    }
+    const future = new Date(Date.now() + 60_000);
+    fs.utimesSync(ackFile, future, future);
+    await assert.rejects(acceptAck(args, () => {}), /future-dated ack/u);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 // A real executable is invoked for every lock read. The process consuming
 // the table is its parent, including when a detached collector reads it.
 const callerPs = `#!/bin/bash
