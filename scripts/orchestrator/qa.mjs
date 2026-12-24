@@ -176,7 +176,8 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     const [command, ...argv] = argvInput;
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
     const budget = processBudget();
-    const workbench = wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench';
+    // release-scope only reads git and the host's own records.
+    const workbench = command !== 'release-scope' && (wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench');
     const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command, budget) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA>' +
