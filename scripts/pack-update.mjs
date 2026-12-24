@@ -3,6 +3,7 @@
 // Structured requests only (no shell commands, chat env or secrets); reuses pack-install.mjs
 // serialization/recovery and workbench-agent.mjs launchd helpers; defers Codex while ChatGPT runs.
 import { machineStatuses, updateMachines } from './pack-machines.mjs';
+import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,7 +24,7 @@ import {
 } from './runtime.mjs';
 import { inspectCodexLocalState, isChatGptOrCodexProcess } from './pack-catalog.mjs';
 import { installPack, parsePackCliArgs } from './pack-install.mjs';
-import { defaultReleasesRoot, readCurrentRelease, withPointerLock } from './pack-releases.mjs';
+import { withPointerLock } from './pack-releases.mjs';
 import {
   AGENT_MAX_BOOTOUT_ATTEMPTS,
   AGENT_THROTTLE_INTERVAL_S,
