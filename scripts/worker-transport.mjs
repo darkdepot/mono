@@ -2,6 +2,7 @@ import { codexCli } from "./transports/codex-cli.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
 import { agyCli, resolveAgyModel } from "./transports/agy-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
+import { TRANSPORT_ENGINES } from "./settings.mjs";
 import { layPersonalRoles, resolveWorkerRole, workerTransportConflict, workerTransportName } from "./runtime.mjs";
 
 // Consumers use capabilities; journal events and CLI options belong to implementations.
@@ -49,12 +50,18 @@ export function visibleState(entry) {
   return isStopRequested(entry) ? "stopped" : "live";
 }
 
-const WORKBENCH_TARGETS = Object.freeze({ "codex-cli": "codex", "claude-cli": "claude", "agy-cli": "antigravity" });
+// A chosen engine, model and effort as the Workbench names them. Its targets carry the engine names, and
+// Antigravity takes the model without the effort suffix.
+export function sessionModel(engine, model, effort) {
+  if (engine !== "antigravity") return { target: engine, model, effort };
+  const resolved = resolveAgyModel(model, effort);
+  return { target: engine, model: resolved.baseModel, effort: resolved.effort };
+}
+export const sessionName = text => [...text].slice(0, 64).join("").trim();
 // The ready parameters of the Workbench spawn_agent tool. The orchestrator calls it; scripts never do.
 export function spawnAgentParams(entry, { title, timing }) {
   const heading = `${entry.issue} · ${title}`;
-  const { baseModel: model, effort } = entry.transport === "agy-cli" ? resolveAgyModel(entry.model, entry.effort) : { baseModel: entry.model, effort: entry.effort };
-  return { relation: "child", worktree: "shared", name: [...heading].slice(0, 64).join("").trim(), target: WORKBENCH_TARGETS[entry.transport], model, effort,
+  return { relation: "child", worktree: "shared", name: sessionName(heading), ...sessionModel(TRANSPORT_ENGINES[entry.transport], entry.model, entry.effort),
     task: [`Владелец просит: назови эту сессию «${heading}» инструментом \`rename_session\`.`,
       `Затем прочитай задание целиком и выполни его: ${entry.dispatchFile}`,
       `Рабочая папка задачи: ${entry.worktree}. Работай только в ней, по абсолютным путям: сессия открыта в другой папке.`,

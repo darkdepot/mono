@@ -202,7 +202,8 @@ async function report(roles, options, active) {
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) blocked.push(`- ${label(role)}: ${problem}`);
-    else lines.push(`- ${label(role)}: ${route.model}, глубина ${route.effort}`);
+    // Claude and Antigravity both run Claude models, so the name alone does not say where.
+    else lines.push(`- ${label(role)}: ${route.model}${/^claude-/u.test(route.model) ? ` в ${route.engine === 'antigravity' ? 'Antigravity' : 'Claude'}` : ''}, глубина ${route.effort}`);
   }
   if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
   if (blocked.length) console.log([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n'));

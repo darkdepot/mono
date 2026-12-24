@@ -47,12 +47,14 @@ export function normalizeRevokedRights(revokedRights = []) {
 
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
-const notNative = (role, route) => route.engine === 'claude' && isNativeRoute(route) ? null
-  : `${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`;
+// A stage on another program opens as its own Workbench session (agent-launch.mjs stage). A standalone issue borrows
+// the handoff role but is no project stage, so it stays on Claude.
+const notNative = (role, route, stage = role.startsWith('stage-')) => isNativeRoute(route) && (route.engine === 'claude' || stage) ? null
+  : `${role}: Workbench requires a native ${stage ? '' : 'Claude '}route. Select a subscription without a custom endpoint or key.`;
 // The role's model now, from the live settings and the personal profile, not the one recorded at install.
-export function currentRoute(bundle, role, profile) {
+export function currentRoute(bundle, role, profile, id) {
   const route = agentRoute({ role, host: 'claude-code', file: path.join(bundle.productRoot, CONFIG_FILE), profile });
-  const reason = notNative(role, route);
+  const reason = notNative(role, route, id === 'issue' ? false : undefined);
   if (reason) throw new Error(reason);
   return route;
 }
@@ -126,7 +128,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
 export function selectWorkbenchRole(bundle, requestedRole) {
   if (!Object.hasOwn(bundle.roles, requestedRole)) throw new Error('неизвестная роль');
   const role = bundle.roles[requestedRole];
-  const { model, effort } = currentRoute(bundle, role.role);
+  const { model, effort } = currentRoute(bundle, role.role, undefined, requestedRole);
   return { id: requestedRole, role: { ...role, model, effort } };
 }
 

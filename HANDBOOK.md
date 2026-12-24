@@ -87,6 +87,10 @@ Handoff идёт дальше с одной строкой причины про
 генерации файлов в `~/.claude*/agents/`. Продукт, конфиг и корень пакета передаются
 в задании запуска. Перед запуском `agent-launch.mjs check` сверяет маршрут без
 предварительного опроса входа или каталога моделей.
+В Workbench этап на другой программе или модели идёт отдельной видимой сессией: `agent-launch.mjs stage`
+сравнивает выбор с открытой сессией и возвращает готовые параметры `spawn_agent`, сессию открывает оркестратор.
+Без выбора, при совпадении и при отличии только в усилии этап остаётся в сессии проекта. В результате этап пишет
+выбранную и фактическую модель ([порядок](skills/orchestrator/references/stages.md#этап-на-другой-модели)).
 У нативного Agent модель и усилие подтверждает его транскрипт. Стартовая проба
 через `claude -p` явно передаёт усилие, сверяет модель по `init` и читает
 усилие из записи той же сессии.
@@ -2655,7 +2659,7 @@ Reject a neighboring project, an old role and a foreign helper. Verify the
 actual child and nested model and effort before acting and at completion.
 Never issue live writes during the check.
 
-Only native Claude subscription routes can run in Claude Workbench; a role configured with another engine or non-native provider emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
+In Claude Workbench a stage runs on any native subscription route (Claude, Codex or Antigravity), while scouts and QA need a native Claude route; a role configured otherwise emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
 The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research`,

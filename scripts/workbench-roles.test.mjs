@@ -135,9 +135,9 @@ for (const [role, provider] of Object.entries({
   assert.equal(bundle.warnings?.length, 1);
   assert.equal(bundle.warnings[0].product, 'sample');
   assert.equal(bundle.warnings[0].role, role);
-  assert.match(bundle.warnings[0].reason, new RegExp(role + '.*native Claude'));
-  assert.match(bundle.routeErrors?.[role] ?? '', new RegExp(role + '.*native Claude'));
-  if (role === 'stage-handoff') assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native Claude/);
+  assert.match(bundle.warnings[0].reason, new RegExp(role + '.*native'));
+  assert.match(bundle.routeErrors?.[role] ?? '', new RegExp(role + '.*native'));
+  if (role === 'stage-handoff') assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native/);
   if (role === 'qa') assert.throws(() => selectWorkbenchRole(bundle, 'qa'), /qa.*native Claude/);
   assert.equal(selectWorkbenchRole(bundle, 'idea').id, 'idea');
   assert.throws(() => buildWorkbenchRoles({ ...options, mode: 'probe' }), /Unknown Workbench profile or mode/);
@@ -209,10 +209,9 @@ test('unsafe profile names, unsafe paths, unsupported modes and non-native route
     models: { roles: { 'stage-handoff': { engine: 'codex', ...defaults['stage-handoff'].gpt } } },
   }));
   const withGpt = buildWorkbenchRoles(options);
-  assert.equal(withGpt.warnings?.length, 1);
-  assert.equal(withGpt.warnings[0].role, 'stage-handoff');
-  assert.match(withGpt.warnings[0].reason, /stage-handoff/);
-  assert.throws(() => selectWorkbenchRole(withGpt, 'handoff'), /stage-handoff/);
+  assert.equal(withGpt.warnings, undefined, 'MONO-1220: a stage on another program opens as its own session');
+  assert.equal(selectWorkbenchRole(withGpt, 'handoff').role.model, defaults['stage-handoff'].gpt.model);
+  assert.throws(() => selectWorkbenchRole(withGpt, 'issue'), /stage-handoff.*native Claude/, 'a standalone issue is no project stage');
   assert.equal(selectWorkbenchRole(withGpt, 'idea').id, 'idea');
 });
 
@@ -523,7 +522,7 @@ test('MONO-1170 #2: non-native Claude route emits warning without breaking other
   fs.writeFileSync(path.join(options.productRoot, CHOICES_FILE), JSON.stringify({
     models: {
       roles: {
-        'stage-handoff': { engine: 'codex', ...defaults['stage-handoff'].gpt },
+        'stage-handoff': { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } },
         scout: { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } },
       },
     },
@@ -534,9 +533,9 @@ test('MONO-1170 #2: non-native Claude route emits warning without breaking other
     { product: 'sample', role: 'stage-handoff' },
     { product: 'sample', role: 'scout' },
   ]);
-  for (const w of bundle.warnings) assert.match(w.reason, /native Claude/);
+  for (const w of bundle.warnings) assert.match(w.reason, /requires a native/);
   assert.equal(selectWorkbenchRole(bundle, 'idea').id, 'idea');
   assert.equal(selectWorkbenchRole(bundle, 'qa').id, 'qa');
-  assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native Claude/);
-  assert.throws(() => selectWorkbenchRole(bundle, 'issue'), /stage-handoff.*native Claude/);
+  assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native/);
+  assert.throws(() => selectWorkbenchRole(bundle, 'issue'), /stage-handoff.*native/);
 });

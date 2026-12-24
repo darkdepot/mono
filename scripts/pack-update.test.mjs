@@ -792,13 +792,13 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
   };
   const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
 
-  const gptHandoff = packDefaults(REPO_ROOT).models.roles['stage-handoff'].gpt;
+  const customHandoff = { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } };
   const claudeIdea = packDefaults(REPO_ROOT).models.roles['stage-idea'].claude;
-  // Non-native Claude route on stage-handoff (GPT) and scout (custom provider) must NOT break installation.
+  // Non-native Claude route (custom provider) on stage-handoff and scout must NOT break installation.
   atomicJson(choicesFile, {
     models: {
       roles: {
-        'stage-handoff': { engine: 'codex', ...gptHandoff },
+        'stage-handoff': customHandoff,
         scout: { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } },
       },
     },
@@ -811,14 +811,14 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
     { product: 'mono-agent-workflow', role: 'stage-handoff' },
     { product: 'mono-agent-workflow', role: 'scout' },
   ]);
-  for (const w of first.workbenchWarnings) assert.match(w.reason, /native Claude/);
+  for (const w of first.workbenchWarnings) assert.match(w.reason, /requires a native/);
 
   // Editing product settings/choices after install must NOT trigger «устаревшая сборка».
   atomicJson(choicesFile, {
     design: { tool: 'figma' },
     models: {
       roles: {
-        'stage-handoff': { engine: 'codex', ...gptHandoff },
+        'stage-handoff': customHandoff,
         scout: { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } },
         'stage-idea': { model: claudeIdea.model, effort: 'high' },
       },
@@ -833,7 +833,7 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
   // MONO-819: the personal profile changes the role without a reinstall, even one refused by the product's settings.
   const profileEnv = { ...wbEnv, MONO_MODEL_PROFILES_FILE: path.join(f.tmp, 'model-profiles.json') };
   atomicJson(profileEnv.MONO_MODEL_PROFILES_FILE, { active: 'p', previous: null, profiles: { p: { roles: {
-    'stage-idea': { effort: 'low' }, 'stage-handoff': { engine: 'claude', model: claudeIdea.model } } } } });
+    'stage-idea': { effort: 'low' }, 'stage-handoff': { engine: 'claude', model: claudeIdea.model, provider: { id: 'anthropic', endpoint: null, credentialEnv: null } } } } } });
   for (const [role, effort] of [['idea', 'low'], ['handoff', 'high']]) {
     const run = spawnSync(process.execPath, [path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', role, '--session', wbEnv.CLAUDE_SESSION_ID],
       { cwd: productDir, env: profileEnv, encoding: 'utf8' });
@@ -844,7 +844,7 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
     path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'handoff', '--session', wbEnv.CLAUDE_SESSION_ID,
   ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
   assert.equal(handoffBefore.status, 1, `handoff must refuse: ${handoffBefore.stdout}`);
-  assert.match(handoffBefore.stderr, /stage-handoff.*native Claude/);
+  assert.match(handoffBefore.stderr, /stage-handoff.*native/);
 
   const scoutCheck = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import { checkLaunch } from ${JSON.stringify(new URL(path.join(installedPack, 'scripts/workbench.mjs'), 'file://').href)};
@@ -1129,7 +1129,7 @@ test('MONO-1170 Astra #1: crash after installed decision and before readyAt pres
   const f = makeWorkspace(t, 'mono-1170-recover-warn-');
   const productDir = path.dirname(path.dirname(f.config));
   const choicesFile = path.join(productDir, '.agents/mono-workflow.choices.json');
-  const gptHandoff = packDefaults(REPO_ROOT).models.roles['stage-handoff'].gpt;
+  const customHandoff = { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } };
   const commonOverrides = {
     uid: 501, launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }), readClock: () => makeClock(100),
     installInputExtra: { jqBin: f.jqBin },
@@ -1141,8 +1141,8 @@ test('MONO-1170 Astra #1: crash after installed decision and before readyAt pres
   const run11 = await runBackgroundUpdate({ root: f.root, requestId: r11.requestId, home: f.home, env: f.env }, commonOverrides);
   assert.equal(run11.code, 0, JSON.stringify(run11));
 
-  // 2. Configure non-native Claude route (GPT) for stage-handoff and crash v1.2.0 update after decision, before readyAt.
-  atomicJson(choicesFile, { models: { roles: { 'stage-handoff': { engine: 'codex', ...gptHandoff } } } });
+  // 2. Configure non-native Claude route (custom provider) for stage-handoff and crash v1.2.0 update after decision, before readyAt.
+  atomicJson(choicesFile, { models: { roles: { 'stage-handoff': customHandoff } } });
   const r12 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
   const crashScript = `
     import { runBackgroundUpdate } from ${JSON.stringify(PACK_UPDATE_SCRIPT)};
@@ -1176,11 +1176,11 @@ test('MONO-1170 Astra #1: crash after installed decision and before readyAt pres
   assert.equal(recovered.installResult.workbenchWarnings?.length, 1, JSON.stringify(recovered.installResult));
   assert.equal(recovered.installResult.workbenchWarnings[0].product, 'mono-agent-workflow');
   assert.equal(recovered.installResult.workbenchWarnings[0].role, 'stage-handoff');
-  assert.match(recovered.installResult.workbenchWarnings[0].reason, /native Claude/);
+  assert.match(recovered.installResult.workbenchWarnings[0].reason, /requires a native/);
   const savedStatus = readJson(updateStatusPath(f.root, r12.requestId));
   assert.deepEqual(savedStatus.workbenchWarnings, recovered.installResult.workbenchWarnings);
   const logText = fs.readFileSync(updateLogPath(f.root, r12.requestId), 'utf8');
-  assert.match(logText, /warning \[mono-agent-workflow\/stage-handoff\]:.*native Claude/);
+  assert.match(logText, /warning \[mono-agent-workflow\/stage-handoff\]:.*native/);
 });
 
 test('MONO-1190: recovery after a crash reports Codex as deferred with the reason when its entrypoint cannot be written', async t => {
