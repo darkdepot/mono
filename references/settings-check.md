@@ -37,6 +37,10 @@
 
 `linearEstimates.scale` в основном файле или `.agents/mono-workflow.choices.json` (чтение: `settings-show.mjs --repo <продукт> --json`) задаёт шкалу `scripts/linear-estimates.mjs`: `tshirt` (по умолчанию), `fibonacci`, `exponential`, `linear`. Неизвестная шкала, `null`, не-объект и лишние ключи отклоняются.
 
+## Лейблы проектов
+
+`projectLabels` (необязательный) хранит схему лейблов проектов: `{"group": {"name", "description"}, "labels": [{"name", "description"}]}`. Имена до 80 знаков, описания до 255, `group.description` можно не писать, имена лейблов не повторяются (регистр не важен), порядок списка это порядок выбора. `false`: владелец от схемы отказался. Запись целиком: `settings.mjs choose --repo <продукт> --set 'projectLabels=<JSON>'`; неверную схему отклоняет только она, ошибка в файле видна в показе настроек и работу не держит. Как выбрать и поставить лейбл: [Лейблы проектов](project-labels.md).
+
 ## Проверка по CI
 
 `orchestration.delivery.ciVerification` (`{"check": "<имя>", "waitSec": <сек>}`, по умолчанию `null`) берёт полную проверку из CI на точном `head`. Допускается только при `orchestration.delivery.releaseVerification: true` и целях `deploy.targets` через шаг выпуска Mono (`pack`/`local`, опционально с `none`, минимум одна `pack`/`local`); `vercel` и только `none` отклоняются.

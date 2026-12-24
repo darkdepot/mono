@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежит <!-- count:references -->32<!-- /count --> файла с правилами для скиллов и требованиями к документам.
+summary: В папке references/ лежит <!-- count:references -->33<!-- /count --> файла с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -46,6 +46,7 @@ sources:
 | --- | --- |
 | [`install.md`](../../references/install.md) | Установка и обновление плагина |
 | [`settings-check.md`](../../references/settings-check.md) | Проверка настроек и переход на новую версию |
+| [`project-labels.md`](../../references/project-labels.md) | Как выбрать и поставить лейбл проекта по схеме продукта |
 | [`model-policy.md`](../../references/model-policy.md) | Как выбрать модель для каждой роли |
 | [`workbench.md`](../../references/workbench.md) | Проверка помощника и цели записи в Linear Workbench |
 | [`scout-launch.md`](../../references/scout-launch.md) | Как запустить помощника для поиска фактов |

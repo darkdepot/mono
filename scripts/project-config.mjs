@@ -12,6 +12,7 @@ import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
 import { validateQaConfig } from "./qa-recipe.mjs";
 import { validateDeployConfig } from './deploy-config.mjs';
 import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
+import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { deliveryCapability, workerTransport } from "./worker-transport.mjs";
 
 const CONFIG_RELATIVE_PATH = ".agents/mono-workflow.config.json";
@@ -276,6 +277,7 @@ export function validateConfig(config, failures) {
   if ('deploy' in config) try { validateDeployConfig(config.deploy); } catch (error) { failures.push(error.message); }
   try { validateDesignConfig(config.design); } catch (error) { failures.push(error.message); }
   try { validateLinearEstimatesConfig(config.linearEstimates); } catch (error) { failures.push(error.message); }
+  try { validateProjectLabelsConfig(config.projectLabels); } catch (error) { failures.push(error.message); }
   if ("issueOnlyLane" in config) {
     const lane = config.issueOnlyLane;
     // The lane has no switch: `enabled` is accepted silently and ignored.
