@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { CONFIG_FILE, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { isMain, stateRoot, withLockSync } from './runtime.mjs';
+import { isMain, providerFor, stateRoot, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -28,12 +28,19 @@ function readProfiles() {
   return data;
 }
 // What is wrong with one role's entry; null when it has the shape of a product override.
-function entryProblem(entry) {
+function entryProblem(role, entry) {
   if (!object(entry)) return 'это не объект';
   for (const [key, value] of Object.entries(entry)) {
     if (!['engine', 'transport', 'model', 'effort', 'provider'].includes(key)) return `неизвестное поле ${key}`;
     if (key === 'provider' ? !object(value) : typeof value !== 'string' || !value.trim()) return `неверное значение ${key}`;
     if (key === 'transport' && !Object.hasOwn(TRANSPORT_ENGINES, value)) return `неизвестный transport ${value}`;
+  }
+  if (entry.provider) {
+    // The launch's own rule; without an engine in the entry the product decides it, so any family may fit.
+    const engine = entryEngine(entry), problems = [];
+    for (const name of engine ? [engine] : ['claude', 'codex', 'antigravity'])
+      try { providerFor(entry.provider, name, role); return null; } catch (error) { problems.push(error.message.replace(/^models: /u, '')); }
+    return problems[0];
   }
   return null;
 }
@@ -51,8 +58,8 @@ export function activeProfile() {
     if (data.active != null) {
       const entries = Object.entries(rolesOf(data, data.active));
       name = data.active;
-      roles = Object.fromEntries(entries.filter(([, entry]) => !entryProblem(entry)));
-      const bad = entries.map(([role, entry]) => [role, entryProblem(entry)]).filter(([, problem]) => problem);
+      roles = Object.fromEntries(entries.filter(([role, entry]) => !entryProblem(role, entry)));
+      const bad = entries.map(([role, entry]) => [role, entryProblem(role, entry)]).filter(([, problem]) => problem);
       if (bad.length) reason = `пропущены роли ${bad.map(([role, problem]) => `${role} (${problem})`).join(', ')}`;
     }
   } catch (error) { reason = error.message; }
@@ -117,7 +124,7 @@ function change(edit) {
       // A damaged file is the owner's to repair: nothing in it is written over.
       if (data.active != null) rolesOf(data, data.active);
       for (const name of Object.keys(data.profiles)) for (const [role, entry] of Object.entries(rolesOf(data, name))) {
-        const problem = entryProblem(entry);
+        const problem = entryProblem(role, entry);
         if (problem) throw new Error(`Исправьте в файле роль ${role} профиля «${name}»: ${problem}`);
       }
       for (const key of ['active', 'previous']) if (!Object.hasOwn(data.profiles, data[key])) data[key] = null;
@@ -152,8 +159,10 @@ function editRoles(data, command, options) {
     if (command === 'unset') { delete roles[role]; continue; }
     const old = roles[role] ?? {};
     // Only another engine drops the fields tied to the old one.
-    const kept = engine && engine !== entryEngine(old) ? { effort: old.effort } : old;
+    const kept = engine && engine !== entryEngine(old) ? old.effort === undefined ? {} : { effort: old.effort } : old;
     roles[role] = { ...kept, ...(engine && !kept.transport && { engine }), ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) };
+    const problem = entryProblem(role, roles[role]);
+    if (problem) throw new Error(`Роль ${role}: ${problem}`);
   }
   if (command === 'set' && options.profile === undefined) activate(data, name);
 }

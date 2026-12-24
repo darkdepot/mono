@@ -100,6 +100,36 @@ test('an open owner QA pass answers to its own record after a switch', t => {
   assert.throws(() => checkOwnerQaSession(session), /семья сессии не совпадает/);
 });
 
+test('a value the command itself would call damaged is never written', t => {
+  const f = workspace(t);
+  f.profile({ qa: { effort: 'low' } });
+  const bytes = fs.readFileSync(f.file, 'utf8');
+  for (const args of [['--effort', ''], ['--engine', 'claude', '--model', ' ']]) {
+    const edit = f.cli('set', '--role', 'qa', ...args);
+    assert.equal(edit.status, 1);
+    assert.match(edit.stderr, /^Роль qa: .*Ничего не записано.*\n$/);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), bytes);
+  }
+  ok(f.cli('off'));
+});
+
+test('a provider the launch would refuse skips the role and blocks writing', t => {
+  const f = workspace(t);
+  const file = f.product('one');
+  for (const provider of [{ id: 'openai' }, { id: 'other', endpoint: null, credentialEnv: null }]) for (const engine of ['codex', undefined]) {
+    f.profile({ 'second-voice': { engine, provider }, qa: { effort: 'max' } });
+    const bytes = fs.readFileSync(f.file, 'utf8');
+    assert.match(activeProfile().problem, /second-voice \(second-voice.*provider/);
+    assert.deepEqual(agentRoute({ role: 'second-voice', host, file }), roleRoute('second-voice', {}, { host }));
+    assert.equal(agentRoute({ role: 'qa', host, file }).effort, 'max');
+    assert.equal(f.cli('set', '--role', 'second-voice', '--engine', 'claude').status, 1);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), bytes);
+  }
+  const native = { id: 'openai', endpoint: null, credentialEnv: null };
+  f.profile({ 'second-voice': { provider: native } });
+  assert.equal(activeProfile().problem, null);
+});
+
 test('one unsuitable or malformed role leaves the other roles running', t => {
   const f = workspace(t);
   const file = f.product('one');

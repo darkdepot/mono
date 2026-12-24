@@ -1652,7 +1652,7 @@ function defaultRoutes(models, host) {
 export function roleDefaults(skillsRoot, host = 'codex') {
   return defaultRoutes(modelPolicy(skillsRoot), host);
 }
-function providerFor(value, engine, role) {
+export function providerFor(value, engine, role) {
   fields(value, ['id', 'endpoint', 'credentialEnv'], `${role}.provider`);
   token(value.id, `${role}.provider.id`);
   need(Object.hasOwn(value, 'endpoint') && Object.hasOwn(value, 'credentialEnv'), `${role}.provider requires endpoint and credentialEnv (null for native auth)`);
