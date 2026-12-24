@@ -22,6 +22,8 @@ function parseShard(value) {
 
 const shard = parseShard(process.env.MONO_TEST_SHARD);
 const reportDir = process.env.MONO_TEST_SHARD_REPORT;
+// The variable is cleared below, so importers must ask this instead of the environment.
+export const isShard = shard !== null;
 // The split belongs to this process only: a nested node --test or script a
 // test starts must run whole and must not write into this process's report.
 delete process.env.MONO_TEST_SHARD;

@@ -495,6 +495,25 @@ test("local verification scales jobs with performance cores and memory and bound
   assert.ok(packCall && !packCall.includes("--test-concurrency="), packCall);
 });
 
+test("a validate-workflow shard runs its own part and never starts more validators", (t) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-validator-shard-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  // Replaces spawn, so a regression is reported instead of flooding the machine.
+  const stub = path.join(scratch, "stub.mjs");
+  fs.writeFileSync(stub, `import cp from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+cp.spawn = (cmd, args) => { console.log("SPAWN " + args.join(" ")); process.exit(77); };
+syncBuiltinESMExports();
+`);
+  const validator = fileURLToPath(new URL("./validate-workflow.mjs", import.meta.url));
+  // The last of 1000 parts holds no section, so the run ends at once.
+  const env = { ...process.env, MONO_TEST_SHARD: "1000/1000" };
+  for (const key of ["CI", "MONO_VERIFY_JOBS", "MONO_SECTION_TIMINGS", "MONO_TEST_SHARD_REPORT"]) delete env[key];
+  const result = spawnSync(process.execPath, ["--import", stub, validator, "--full"], { cwd: path.dirname(path.dirname(validator)), env, encoding: "utf8" });
+  assert.doesNotMatch(result.stdout, /SPAWN/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test("MONO-1073: validate-workflow.mjs --fast runs static and structural checks in seconds without heavy fixtures", () => {
   const validator = fileURLToPath(new URL("./validate-workflow.mjs", import.meta.url));
   const env = { ...process.env };
