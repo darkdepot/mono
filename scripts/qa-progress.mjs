@@ -266,9 +266,14 @@ function stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result
   need(stand === "failed" ? result === undefined : (item === undefined) === (result === undefined), "a step with a result names its item");
   if (result !== undefined) {
     need(RESULTS.includes(result), `result must be ${RESULTS.join(", ")}`);
-    need(expectedOf(root, issue, head, scope).expectedItems.some(entry => entry.id === item), `unknown item ${item}`);
+    const { expectedItems, evidenceRoot } = expectedOf(root, issue, head, scope);
+    need(expectedItems.some(entry => entry.id === item), `unknown item ${item}`);
     const files = (evidence ?? []).map(name => path.resolve(name));
     for (const name of files) need(fs.statSync(name, { throwIfNoEntry: false })?.size > 0, `evidence is missing or empty: ${name}`);
+    // The certificate's own rule (evidenceFile), told at the step instead of at the end of the pass.
+    if (evidenceRoot && fs.existsSync(evidenceRoot)) for (const name of files)
+      need(fs.realpathSync(name).startsWith(fs.realpathSync(evidenceRoot) + path.sep),
+        `evidence is outside the pass folder: ${name}; save it in ${evidenceRoot} and repeat the step`);
     need(result !== "passed" || files.length, "passed needs its evidence (--evidence <file,file>)");
     progress.results[item] = { result, at: now, ...(files.length ? { evidence: files } : {}), ...(reason ? { reason } : {}) };
   }

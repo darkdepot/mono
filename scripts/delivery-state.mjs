@@ -211,14 +211,16 @@ if (isMain(import.meta.url)) {
       console.log(JSON.stringify(result));
       if (result.status !== "done") throw new Error(`review round ${result.status}: ${result.reason ?? "see the collector log"}`);
       console.log(`delivery-state wait-round: pass; ${elapsed(start, Date.now())}`);
+    } else if (!["publish", "comment"].includes(command)) {
+      throw new Error(`${command === undefined ? "no command given" : `unknown command ${command}`}; see --help`);
     } else {
       const report = readJson(args.report);
       if (command === "publish") publishPhase(report, args.output, args.root);
-      else if (command === "comment") {
+      else {
         validatePhase(report);
         if (!implementationExit(report)) throw new Error("comment requires a code exit report");
         process.stdout.write(implementationComment(report).payload.body + "\n");
-      } else throw new Error(`unknown command ${command}`);
+      }
       if (command !== "comment") console.log(`delivery-state ${command}: pass`);
     }
   } catch (error) { console.error(`delivery-state: ${error.message}`); process.exitCode = 1; }
