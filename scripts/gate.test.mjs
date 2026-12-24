@@ -950,7 +950,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // (a conditional include for the checkout's Git directory turning on a smudge filter) never runs.
         const smudged = path.join(scratch, 'smudged'), included = path.join(scratch, 'checkout-include.gitconfig');
         write(included, `[filter "probe"]\n\tsmudge = "sh -c 'touch ${smudged} && cat'"\n`);
-        for (const pattern of ['gitdir:**/.git/worktrees/**', 'gitdir:**/*.checkout/**', 'gitdir:**/warm/**']) git('config', `includeIf.${pattern}.path`, included);
+        for (const pattern of ['gitdir:**/.git/worktrees/**', 'gitdir:**/*.checkout/**', `gitdir:**/${path.basename(scratch)}/evidence/**/warm/**`]) git('config', `includeIf.${pattern}.path`, included);
         write(path.join(repo, '.gitattributes'), 'input.mjs filter=probe\n'); git('add', '.gitattributes');
         const first = commit('export const one = 1;\n');
         const pendingFirst = call(at(first));
