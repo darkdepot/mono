@@ -30,7 +30,7 @@ import {
 } from './pack-update.mjs';
 import { installPack } from './pack-install.mjs';
 import { packDefaults } from './settings.mjs';
-import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
+import { defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease } from './pack-releases.mjs';
 import { agentLeftoversPath } from './workbench-agent.mjs';
 import { createOperation, readOperation, updateOperation } from './workbench-operation.mjs';
 import { readPublication } from './workbench-publication.mjs';
@@ -885,7 +885,7 @@ function addBusyAgy(f) {
   fs.writeFileSync(path.join(f.binDir, 'agy'), `#!${process.execPath}
 const fs=require('fs'),path=require('path'),a=process.argv.slice(2),dest=${JSON.stringify(pluginDir)};
 if(a[0]==='plugin'&&a[1]==='list'){const m=path.join(dest,'plugin.json');console.log(JSON.stringify(fs.existsSync(m)?[{name:'mono',enabled:true,version:JSON.parse(fs.readFileSync(m,'utf8')).version,path:dest}]:[]));}
-if(a[0]==='plugin'&&a[1]==='install'){fs.rmSync(dest,{recursive:true,force:true});fs.cpSync(a[2],dest,{recursive:true});fs.writeFileSync(path.join(dest,'plugin.json'),JSON.stringify({name:'mono',version:fs.readFileSync(path.join(dest,'VERSION'),'utf8').trim(),description:'Mono',skills:['./skills']}));}
+if(a[0]==='plugin'&&a[1]==='install'){if(fs.existsSync(dest+'.broken')){console.error('agy install refused');process.exit(1);}fs.rmSync(dest,{recursive:true,force:true});fs.cpSync(a[2],dest,{recursive:true});fs.writeFileSync(path.join(dest,'plugin.json'),JSON.stringify({name:'mono',version:fs.readFileSync(path.join(dest,'VERSION'),'utf8').trim(),description:'Mono',skills:['./skills']}));}
 `, { mode: 0o755 });
   const session = { pid: 55555, ppid: 1, group: 55555, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: 'agy -p task' };
   const rows = [session];
@@ -901,7 +901,8 @@ if(a[0]==='plugin'&&a[1]==='install'){fs.rmSync(dest,{recursive:true,force:true}
     return status(requestId);
   };
   const agyVersion = () => (fs.existsSync(path.join(pluginDir, 'VERSION')) ? fs.readFileSync(path.join(pluginDir, 'VERSION'), 'utf8').trim() : null);
-  return { enqueue, run, status, held, agyVersion, busy: () => rows.push(session), free: () => rows.splice(0) };
+  return { enqueue, run, status, held, agyVersion, busy: () => rows.push(session),
+    breakInstall: on => (on ? fs.writeFileSync(`${pluginDir}.broken`, '') : fs.rmSync(`${pluginDir}.broken`)), free: () => rows.splice(0) };
 }
 
 test('MONO-1123: an update stays waiting while Antigravity is busy, then updates only it and becomes active', async t => {
@@ -964,10 +965,75 @@ test('MONO-1123: a newer version replaces a waiting Antigravity update, and a de
   assert.deepEqual(f.readCliCalls(), []);
 });
 
-test('MONO-1123: the summary names an Antigravity that could not be updated', () => {
-  const status = { state: 'active', version: '1.2.0', hosts: { antigravity: { status: 'stopped', version: '1.1.0', reason: 'нет входа' } } };
-  assert.equal(formatUpdateSummary(status), 'Mono обновлён до 1.2.0 (Antigravity не обновлён, остаётся на 1.1.0: нет входа)');
-  for (const ok of ['installed', 'skipped']) assert.equal(formatUpdateSummary({ ...status, hosts: { antigravity: { status: ok } } }), 'Mono обновлён до 1.2.0');
+test('MONO-1123: a version published right before the delayed Antigravity write wins over it', async t => {
+  const f = makeWorkspace(t, 'mono-1123-race-');
+  const agy = addBusyAgy(f);
+  const releasesRoot = defaultReleasesRoot(f.home);
+  const { requestId } = agy.enqueue(f.v11);
+  assert.equal((await agy.run(requestId, { waitForHosts: false })).state, 'waiting');
+  let checks = 0;
+  const processes = () => {
+    // The first call is the cheap busy check; the next one is the last step before the plugin is written.
+    if (++checks === 2) publishSideBySideRelease({ repo: f.repo, tag: f.v12.tag, commit: f.v12.sha, releasesRoot, env: f.env });
+    return [];
+  };
+  const result = await agy.run(requestId, { installOverrides: { processes, cwdOf: () => f.tmp, checkLogin: false } });
+  assert.ok(checks >= 2);
+  assert.equal(result.state, 'superseded', JSON.stringify(result));
+  assert.equal(readCurrentRelease(releasesRoot).version, '1.2.0');
+  assert.equal(agy.agyVersion(), null, 'the older plugin is not written');
+});
+
+test('MONO-1123: a failed Antigravity step is not a success, and the same command repeats only it', async t => {
+  const f = makeWorkspace(t, 'mono-1123-fail-');
+  const agy = addBusyAgy(f);
+  agy.free();
+  assert.equal((await agy.run(agy.enqueue(f.v11).requestId)).state, 'active');
+  agy.busy();
+  const { requestId } = agy.enqueue(f.v12);
+  const running = agy.run(requestId);
+  const waiting = await agy.held(requestId);
+  assert.notEqual(waiting.outcome, 'installed');
+  agy.breakInstall(true);
+  agy.free();
+  const failed = await running;
+  assert.deepEqual([failed.ok, failed.code, failed.state], [false, 1, 'failed'], JSON.stringify(failed));
+  assert.notEqual(failed.status.outcome, 'installed');
+  assert.match(failed.summary, /Antigravity не обновлён, остаётся на 1\.1\.0: .+/);
+
+  const again = agy.enqueue(f.v12);
+  assert.deepEqual([again.requestId, again.started, again.alreadyActive], [requestId, true, false]);
+  agy.breakInstall(false);
+  f.clearCliCalls();
+  const done = await agy.run(requestId);
+  assert.deepEqual([done.ok, done.state, done.status.outcome], [true, 'active', 'installed'], JSON.stringify(done));
+  assert.equal(agy.agyVersion(), '1.2.0');
+  assert.deepEqual(f.readCliCalls(), [], 'Claude and Codex are not installed again');
+  assert.equal(agy.enqueue(f.v12).alreadyActive, true);
+
+  // The same holds when Antigravity fails at once, without any waiting.
+  agy.breakInstall(true);
+  const direct = await agy.run(agy.enqueue(f.v13).requestId);
+  assert.deepEqual([direct.ok, direct.state], [false, 'failed'], JSON.stringify(direct));
+  assert.match(direct.reason, /Antigravity не обновлён, остаётся на 1\.2\.0/);
+});
+
+test('MONO-1123: a background job that cannot start is reported instead of waiting forever', async t => {
+  const f = makeWorkspace(t, 'mono-1123-launch-');
+  const agy = addBusyAgy(f);
+  const okLaunch = () => ({ ok: true, status: 0, stdout: '', stderr: '' });
+  const { requestId } = agy.enqueue(f.v12, { launchMode: 'launchd', launchctl: okLaunch });
+  const result = await agy.run(requestId, {
+    waitForHosts: false,
+    launchctl: args => (args[0] === 'bootstrap' ? { ok: false, status: 5, stdout: '', stderr: 'bootstrap refused' } : okLaunch()),
+  });
+  assert.deepEqual([result.ok, result.code, result.state], [false, 1, 'failed'], JSON.stringify(result));
+  assert.match(result.reason, /bootstrap refused/);
+  agy.free();
+  const again = agy.enqueue(f.v12);
+  assert.deepEqual([again.requestId, again.started], [requestId, true]);
+  assert.equal((await agy.run(requestId)).state, 'active');
+  assert.equal(agy.agyVersion(), '1.2.0');
 });
 
 test('MONO-1170 Astra #1: crash after installed decision and before readyAt preserves workbenchWarnings across recovery in result, status.json and update.log', async t => {

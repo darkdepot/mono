@@ -29,7 +29,7 @@ import {
   cleanupSelfOneShotLaunchAgent,
   createRedactedStderrCollector,
 } from './workbench-agent.mjs';
-import { currentPointerPath, defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease, removeReleasePointer, rollbackRelease as rollbackSideBySideRelease } from './pack-releases.mjs';
+import { currentPointerPath, defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease, removeReleasePointer, rollbackRelease as rollbackSideBySideRelease, withPointerLock } from './pack-releases.mjs';
 import { codexEntryDir, installCodexStableEntry, isVerifiedCodexEntryDir } from './codex-entry.mjs';
 import {
   agyEntryDir,
@@ -3432,6 +3432,15 @@ export async function installAntigravity(input, overrides = {}) {
     return releases.get(tag);
   };
   let expected = null;
+  // A delayed step compares the selected version and writes the plugin under the lock of every pointer
+  // publication, so it never replaces a version selected meanwhile.
+  const whileSelected = action => (options.onlyIfSelected && options.releaseStore
+    ? withPointerLock(options.releaseStore.releasesRoot, () => {
+      if (readCurrentRelease(options.releaseStore.releasesRoot, { verify: false })?.commit !== expected.sha)
+        throw new Error('уже выбрана другая версия Mono');
+      return action();
+    })
+    : action());
   try {
     if (!options.config) {
       options.home = resolvedLocation(path.resolve(options.home));
@@ -3581,10 +3590,10 @@ export async function installAntigravity(input, overrides = {}) {
       }
       try {
         if (ownership.kind !== 'resuming-fresh') {
-          written = installAndPinAgy(bin, place, pluginDir, expected, options.repo, options.env, options.home, {
+          written = whileSelected(() => installAndPinAgy(bin, place, pluginDir, expected, options.repo, options.env, options.home, {
             skipInstall: ownership.kind === 'interrupted',
             onWrite: () => { wrote = true; },
-          });
+          }));
           persistState(inProgressState({ written }));
         }
         freshAgy(bin, place, pluginDir, expected, options.env, options.home, written.digest, { skipFresh: shouldSkipFreshCalls(options) });
@@ -3696,7 +3705,7 @@ export async function installAntigravity(input, overrides = {}) {
       return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true, ...(releaseStore ? { releaseStore } : {}), ...(releaseStore?.entrypointWarnings?.length ? { entrypointWarnings: releaseStore.entrypointWarnings } : {}) });
     }, { reclaim: true });
   } catch (error) {
-    if (error.waiting) {
+    if (error.waiting || error.code === 'ELOCKED') { // another Antigravity step is writing right now
       return base({
         code: 2,
         outcome: 'waiting',

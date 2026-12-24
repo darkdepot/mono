@@ -288,8 +288,9 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
     const active = readRegularJson(updateActivePath(root));
 
     if (existing && existing.key === normalized.key) {
-      if (['queued', 'preparing', 'waiting'].includes(existing.state)) {
-        if (isPublisherLive(existing.publisher, { isLockTreeDead, bootUuid })) {
+      const unfinishedHost = existing.state === 'failed' && existing.deferredHost;
+      if (unfinishedHost || ['queued', 'preparing', 'waiting'].includes(existing.state)) {
+        if (!unfinishedHost && isPublisherLive(existing.publisher, { isLockTreeDead, bootUuid })) {
           return {
             early: reply(existing.requestId, existing.sequence, existing, {
               code: 0, started: false, continued: true, deduplicated: true, alreadyActive: false, status: existing,
@@ -362,6 +363,8 @@ const antigravitySummary = (agy, expectedVersion) => ({
   place: agy.place ?? null, status: agy.outcome ?? null, version: agy.actual ?? null,
   expected: agy.expected ?? expectedVersion, verified: Boolean(agy.verified), reason: agy.reason ?? null,
 });
+const antigravityDone = agy => !agy || agy.status === 'skipped' || (agy.status === 'installed' && agy.verified);
+const antigravityFailure = agy => `Antigravity не обновлён${antigravityStays(agy)}: ${agy.reason ?? agy.status}; остальное обновлено, та же команда повторит этот шаг`;
 const heldReason = agy => `Antigravity занят живой работой${antigravityStays(agy)}; обновится сам, когда она закончится`;
 const antigravityStays = agy => (agy?.version ? `, остаётся на ${agy.version}` : '');
 
@@ -403,10 +406,6 @@ export function formatUpdateSummary(status) {
     if (status.codexDeferred === true) {
       const codexVer = status.codexActualVersion ?? status.hosts?.codex?.version;
       notes.push(`Codex отложен${codexVer ? `, остаётся на ${codexVer}` : ''}`);
-    }
-    const agy = status.hosts?.antigravity;
-    if (agy && !['installed', 'skipped'].includes(agy.status)) {
-      notes.push(`Antigravity не обновлён${antigravityStays(agy)}${agy.reason ? `: ${agy.reason}` : ''}`);
     }
     return `Mono обновлён до ${ver}${notes.length ? ` (${notes.join('; ')})` : ''}`;
   }
@@ -508,7 +507,7 @@ export async function drainPendingBackgroundUpdates(root, {
     if (!nextId) break;
     if (logFile) appendLog(logFile, `draining queued update request ${nextId}`);
     const nextRes = await runBackgroundUpdate({ root: realRoot, requestId: nextId, home, env }, { ...overrides, _draining: true });
-    drainedRequests.push({ requestId: nextId, state: nextRes.state, code: nextRes.code });
+    drainedRequests.push({ requestId: nextId, state: nextRes.state, code: nextRes.code, ...(nextRes.reason ? { reason: nextRes.reason } : {}) });
     const nextReq = readRegularJson(updateRequestPath(realRoot, nextId));
     if (!nextReq || nextRes.alreadyRunning) break;
     prevReq = nextReq;
@@ -548,17 +547,20 @@ async function finishHeldAntigravity({ realRoot, request, installInput, home, st
     const replaced = superseded();
     if (replaced) return replaced;
     if (!antigravityBusy(home, hostOverrides)) {
-      const agy = await installAntigravity({ ...installInput, releaseStore: readRegularJson(statusFile).releaseStore }, hostOverrides);
+      const { releaseStore } = readRegularJson(statusFile);
+      const agy = await installAntigravity({ ...installInput, releaseStore, disableReleaseStore: !releaseStore, onlyIfSelected: true }, hostOverrides);
       const replacedMeanwhile = superseded();
       if (replacedMeanwhile) return replacedMeanwhile;
       if (agy.outcome !== 'waiting') {
-        const { hosts } = readRegularJson(statusFile);
+        const antigravity = antigravitySummary(agy, request.version);
+        const ok = antigravityDone(antigravity);
         const done = save({
-          state: 'active', deferredHost: null, reason: null, finishedAt: now(),
-          hosts: { ...hosts, antigravity: antigravitySummary(agy, request.version) },
+          ...(ok ? { state: 'active', outcome: 'installed', deferredHost: null, reason: null }
+            : { state: 'failed', outcome: 'stopped', reason: antigravityFailure(antigravity) }),
+          finishedAt: now(), hosts: { ...readRegularJson(statusFile).hosts, antigravity },
         });
-        writePrivateJson(updateActivePath(realRoot), { ...readRegularJson(updateActivePath(realRoot)), state: 'active', hosts: done.hosts, updatedAt: now() });
-        appendLog(logFile, `active: ${formatUpdateSummary(done)}`);
+        writePrivateJson(updateActivePath(realRoot), { ...readRegularJson(updateActivePath(realRoot)), state: done.state, hosts: done.hosts, updatedAt: now() });
+        appendLog(logFile, `${done.state}: ${formatUpdateSummary(done)}`);
         return done;
       }
     }
@@ -632,7 +634,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         return { code: 0, ok: true, requestId, state: status.state, status, summary: formatUpdateSummary(status) };
       }
       if (status.deferredHost && status.publisher?.pid !== process.pid && isPublisherLive(status.publisher, { bootUuid })) {
-        return { code: 0, ok: true, alreadyRunning: true, requestId, state: 'waiting', reason: status.reason, status, summary: formatUpdateSummary(status) };
+        return { code: 0, ok: false, alreadyRunning: true, requestId, state: 'waiting', reason: status.reason, status, summary: formatUpdateSummary(status) };
       }
       const currentActive = readRegularJson(updateActivePath(realRoot));
       if (currentActive && Number.isInteger(currentActive.sequence) && currentActive.sequence > request.sequence) {
@@ -669,19 +671,27 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         ...extra,
       };
       const publisher = { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid), bootUuid, mode: status.launchMode ?? 'inline', label };
+      const resultOf = state => ({ code: state === 'failed' ? 1 : state === 'waiting' ? 2 : 0, ok: state !== 'failed' && state !== 'waiting' });
       const waitForAntigravity = async () => {
         if (overrides.waitForHosts === false) {
           // A direct installer drained this request: hand the wait to the request's own background job.
           status = writePrivateJson(statusFile, { ...status, publisher: null, updatedAt: now() });
-          launchUpdatePublisher({
+          const launched = launchUpdatePublisher({
             root: realRoot, requestId, requestDir: updateRequestDir(realRoot, requestId), label, home, env,
             effectiveMode: status.launchMode ?? 'none', uid: launchdOpts.uid, launchctl: launchdOpts.launchctl, continuing: true,
           });
+          if (!launched.ok) {
+            status = writePrivateJson(statusFile, {
+              ...status, state: 'failed', outcome: 'stopped', launchError: launched.reason,
+              reason: antigravityFailure({ ...status.hosts?.antigravity, reason: launched.reason }), finishedAt: now(), updatedAt: now(),
+            });
+            appendLog(logFile, `failed: ${status.reason}`);
+          }
         } else {
           status = await finishHeldAntigravity({ realRoot, request, installInput, home: resolvedHome, statusFile, logFile, now }, overrides);
         }
         shouldBootout = status.state !== 'waiting';
-        return { code: 0, ok: true, requestId, state: status.state, reason: status.reason, status, summary: formatUpdateSummary(status) };
+        return { ...resultOf(status.state), requestId, state: status.state, reason: status.reason, status, summary: formatUpdateSummary(status) };
       };
       if (status.deferredHost) {
         status = writePrivateJson(statusFile, { ...status, state: 'waiting', reason: heldReason(status.hosts?.antigravity), publisher, updatedAt: now() });
@@ -773,13 +783,14 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         }
         const doneAt = now();
         const held = hosts.antigravity?.status === 'waiting';
+        const state = held ? 'waiting' : antigravityDone(hosts.antigravity) ? 'active' : 'failed';
         status = writePrivateJson(statusFile, {
-          ...status, state: held ? 'waiting' : 'active', deferredHost: held ? 'antigravity' : null, outcome: 'installed', commit: verifiedCommit, operationId: opId,
+          ...status, state, deferredHost: state === 'active' ? null : 'antigravity', outcome: { active: 'installed', waiting: 'waiting', failed: 'stopped' }[state], commit: verifiedCommit, operationId: opId,
           codexDeferred: installResult.codexDeferred ?? null, codexStatus: installResult.codexStatus ?? null,
           codexDeferredReason: installResult.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
           codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, releaseStore,
           ...(installResult.workbenchWarnings?.length ? { workbenchWarnings: installResult.workbenchWarnings } : {}),
-          reason: held ? heldReason(hosts.antigravity) : null, finishedAt: held ? null : doneAt, updatedAt: doneAt,
+          reason: held ? heldReason(hosts.antigravity) : state === 'failed' ? antigravityFailure(hosts.antigravity) : null, finishedAt: held ? null : doneAt, updatedAt: doneAt,
         });
         for (const w of installResult.workbenchWarnings ?? []) {
           appendLog(logFile, `warning [${w.product}/${w.role}]: ${w.reason}`);
@@ -797,7 +808,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         shouldBootout = !held;
         shouldDrainPending = true;
         if (held) holdHost = waitForAntigravity;
-        primaryResult = { code: 0, ok: true, requestId, state: status.state, status, installResult, summary: formatUpdateSummary(status) };
+        primaryResult = { ...resultOf(state), requestId, state, ...(status.reason ? { reason: status.reason } : {}), status, installResult, summary: formatUpdateSummary(status) };
       } else {
         const mismatchedVersion = installResult?.outcome === 'installed' && !installedMatchesRequest;
         const mappedState = mismatchedVersion ? 'failed' : installResult?.outcome === 'waiting' ? 'waiting' : installResult?.outcome === 'rolled-back' ? 'rolled-back' : 'failed';
