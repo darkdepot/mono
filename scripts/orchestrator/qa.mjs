@@ -210,7 +210,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome> --evidence <file,file> --reason <text> (step)] [--stand ok|failed] [--reason limit|stand|refused|sleep|invalid (pause)]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
-      ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--launch-id <id> (Workbench report)]' +
+      ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--session <id> (Workbench)] [--launch-id <id> (Workbench report)]' +
       ' | check-owner [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
       ' | open [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
       ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
@@ -318,7 +318,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         const config = readGateConfig(args.config);
         if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
         if (launch) checkedState?.(readJson(path.join(qaPassFolder(identity.root, identity.issue, identity.head), `${identity.scope}-expected.json`)));
-        const open = () => openQaPass({ ...identity, ...session, checkExpected: checkedState, config,
+        const open = () => openQaPass({ ...identity, ...session, session: args.session, checkExpected: checkedState, config,
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] });
         console.log(JSON.stringify(launch ? { launch } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open()));
       } else if (command === 'launch-claude') {
@@ -340,7 +340,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       if (['open', 'launch-claude'].includes(command)) spawnQaWorkspaceCleanup(identity);
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['session', 'launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       const publish = () => publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
         part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState(), checkExpected: checkedState }

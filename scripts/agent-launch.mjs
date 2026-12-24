@@ -288,7 +288,8 @@ export async function launchView({ role, host, file, workbench }) {
     if (errors.length || worker) return errors[0] ?? null;
     if (role === 'second-voice') return null;
     if (isStage(role)) return !workbench || isNativeRoute(route) ? null : `${route.model}: Workbench открывает этап только по подписке`;
-    if (workbench && (route.engine !== 'claude' || !isNativeRoute(route))) return `${route.model}: Workbench запускает эту роль только на Claude по подписке`;
+    if (workbench && !(isNativeRoute(route) && ['claude', role === 'qa' && 'codex'].includes(route.engine)))
+      return `${route.model}: Workbench запускает эту роль только на Claude${role === 'qa' ? ' или Codex' : ''} по подписке`;
     if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent') return null;
     const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
     return !model || /^(opus|sonnet|haiku|fable)$/u.test(model) ? null

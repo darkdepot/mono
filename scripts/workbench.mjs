@@ -396,7 +396,7 @@ function checkExpected(ctx, args, expected, target) {
     (scope !== 'project' || expected.project && expected.project === expected.projectId),
     'ожидания QA принадлежат другой задаче, сборке или продукту');
   const { issue, issueId, projectId } = expected;
-  need(issueId && (projectId === null || projectId) && (!target || target.issueId === issueId && target.projectId === projectId),
+  need(issueId && (projectId === null || projectId) && (!target || target.issue === issue && target.issueId === issueId && target.projectId === projectId),
     'другая цель ожиданий QA');
   checkLinearTarget(ctx.bundle.binding, { issue, issueId, projectId }, 'orchestrator');
   if (scope !== 'project') return;
@@ -526,7 +526,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
           ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
-        const ownSession = launch.family === 'claude' && !launch.agent && !launch.workbench;
+        const ownSession = !launch.agent && !launch.workbench;
         need(ownSession || launch.workbench?.session === ctx.session &&
           (launch.agent === ctx.bundle.roles.qa.name || launch.agent === 'mono:qa' || wbName(launch.agent)),
           'нет текущего поручения QA. Используйте open или launch-claude');

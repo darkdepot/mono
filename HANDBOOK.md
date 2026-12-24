@@ -467,7 +467,8 @@ Handoff новых таких задач не заводит. Поле `polishGa
 По умолчанию (`qa.earlyStart: true`) оркестратор запускает `mono:qa` подключённого продукта
 на хосте сразу после подтверждённого отчёта code для опубликованного head — параллельно ревью
 и CI (выключается через `qa.earlyStart: false`, тогда QA ждёт зелёный Ship).
-Для терминальной роли на GPT он использует [qa.mjs launch-gpt](references/qa-gpt-launch.md).
+В Workbench QA на Claude и GPT идёт [отдельной сессией](references/workbench.md#отдельная-сессия-qa) в режимах `terminal`, `web` и `mobile`.
+Вне Workbench для роли на GPT он использует [qa.mjs launch-gpt](references/qa-gpt-launch.md).
 Пак записывает прогон рецепта из main, а Codex оценивает результаты в песочнице.
 Роль на Claude идёт [через помощника](references/qa-claude-launch.md).
 Для подтверждения публикации и допуска пак сверяет модель этого помощника
@@ -2295,7 +2296,10 @@ An orchestrated Claude pass runs in a dedicated helper on the QA role's model
 and effort. Mono verifies the model in the helper's session record. Owner QA
 checks the current session before testing. [Claude launch](references/qa-claude-launch.md)
 
-Orchestrated GPT QA supports terminal recipes through
+In Linear Workbench, QA on Claude or GPT opens as [its own session](references/workbench.md#отдельная-сессия-qa)
+and runs terminal, web and mobile recipes itself.
+
+Outside Workbench, orchestrated GPT QA supports terminal recipes through
 [`qa.mjs launch-gpt`](references/qa-gpt-launch.md). The pack runs the main-branch
 recipe on the host, stops its process group, verifies that the Codex turn's
 commands finished and settles the certificate.

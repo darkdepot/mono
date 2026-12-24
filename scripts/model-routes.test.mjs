@@ -256,6 +256,15 @@ test('MONO-822: the attempt, the command answer and settings-show name one worke
   assert.equal(await family({ orchestration: { transport: 'codex-cli' }, models: { roles: worker({ effort: 'low' }) } }, 'low'), 'product');
 });
 
+test('MONO-1224: Workbench opens QA on GPT but still no scout', async t => {
+  const root = scratch(t), p = product(root), file = path.join(p.repo, CONFIG_FILE);
+  liveProfile(t, root)({ a: { roles: { qa: { engine: 'codex' }, scout: { engine: 'codex' } } } });
+  p.commit({ [CONFIG_FILE]: {} });
+  const view = role => launchView({ role, host: 'claude-code', file, workbench: true });
+  assert.equal((await view('qa')).problem, null);
+  assert.match((await view('scout')).problem, /только на Claude по подписке/);
+});
+
 test('MONO-822: a profile model of another family stops the new attempt by role, as the command says', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
   const base = p.commit({ [CONFIG_FILE]: {} });

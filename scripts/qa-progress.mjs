@@ -178,7 +178,7 @@ export function startPass({ root, config, issue, head, scope, resumeLaunch, now 
     if (resumeLaunch) {
       const open = readFile(file);
       checkProgressLaunch(root, issue, head, scope, open, resumeLaunch);
-      need(!open.closedAt && sameKey(open.key, key), 'Workbench: начните новый проход через launch-claude');
+      need(!open.closedAt && sameKey(open.key, key), 'Workbench: начните новый проход через open или launch-claude');
     }
     return startLocked({ file, expected, key, issue, head, scope, now });
   });
@@ -242,7 +242,7 @@ function checkProgressLaunch(root, issue, head, scope, progress, resumeLaunch) {
   // A crash after recordQaLaunch can leave a pass for the previous launch
   // at this exact key. Compare both files while holding the task mutex.
   readQaLaunch({ root, issue, head, scope, launchId: resumeLaunch });
-  need(progress?.launchId === resumeLaunch, 'Workbench: проход принадлежит другому запуску. Повторите launch-claude');
+  need(progress?.launchId === resumeLaunch, 'Workbench: проход принадлежит другому запуску. Начните новый проход через open или launch-claude');
 }
 
 const openProgress = (root, issue, head, scope, pass, resumeLaunch) => {
@@ -398,5 +398,5 @@ export function openPassReason(root, issue, head, scope, report) {
   }
   const last = progress.pauses?.at(-1);
   return `${scope} pass ${progress.pass ?? "?"} on ${head} is not finished${last ? ` (paused: ${last.reason})` : ""}; ` +
-    "continue it from the first item without a result, or settle it after the certificate is published";
+    "continue it from the first item without a result, or settle it with its saved report";
 }
