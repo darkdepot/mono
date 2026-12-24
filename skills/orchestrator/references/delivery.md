@@ -117,7 +117,7 @@
 
 Через `scripts/orchestrator/qa.mjs` (`--root <state> --issue <KEY> --head <SHA> [--scope task|project]`):
 1. Запуск: `<корень>/references/qa-claude-launch.md`, `launch-gpt` (`<корень>/references/qa-gpt-launch.md`) или `open` (сессия владельца и отдельная сессия QA в Workbench).
-2. Сохранение: `launch-gpt` сохраняет сам; для Claude, владельца и отдельной сессии вызывай `publish --part report` и `progress settle`.
+2. Сохранение: `launch-gpt` сохраняет сам; для Claude, владельца и отдельной сессии сохрани отчёт через `publish --part report` и вызови `progress settle` только для прохода с видео. Короткую проверку (`no-behavior`) закрывает сам отчёт.
 3. Публикация каждого вердикта (включая `failed` и `unverified`): тело из `publication-body --launch-id <id>`, видео в ресурсы задачи. Помощника Claude продолжай через `publication-claude-begin`, отдельная сессия QA публикует и подтверждает сама.
 4. Подтверждение: перечитай комментарий и скачай вложение через свой Linear, затем `confirm-publication --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>]` (при сбое остаётся «не опубликовано»).
 
