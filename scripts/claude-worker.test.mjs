@@ -767,8 +767,9 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         const pinned = JSON.parse(fs.readFileSync(entry.pins.file, "utf8")).modelRoutes;
         assert.deepEqual(pinned, entry.modelRoutes);
         useProfile({ "worker-default": { model: "gpt-latest", effort: "low" }, "code-review": { model: "gpt-latest" } });
-        const attempt = { ...request, worktree: entry.worktree, base: pinned.base, packRoot: pack, role: entry.model_policy.role, risk: "risky", critical: null, modelRoutes: pinned };
-        assert.doesNotThrow(() => verifyModelPins(attempt, pinned.base), "a later profile does not reach the attempt");
+        const saved = JSON.parse(fs.readFileSync(path.join(root, "dispatch", `${issue}-a1`, "spawn.json"), "utf8"));
+        assert.deepEqual(runtime.resolveWorkerPins({ ...saved, transport: undefined }), pinned, "a later profile does not reach a continued attempt");
+        assert.doesNotThrow(() => verifyModelPins(saved, saved.base));
         assert.equal(collector.status, "running", collector.reason);
         process.kill(collector.pid, "SIGTERM");
         assert.equal(entry.visible, true);
@@ -829,7 +830,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     const changed = JSON.parse(fs.readFileSync(request.config, "utf8"));
     changed.orchestration.transport = "codex-cli";
     write(request.config, changed);
-    git("add", "."); git("commit", "-m", "select Codex for the next attempt"); git("push", "origin", "HEAD:main");
+    git("add", "."); git("commit", "--allow-empty", "-m", "select Codex for the next attempt"); git("push", "origin", "HEAD:main");
     const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
     useProfile({ "worker-complex": { model: "gpt-latest", effort: "low" }, "code-review": { model: "gpt-latest" } }); // MONO-822: turned on mid-attempt
     await runtime.resumeWorker({ root, issue, resumeFile });

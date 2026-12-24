@@ -191,6 +191,18 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
 });
 
+test('MONO-822: QA of a started attempt launches Claude from the attempt record, not the live profile', t => {
+  const f = qaCommands(t);
+  f.expected('task', 'no-behavior');
+  f.env.MONO_MODEL_PROFILES_FILE = f.write('model-profiles.json', { active: 'b', previous: null, profiles: { b: { roles: { qa: { model: 'gpt-latest' } } } } });
+  const definition = f.write('qa.md', renderAgentDefinition(qaSource, { ...qaChoice, model: exact }));
+  const launch = () => f.run(qa, 'launch-claude', ...f.common, '--config', f.file, '--definition', definition, '--name', qaAgent,
+    '--session-started', new Date(Date.now() + 2000).toISOString(), '--video-omission-reason', 'Text only');
+  assert.equal(launch().status, 1, 'without an attempt the live profile decides');
+  f.write('workers.json', { [qaIssue]: { risk: 'standard', modelRoutes: { roles: {}, personalRoles: { qa: { model: exact } } } } });
+  assert.equal(success(launch()).launch.model, exact);
+});
+
 test('MONO-1204: missing video tools stop Claude and owner QA before the pass opens', t => {
   const f = qaCommands(t);
   const launchFile = f.expected('task').replace('-expected.json', '-launch.json');
