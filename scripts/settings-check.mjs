@@ -27,6 +27,7 @@ import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
 import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
+import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
@@ -452,9 +453,9 @@ export function legacyOffers(config, packRoot = OWN_ROOT) {
 // human text stays (with an offer to move it); non-empty artifact roots and the documentation workflow stay; empty
 // values that mean the same as absent go. Roles written by name and equal to the standard on every host are listed
 // separately and stay pinned.
-// Choices written by the pack: design settings, QA settings, and model selections.
+// Choices written by the pack: design settings, QA settings, model selections, and the project label scheme.
 const CHOICE_FIELDS = [/^design\.tool$/, /^design\.parts\.[A-Za-z0-9_-]+\.(path|tool|main|sandbox)$/,
-  /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.(model|engine|transport|effort)$/, /^linearEstimates\.scale$/];
+  /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.(model|engine|transport|effort)$/, /^linearEstimates\.scale$/, /^projectLabels(\.|$)/];
 function leaves(value, prefix = '') {
   return object(value) && Object.keys(value).length ? Object.entries(value).flatMap(([key, entry]) => leaves(entry, prefix ? `${prefix}.${key}` : key)) : [[prefix, value]];
 }
@@ -656,6 +657,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     }
   } catch (error) { result.errors.push(error.message); }
   try { validateLinearEstimatesConfig(merged.linearEstimates); }
+  catch (error) { result.errors.push(error.message); }
+  try { validateProjectLabelsConfig(merged.projectLabels); }
   catch (error) { result.errors.push(error.message); }
   let workers = [];
   try { workers = workerAssignments(config, packRoot); }

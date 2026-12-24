@@ -81,6 +81,9 @@ function valueRows(settings) {
   if (effective.linearEstimates) {
     add('linearEstimates.scale', 'Шкала оценок Linear', 'linearEstimates.scale', effective.linearEstimates.scale, sources['linearEstimates.scale']);
   }
+  // MONO-1217: `value` carries the whole scheme for agents, the text line only the names in their order of choice.
+  if (effective.projectLabels !== undefined)
+    add('projectLabels', 'Лейблы проектов', 'projectLabels', effective.projectLabels === false ? 'отключены' : effective.projectLabels.labels.map(label => label.name), 'product');
   for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research']])
     if (effective.rules) add(`rules.${key}`, `Правило ${stage} действует с`, field, effective.rules[key], sources[`rules.${key}`]);
   return rows;

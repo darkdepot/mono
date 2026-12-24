@@ -990,6 +990,22 @@ test('MONO-978: settingsCheck rejects unknown linearEstimates.scale and rewrite 
   assert.equal(fs.existsSync(path.join(old.repo, CHOICES_FILE)), false);
 });
 
+test('MONO-1217: the project label scheme and its refusal move from the choices file into the main file; a broken scheme is reported', async t => {
+  const scheme = { group: { name: 'Area' }, labels: [{ name: 'Infra', description: 'Сборка и выпуск' }] };
+  for (const projectLabels of [scheme, false]) {
+    const f = fixture(t, oldShape());
+    const saved = await settingsChoose({ ...f.options, values: { projectLabels } });
+    assert.equal(saved.file, path.join(f.repo, CHOICES_FILE));
+    const check = await settingsCheck(f.options);
+    assert.deepEqual(check.errors, []);
+    await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
+    assert.deepEqual(f.read().projectLabels, projectLabels);
+    assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
+  }
+  const bad = await settingsCheck(fixture(t, { projectLabels: { ...scheme, labels: [] } }).options);
+  assert.ok(bad.errors.some(text => /projectLabels\.labels/.test(text)), bad.errors.join('\n'));
+});
+
 test('MONO-1127: settingsCheck makes one Codex plugin list call across rewrite and Greptile and warns without failing on slow Codex', async t => {
   const f = fixture(t, oldShape(), { greptileUnanswered: true });
   const codexHome = path.join(f.tmp, 'codex-home'), bin = path.join(f.tmp, 'bin'), log = path.join(f.tmp, 'codex.log');
