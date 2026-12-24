@@ -96,7 +96,7 @@ test("Claude worker journals SIGTERM and exits with a signal-derived failure sta
 test("Claude adapter pins stdin, session, model, effort, and inherits host settings without Mono overrides", () => {
   const transport = workerTransport("claude-cli");
   assert.ok(transport, "managed Claude adapter must exist");
-  const entry = { worktree: "/fixture/wt", thread_id: crypto.randomUUID(), model_launch: { model_parameter: "fixture-model", effort_parameter: "high" } };
+  const entry = { worktree: "/fixture/wt", packRoot: "/fixture/pinned-pack", thread_id: crypto.randomUUID(), model_launch: { model_parameter: "fixture-model", effort_parameter: "high" } };
   for (const resume of [false, true]) {
     const invocation = transport.invocation(entry, { reportsDir: "/fixture/reports", prompt: "fixture task", resume });
     assert.equal(invocation.command, "claude");
@@ -108,6 +108,7 @@ test("Claude adapter pins stdin, session, model, effort, and inherits host setti
     assert.equal(value("--model"), "fixture-model");
     assert.equal(value("--effort"), "high");
     assert.equal(value("--add-dir"), "/fixture/reports");
+    assert.equal(value("--plugin-dir"), "/fixture/pinned-pack", "MONO-1212: mono:* skills load from the pinned pack");
     assert.equal(invocation.args.includes("--dangerously-skip-permissions"), true, "MONO-1109: headless Claude workers grant full host permissions");
     for (const forbidden of ["--settings", "--setting-sources", "--mcp-config", "--strict-mcp-config", "--permission-mode", "--tools", "--disallowedTools", "--no-chrome"]) {
       assert.equal(invocation.args.includes(forbidden), false, `must not pass ${forbidden}`);
@@ -524,6 +525,7 @@ test("managed Claude launch and resume use pinned identity, inherit host setting
     assert.equal(observed.home, process.env.HOME);
     assert.equal(entry.processGroup, entry.pid);
     assert.equal(observed.args.includes("--dangerously-skip-permissions"), true, "MONO-1109: launch must grant full host permissions");
+    assert.equal(observed.args[observed.args.indexOf("--plugin-dir") + 1], entry.packRoot, "MONO-1212: launch loads the pinned pack");
     for (const forbidden of ["--settings", "--setting-sources", "--mcp-config", "--strict-mcp-config", "--permission-mode", "--tools", "--disallowedTools", "--no-chrome"]) {
       assert.equal(observed.args.includes(forbidden), false, `launch must not pass ${forbidden}`);
     }
@@ -538,6 +540,7 @@ test("managed Claude launch and resume use pinned identity, inherit host setting
     assert.match(resumed.input, /найди уже сделанное и сверь результат/u);
     assert.ok(resumed.args.includes("--resume"));
     assert.ok(resumed.args.includes("--dangerously-skip-permissions"));
+    assert.equal(resumed.args[resumed.args.indexOf("--plugin-dir") + 1], entry.packRoot, "MONO-1212: resume loads the pinned pack");
     assert.ok(resumed.args.includes(launched.thread_id));
     assert.ok(resumed.args.includes(entry.model_launch.model_parameter));
     const files = [path.join(root, "workers.json"), entry.log, entry.log.replace(/\.jsonl$/, ".stderr.log"),
