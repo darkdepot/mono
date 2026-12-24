@@ -2946,9 +2946,8 @@ decisions or exclusions; a proposal belongs in Open questions. Approve/correctio
 rubrics check consent links, owner thoughts and read-back. Handoff approve seeds
 a filter conflict with the approved PRD and requires reconciliation before the
 package record. `references/brief.md` selects all six stages. These behavioral
-scenarios run on the orchestrator host; unit fixtures prove the checker only.
-The live Design approve/correction/empty and main-file scenarios run on the orchestrator host,
-not in a delivery worker; local fixtures do not certify live stage behavior.
+scenarios run on the orchestrator host, not in a delivery worker; unit fixtures
+prove the checker only.
 It also runs the [skills host probe regression](evals/scenarios/probe/README.md):
 recorded window replies from both hosts and the Claude text-before-window defect/control.
 Run it alone with `node --test scripts/skills-probe.test.mjs`. These local samples
@@ -3048,8 +3047,10 @@ acceptance still selects the full catalog, including direct selection with an
 empty or stage-only diff. Release selection uses the catalog's
 explicit release plan: all six stages once in one fresh project per host, without
 Linear seeds. It requires an orchestrator start reason for the separate transition
-after Design, and retains rubric/record checks before each next stage. Its generated
-report lists all four clients as unverified until host-side capture supplements it.
+after Design, and retains rubric/record checks before each next stage. Each
+stage runs in one recorded tmux session of the real client: `skills-live.mjs` types the
+replies, returns the host journal to the driver, and the video ends with a fresh read
+of the test workspace. A failed recording is unverified; both desktop apps stay unverified.
 The [acceptance key](evals/scenarios/acceptance/key.json) names the exact historical
 conditions, required screenshots, fixed-version controls and real gate decisions;
 a different failure or a report color does not satisfy the key. Mono's own config is activated

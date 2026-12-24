@@ -15,11 +15,12 @@ import { runRecordGate } from './skills-records.mjs';
 
 // These fixtures isolate suite orchestration. Native response/record verification
 // has separate real-consumer fixtures. Only mocked hosts get constructed exchanges.
-const runSuiteWithRecords=(request,execute,verify)=>actualSuite(request,async r=>{
+const recorder={start:async dir=>({dir,socket:dir+'.socket'}),finish:async({dir})=>dir+'.mp4'};
+const runSuiteWithRecords=(request,execute,verify,recording=recorder)=>actualSuite(request,async r=>{
  const result=await execute(r);
  if(result.status==='passed'&&!result.check)result.check={exchanges:r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}))};
  return result;
-},verify);
+},verify,recording);
 const runSuite=(request,execute)=>runSuiteWithRecords(request,execute,async input=>({status:'passed',monotestTasks:0,starts:input.runRequest.scenario.expectedReplies.flatMap(r=>(r.driverStart===null||r.driverStart===undefined)?[]:(Array.isArray(r.driverStart)?r.driverStart:[r.driverStart]).map(stage=>({stage,replyId:r.id})))}));
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const source=path.join(root,'evals/scenarios');
@@ -899,6 +900,24 @@ for(const state of ['passed','unverified'])test(`MONO-291 release selects one se
  assert.equal(result.status,state);assert.equal(calls.length,state==='passed'?12:8);
  for(const host of ['claude','codex'])assert.deepEqual(calls.filter(c=>c[0]===host).map(c=>c[1]),state==='passed'?['idea','research','discovery','design','tech-evaluation','handoff']:['idea','research','discovery','design']);
  assert(fs.readFileSync(path.join(request.outputDir,'release-report.md'),'utf8').includes('не проверено'));
+});
+
+for(const broken of [null,'start','finish'])test(`MONO-1205 the live session and its video decide together, broken=${broken}`,async t=>{
+ const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed Idea\n');f.commit();
+ const selection=f.select(),key=selection.units[0].scenarios[0];
+ selection.units=[{...selection.units[0],scenarios:[key]}];selection.hosts=['codex'];
+ selection.expectedItems=selection.expectedItems.filter(item=>item.host==='codex'&&item.unit===selection.units[0].id&&item.scenario===key);
+ const request=suiteRequest(f,selection,{live:true}),calls=[];
+ const execute=async r=>{calls.push(r.live);write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);};
+ const verify=async input=>{const file=input.outputDir+'-evidence.json';assert.equal(input.runRequest.live,undefined,'the independent read stays headless');if(!input.resumeEvidence)write(file,'{}');return {status:'passed',reviewEvidence:file,monotestTasks:0,starts:[]};};
+ const recording={...recorder,...(broken?{[broken]:async()=>{throw new Error('диск полон');}}:{})};
+ const result=await runSuiteWithRecords(request,execute,verify,recording),[stage]=result.results;
+ assert.equal(calls.length,broken==='start'?0:1);
+ assert.equal(result.status,broken?'unverified':'passed',JSON.stringify(result.items));
+ if(!broken){assert.equal(calls[0].dir,stage.outputDir+'-recording');assert.equal(stage.result.video,calls[0].dir+'.mp4');return;}
+ assert.match(stage.result.reason,/диск полон/);
+ assert.equal((await runSuiteWithRecords({...request,resume:true},execute,verify,recording)).status,'unverified','a resume keeps the verdict');
+ assert.equal(calls.length,broken==='start'?0:1);
 });
 
 test('MONO-291 a truncated saved release cannot drop a stage from its frozen expectations',async t=>{
