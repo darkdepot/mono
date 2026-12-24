@@ -30,12 +30,15 @@ const ORDINARY_RISKS = ['tiny', 'standard', 'deep'];
 
 // MONO-1135: the risk the host recorded at launch, never a worker report. Retire removes the registry entry but keeps
 // the launch pins, so a risky task merged after its worker was retired still waits.
-function taskTesterMode(root, issue) {
+export function recordedRisk(root, issue) {
   let entry, pins;
   try { entry = read(path.join(root, 'workers.json'))[issue]; } catch { /* the launch pins may still answer */ }
   try { pins = read(entry?.pins?.file ?? lastPinsFile(root, issue)); } catch { /* an entry marked risky still waits */ }
-  if (pins?.release === true) return 'release';
-  const risk = entry?.risk ?? pins?.risk;
+  return { risk: entry?.risk ?? pins?.risk ?? null, release: pins?.release === true };
+}
+function taskTesterMode(root, issue) {
+  const { risk, release } = recordedRisk(root, issue);
+  if (release) return 'release';
   return risk === 'risky' ? 'gate' : ORDINARY_RISKS.includes(risk) ? 'release' : 'no-risk';
 }
 function lastPinsFile(root, issue) {
