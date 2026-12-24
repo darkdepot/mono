@@ -1027,6 +1027,11 @@ test('MONO-1135: a new launch on the same build takes over proved items; an inva
     'an unverified item and one without evidence are checked again');
   assert.deepEqual([f.progress().results.A1.evidence, f.progress().results.A1.inherited], [[proof], true]);
   pausePass({ ...f.base, pass: 2, reason: 'invalid', now: at(11), journal: null });
+  const dead = { ...f.base, pass: 2, now: at(11), journal: null };
+  assert.throws(() => pausePass({ ...dead, reason: 'limit' }), /no open pass/, 'nothing brings an invalid pass back');
+  f.publish(2);
+  assert.throws(() => settlePass({ ...dead, config: f.config }), /no open pass/);
+  assert.match(qaDeliveryState(f.input).reason, /declared invalid/);
   assert.deepEqual(launch(at(12)).pending, ['A1', 'L1', 'V2']);
 });
 

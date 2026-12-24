@@ -455,9 +455,8 @@ test('MONO-1135: a GPT tester cut before its report keeps the items it decided',
   const file = () => f.read(path.join(f.dir, 'task-progress.json'));
   assert.notEqual(f.launch().status, 0);
   assert.equal(file().closedAt, null);
-  assert.equal(file().results.C1.result, 'passed');
   assert.notEqual(f.launch().status, 0);
-  assert.equal(file().pass, 2);
+  assert.deepEqual([file().pass, file().results.C1.result, file().results.C1.inherited], [2, 'passed', true]);
   assert.match(f.read(f.modelCalls).prompt, /Уже проверены, не повторяй: C1/u);
 });
 

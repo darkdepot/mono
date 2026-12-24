@@ -12,7 +12,7 @@ import { atomicJson, digest, ensureNoIndexMarker, findMonoStateRoot, mkdtempNoIn
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { qaEarlyStart, validateQaConfig } from './qa-recipe.mjs';
 import { QA_HEAD, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission, withGptQaPublication } from './qa-publication.mjs';
-import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
+import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { qaRecipeDigest } from './qa-gate.mjs';
@@ -203,7 +203,7 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft,
     ...(assignedPort !== undefined ? { qaPort: assignedPort } : {}) };
 }
 
-function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody, timing }) {
+function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody, timing, refusal }) {
   return [
     `mono-qa launch: ${launch.id}`,
     timing,
@@ -215,7 +215,7 @@ function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFil
     'Судишь по входам и копии. Шаги рецепта и публикацию выполняет хост. Не повторяй запуск стенда, не проси хост выполнять команды.',
     'Читай только материал разрешённой версии. Помощники, сеть, MCP, приложения и веб недоступны.',
     'Если входы и копия не подтверждают ожидание, выставь пункту unverified с причиной. Не превращай отсутствие подтверждения в passed или failed.',
-    `Решив пункт, сразу допиши его строкой JSON {"id","outcome","evidence":[пути],"reason"} в ${path.join(output, 'items.jsonl')}: при обрыве хост сохранит эти результаты.`,
+    ...(progress && !refusal ? [`Решив пункт, сразу допиши его строкой JSON {"id","outcome","evidence":[пути],"reason"} в ${path.join(output, 'items.jsonl')}: при обрыве следующий запуск возьмёт эти результаты.`] : []),
     ...(progress?.carried ? [`Уже проверены, не повторяй: ${progress.carried.join(', ')}. Их исход, доказательства и carriedFrom перенеси в сертификат из ${progress.file}`] : []),
     'Сценарии qa.skills вживую ведёт оркестратор. Покрытие подтверждается только предоставленными результатами.',
     `Запиши в ${path.join(output, 'report.json')} отчёт с текстом в поле report, launchId, family: "gpt", mainVideo и certificate по шаблону mono:qa.`,
@@ -223,18 +223,6 @@ function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFil
     'Полный текст задачи из Linear следует ниже.',
     issueBody,
   ].join('\n\n');
-}
-
-// The tester writes each item as it decides it. A pass that ends without a report keeps them for the next launch.
-function keepItems(identity, pass, file) {
-  let lines = [];
-  try { lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch {}
-  for (const line of lines) {
-    try {
-      const { id, outcome, evidence, reason } = JSON.parse(line);
-      recordStep({ ...identity, pass, item: id, result: outcome, evidence, reason });
-    } catch {}
-  }
 }
 
 function refusedVerdict(report, reason, evidence) {
@@ -378,16 +366,11 @@ export async function launchGptQa(identity, options, budget) {
       const timing = helperTiming({ now, start: started, seconds: timeout / 1000, delivery });
       const refusal = recipeChanged ? { recipeChanged, reason: 'Блок qa проверенной версии отличается от origin/main.' }
         : recipe?.record ? { reason: 'Терминальный рецепт завершился с ненулевым кодом.' } : null;
-      try {
-        const session = runCodexQa(route, { ...prepared, output, temp, log, timeout,
-          prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing }) });
-        const finished = finishQa({ identity, config, opened, expected, expectedFile, output,
-          ship: boundShip, refusal, inputsFile });
-        return { ...opened, ...finished, session, inputsFile };
-      } catch (error) {
-        if (opened.progress && !refusal) keepItems(identity, opened.progress.pass, path.join(output, 'items.jsonl'));
-        throw error;
-      }
+      const session = runCodexQa(route, { ...prepared, output, temp, log, timeout,
+        prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing, refusal }) });
+      const finished = finishQa({ identity, config, opened, expected, expectedFile, output,
+        ship: boundShip, refusal, inputsFile });
+      return { ...opened, ...finished, session, inputsFile };
     });
     return { ...completed, publication: await publishGptQa({ ...identity, launchId: completed.launch.id }) };
   } catch (error) {

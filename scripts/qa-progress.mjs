@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { atomicJson, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
-import { carriedItems, qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
+import { carriedItems, qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, savedResults, validateQaCertificate } from "./qa-certificate.mjs";
 import { hasShipEvidence } from "./ship-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
@@ -26,7 +26,7 @@ const SCOPES = ["task", "project"];
 const RESULTS = ["passed", "failed", "unverified", "excluded"];
 const OUTCOMES = RESULTS;
 // Transient failures: none of them is a verdict, none yields a certificate. `invalid` drops the results of a pass that
-// broke its rules, so the next one starts clean.
+// broke its rules: it closes the pass for good and the next one starts clean.
 export const PAUSE_REASONS = ["limit", "stand", "refused", "sleep", "time-limit", "invalid"];
 const need = (ok, message) => { if (!ok) throw new Error(`QA progress: ${message}`); };
 
@@ -154,7 +154,8 @@ export function openQaPass(input) {
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
     const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior',
       ...(expected.mode !== undefined ? { mode: expected.mode } : {}) });
-    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: input.workbench && opened.launch.id }) : null;
+    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: input.workbench && opened.launch.id,
+      itemsFile: input.family === 'gpt' && path.join(path.dirname(file), `gpt-${opened.launch.id}`, 'items.jsonl') }) : null;
     if (!resumable && archiveProgress(file, scope, now)) {
       fs.unlinkSync(file);
       syncDir(path.dirname(file));
@@ -183,9 +184,9 @@ export function startPass({ root, config, issue, head, scope, resumeLaunch, now 
     return startLocked({ file, expected, key, issue, head, scope, now });
   });
 }
-function startLocked({ file, expected, key, issue, head, scope, now, fresh = false, launchId }) {
+function startLocked({ file, expected, key, issue, head, scope, now, fresh = false, launchId, itemsFile }) {
   const current = readFile(file);
-  const unfinished = current && !current.closedAt && sameKey(current.key, key) && current.pauses?.at(-1)?.reason !== "invalid";
+  const unfinished = current && !current.closedAt && sameKey(current.key, key);
   if (!fresh && unfinished) {
     current.resumes = [...(current.resumes ?? []), { at: now }];
     atomicJson(file, current);
@@ -196,13 +197,13 @@ function startLocked({ file, expected, key, issue, head, scope, now, fresh = fal
   const results = unfinished ? provedResults(current)
     : expected.recheck === undefined ? {} : carriedResults(expected, path.dirname(path.dirname(file)), now);
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
-  const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
+  const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), ...(itemsFile && { itemsFile, items: expected.expectedItems }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
   const pending = nextItems(progress, expected), carried = Object.keys(results);
   return { action: "start", pass, next: pending[0] ?? null, pending, file, ...(carried.length ? { carried } : {}) };
 }
 // `inherited` results come from another pass: the certificate may still state what this pass saw live.
-const provedResults = progress => Object.fromEntries(Object.entries(progress.results ?? {})
+const provedResults = progress => Object.fromEntries(Object.entries(savedResults(progress))
   .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length)
   .map(([id, entry]) => [id, { ...entry, inherited: true }]));
 const carriedResults = (expected, taskDir, now) => Object.fromEntries(carriedItems(expected, taskDir)
@@ -272,6 +273,7 @@ function pauseLocked({ root, issue, head, scope, pass, resumeLaunch, reason, now
   const sleep = detectSleep({ journal, steps: progress.steps.filter(step => Date.parse(step.at) >= Date.parse(from)), from, to: now });
   const pause = { at: now, reason: reason === "stand" && sleep.sleep ? "sleep" : reason, sleep };
   progress.pauses.push(pause);
+  if (reason === "invalid") Object.assign(progress, { closedAt: now, closedBy: "invalid" });
   atomicJson(file, progress);
   return pause;
 }
@@ -363,6 +365,7 @@ export function openPassReason(root, issue, head, scope, report) {
   catch (error) { return `${scope} pass progress on ${head} is unreadable (${error.message.replace(/^QA progress: /, "")})`; }
   if (!progress) return null;
   if (typeof progress.closedAt === "string" && progress.closedAt) {
+    if (progress.closedBy === "invalid") return `${scope} pass ${progress.pass} on ${head} was declared invalid; start a new pass`;
     if (progress.closedBy !== "certificate" || report === undefined) return null;
     return report && crypto.createHash("sha256").update(report).digest("hex") === progress.certificate ? null
       : `${scope}-report.json on ${head} is not the certificate pass ${progress.pass} was closed with`;

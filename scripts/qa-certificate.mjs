@@ -135,6 +135,7 @@ function finishedPass(block, expected, ctx, taskDir) {
   const prevCert = carryStep('previous QA report invalid', () => validate(prevReport, { ...prevExpected, ...(expected.polish === true ? { polish: true } : {}) },
     { skipShip: true, taskDir, seen: new Set([...ctx.seen, expected.head]) }));
   need(prevCert.kind === 'behavior', 'previous report has no item results');
+  need(!declaredInvalid(path.join(taskDir, block.previousHead), prevCert.pass), 'the previous pass was declared invalid');
   return { items: prevCert.items, successors: prevCert.successors,
     expectations: new Map(prevExpected.expectedItems.map(item => [item.id, item])) };
 }
@@ -146,12 +147,37 @@ function interruptedPass(block, expected) {
   need(progress?.issue === expected.issue && progress.head === block.previousHead && progress.scope === 'task'
     && progress.key?.pass === `task:${expected.mode}`, `previous progress must be a ${expected.mode} pass of this task and head`);
   need(progress.closedBy !== 'certificate', 'the previous pass is finished: carry from its report');
-  need(progress.pauses?.at(-1)?.reason !== 'invalid', 'the previous pass was declared invalid');
+  need(progress.closedBy !== 'invalid', 'the previous pass was declared invalid');
   need(digest(expected.recipeDigest) && progress.key.recipe === expected.recipeDigest, 'recipe changed since the previous pass');
-  const items = Object.values(progress.results ?? {}).filter(entry => object(entry.item) && entry.result === 'passed' && entry.evidence?.length)
+  const results = savedResults(progress);
+  const items = Object.values(results).filter(entry => object(entry.item) && entry.result === 'passed' && entry.evidence?.length)
     .map(({ item, evidence, carriedFrom }) => ({ id: item.id, source: item.source, expectation: item.expectation, outcome: 'passed', evidence,
       ...(carriedFrom ? { carriedFrom } : {}) }));
-  return { items, successors: [], expectations: new Map(items.map(({ id }) => [id, progress.results[id].item])) };
+  return { items, successors: [], expectations: new Map(items.map(({ id }) => [id, results[id].item])) };
+}
+
+// The results of a pass: recorded by the host, then the lines a GPT tester wrote as it decided each item. The host that
+// ran that tester may be dead, so whoever continues the pass reads them. A cut or unproved line is skipped.
+export function savedResults(progress) {
+  const results = { ...progress.results };
+  let lines = [];
+  try { lines = fs.readFileSync(progress.itemsFile, 'utf8').split('\n'); } catch { /* no such tester */ }
+  for (const line of lines) {
+    try {
+      const { id, outcome, evidence, reason } = JSON.parse(line), item = progress.items.find(entry => entry.id === id);
+      if (item && evidence.length && evidence.every(name => path.isAbsolute(name) && fs.statSync(name).size > 0))
+        results[id] = { result: outcome, at: progress.startedAt, item, evidence, ...(reason ? { reason } : {}) };
+    } catch { /* not a finished line */ }
+  }
+  return results;
+}
+
+// A report of a pass the host declared invalid proves nothing, whatever pass file came after it.
+function declaredInvalid(dir, pass) {
+  return ['task-progress.json', `task-progress-${pass}.json`].some(name => {
+    try { const saved = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); return saved.pass === pass && saved.closedBy === 'invalid'; }
+    catch { return false; }
+  });
 }
 
 // What a pass with a recheck block takes over at its start, by the rules its certificate is checked with.
@@ -280,7 +306,6 @@ function secondPass(expected, ctx, prior, enforce) {
   const taskDir = ctx.taskDir ?? prior?.taskDir ?? derivedTaskDir(expected);
   const full = expected.fullPass;
   need(full === undefined || (object(full) && text(full.reason) && [undefined, true].includes(full.final)), 'fullPass requires a reason');
-  need(!(full && expected.recheck), 'recheck and fullPass exclude each other');
   if (!taskDir || !fs.existsSync(taskDir)) return found;
   const others = fs.readdirSync(taskDir).filter(name => HEAD.test(name) && name !== expected.head
     && fs.existsSync(path.join(taskDir, name, 'task-report.json')));
@@ -390,6 +415,7 @@ function validate(report, expected, ctx) {
   need(['behavior', 'no-behavior'].includes(cert.kind) && cert.kind === expected.kind, 'kind mismatch');
   need(expected.purpose === undefined || ['change', 'release', 'acceptance'].includes(expected.purpose), 'purpose must be change, release or acceptance');
   if (expected.recheck !== undefined) need(recheckAllowed(expected), RECHECK_ONLY);
+  need(!(expected.fullPass && expected.recheck), 'recheck and fullPass exclude each other');
   need(Array.isArray(expected.expectedItems) && expected.expectedItems.every(item => object(item) && text(item.id)
     && text(item.expectation) && SOURCES.includes(item.source))
     && new Set(expected.expectedItems.map(item => item.id)).size === expected.expectedItems.length, 'unique expectation list required');

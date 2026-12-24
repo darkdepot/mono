@@ -463,6 +463,15 @@ test('MONO-1135: a release check of the next build carries a finished or an inte
   f.save(f.heads.A, { ...f.certA, ...cert }, { ...f.expectedA, ...release });
   const certB = { ...f.certB, ...cert };
   assert.equal(f.check(certB, { ...f.expectedB, ...release }).verdict, 'passed');
+  assert.throws(() => f.check(certB, { ...f.expectedB, ...release, fullPass: { reason: 'all' } }), /exclude each other/);
+  // A report of a pass declared invalid carries nothing, also after its file was archived.
+  f.save(f.heads.A, { ...f.certA, ...cert, pass: 1 }, { ...f.expectedA, ...release });
+  for (const name of ['task-progress.json', 'task-progress-1.json']) {
+    const invalid = path.join(f.dir(f.heads.A), name);
+    fs.writeFileSync(invalid, JSON.stringify({ pass: 1, closedBy: 'invalid' }));
+    assert.throws(() => f.check(certB, { ...f.expectedB, ...release }), /declared invalid/);
+    fs.rmSync(invalid);
+  }
   // The pass on A ended before its report: only the progress file is left.
   fs.rmSync(path.join(f.dir(f.heads.A), 'task-report.json'));
   const file = path.join(f.dir(f.heads.A), 'task-progress.json');
@@ -480,9 +489,16 @@ test('MONO-1135: a release check of the next build carries a finished or an inte
   assert.throws(() => f.check(certB, expected), /C2 must be checked live/, 'an item without a result is never carried');
   const live = { ...certB, items: [certB.items[0], { ...f.items[1], outcome: 'passed', evidence: [f.proof(f.heads.B, 'c2.cast')] }, certB.items[2]] };
   assert.equal(f.check(live, expected).verdict, 'passed');
+  // The host of a GPT tester died: its lines are read from the tester's own file.
+  const itemsFile = f.proof(f.heads.A, 'items.jsonl');
+  fs.writeFileSync(itemsFile, JSON.stringify({ id: 'C1', outcome: 'passed', evidence: f.certA.items[0].evidence }) + '\n'
+    + JSON.stringify({ id: 'C2', outcome: 'passed', evidence: [] }) + '\n{"id":"C');
+  write({ results: {}, itemsFile, items: f.items });
+  assert.deepEqual(carriedItems(expected, path.join(f.root, 'qa', f.issue)).map(item => item.id), ['C1']);
+  write();
   const touched = { ...expected, recheck: { ...expected.recheck, live: [{ id: 'C1', reason: 'the fix touched it' }] } };
   assert.throws(() => f.check(live, touched), /C1 must be checked live/);
-  for (const [extra, message] of [[{ pauses: [{ reason: 'invalid' }] }, /declared invalid/], [{ closedBy: 'certificate' }, /carry from its report/],
+  for (const [extra, message] of [[{ closedBy: 'invalid' }, /declared invalid/], [{ closedBy: 'certificate' }, /carry from its report/],
     [{ key: { ...progress.key, recipe: '0'.repeat(64) } }, /recipe changed/], [{ issue: 'EXAMPLE-9' }, /previous progress must be/]]) {
     write(extra); assert.throws(() => f.check(live, expected), message);
   }
