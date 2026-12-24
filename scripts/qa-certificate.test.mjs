@@ -333,6 +333,7 @@ test('scenario items cannot be excluded or bypassed with no-behavior', t => {
 test('MONO-1201 release risks survive publication and the report cannot omit the real scenario', t => {
   const { cert, expected, check, root } = fixture(t);
   const scenario = { id: 'S1', source: 'scenario', expectation: 'A small task goes through a worker to its result' };
+  cert.mode = expected.mode = 'given-version'; cert.gateEligible = expected.gateEligible = false; delete expected.shipCertificate;
   expected.purpose = 'release'; expected.expectedItems.push(scenario); expected.taskCriteria.push('S1');
   expected.risks = [{ risk: 'The worker never finishes and the owner gets no result', items: ['S1'] }];
   publishPassFile({ root, issue: expected.issue, head: expected.head, scope: 'task', part: 'expected', value: expected });
@@ -340,7 +341,8 @@ test('MONO-1201 release risks survive publication and the report cannot omit the
   assert.deepEqual(saved.risks, expected.risks);
   assert.throws(() => check(cert, saved), /expectation list missing or incomplete/);
   cert.items.push({ ...cert.items[0], ...scenario });
-  assert.equal(check(cert, saved).verdict, 'passed');
+  const result = check(cert, saved);
+  assert.equal(result.verdict, 'passed'); assert.equal(result.gateEligible, false);
   Object.assign(cert.items[1], { outcome: 'unverified', reason: 'worker was not started' });
   assert.throws(() => check(cert, saved), /green verdict/);
 });
