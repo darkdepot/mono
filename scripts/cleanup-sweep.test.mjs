@@ -129,6 +129,23 @@ test("MONO-1180 the rest of an interrupted removal goes on the next pass, but no
   assert.equal(fs.existsSync(trash), false);
 });
 
+test("MONO-1197 a removal killed while it held the task lock is finished by the next pass, a live holder is left alone", async t => {
+  const f = makeFixture(t), task = f.task("MONO-1"), trash = `${task.worktree}.mono-trash.noindex`, lock = path.join(f.root, "locks/MONO-1.lock");
+  git(f.repo, "worktree", "move", task.worktree, trash);
+  const code = `import { withLock } from ${JSON.stringify(new URL("./runtime.mjs", import.meta.url).href)};
+    await withLock(${JSON.stringify(lock)}, () => { console.log("held"); return new Promise(() => setInterval(() => {}, 1000)); });`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", code], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => child.kill("SIGKILL"));
+  await new Promise(resolve => child.stdout.once("data", resolve));
+  assert.equal((await sweep(f.root, { askMerged: none })).rows.find(row => row.path === trash)?.reason, "attempt lock held");
+  assert.equal(fs.existsSync(trash) && fs.existsSync(lock), true);
+  child.kill("SIGKILL"); await new Promise(resolve => child.once("exit", resolve));
+  assert.equal(fs.existsSync(lock), true, "a killed holder leaves its lock behind");
+  await sweep(f.root, { askMerged: none });
+  assert.equal(fs.existsSync(trash) || fs.existsSync(lock), false);
+  git(f.repo, "worktree", "add", "-q", task.worktree, "MONO-1");
+});
+
 test("MONO-1180 review folders go only with a retired owner and only when nobody works in them", async t => {
   const f = makeFixture(t), done = f.task("MONO-1", { mode: "retry" }), active = f.task("MONO-2", { retired: false });
   const dir = name => path.join(done.evidenceRoot, "review-sessions", name);

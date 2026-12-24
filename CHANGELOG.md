@@ -51,6 +51,9 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 <!-- fragment: MONO-1196 sha256:ed0fdda3c38c4ec6ab609782ef02e6f9e8fa4ff6b4ca89fbf25482c4cad7139a -->
 - Полный прогон тестов на Mac больше не падает из-за имени временной папки и загрузки компьютера; работа Mono не меняется (MONO-1196)
 
+<!-- fragment: MONO-1197 sha256:4b12c8a47f3da01542065c35e160f29f1dd3a9028b3a864726b794a56ed254c8 -->
+- Если Mac выключился посреди удаления рабочей копии, следующая уборка забирает замок погибшего процесса и доводит удаление: задача и её ветка больше не остаются запертыми (MONO-1197)
+
 ## [0.87.0] - 2026-12-24
 
 <!-- fragment: MONO-1121 sha256:616b077de41db40d7528214dfc0ab270ff4873780574c27122f78212213ec239 -->

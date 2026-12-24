@@ -327,9 +327,10 @@ function checkWorkersAbsent(root, issue, attempt = null, tempDir = null) {
   }
   return { ok: false, reason: "issue is registered in workers.json" };
 }
+// A dead holder (killed removal, power loss) gives its lock up; a live one or one that cannot be proven dead keeps it.
 async function tryWithAttemptLock(root, issue, fn) {
   let acquired = false;
-  try { await withLock(attemptLockFile(root, issue), async () => { acquired = true; await fn(); }); return true; }
+  try { await withLock(attemptLockFile(root, issue), async () => { acquired = true; await fn(); }, { reclaim: true }); return true; }
   catch (error) { if (!acquired) return false; throw error; }
 }
 export function safeTrimTarget(worktree, rel) {
