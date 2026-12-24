@@ -33,12 +33,15 @@ import { compareSemver } from './pack-release.mjs';
 export { BOUND_PACK_ENV, SKILL_NAME_ALIASES, isChatGptOrCodexProcess, resolvePackSkillPath };
 
 export const CODEX_ENTRY_SCHEMA = 1;
-export const CODEX_ENTRY_VERSION = '1.1.0';
+export const CODEX_ENTRY_VERSION = '1.2.0';
 export const CODEX_ENTRY_NAME = 'mono-entry';
 export const CODEX_ENTRY_SOURCE = 'darkdepot/mono';
 export const CODEX_SURFACES = Object.freeze(['cli', 'desktop', 'linear']);
 export const CODEX_THREAD_ENV = 'CODEX_THREAD_ID';
 export const DEFAULT_BINDING_PRODUCT = 'default';
+const LEGACY_ENTRY_DESCRIPTION = 'Stable Mono entrypoint for Codex and ChatGPT; resolves active release from current.json or task binding without restarting the app.';
+const ENTRY_DESCRIPTION = 'Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, issue, initiative, implementation, delivery, review, ship, qa, deploy and orchestrator.';
+const NO_RELEASE_REASON = 'активный релиз Mono не найден: нет ~/.mono-agent-workflow/releases/current.json. Установите Mono заново из копии репозитория: node scripts/pack-install.mjs --background --tag v<VERSION>';
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
@@ -400,7 +403,7 @@ export function resolveCodexTaskPack({
       surface, inherited: false, codexHome: resolvedCodex, sessionId: resolvedSessionId,
     };
   }
-  throw new Error('активный релиз Mono не найден (нет current.json и legacy-кеша Codex)');
+  throw new Error(NO_RELEASE_REASON);
 }
 
 export function resolveCodexSkill({ skill, ...rest } = {}) {
@@ -654,7 +657,7 @@ function main() {
   const ref = readLegacyRef(codexHome);
   const refVer = typeof ref === 'string' && ref.startsWith('v') ? ref.slice(1) : ref;
   const active = (refVer && versions.find(v => v.version === refVer)) ?? versions.at(-1) ?? null;
-  if (!active) throw new Error('активный релиз Mono не найден (нет current.json и legacy-кеша Codex)');
+  if (!active) throw new Error(${JSON.stringify(NO_RELEASE_REASON)});
   if (bind && sessionId) {
     const bound = bindOnce(releasesRoot, { surface, profile, product, sessionId, packRoot: active.packRoot, version: active.version, commit: null, source: 'legacy-cache', legacy: true });
     return finish(fromBound(bound, { defaultSource: 'legacy-cache', surface, inherited: false, codexHome, sessionId }));
@@ -666,11 +669,11 @@ catch (err) { console.log(JSON.stringify({ code: 1, ok: false, reason: err.messa
 `;
 }
 
-function renderEntrySkillMd({ resolverScript, pointerFile, entryVersion = CODEX_ENTRY_VERSION }) {
+function renderEntrySkillMd({ resolverScript, pointerFile, entryVersion = CODEX_ENTRY_VERSION, description = ENTRY_DESCRIPTION }) {
   return [
     '---',
     'name: mono-entry',
-    'description: Stable Mono entrypoint for Codex and ChatGPT; resolves active release from current.json or task binding without restarting the app.',
+    `description: "${description}"`,
     '---',
     '',
     '# Mono Stable Entrypoint',
@@ -688,7 +691,7 @@ export function isVerifiedCodexEntryDir(entryDir, { allowMissingResolver = false
   const meta = readEntryMeta(entryDir);
   if (!isOwnEntryMeta(meta)) return false;
   return verifyOwnEntryDir(entryDir, meta, m => ({
-    'SKILL.md': `sha256:${crypto.createHash('sha256').update(renderEntrySkillMd({ resolverScript: m.resolverScript, pointerFile: m.pointerPath, entryVersion: '1.0.0' })).digest('hex')}`,
+    'SKILL.md': `sha256:${crypto.createHash('sha256').update(renderEntrySkillMd({ resolverScript: m.resolverScript, pointerFile: m.pointerPath, entryVersion: '1.0.0', description: LEGACY_ENTRY_DESCRIPTION })).digest('hex')}`,
     ...(path.resolve(m.resolverScript) === path.resolve(path.join(entryDir, 'resolve.mjs')) || stat(path.join(entryDir, 'resolve.mjs'))
       ? { 'resolve.mjs': LEGACY_ENTRY_RESOLVER_SHA256.codex } : {}),
   }), { allowMissingResolver });

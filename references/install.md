@@ -43,7 +43,7 @@ independently from bundle `VERSION` (release tasks currently bump both).
 For side-by-side releases (`~/.mono-agent-workflow/releases/current.json`),
 `scripts/codex-entry.mjs` connects a Codex profile (`CODEX_HOME`) through an
 independent stable entrypoint (`<CODEX_HOME>/skills/mono-entry/`) without
-modifying `<CODEX_HOME>/config.toml` or deleting existing plugin caches:
+modifying `<CODEX_HOME>/config.toml`:
 
 ```bash
 node scripts/codex-entry.mjs install --codex-home "$CODEX_HOME"
@@ -168,11 +168,14 @@ and crash recovery stay in `pack-install.mjs` (no extra locks, no waiting on
 session acks, `--commit` verified for both `--repo` and `--source`), and a
 monotonic sequence prevents a late older request from overwriting a newer active
 status. Codex is updated in the same run through the release store and its
-`mono-entry` entrypoint, without Codex CLI commands and without closing ChatGPT
-or Codex: open tasks stay on their release, new ones read the new one. Codex
-is deferred (`codexDeferred: true` with the reason) only for an old
-plugin-cache install without the release store or if installing its entrypoint
-fails; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
+`mono-entry` entrypoint, also on a first install and without closing ChatGPT
+or Codex: open tasks stay on their release, new ones read the new one. Then the
+old plugin leaves: `codex plugin remove mono@mono-marketplace` and
+`codex plugin marketplace remove mono-marketplace`. If a started task still reads
+the plugin folder or the removal fails, the plugin stays until the next update,
+the update succeeds and `codexDeferredReason` names the cause. Codex
+is deferred (`codexDeferred: true` with the reason) only if the release store or
+its entrypoint cannot be installed; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
 reports it.
 
 With `--antigravity`, live Antigravity work can keep its plugin busy. The
@@ -244,9 +247,8 @@ For manual plugin updates outside that path follow these steps.
    `--scope user` and `--scope project` where both are installed):
    `claude plugin marketplace update mono-marketplace`, then
    `claude plugin update mono@mono-marketplace`.
-2. Codex: `codex plugin marketplace remove mono-marketplace`,
-   `codex plugin marketplace add darkdepot/mono --ref v<VERSION>`, then
-   `codex plugin add mono@mono-marketplace`.
+2. Codex, from a clone of the tag: `node scripts/pack-releases.mjs publish
+   --repo "$PWD" --tag v<VERSION>`, then `node scripts/codex-entry.mjs install`.
 3. Antigravity (optional separate step outside the Claude/Codex transaction,
    shared by `agy` CLI and Antigravity App): run `pack-install.mjs` with
    `--antigravity` (after Claude/Codex succeed) or `--antigravity-only`, or
@@ -264,12 +266,10 @@ For manual plugin updates outside that path follow these steps.
    omitting `--antigravity`).
 4. Compare each place's version cache with `git archive v<VERSION>`: every path,
    type, mode and content must match. Allowed extras are only tool service
-   objects: Claude's `.in_use/`, Codex's `.git/` and `.codex-marketplace-install.json`,
+   objects: Claude's `.in_use/`
    and Antigravity's `plugin.json` and `.mono-agy-install.json`.
-   Codex commit proof: take `source.path` of the Mono entry from
-   `codex plugin list --json`; `revision` in its `.codex-marketplace-install.json`
-   when the file exists, else `git -C <source.path> rev-parse HEAD`, must equal
-   the full commit of `v<VERSION>`; otherwise the Codex place is not verified.
+   Codex commit proof: `commit` in `~/.mono-agent-workflow/releases/current.json`
+   must equal the full commit of `v<VERSION>`; otherwise the Codex place is not verified.
    Antigravity ownership proof requires `.mono-agy-install.json` inside `path`
    from `agy plugin list --json` with matching `source`, `tag`, `revision`, and
    tree `digest`.
@@ -457,8 +457,8 @@ sessions can verify their installed pack via `.mono-agy-install.json` without
 reading `~/.claude`.
 A project-only
 installation of Mono gains its user copy during the full step. Keep the same
-`CODEX_HOME` through Deploy. Its active catalog and release ref must still
-point to the verified cache. After a rollback verify each profile's original
+`CODEX_HOME` through Deploy. Its `mono-entry` must still
+open the verified release. After a rollback verify each profile's original
 marketplace settings, including any unpinned source and automatic updates. When all places
 already match, a compatible standalone run prepares roles without changing
 plugins, waiting for an open Codex client or restarting neighboring watchers.

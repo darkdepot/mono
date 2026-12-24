@@ -16,7 +16,6 @@ import {
   drainPendingBackgroundUpdates,
   enqueueBackgroundUpdate,
   formatUpdateSummary,
-  inspectCodexLocalState,
   isChatGptOrCodexProcess,
   normalizeUpdateRequest,
   readBackgroundUpdateStatus,
@@ -290,15 +289,13 @@ test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT def
   assert.equal(run12.state, 'active', 'must finish active without waiting on acks');
   assert.equal(readOperation(f.root), null, 'operation must be closed so next update never hits EOPOPEN');
   // MONO-1090: With side-by-side release store, Codex installs immediately via current.json + mono-entry
-  // even while ChatGPT and Linear codex app-server are running, with 0 codex CLI calls and intact legacy cache!
+  // even while ChatGPT and Linear codex app-server are running, and the old plugin goes away (MONO-1221).
   assert.equal(run12.status.codexDeferred, false);
   assert.equal(run12.status.codexStatus, 'updated');
   assert.equal(run12.status.codexActualVersion, '1.2.0');
-  assert.equal(run12.status.codexCacheIntact, true);
   assert.equal(run12.summary, 'Mono обновлён до 1.2.0');
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true, 'stable mono-entry installed');
-  assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex'), [], 'zero codex CLI calls while ChatGPT/codex app-server run');
-  assert.equal(inspectCodexLocalState(f.codex).activeVersion, '1.1.0', 'legacy plugin cache stays untouched for running sessions');
+  assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex').map(c => c.args.slice(0, 3).join(' ')), ['plugin remove mono@mono-marketplace', 'plugin marketplace remove']);
   assert.equal(fs.existsSync(updatePlistPath(f.root, enq12.requestId)), false);
   assert.ok(launchCalls.some(a => a[0] === 'bootout' && a[1] === `gui/501/${enq12.label}`));
 
@@ -311,7 +308,7 @@ test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT def
   });
   assert.equal(runLegacy.code, 0, JSON.stringify(runLegacy));
   assert.equal(runLegacy.status.codexDeferred, true);
-  assert.match(runLegacy.summary, /Mono обновлён до 1\.3\.0.*Codex отложен.*1\.1\.0/);
+  assert.match(runLegacy.summary, /Mono обновлён до 1\.3\.0.*Codex отложен/);
 
   // Next update (v1.3.0 with release store) proceeds immediately without EOPOPEN!
   const enq13 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });

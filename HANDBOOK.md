@@ -1904,8 +1904,7 @@ With a QA recipe and `qa.beforeMerge` enabled, supply the release Issue key.
 In tester mode `gate`, admission runs before replacing any place.
 The Mono session installs each tagged release by plugin update in every place:
 each Claude Code profile (`claude plugin marketplace update`, then
-`claude plugin update`) and Codex (re-add the marketplace on `v<VERSION>`, then
-`codex plugin add`). An optional separate Antigravity step (`--antigravity` or
+`claude plugin update`) and Codex (`current.json` plus the `mono-entry` skill). An optional separate Antigravity step (`--antigravity` or
 `--antigravity-only`, outside the Claude/Codex transaction and Workbench launch
 check) installs into `~/.gemini/config/plugins/mono` with `agy plugin install`
 from a staged `git archive v<VERSION>` (skipped cleanly on machines without
@@ -1938,10 +1937,9 @@ drains queued requests after any direct or detached install, validates
 before the install with their original argv (ignoring `--once`), cleans up only
 agents recorded by the installer for the current run (never touching
 `~/Library/LaunchAgents`), and installs Codex immediately through the
-side-by-side release store (`current.json` + stable `mono-entry`, zero `codex`
-CLI calls) on both background and direct updates once the store is active
-(keeping deferral only as a fallback for the legacy plugin-cache path when the
-store is unavailable). Also accessible via `pack-install.mjs --background`.
+side-by-side release store (`current.json` + stable `mono-entry`) on both
+background and direct updates, first installs included, then removes the old
+Codex plugin; a plugin still read by a started task stays until the next update. Also accessible via `pack-install.mjs --background`.
 With a user list in `~/.mono-agent-workflow/machines.json`, `scripts/pack-machines.mjs`
 sends the same update to those machines over ssh and `status` covers them.
 Verified by `scripts/pack-update.test.mjs`, `scripts/pack-machines.test.mjs` and
@@ -1962,7 +1960,7 @@ are decoupled from bundle `VERSION` (`scripts/validate-plugin.mjs`,
 `scripts/pack-release.mjs`, `scripts/release-notes.mjs`). `scripts/codex-entry.mjs`
 connects Codex CLI, Desktop/ChatGPT, and Linear workers to side-by-side releases
 via `~/.mono-agent-workflow/releases/current.json` and `MONO_BOUND_PACK_ROOT`
-without touching Codex plugin caches or restarting ChatGPT; explicit entrypoint
+without restarting ChatGPT; explicit entrypoint
 updates (`--update-entrypoint`) defer while ChatGPT runs. Verified by
 `scripts/codex-entry.test.mjs`.
 
