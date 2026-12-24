@@ -201,7 +201,7 @@ test('MONO-1204: missing video tools stop Claude and owner QA before the pass op
   const launch = recording => f.run(qa, 'launch-claude', ...f.common, '--config', f.file, '--definition', definition,
     '--name', qaAgent, '--session-started', started, '--recording', recording);
   refusal(launch('cast'), /QA не начата.*brew install agg ffmpeg/);
-  for (const recording of ['webm', 'mp4']) refusal(launch(recording), /brew install ffmpeg/);
+  for (const recording of ['webm', 'mp4']) refusal(launch(recording), /brew install ffmpeg$/m);
   refusal(f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'claude', '--model', other, '--effort', 'low',
     '--main-video', path.join(path.dirname(launchFile), 'main.mp4')), /brew install agg ffmpeg/);
   assert.equal(fs.existsSync(launchFile), false);

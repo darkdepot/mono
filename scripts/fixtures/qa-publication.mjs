@@ -5,8 +5,9 @@ import { atomicJson, isMain } from '../runtime.mjs';
 import { QA_HEAD, QA_KEY, qaPassFolder } from '../qa-publication.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from '../qa-progress.mjs';
 
-// CI has no ffprobe: tests that confirm a fixture video use a stand-in, also in the processes they start.
-if (!isMain(import.meta.url)) process.env.PATH = path.join(import.meta.dirname, '../test-fixtures/video-bin') + path.delimiter + process.env.PATH;
+// CI has no ffmpeg or ffprobe: tests that confirm a fixture video use stand-ins, also in the processes they start.
+export const HOST_PATH = process.env.PATH;
+if (!isMain(import.meta.url)) process.env.PATH = path.join(import.meta.dirname, '../test-fixtures/video-bin') + path.delimiter + HOST_PATH;
 
 export function writeQaFixtureInputs({ root, issue, head, base, kind = 'behavior', mode = 'ship', kinded = kind === 'behavior' }) {
   const dir = qaPassFolder(root, issue, head);
@@ -47,7 +48,7 @@ export function writeVideoTools(dir, tools = ['agg', 'ffmpeg']) {
   fs.mkdirSync(dir, { recursive: true });
   for (const tool of tools) fs.writeFileSync(path.join(dir, tool), `#!${process.execPath}
     const fs = require('node:fs'), args = process.argv.slice(2);
-    if (/^--?version$/.test(args[0])) process.exit(0);
+    if (/^--?version$/.test(args[0]) || args.at(-1) === '-') process.exit(0);
     fs.appendFileSync(${JSON.stringify(path.join(dir, 'video-calls.jsonl'))}, JSON.stringify(['${tool}', ...args]) + '\\n');
     fs.copyFileSync('${tool}' === 'agg' ? args.at(-2) : args[args.indexOf('-i') + 1], args.at(-1));
   `, { mode: 0o700 });

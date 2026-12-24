@@ -8,8 +8,8 @@ import { test } from 'node:test';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
-import { convertQaVideo, recordingBeside } from './qa-video.mjs';
-import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
+import { checkQaVideo, convertQaVideo, recordingBeside, RECORDINGS, requireVideoTools } from './qa-video.mjs';
+import { fixtureReport, HOST_PATH, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
 import { packDefaults } from './settings.mjs';
@@ -687,7 +687,8 @@ test('MONO-1204: a recording becomes MP4 beside its source; a failed conversion 
 test('MONO-1204: a main MP4 without a picture or cut short is not confirmed, whoever made it', t => {
   const f = fixture(t), opened = f.open();
   save(f, opened);
-  for (const [bytes, reason] of [['no stream', /нет изображения/], ['cut', /не читается, ffprobe: moov atom/]]) {
+  for (const [bytes, reason] of [['no stream', /обрезано/], ['cut', /не читается, ffprobe: moov atom/],
+    ['webm', /не MP4/], ['short', /обрезано/], ['damaged', /не читается, ffmpeg: Invalid NAL/]]) {
     fs.writeFileSync(f.mainVideo, bytes);
     assert.throws(() => confirmQaPublication({ ...f, ...readback(f, opened.launch) }), reason);
     assert.notEqual(f.gate().state, 'passed');
@@ -707,12 +708,61 @@ test('MONO-1204: a new pass on a used video path has no video until its own conv
   t.after(() => { process.env.PATH = PATH; });
   process.env.PATH = bin + path.delimiter + PATH;
   fs.writeFileSync(source, 'second');
-  convertQaVideo({ from: source, to: launch.mainVideo });
-  // A repeated conversion that fails leaves no video, and the replaced bytes are not lost.
+  for (let time = 0; time < 3; time++) convertQaVideo({ from: source, to: launch.mainVideo });
+  // A repeated conversion that fails leaves no video, and only the last replaced file is kept.
   const slow = (tool, body) => fs.writeFileSync(path.join(bin, tool), `#!${process.execPath}\n${body}`);
   slow('ffmpeg', "process.on('SIGTERM', () => process.exit(0)); require('node:fs').writeFileSync(process.argv.at(-1), 'cut'); setInterval(() => {}, 1000);");
   assert.throws(() => convertQaVideo({ from: source, to: launch.mainVideo, timeout: 2000 }), /не переведено в MP4, ffmpeg: ETIMEDOUT/);
   assert.equal(fs.existsSync(launch.mainVideo), false);
   const aside = fs.readdirSync(f.dir).filter(name => name.endsWith('.old'));
   assert.deepEqual(aside.map(name => fs.readFileSync(path.join(f.dir, name), 'utf8')), ['second']);
+});
+
+test('MONO-1204: a broken ffprobe stops a pass of any format and names one package', t => {
+  const f = fixture(t), PATH = process.env.PATH;
+  const bin = writeVideoTools(path.join(f.root, 'bin'));
+  t.after(() => { process.env.PATH = PATH; });
+  process.env.PATH = bin + path.delimiter + PATH;
+  for (const format of RECORDINGS) requireVideoTools(format);
+  fs.writeFileSync(path.join(bin, 'ffprobe'), '#!/bin/sh\nexit 127\n', { mode: 0o700 });
+  for (const format of RECORDINGS) assert.throws(() => requireVideoTools(format), /не запускается ffprobe\. Установите: brew install ffmpeg$/);
+  fs.writeFileSync(path.join(bin, 'ffmpeg'), '#!/bin/sh\nexit 127\n');
+  assert.throws(() => requireVideoTools('webm'), /ffmpeg и ffprobe\. Установите: brew install ffmpeg$/);
+});
+
+test('MONO-1204: a recording that is already the main video stays as it is', t => {
+  const f = fixture(t), { launch } = f.open();
+  writeFixtureVideo(launch.mainVideo);
+  const bytes = fs.readFileSync(launch.mainVideo), names = fs.readdirSync(f.dir);
+  assert.equal(convertQaVideo({ from: launch.mainVideo, to: launch.mainVideo }), launch.mainVideo);
+  assert.deepEqual(fs.readFileSync(launch.mainVideo), bytes);
+  assert.deepEqual(fs.readdirSync(f.dir), names);
+});
+
+const realTools = ['ffmpeg', 'ffprobe'].every(tool => spawnSync(tool, ['-version'], { env: { PATH: HOST_PATH } }).status === 0);
+test('MONO-1204: real files that are cut, renamed or have no picture are refused', { skip: !realTools && 'needs ffmpeg and ffprobe' }, t => {
+  const f = fixture(t), PATH = process.env.PATH, at = name => path.join(f.root, name);
+  t.after(() => { process.env.PATH = PATH; });
+  process.env.PATH = HOST_PATH;
+  const run = (tool, ...args) => {
+    const result = spawnSync(tool, ['-v', 'error', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  run('ffmpeg', '-f', 'lavfi', '-i', 'testsrc=duration=2:rate=10', '-c:v', 'libvpx', at('source.webm'));
+  run('ffmpeg', '-f', 'lavfi', '-i', 'sine=duration=1', at('sound.mp4'));
+  const whole = convertQaVideo({ from: at('source.webm'), to: at('whole.mp4') });
+  checkQaVideo(whole);
+  // An edit list hides the frames before the cut point, yet the file is whole.
+  run('ffmpeg', '-ss', '0.5', '-i', whole, '-c', 'copy', at('trimmed.mp4'));
+  checkQaVideo(at('trimmed.mp4'));
+  const bytes = fs.readFileSync(whole);
+  const packets = run('ffprobe', '-show_entries', 'packet=pos', '-of', 'csv=p=0', whole).trim().split('\n').map(line => parseInt(line, 10)).sort((a, b) => a - b);
+  const cuts = { header: bytes.indexOf('mdat') + 4, 'inside a frame': packets[10] + 5, 'between frames': packets[10], 'last byte': bytes.length - 1 };
+  fs.copyFileSync(at('source.webm'), at('renamed.mp4'));
+  const accepted = Object.entries(cuts).map(([name, size]) => { fs.writeFileSync(at(`${name}.mp4`), bytes.subarray(0, size)); return name; })
+    .concat('renamed', 'sound').filter(name => { try { checkQaVideo(at(`${name}.mp4`)); return true; } catch { return false; } });
+  assert.deepEqual(accepted, []);
+  assert.equal(convertQaVideo({ from: whole, to: whole }), whole);
+  checkQaVideo(whole);
 });

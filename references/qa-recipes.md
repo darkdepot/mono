@@ -411,7 +411,8 @@ idb на хосте отсутствовал. XCUITest (`xcodebuild test -only-t
 ## Главное видео: перевод в MP4
 
 Для любой платформы нужен `brew install ffmpeg`, для терминала ещё `agg`.
-Исходник пиши в `recording` из ответа запуска, переведи и открой несколько кадров:
+Исходник пиши в `recording` из ответа запуска, переведи и открой несколько кадров.
+Запись симулятора уже MP4, перевод ей не нужен:
 
 ```bash
 node <pack>/scripts/orchestrator/qa.mjs video --from <recording> --to <launch.mainVideo>

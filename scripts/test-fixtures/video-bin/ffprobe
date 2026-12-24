@@ -1,8 +1,12 @@
 #!/bin/sh
-# Stand-in for ffprobe: a file that starts with "no stream" has no picture, "cut" is unreadable, any other plays.
+# Stand-in for ffprobe: the first word of the file names its defect, any other file is a whole MP4.
+[ "$1" = -version ] && exit 0
 for file; do :; done
+name=mov,mp4,m4a streams='{"nb_frames":"9","nb_read_packets":"9"}'
 case "$(head -c 9 "$file")" in
-  'no stream') echo '{"streams":[],"format":{"duration":"0.0"}}' ;;
+  'no stream') streams= ;;
   cut*) echo 'moov atom not found' >&2; exit 1 ;;
-  *) echo '{"streams":[{"codec_type":"video"}],"format":{"duration":"5.0"}}' ;;
+  short*) streams='{"nb_frames":"9","nb_read_packets":"5"}' ;;
+  webm*) name=matroska,webm streams='{"nb_read_packets":"9"}' ;;
 esac
+echo "{\"streams\":[$streams],\"format\":{\"format_name\":\"$name\"}}"
