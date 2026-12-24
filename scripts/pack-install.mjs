@@ -3298,6 +3298,13 @@ function agyProcessHolders(host, pluginDir) {
   return { holders, restart };
 }
 
+// Cheap local check for callers that wait to retry the Antigravity step: true while a live session may use the plugin.
+export function antigravityBusy(home, overrides = {}) {
+  const pluginDir = path.join(agyPlaceDir(home), 'plugins', AGY_PLUGIN_NAME);
+  try { return agyProcessHolders({ processes: processTable, cwdOf, ...overrides }, pluginDir).holders.length > 0; }
+  catch { return true; }
+}
+
 function inspectAgyOwnership(placeDir, pluginDir, dirStat, entries, expected, target, activeIntent, savedState) {
   if (!dirStat && entries.length === 0) return { ok: true, kind: 'absent', previous: null, current: null, enabled: false };
   if (!dirStat && entries.length > 0) {
@@ -3880,6 +3887,7 @@ export async function installPack(input, overrides = {}) {
           home: input?.home ?? os.homedir(),
           env: input?.env ?? process.env,
           ...(Object.keys(overrides ?? {}).length ? { installOverrides: overrides } : {}),
+          waitForHosts: false,
           ...(input?._drainOverrides ?? {}),
         });
         if (drained.length) outcomeResult.drainedUpdates = drained;

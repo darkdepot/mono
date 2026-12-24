@@ -936,3 +936,94 @@ test('MONO-1170 Astra #1: crash after installed decision and before readyAt pres
   const logText = fs.readFileSync(updateLogPath(f.root, r12.requestId), 'utf8');
   assert.match(logText, /warning \[mono-agent-workflow\/stage-handoff\]:.*native Claude/);
 });
+
+// A minimal `agy` CLI plus one live session that keeps the plugin busy until it is ended.
+function addBusyAgy(f) {
+  const pluginDir = path.join(f.home, '.gemini/config/plugins/mono');
+  fs.writeFileSync(path.join(f.binDir, 'agy'), `#!${process.execPath}
+const fs=require('fs'),path=require('path'),a=process.argv.slice(2),dest=${JSON.stringify(pluginDir)};
+if(a[0]==='plugin'&&a[1]==='list'){const m=path.join(dest,'plugin.json');console.log(JSON.stringify(fs.existsSync(m)?[{name:'mono',enabled:true,version:JSON.parse(fs.readFileSync(m,'utf8')).version,path:dest}]:[]));}
+if(a[0]==='plugin'&&a[1]==='install'){fs.rmSync(dest,{recursive:true,force:true});fs.cpSync(a[2],dest,{recursive:true});fs.writeFileSync(path.join(dest,'plugin.json'),JSON.stringify({name:'mono',version:fs.readFileSync(path.join(dest,'VERSION'),'utf8').trim(),description:'Mono',skills:['./skills']}));}
+`, { mode: 0o755 });
+  const session = { pid: 55555, ppid: 1, group: 55555, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: 'agy -p task' };
+  const rows = [session];
+  let clock = 100;
+  const enqueue = (release, extra = {}) => enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: release.tag, commit: release.sha, home: f.home, env: f.env, antigravity: true }, { launchMode: 'none', ...extra });
+  const run = (requestId, extra = {}) => runBackgroundUpdate({ root: f.root, requestId, home: f.home, env: f.env }, {
+    readClock: () => makeClock(clock += 50), hostRetryMs: 20, installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => rows, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false }, ...extra,
+  });
+  const status = requestId => readJson(updateStatusPath(f.root, requestId));
+  const held = async requestId => {
+    while (!(status(requestId).state === 'waiting' && status(requestId).deferredHost)) await new Promise(resolve => setTimeout(resolve, 10));
+    return status(requestId);
+  };
+  const agyVersion = () => (fs.existsSync(path.join(pluginDir, 'VERSION')) ? fs.readFileSync(path.join(pluginDir, 'VERSION'), 'utf8').trim() : null);
+  return { enqueue, run, status, held, agyVersion, busy: () => rows.push(session), free: () => rows.splice(0) };
+}
+
+test('MONO-1123: an update stays waiting while Antigravity is busy, then updates only it and becomes active', async t => {
+  const f = makeWorkspace(t, 'mono-1123-busy-');
+  const agy = addBusyAgy(f);
+  agy.free();
+  const first = await agy.run(agy.enqueue(f.v11).requestId);
+  assert.equal(first.state, 'active', JSON.stringify(first));
+  assert.equal(agy.agyVersion(), '1.1.0');
+
+  agy.busy();
+  const { requestId } = agy.enqueue(f.v12);
+  const running = agy.run(requestId);
+  const waiting = await agy.held(requestId);
+  assert.match(waiting.reason, /Antigravity занят живой работой, остаётся на 1\.1\.0/);
+  assert.equal(waiting.finishedAt, null);
+  assert.equal(readCurrentRelease(defaultReleasesRoot(f.home)).version, '1.2.0', 'other hosts already use the new version');
+  assert.equal(agy.agyVersion(), '1.1.0');
+  assert.equal(agy.enqueue(f.v12).requestId, requestId, 'repeating the request joins the waiting one');
+
+  f.clearCliCalls();
+  agy.free();
+  const done = await running;
+  assert.equal(done.state, 'active', JSON.stringify(done));
+  assert.equal(done.summary, 'Mono обновлён до 1.2.0');
+  assert.equal(agy.agyVersion(), '1.2.0');
+  assert.equal(done.status.hosts.antigravity.verified, true);
+  assert.equal(readJson(updateActivePath(f.root)).hosts.antigravity.version, '1.2.0');
+  assert.deepEqual(f.readCliCalls(), [], 'Claude and Codex are not installed again');
+});
+
+test('MONO-1123: a newer version replaces a waiting Antigravity update, and a dead waiting process is resumed', async t => {
+  const f = makeWorkspace(t, 'mono-1123-replace-');
+  const agy = addBusyAgy(f);
+  const older = agy.enqueue(f.v11).requestId;
+  const olderRun = agy.run(older);
+  await agy.held(older);
+  const newer = agy.enqueue(f.v12).requestId;
+  const newerRun = agy.run(newer);
+  assert.equal((await olderRun).state, 'superseded');
+  await agy.held(newer);
+  agy.free();
+  assert.equal((await newerRun).state, 'active');
+  assert.equal(agy.agyVersion(), '1.2.0');
+
+  // The waiting process dies (reboot): the next direct installer hands the request back to its own job.
+  agy.busy();
+  const { requestId } = agy.enqueue(f.v13);
+  const handedOver = await agy.run(requestId, { waitForHosts: false });
+  assert.equal(handedOver.state, 'waiting', JSON.stringify(handedOver));
+  assert.equal(agy.status(requestId).publisher, null);
+  agy.free();
+  f.clearCliCalls();
+  const [drained] = await drainPendingBackgroundUpdates(f.root, {
+    home: f.home, env: f.env, hostRetryMs: 20, installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => [], cwdOf: () => f.tmp, checkLogin: false },
+  });
+  assert.deepEqual([drained.requestId, drained.state], [requestId, 'active']);
+  assert.equal(agy.agyVersion(), '1.3.0');
+  assert.deepEqual(f.readCliCalls(), []);
+});
+
+test('MONO-1123: the summary names an Antigravity that could not be updated', () => {
+  const status = { state: 'active', version: '1.2.0', hosts: { antigravity: { status: 'stopped', version: '1.1.0', reason: 'нет входа' } } };
+  assert.equal(formatUpdateSummary(status), 'Mono обновлён до 1.2.0 (Antigravity не обновлён, остаётся на 1.1.0: нет входа)');
+  for (const ok of ['installed', 'skipped']) assert.equal(formatUpdateSummary({ ...status, hosts: { antigravity: { status: ok } } }), 'Mono обновлён до 1.2.0');
+});
