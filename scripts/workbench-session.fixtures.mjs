@@ -22,7 +22,7 @@ import { agyTreeDigest } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
 import { qaHistory, replay, timeline } from './workbench-log.mjs';
-import { ALL_LINEAR_TOOLS } from './linear-tools.mjs';
+import { NEW_LINEAR_READ_TOOLS, NEW_LINEAR_WRITE_TOOLS } from './linear-tools.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
@@ -77,7 +77,7 @@ const reTeam = (id = 'Q') => ({ entities: [{ type: 'Team', id }], selectByType: 
 const reProj = (id = record.id) => ({ entities: [{ type: 'Project', id }], selectByType: { Project: { identifier: true, url: true, teams: true, leadTeam: true } } });
 const reIssue = (id = task.id, extra = {}) => ({ entities: [{ type: 'Issue', id }], selectByType: { Issue: { identifier: true, url: true, project: true, team: true, description: true, ...extra } } });
 const linear = 'mcp__linear__';
-const allLinearMcp = ALL_LINEAR_TOOLS.map(name => linear + name);
+const allLinearMcp = [...NEW_LINEAR_READ_TOOLS, ...NEW_LINEAR_WRITE_TOOLS].sort().map(name => linear + name);
 const session = '00000000-0000-4000-b000-000000000004';
 const write = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });

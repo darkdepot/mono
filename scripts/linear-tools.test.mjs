@@ -1,28 +1,10 @@
 import './test-fixtures/orphan-guard.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { QA_LINEAR_TOOLS } from './qa-publication.mjs';
 import {
-  ALL_LINEAR_READ_TOOLS,
-  ALL_LINEAR_TOOLS,
-  ALL_LINEAR_WRITE_TOOLS,
-  AUXILIARY_LINEAR_TOOLS,
-  CODEX_REQUIRED_WORKER_OPS,
-  LINEAR_OPS,
-  LINEAR_PREFIX,
   MONOTEST_WORKSPACE_PROOFS,
   NEW_LINEAR_READ_TOOLS,
   NEW_LINEAR_WRITE_TOOLS,
-  QA_LINEAR_OPS,
-  QA_LINEAR_TOOL_NAMES,
-  SCOUT_LINEAR_READ_NAMES,
-  SCOUT_LINEAR_READ_OPS,
-  WORKBENCH_ISSUE_OPS,
-  WORKBENCH_ISSUE_TOOL_NAMES,
-  WORKBENCH_STAGE_EXTRA_OPS,
-  WORKER_LINEAR_TOOL_NAMES,
-  WORKER_OTHER_LINEAR_TOOL_NAMES,
-  WORKER_WRITE_TOOL_NAMES,
   entityTypeOf,
   extractAttachmentsField,
   extractCommentsPayload,
@@ -34,7 +16,6 @@ import {
   isLinearWriteTool,
   isNewLinearTool,
   isPinnedMonoTestWorkspaceProof,
-  linearEffectKey,
   normalizeDocumentEntity,
   normalizeInitiativeEntity,
   normalizeIssueEntity,
@@ -47,7 +28,6 @@ import {
   splitMcpTool,
   stripLinearPaginationArgs,
   stripLinearPrefix,
-  toolsForOps,
   unwrapMcpPayload,
   unwrapSingleEntity,
 } from './linear-tools.mjs';
@@ -74,85 +54,23 @@ const LIVE_RETRIEVE_PROJECT = {
   }],
 };
 
-test('registry partitions read and write tools cleanly and never widens role rights', () => {
-  const reads = new Set(ALL_LINEAR_READ_TOOLS);
-  const writes = new Set(ALL_LINEAR_WRITE_TOOLS);
+test('registry partitions read and write tools cleanly', () => {
+  const reads = new Set(NEW_LINEAR_READ_TOOLS);
+  const writes = new Set(NEW_LINEAR_WRITE_TOOLS);
   for (const name of reads) {
     assert.equal(writes.has(name), false, `tool ${name} cannot be both read and write`);
     assert.equal(isLinearReadTool(name), true);
-    assert.equal(isLinearReadTool(LINEAR_PREFIX + name), true);
+    assert.equal(isLinearReadTool('mcp__linear__' + name), true);
     assert.equal(isLinearWriteTool(name), false);
   }
   for (const name of writes) {
     assert.equal(isLinearWriteTool(name), true);
-    assert.equal(isLinearWriteTool(LINEAR_PREFIX + name), true);
+    assert.equal(isLinearWriteTool('mcp__linear__' + name), true);
     assert.equal(isLinearReadTool(name), false);
   }
   for (const name of [...NEW_LINEAR_READ_TOOLS, ...NEW_LINEAR_WRITE_TOOLS]) {
     assert.equal(isNewLinearTool(name), true, name);
   }
-  for (const [op, def] of Object.entries(LINEAR_OPS)) {
-    for (const name of def.tools) {
-      if (def.kind === 'read') assert.ok(reads.has(name), `${op}: ${name} must be a read tool`);
-      else assert.ok(writes.has(name), `${op}: ${name} must be a write tool`);
-    }
-  }
-
-  // Worker allow and deny lists are disjoint and cover ALL_LINEAR_TOOLS.
-  const workerAllow = new Set(WORKER_LINEAR_TOOL_NAMES);
-  const workerDeny = new Set(WORKER_OTHER_LINEAR_TOOL_NAMES);
-  for (const name of workerAllow) assert.equal(workerDeny.has(name), false, name);
-  assert.deepEqual([...workerAllow, ...workerDeny].sort(), [...new Set(ALL_LINEAR_TOOLS)].sort());
-  assert.ok(workerAllow.has('UpdateIssue') && workerAllow.has('PostComment') && workerAllow.has('EditComment'));
-  assert.equal(workerAllow.has('CreateIssue'), false, 'delivery workers must not gain CreateIssue');
-  assert.equal(workerAllow.has('CreateProject'), false, 'delivery workers must not gain CreateProject');
-  assert.equal(workerAllow.has('UpdateProject'), false, 'delivery workers must not gain UpdateProject');
-  assert.equal(workerAllow.has('CreateDocument'), false, 'delivery workers must not gain CreateDocument');
-  assert.equal(workerAllow.has('DeleteComment'), false, 'delivery workers must not gain DeleteComment');
-
-  // Scouts are strictly read-only.
-  for (const name of SCOUT_LINEAR_READ_NAMES) {
-    assert.equal(isLinearReadTool(name), true, `scout tool ${name} must be read-only`);
-    assert.equal(isLinearWriteTool(name), false, `scout tool ${name} must not be a write`);
-  }
-  assert.ok(SCOUT_LINEAR_READ_NAMES.includes('RetrieveEntities'));
-  assert.ok(SCOUT_LINEAR_READ_NAMES.includes('SearchEntities'));
-
-  // QA has PostComment + uploads, never EditComment / CreateIssue / UpdateIssue / Project writes.
-  assert.ok(QA_LINEAR_TOOL_NAMES.includes('PostComment'));
-  assert.ok(QA_LINEAR_TOOL_NAMES.includes('PrepareFileUpload'));
-  assert.ok(QA_LINEAR_TOOL_NAMES.includes('CreateAttachmentFromUpload'));
-  for (const forbidden of ['EditComment', 'CreateIssue', 'UpdateIssue', 'CreateProject', 'UpdateProject', 'CreateDocument', 'UpdateDocument']) {
-    assert.equal(QA_LINEAR_TOOL_NAMES.includes(forbidden), false, `QA must not have ${forbidden}`);
-  }
-
-  // Standalone issue role has team/issue reads + CreateIssue/UpdateIssue/PostComment/EditComment, never project/doc/label-create/upload/delete writes.
-  assert.equal(toolsForOps(WORKBENCH_ISSUE_OPS).length, WORKBENCH_ISSUE_TOOL_NAMES.length);
-  for (const required of ['RetrieveEntities', 'ListTeams', 'CreateIssue', 'UpdateIssue', 'PostComment', 'EditComment']) {
-    assert.ok(WORKBENCH_ISSUE_TOOL_NAMES.includes(required), `issue role must include ${required}`);
-  }
-  for (const forbidden of [
-    'CreateProject', 'UpdateProject', 'ListProjects',
-    'CreateDocument', 'UpdateDocument', 'ListDocuments',
-    'DeleteComment', 'DeleteIssue',
-    'CreateIssueLabel',
-    'PrepareFileUpload', 'CreateAttachmentFromUpload',
-    'CreateProjectUpdate', 'UpdateProjectUpdate',
-  ]) {
-    assert.equal(WORKBENCH_ISSUE_TOOL_NAMES.includes(forbidden), false, `issue role must not have ${forbidden}`);
-  }
-
-  // Only idea stage has CreateProject; research/discovery/handoff have UpdateProject only; design/tech-evaluation have neither.
-  for (const [stage, ops] of Object.entries(WORKBENCH_STAGE_EXTRA_OPS)) {
-    const tools = toolsForOps(ops);
-    assert.equal(tools.includes('CreateProject'), stage === 'idea', `CreateProject on ${stage}`);
-    assert.equal(tools.includes('UpdateProject'), ['idea', 'research', 'discovery', 'handoff'].includes(stage), `UpdateProject on ${stage}`);
-  }
-  assert.deepEqual(WORKER_WRITE_TOOL_NAMES, ['PostComment', 'EditComment', 'UpdateIssue']);
-  assert.ok(AUXILIARY_LINEAR_TOOLS.has('DescribeEntityTypes'));
-  assert.ok(toolsForOps(SCOUT_LINEAR_READ_OPS).length === SCOUT_LINEAR_READ_NAMES.length);
-  assert.ok(toolsForOps(QA_LINEAR_OPS).length === QA_LINEAR_TOOL_NAMES.length);
-  assert.ok(toolsForOps(CODEX_REQUIRED_WORKER_OPS).includes('UpdateIssue'));
 });
 
 test('splitMcpTool, stripLinearPrefix, and readToolsForInitial parse Linear MCP names', () => {
@@ -375,10 +293,9 @@ test('strict envelope extraction, extractStrictEntityRead, and per-role generic 
   assert.equal(isPinnedMonoTestWorkspaceProof({ ...MONOTEST_WORKSPACE_PROOFS.new, equals: 'Wrong Space' }), false);
 });
 
-test('ambiguous wrappers are rejected and full vs replace vs patch effect keys behave consistently', () => {
+test('ambiguous wrappers are rejected', () => {
   const issueUuid = '00000000-0000-4000-8000-000000000511';
   const docUuid = '00000000-0000-4000-8000-000000000512';
-  const projUuid = '00000000-0000-4000-8000-000000000513';
   const ambiguous = {
     issue: { id: issueUuid, entityName: 'Issue', identifier: 'Q-1' },
     document: { id: docUuid, entityName: 'Document', title: 'PRD' },
@@ -387,61 +304,4 @@ test('ambiguous wrappers are rejected and full vs replace vs patch effect keys b
   assert.equal(unwrapSingleEntity(ambiguous, 'Issue'), null);
   assert.deepEqual(extractEntities(ambiguous, 'Document'), []);
   assert.equal(unwrapSingleEntity(ambiguous, 'Document'), null);
-
-  // Full string writes and single replace op arrays produce identical canonical effect keys.
-  assert.equal(
-    linearEffectKey('mcp__linear__UpdateDocument', { document: { id: docUuid }, content: 'x' }),
-    linearEffectKey('mcp__linear__UpdateDocument', { document: { id: docUuid }, content: [{ type: 'replace', value: 'x' }] }),
-  );
-  assert.equal(
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, description: 'body' }),
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, description: [{ type: 'replace', value: 'body' }] }),
-  );
-  assert.equal(
-    linearEffectKey('mcp__linear__UpdateProject', { project: { id: projUuid }, content: 'spec' }),
-    linearEffectKey('mcp__linear__UpdateProject', { project: { id: projUuid }, content: [{ type: 'replace', value: 'spec' }] }),
-  );
-  // Patch ops still stay distinct from full/replace writes.
-  assert.notEqual(
-    linearEffectKey('mcp__linear__UpdateDocument', { document: { id: docUuid }, content: 'x' }),
-    linearEffectKey('mcp__linear__UpdateDocument', { document: { id: docUuid }, content: [{ type: 'patch', value: 'x' }] }),
-  );
-});
-
-test('linearEffectKey preserves all issue fields', () => {
-  const issueUuid = '00000000-0000-4000-8000-000000000521';
-  const userA = '00000000-0000-4000-8000-000000000522';
-  const userB = '00000000-0000-4000-8000-000000000523';
-
-  // linearEffectKey keeps priority, assignee, labels, etc., so distinct updates never collide.
-  assert.notEqual(
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: 1 }),
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: 2 }),
-  );
-  assert.notEqual(
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, assignee: { id: userA } }),
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, assignee: { id: userB } }),
-  );
-  assert.equal(
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: 1 }),
-    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: { type: 'Urgent' } }),
-  );
-});
-
-test('CreateProject linearEffectKey normalizes team order while distinguishing different teams and names', () => {
-  const teamA = '00000000-0000-4000-a000-000000000010';
-  const teamB = '00000000-0000-4000-a000-000000000011';
-
-  assert.equal(
-    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamB }, { id: teamA }] }),
-    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamA }, { id: teamB }] }),
-  );
-  assert.notEqual(
-    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamA }] }),
-    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamB }] }),
-  );
-  assert.notEqual(
-    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamA }] }),
-    linearEffectKey('mcp__linear__CreateProject', { name: 'Y', teams: [{ id: teamA }] }),
-  );
 });

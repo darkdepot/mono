@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { WORKBENCH_LINEAR_WRITE_TOOLS } from './linear-tools.mjs';
 import { agentRoute } from './agent-launch.mjs';
 import { isNativeRoute } from './login-preflight.mjs';
 import { digest, isMain } from './runtime.mjs';
@@ -34,7 +33,6 @@ export const PLUGIN_ROLES = Object.freeze({
 export const isPluginRole = name => typeof name === 'string' && Object.hasOwn(PLUGIN_ROLES, name);
 
 const routeRoles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'];
-export const LINEAR_WRITE_TOOLS = WORKBENCH_LINEAR_WRITE_TOOLS;
 
 export function normalizeRevokedRights(revokedRights = []) {
   if (!Array.isArray(revokedRights)) throw new Error('Workbench: неверный список отозванных прав');

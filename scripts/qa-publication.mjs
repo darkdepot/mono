@@ -9,13 +9,11 @@ import { sessionDirectory } from './workbench-profiles.mjs';
 import { root as installerState, wbName, beforeStateChange, home } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
-import { QA_LINEAR_TOOL_NAMES } from './linear-tools.mjs';
 import { openPassReason } from './qa-progress.mjs';
 
 export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 export const QA_HEAD = /^[a-f0-9]{40}$/;
 export const LEGACY_PUBLICATIONS = 'qa/legacy-publications.json';
-export const QA_LINEAR_TOOLS = QA_LINEAR_TOOL_NAMES;
 const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const CLAUDE_VERIFICATION_VERSION = 1;
 const publicationRefusals = Object.freeze({

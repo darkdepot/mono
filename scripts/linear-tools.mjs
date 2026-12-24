@@ -3,12 +3,9 @@
 // Zero internal repo imports so this module can be copied alongside out-of-pack
 // boundary hooks under <monoRoot>/hooks/.
 
-export const LINEAR_PREFIX = 'mcp__linear__';
-const LOWER_UUID_RE = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const ANY_UUID_RE = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const MCP_TOOL_RE = /^mcp__([\w-]+)__([A-Za-z_][A-Za-z0-9_]*)$/u;
 
-export const isUuid = value => typeof value === 'string' && LOWER_UUID_RE.test(value);
 export const isAnyUuid = value => typeof value === 'string' && ANY_UUID_RE.test(value);
 const isObj = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const has = (obj, key) => isObj(obj) && Object.hasOwn(obj, key);
@@ -28,54 +25,6 @@ export function stripLinearPrefix(name) {
   if (dotted) return dotted[1];
   return name;
 }
-
-export function isLinearServerName(server) {
-  return typeof server === 'string' && /linear/i.test(server);
-}
-
-// Logical Linear operations mapped to the Linear MCP tool set.
-export const LINEAR_OPS = Object.freeze({
-  // Reads
-  read_project: Object.freeze({ kind: 'read', entityType: 'Project', tools: Object.freeze(['RetrieveEntities']) }),
-  query_projects: Object.freeze({ kind: 'read', entityType: 'Project', tools: Object.freeze(['ListProjects', 'SearchEntities']) }),
-  read_issue: Object.freeze({ kind: 'read', entityType: 'Issue', tools: Object.freeze(['RetrieveEntities']) }),
-  query_issues: Object.freeze({ kind: 'read', entityType: 'Issue', tools: Object.freeze(['ListIssues', 'SearchEntities']) }),
-  read_document: Object.freeze({ kind: 'read', entityType: 'Document', tools: Object.freeze(['RetrieveEntities']) }),
-  query_documents: Object.freeze({ kind: 'read', entityType: 'Document', tools: Object.freeze(['ListDocuments', 'SearchEntities']) }),
-  read_team: Object.freeze({ kind: 'read', entityType: 'Team', tools: Object.freeze(['RetrieveEntities', 'ListTeams']) }),
-  query_teams: Object.freeze({ kind: 'read', entityType: 'Team', tools: Object.freeze(['ListTeams', 'SearchEntities']) }),
-  read_comments: Object.freeze({ kind: 'read', entityType: 'Comment', tools: Object.freeze(['RetrieveEntities']) }),
-  read_issue_status: Object.freeze({ kind: 'read', entityType: 'WorkflowState', tools: Object.freeze(['RetrieveEntities']) }),
-  query_issue_statuses: Object.freeze({ kind: 'read', entityType: 'WorkflowState', tools: Object.freeze(['RetrieveEntities']) }),
-  query_issue_labels: Object.freeze({ kind: 'read', entityType: 'IssueLabel', tools: Object.freeze(['ListIssueLabels', 'SearchEntities']) }),
-  read_initiative: Object.freeze({ kind: 'read', entityType: 'Initiative', tools: Object.freeze(['RetrieveEntities']) }),
-  query_initiatives: Object.freeze({ kind: 'read', entityType: 'Initiative', tools: Object.freeze(['ListInitiativesInView', 'SearchEntities']) }),
-  query_project_updates: Object.freeze({ kind: 'read', entityType: 'ProjectUpdate', tools: Object.freeze(['ListProjectUpdates', 'RetrieveEntities']) }),
-  read_user: Object.freeze({ kind: 'read', entityType: 'User', tools: Object.freeze(['GetCurrentUser', 'RetrieveEntities']) }),
-  query_users: Object.freeze({ kind: 'read', entityType: 'User', tools: Object.freeze(['ListUsers', 'SearchEntities']) }),
-  read_images: Object.freeze({ kind: 'read', entityType: null, tools: Object.freeze(['ExtractImages']) }),
-  describe_entity_types: Object.freeze({ kind: 'read', entityType: null, tools: Object.freeze(['DescribeEntityTypes']) }),
-
-  // Writes
-  post_comment: Object.freeze({ kind: 'write', entityType: 'Comment', tools: Object.freeze(['PostComment']) }),
-  edit_comment: Object.freeze({ kind: 'write', entityType: 'Comment', tools: Object.freeze(['EditComment']) }),
-  write_comment: Object.freeze({ kind: 'write', entityType: 'Comment', tools: Object.freeze(['PostComment', 'EditComment']) }),
-  create_issue: Object.freeze({ kind: 'write', entityType: 'Issue', tools: Object.freeze(['CreateIssue']) }),
-  update_issue: Object.freeze({ kind: 'write', entityType: 'Issue', tools: Object.freeze(['UpdateIssue']) }),
-  write_issue: Object.freeze({ kind: 'write', entityType: 'Issue', tools: Object.freeze(['CreateIssue', 'UpdateIssue']) }),
-  create_project: Object.freeze({ kind: 'write', entityType: 'Project', tools: Object.freeze(['CreateProject']) }),
-  update_project: Object.freeze({ kind: 'write', entityType: 'Project', tools: Object.freeze(['UpdateProject']) }),
-  write_project: Object.freeze({ kind: 'write', entityType: 'Project', tools: Object.freeze(['CreateProject', 'UpdateProject']) }),
-  create_document: Object.freeze({ kind: 'write', entityType: 'Document', tools: Object.freeze(['CreateDocument']) }),
-  update_document: Object.freeze({ kind: 'write', entityType: 'Document', tools: Object.freeze(['UpdateDocument']) }),
-  write_document: Object.freeze({ kind: 'write', entityType: 'Document', tools: Object.freeze(['CreateDocument', 'UpdateDocument']) }),
-  add_issue_label: Object.freeze({ kind: 'write', entityType: 'IssueLabel', tools: Object.freeze(['CreateIssueLabel']) }),
-  start_file_upload: Object.freeze({ kind: 'write', entityType: 'Attachment', tools: Object.freeze(['PrepareFileUpload']) }),
-  attach_uploaded_file: Object.freeze({ kind: 'write', entityType: 'Attachment', tools: Object.freeze(['CreateAttachmentFromUpload']) }),
-  write_status_update: Object.freeze({ kind: 'write', entityType: 'ProjectUpdate', tools: Object.freeze(['CreateProjectUpdate', 'UpdateProjectUpdate']) }),
-  write_milestone: Object.freeze({ kind: 'write', entityType: 'ProjectMilestone', tools: Object.freeze(['CreateProjectMilestone', 'UpdateProjectMilestone']) }),
-  write_initiative: Object.freeze({ kind: 'write', entityType: 'Initiative', tools: Object.freeze(['CreateInitiative', 'UpdateInitiative']) }),
-});
 
 // Complete inventories of read-only and mutating Linear MCP tools.
 // Anything outside ALL_LINEAR_READ_TOOLS fails closed as non-read.
@@ -257,16 +206,8 @@ export const NEW_LINEAR_WRITE_TOOLS = Object.freeze([
   'UpsertProjectUpdateDraft',
 ]);
 
-export const ALL_LINEAR_READ_TOOLS = NEW_LINEAR_READ_TOOLS;
-export const ALL_LINEAR_WRITE_TOOLS = NEW_LINEAR_WRITE_TOOLS;
-export const ALL_LINEAR_TOOLS = Object.freeze([...ALL_LINEAR_READ_TOOLS, ...ALL_LINEAR_WRITE_TOOLS].sort());
-
-const READ_SET = new Set(ALL_LINEAR_READ_TOOLS);
-const WRITE_SET = new Set(ALL_LINEAR_WRITE_TOOLS);
-
-// Auxiliary read-only schema-discovery tools.
-// Allowed in role/worker lists, never blocking when absent from a catalog.
-export const AUXILIARY_LINEAR_TOOLS = Object.freeze(new Set(['DescribeEntityTypes']));
+const READ_SET = new Set(NEW_LINEAR_READ_TOOLS);
+const WRITE_SET = new Set(NEW_LINEAR_WRITE_TOOLS);
 
 export function isLinearReadTool(name) {
   return READ_SET.has(stripLinearPrefix(name));
@@ -280,76 +221,6 @@ export function isNewLinearTool(name) {
   const bare = stripLinearPrefix(name);
   return READ_SET.has(bare) || WRITE_SET.has(bare);
 }
-
-export function toolsForOps(ops, { prefix = '' } = {}) {
-  const out = [];
-  const seen = new Set();
-  for (const op of ops) {
-    const def = LINEAR_OPS[op];
-    if (!def) throw new Error(`unknown Linear op: ${op}`);
-    for (const name of def.tools) {
-      const full = prefix + name;
-      if (!seen.has(full)) {
-        seen.add(full);
-        out.push(full);
-      }
-    }
-  }
-  return Object.freeze(out);
-}
-
-// Role & transport logical operation sets (single source of truth).
-export const WORKBENCH_PROBE_OPS = Object.freeze(['read_project']);
-export const WORKBENCH_PROJECT_READ_OPS = Object.freeze([
-  'read_project', 'query_projects', 'read_document', 'query_documents', 'read_comments', 'describe_entity_types',
-]);
-export const WORKBENCH_RECORD_OPS = Object.freeze([
-  'create_document', 'update_document', 'post_comment', 'edit_comment',
-]);
-export const WORKBENCH_TASK_OPS = Object.freeze([
-  'read_issue', 'query_issues', 'query_issue_statuses', 'read_issue_status',
-  'query_issue_labels', 'add_issue_label', 'create_issue', 'update_issue',
-]);
-export const WORKBENCH_STAGE_EXTRA_OPS = Object.freeze({
-  idea: Object.freeze(['read_team', 'read_initiative', 'query_initiatives', 'read_issue', 'query_issues', 'create_project', 'update_project']),
-  research: Object.freeze([...WORKBENCH_TASK_OPS, 'query_project_updates', 'update_project']),
-  discovery: Object.freeze([...WORKBENCH_TASK_OPS, 'update_project']),
-  design: WORKBENCH_TASK_OPS,
-  'tech-evaluation': WORKBENCH_TASK_OPS,
-  handoff: Object.freeze([...WORKBENCH_TASK_OPS, 'update_project']),
-});
-export const WORKBENCH_ISSUE_OPS = Object.freeze([
-  'read_team', 'read_issue', 'query_issues', 'read_comments',
-  'read_issue_status', 'query_issue_statuses', 'query_issue_labels',
-  'read_user', 'describe_entity_types',
-  'create_issue', 'update_issue', 'post_comment', 'edit_comment',
-]);
-export const SCOUT_LINEAR_READ_OPS = Object.freeze([
-  'read_issue', 'query_issues', 'read_comments', 'read_project', 'query_projects',
-  'read_document', 'query_documents', 'query_issue_statuses', 'read_issue_status',
-  'read_initiative', 'query_initiatives', 'query_project_updates', 'describe_entity_types',
-]);
-export const QA_LINEAR_OPS = Object.freeze([
-  'post_comment', 'read_comments', 'read_issue', 'start_file_upload', 'attach_uploaded_file',
-]);
-export const WORKER_LINEAR_OPS = Object.freeze([
-  'read_issue', 'read_comments', 'read_issue_status', 'query_issue_statuses',
-  'post_comment', 'edit_comment', 'update_issue',
-]);
-export const WORKER_WRITE_OPS = Object.freeze(['post_comment', 'edit_comment', 'update_issue']);
-export const CODEX_REQUIRED_WORKER_OPS = Object.freeze(['read_issue', 'read_comments', 'post_comment', 'update_issue']);
-
-export const WORKBENCH_LINEAR_WRITE_TOOLS = Object.freeze(
-  ALL_LINEAR_WRITE_TOOLS.map(name => LINEAR_PREFIX + name)
-);
-export const QA_LINEAR_TOOL_NAMES = toolsForOps(QA_LINEAR_OPS);
-export const WORKBENCH_ISSUE_TOOL_NAMES = toolsForOps(WORKBENCH_ISSUE_OPS);
-export const SCOUT_LINEAR_READ_NAMES = toolsForOps(SCOUT_LINEAR_READ_OPS);
-export const WORKER_LINEAR_TOOL_NAMES = toolsForOps(WORKER_LINEAR_OPS);
-export const WORKER_WRITE_TOOL_NAMES = toolsForOps(WORKER_WRITE_OPS);
-export const WORKER_OTHER_LINEAR_TOOL_NAMES = Object.freeze(
-  ALL_LINEAR_TOOLS.filter(name => !WORKER_LINEAR_TOOL_NAMES.includes(name))
-);
 
 // Initial / required read tool names for a given logical read operation.
 export function readToolsForInitial(initialOp) {
@@ -393,7 +264,7 @@ export function entityTypeOf(entity) {
   return null;
 }
 
-export function isNewEntityShape(entity) {
+function isNewEntityShape(entity) {
   if (!isObj(entity)) return false;
   if (typeof entity.entityName === 'string') return true;
   if (typeof entity.type === 'string' && /^[A-Z]/.test(entity.type) && !has(entity, 'uuid')) return true;
@@ -965,11 +836,6 @@ export function selectionTruncatesComments(selection, { allowWindow = false } = 
   return false;
 }
 
-export function selectionRequestsComments(selectByType, entityType) {
-  const sel = fieldSelection(selectByType, entityType, 'comments');
-  return sel !== undefined;
-}
-
 function selectByTypeViolatesField(selectByType, entityType, requireField, allowCommentWindow) {
   const typeSel = isObj(selectByType) && isObj(selectByType[entityType]) ? selectByType[entityType] : null;
   if (!requireField) {
@@ -1174,147 +1040,6 @@ export function extractStrictEntityRead(toolName, input = {}, result = undefined
     parentId: commentMatches[0].parentId,
     fromNew: true,
   };
-}
-
-function canonicalJson(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
-}
-
-function canonicalizeEffectRef(value) {
-  if (isObj(value)) {
-    const keys = Object.keys(value);
-    if (keys.length === 1 && ['id', 'key', 'name', 'type'].includes(keys[0]) && nonempty(value[keys[0]])) {
-      return value[keys[0]];
-    }
-  }
-  return value;
-}
-
-function canonicalizePriority(value) {
-  if (typeof value === 'number') return value;
-  if (isObj(value) && typeof value.value === 'number' && Object.keys(value).length === 1) return value.value;
-  if (isObj(value) && typeof value.type === 'string' && Object.keys(value).length === 1) {
-    const map = { 'No priority': 0, Urgent: 1, High: 2, Medium: 3, Low: 4 };
-    if (Object.hasOwn(map, value.type)) return map[value.type];
-  }
-  return value;
-}
-
-function canonicalizeEstimate(value) {
-  if (typeof value === 'number') return value;
-  if (isObj(value) && typeof value.points === 'number' && Object.keys(value).length === 1) return value.points;
-  return value;
-}
-
-function copyRemainingArgs(args, skip) {
-  const out = {};
-  for (const [k, v] of Object.entries(args)) {
-    if (v === undefined || skip.has(k)) continue;
-    out[k] = v;
-  }
-  return out;
-}
-
-function assignRichTextEffect(fields, rawValue, { isPatch = false } = {}) {
-  if (isPatch) {
-    fields.bodyKind = 'patch';
-    fields.body = rawValue;
-    return;
-  }
-  const rt = extractRichTextWrite(rawValue);
-  if (rt.kind === 'full' || rt.kind === 'replace') {
-    fields.bodyKind = 'full';
-    fields.body = rt.text;
-  } else if (rt.kind === 'patch') {
-    fields.bodyKind = 'patch';
-    fields.body = rawValue;
-  } else {
-    fields.bodyKind = rt.kind;
-    fields.body = rawValue;
-  }
-}
-
-// Canonical side-effect key so equivalent Linear mutations collide cleanly in
-// retry/duplicate detection while preserving all semantically meaningful arguments.
-export function linearEffectKey(toolName, input = {}) {
-  const bare = stripLinearPrefix(toolName);
-  const args = isObj(input) ? input : {};
-  if (!isLinearWriteTool(bare)) return null;
-  const norm = normalizeLinearCall(bare, args);
-  const op = norm.logicalOp ?? bare;
-  if (op === 'post_comment') {
-    const fields = copyRemainingArgs(args, new Set(['target', 'body']));
-    fields.parent = norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null;
-    if (isObj(args.target) && has(args.target, 'anchor')) fields.anchor = args.target.anchor;
-    fields.body = norm.body;
-    return `linear:post_comment:${canonicalJson(fields)}`;
-  }
-  if (op === 'edit_comment') {
-    const fields = copyRemainingArgs(args, new Set(['comment', 'body']));
-    fields.id = norm.targets[0]?.id ?? null;
-    fields.body = norm.body;
-    return `linear:edit_comment:${canonicalJson(fields)}`;
-  }
-  if (op === 'create_document' || op === 'update_document') {
-    const fields = copyRemainingArgs(args, new Set(['document', 'parent', 'parentDocument', 'content']));
-    if (op === 'update_document') fields.id = norm.targets[0]?.id ?? null;
-    if (norm.parent) fields.parent = { type: norm.parent.type, id: norm.parent.id };
-    if (has(args, 'parentDocument')) fields.parentDocument = canonicalizeEffectRef(args.parentDocument);
-    if (has(args, 'content')) assignRichTextEffect(fields, args.content);
-    return `linear:${op}:${canonicalJson(fields)}`;
-  }
-  if (op === 'create_issue' || op === 'update_issue') {
-    const fields = copyRemainingArgs(args, new Set([
-      'issue', 'project', 'team', 'state', 'assignee', 'delegate',
-      'parent', 'priority', 'estimate', 'description',
-    ]));
-    if (op === 'update_issue') fields.id = norm.targets[0]?.id ?? null;
-    if (has(args, 'project')) fields.project = canonicalizeEffectRef(args.project);
-    if (has(args, 'team')) fields.team = canonicalizeEffectRef(args.team);
-    if (has(args, 'state')) fields.state = canonicalizeEffectRef(args.state);
-    if (has(args, 'assignee')) fields.assignee = canonicalizeEffectRef(args.assignee);
-    if (has(args, 'delegate')) fields.delegate = canonicalizeEffectRef(args.delegate);
-    if (has(args, 'parent')) fields.parent = canonicalizeEffectRef(args.parent);
-    if (has(args, 'priority')) fields.priority = canonicalizePriority(args.priority);
-    if (has(args, 'estimate')) fields.estimate = canonicalizeEstimate(args.estimate);
-    if (has(args, 'description')) assignRichTextEffect(fields, args.description);
-    return `linear:${op}:${canonicalJson(fields)}`;
-  }
-  if (op === 'create_project' || op === 'update_project') {
-    const fields = copyRemainingArgs(args, new Set([
-      'project', 'status', 'description', 'content', 'lead', 'leadTeam', 'priority',
-      ...(op === 'create_project' ? ['teams'] : []),
-    ]));
-    if (op === 'create_project') {
-      if (Array.isArray(args.teams)) {
-        fields.teams = [...new Set(args.teams.map(canonicalizeEffectRef))].sort();
-      } else if (args.teams !== undefined) {
-        fields.teams = args.teams;
-      }
-    }
-    if (op === 'update_project') fields.id = norm.targets[0]?.id ?? null;
-    if (has(args, 'status')) fields.status = canonicalizeEffectRef(args.status);
-    if (has(args, 'lead')) fields.lead = canonicalizeEffectRef(args.lead);
-    if (has(args, 'leadTeam')) fields.leadTeam = canonicalizeEffectRef(args.leadTeam);
-    if (has(args, 'priority')) fields.priority = canonicalizePriority(args.priority);
-    if (has(args, 'content')) assignRichTextEffect(fields, args.content);
-    if (has(args, 'description')) fields.summary = args.description;
-    return `linear:${op}:${canonicalJson(fields)}`;
-  }
-  if (op === 'start_file_upload' || op === 'attach_uploaded_file') {
-    const fields = copyRemainingArgs(args, new Set(['issue']));
-    fields.issue = norm.parent?.id ?? canonicalizeEffectRef(args.issue ?? null);
-    return `linear:${op}:${canonicalJson(fields)}`;
-  }
-  if (op === 'add_issue_label') {
-    const fields = copyRemainingArgs(args, new Set(['team', 'parent']));
-    fields.team = canonicalizeEffectRef(args.team ?? null);
-    if (has(args, 'parent')) fields.parent = canonicalizeEffectRef(args.parent);
-    return `linear:${op}:${canonicalJson(fields)}`;
-  }
-  return `linear:${op}:${canonicalJson(args)}`;
 }
 
 // Strip pagination parameters from a Linear list/RetrieveEntities call's input so
