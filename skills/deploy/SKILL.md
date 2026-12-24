@@ -15,6 +15,7 @@ description: >-
 Прочитай, когда:
 - `references/web.md`: затронута цель `vercel`.
 - `references/local.md`: затронута цель `local`.
+- `references/none.md`: затронута цель `none`.
 - `references/pack.md`: цель `pack` или выпуск пака.
 
 ## Вход и границы

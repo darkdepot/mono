@@ -2002,7 +2002,8 @@ invalid block refuses. Targets: `vercel` has paths,
 domain, team (Vercel team ID, never a slug), check; `local` has paths, command, check; `pack` has only kind;
 `none` has paths/reason. Unknown fields and a sixth field fail. Paths are root
 relative * / ** globs; omitted means all files. See the [web](skills/deploy/references/web.md),
-[local](skills/deploy/references/local.md) and [pack](skills/deploy/references/pack.md)
+[local](skills/deploy/references/local.md), [none](skills/deploy/references/none.md)
+and [pack](skills/deploy/references/pack.md)
 recipes. A verified pack release publishes project updates for the Issues it delivered.
 Each block needs owner yes in its own product session. Web paths cover
 the product's ignore-build list and mobile uses none. Mono's exact block is
