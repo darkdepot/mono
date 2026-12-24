@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
 import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
-import { MAC_TESTS, runHostVerification } from "./gate.mjs";
+import { MAC_TESTS, missingMacTest, runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
 import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
@@ -231,6 +231,17 @@ export function readAndValidateReleaseRecord({ root, repo, commit, env = process
   const check = validateReleaseVerificationRecord(record, { tree, command: expected.command, args: expected.args });
   if (!check.ok) throw new Error(`проверка выпуска для дерева ${tree} не принята: ${check.reason}`);
   return { file, tree, commit: sha, command: expected.command, args: expected.args, record };
+}
+
+// QA runs no tests of its own, so the record must prove both parts: the full suite (CI, or --full here) and every macOS test.
+export function readReleaseRecordForQa({ root, repo, commit, env = process.env }) {
+  const found = readAndValidateReleaseRecord({ root, repo, commit, env });
+  const { ci, host } = found.record, tests = Array.isArray(host?.tests) ? host.tests.filter(name => typeof name === "string") : [];
+  const refuse = reason => { throw new Error(`проверка выпуска для дерева ${found.tree} неполная: ${reason}`); };
+  const missing = missingMacTest(tests, file => git(repo, ["show", `${found.commit}:${file}`], env), true);
+  if (missing !== null) refuse(`в host.tests нет Mac-теста «${missing}»`);
+  if (!ci && canonical(host.args) !== canonical(found.args)) refuse("нет ни CI, ни полного прогона --full");
+  return found;
 }
 
 function defaultGh(args, env = process.env) {
@@ -657,7 +668,8 @@ export async function verifyPackRelease({
   const ciCheck = configuredReleaseCiCheck(config);
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
   // The full suite writes fixtures outside the sandbox grants, so an explicit --full of Mono runs like a plain verify.mjs.
-  const fullSpec = full && isStandardMonoVerification(expected) ? { ...hostSpec, unsandboxed: true } : hostSpec;
+  // Its output names no tests, so the macOS part runs after it and proves them in the record.
+  const fullSpec = full && isStandardMonoVerification(expected) ? { ...hostSpec, unsandboxed: true, releaseMac: true } : hostSpec;
   const canUseCi = !full && Boolean(ciCheck) && Boolean(ghRepo) && isStandardMonoVerification(expected);
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
@@ -818,10 +830,10 @@ export async function verifyPackRelease({
       }
       if (ciFailureReason && !failed.includes(ciFailureReason)) failed.push(ciFailureReason);
     }
-    const hostRecord = hostOnly ? {
+    const hostRecord = hostOnly || fullSpec.releaseMac ? {
       platform: process.platform,
       command: expected.command,
-      args: MAC_TESTS,
+      args: hostOnly ? MAC_TESTS : expected.args,
       startedAt: hostStartedAt,
       finishedAt: hostFinishedAt,
       durationMs: hostMs,
@@ -1030,7 +1042,7 @@ if (isMain(import.meta.url)) {
       console.log(JSON.stringify(result));
       process.exitCode = result.ok ? 0 : 1;
     } else if (command === "check-record") {
-      const { file, tree, commit, record } = readAndValidateReleaseRecord({ ...options, commit: options.commit ?? "HEAD" });
+      const { file, tree, commit, record } = readReleaseRecordForQa({ ...options, commit: options.commit ?? "HEAD" });
       console.log(JSON.stringify({ ok: true, file, tree, commit, finishedAt: record.finishedAt, ci: record.ci ?? null, host: record.host ?? null }, null, 2));
     } else if (command === "publish") {
       if (!options.tag) throw new Error("publish requires --tag v<VERSION>");

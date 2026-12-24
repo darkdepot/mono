@@ -1976,7 +1976,7 @@ verification was enabled on the previous published release (highest semver versi
 checks green full GitHub CI for the exact same Git tree on `ciVerification.check` / `landing.validation.check` when
 running Mono's `node scripts/verify.mjs`, refusing red or absent CI, running each macOS-only test once (`MAC_TESTS`
 in the sandbox, `RELEASE_MAC_RUNS` outside; `gate.test.mjs` fails on a missing
-one); `--full` runs `verify.mjs` unsandboxed; QA reads
+one); `--full` adds `verify.mjs` unsandboxed; QA reads
 `landing/release-verification/<tree>.json` via `check-record`;
 `publish` validates the green record and provenance, posts GitHub status
 `mono/release-verification`, and pushes the tag), `.github/workflows/release.yml`

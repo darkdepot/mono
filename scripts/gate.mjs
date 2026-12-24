@@ -503,19 +503,45 @@ export const MAC_TESTS = ["--test", "--test-reporter=tap", "--test-concurrency=2
   `--test-name-pattern=^(${MAC_PATTERNS.join("|")})`,
   "scripts/delivery-runtime.test.mjs", "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
 // Only the release check runs these, outside sandbox-exec: they start Seatbelt themselves or need the bare host.
-export const RELEASE_MAC_PATTERNS = ["MONO-1102: warm macOS APFS volume", "a real node --test file process stops once the shell",
+export const RELEASE_MAC_PATTERNS = ["AE8 teardown owned volume", "AE8 teardown gate volume", "MONO-1102: warm macOS APFS volume", "a real node --test file process stops once the shell",
   "MONO-849: live macOS", "a detached verification child surviving the gate", "Mono review runs CI wait"];
 export const RELEASE_MAC_RUNS = [
   ["--test", "--test-reporter=tap", "--test-concurrency=2",
     "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs", "scripts/watcher-sleep.test.mjs"],
-  ["--test", "--test-reporter=tap", "--test-concurrency=2", `--test-name-pattern=^(${RELEASE_MAC_PATTERNS.slice(3).join("|")})`,
+  ["--test", "--test-reporter=tap", "--test-concurrency=2", `--test-name-pattern=^(${RELEASE_MAC_PATTERNS.slice(-2).join("|")})`,
     "scripts/code-review.test.mjs", "scripts/gate.test.mjs"],
 ];
-const passedTests = tap => [...tap.matchAll(/^ok \d+ - (.+)$/gm)].map(match => match[1]).filter(name => !/ # (SKIP|TODO)\b/i.test(name));
-// Node can report a passing file when its name filter selects no tests.
-function requireMacTests(tap, patterns) {
-  const passed = passedTests(tap);
-  for (const prefix of patterns) requireThat(passed.some(name => name.startsWith(prefix)), `no passing macOS test for ${prefix}`);
+// The only selected test that may be skipped on a Mac.
+export const LINUX_ONLY_TESTS = ["Linux bwrap allows the checkout and private temp, and denies a neighboring write"];
+// Tests declared at the start of a line, also after `if (…) ` or `for (…) `. A title built at run time keeps its fixed
+// start; null when it has none.
+export const declaredTests = source => source.split(/^(?=(?:[^\n]*\) )?test\()/m).flatMap(block => {
+  const match = /^(?:[^\n]*?\) )?test\((?:(["'`])((?:\\.|(?!\1).)*)\1( \+)?)?/.exec(block);
+  if (!match) return [];
+  const [title, ...rest] = match[2]?.split("${") ?? [null];
+  return [{ title: title?.replace(/\\(.)/g, "$1") ?? null, dynamic: Boolean(match[3] || rest.length), block }];
+});
+// The first required macOS test absent from the passed names, or null. The run and every reader of its record ask here.
+// readSource returns a selected file of the checked commit.
+export function missingMacTest(passed, readSource, release) {
+  const has = ({ title, dynamic }) => passed.some(name => dynamic ? name.startsWith(title) : name === title);
+  for (const title of release ? [...MAC_PATTERNS, ...RELEASE_MAC_PATTERNS] : MAC_PATTERNS) if (!has({ title, dynamic: true })) return title;
+  for (const run of release ? [MAC_TESTS, ...RELEASE_MAC_RUNS] : [MAC_TESTS]) {
+    const selected = new RegExp(run.find(arg => arg.startsWith("--test-name-pattern="))?.split("=")[1] ?? "");
+    for (const file of run.filter(arg => arg.endsWith(".test.mjs"))) for (const item of declaredTests(readSource(file)))
+      if (item.title && selected.test(item.title) && !LINUX_ONLY_TESTS.includes(item.title) && !has(item)) return item.title;
+  }
+  return null;
+}
+const tapTests = tap => [...tap.matchAll(/^( *)(not ok|ok) \d+ - (.+?)( # (?:SKIP|TODO)\b.*)?$/gmi)].map(([, indent, status, name, directive]) =>
+  ({ name: name.replace(/\\([\\#])/g, "$1"), nested: indent !== "", ok: status === "ok" && !directive, skipped: /SKIP/i.test(directive ?? "") }));
+const passedTests = tap => tapTests(tap).filter(item => item.ok && !item.nested).map(item => item.name);
+// Node exits 0 when tests are skipped and when a name filter selects none.
+export function requireMacTests(tap, readSource, release) {
+  const bad = tapTests(tap).find(item => !item.ok && !(item.skipped && LINUX_ONLY_TESTS.includes(item.name)));
+  requireThat(!bad, `macOS test ${bad?.skipped ? "skipped" : "failed"}: ${bad?.name}`);
+  const missing = missingMacTest(passedTests(tap), readSource, release);
+  requireThat(missing === null, `no passing macOS test for ${missing}`);
 }
 
 const standardMono = pins => pins.shipRepo === MONO_REPO && pins.verification.command === "node" &&
@@ -1331,7 +1357,7 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
           cacheFile: probeCacheFile,
         });
       }
-      if (macOnly || (mono && process.platform === "darwin")) {
+      if (macOnly || releaseMac || (mono && process.platform === "darwin")) {
         delete env.MONO_TEST_SHARD;
         delete env.MONO_TEST_SHARD_REPORT;
         delete env.NODE_TEST_CONTEXT;
@@ -1356,7 +1382,7 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
             probe.once("error", reject);
             probe.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `signal ${signal}` : `exit ${code}`)));
           });
-          requireMacTests(fs.readFileSync(log, "utf8"), [SANDBOX_TEST]);
+          requireThat(passedTests(fs.readFileSync(log, "utf8")).some(name => name.startsWith(SANDBOX_TEST)), `no passing macOS test for ${SANDBOX_TEST}`);
           recordBootProbeSuccess("darwin-mono-sandbox-test", sandboxSelfHash, { cacheFile: probeCacheFile });
         }
       }
@@ -1370,13 +1396,14 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
     }
     let group = null, procStart = null, procStartEpoch = null, exited = false, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
-      const confined = unsandboxed ? [] : [sandbox.command, ...sandbox.args];
+      const confined = [sandbox.command, ...sandbox.args];
       // Tests that see this run's private temp take themselves for nested ones, so outside the sandbox they get the usual temp.
       const hostTemp = Object.fromEntries(["TMPDIR", "TMP", "TEMP"].map(key => [key, os.tmpdir()]));
-      const launches = [{ launch: [...confined, command, ...(macOnly ? MAC_TESTS : args)], ...(unsandboxed ? { env: hostTemp } : {}) }];
-      // A skipped sandbox test would prove nothing here, and the tests must not take the host's live slots.
+      const launches = macOnly ? [] : [unsandboxed ? { launch: [command, ...args], env: hostTemp } : { launch: [...confined, command, ...args] }];
+      if (macOnly || releaseMac) launches.push({ launch: [...confined, command, ...MAC_TESTS] });
+      // The tests must not take the host's live slots.
       if (releaseMac) for (const run of RELEASE_MAC_RUNS) launches.push({ launch: [command, ...run],
-        env: { ...hostTemp, MONO_REQUIRE_HOST_SANDBOX: "1", MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: path.join(tempRoot, "slots") } });
+        env: { ...hostTemp, MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: path.join(tempRoot, "slots") } });
       const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launches)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
@@ -1405,8 +1432,8 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }
     catch (cause) { text = logError = `host verification log unavailable: ${cause.message}`; }
-    if (macOnly && exitCode === 0 && !logError) {
-      try { requireMacTests(text, releaseMac ? [...MAC_PATTERNS, ...RELEASE_MAC_PATTERNS] : MAC_PATTERNS); }
+    if ((macOnly || releaseMac) && exitCode === 0 && !logError) {
+      try { requireMacTests(text, file => git(repo, "show", `${head}:${file}`), releaseMac); }
       catch (cause) { logError = cause.message; text += "\n" + logError; }
     }
     return { command, args, host: true, head, ...(macOnly ? { hostArgs: MAC_TESTS } : {}), ...(releaseMac ? { tests: passedTests(text) } : {}), ...(ci ? { ci } : {}), exitCode: registered === true && !logError ? exitCode ?? 1 : 1,

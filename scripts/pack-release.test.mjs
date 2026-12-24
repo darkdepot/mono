@@ -24,6 +24,7 @@ import {
   releaseVerificationRequired,
   verifyPackRelease,
 } from "./pack-release.mjs";
+import { MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS } from "./gate.mjs";
 
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
 
@@ -755,13 +756,16 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
     return { sha: f.git(f.repo, "rev-parse", "HEAD"), tree: f.git(f.repo, "rev-parse", "HEAD^{tree}") };
   };
 
-  const r1 = writeMonoCommit("1.0.0", { extraFiles: { "scripts/verify.mjs": "console.log('full');\n" } });
+  const macFiles = Object.fromEntries([MAC_TESTS, ...RELEASE_MAC_RUNS].flat().filter(arg => arg.endsWith(".test.mjs")).map(file => [file, ""]));
+  macFiles["scripts/host-verification-sandbox.test.mjs"] = 'test("SwiftPM builds", () => {});\n';
+  const macTests = [...MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|"), ...RELEASE_MAC_PATTERNS, "SwiftPM builds"];
+  const r1 = writeMonoCommit("1.0.0", { extraFiles: { "scripts/verify.mjs": "console.log('full');\n", ...macFiles } });
   const stubHost = () => {
     const seen = [];
     const runHost = async (spec, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
       seen.push(spec);
       openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-      return { command: spec.command, args: spec.args, host: true, head, exitCode: 0, ...(spec.releaseMac ? { tests: ["macOS test"] } : {}) };
+      return { command: spec.command, args: spec.args, host: true, head, exitCode: 0, ...(spec.releaseMac ? { tests: macTests } : {}) };
     };
     return { seen, runHost };
   };
@@ -843,7 +847,7 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   assert.equal(h1.seen[0].mono, true);
   assert.equal(h1.seen[0].noSlot, true);
   assert.equal(h1.seen[0].releaseMac, true);
-  assert.deepEqual(res1.record.host.tests, ["macOS test"]);
+  assert.deepEqual(res1.record.host.tests, macTests);
   assert.equal(res1.record.ci.repo, "example/mono");
   assert.equal(res1.record.ci.commit, r1.sha);
   assert.equal(res1.record.ci.tree, r1.tree);
@@ -1037,7 +1041,9 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   assert.equal(res6.ok, true);
   assert.equal(h6.seen[0].macOnly, undefined, "--full must run full verification");
   assert.equal(h6.seen[0].unsandboxed, true, "the full suite cannot pass inside the sandbox");
+  assert.equal(h6.seen[0].releaseMac, true, "--full proves the macOS tests too");
   assert.equal(res6.record.ci, undefined);
+  assert.deepEqual([res6.record.host.args, res6.record.host.tests], [stdCmd.args, macTests]);
 
   // 6b. QA reads the record of its own tree; another tree's record, a missing or a red one is refused.
   const checkRecord = commit => spawnSync(process.execPath, [new URL("./pack-release.mjs", import.meta.url).pathname,
@@ -1045,6 +1051,22 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   const own = checkRecord(r1.sha);
   assert.equal(own.status, 0, own.stderr);
   assert.equal(JSON.parse(own.stdout).tree, r1.tree);
+  // A green record that does not prove every required macOS test, or the full suite, is no answer for QA.
+  const file1 = releaseVerificationFile(f.root, r1.tree), { history: _, ...fullRecord } = res6.record;
+  const { history: __, ...ciRecord } = res1.record;
+  for (const [record, expected] of [
+    [ciRecord, null],
+    [{ ...ciRecord, host: undefined }, /нет Mac-теста/],
+    [{ ...fullRecord, host: undefined }, /нет Mac-теста/],
+    ...[undefined, [], ["macOS test"], macTests.filter(name => name !== "SwiftPM builds"), "SwiftPM builds"]
+      .map(tests => [{ ...ciRecord, host: { ...ciRecord.host, tests } }, /нет Mac-теста/]),
+    [{ ...ciRecord, ci: undefined }, /нет ни CI, ни полного прогона/],
+  ]) {
+    atomicJson(file1, { ...JSON.parse(JSON.stringify(record)), history: [] });
+    const read = checkRecord(r1.sha);
+    assert.equal(read.status, expected ? 1 : 0, read.stderr + read.stdout);
+    if (expected) assert.match(read.stderr, expected);
+  }
   const r6 = writeMonoCommit("1.0.45"), file6 = releaseVerificationFile(f.root, r6.tree);
   assert.match(checkRecord(r6.sha).stderr, /нет записи проверки выпуска для дерева/);
   fs.copyFileSync(releaseVerificationFile(f.root, r1.tree), file6);

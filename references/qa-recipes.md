@@ -254,7 +254,7 @@ asciinema rec --headless --overwrite \
 node scripts/pack-release.mjs check-record --root <корень оркестратора>
 ```
 
-Отказ (нет записи, другое дерево, красный результат): тесты «не проверено»
+Отказ (записи нет, она чужая, красная, неполная): тесты «не проверено»
 либо сначала `verify` ([причины повтора](install.md#release-verification-and-publication-releaseverification)).
 Не запускать команды публикации, изменения Linear или настоящих данных.
 

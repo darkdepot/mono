@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CI_EVENT_FAST_POLL_MS, MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS, evaluateShip, validatePreflight, verifyPreflight, shipGate, latestChecksForHead, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings, readShipSnapshot } from "./gate.mjs";
+import { CI_EVENT_FAST_POLL_MS, MAC_TESTS, LINUX_ONLY_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS, declaredTests, missingMacTest, requireMacTests, evaluateShip, validatePreflight, verifyPreflight, shipGate, latestChecksForHead, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings, readShipSnapshot } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -2041,16 +2041,19 @@ test("every macOS test the release check requires still exists in the selected f
     [...fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8").matchAll(/^\s*test\((["'`])(.+?)\1/gm)].map(match => match[2]));
   const names = MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|");
   assert.deepEqual(names.filter(name => !titles.some(title => title.startsWith(name))), []);
-  const releaseTitles = RELEASE_MAC_RUNS.flat().filter(arg => arg.endsWith(".test.mjs")).flatMap(file => macOnlyTitles(fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8")));
-  assert.deepEqual(RELEASE_MAC_PATTERNS.filter(name => !releaseTitles.some(title => title?.startsWith(name))), []);
+  const sources = RELEASE_MAC_RUNS.flat().filter(arg => arg.endsWith(".test.mjs")).map(file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
+  const releaseTitles = sources.flatMap(macOnlyTitles);
+  assert.deepEqual(RELEASE_MAC_PATTERNS.filter(name => !name.startsWith("AE8 teardown ") && !releaseTitles.some(title => title?.startsWith(name))), []);
+  assert.ok(LINUX_ONLY_TESTS.every(name => sources.some(source => declaredTests(source).some(item => item.title === name))));
 });
 
 // Titles of tests a source skips outside macOS; null for a title built at run time.
 function macOnlyTitles(source) {
-  const names = [...source.matchAll(/^const (\w+) = [^\n]*process\.platform/gm)].map(match => match[1]);
-  const skips = new RegExp(`\\bskip\\b[^\\n]*(?:process\\.platform${names.map(name => `|\\b${name}\\b`).join("")})|process\\.platform !== ["']darwin["']`);
-  return source.split(/^(?=\s*test\()/m).filter(block => /^\s*test\(/.test(block) && skips.test(block))
-    .map(block => block.match(/^\s*test\((["'`])(.+?)\1/)?.[2] ?? null);
+  const platform = `process\\.platform(?! !== ["']linux["'])`;
+  const names = [...source.matchAll(new RegExp(`^const (\\w+) = [^\\n]*${platform}`, "gm"))].map(match => match[1]);
+  const only = new RegExp([`\\bskip\\b[^\\n]*(?:${[platform, ...names.map(name => `\\b${name}\\b`)].join("|")})`,
+    `process\\.platform !== ["']darwin["']`, `^[^\\n]*process\\.platform === ["']darwin["']\\) test\\(`].join("|"));
+  return declaredTests(source).filter(item => only.test(item.block)).map(item => item.title);
 }
 
 test("every test skipped outside macOS runs in the macOS part of the release check", () => {
@@ -2075,8 +2078,33 @@ test("every test skipped outside macOS runs in the macOS part of the release che
     `test("new", {\n  skip: ${platform} !== 'darwin' && 'macOS only',\n}, () => {});`,
     `test("new", t => {\n  if (${platform} !== "darwin") { t.skip("macOS"); return; }\n});`,
     `const notMac = ${platform} !== "darwin";\ntest("new", { skip: notMac }, () => {});`,
+    `if (${platform} === "darwin") test("new", () => {});`,
+    `test("old", () => {});\n  if (${platform} === 'darwin') test('new', () => {});`,
+    `test("new", t => {\n  if (${platform} !== "darwin") return t.skip("macOS");\n});`,
+    `test("new", t => { if (${platform} !== 'darwin') return t.skip('macOS'); });`,
   ]) for (const file of ["scripts/new.test.mjs", "scripts/gate.test.mjs"]) assert.deepEqual(missing(file, source), ["new"], source);
-  assert.deepEqual(missing("scripts/new.test.mjs", 'test("portable", () => {});'), []);
+  for (const source of ['test("portable", () => {});', `test("linux", { skip: ${platform} !== "linux" && "Linux only" }, () => {});`])
+    assert.deepEqual(missing("scripts/new.test.mjs", source), [], source);
+});
+
+test("the macOS part passes only when every selected test passed, except the Linux-only one", () => {
+  const sources = { "scripts/qa-gpt-launch.test.mjs": "test('MONO-666: one', () => {});\ntest('MONO-666: two \\'#2\\'', () => {});\ntest('other', () => {});\n",
+    "scripts/host-verification-sandbox.test.mjs": `test("SwiftPM builds", () => {});\n]) test("refuses: " + label, () => {});\ntest("${LINUX_ONLY_TESTS[0]}", () => {});\n` };
+  const read = file => sources[file] ?? "";
+  const names = [...MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|").filter(name => name !== "MONO-666"),
+    ...RELEASE_MAC_PATTERNS, "MONO-666: one", "MONO-666: two '#2'", "SwiftPM builds", "refuses: a"];
+  const tap = (change = {}) => names.filter(name => change[name] !== null)
+    .map((name, i) => `${change[name] === "not ok" ? "not ok" : "ok"} ${i + 1} - ${name.replaceAll("#", "\\#")}${change[name]?.startsWith("#") ? ` ${change[name]}` : ""}\n`).join("");
+  requireMacTests(tap() + `ok 99 - ${LINUX_ONLY_TESTS[0]} # SKIP Linux required\n`, read, true);
+  for (const name of ["SwiftPM builds", "MONO-666: two '#2'", "refuses: a"]) {
+    assert.throws(() => requireMacTests(tap({ [name]: "# SKIP reason" }), read, true), error => error.message.includes(`macOS test skipped: ${name}`), name);
+    assert.throws(() => requireMacTests(tap({ [name]: "not ok" }), read, true), /macOS test failed: /, name);
+    assert.throws(() => requireMacTests(tap({ [name]: null }), read, true), /no passing macOS test for /, name);
+    assert.ok(missingMacTest(names.filter(item => item !== name), read, true), name);
+  }
+  assert.throws(() => requireMacTests(tap() + "    ok 1 - inner # SKIP\n", read, true), /macOS test skipped: inner/);
+  assert.throws(() => requireMacTests(tap() + `not ok 99 - ${LINUX_ONLY_TESTS[0]}\n`, read, true), /macOS test failed: Linux/);
+  assert.equal(missingMacTest(names, read, true), null);
 });
 
 test("the release check runs its macOS tests outside the sandbox with the usual temp folder", async t => {
@@ -2104,6 +2132,16 @@ for (const name of ${JSON.stringify(RELEASE_MAC_PATTERNS)}) test(name, () => { a
     for (const name of [...names, ...RELEASE_MAC_PATTERNS]) assert.ok(proof.tests.includes(name), name);
     assert.ok(fs.existsSync(outside));
   } finally { settleHostRun(evidence, id, pins); }
+  // --full names no tests of its own: the same macOS part follows it. One skipped test there refuses the run.
+  fs.appendFileSync(path.join(repo, files(RELEASE_MAC_RUNS[0])[0]), 'test("SwiftPM builds", { skip: "no toolchain" }, () => {});\n');
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qam", "skip");
+  const next = git("rev-parse", "HEAD"), fullId = `release-verify:${next}:1`;
+  try {
+    const proof = await runHostVerification({ command: process.execPath, args: ["-e", "console.log('full suite')"], unsandboxed: true, releaseMac: true }, repo, next, evidence, fullId, pins);
+    assert.deepEqual([proof.exitCode, proof.error], [1, "macOS test skipped: SwiftPM builds"], proof.tail);
+    assert.ok(names.every(name => proof.tests.includes(name)));
+    assert.match(fs.readFileSync(proof.log, "utf8"), /^full suite$/m);
+  } finally { settleHostRun(evidence, fullId, pins); }
 });
 
 test("macOS review fails when the selected files have no matching tests", async t => {

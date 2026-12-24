@@ -121,7 +121,7 @@ pack releases must be verified on the host and published through
    (passed macOS tests in `host.tests`); no status, no tag. QA then reads it with
    `pack-release.mjs check-record`. Repeat tests only when one failed
    (`verify.mjs --rerun-failed`), the flaky tests themselves changed, the tree
-   has no record, or the environment changed. `--full` runs all of `verify.mjs`
+   has no record, or the environment changed. `--full` replaces CI with `verify.mjs`
    on the Mac, outside the sandbox; name the reason in the release Issue.
 2. Publish the tag:
    `node scripts/pack-release.mjs publish --root "$PRODUCT_STATE" --repo "$REPO" --tag "v$RELEASE_VERSION" --commit "$RELEASE_COMMIT"`.
