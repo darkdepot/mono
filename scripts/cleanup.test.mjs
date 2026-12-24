@@ -316,6 +316,24 @@ process.exit(res.status ?? 1);
   assert.equal(fs.existsSync(path.join(trimDir, "1-node_modules")), false); assert.equal(fs.readFileSync(path.join(pkg, "lib.swift"), "utf8"), "leftover edit\n");
 });
 
+test("MONO-1200 a moved Swift build is deleted when clean and kept when a package was edited", async t => {
+  for (const [issue, edited] of [["MONO-36", false], ["MONO-37", true]]) {
+    const f = makeWorktreeFixture(t, { issue }), build = path.join(f.worktree, ".build"), source = path.join(build, "repositories/pkg-1a2b");
+    const origin = path.join(f.scratch, "pkg-origin");
+    initNestedRepo(origin); git(f.scratch, "clone", "-q", "--bare", origin, source);
+    // Like SwiftPM: the checkout keeps the absolute path of the package copy it borrows objects from.
+    git(f.scratch, "clone", "-q", "--shared", source, path.join(build, "checkouts/pkg"));
+    writeFile(path.join(f.worktree, ".env"), "KEEP=1\n");
+    const trimDir = `${f.worktree}.mono-trim.noindex`, moved = path.join(trimDir, "0-.build");
+    if (edited) { fs.mkdirSync(trimDir); fs.renameSync(build, moved); writeFile(path.join(moved, "checkouts/pkg/lib.swift"), "my edit\n"); }
+    const res = await cleanAttempt(f.root, issue, 1, { busy: { cwds: [], commands: [] } });
+    assert.equal(fs.existsSync(build), false); assert.equal(fs.existsSync(trimDir), edited, res.reason);
+    if (edited) assert.equal(fs.readFileSync(path.join(moved, "checkouts/pkg/lib.swift"), "utf8"), "my edit\n");
+    else assert.equal(res.action, "trim");
+    assert.equal(fs.readFileSync(path.join(f.worktree, ".env"), "utf8"), "KEEP=1\n");
+  }
+});
+
 test("MONO-1177 leftover trash runs full verdict, restores deleted tracked files, keeps dirty/env and finishes an interrupted removal", async t => {
   const busy = { cwds: [], commands: [] };
   const fClean = makeWorktreeFixture(t, { issue: "MONO-40" }), tClean = `${fClean.worktree}.mono-trash.noindex`;

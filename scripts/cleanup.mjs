@@ -74,8 +74,8 @@ export function removeReviewSessions(target) {
 
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_"))), GIT_TERMINAL_PROMPT: "0" });
 const procEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
-export const runGit = (cwd, args, timeout = 60_000, input = "") => spawnSync("git", [...GIT_FLAGS, "-C", cwd, ...args], {
-  encoding: "utf8", env: gitEnv(), input, timeout, maxBuffer: 64 * 1024 * 1024,
+export const runGit = (cwd, args, timeout = 60_000, input = "", env = {}) => spawnSync("git", [...GIT_FLAGS, "-C", cwd, ...args], {
+  encoding: "utf8", env: { ...gitEnv(), ...env }, input, timeout, maxBuffer: 64 * 1024 * 1024,
 });
 export function listWorktrees(cwd) {
   const res = runGit(cwd, ["worktree", "list", "--porcelain"]);
@@ -199,11 +199,15 @@ function isBuildCheckoutsClean(buildDir) {
   if (st.isSymbolicLink() || !st.isDirectory()) return false;
   let names;
   try { names = fs.readdirSync(dir); } catch { return false; }
+  // SwiftPM checkouts borrow objects from .build/repositories by absolute path, which breaks once the folder is moved aside.
+  let repos = [];
+  try { repos = fs.readdirSync(path.join(buildDir, "repositories")).map(name => path.join(buildDir, "repositories", name, "objects")); } catch {}
+  const env = repos.length ? { GIT_ALTERNATE_OBJECT_DIRECTORIES: repos.join(path.delimiter) } : {};
   for (const name of names) {
     const child = path.join(dir, name), cst = safeLstat(child);
     if (!cst) return false;
     if (cst.isSymbolicLink() || !cst.isDirectory() || !safeLstat(path.join(child, ".git"))) continue;
-    const res = runGit(child, ["status", "--porcelain", "--untracked-files=all"]);
+    const res = runGit(child, ["status", "--porcelain", "--untracked-files=all"], undefined, undefined, env);
     if (res.error || res.status !== 0 || res.stdout.length > 0) return false;
   }
   return true;
