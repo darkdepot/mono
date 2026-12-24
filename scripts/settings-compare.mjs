@@ -23,7 +23,7 @@ export async function effectiveSummary(pack, raw, file = null) {
   const settings = await load(pack, 'settings.mjs');
   const config = settings.readSettings && settings.resolveAliases ? settings.resolveAliases(settings.readSettings({ config: raw, file, packRoot: pack,
     choices: file ? undefined : null }).merged, pack).config : raw;
-  const runtime = await load(pack, 'runtime.mjs'), idea = await load(pack, 'idea-gate.mjs'), polish = await load(pack, 'polish-gate.mjs');
+  const runtime = await load(pack, 'runtime.mjs'), idea = await load(pack, 'idea-gate.mjs');
   const recipe = await load(pack, 'qa-recipe.mjs'), gate = await load(pack, 'qa-gate.mjs');
   const models = {}, efforts = {}, pairings = {};
   for (const host of HOSTS) {
@@ -61,7 +61,6 @@ export async function effectiveSummary(pack, raw, file = null) {
     rules: {
       ideaSince: config.ideaGate?.since ?? idea.IDEA_GATE_DEFAULT_SINCE,
       researchSince: config.researchGate?.since === undefined ? idea.RESEARCH_GATE_DEFAULT_SINCE : config.researchGate.since,
-      polishSince: attempt(() => polish.polishSince ? polish.polishSince(config) : null),
     },
   };
 }

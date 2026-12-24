@@ -753,7 +753,7 @@ function validateArtifactContractParity() {
       prefix: "PC",
       contractPath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "8b112cc2d88dfc8480d4f4d031f340ef2b5eeb79bc0d1bff703ad12ce34d7de4",
+      contractFingerprint: "b58b2cb9c3f39f96566b2856eabc6554cc72f8d252796e7a76498b7d5b59926f",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -786,7 +786,7 @@ function validateArtifactContractParity() {
       prefix: "IS",
       contractPath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "78b758898496382381cdddfb24b2a09b95351cd3a5adfd6dae1442f01569eedf",
+      contractFingerprint: "08234cab3c34e6ac2de4ac1d39d5a8419de54b2986e7572ba7b21fb87d737ca9",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };
@@ -5809,10 +5809,7 @@ const STRING_PINS = [
   ["skills/handoff/references/record.md", "Размер:"],
   ["templates/issue.md", "Размер:"],
   ["skills/review/references/inputs-before-work.md", "цель"],
-  // MONO-522: polish task reason, label, gate command and closure mode; behavior lives in polish-gate/qa-gate fixtures.
-  ["skills/handoff/SKILL.md", "доводка"],
-  ["skills/handoff/references/record.md", "Доводка"],
-  ["skills/review/references/inputs-before-work.md", "scripts/polish-gate.mjs"],
+  // MONO-522: polish closure mode; behavior lives in qa-gate fixtures.
   ["skills/orchestrator/references/delivery.md", "main-final"],
   ["skills/orchestrator/references/delivery.md", "close-polish"],
   ["skills/orchestrator/references/delivery.md", "мобильный выпуск решает владелец"],
@@ -6412,7 +6409,7 @@ const MACHINE_TOKENS = new Set([
   "mono-tech-page",
   "mono-prd: approved", "by=owner", "by=orchestrator", "prd-before-package-approval",
   "mono-package: recorded", "mono-package: start", "цель", "shared-base", "probe", "размер:", "неделимая:", "Размер:", "scripts/change-size.mjs",
-  "доводка", "Доводка", "scripts/polish-gate.mjs", "main-final", "close-polish", "мобильный выпуск решает владелец",
+  "main-final", "close-polish", "мобильный выпуск решает владелец",
   "Этап", // MONO-183: Linear stage-task label, not editorial wording.
   "ready",
   "reader", "subagent", "definitions",

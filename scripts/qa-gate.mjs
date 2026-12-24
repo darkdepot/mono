@@ -6,7 +6,6 @@ import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-rec
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
 import { withStateMutex, withTaskMutex, withTaskMutexes } from './qa-mutex.mjs';
-import { POLISH_LABEL } from './polish-gate.mjs';
 import { acceptedScreenPassRemarks, polishRemarks, screenPassRoundStatus } from './qa-remarks.mjs';
 import { screenHoldingDetails } from './qa-screen.mjs';
 import { qaPassFolder, requireQaPublication } from './qa-publication.mjs';
@@ -17,6 +16,7 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
 
 export { qaRecipeSource };
+const POLISH_LABEL = 'Доводка';
 
 // MONO-532 (U7, R9): the tester before merge is on by default. The host never takes a worker-written date for an
 // exception: the install of the release that turned it on (pack-install.mjs or `qa-setup.mjs installed`) records, once

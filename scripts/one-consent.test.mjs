@@ -9,7 +9,6 @@ import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs
 import { checkIdea, checkResearch, checkResearchSnapshot, ideaFingerprint } from './idea-gate.mjs';
 import { dispatchIdea, verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { copyChainSnapshot } from './orchestrator/chain-snapshot.mjs';
-import { kindEnabled } from './polish-gate.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { compositionFixture } from './test-fixtures/design-gate.mjs';
 import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
@@ -226,7 +225,6 @@ test('MONO-1124 e2e: one Idea consent passes every gate from Idea through Resear
   ].join('\n');
   const startComment = { id: 'start-c6', createdAt: '2026-12-23T05:01:00.000Z', body: startBody };
   const allComments = [ideaComment, prdComment, designComment, techComment, pkgComment, startComment];
-  assert.equal(kindEnabled({ projectId, comments: allComments, since: '2026-12-01T00:00:00Z' }).code, 'start-names-polish');
 
   const f = createDispatchFixture('MONO-901');
   try {
@@ -790,26 +788,11 @@ test('MONO-1124 r2-6: standalone check --mode approved enforces the same evaluat
   assert.match(runApproved(okWithStart).stdout, /pass: pass/);
 });
 
-test('MONO-1124 r2-extra: partial independent start passes polish-gate and inactive old design does not break tech', t => {
+test('MONO-1124 r2-extra: inactive old design does not break tech', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-r2-extra-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  // 1. Partial start of independent tasks (T1 without waiting T2/T3) is NOT start-incomplete.
-  const pkgContent = [
-    '## Кратко', 'Частичный старт.', '',
-    '## Входы', '- Дизайн: запись mono-design d-1', '',
-    '## Задачи',
-    '- T1. Независимая задача; причина: цель; зависит от: нет; размер: S; покрывает: R1',
-    '- T2. Ждёт вопроса владельца; причина: цель; зависит от: нет; размер: S; покрывает: R2',
-    '- T3. Доводка; причина: доводка; зависит от: T1, T2; покрывает: R1',
-  ].join('\n');
-  const pkgHash = sha256(pkgContent + '\n');
-  const pkg = { id: 'pkg-1', createdAt: '2026-12-23T01:00:00.000Z', body: `\`\`\`\`\`mono-package\n${pkgContent}\n\`\`\`\`\`\n\n\`\`\`text\nmono-package: recorded project=${projectId} version=1 previous=none class=new sha256=${pkgHash}\n\`\`\`` };
-  const partialStart = { id: 'start-partial', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} record=pkg-1 sha256=${pkgHash} issues=T1:MONO-901 research=${researchId} by=idea idea=idea-1\napproval_status=approved\n\`\`\`` };
-  assert.deepEqual(kindEnabled({ projectId, comments: [pkg, partialStart], since: '2026-12-01T00:00:00Z' }),
-    { kind: true, code: 'start-names-polish', record: 'pkg-1' });
-
-  // 2. Old historical mono-design does NOT trigger stale-design in tech check when current PRD has design=not-needed.
+  // Old historical mono-design does NOT trigger stale-design in tech check when current PRD has design=not-needed.
   const dump = path.join(root, 'tech-dump');
   const recorded = recordIdeaComment(root);
   const ideaComment = { id: 'idea-c1', createdAt: '2026-12-23T01:00:00.000Z', body: recorded.comment };

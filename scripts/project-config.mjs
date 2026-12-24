@@ -8,7 +8,6 @@ import { CHOICES_FILE, orchestrationTools, toolConfigWarning, deprecatedFields, 
 import { settingsView, renderText } from "./settings-show.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
-import { validatePolishGate } from "./polish-gate.mjs";
 
 import { validateQaConfig } from "./qa-recipe.mjs";
 import { validateDeployConfig } from './deploy-config.mjs';
@@ -342,7 +341,6 @@ export function validateConfig(config, failures) {
   try { validateLanding(config); } catch (error) { failures.push(error.message); }
   try { validateIdeaGate(config.ideaGate); } catch (error) { failures.push(error.message); }
   try { validateResearchGate(config.researchGate); } catch (error) { failures.push(error.message); }
-  try { validatePolishGate(config.polishGate); } catch (error) { failures.push(error.message); }
   try { validateResearchGate(config.discoveryGate); } catch (error) { failures.push(`${error.code ? `${error.code}: ` : ""}${error.message.replaceAll("researchGate", "discoveryGate")}`); }
   if ("landWorkflow" in config || config.workflows?.land) {
     failures.push("Project config must use deploy.targets, not Land workflow compatibility fields");

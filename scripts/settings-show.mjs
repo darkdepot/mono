@@ -9,7 +9,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
-import { validatePolishGate } from './polish-gate.mjs';
 import { CONFIG_FILE, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, sectionLabel } from './settings.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
@@ -82,21 +81,20 @@ function valueRows(settings) {
   if (effective.linearEstimates) {
     add('linearEstimates.scale', 'Шкала оценок Linear', 'linearEstimates.scale', effective.linearEstimates.scale, sources['linearEstimates.scale']);
   }
-  for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research'], ['polishSince', 'polishGate.since', 'Polish']])
+  for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research']])
     if (effective.rules) add(`rules.${key}`, `Правило ${stage} действует с`, field, effective.rules[key], sources[`rules.${key}`]);
   return rows;
 }
 
 // Rule dates the reader passes through unchecked. The product's own fields are checked
 // before the defaults fill in, as the config check reads them (an explicit null included); the effective rule dates
-// as the gates read them, where an unset Polish date of the pack stays allowed. An invalid one is an error.
+// as the gates read them. An invalid one is an error.
 function passThroughErrors(settings) {
   const errors = new Set(), rules = settings.effective.rules, merged = settings.merged ?? {};
-  for (const [check, field] of [[validateIdeaGate, 'ideaGate'], [validateResearchGate, 'researchGate'], [validatePolishGate, 'polishGate']])
+  for (const [check, field] of [[validateIdeaGate, 'ideaGate'], [validateResearchGate, 'researchGate']])
     try { check(merged[field]); } catch (error) { errors.add(`rules: ${error.message}`); }
-  if (rules) for (const [check, field, key] of [[validateIdeaGate, 'ideaGate', 'ideaSince'], [validateResearchGate, 'researchGate', 'researchSince'], [validatePolishGate, 'polishGate', 'polishSince']])
-    if (!(key === 'polishSince' && rules[key] === null))
-      try { check({ since: rules[key] }); } catch (error) { errors.add(`rules: ${error.message}`); }
+  if (rules) for (const [check, field, key] of [[validateIdeaGate, 'ideaGate', 'ideaSince'], [validateResearchGate, 'researchGate', 'researchSince']])
+    try { check({ since: rules[key] }); } catch (error) { errors.add(`rules: ${error.message}`); }
   return [...errors];
 }
 // The QA recipe source as the other pack would find it: the product's own recipe, or that pack's registry.

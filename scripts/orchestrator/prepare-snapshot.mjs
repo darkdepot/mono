@@ -6,7 +6,6 @@ import crypto from 'node:crypto';
 import { atomicJson, isMain, readJson } from '../runtime.mjs';
 import { unwrapMcpPayload, entityTypeOf, extractEntities, normalizeProjectEntity, normalizeIssueEntity } from '../linear-tools.mjs';
 import { checkResearchSnapshot, isDirectIdeaApproval, parsePackageStart, readCommentDump, recordTime } from '../idea-gate.mjs';
-import { extractBlockedBy } from '../polish-gate.mjs';
 import { dispatchIdea } from './command-state.mjs';
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 
@@ -16,6 +15,27 @@ const sha256 = v => crypto.createHash('sha256').update(v, 'utf8').digest('hex');
 const writeText = (f, t) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t, 'utf8'); };
 const normLang = raw => ({ Russian: 'ru', English: 'en' })[raw] ?? (['ru', 'en'].includes(raw) ? raw : 'ru');
 
+// The issue keys this issue is blocked by, from any shape Linear returns.
+function extractBlockedBy(issue) {
+  if (Array.isArray(issue?.blockedBy)) {
+    return issue.blockedBy.map(entry => typeof entry === 'string' ? entry : entry?.identifier ?? entry?.id).filter(Boolean);
+  }
+  if (Array.isArray(issue?.relations?.blockedBy)) {
+    return issue.relations.blockedBy.map(entry => typeof entry === 'string' ? entry : entry?.identifier ?? entry?.id).filter(Boolean);
+  }
+  const relList = Array.isArray(issue?.relations) ? issue.relations
+    : (Array.isArray(issue?.relations?.items) ? issue.relations.items : null);
+  if (relList) {
+    return relList
+      .filter(rel => rel !== null && typeof rel === 'object' && (
+        (rel.relationType === 'blockedBy' && rel.direction !== 'outbound') ||
+        (rel.relationType === 'blocks' && rel.direction === 'inbound')
+      ))
+      .map(rel => typeof rel.issue === 'string' ? rel.issue : (rel.issue?.identifier ?? rel.issue?.id))
+      .filter(Boolean);
+  }
+  return [];
+}
 function loadCommentsViaDump(projectUuid, rawPages, inDir) {
   if (inDir && fs.existsSync(path.join(inDir, 'comments-1.json')) && fs.existsSync(path.join(inDir, 'comments-1.request.json'))) {
     return readCommentDump(inDir, { entityType: 'Project', entityId: projectUuid });
