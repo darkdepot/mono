@@ -12,7 +12,7 @@ import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount
 import { checkTrace, checkTraceSources, worstStatus, codexItems, codexWindows, visible, completedTrace, codexTerminals } from './skills-trace.mjs';
 import { traceRows, textStageTurns } from './skills-probe.mjs';
 import { isDeepStrictEqual } from 'node:util';
-import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, shellQuote, isWrite } from './skills-boundary.mjs';
+import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, shellQuote, isWrite } from './skills-boundary.mjs';
 
 import { dialogueMode, testedVersion, permittedStages, driverStageNames } from './skills-stage-driver.mjs';
 
