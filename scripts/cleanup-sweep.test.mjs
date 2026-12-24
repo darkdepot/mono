@@ -132,7 +132,10 @@ test("MONO-1180 the rest of an interrupted removal goes on the next pass, but no
 test("MONO-1180 review folders go only with a retired owner and only when nobody works in them", async t => {
   const f = makeFixture(t), done = f.task("MONO-1", { mode: "retry" }), active = f.task("MONO-2", { retired: false });
   const dir = name => path.join(done.evidenceRoot, "review-sessions", name);
-  writeJson(path.join(dir("done"), "sessions.json"), { pinsFile: done.pinsFile });
+  const id = "01a2a63b-3291-7420-9868-000000000001", bin = path.join(f.scratch, "bin"), log = path.join(f.scratch, "deleted.log"), savedPath = process.env.PATH;
+  writeFile(path.join(bin, "codex"), `#!/bin/sh\necho "$*" >> '${log}'\n`); fs.chmodSync(path.join(bin, "codex"), 0o700);
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`; t.after(() => { process.env.PATH = savedPath; });
+  writeJson(path.join(dir("done"), "sessions.json"), { pinsFile: done.pinsFile, roles: { "code-review": { engine: "codex", sessionId: id } } });
   writeJson(path.join(dir("active"), "sessions.json"), { pinsFile: active.pinsFile });
   writeJson(path.join(dir("in-use"), "sessions.json"), { pinsFile: done.pinsFile });
   await waiter(t, dir("in-use"));
@@ -141,6 +144,8 @@ test("MONO-1180 review folders go only with a retired owner and only when nobody
   assert.deepEqual(["done", "active", "in-use", "unowned"].map(name => fs.existsSync(dir(name))), [false, true, true, true]);
   assert.equal(result.unownedReviews, 1);
   assert.match(summaryLine(f.root), /папок ревью без хозяина 1\.$/u);
+  for (let n = 0; n < 100 && !fs.existsSync(log); n += 1) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(fs.readFileSync(log, "utf8"), `delete --force ${id}\n`, "the kept conversation goes with its folder");
 });
 
 test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositories and open passes stay", async t => {

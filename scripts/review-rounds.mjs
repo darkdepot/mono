@@ -6,7 +6,9 @@ import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { atomicJson, baseModelConfig, canonical, digest, ensureNoIndexMarker, findMonoStateRoot, readJson, lockTreeDead, syncDir, processInfo, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import os from "node:os";
+import { spawn } from "node:child_process";
+import { atomicJson, baseModelConfig, canonical, digest, readJson, lockTreeDead, syncDir, processInfo, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
@@ -2170,6 +2172,17 @@ export function reviewGroupStore(evidenceRoot, { head, base, contractDigest, pin
 // MONO-1101: host-owned reviewer session store across rounds for the same attempt/base/contract.
 // Lets round 2+ resume the reviewer CLI session with a delta-only prompt instead of rebuilding full context.
 // Disabled whenever host verification runs untrusted worker code on the host; cleared on clean/recheck.
+// Codex keeps every conversation in the user's own history, so Mono deletes the ones it started. Detached: the command
+// takes seconds and a failure only leaves one small transcript behind.
+export function dropCodexSession(entry) {
+  if (entry?.engine !== "codex" || entry.codexHome || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(entry.sessionId ?? "")) return;
+  try {
+    const child = spawn("codex", ["delete", "--force", entry.sessionId], { cwd: os.tmpdir(), detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+  } catch {}
+}
+export const dropCodexSessions = saved => Object.values(saved?.roles ?? {}).forEach(dropCodexSession);
 export const reviewSessionsDirectory = evidenceRoot => path.join(evidenceRoot, "review-sessions");
 export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contractDigest }, { hostVerification = false } = {}) {
   if (!/^[a-f0-9]{40}$/.test(base ?? "") || typeof contractDigest !== "string") {
@@ -2183,7 +2196,6 @@ export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contra
     put: () => {},
     delete: () => {},
     clear: () => {},
-    codexHome: () => null,
   };
   if (hostVerification) return disabled;
   const scopeKey = digest({ pinsFile: pinsFile ?? null, base, contractDigest });
@@ -2227,30 +2239,20 @@ export function reviewSessionStore(evidenceRoot, { pinsFile = null, base, contra
     put(role, entry) {
       if (!role || !entry || typeof entry.sessionId !== "string" || !entry.sessionId.trim()) return;
       const roles = readState();
+      if (roles[role]?.sessionId !== entry.sessionId) dropCodexSession(roles[role]);
       roles[role] = { ...entry, updatedAt: new Date().toISOString() };
       writeState(roles);
     },
     delete(role) {
       const roles = readState();
       if (!Object.hasOwn(roles, role)) return;
+      dropCodexSession(roles[role]);
       delete roles[role];
       writeState(roles);
     },
     clear() {
+      dropCodexSessions({ roles: readState() });
       fs.rmSync(directory, { recursive: true, force: true });
-    },
-    codexHome(role) {
-      ensureDir();
-      // Attribute the folder before the first put so a killed review can still be cleaned on retire.
-      if (!lstat(file)) writeState({});
-      const stateRoot = findMonoStateRoot(evidenceRoot);
-      if (stateRoot) ensureNoIndexMarker(stateRoot);
-      const safeRole = String(role || "reviewer").replace(/[^A-Za-z0-9_.-]/g, "_");
-      const home = path.join(directory, `codex-home-${safeRole}.noindex`);
-      const st = lstat(home);
-      if (st && (!st.isDirectory() || st.isSymbolicLink())) fs.rmSync(home, { recursive: true, force: true });
-      fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-      return home;
     },
   };
 }

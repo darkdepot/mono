@@ -203,23 +203,21 @@ test('MONO-1101: Codex roleInvocation supports persistent session + exec resume,
   const roles = resolveReviewRoles({}, PACK_ROOT);
   const codexRoute = roles['code-review-checker'];
   const schemaFile = path.join(PACK_ROOT, 'scripts/code-review/reviewer.schema.json');
-  const persistHome = path.join(scratch, 'persist-home');
 
   const inv1 = roleInvocation('code-review', codexRoute, {
-    scratch, worktree: env.repo, schemaFile, sessionPersistence: true, codexHome: persistHome,
+    scratch, worktree: env.repo, schemaFile, sessionPersistence: true,
   });
   assert.equal(inv1.args.includes('--ephemeral'), false, 'persistent Codex session omits --ephemeral');
-  assert.equal(inv1.env.CODEX_HOME, persistHome);
-  assert.equal(fs.lstatSync(path.join(persistHome, 'auth.json')).isSymbolicLink(), true);
+  assert.equal(inv1.env.CODEX_HOME, sourceHome, 'review runs in the regular Codex folder');
 
   const inv2 = roleInvocation('code-review', codexRoute, {
-    scratch, worktree: env.repo, schemaFile, sessionPersistence: true, resumeSessionId: 'thread-abc-123', codexHome: persistHome,
+    scratch, worktree: env.repo, schemaFile, sessionPersistence: true, resumeSessionId: 'thread-abc-123',
   });
   assert.equal(inv2.args[0], 'exec');
   assert.equal(inv2.args[1], 'resume');
   assert.equal(inv2.args.at(-2), 'thread-abc-123');
   assert.equal(inv2.args.at(-1), '-');
-  assert.equal(inv2.env.CODEX_HOME, persistHome);
+  assert.equal(inv2.env.CODEX_HOME, sourceHome);
 
   // Verify transparent fallback to fresh when resume fails on round 2.
   const contract = '# MONO-1101\nFallback contract.\n';
@@ -268,6 +266,32 @@ test('MONO-1101: Codex roleInvocation supports persistent session + exec resume,
   ]);
   assert.equal(r2.costs.some(c => c.resumeFallback === true), true);
   assert.equal(r2.costs.some(c => c.resumed !== true && c.failure !== true), true);
+});
+
+test('MONO-1182: a Codex conversation cut off inside a character is still deleted', async t => {
+  const env = initRepo(t, 'mono-codex-cut-');
+  const head = env.commit({ 'a.mjs': 'export const a = 2;\n' }, 'r1');
+  const bin = path.join(env.scratch, 'bin'), log = path.join(env.scratch, 'deleted.log'), id = '01a2a63b-3291-7420-9868-000000000001';
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('node:fs'), args = process.argv.slice(2);
+if (args[0] === 'delete') { fs.appendFileSync(${JSON.stringify(log)}, args.join(' ') + '\\n'); process.exit(0); }
+process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '${id}' }) + '\\n');
+process.stdout.write(Buffer.from([0x22, 0xd1]), () => process.exit(1));
+`, { mode: 0o700 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  t.after(() => { process.env.PATH = savedPath; });
+  const contract = '# MONO-1182\nReturn 2.\n', roles = resolveReviewRoles({}, PACK_ROOT);
+  const store = reviewSessionStore(env.evidenceRoot, { pinsFile: '/tmp/cut.json', base: env.base, contractDigest: digest(contract) });
+  const result = await runReviewRound({
+    worktree: env.repo, head, base: env.base, contract, risk: 'risky', packRoot: PACK_ROOT,
+    roles: { 'code-review': roles['code-review-checker'], 'code-review-checker': roles['code-review'] },
+  }, { sessionStore: store, secondMs: 1 });
+  assert.equal(result.outcome, 'not-reviewed');
+  const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []);
+  for (let n = 0; n < 100 && lines().length < 2; n += 1) await new Promise(done => setTimeout(done, 50));
+  assert.deepEqual(lines(), [`delete --force ${id}`, `delete --force ${id}`], 'both failed attempts clean up');
 });
 
 test('MONO-1101: non-Mono ciVerification and CI-fix rounds start review in parallel with CI without waiting serially', async t => {

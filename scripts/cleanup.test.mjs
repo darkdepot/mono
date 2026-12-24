@@ -80,20 +80,26 @@ test("MONO-1176 removeReviewSessions reports an unremovable folder without throw
   } finally { fs.chmodSync(blocked, 0o700); }
 });
 
-test("MONO-1176 reviewSessionStore codexHome attributes the folder before first put and keeps put/get working", t => {
-  const scratch = makeScratch(t), evidenceRoot = path.join(scratch, "evidence");
-  const pinsFile = path.join(scratch, "root", "dispatch", "MONO-1-a1", "pins.json");
+test("MONO-1182 Mono deletes its own Codex conversations when it forgets them", async t => {
+  const scratch = makeScratch(t), evidenceRoot = path.join(scratch, "evidence"), bin = path.join(scratch, "bin"), log = path.join(scratch, "deleted.log");
+  const pinsFile = path.join(scratch, "root", "dispatch", "MONO-1-a1", "pins.json"), savedPath = process.env.PATH;
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\necho "$*" >> '${log}'\n`, { mode: 0o700 });
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  t.after(() => { process.env.PATH = savedPath; });
+  const id = n => `01a2a63b-3291-7420-9868-00000000000${n}`;
   const store = reviewSessionStore(evidenceRoot, { pinsFile, base: BASE, contractDigest: CONTRACT });
-  const home = store.codexHome("code-review");
-  assert.equal(fs.existsSync(home), true);
-  assert.equal(JSON.parse(fs.readFileSync(store.file, "utf8")).pinsFile, pinsFile);
-  assert.equal(store.get("code-review"), null);
-  store.put("code-review", { sessionId: "sess-1", head: "b".repeat(40) });
-  assert.equal(store.get("code-review")?.sessionId, "sess-1");
-  assert.equal(store.codexHome("code-review"), home);
-  assert.equal(store.get("code-review")?.sessionId, "sess-1");
-  assert.deepEqual(removeReviewSessions({ evidenceRoot, pinsFile }), { removed: 1, failed: [] });
-  assert.equal(fs.existsSync(store.directory), false);
+  const put = (n, role = "code-review", extra = {}) => store.put(role, { engine: "codex", sessionId: id(n), ...extra });
+  put(1); put(1); // the resumed conversation is kept
+  put(2); // replaced: 1 goes
+  store.delete("code-review"); // 2 goes
+  put(3); store.clear(); // 3 goes
+  put(4); put(5, "claude", { engine: "claude" }); put(6, "older", { codexHome: "/old/codex-home" });
+  assert.deepEqual(removeReviewSessions({ evidenceRoot, pinsFile }), { removed: 1, failed: [] }); // 4 goes, 5 and 6 are not ours to delete here
+  const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").sort() : []);
+  for (let n = 0; n < 100 && lines().length < 4; n += 1) await new Promise(done => setTimeout(done, 50));
+  await new Promise(done => setTimeout(done, 200));
+  assert.deepEqual(lines(), [1, 2, 3, 4].map(n => `delete --force ${id(n)}`));
 });
 
 const CLEANUP_SCRIPT = path.resolve("scripts/cleanup.mjs");

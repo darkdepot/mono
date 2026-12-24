@@ -16,7 +16,7 @@ function decodeChildBytes(value) {
 
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, RECHECK_ROUND, helperTiming } from './timing.mjs';
-import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
+import { dropCodexSession, hostGroupState, stopHostGroup } from './review-rounds.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const knownDangerCase = value => value !== 'unknown' && DANGER_CASES.includes(value) ? value : null;
@@ -410,7 +410,7 @@ function disposableReviewClone(repo, policy, { scratch, head } = {}) {
     throw error;
   }
 }
-export function roleInvocation(role, route, { scratch, worktree, sourceRepo = null, head = null, schemaFile, sessionPersistence = false, resumeSessionId = null, codexHome = null }) {
+export function roleInvocation(role, route, { scratch, worktree, sourceRepo = null, head = null, schemaFile, sessionPersistence = false, resumeSessionId = null }) {
   // Inherit normal host session settings without narrowing rights or touching global host configs.
   const env = { ...process.env };
   const policyTarget = sourceRepo && fs.existsSync(sourceRepo) ? sourceRepo : worktree;
@@ -433,18 +433,6 @@ export function roleInvocation(role, route, { scratch, worktree, sourceRepo = nu
     role, engine: route.engine, family: route.provider.id, model: route.model, servedModel: null,
   } };
   if (route.engine === 'codex') {
-    if (sessionPersistence && codexHome) {
-      fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
-      const sourceHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-      for (const name of ['auth.json', 'config.toml']) {
-        const src = path.join(sourceHome, name);
-        const dst = path.join(codexHome, name);
-        if (fs.existsSync(src) && !fs.lstatSync(dst, { throwIfNoEntry: false })) {
-          try { fs.symlinkSync(src, dst); } catch {}
-        }
-      }
-      env.CODEX_HOME = codexHome;
-    }
     if (resumeSessionId) {
       return { ...common, command: 'codex', args: ['exec', 'resume', '--skip-git-repo-check', '--json',
         '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
@@ -665,7 +653,7 @@ export function runInvocation(
           if (code !== 0 || exceeded) throw Object.assign(new Error(`role failed (${outputLimit ? 'output limit' : code}); no response admitted`),
             { rawAnswer: result.stdout, stderrText: result.stderr, exceeded, timedOut: false, outputLimit, processFailure: true, infra: exceeded ? null : streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr) });
           resolve(result);
-        } catch (error) { error.interrupted = interrupted; reject(error); }
+        } catch (error) { error.interrupted = interrupted; error.outputHead = Buffer.concat(stdout).subarray(0, 4096).toString('latin1'); reject(error); }
       });
       // A collector's check records each reviewer group in its started file before releasing it, so retire can stop it
       // even after the gate died. An unrecorded leader never starts the role and exits on the closed input.
@@ -683,13 +671,13 @@ export function runInvocation(
       child.stdin.end(prompt);
     });
 }
-async function executeRole({ role, route, prompt, worktree, sourceRepo = null, head = null, packRoot, stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000, stallSec = stallNotifyMs / 1000, onStall, signal = null, grants = [], sessionPersistence = false, resumeSessionId = null, codexHome = null, makeScratch = prefix => decisionScratch(prefix, grants) }) {
+async function executeRole({ role, route, prompt, worktree, sourceRepo = null, head = null, packRoot, stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000, stallSec = stallNotifyMs / 1000, onStall, signal = null, grants = [], sessionPersistence = false, resumeSessionId = null, makeScratch = prefix => decisionScratch(prefix, grants) }) {
   if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
   const scratch = makeScratch('mono-review-role-');
   let captured = '', capturedErr = '', boundary = null, reviewGitClone = null;
   try {
     const schemaFile = reviewRoleAsset(packRoot, `${ROLE_FILES[role]}.schema.json`);
-    const invocation = roleInvocation(role, route, { scratch, worktree, sourceRepo, head, schemaFile, sessionPersistence, resumeSessionId, codexHome });
+    const invocation = roleInvocation(role, route, { scratch, worktree, sourceRepo, head, schemaFile, sessionPersistence, resumeSessionId });
     reviewGitClone = invocation.reviewGitClone ?? null;
     boundary = invocation.boundary;
     const started = Date.now();
@@ -718,6 +706,9 @@ async function executeRole({ role, route, prompt, worktree, sourceRepo = null, h
     // MONO-504: a CLI that exits cleanly on a failed turn (an overloaded model, a rate limit) names that cause too.
     if (!error.processFailure && !error.infra) error.infra = streamFailureCause(error.rawAnswer);
     if (boundary) observeServedModels(boundary, error.rawAnswer);
+    // A failed first turn is never resumed, so its saved conversation goes at once.
+    if (route.engine === 'codex' && sessionPersistence && !resumeSessionId)
+      dropCodexSession({ engine: 'codex', sessionId: /"thread_id":\s*"([^"]+)"/.exec(error.outputHead ?? error.rawAnswer)?.[1] });
     // An expired or missing login is named from the actual CLI output, never a bare «role failed (N)».
     if (route.engine === 'claude' && !error.interrupted && !error.exceeded &&
         (error.loginFailure || claudeLoginFailure({ stdout: error.rawAnswer, stderr: error.stderrText ?? capturedErr }))) {
@@ -1243,7 +1234,6 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
       const route = roles[role];
       const cost = { role, engine: route.engine, model: route.model, family: route.provider.id, ...(group ? { group } : {}) };
       const persist = Boolean(allowSession && sessionStore?.enabled);
-      const codexHome = persist && route.engine === 'codex' ? sessionStore.codexHome(role) : null;
       if (persist && resumePrompt && promptSize(resumePrompt) <= limitFor(role)) {
         const saved = sessionStore.get(role);
         const canResume = Boolean(
@@ -1254,7 +1244,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
           saved.contractDigest === contractDigest &&
           saved.head === previous &&
           text(saved.sessionId) &&
-          (route.engine !== 'codex' || (text(saved.codexHome) && fs.existsSync(saved.codexHome))),
+          !saved.codexHome, // saved by an older Mono in its own Codex folder
         );
         if (canResume) {
           let started;
@@ -1265,7 +1255,6 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
               role, route, worktree: exported.root, sourceRepo: worktree, head, packRoot,
               prompt: timing() + resumePrompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants,
               sessionPersistence: true, resumeSessionId: saved.sessionId,
-              ...(route.engine === 'codex' ? { codexHome: saved.codexHome } : {}),
             });
             const parsed = parse(resumed?.response, 1);
             if (validateParsed && !validateParsed(parsed)) throw new Error('resumed review coverage incomplete; falling back to fresh session');
@@ -1274,7 +1263,6 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
               role, engine: route.engine, model: route.model, effort: route.effort,
               sessionId: text(resumed?.sessionId) ? resumed.sessionId : saved.sessionId,
               head, base, contractDigest,
-              ...(route.engine === 'codex' ? { codexHome: saved.codexHome } : {}),
             });
             onAnswer?.(resumed?.response);
             return parsed;
@@ -1294,7 +1282,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
           result = await runRole({
             role, route, worktree: exported.root, sourceRepo: worktree, head, packRoot,
             prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants,
-            ...(persist ? { sessionPersistence: true, ...(codexHome ? { codexHome } : {}) } : {}),
+            ...(persist ? { sessionPersistence: true } : {}),
           });
           answered = true;
           costs.push({ ...cost, attempt, elapsedMs: result?.elapsedMs ?? null, usage: result?.usage ?? null, boundary: result?.boundary ?? null });
@@ -1303,13 +1291,13 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
             sessionStore.put(role, {
               role, engine: route.engine, model: route.model, effort: route.effort,
               sessionId: result.sessionId, head, base, contractDigest,
-              ...(codexHome ? { codexHome } : {}),
             });
           }
           onAnswer?.(result?.response);
           return parsed;
         } catch (error) {
           // A malformed or failed answer is retried once; an interrupted role is never relaunched.
+          if (persist && answered) dropCodexSession({ engine: route.engine, sessionId: result?.sessionId });
           const reason = clipped(String(error?.message ?? error)).text, interrupted = error?.interrupted === true;
           const cause = roleFailureCause(error, { answered, slept: started !== undefined && gap(wall, mono) });
           if (!answered) costs.push({ ...cost, attempt, elapsedMs: started === undefined ? 0 : Date.now() - started, usage: null, boundary: error?.boundary ?? null, failure: true });

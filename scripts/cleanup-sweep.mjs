@@ -12,7 +12,7 @@ import { retireFiles } from "./orchestrator/command-state.mjs";
 import { isOwnedCanonicalDir } from "./orchestrator/launch.mjs";
 import { bindingsDirPath, listStagedReleases, readCurrentRelease, withPointerLock } from "./pack-releases.mjs";
 import { cleanQaWorkspace, finishedWorkspaceIds, WORKSPACE_FILE_RE } from "./qa-workspace.mjs";
-import { reviewSessionsDirectory } from "./review-rounds.mjs";
+import { dropCodexSessions, reviewSessionsDirectory } from "./review-rounds.mjs";
 
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u, ATTEMPT_RE = /^([A-Z][A-Z0-9]*-\d+)-a([1-9]\d*)$/u, HEX40_RE = /^[0-9a-f]{40}$/u;
 const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"];
@@ -200,14 +200,14 @@ async function sweepLocked(root, { dryRun, askMerged }) {
   for (const evidenceRoot of new Set(attempts.map(item => item.evidenceRoot).filter(dir => typeof dir === "string" && path.isAbsolute(dir)))) {
     const dir = reviewSessionsDirectory(evidenceRoot);
     for (const name of namesOf(dir)) await step(path.join(dir, name), {}, () => {
-      const target = path.join(dir, name), pinsFile = readPlainJson(path.join(target, "sessions.json")).data?.pinsFile;
+      const target = path.join(dir, name), saved = readPlainJson(path.join(target, "sessions.json")).data, pinsFile = saved?.pinsFile;
       const owner = attempts.find(item => pinsFile === path.join(root, "dispatch", item.name, "pins.json"));
       if (typeof pinsFile !== "string") counts.unownedReviews += 1;
       if (!owner?.retired || !isOwnedCanonicalDir(target)) return;
       const busy = checkBusy(target, dryRun ? snapshot : readBusySnapshot(), "review folder");
       if (!busy.ok) { record({ path: target, action: "keep", reason: busy.reason }, owner); return; }
       const stats = dryRun ? {} : measureTree(target);
-      if (!dryRun) fs.rmSync(target, { recursive: true, force: true });
+      if (!dryRun) { dropCodexSessions(saved); fs.rmSync(target, { recursive: true, force: true }); }
       record({ path: target, action: "remove", reason: "review folder of a retired attempt", ...stats }, owner);
     });
   }
