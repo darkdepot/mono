@@ -164,7 +164,7 @@ export function openQaPass(input) {
 }
 
 // Starts a pass or continues the open one. Same key: resume from the first item without a result. Another key
-// (build, recipe, expectations): the open file is closed as superseded and a full pass starts with a new number.
+// (build, recipe, expectations): the open file is closed as superseded and the current list starts from nothing under a new number.
 export function startPass({ root, config, issue, head, scope, resumeLaunch, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
   // MONO-529 (review 3): the expectations are read under the task mutex, so a start delayed past a newer publish and
@@ -312,7 +312,7 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
   if (expected.screenDesigns !== undefined && screenPassIssues(issue, scope, expected.build, expected.screenDesigns).some(key => !screenLocks.includes(key)))
     return { action: "waiting", reason: "screen sources changed while settling; retry with the current build" };
   if (!sameKey(progress.key, progressKey({ config, issue, head, scope, expected })))
-    return { action: "waiting", reason: "the pass key changed since the pass started; start a full pass" };
+    return { action: "waiting", reason: "the pass key changed since the pass started; start a new pass on its current list" };
   const reportFile = path.join(path.dirname(file), `${scope}-report.json`);
   let report, cert;
   try { report = reportBytes ?? fs.readFileSync(reportFile); cert = reportCertificate(JSON.parse(report)); }
