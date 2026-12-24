@@ -96,9 +96,13 @@
 
 1. Назови сессию, войди по [Mono в Linear Workbench](workbench.md) и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
 2. Подготовь ожидания по [правилам Workbench](workbench.md) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани через `qa.mjs publish --part expected`.
-3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](workbench.md#модель-этапа)) и открой проход: `qa.mjs open --config <config> --family claude --model <модель> --effort <усилие> --target <target> --main-video <evidenceRoot>/<scope>-main.mp4` (для `no-behavior` вместо видео `--video-omission-reason <причина>`). При отказе по модели или усилию рецепт не запускай: верни оркестратору текст отказа, он откроет сессию на названной модели.
-4. Проведи проход, передавая `--launch-id <launch.id>` в `copy`, `progress` и `publish --part report`. После паузы или остановки сначала выполни `check-owner`, как в разделе ниже, затем `progress start`.
-5. Закрой проход через `progress settle`, сам опубликуй тело из `publication-body` и видео, прочитай их обратно и выполни `confirm-publication`. `verify-claude` и `publication-claude-*` нужны только помощнику.
+3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](workbench.md#модель-этапа)) и открой проход: `qa.mjs open --config <config> --family claude --model <модель> --effort <усилие> --target <target> --main-video <evidenceRoot>/<scope>-main.mp4` (для `no-behavior` вместо видео `--video-omission-reason <причина>`). Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
+4. Проведи проход, передавая `--launch-id <launch.id>` в `copy`, `progress` и `publish --part report`. После паузы или остановки сначала выполни `check-owner`, как в разделе ниже, затем `progress start` (кроме короткой проверки).
+5. Сохрани отчёт через `publish --part report`, закрой и подтверди проход сам. Если есть отчёт Ship, добавь `--ship-report <file>` там, где он указан:
+   - **С видео**: `progress settle --config <config> --launch-id <launch.id> [--ship-report <file>]`, затем опубликуй комментарий с телом из `publication-body --launch-id <launch.id>` и главное видео в ресурсах задачи. Прочитай их обратно, скачай видео и выполни `confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <file> --attachment-id <id> --downloaded-file <path>`.
+   - **Короткая проверка (`no-behavior`)**: команд `progress` нет, проход закрывает сам отчёт. Опубликуй комментарий с телом из `publication-body --launch-id <launch.id>` без вложения, прочитай его обратно и выполни `confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <file> [--ship-report <file>]`.
+
+   `verify-claude` и `publication-claude-*` нужны только помощнику.
 
 ## Сессия владельца
 
