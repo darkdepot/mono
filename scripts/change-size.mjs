@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 export const TSHIRT_SIZES = Object.freeze(["XS", "S", "M", "L", "XL"]);
 export const TSHIRT_THRESHOLDS = Object.freeze({ XS: 50, S: 200, M: 500, L: 800, XL: 1000 });
 export const OVER_XL = "больше XL";
-export const SIZE_THRESHOLDS = Object.freeze({ lines: 1000, files: 50, taskChanges: 2 });
+export const SIZE_THRESHOLDS = Object.freeze({ lines: 600, files: 50, taskChanges: 2 });
 
 export const LOCK_SUFFIX = ".lock";
 export const LOCK_FILENAMES = Object.freeze([
@@ -599,7 +599,7 @@ export function formatSizeLine(size) {
 
 export function formatSizeWarningReasons(size) {
   return sizeReasons(size).map(reason => {
-    if (reason === "lines") return `строк ${size.lines} > ${SIZE_THRESHOLDS.lines} (${OVER_XL})`;
+    if (reason === "lines") return `строк ${size.lines} > ${SIZE_THRESHOLDS.lines}${size.lines > TSHIRT_THRESHOLDS.XL ? ` (${OVER_XL})` : ""}`;
     if (reason === "files") return `файлов ${size.files} > ${SIZE_THRESHOLDS.files}`;
     if (reason === "taskChanges") return `смен задачи ${size.taskChanges} > ${SIZE_THRESHOLDS.taskChanges}`;
     return `прежний флаг oversized (${size.lines} строк, ${size.files} файлов, ${size.taskChanges} смен задачи)`;
