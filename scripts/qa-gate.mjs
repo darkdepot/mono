@@ -18,20 +18,11 @@ const kinded = items => Array.isArray(items) && items.some(item => item?.kind !=
 export { qaRecipeSource };
 const POLISH_LABEL = 'Доводка';
 
-// MONO-532 (U7, R9): the tester before merge is on by default. The host never takes a worker-written date for an
-// exception: the install of the release that turned it on (pack-install.mjs or `qa-setup.mjs installed`) records, once
-// per product state root, whether the product had a recipe then and which attempts had a confirmed green Ship at that
-// moment (`green`: issue and head, read by the host). Such an attempt keeps the earlier order to the end: without a
-// recipe then it merges without the tester, even when a recipe was written since. The recipe setup (qa-setup.mjs)
-// records the same list when it writes the recipe: those attempts merge as before the write (`pending`), so the task
-// that set it up is never held afterwards. An attempt in neither list, or a root without the records, gets the new order.
-export const TESTER_DEFAULT_FILE = 'qa/tester-default.json';
-export const SETUP_LOG = 'qa/setup.json';
 export const TESTER_LINES = {
   'on-request': 'тестировщик по запросу',
   setup: 'тестировщик ещё не настроен',
-  pending: 'тестировщик ещё не настроен',
-  earlier: 'тестировщик не подключён',
+  ask: 'тестировщик не включён, нужен ответ владельца',
+  off: 'владелец отключил тестировщика',
   release: 'тестировщик проверит выпуск целиком',
   'no-risk': 'риск задачи не записан, тестировщик проверит её в выпуске',
 };
@@ -52,34 +43,15 @@ function lastPinsFile(root, issue) {
     .map(name => Number(name.slice(issue.length + 2))).filter(Number.isInteger);
   return path.join(root, 'dispatch', `${issue}-a${Math.max(...attempts)}`, 'pins.json');
 }
-const listed = (rows, issue, head) => Array.isArray(rows) && sha(head) && rows.some(row => row?.issue === issue && row.head === head);
-export function testerDefault(root) {
-  if (!root) return null;
-  try {
-    const value = read(path.join(root, TESTER_DEFAULT_FILE));
-    return Number.isFinite(Date.parse(value?.since)) && typeof value.connected === 'boolean' ? value : null;
-  } catch { return null; }
-}
-// Attempts green when the recipe was set up: an intent (`writing`, saved before the recipe) counts like the finished
-// entry, so a setup stopped between the two writes strands nobody.
-const greenAtSetup = (root, issue, head) => {
-  try {
-    const attempts = read(path.join(root, SETUP_LOG)).attempts;
-    const refused = new Set(attempts.filter(row => row?.outcome === 'refused').map(row => row.id));
-    return attempts.some(row => ['writing', 'written'].includes(row?.outcome) && !refused.has(row.id) && listed(row.green, issue, head));
-  } catch { return false; }
-};
 // How the tester stands before merge for this product and attempt: `gate` (recipe, switch on, risky and not a release),
 // `release` (ordinary risk or pack release: checked at release), `no-risk` (no host-recorded risk: checked at release),
-// `on-request` (switched off), `setup` (on without a recipe), `earlier` (held by the earlier order) or `pending`
-// (green before the agent wrote the recipe).
-export function testerMode(config, { root, issue, head } = {}) {
+// `on-request` (switched off before merge), `off` (the owner declined QA), `ask` (no recipe and no answer yet) or
+// `setup` (the owner agreed, the agent composes the recipe). A product with a recipe already has the owner's consent.
+export function testerMode(config, { root, issue } = {}) {
   const recipe = qaRecipeSource(config);
+  if (config.qa?.enabled === false) return 'off';
   if (!qaBeforeMerge(config)) return 'on-request';
-  const record = testerDefault(root);
-  if (record?.connected === false && listed(record.green, issue, head)) return 'earlier';
-  if (!recipe) return 'setup';
-  if (root && greenAtSetup(root, issue, head)) return 'pending';
+  if (!recipe) return config.qa?.enabled === true ? 'setup' : 'ask';
   return taskTesterMode(root, issue);
 }
 
@@ -88,14 +60,14 @@ const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(
     ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 
 // MONO-484: carried QA items are bound to the effective recipe, not only to its source category.
-// Gate switches (beforeMerge, earlyStart, screenCheck) are not part of the recipe.
+// Gate switches (enabled, beforeMerge, earlyStart, screenCheck) are not part of the recipe.
 export function qaRecipeDigest(config) {
   const source = qaRecipeSource(config);
   if (!source) throw new Error('QA: no recipe to fingerprint');
   let recipe;
   if (source === 'config') {
     // MONO-528 (U1): declared simulator seats are not the recipe either; forbiddenActions and the rest are.
-    const { beforeMerge, earlyStart, screenCheck, seats, ...rest } = config.qa;
+    const { enabled, beforeMerge, earlyStart, screenCheck, seats, ...rest } = config.qa;
     recipe = canonical(rest);
   } else {
     const lines = fs.readFileSync(registry, 'utf8').split('\n');
@@ -153,9 +125,9 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
   try {
     const recipeSource = qaRecipeSource(config);
     // MONO-532 (R9), MONO-1135: the merge goes on without the tester, with its line: switched off (on request and
-    // before a release), ordinary/release or unrecorded risk (checked at release), earlier order, or no recipe yet.
+    // before a release), ordinary/release or unrecorded risk (checked at release), declined, not agreed or no recipe yet.
     // The polish closure on main (`main-final`) and `ungatedTester` (`forceGate`) read passes for any risk.
-    const tester = forceGate ? 'gate' : testerMode(config, { root, issue, head });
+    const tester = forceGate ? 'gate' : testerMode(config, { root, issue });
     if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
       return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;

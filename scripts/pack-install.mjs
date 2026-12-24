@@ -14,7 +14,6 @@ import { isBenchRoot, inspectBenchRoot, verifyQuiescence, readSystemArgv } from 
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { readConfigFile, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
-import { recordTesterDefault } from './qa-setup.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
@@ -1022,10 +1021,6 @@ async function restartWatcher(folder, options, expected) {
   throw new Error('fresh new-version watcher pulse unavailable');
 }
 
-// MONO-532 (U7, R9): the release that turns the tester on before merge by default (its tree carries qa-setup.mjs)
-// records, once per product state root, when it was installed (qa-setup.mjs recordTesterDefault).
-export const TESTER_DEFAULT_MARKER = 'scripts/qa-setup.mjs';
-
 export function verifyInstallQuiescence(root, roots, config, wave = false, options = {}) {
   for (const dir of roots) {
     if (dir !== root && isBenchRoot(dir) && !inspectBenchRoot(dir, options).active) continue;
@@ -2029,7 +2024,6 @@ async function installMultiPlace(input, overrides = {}) {
       recordProductCatalog(products, { home: options.home, env: options.env });
       // MONO-1090: Never start stopped watchers (registered products, active control.json, dead watcher.json,
       // and passed --watcher-config are NOT a reason to start). Snapshot ONLY watchers running right now.
-      const testerDefaultTargets = [];
       for (const dir of roots) {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
         const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => row.config).filter(value => path.isAbsolute(value ?? '')))];
@@ -2039,7 +2033,6 @@ async function installMultiPlace(input, overrides = {}) {
           throw new Error('Workbench: watcher config does not match product ' + dir);
         if (path.isAbsolute(config ?? '') && fs.existsSync(config)) {
           if (watcherOwners.has(dir)) checkWatcher(watcherOwners.get(dir), config);
-          testerDefaultTargets.push({ root: dir, config });
         }
       }
       const runningWatchers = detectRunningWatchers({
@@ -2789,13 +2782,6 @@ async function installMultiPlace(input, overrides = {}) {
         const rollbackCode = options.mode === 'rollback' ? 0 : 1;
         if (progress.phase === 'rollback') delete result.workbenchWarnings;
         Object.assign(result, { code: progress.phase === 'rollback' ? rollbackCode : 0, outcome: progress.phase === 'rollback' ? 'rolled-back' : 'installed', ...(progress.reason ? { reason: progress.reason } : {}) });
-        // A record that cannot be written never undoes the installation: the next install writes it.
-        if (result.outcome === 'installed' && expected.tree.has(TESTER_DEFAULT_MARKER)) {
-          // The moment is the installation record's (the first run of this tag), so a retry never moves it.
-          const recorded = recordTesterDefault(testerDefaultTargets, { version: expected.version, at: baseline.createdAt });
-          result.testerDefault = recorded.written;
-          if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
-        }
         delete progress.startedPlaces;
         delete progress.startedAt;
         delete progress.releaseStoreRollback;

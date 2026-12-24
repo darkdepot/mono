@@ -983,8 +983,6 @@ test('MONO-650 Deploy requires publication after a late certificate', async t =>
   const reportFile = path.join(f.dir, 'task-report.json');
   const report = fixtureReport(f);
   atomicJson(reportFile, { verdict: 'passed' });
-  const installed = spawnSync(process.execPath, [path.resolve('scripts/qa-setup.mjs'), 'installed', '--root', f.root, '--config', deploy.config], { encoding: 'utf8' });
-  assert.equal(installed.status, 0, installed.stderr);
   const prepare = () => prepareQa(f);
   atomicJson(reportFile, report);
   assert.throws(prepare, /не опубликовано/);
