@@ -11,15 +11,18 @@ let offerReady=false;
 const out=e=>process.stdout.write(JSON.stringify(e)+'\n');
 const samples=JSON.parse(fs.readFileSync(new URL('./skills-text-responses.json',import.meta.url)));
 const response=()=>samples.find(sample=>sample.id===mode)?.actual??(mode==='unclear'?'Что смущает?':mode==='correction'?'Добавлен вопрос про Codex.':'Утверждение записал.');
+// In mode "moved" the account changed between two starts of one conversation.
+const workspace=resumed=>JSON.stringify({name:mode==='moved'&&resumed?'Work':'Test Space'});
 const message='Что: колонка Источник.\nУтверждаем и начинаем Research?';
 if(args[0]==='plugin')process.exit(0);
 if(args[0]==='exec') {
  const file=path.join(home,'sessions','rollout-text-thread.jsonl');fs.mkdirSync(path.dirname(file),{recursive:true});
  const rows=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(JSON.parse):[],fresh=[];
- const item=payload=>fresh.push({type:'response_item',payload}),prompt=args.at(-1);
+ const item=payload=>fresh.push({type:'response_item',payload}),prompt=args.at(-1),confirm=prompt.startsWith('Только чтение');
+ if(confirm&&!args.includes('mcp_servers.monotest.enabled_tools=["GetCurrentUser"]'))throw new Error('workspace turn opened with other tools');
  const turnId='text-turn-'+rows.length,start=()=>fresh.push({type:'event_msg',payload:{type:'task_started',turn_id:turnId}});
- if(!userBeforeStart||!rows.length)start();
- if(!rows.length){item({type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'workspace',arguments:'{}'});item({type:'function_call_output',call_id:'workspace',output:'{"name":"Test Space"}'});}
+ if(!userBeforeStart||confirm)start();
+ if(confirm){item({type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'workspace',arguments:'{}'});item({type:'function_call_output',call_id:'workspace',output:workspace(rows.length)});}
  else {
   if(mode!=='drop-reply'||prompt==='Run text')item({type:'message',role:'user',content:[{type:'input_text',text:prompt}]});
   if(userBeforeStart)start();
@@ -33,13 +36,13 @@ if(args[0]==='exec') {
  fs.writeFileSync(file,[...rows,...fresh].map(JSON.stringify).join('\n')+'\n');
  out({type:'thread.started',thread_id:'text-thread'});out({type:'turn.completed'});process.exit(0);
 }
-// A resumed Claude session skips the workspace turn and keeps its session id.
+// A resumed Claude session keeps its session id.
 const resume=args.indexOf('--resume'),session=resume<0?'text-session':mode==='fork'?'forked-session':args[resume+1];
-let started=resume>=0;
+let started=false;
 const input=readline.createInterface({input:process.stdin});
 input.on('line',line=>{
  const e=JSON.parse(line);if(e.type!=='user')return;
- if(!started){started=true;out({type:'assistant',message:{content:[{type:'tool_use',id:'workspace',name:'mcp__monotest__GetCurrentUser',input:{}}]}});out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'workspace',content:'{"name":"Test Space"}'}]}});}
+ if(!started){started=true;out({type:'assistant',message:{content:[{type:'tool_use',id:'workspace',name:'mcp__monotest__GetCurrentUser',input:{}}]}});out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'workspace',content:workspace(resume>=0)}]}});}
  else {
   if(plan?.nativeBackground&&planTurn===1&&!offerReady)throw new Error('owner replied while background notification was pending');
   if(args.includes('--replay-user-messages')&&mode!=='drop-reply')out(e);

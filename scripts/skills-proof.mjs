@@ -34,12 +34,14 @@ export function unwrap(value) {
   return value;
 }
 // Every workspace the answer names, in any of its representations. An
-// organization without a name counts as a disagreement.
-function named(value, path) {
-  if (typeof value === 'string') try { return named(JSON.parse(value), path); } catch { return []; }
+// organization without a name or a text block that is not JSON counts as a
+// disagreement; only the header Codex exec puts before its output does not.
+const execHeader = /^Script completed(\nWall time [\d.]+ seconds\nOutput:\n?)?$/;
+function named(value, path, field) {
+  if (typeof value === 'string') try { return named(JSON.parse(value), path, field); } catch { return ['text','content','output'].includes(field) && !execHeader.test(value) ? [undefined] : []; }
   if (!value || typeof value !== 'object') return [];
   const [parent, leaf] = path.length > 1 ? path.slice(-2) : [path[0]];
-  return Object.entries(value).flatMap(([key, item]) => [...(key === parent ? [leaf ? item?.[leaf] : item] : []), ...named(item, path)]);
+  return Object.entries(value).flatMap(([key, item]) => [...(key === parent ? [leaf ? item?.[leaf] : item] : []), ...named(item, path, Array.isArray(value) ? field : key)]);
 }
 function native(value) {
   guarded(value);
@@ -71,7 +73,7 @@ function claudeAnswer(sent) {
 
 export function nativeProof({host, kind, call, result, proof, reply, prompt, callId}) {
   try {
-    let value,raw;
+    let value,raw,answer;
     if (!['claude','codex'].includes(host)) absent();
     guarded(call); guarded(result);
     if (kind === 'text-message') {
@@ -139,7 +141,7 @@ export function nativeProof({host, kind, call, result, proof, reply, prompt, cal
       }
       const outputType = c?.type === 'function_call' ? 'function_call_output' : c?.type === 'custom_tool_call' ? 'custom_tool_call_output' : null;
       if (!outputType || typeof c.call_id !== 'string' || !c.call_id || r?.type !== outputType || r.call_id !== c.call_id) absent();
-      const output = at(r, ['output']);
+      const output = answer = at(r, ['output']);
       if (kind === 'window') {
         if (c.type !== 'function_call' || name !== 'request_user_input_async') absent();
         if (typeof output !== 'string') absent();
@@ -198,7 +200,7 @@ export function nativeProof({host, kind, call, result, proof, reply, prompt, cal
         if (c.name !== 'Bash' || typeof at(r,['content']) !== 'string') absent();
         return {status:'confirmed'};
       }
-      const content=at(r,['content']);value = unwrap(content);if(kind==='record')raw=typeof content==='string'?JSON.parse(content):content;
+      const content=answer=at(r,['content']);value = unwrap(content);if(kind==='record')raw=typeof content==='string'?JSON.parse(content):content;
     } else absent();
     if (kind === 'record') {
       if (!value || typeof value !== 'object') absent();
@@ -206,6 +208,6 @@ export function nativeProof({host, kind, call, result, proof, reply, prompt, cal
     }
     if (kind !== 'workspace' || !Array.isArray(proof?.path)) absent();
     const leaf = at(value,proof.path);
-    return {status:leaf === proof.equals && named(result,proof.path).every(name=>name===proof.equals) ? 'confirmed':'mismatch'};
+    return {status:leaf === proof.equals && named({content:answer,extra:result.tool_use_result},proof.path).every(name=>name===proof.equals) ? 'confirmed':'mismatch'};
   } catch { return {status:'unverified'}; }
 }

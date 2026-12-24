@@ -22,7 +22,7 @@ function tmux(socket,...args){
   return result.stdout.trimEnd();
 }
 
-const signals = ['SIGINT','SIGTERM'];
+const signals = ['SIGINT','SIGTERM','SIGHUP'];
 const interrupted = signal => process.exit(128+os.constants.signals[signal]);
 
 export async function startRecording(dir){
@@ -181,20 +181,23 @@ async function runCodex(live,argv){
   const files=()=>rolloutFiles(process.env.CODEX_HOME),before=files(),read=reader(before),started=Date.now(),own=new Map();
   const id=argv.includes('resume')?argv.at(-2):null,resumed=before.find(name=>id&&name.includes(id));
   if(resumed)own.set(resumed,{id,rows:[]});
-  launch(live,argv);
-  for(;;){
-    for(const name of resumed?[resumed]:files().filter(name=>!before.includes(name)))for(const value of read(name)){
+  const readThreads=()=>{
+    for(const name of files().filter(name=>name===resumed||!before.includes(name)))for(const value of read(name)){
       // Only the interactive client writes source "cli": helpers and nested runs differ.
       if(value.type==='session_meta'&&!own.has(name)&&value.payload.source==='cli')own.set(name,{id:value.payload.id,rows:[]});
       const rows=own.get(name)?.rows;rows?.push({value,line:rows.length+1});
     }
     if(own.size>1)throw new MissingEvidence('поток этого терминала Codex неоднозначен');
+  };
+  launch(live,argv);
+  for(;;){
+    readThreads();
     const [turn]=own.values();
     checkHost(live,turn?.rows.length?0:started);
     if(turn?.rows.some(({value})=>value.type==='event_msg'&&value.payload.type==='turn_aborted'))throw new MissingEvidence('ход Codex прерван');
     if(turn&&codexTerminals(turn.rows).length){
       // The host must outlive its answer: from here on only the adapter closes it.
-      await pause(1000);checkHost(live);stopHost(live);
+      await pause(1000);checkHost(live);stopHost(live);readThreads();
       out({type:'thread.started',thread_id:turn.id});out({type:'turn.completed'});return;
     }
     await pause(200);

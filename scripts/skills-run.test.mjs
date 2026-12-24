@@ -24,6 +24,11 @@ test('MONO-1205 only one named workspace confirms, in every representation of th
  for(const value of [mono,both(mono,mono)])assert.deepEqual(statuses(value),['confirmed','confirmed']);
  for(const value of [{organization:{name:'Work'},...mono},{organization:{},...mono},{organization:null,...mono},both({user:{organization:{name:'Work'}}},mono),both(mono,{user:{organization:{name:'Work'}}}),{user:{organization:{name:''}}},{user:{}}])
   assert(!statuses(value).includes('confirmed'),JSON.stringify(value));
+ // A text block that is not JSON names nothing the driver can check; the exec header is not an answer.
+ for(const text of ['organization:\n  name: Work','','"Work"'])assert(!statuses({content:[{type:'text',text}],structuredContent:mono}).includes('confirmed'),text);
+ const exec=blocks=>workspaceEvidence(blocks.map(text=>({type:'input_text',text})),proof),header='Script completed\nWall time 0.6 seconds\nOutput:\n';
+ assert.equal(exec([header,JSON.stringify(both(mono,mono))]),'confirmed');
+ for(const blocks of [[header,JSON.stringify(mono),'organization:\n  name: Work'],[header+'name: Work',JSON.stringify(mono)]])assert.notEqual(exec(blocks),'confirmed',blocks.join());
 });
 function setup(t,host,mode='ok'){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'skills-run-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

@@ -89,7 +89,7 @@ for(const host of ['claude','codex'])test(`${host}: one recorded session is type
  assert.equal(lost.status,'unverified');assert.match(lost.reason,/живой терминал недоступен/);
 });
 
-for(const [mode,status,reason] of [['foreign','failed',/workspace/],['exec','passed'],['cli','unverified',/неоднозначен/],['crash','unverified',/хост закрылся/],['stale','passed']])test(`codex ${mode}: only this terminal's own finished turn counts`,live,async t=>{
+for(const [mode,status,reason] of [['foreign','failed',/workspace/],['exec','passed'],...['cli','late','late-reply'].map(mode=>[mode,'unverified',/неоднозначен/]),['crash','unverified',/хост закрылся/],['stale','passed']])test(`codex ${mode}: only this terminal's own finished turn counts`,live,async t=>{
  const s=await start(t,'codex',mode),run=await s.run('run');
  assert.equal(run.status,status,run.reason);if(reason)assert.match(run.reason,reason);
  if(status==='passed')assert.equal(run.session.id,'live-thread');
@@ -103,11 +103,11 @@ test('a terminal detached before the result card is no recording',live,async t=>
  assert(!fs.existsSync(path.join(recording.dir,'session.mp4')));
 });
 
-for(const signal of ['SIGINT','SIGTERM'])test(`${signal} closes this recording and leaves another tmux alone`,live,async t=>{
+for(const [signal,code] of [['SIGINT',130],['SIGTERM',143],['SIGHUP',129]])test(`${signal} closes this recording and leaves another tmux alone`,live,async t=>{
  const {root,recording:other}=await start(t,'codex'),dir=path.join(root,'interrupted');
  const child=spawn(process.execPath,['--input-type=module','-e',`import {startRecording} from ${JSON.stringify(path.resolve('scripts/skills-live.mjs'))};console.log((await startRecording(${JSON.stringify(dir)})).socket);setInterval(()=>{},1000);`],{stdio:['ignore','pipe','inherit']});
  const socket=String((await once(child.stdout,'data'))[0]).trim();assert(alive('tmux','-S',socket,'has-session'));
- child.kill(signal);assert.equal((await once(child,'exit'))[0],signal==='SIGINT'?130:143);
+ child.kill(signal);assert.equal((await once(child,'exit'))[0],code);
  await new Promise(resolve=>setTimeout(resolve,1000));
  assert(!alive('tmux','-S',socket,'has-session'));assert(!fs.existsSync(socket));
  assert(!spawnSync('ps',['-Ao','command'],{encoding:'utf8'}).stdout.includes(path.join(dir,'session.cast')),'the recorder is gone');

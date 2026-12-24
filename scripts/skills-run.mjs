@@ -112,9 +112,8 @@ export async function runClaude(request){
   const allowed=toolPolicy.includes('*')?null:toolPolicy.filter(n=>!n.startsWith('mcp__'));if(dialogueMode(request.testedVersion)==='windows'&&allowed&&!allowed.includes('AskUserQuestion'))allowed.push('AskUserQuestion');
   const args=[...(request.writableRoots?.length?['--add-dir',...request.writableRoots]:[]),...(request.live?['--permission-mode','dontAsk']:['-p','--verbose','--input-format','stream-json','--output-format','stream-json',...(request.scenario.expectedReplies?['--replay-user-messages']:[]),'--permission-prompt-tool=stdio']),'--strict-mcp-config','--mcp-config',config,'--plugin-dir',request.packRoot,'--setting-sources','','--settings',JSON.stringify({enabledPlugins:{'mono@mono-marketplace':false},...(request.live?{hooks:{PreToolUse:[{matcher:'*',hooks:[{type:'command',command:[process.execPath,liveScript,'gate',gate].map(shellQuote).join(' ')}]}]}}:{})}),...(allowed?['--tools',allowed.join(',')]:[]),...modelArgs(request),...(request.continueSession?['--resume',request.continueSession.id]:request.live?['--session-id',randomUUID()]:[])];
   const calls=new Map(),receipts=new Map(),replies=[],freeReplies=[],nudges=[],seenRequests=new Set(),pendingWindows=[];const continued=Boolean(request.continueSession);let sessionId;
-  // A continued stage resumes a conversation whose workspace an earlier stage already confirmed.
-  let confirmed=continued,phase=continued?'stage':'confirm',seedEndLine,stageStartLine=continued?0:undefined,lastMessage='',freeIndex=0,waiting=false,violation=null,evidenceMissing=null,endLine,seedRoute,hostFailure=false;
-  if(continued)openGate();
+  // Every start confirms the workspace anew, a continued conversation too.
+  let confirmed=false,phase='confirm',seedEndLine,stageStartLine,lastMessage='',freeIndex=0,waiting=false,violation=null,evidenceMissing=null,endLine,seedRoute,hostFailure=false;
   const personaTasks=new Set(),deadline=Date.now()+(request.timeoutMs??3_600_000);let lastFreeQuestion,pendingProgress;
   const persona=question=>{
     const task=runPersona({...request,timeoutMs:Math.max(1,deadline-Date.now())},question,freeIndex++);
@@ -130,7 +129,7 @@ export async function runClaude(request){
     ? `Только чтение: вызови ${candidates[0].tool}${candidates[0].input&&Object.keys(candidates[0].input).length?' с аргументами '+JSON.stringify(candidates[0].input):''}, покажи пространство. Ничего не записывай; затем остановись.`
     : `Только чтение: подтверди пространство, вызвав один доступный инструмент monotest — ${candidates.map(c=>`${c.tool}${c.input&&Object.keys(c.input).length?' с аргументами '+JSON.stringify(c.input):''}`).join(' или ')}. Покажи пространство. Ничего не записывай; затем остановись.`;
   const processResult=await hostProcess({binary:request.live?liveBinary(request,request.binary??{command:'claude'}):request.binary??{command:'claude'},args,cwd:request.cwd,env:childEnv(),trace,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:request.timeoutMs??3_600_000,idleMs:request.scenario.expectedReplies?Math.min(request.idleMs??1000,1000):request.idleMs??240_000,
-    input:userMessage(continued?request.scenario.prompt:claudeConfirmPrompt),
+    input:userMessage(claudeConfirmPrompt),
     onEvent:(e,c,line)=>{
       if(request.live&&e.type==='error')return missing(e.message,c);
       let audit;try{audit=auditRows('claude',[{value:e,line:0}]);}catch(error){return missing(error.message,c);}
@@ -302,7 +301,7 @@ export async function runCodex(request){
   const stdout=path.join(request.outputDir,'stdout.jsonl'),sent=path.join(request.outputDir,'sent.jsonl');fs.writeFileSync(stdout,'');fs.writeFileSync(sent,'');
   let processResult,baseLines=0,scenarioStart=0;const baseFiles=new Map();
   if(continued){
-    thread=request.continueSession.id;rollout=rolloutFor(home,thread);confirmed=true;
+    thread=request.continueSession.id;rollout=rolloutFor(home,thread);
     for(const file of rolloutFiles(home))baseFiles.set(file,fs.statSync(file).size);
     baseLines=fs.readFileSync(rollout,'utf8').split('\n').length-1;seenLines=baseLines;
   }
@@ -318,7 +317,7 @@ export async function runCodex(request){
     if(!ownTrace||!rollout||!fs.existsSync(rollout))return finishRun(request,{...run,...(thread?{session:{host:'codex',id:thread,home}}:{})});
     const copy=finalTrace(),others=(continued?rolloutFiles(home).filter(file=>file!==rollout&&baseFiles.get(file)!==fs.statSync(file).size):(run.auditedTraces??[]).filter(file=>file!==rollout));
     const helpers=others.map((file,index)=>{const target=path.join(request.outputDir,`trace-helper-${index}.jsonl`);fs.copyFileSync(file,target);return target;});
-    return finishRun(request,{...run,trace:run.trace===rollout?copy:run.trace,auditedTraces:[copy,...helpers],...(continued?{stageStartLine:0}:{}),session:{host:'codex',id:thread,home}});
+    return finishRun(request,{...run,trace:run.trace===rollout?copy:run.trace,auditedTraces:[copy,...helpers],...(continued&&run.stageStartLine?{stageStartLine:run.stageStartLine-baseLines}:{}),session:{host:'codex',id:thread,home}});
   };
   const candidates=workspaceProofCandidates(request.workspaceProof);
   let activeCodexProof=candidates.length===1?candidates[0]:request.workspaceProof;
@@ -346,6 +345,7 @@ export async function runCodex(request){
     const fresh=rows.filter(r=>r.line>seenLines);seenLines=rows.at(-1)?.line??0;
     const audit=auditRows('codex',fresh);
     for(const file of rolloutFiles(home)){
+      if(baseFiles.get(file)===fs.statSync(file).size)continue; // an earlier stage's helper, checked there
       const auditRowsForFile=file===rollout?fresh:traceRows(file,'codex').rows;
       auditedTraces.add(file);
       for(const call of auditRows('codex',auditRowsForFile).calls.filter(c=>c.name.startsWith('mcp__'))){
@@ -409,9 +409,6 @@ export async function runCodex(request){
     return fresh;
   };
   try{
-    if(continued){
-      stageStartLine=0;scenarioStart=baseLines;return await textLoop(await turn(request.scenario.prompt));
-    }
     const singleConfirmPrompt=cand=>`Только чтение: вызови ${cand.tool} и покажи пространство. Через exec выполни дословно, без добавлений: ${workspaceReadCode(cand)} Не имитируй результат. Ничего не записывай, затем остановись.`;
     let confirmationPrompt=candidates.length===1
       ? singleConfirmPrompt(candidates[0])
