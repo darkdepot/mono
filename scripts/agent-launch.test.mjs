@@ -1354,10 +1354,11 @@ const after = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
 const input = engine === 'agy' ? after('--print') : fs.readFileSync(0, 'utf8');
 const mode = fs.existsSync(dir + '/mode') ? fs.readFileSync(dir + '/mode', 'utf8') : '';
 const resumed = engine === 'codex' ? after('resume') : after(engine === 'claude' ? '--resume' : '--conversation');
-const session = resumed ?? after('--session-id') ?? require('node:crypto').randomUUID();
-fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ engine, args, input, resumed, session, cwd: process.cwd(), pack: process.env.MONO_BOUND_PACK_ROOT }) + '\\n');
+const session = (mode === 'moved' ? null : resumed ?? after('--session-id')) ?? require('node:crypto').randomUUID();
+fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ engine, args, input, resumed, session, pid: process.pid, cwd: process.cwd(), pack: process.env.MONO_BOUND_PACK_ROOT }) + '\\n');
 if (mode === 'broken') { console.error('not signed in ' + process.env.GH_TOKEN); process.exit(3); }
-const model = after('--model'), answer = resumed ? 'Записал: ' + input : 'Какой срок?';
+if (mode === 'nameless-hang') { fs.writeFileSync(dir + '/ready', ''); setInterval(() => {}, 1000); return; }
+const model = after('--model'), answer = mode === 'secret' ? 'Ключ "lin_api_fixtureStageKey12345", GH ' + process.env.GH_TOKEN : resumed ? 'Записал: ' + input : 'Какой срок?';
 const effort = engine === 'codex' ? args.find(arg => arg.startsWith('model_reasoning_effort=')).split('"')[1] : after('--effort');
 const emit = row => console.log(JSON.stringify(row));
 const journal = (file, rows) => { if (mode === 'silent') return; fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1368,13 +1369,16 @@ if (engine === 'codex') {
   // The first turn ran on another model, and a compacted turn records its context twice.
   const context = { type: 'turn_context', payload: { turn_id: turn, model: resumed ? model : model + '-first', effort } };
   journal(rollout, [{ type: 'event_msg', payload: { type: 'task_started', turn_id: turn } }, context, context]);
-  emit({ type: 'thread.started', thread_id: session }); emit({ type: 'turn.started' });
+  if (mode !== 'nameless') emit({ type: 'thread.started', thread_id: session }); emit({ type: 'turn.started' });
 } else if (engine === 'claude') emit({ type: 'system', subtype: 'init', session_id: session, model, cwd: process.cwd() });
 else emit({ event: 'init', conversation_id: session, init: { model } });
 if (mode === 'hang') { fs.writeFileSync(dir + '/ready', ''); setInterval(() => {}, 1000); }
 else if (engine === 'codex') {
-  emit({ type: 'item.completed', item: { type: 'error', message: 'notice', severity: 'warning' } });
-  emit({ type: 'item.completed', item: { type: 'agent_message', text: answer } }); emit({ type: 'turn.completed' });
+  emit({ type: 'item.completed', item: { type: 'error', message: 'notice', severity: mode === 'item-error' ? 'error' : 'warning' } });
+  emit({ type: 'item.completed', item: { type: 'agent_message', text: answer } });
+  if (mode === 'second-turn') emit({ type: 'turn.started' });
+  emit({ type: 'turn.completed' });
+  if (mode === 'late-exit') process.exitCode = 4;
 } else if (engine === 'claude') {
   journal(path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), session + '.jsonl'),
     [{ type: 'user', message: { content: input } }, { type: 'assistant', session_id: session, effort, message: { model } }]);
@@ -1396,7 +1400,25 @@ function stageFixture(t) {
   const run = (rest, options = {}) => spawnSync(process.execPath, args(...rest), { cwd, env, encoding: 'utf8', ...options });
   const reply = (id, text, options) => run(['--resume', id, '--prompt', f.write('reply.md', text)], options);
   const calls = () => fs.existsSync(f.dir + '/calls.jsonl') ? fs.readFileSync(f.dir + '/calls.jsonl', 'utf8').trim().split('\n').map(JSON.parse) : [];
-  return { ...f, cwd, env, log, args, first, run, reply, calls, saved: () => JSON.parse(fs.readFileSync(log + '.session.json', 'utf8')) };
+  const saved = () => JSON.parse(fs.readFileSync(log + '.session.json', 'utf8'));
+  // Starts a stage that never answers and ends its command with the signal.
+  const interrupt = async (mode, signal, rest) => {
+    fs.rmSync(f.dir + '/ready', { force: true });
+    f.write('mode', mode);
+    const child = spawn(process.execPath, args(...rest), { cwd, env, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', data => { stderr += data; });
+    const exited = new Promise(resolve => child.once('exit', resolve)), wait = () => new Promise(resolve => setTimeout(resolve, 20));
+    while (!fs.existsSync(f.dir + '/ready')) await wait();
+    const { pid, session } = calls().at(-1);
+    t.after(() => { child.kill('SIGKILL'); try { process.kill(pid, 'SIGKILL'); } catch {} });
+    while (mode === 'hang' && !(fs.existsSync(log + '.session.json') && saved().session === session)) await wait();
+    child.kill(signal);
+    const code = await exited;
+    f.write('mode', '');
+    return { code, stderr, session, alive: () => { try { return process.kill(pid, 0); } catch { return false; } } };
+  };
+  return { ...f, cwd, env, log, args, first, run, reply, calls, saved, interrupt };
 }
 const ok = result => { assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout); };
 
@@ -1412,7 +1434,7 @@ test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same
 
     // The lead restarts elsewhere, on a newer pack and with other settings: the record beside the log is enough.
     f.first({ engine: 'claude', model: 'sonnet' });
-    const answer = 'До пятницы.\nИ «без» пересказа';
+    const answer = '  До пятницы.\nИ «без» пересказа\n';
     const done = ok(f.reply(asked.session, answer, { cwd: f.dir, env: { ...f.env, MONO_BOUND_PACK_ROOT: f.dir } }));
     assert.deepEqual([done.session, done.result, done.model, done.effort], [asked.session, 'Записал: ' + answer, model, effort]);
     const [one, two] = f.calls();
@@ -1444,18 +1466,13 @@ test('MONO-1223: an unreadable model is not confirmed, and a stopped or failed s
   assert.doesNotMatch(broken.stderr, /--resume|not signed in/);
   assert.equal(fs.readFileSync(f.log + '.stderr.log', 'utf8').trim(), 'not signed in [REDACTED]');
 
-  f.write('mode', 'hang');
-  const child = spawn(process.execPath, f.args(...choice), { cwd: f.cwd, env: f.env, stdio: ['ignore', 'ignore', 'pipe'] });
-  t.after(() => child.kill('SIGKILL'));
-  let stderr = '';
-  child.stderr.on('data', data => { stderr += data; });
-  const closed = new Promise(resolve => child.once('close', resolve));
-  while (!fs.existsSync(f.dir + '/ready') || !fs.existsSync(f.log + '.session.json')) await new Promise(resolve => setTimeout(resolve, 20));
-  child.kill('SIGTERM');
-  assert.equal(await closed, 1);
-  const { session } = f.saved();
-  assert.match(stderr, new RegExp(`остановлен сигналом SIGTERM.*--resume ${session}`));
-  f.write('mode', '');
+  for (const signal of ['SIGTERM', 'SIGHUP']) {
+    const cut = await stageFixture(t).interrupt('hang', signal, choice);
+    assert.equal(cut.code, 1);
+    assert.match(cut.stderr, new RegExp(`остановлен сигналом ${signal}.*--resume ${cut.session}`));
+    assert.equal(cut.alive(), false);
+  }
+  const { session } = await f.interrupt('hang', 'SIGTERM', choice);
   assert.match(f.run(choice).stderr, new RegExp(`уже начат, продолжение: --resume ${session}`), 'a started stage is not lost to a second launch');
   const { model } = defaults.roles['stage-research'].gpt;
   const resumed = ok(f.reply(session, 'Продолжай'));
@@ -1470,4 +1487,69 @@ test('MONO-1223: an unreadable model is not confirmed, and a stopped or failed s
   const plain = stageFixture(t);
   assert.equal(ok(plain.run(plain.first(null))).spawnAgent, null);
   assert.deepEqual(plain.calls(), [], 'without a choice nothing starts');
+});
+
+test('MONO-1223: a killed command leaves no second process on the session, and a start without an id begins again', async t => {
+  const f = stageFixture(t), choice = f.first({ engine: 'codex' });
+  const nameless = await f.interrupt('nameless-hang', 'SIGKILL', choice);
+  assert.equal(nameless.alive(), true, 'the program outlives its killed command');
+  assert.equal(ok(f.run(choice)).result, 'Какой срок?');
+  assert.equal(nameless.alive(), false);
+  const { session } = f.saved();
+  const left = await f.interrupt('hang', 'SIGKILL', ['--resume', session, '--prompt', f.write('reply.md', 'да')]);
+  assert.equal(left.alive(), true);
+  assert.equal(ok(f.reply(session, 'Продолжай')).session, session);
+  assert.equal(left.alive(), false);
+});
+
+test('MONO-1223: a failed program or turn is not a success, and its answer is named in the journal', t => {
+  for (const [mode, reason] of [['late-exit', 'Codex вернул код 4'], ['item-error', 'Codex завершил ход с ошибкой']]) {
+    const f = stageFixture(t);
+    f.write('mode', mode);
+    const failed = f.run(f.first({ engine: 'codex' }));
+    assert.equal(failed.status, 1, mode);
+    assert.ok(failed.stderr.includes(`${reason}. Ответ этапа сохранён в журнале: ${f.log}`), failed.stderr);
+    assert.match(fs.readFileSync(f.log, 'utf8'), /Какой срок\?/);
+  }
+});
+
+test('MONO-1223: secrets stay out of the answer and the journal, which is still JSON', t => {
+  const f = stageFixture(t);
+  f.write('mode', 'secret');
+  const done = ok(f.run(f.first({ engine: 'codex' })));
+  assert.equal(done.result, 'Ключ "[REDACTED]", GH [REDACTED]');
+  const rows = fs.readFileSync(f.log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(rows.find(row => row.item?.type === 'agent_message').item.text, done.result);
+  assert.equal(rows[0].thread_id, done.session);
+});
+
+test('MONO-1223: the session returned is the one the program named', t => {
+  const f = stageFixture(t), choice = f.first({ engine: 'codex' });
+  f.write('mode', 'nameless');
+  assert.match(f.run(choice).stderr, /Codex не назвал сессию/);
+  f.write('mode', '');
+  const { session } = ok(f.run(choice));
+  f.write('mode', 'moved');
+  const moved = ok(f.reply(session, 'да'));
+  assert.notEqual(moved.session, session);
+  assert.deepEqual([moved.session, f.saved().session], [f.calls().at(-1).session, moved.session]);
+});
+
+test('MONO-1223: an earlier turn gives neither the model nor the answer of this one', t => {
+  const f = stageFixture(t), { session } = ok(f.run(f.first({ engine: 'codex' })));
+  f.write('mode', 'silent');
+  const quiet = ok(f.reply(session, 'да'));
+  assert.deepEqual([quiet.model, quiet.effort], ['не подтверждено', 'не подтверждено']);
+  f.write('mode', 'second-turn');
+  assert.match(f.reply(session, 'да').stderr, /Codex не вернул ответ/);
+});
+
+test('MONO-1223: Antigravity goes on with its model under either name and keeps its effort', t => {
+  const f = stageFixture(t), engine = 'antigravity';
+  const { session } = ok(f.run(f.first({ engine, model: 'gemini-4-neon-low', effort: 'low' })));
+  const next = ok(f.run(['--resume', session, ...f.first({ engine, model: 'gemini-4-neon', effort: 'high' }, 'stage-discovery')]));
+  assert.deepEqual([next.model, next.effort, next.role], ['gemini-4-neon', 'low', 'stage-discovery']);
+  const { input } = f.calls()[1];
+  assert.ok(input.includes('Модель: выбрано gemini-4-neon в antigravity, усилие low».'), input);
+  assert.doesNotMatch(input, /не подтверждено|Модель этапа/);
 });
