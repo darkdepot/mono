@@ -15,7 +15,7 @@ import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DEPLOY_READ_BUD
 import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
 import { renderAgentDefinition } from "./agent-launch.mjs";
 import { loadCatalog } from './skills-catalog.mjs';
-import { shardSections } from './test-fixtures/shard.mjs';
+import { isShard, shardSections } from './test-fixtures/shard.mjs';
 
 let root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Fixture watchers and roles never read the real Claude login or start the real CLI.
@@ -7684,7 +7684,7 @@ async function runParallelLocalShards(shardCount = 4) {
 const wantsFast = process.argv.includes("--fast");
 const wantsFull = process.argv.includes("--full");
 const wantsSerial = process.argv.includes("--serial") || process.env.MONO_VERIFY_JOBS === "1";
-const inShardOrCi = Boolean(process.env.MONO_TEST_SHARD || SECTION_TIMINGS || process.env.CI);
+const inShardOrCi = Boolean(isShard || SECTION_TIMINGS || process.env.CI);
 const autoDocOnlyFast = !wantsFast && !wantsFull && !inShardOrCi && isLocalDocOnlyDiff();
 
 if (wantsFast || autoDocOnlyFast) {
