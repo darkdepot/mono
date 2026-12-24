@@ -5099,4 +5099,18 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   assert.equal(passOut.qa.state, 'not-connected');
   assert.equal(passOut.qa.tester, 'passed');
   assert.deepEqual(passOut.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+
+  // Unattended, a failure already recorded on this head holds an ordinary task and stays recorded; a green pass frees it.
+  const failed = fixture(t);
+  const failedGate = qaGate(failed, 'MONO-423', H, { green: true });
+  registerRisk(failed.root, 'MONO-423', 'standard');
+  const certificate = path.join(path.dirname(failedGate), 'task-report.json'), aside = certificate + '.aside';
+  fs.renameSync(certificate, aside);
+  atomicJson(failedGate, { issue: 'MONO-423', head: H, state: 'failed', reason: 'QA: crash', lists: null });
+  const heldMerge = await failed.call('merge', { afk: true });
+  assert.deepEqual([heldMerge.state, heldMerge.qa, heldMerge.reason], ['blocked', 'failed', 'QA: crash']);
+  assert.equal(JSON.parse(fs.readFileSync(failedGate)).state, 'failed');
+  assert.equal(failed.read().merged, false);
+  fs.renameSync(aside, certificate);
+  assert.equal((await failed.call('merge', { afk: true })).state, 'merged');
 });

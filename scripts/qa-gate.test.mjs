@@ -2300,6 +2300,8 @@ test('MONO-1135 only risky non-release tasks wait before merge; ordinary, releas
   writeJson(pinsFile, { risk: 'standard', release: false });
   const later = path.join(f.root, 'dispatch', `${f.issue}-a10`, 'pins.json');
   writeJson(later, { risk: 'risky', release: false });
+  // A newer dispatch that failed while being prepared has no pins and hides nothing.
+  fs.mkdirSync(path.join(f.root, 'dispatch', `${f.issue}-a11`));
   assert.equal(mode(), 'gate');
   assert.equal(gate().state, 'waiting');
   fs.rmSync(path.join(f.root, 'dispatch'), { recursive: true });

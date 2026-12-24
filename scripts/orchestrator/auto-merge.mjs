@@ -394,7 +394,8 @@ export function verifyQaForAutoMerge(
   } catch (error) {
     return { ok: false, blocked: true, state: 'failed', reason: `QA: invalid config: ${error.message}` };
   }
-  if (mode !== 'gate') return { ok: true, state: 'not-connected', reason: TESTER_LINES[mode] ?? null };
+  // Without a root and a task the recorded risk is unknown, so a connected product refuses instead of guessing.
+  if (mode !== 'gate' && (mode !== 'no-risk' || (effectiveRoot && issue))) return { ok: true, state: 'not-connected', reason: TESTER_LINES[mode] ?? null };
 
   if (!effectiveRoot || !issue) {
     return {
@@ -1063,7 +1064,7 @@ export async function autoMergePr(
       }
     }
 
-    // 4. Require passed QA for the exact head whenever QA is configured for the product.
+    // 4. Require passed QA for the exact head whenever QA gates this task.
     const qaShip = issue ? (shipCertificate ? { issue, head: approval.approvedHead, certificate: shipCertificate } : { issue, head: approval.approvedHead, pr, repo }) : null;
     const qaCheck = verifyQaForAutoMerge(
       { config, configPath, worktree, head: approval.approvedHead, baseRef, root, issue, ship: qaShip, pr, repo },
@@ -1168,7 +1169,7 @@ export async function autoMergePr(
           console.error(`linear-sync: warning: issueMerged(${mergedIssueKey}) failed: ${error?.message ?? error}`);
         }
       }
-      return { merged: true, head: finalApproval.approvedHead, approvalSource: finalApproval.source, ...(mergeCommitSha ? { mergeCommitSha } : {}) };
+      return { merged: true, head: finalApproval.approvedHead, approvalSource: finalApproval.source, ...(finalQa.state === 'not-connected' && finalQa.reason ? { tester: finalQa.reason } : {}), ...(mergeCommitSha ? { mergeCommitSha } : {}) };
     }
 
     // Never enable GitHub native --auto: caller/collector polls and re-checks control.halt, head, QA, and threads.
