@@ -1207,7 +1207,9 @@ const rollout = [
   { type: 'turn_context', payload: { turn_id: turn, model, effort } },
   { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
 ];
-fs.writeFileSync(path.join(dir, 'rollout-fixture-' + session + '.jsonl'), rollout.map(row => JSON.stringify(row)).join('\\n'));
+if (input.includes('несколько ходов')) rollout.splice(1, 0, { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-0' } },
+  { type: 'turn_context', payload: { turn_id: 'turn-0', model: 'gpt-earlier', effort: 'max' } }, { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-0' } });
+if (!input.includes('без журнала')) fs.writeFileSync(path.join(dir, 'rollout-fixture-' + session + '.jsonl'), rollout.map(row => JSON.stringify(row)).join('\\n'));
 console.log(JSON.stringify({ type: 'thread.started', thread_id: session }));
 console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'codex-ok:' + model } }));
 console.log(JSON.stringify({ type: 'turn.completed' }));
@@ -1256,8 +1258,17 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   assert.equal(stageOut.result, 'codex-ok:' + gptStageModel);
   assert.equal(fs.existsSync(claudeCanary), false, 'a GPT stage must launch Codex, never Claude');
 
+  // The strict check reads this launch's turn among several, and never passes the requested model off as the real one.
+  for (const [words, model, effort] of [['несколько ходов', gptScoutModel, 'low'], ['без журнала', 'не подтверждено', 'не подтверждено']]) {
+    const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'code', '--host', claudeHost,
+      '--config', file, '--prompt', f.write('case.md', words), '--log', path.join(f.dir, words + '.jsonl')], { env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const seen = JSON.parse(result.stdout);
+    assert.deepEqual([seen.model, seen.effort], [model, effort]);
+  }
+
   const calls = fs.readFileSync(observed, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4);
   assert.equal(calls[0].model, gptScoutModel);
   assert.match(calls[0].input, /Найди связанную реализацию\./);
   assert.equal(calls[1].model, gptStageModel);
