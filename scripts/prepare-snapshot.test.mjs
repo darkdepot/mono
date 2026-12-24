@@ -86,6 +86,13 @@ test('Blocked by requires --package-issues and validates predecessors via copyCh
       relations: [{ relationType: 'blockedBy', direction: 'inbound', issue: { identifier: 'TEST-9' } },
         { relationType: 'blocks', direction: 'inbound', issue: { identifier: 'EXT-1' } }] },
   });
+  const outbound = rawInput(dir, 'out.json', [ideaC('c-idea', '2026-12-22T06:05:00Z')], {
+    issue: { id: ISSUE_ID, type: 'Issue', identifier: 'TEST-10', project: { id: PROJ }, description: 'Body',
+      relations: [{ relationType: 'blocks', direction: 'outbound', issue: { identifier: 'TEST-11' } },
+        { relationType: 'related', direction: 'outbound', issue: { identifier: 'TEST-12' } }] },
+  });
+  const rOutbound = prepareSnapshot({ issue: 'TEST-10', out: path.join(dir, 'b0'), approvalComment: 'c-idea', inputs: [outbound] });
+  assert.equal(rOutbound.ok, true, JSON.stringify(rOutbound));
   const rNoPkg = prepareSnapshot({ issue: 'TEST-10', out: path.join(dir, 'b1'), approvalComment: 'c-idea', inputs: [blocked] });
   assert.equal(rNoPkg.ok, false);
   assert.ok(rNoPkg.missing.some(m => m.item === 'package-issues'));

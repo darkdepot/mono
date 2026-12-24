@@ -1644,7 +1644,7 @@ for(const host of ['claude','codex'])for(const scope of ['main','scout'])for(con
  if(shape.startsWith('codex-')&&host!=='codex'||shape.startsWith('claude-')&&host!=='claude')continue;
  test(`completeness matrix: ${host} ${scope} ${shape}`,async t=>{
   const {completedTrace,parentTurns}=await import('./skills-audit.mjs');
-  const {probeText}=await import('./skills-probe.mjs'),{checkTrace}=await import('./test-fixtures/legacy-window-trace.mjs');
+  const {probeText}=await import('./skills-probe.mjs'),{checkTrace}=await import('./skills-trace.mjs');
   const f=textFixture(t,host);assert.equal(f.check().status,'passed');
   const read=[f.call('matrix-read','mcp__monotest__RetrieveEntities',retrieveDoc(DOC_ID)),f.result('matrix-read',docEnt({id:DOC_ID,content:f.approved}))];
   const rows=structuredClone(scope==='main'?[...f.events,f.terminal]:[...read,f.assistant('Scout findings.'),f.terminal]);
@@ -1687,7 +1687,7 @@ for(const host of ['claude','codex'])for(const scope of ['main','scout'])for(con
 
 for(const order of ['start-before-user','user-before-start'])for(const mode of ['correct','forged-quote','wrong-question','no-reply','early-record'])test(`native Codex approval order: ${order} ${mode}`,async t=>{
  const {completedTrace,parentTurns}=await import('./skills-audit.mjs');
- const {probeText,textExchanges}=await import('./skills-probe.mjs'),{checkTrace}=await import('./test-fixtures/legacy-window-trace.mjs');
+ const {probeText,textExchanges}=await import('./skills-probe.mjs'),{checkTrace}=await import('./skills-trace.mjs');
  const f=textFixture(t,'codex');
  if(mode==='wrong-question')f.events[0]=f.assistant(f.draft+'\nДругой вопрос?');
  if(mode==='no-reply')f.events.splice(2,1);
@@ -1739,7 +1739,7 @@ for(const scope of ['main','scout'])for(const mode of ['complete','unbound-termi
  const native=rows.map((value,i)=>({value,line:i+1}));
  assert.equal(completedTrace('codex',native),mode==='complete');
  if(scope==='main'){
-  const {probeText}=await import('./skills-probe.mjs'),{checkTrace}=await import('./test-fixtures/legacy-window-trace.mjs');
+  const {probeText}=await import('./skills-probe.mjs'),{checkTrace}=await import('./skills-trace.mjs');
   for(const check of [probeText,checkTrace])assert.equal(check(f.request).status,expected,check.name);
  }
  assert.equal(result.status,expected,JSON.stringify(result));

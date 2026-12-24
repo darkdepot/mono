@@ -94,3 +94,16 @@ test('MONO-291 descendant cleanup cannot excuse an unsolicited leader exit 143',
  const run=hostProcess({...f.request,binary:{command:process.execPath,args:['-e',heldPipes+'process.exit(143);']},timeoutMs:5000,onEvent:(e,c)=>{f.track(e.pid);c.complete();ready.resolve();}});
  await Promise.all([ready.promise,exited]);const result=await bounded(t,run,500);assert.equal(result.code,143);
 });
+
+test('hostProcess reports cut or invalid JSONL and lets onIdle close stdin cleanly',async t=>{
+ const f=fixture(t,'skills-jsonl-idle-'),ready=deferred(),env={...process.env};delete env.NODE_V8_COVERAGE;
+ const cut=await hostProcess({...f.request,env,binary:{command:process.execPath,args:['-e','process.stdout.write("{\\"type\\":")']},timeoutMs:5000,onEvent:()=>{}});
+ assert.equal(cut.failure,'cut JSONL event (missing newline)');
+ const bad=await hostProcess({...f.request,env,binary:{command:process.execPath,args:['-e','console.log("{bad")']},timeoutMs:5000,onEvent:()=>{}});
+ assert.match(bad.failure,/invalid host event/);
+ const idle=hostProcess({...f.request,env,binary:{command:process.execPath,args:['-e','process.stdin.resume();console.log(JSON.stringify({ready:true}));']},timeoutMs:5000,idleMs:10,input:'{"init":true}\n',onEvent:(_e,c)=>{c.idle();ready.resolve();},onIdle:c=>{c.end();c.complete();c.complete();}});
+ await ready.promise;t.mock.timers.tick(10);const ended=await idle;
+ assert.equal(ended.code,0);assert.equal(ended.failure,null);
+ const dupStop=await hostProcess({...f.request,env,binary:{command:process.execPath,args:['-e','console.log("{}");']},timeoutMs:5000,onEvent:(_e,c)=>{c.stop('first');c.stop('second');}});
+ assert.equal(dupStop.failure,'first');
+});
