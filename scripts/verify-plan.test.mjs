@@ -321,7 +321,7 @@ exit 0
     ["AGENTS.md", ["AGENTS.md"], {}],
     ["HANDBOOK.md", ["HANDBOOK.md"], {}],
     ["README.md (read by validate-workflow/plugin-fixture)", ["README.md"], {}],
-    ["UPGRADING.md (read by wait-round-quiet/validate-workflow)", ["UPGRADING.md"], {}],
+    ["UPGRADING.md (read by validate-workflow)", ["UPGRADING.md"], {}],
     ["CHANGELOG.md (read by validate-workflow/release-notes)", ["CHANGELOG.md"], {}],
     ["SECURITY.md", ["SECURITY.md"], {}],
     ["template markdown", ["templates/issue.md"], {}],

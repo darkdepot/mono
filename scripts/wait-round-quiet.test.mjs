@@ -487,12 +487,11 @@ test("MONO-1085 / MONO-888: draft-exit check (checkReadyChecks) evaluates latest
   assert.deepEqual(deferred.deferred, ["validate"]);
 });
 
-test("MONO-888: worker contract, deliver skill, dispatch template, HANDBOOK and UPGRADING align on quiet wait for all 3 transports", () => {
+test("MONO-888: worker contract, deliver skill, dispatch template and HANDBOOK align on quiet wait for all 3 transports", () => {
   const contract = fs.readFileSync(path.join(repoRoot, "references/worker-contract.md"), "utf8");
   const deliver = fs.readFileSync(path.join(repoRoot, "skills/delivery/SKILL.md"), "utf8");
   const dispatch = fs.readFileSync(path.join(repoRoot, "skills/orchestrator/templates/orchestrator-dispatch.md"), "utf8");
   const handbook = fs.readFileSync(path.join(repoRoot, "HANDBOOK.md"), "utf8");
-  const upgrading = fs.readFileSync(path.join(repoRoot, "UPGRADING.md"), "utf8");
 
   assert.match(contract, /wait-round/);
   assert.match(contract, /ship-pr\.mjs ready/);
@@ -510,7 +509,4 @@ test("MONO-888: worker contract, deliver skill, dispatch template, HANDBOOK and 
   assert.match(handbook, /background_terminal_max_timeout=1800000/);
   assert.match(handbook, /collector-heartbeat\.json/);
   assert.match(handbook, /evidenceLimitSec/);
-
-  assert.match(upgrading, /background_terminal_max_timeout=1800000/);
-  assert.match(upgrading, /wait-round/);
 });

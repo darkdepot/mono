@@ -548,24 +548,6 @@ Verify the expected GitHub merge SHA for per-merge, or T and every task's merge
 ancestry for the optional wave-drain path, from its matching main checkout. A mismatch is a deploy
 blocker. The checkout verifies Git objects; GitHub is the plugin copy source.
 
-### Wave Installation Source
-
-Optional wave path, not used now. Apply [Landing Install](landing.md#установка): halt, retain landed/stopped records,
-verify T/ancestry/validation, install released plugin, verify both tools, close,
-then release halts. A changed GitHub tip requires matching checkout and complete
-verification again. Record both installed folders/versions, T, tag target and
-each `{issue, attempt, pr, mergeSha, installSha}`. Read the installed version:
-
-```bash
-node /path/to/installed/mono/scripts/verify-pack-state.mjs version
-git show "$T:VERSION"
-git rev-parse "v$(git show "$T:VERSION")^{commit}"
-```
-
-Both tools' versions must equal `VERSION` at T and the tag must resolve to T,
-together with matching cache trees. [Migration](../HANDBOOK.md#migrate-from-the-local-installer)
-and [plugin live proof](landing.md#доказательство-установки-плагина) own their boundaries.
-
 ## Project Config Contract
 
 Product repos keep only `.agents/mono-workflow.config.json`; never vendor skill
