@@ -194,8 +194,8 @@ function startLocked({ file, expected, key, issue, head, scope, now, fresh = fal
     return { action: "resume", pass: current.pass, next: pending[0] ?? null, pending, file };
   }
   if (current) archiveProgress(file, scope, now, current);
-  const results = unfinished ? provedResults(current)
-    : expected.recheck === undefined ? {} : carriedResults(expected, path.dirname(path.dirname(file)), now);
+  const results = { ...(expected.recheck === undefined ? {} : carriedResults(expected, path.dirname(path.dirname(file)), now)),
+    ...(unfinished ? provedResults(current) : {}) };
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
   const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), ...(itemsFile && { itemsFile, items: expected.expectedItems }), startedAt: now, results, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
@@ -204,7 +204,7 @@ function startLocked({ file, expected, key, issue, head, scope, now, fresh = fal
 }
 // `inherited` results come from another pass: the certificate may still state what this pass saw live.
 const provedResults = progress => Object.fromEntries(Object.entries(savedResults(progress))
-  .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length)
+  .filter(([, entry]) => ["passed", "failed"].includes(entry.result) && entry.evidence?.length && !entry.carriedFrom)
   .map(([id, entry]) => [id, { ...entry, inherited: true }]));
 const carriedResults = (expected, taskDir, now) => Object.fromEntries(carriedItems(expected, taskDir)
   .map(({ id, evidence, carriedFrom }) => [id, { result: "passed", at: now, evidence, carriedFrom, inherited: true,

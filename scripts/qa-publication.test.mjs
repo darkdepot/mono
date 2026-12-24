@@ -10,7 +10,6 @@ import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progres
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
-import { legacyPublicationsAtAdmission, recordLegacyQaPublications } from './qa-setup.mjs';
 import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
 import { packDefaults } from './settings.mjs';
 
@@ -443,21 +442,6 @@ for (const verdict of ['failed', 'unverified']) test(`published ${verdict} retai
   assert.equal(pending.lists.holding[0].item, 'C1');
   confirmQaPublication({ ...f, ...readback(f, opened.launch) });
   assert.match(f.gate().reason, new RegExp(`task QA ${verdict}`));
-});
-
-test('MONO-1090: first install does not scan or lock QA task directories (116 GiB QA root) even when state-mutex.db is blocked', t => {
-  const f = fixture(t, { kind: 'no-behavior' });
-  save(f);
-  const blockedLock = path.join(f.root, 'qa/state-mutex.db');
-  fs.mkdirSync(blockedLock);
-  const recorded = recordLegacyQaPublications([{ root: f.root, config: f.configFile }]);
-  assert.deepEqual(recorded, { written: [], errors: [] });
-  assert.equal(fs.existsSync(f.snapshot), false);
-  assert.equal(legacyPublicationsAtAdmission(f.root, [ISSUE], 'config', { tasks: {} }), undefined);
-  const install = cli('./qa-setup.mjs', 'installed', '--root', f.root, '--config', f.configFile, '--version', '0.76.0');
-  assert.equal(install.status, 0, install.stderr);
-  assert.equal(fs.existsSync(f.snapshot), false);
-  fs.rmdirSync(blockedLock);
 });
 
 test('open canonicalizes a root alias and can use a given-version assignment recipe', t => {

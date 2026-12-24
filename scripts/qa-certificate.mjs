@@ -80,13 +80,13 @@ const recheckAllowed = ({ scope, kind, recipeSource, mode, purpose }) => scope =
   && (mode === 'ship' && purpose === 'change' || mode === 'given-version' && purpose === 'release');
 
 // MONO-484: the host writes `purpose` and the `recheck` block before the pass. Items marked
-// `carriedFrom` keep the result and evidence of the head where they were last observed live.
-function priorPass(cert, expected, ctx) {
+// `carriedFrom` keep the result and evidence of the previous head. MONO-1135: only what that head checked itself carries;
+// an item it took over from an earlier build is checked live.
+function priorPass(expected, ctx) {
   const block = expected.recheck;
   need(object(block) && sha(block.previousHead) && block.previousHead !== expected.head && Array.isArray(block.live)
     && (text(block.previousReport) && text(block.previousExpected) || text(block.previousProgress)),
   'recheck requires previousHead, live and either previousReport with previousExpected or previousProgress');
-  need(!ctx.seen.has(block.previousHead), 'recheck chain repeats a head');
   const interrupted = block.previousReport === undefined;
   const prevDir = path.dirname(path.resolve(interrupted ? block.previousProgress : block.previousReport));
   need((interrupted ? path.basename(block.previousProgress) === 'task-progress.json'
@@ -100,19 +100,17 @@ function priorPass(cert, expected, ctx) {
     'previous head folder must be a real folder inside qa/<KEY>/');
   if (ctx.taskDir) need(carryStep('previous QA folder missing', () => real(taskDir)) === carryStep('task QA folder missing', () => real(ctx.taskDir)),
     'previous report is outside qa/<KEY>/ of this task');
-  const prev = interrupted ? interruptedPass(block, expected) : finishedPass(block, expected, ctx, taskDir);
+  const prev = interrupted ? interruptedPass(block, expected) : finishedPass(block, expected, taskDir);
   const live = new Set();
   // MONO-503: from the second pass a recheck names a short smoke set run live with the touched items.
-  if (ctx.top) {
-    need(Array.isArray(block.smoke) && block.smoke.length > 0 && block.smoke.every(id => expected.expectedItems.some(item => item.id === id)), 'recheck requires a nonempty smoke list of expected ids');
-    for (const id of block.smoke) live.add(id);
-  }
+  need(Array.isArray(block.smoke) && block.smoke.length > 0 && block.smoke.every(id => expected.expectedItems.some(item => item.id === id)), 'recheck requires a nonempty smoke list of expected ids');
+  for (const id of block.smoke) live.add(id);
   for (const entry of block.live) {
     need(object(entry) && text(entry.id) && text(entry.reason) && expected.expectedItems.some(item => item.id === entry.id), 'recheck live entries need an expected id and reason');
     live.add(entry.id);
   }
-  for (const item of prev.items) if (['failed', 'unverified'].includes(item.outcome)
-    || provedByInvalid(path.join(taskDir, item.carriedFrom ?? block.previousHead), item)) live.add(item.id);
+  const invalid = hasInvalidPass(prevDir);
+  for (const item of prev.items) if (invalid || item.carriedFrom !== undefined || ['failed', 'unverified'].includes(item.outcome)) live.add(item.id);
   for (const item of expected.expectedItems) {
     const old = prev.expectations.get(item.id);
     if (!old || old.source !== item.source || old.expectation !== item.expectation || !sameMarks(old, item)) live.add(item.id);
@@ -121,7 +119,7 @@ function priorPass(cert, expected, ctx) {
     successors: prev.successors };
 }
 
-function finishedPass(block, expected, ctx, taskDir) {
+function finishedPass(block, expected, taskDir) {
   const prevReport = carryStep('previous QA report missing', () => reportWithQaCaptures(
     JSON.parse(fs.readFileSync(block.previousReport, 'utf8')), block.previousReport));
   const prevExpected = carryStep('previous QA expectations missing', () => JSON.parse(fs.readFileSync(block.previousExpected, 'utf8')));
@@ -134,7 +132,7 @@ function finishedPass(block, expected, ctx, taskDir) {
   // The prior pass is checked by the same rules, without a ship certificate for its head.
   // MONO-522: the earlier pass of the polish task is read by the same polish rules as this one.
   const prevCert = carryStep('previous QA report invalid', () => validate(prevReport, { ...prevExpected, ...(expected.polish === true ? { polish: true } : {}) },
-    { skipShip: true, taskDir, seen: new Set([...ctx.seen, expected.head]) }));
+    { skipShip: true, taskDir }));
   need(prevCert.kind === 'behavior', 'previous report has no item results');
   return { items: prevCert.items, successors: prevCert.successors,
     expectations: new Map(prevExpected.expectedItems.map(item => [item.id, item])) };
@@ -147,7 +145,6 @@ function interruptedPass(block, expected) {
   need(progress?.issue === expected.issue && progress.head === block.previousHead && progress.scope === 'task'
     && progress.key?.pass === `task:${expected.mode}`, `previous progress must be a ${expected.mode} pass of this task and head`);
   need(progress.closedBy !== 'certificate', 'the previous pass is finished: carry from its report');
-  need(progress.closedBy !== 'invalid', 'the previous pass was declared invalid');
   need(digest(expected.recipeDigest) && progress.key.recipe === expected.recipeDigest, 'recipe changed since the previous pass');
   const results = savedResults(progress);
   const items = Object.values(results).filter(entry => object(entry.item) && entry.result === 'passed' && entry.evidence?.length)
@@ -174,36 +171,30 @@ export function savedResults(progress) {
   return results;
 }
 
-// Evidence of a pass the host declared invalid proves nothing on any later build, however many builds carried it since:
-// it is looked up in the folder of the head where the item was observed. A valid pass there that states the same clears it.
-function provedByInvalid(dir, item) {
-  let names = [], cert = null;
-  try { names = fs.readdirSync(dir).filter(name => /^task-progress(-\d+)?\.json$/.test(name)); } catch { return false; }
-  try { cert = reportCertificate(JSON.parse(fs.readFileSync(path.join(dir, 'task-report.json'), 'utf8'))); } catch { /* no report */ }
-  const same = entry => entry && JSON.stringify(entry.evidence) === JSON.stringify(item.evidence);
-  const passes = names.map(name => { try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return null; } })
-    .filter(pass => pass && (same(savedResults(pass)[item.id]) || pass.pass === cert?.pass && same(cert.items?.find(entry => entry.id === item.id))));
-  return passes.some(pass => pass.closedBy === 'invalid') && !passes.some(pass => pass.closedBy !== 'invalid');
+// Evidence of a build with a pass the host declared invalid proves nothing on another build, whatever was recorded later.
+function hasInvalidPass(dir) {
+  return fs.readdirSync(dir).filter(name => /^task-progress(-\d+)?\.json$/.test(name)).some(name => {
+    try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')).closedBy === 'invalid'; } catch { return true; }
+  });
 }
 
 // What a pass with a recheck block takes over at its start, by the rules its certificate is checked with.
 export function carriedItems(expected, taskDir) {
   need(recheckAllowed(expected), RECHECK_ONLY);
-  const prior = priorPass(null, expected, { taskDir, seen: new Set(), top: true });
+  const prior = priorPass(expected, { taskDir });
   return [...prior.items.values()].filter(item => item.outcome === 'passed' && !prior.live.has(item.id)
     && expected.expectedItems.some(entry => entry.id === item.id))
-    .map(({ id, evidence, carriedFrom = prior.previousHead }) => ({ id, evidence, carriedFrom }));
+    .map(({ id, evidence }) => ({ id, evidence, carriedFrom: prior.previousHead }));
 }
 
 function carriedItem(item, prior, bound) {
-  need(sha(item.carriedFrom), 'carriedFrom must be a head');
   need(!prior.live.has(item.id), `item ${item.id} must be checked live`);
   const old = prior.items.get(item.id);
   need(old && old.source === item.source && old.expectation === item.expectation
     && sameMarks(prior.expectations.get(item.id), bound), `carried item ${item.id} differs from the previous report`);
   need(old.outcome === item.outcome && (old.outcome === 'passed' || (old.outcome === 'excluded'
     && old.successor === item.successor && old.reason === item.reason)), `carried item ${item.id} was not green on the previous head`);
-  need(item.carriedFrom === (old.carriedFrom ?? prior.previousHead), `carried item ${item.id} must name the head where it was observed`);
+  need(item.carriedFrom === prior.previousHead, `carried item ${item.id} must name the previous head`);
   need(JSON.stringify(item.evidence) === JSON.stringify(old.evidence) && item.evidence.length > 0, `carried item ${item.id} must keep its evidence`);
   const origin = headFolder(prior.taskDir, item.carriedFrom, `carried evidence of ${item.id} missing`);
   for (const file of item.evidence) carryStep(`carried evidence of ${item.id} missing`, () => evidenceFile(file, origin, 'the observed head folder'));
@@ -212,13 +203,13 @@ function carriedItem(item, prior, bound) {
 // Expected identity comes from the caller, never from the certificate being checked.
 // `taskDir` is the host's qa/<KEY>/ folder; the gate passes it, the CLI derives it from the recheck block.
 export function validateQaCertificate(report, expected, { taskDir, acceptedScreenRemarks, earlyShip = false, ship, requireShip = false } = {}) {
-  return validate(report, expected, { skipShip: earlyShip, ship, requireShip, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
+  return validate(report, expected, { skipShip: earlyShip, ship, requireShip, taskDir, acceptedScreenRemarks, top: true });
 }
 
 // Legacy gates also obtained Ship separately from the QA expectations. The
 // install snapshot checks the QA pair. Admission still checks Ship on every use.
 export function validateQaCertificateAtInstall(report, expected, taskDir) {
-  return validate(report, expected, { skipShip: !hasShipEvidence(expected), taskDir, seen: new Set(), top: true });
+  return validate(report, expected, { skipShip: !hasShipEvidence(expected), taskDir, top: true });
 }
 
 // MONO-503: a bug is blocking (breaks an acceptance item, regresses a passing item, data, security,
@@ -454,7 +445,7 @@ function validate(report, expected, ctx) {
   for (const item of expected.expectedItems) if (item.kind !== undefined)
     need(expected.taskCriteria.includes(item.id) === (item.kind !== 'look' || legacyPolish),
       `${item.kind} item ${item.id} ${item.kind === 'look' && !legacyPolish ? 'cannot be' : 'must be'} in taskCriteria`);
-  const prior = expected.recheck === undefined ? null : priorPass(cert, expected, ctx);
+  const prior = !ctx.top || expected.recheck === undefined ? null : priorPass(expected, ctx);
   if (expected.fullPass !== undefined) need(cert.scope === 'task' && cert.kind === 'behavior', 'fullPass only for a task pass');
   const ids = new Set();
   for (const item of cert.items) {
@@ -471,6 +462,8 @@ function validate(report, expected, ctx) {
     if (item.standGap !== undefined) need(item.standGap === true && item.outcome === 'unverified' && ['look', 'state'].includes(bound.kind)
       && item.evidence.length > 0, `standGap only on an unverified look or state item with the recipe and reseed log as evidence (${item.id})`);
     if (item.carriedFrom !== undefined) {
+      // Read as the source of another pass: what it took over goes no further, so it is not checked here.
+      if (!ctx.top) continue;
       need(prior, 'carried items require a recheck block with purpose change');
       carriedItem(item, prior, bound);
     } else {
@@ -620,7 +613,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         report = { ...report, screenCaptureDigests: draftCert.screenComparison.map(input => buildScreenCaptureDigest(input, screenFolder)) };
       }
     }
-    const cert = validate(report, expected, { screenFolder, seen: new Set(), top: true });
+    const cert = validate(report, expected, { screenFolder, top: true });
     console.log(JSON.stringify({ valid: true, verdict: cert.verdict, gateEligible: cert.gateEligible }));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

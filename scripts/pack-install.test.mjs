@@ -1282,15 +1282,6 @@ test('MONO-650 retry recovers a dead installer settings lock and rechecks public
   assert.equal(f.manual().outcome, 'admitted');
 });
 
-for (const mode of ['earlier', 'pending']) test(`MONO-650 ${mode} still requires a release key, but installs without QA admission`, async t => {
-  const f = await releaseQa(t);
-  const green = [{ issue: f.issue, head: f.record.head }];
-  if (mode === 'earlier') atomicJson(path.join(f.root, 'qa/tester-default.json'), { since: new Date().toISOString(), connected: false, green });
-  else atomicJson(path.join(f.root, 'qa/setup.json'), { attempts: [{ id: 'setup', outcome: 'written', green }] });
-  stoppedBeforeReplacing(await f.runRelease({ issue: undefined }), /нужен ключ задачи выпуска/);
-  assert.equal((await f.runRelease()).outcome, 'installed');
-});
-
 test('MONO-1135 pack release task with risk risky and pins.release:true passes admission and installs without QA', async t => {
   const f = await releaseQa(t);
   const pinsFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'pins.json');

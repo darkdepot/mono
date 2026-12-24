@@ -118,6 +118,7 @@ test('screenCheck is pinned by default for a task with a mockup; explicit false 
   for (const config of [{ qa: recipe }, { qa: { ...recipe, screenCheck: true } }, { projectName: 'Mono Agent Workflow' }])
     assert.equal(screenCheckPinned(config, design), true, 'mockup task without the flag: pinned on');
   assert.equal(screenCheckPinned({ qa: { ...recipe, screenCheck: false } }, design), false, 'explicit false: off');
+  assert.equal(screenCheckPinned({ projectName: 'Mono Agent Workflow', qa: { enabled: false } }, design), false, 'the owner declined QA: off');
   assert.equal(screenCheckPinned({}, design), false, 'no QA recipe: nobody can run the check, off');
   for (const config of [{ qa: recipe }, { qa: { ...recipe, screenCheck: true } }]) assert.equal(screenCheckPinned(config, null), false, 'no mockup: no screen check before review');
 }));

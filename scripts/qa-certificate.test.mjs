@@ -401,7 +401,7 @@ test('MONO-484 carry-over is refused for a failed, changed, listed or relabelled
   bad = structuredClone(f.certB); bad.items[0].evidence = f.certA.items[1].evidence;
   assert.throws(() => f.check(bad), /C1 must keep its evidence/);
   bad = structuredClone(f.certB); bad.items[0].carriedFrom = f.heads.B;
-  assert.throws(() => f.check(bad), /C1 must name the head/);
+  assert.throws(() => f.check(bad), /C1 must name the previous head/);
   // The tester may widen the live list: checking C1 live is fine, citing A's files unmarked is not.
   bad = structuredClone(f.certB); delete bad.items[0].carriedFrom;
   assert.throws(() => f.check(bad), /escapes/);
@@ -501,42 +501,51 @@ test('MONO-1135: a release check of the next build carries a finished or an inte
       JSON.stringify({ id: 'C1', outcome: index ? outcome : 'passed', evidence, reason: 'seen again' })).join('\n') + '\n');
     assert.deepEqual(carriedItems(expected, path.join(f.root, 'qa', f.issue)), [], outcome);
   }
-  // C continues the interrupted B, whose C1 came from A; once A is declared invalid, C1 is checked live there too.
+  // C continues the interrupted B: only what B checked itself goes on, C1 came to B from A.
+  const taskDir = path.join(f.root, 'qa', f.issue), ids = value => carriedItems(value, taskDir).map(item => [item.id, item.carriedFrom]);
   const fileB = path.join(f.dir(f.heads.B), 'task-progress.json'), passB = JSON.parse(fs.readFileSync(fileB, 'utf8'));
-  fs.writeFileSync(fileB, JSON.stringify({ ...passB, key: { ...passB.key, recipe: f.expectedA.recipeDigest } }));
+  fs.writeFileSync(fileB, JSON.stringify({ ...passB, key: { ...passB.key, recipe: f.expectedA.recipeDigest },
+    results: { ...passB.results, C2: { result: 'passed', item: f.items[1], evidence: [f.proof(f.heads.B, 'c2.cast')] } } }));
   const expectedC = f.expectedFor(f.heads.C, { ...release, recheck: { previousHead: f.heads.B, previousProgress: fileB, live: [], smoke: ['C3'] } });
   write();
-  assert.deepEqual(carriedItems(expectedC, path.join(f.root, 'qa', f.issue)).map(item => [item.id, item.carriedFrom]), [['C1', f.heads.A]]);
-  write({ closedBy: 'invalid' });
-  assert.deepEqual(carriedItems(expectedC, path.join(f.root, 'qa', f.issue)), []);
-  write();
+  assert.deepEqual(ids(expectedC), [['C2', f.heads.B]]);
+  // An invalid pass on A cancels the carry as a whole; a later pass there, green or failed, does not lift it.
+  const archived = path.join(f.dir(f.heads.A), 'task-progress-1.json');
+  fs.writeFileSync(archived, JSON.stringify({ ...progress, pass: 1, closedBy: 'invalid' }));
+  for (const result of ['passed', 'failed']) {
+    write({ pass: 2, results: { C1: { ...progress.results.C1, result } } });
+    assert.deepEqual(ids(expected), [], result);
+    assert.throws(() => f.check(live, expected), /C1 must be checked live/, result);
+  }
+  fs.rmSync(archived); write();
   const touched = { ...expected, recheck: { ...expected.recheck, live: [{ id: 'C1', reason: 'the fix touched it' }] } };
   assert.throws(() => f.check(live, touched), /C1 must be checked live/);
-  for (const [extra, message] of [[{ closedBy: 'invalid' }, /declared invalid/], [{ closedBy: 'certificate' }, /carry from its report/],
+  for (const [extra, message] of [[{ closedBy: 'invalid' }, /C1 must be checked live/], [{ closedBy: 'certificate' }, /carry from its report/],
     [{ key: { ...progress.key, recipe: '0'.repeat(64) } }, /recipe changed/], [{ issue: 'EXAMPLE-9' }, /previous progress must be/]]) {
     write(extra); assert.throws(() => f.check(live, expected), message);
   }
 });
 
-test('MONO-484 a chain of two rechecks keeps the head where each item was observed', t => {
+test('MONO-1135: a recheck carries only what the previous build checked itself', t => {
   const f = recheckFixture(t);
-  // B: C3 live but still failing, so B is a failed recheck.
+  // B took C1 from A, saw C2 live and still fails C3.
   const certB = structuredClone(f.certB); certB.verdict = 'failed';
+  certB.items[1] = { ...f.items[1], outcome: 'passed', evidence: [f.proof(f.heads.B, 'c2.cast')] };
   Object.assign(certB.items[2], { outcome: 'failed', reason: 'Still loses the draft' });
   f.save(f.heads.B, certB, f.expectedB);
-  // C: C1 and C2 still come from A, C3 checked live on C.
   const expectedC = f.expectedFor(f.heads.C, { purpose: 'change', recheck: f.recheck(f.heads.B) });
-  const certC = { ...f.certB, head: f.heads.C, items: [certB.items[0], certB.items[1],
-    { ...f.items[2], outcome: 'passed', evidence: [f.proof(f.heads.C, 'c3.cast')] }] };
-  assert.equal(certC.items[0].carriedFrom, f.heads.A);
-  assert.equal(validateQaCertificate(f.report(certC), expectedC).verdict, 'passed');
-  const lost = structuredClone(certC); lost.items[0].carriedFrom = f.heads.B;
-  assert.throws(() => validateQaCertificate(f.report(lost), expectedC), /C1 must name the head/);
-  // A chain that loops back to the head being checked is refused.
-  const storedB = { ...f.expectedB, recheck: f.recheck(f.heads.C) }; delete storedB.shipCertificate;
-  fs.writeFileSync(path.join(f.dir(f.heads.B), 'task-expected.json'), JSON.stringify(storedB));
-  f.save(f.heads.C, certC, expectedC);
-  assert.throws(() => validateQaCertificate(f.report(certC), expectedC), /repeats a head/);
+  const c3 = { ...f.items[2], outcome: 'passed', evidence: [f.proof(f.heads.C, 'c3.cast')] };
+  const certC = { ...f.certB, head: f.heads.C, items: [
+    { ...f.items[0], outcome: 'passed', evidence: [f.proof(f.heads.C, 'c1.cast')] }, { ...certB.items[1], carriedFrom: f.heads.B }, c3] };
+  const check = cert => validateQaCertificate(f.report(cert), expectedC);
+  assert.equal(check(certC).verdict, 'passed');
+  for (const head of [f.heads.A, f.heads.B])
+    assert.throws(() => check({ ...certC, items: [{ ...f.certA.items[0], carriedFrom: head }, certC.items[1], c3] }), /C1 must be checked live/);
+  // What B checked itself does not depend on A.
+  fs.writeFileSync(path.join(f.dir(f.heads.A), 'task-progress.json'), JSON.stringify({ pass: 1, closedBy: 'invalid' }));
+  assert.equal(check(certC).verdict, 'passed');
+  fs.writeFileSync(path.join(f.dir(f.heads.B), 'task-progress.json'), JSON.stringify({ pass: 1, closedBy: 'invalid' }));
+  assert.throws(() => check(certC), /C2 must be checked live/);
 });
 
 test('MONO-484 review: the previous pass keeps its own saved bindings and recipe fingerprint', t => {
@@ -559,17 +568,8 @@ test('MONO-484 review: a symlinked head folder cannot carry evidence from outsid
   const outside = path.join(f.root, 'elsewhere'); fs.renameSync(f.dir(f.heads.A), outside);
   fs.symlinkSync(outside, f.dir(f.heads.A));
   assert.throws(() => f.check(), /real folder inside qa/);
-  // Even with the previous report in place, carried evidence may not come from a symlinked origin folder.
   fs.rmSync(f.dir(f.heads.A)); fs.renameSync(outside, f.dir(f.heads.A));
   assert.equal(f.check().verdict, 'passed');
-  const certC = structuredClone(f.certB);
-  f.save(f.heads.B, certC, f.expectedB);
-  const expectedC = f.expectedFor(f.heads.C, { purpose: 'change', recheck: f.recheck(f.heads.B) });
-  const c3 = { ...f.items[2], outcome: 'passed', evidence: [f.proof(f.heads.C, 'c3.cast')] };
-  const certNext = { ...f.certB, head: f.heads.C, items: [certC.items[0], certC.items[1], c3] };
-  assert.equal(validateQaCertificate(f.report(certNext), expectedC).verdict, 'passed');
-  const moved = path.join(f.root, 'moved-a'); fs.renameSync(f.dir(f.heads.A), moved); fs.symlinkSync(moved, f.dir(f.heads.A));
-  assert.throws(() => validateQaCertificate(f.report(certNext), expectedC), /real folder inside qa/);
 });
 
 // MONO-503: only blocking bugs hold merge; successor bugs are listed for new issues.

@@ -486,26 +486,15 @@ Handoff новых таких задач не заводит. Поле `polishGa
 проходит с коротким сертификатом и причиной. Тестировщик перед вливанием включён
 по умолчанию (`qa.beforeMerge`, умолчание пака), но до слияния его ждут только
 задачи с риском `risky`; остальные и сам выпуск он проверяет в составе выпуска.
-Продукт без рецепта вливается с
-записью «тестировщик ещё не настроен», а оркестратор после вливания первой задачи
-доставки составляет рецепт по репозиторию с живой проверкой и пишет его
-`scripts/qa-setup.mjs write` (под блокировкой записи настроек проверяет, что рецепта
-всё ещё нет; при старом виде файла в файл выборов). Не вышло — причина строкой
-(`fail`, у набора скиллов без проверки скиллов «не поддерживается») и повтор на
-следующей задаче, пока тестировщик включён. Одна строка `"qa": {"beforeMerge":
-false}` выключает его и без рецепта: по запросу и перед выпуском, рецепт не
-составляется. Ворота читают выключатель и рецепт с наложением файла выборов.
-Попытка, чьё Ship хост подтвердил зелёным к установке выпуска с этим умолчанием,
-держит прежний порядок до конца: установка (`pack-install.mjs` или шаг
-`qa-setup.mjs installed` ручной установки) один раз на корень состояния пишет
-`qa/tester-default.json` (был ли рецепт и список таких попыток по реестру хоста,
-задача и голова; даты из отчётов исполнителя не учитываются); без рецепта тогда —
-«тестировщик не подключён», даже с новым рецептом. Попытки, зелёные к записи
-рецепта, тоже вливаются как до неё (список в намерении `qa/setup.json`, которое
-пишется до рецепта; прерванную запись повтор завершает). Deploy держит блокировку
+Новый продукт QA не запускает, пока владелец не согласится (`qa.enabled`): вопрос
+один раз, с тем, что, где и на каких данных проверяется; без безопасного тестового
+места его не задают, выпуски ответа не ждут. После «да» оркестратор составляет рецепт
+с живой проверкой (`scripts/qa-setup.mjs`), `false` отключает QA. Продукт с рецептом
+считается согласованным. `"qa": {"beforeMerge": false}` оставляет QA по запросу и перед
+выпуском. Ворота читают выключатели и рецепт с наложением файла выборов. Deploy держит блокировку
 записи настроек от последнего чтения настроек тестировщика до `gh pr merge` и
-сверяет решение и отпечаток рецепта перед вливанием. Порядок: [Recipe
-setup](references/qa-recipes.md#recipe-setup-by-the-agent).
+сверяет решение и отпечаток рецепта перед вливанием. Порядок: [Согласие
+владельца](references/qa-recipes.md#согласие-владельца-qaenabled).
 
 Новый проход допускается к вливанию, выпуску и закрытию доводки после
 подтверждения публикации отчёта, сертификата и главного видео на своей задаче
@@ -621,7 +610,9 @@ QA автоматически сверяет состав версии U7. Дл�
 без `kind` в ожиданиях ворота его не читают, как в 0.58. Исход пункта пишется сразу вместе с
 доказательством. Новый запуск на той же сборке берёт доказанное из оборванного прохода, а
 на новой сборке блок `recheck` переносит пункты и из отчёта, и из незаконченного прохода
-(`previousProgress`). Пауза `invalid` отбрасывает результаты нарушенного прохода. Шаги хоста
+(`previousProgress`). Переносится только проверенное прошлой сборкой
+самостоятельно, полученное ею от более ранней проверяется заново. Пауза `invalid` отменяет перенос
+с этой сборки целиком. Шаги хоста
 одной задачи (файлы продолжения и `qa/<KEY>/remarks.json`) идут по одному под мьютексом
 `qa/<KEY>/host-mutex.db` (SQLite `BEGIN IMMEDIATE`), который снимается со смертью хоста.
 Шаг и пауза прохода называют его номер: шаг прохода, заменённого новым, отклоняется.
@@ -1038,7 +1029,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | Start handshake / delivery check | The worker checked snapshot, approvals, resolved findings and context seam; the orchestrator applied/read back lifecycle changes; the updated package is ready for code |
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
 | `gate.mjs ship` | PR is open on the certified head, mandatory CI covers that head and the task bot wait is settled, threads and bot remarks are resolved/disposed, closure replies are published, no own review draft or outstanding change request remains, and mergeability is acceptable under policy |
-| Independent QA before merge | On by default (`qa.beforeMerge`). In connected products only `risky` tasks wait; ordinary tasks, tasks with no recorded risk and pack releases merge with a line and are checked at release. A waiting task requires current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
+| Independent QA before merge | On by default (`qa.beforeMerge`). In connected products only `risky` tasks wait; ordinary tasks, tasks with no recorded risk and pack releases merge with a line and are checked at release. A waiting task requires current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe QA starts only after the owner agrees (`qa.enabled`, `scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
 Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof.

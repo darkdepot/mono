@@ -983,8 +983,6 @@ test('MONO-650 Deploy requires publication after a late certificate', async t =>
   const reportFile = path.join(f.dir, 'task-report.json');
   const report = fixtureReport(f);
   atomicJson(reportFile, { verdict: 'passed' });
-  const installed = spawnSync(process.execPath, [path.resolve('scripts/qa-setup.mjs'), 'installed', '--root', f.root, '--config', deploy.config], { encoding: 'utf8' });
-  assert.equal(installed.status, 0, installed.stderr);
   const prepare = () => prepareQa(f);
   atomicJson(reportFile, report);
   assert.throws(prepare, /не опубликовано/);
@@ -5126,4 +5124,13 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   registerRisk(failed.root, 'MONO-423', 'standard');
   fs.renameSync(aside, certificate);
   assert.equal((await failed.call('merge', { afk: true })).state, 'merged');
+
+  // The owner's refusal of QA does lift it.
+  const declined = fixture(t);
+  const declinedGate = qaGate(declined, 'MONO-423', H, { green: true });
+  fs.unlinkSync(path.join(path.dirname(declinedGate), 'task-report.json'));
+  atomicJson(declinedGate, { issue: 'MONO-423', head: H, state: 'failed', reason: 'QA: crash', lists: null });
+  const own = JSON.parse(fs.readFileSync(declined.config, 'utf8'));
+  fs.writeFileSync(declined.config, JSON.stringify({ ...own, qa: { ...own.qa, enabled: false } }));
+  assert.equal((await declined.call('merge', { afk: true })).state, 'merged');
 });
