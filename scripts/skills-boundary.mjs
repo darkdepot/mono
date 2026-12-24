@@ -14,7 +14,7 @@ export function privateCodexHome(home, authFile, servers) {
   if (!path.isAbsolute(authFile) || !fs.statSync(authFile).isFile()) throw new Error('explicit Codex auth file required');
   fs.symlinkSync(authFile,path.join(home,'auth.json'));
   // Plugins synced from the account would bring their own MCP servers.
-  writeCodexConfig(home,servers,'[features]\napps = false\nremote_plugin = false');
+  writeCodexConfig(home,servers,'[features]\napps = false\n\n[plugins._default]\nenabled = false');
 }
 // Rewrites only the MCP servers of an existing private home: a continued stage
 // resumes the same thread with its own servers.
