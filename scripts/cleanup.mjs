@@ -23,6 +23,7 @@ const KNOWN_DIRS = new Set([
 // Python tools put a .gitignore inside these folders, so git names their files one by one as well as the folder.
 const SELF_IGNORED_DIRS = new Set([".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv"]);
 
+const isEmptyDir = target => { try { return fs.readdirSync(target).length === 0; } catch { return false; } };
 const isKnownFile = base => base === "next-env.d.ts" || base === ".DS_Store" || base.endsWith(".tsbuildinfo");
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
 const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
@@ -257,6 +258,7 @@ export function classifyIgnored(worktree) {
       continue;
     }
     if (!isDir && isKnownFile(base) && !st.isDirectory()) continue;
+    if (st.isDirectory() && isEmptyDir(full)) continue;
     unknown.push(rel);
   }
   return { ok: true, knownDirs, unknown };

@@ -25,7 +25,7 @@ function makeFixture(t) {
   const state = path.join(scratch, ".mono-agent-workflow"), root = path.join(state, "orchestrator/product"), repo = path.join(scratch, "repo");
   fs.mkdirSync(repo, { recursive: true });
   git(repo, "init", "-q");
-  writeFile(path.join(repo, ".gitignore"), "node_modules\n.env\n");
+  writeFile(path.join(repo, ".gitignore"), "node_modules\n.env\n.worktrees/\n");
   git(repo, "add", "."); git(repo, "commit", "-q", "-m", "init");
   writeJson(path.join(root, "workers.json"), {});
   const task = (issue, { attempt = 1, mode = "closeout", retired = true } = {}) => {
@@ -59,6 +59,8 @@ test("MONO-1180 sweep takes merged copies, keeps the rest, only counts foreign o
   const live = f.task("MONO-4"), dirty = f.task("MONO-5"), env = f.task("MONO-6"), pytest = f.task("MONO-7"), handmade = path.join(f.repo, ".worktrees/hostcheck");
   writeJson(path.join(f.root, "workers.json"), { "MONO-4": { issue: "MONO-4", attempt: 1 } });
   writeFile(path.join(dirty.worktree, "note.txt"));
+  // Mono's own tests used to leave this empty folder in every copy they ran in (MONO-1234).
+  fs.mkdirSync(path.join(old.worktree, ".worktrees"));
   writeFile(path.join(env.worktree, ".env")); writeFile(path.join(env.worktree, "node_modules/a/index.js"));
   // Python tools ignore their own folder from the inside, so git lists its files too.
   for (const name of [".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv"]) { writeFile(path.join(pytest.worktree, name, ".gitignore"), "*\n"); writeFile(path.join(pytest.worktree, name, "v/data.json")); }
