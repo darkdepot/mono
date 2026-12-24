@@ -313,7 +313,7 @@ function validate(report, expected, ctx) {
     // MONO-520 (U6a): the stand cannot reach a look or state the recipe has no way to; it never holds.
     if (item.standGap !== undefined) need(item.standGap === true && item.outcome === 'unverified' && ['look', 'state'].includes(bound.kind)
       && item.evidence.length > 0, `standGap only on an unverified look or state item with the recipe and reseed log as evidence (${item.id})`);
-    // MONO-1135: every build is checked in full; a result of another build is never taken over.
+    // MONO-1135: every listed item is checked on this build; a result of another build is never taken over.
     need(item.carriedFrom === undefined, `item ${item.id} comes from another build: check it live`);
     for (const file of item.evidence) evidenceFile(file, expected.evidenceRoot);
     if (item.outcome === 'excluded') {
