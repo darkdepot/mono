@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { resolvePackSkillPath } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
@@ -174,8 +174,12 @@ function selectedTransport(request, allowPinnedConflict = false) {
   const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
   const { config, transport, personalWorker } = attemptModelConfig(request.worktree, request.base, { choices, personalRoles: personalRoles(request), packRoot: request.packRoot });
   const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot, allowPinnedConflict, transport, personalWorker });
-  // A new attempt's request may still name the product's transport, which yields to the profile's family.
-  if (request.transport !== undefined && (request.modelRoutes || !personalWorker) && request.transport !== attempt.transport.transport)
+  // The request may still name the product's own transport, which yields to the profile's family.
+  const yields = () => {
+    const product = attemptModelConfig(request.worktree, request.base, { choices, packRoot: request.packRoot });
+    return request.transport === workerTransportName(product.config, request.role, { packRoot: request.packRoot, transport: product.transport });
+  };
+  if (request.transport !== undefined && request.transport !== attempt.transport.transport && !(personalWorker && yields()))
     throw new Error('request transport conflicts with immutable BASE config');
   return attempt;
 }

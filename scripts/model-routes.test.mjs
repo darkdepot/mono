@@ -244,6 +244,10 @@ test('MONO-822: the attempt, the command answer and settings-show name one worke
   const complex = defaults.models.roles['worker-complex'].claude;
   await same(legacy, { 'worker-complex': { effort: 'low' } }, [complex.model, 'low'], 'worker-complex');
   await same({}, worker({ effort: 'low' }), [gpt.model, 'low']);
+  const family = async (config, effort) => (await same(config, {}, [gpt.model, effort])).family.source;
+  assert.equal(await family({}, gpt.effort), 'pack');
+  assert.equal(await family({ models: { roles: worker({ effort: 'low' }) } }, 'low'), 'pack');
+  assert.equal(await family({ orchestration: { transport: 'codex-cli' }, models: { roles: worker({ effort: 'low' }) } }, 'low'), 'product');
 });
 
 test('MONO-822: a profile model of another family stops the new attempt by role, as the command says', async t => {
@@ -255,6 +259,7 @@ test('MONO-822: a profile model of another family stops the new attempt by role,
   const { problem } = await launchView({ role: 'worker-default', host: 'codex', file });
   assert.match(problem, /^worker-default \(sonnet\): модель другой семьи/);
   assert.throws(() => newAttempt(p.repo, base, OWN), { message: problem });
+  assert.equal(settingsView({ file, profile: activeProfile() }).roles['worker-default'].codex.error, problem);
   assert.deepEqual(resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, modelRoutes: started }), started);
 });
 

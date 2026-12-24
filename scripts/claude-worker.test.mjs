@@ -844,15 +844,24 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
   });
 });
 
-test("MONO-822: a direct launch without recorded routes takes the live profile once, and its resume keeps it", async t => {
+for (const twoSteps of [false, true]) test(`MONO-822: a direct launch ${twoSteps ? "from spawn.mjs --pins" : "without recorded routes"} takes the live profile once, and its resume keeps it`, async t => {
   const previous = process.env.MONO_MODEL_PROFILES_FILE;
   t.after(() => { process.env.MONO_MODEL_PROFILES_FILE = previous; });
-  await fixture(async ({ scratch, root, request, registry, runtime, start }) => {
+  await fixture(async ({ scratch, root, pack, request, registry, runtime, start }) => {
     const live = process.env.MONO_MODEL_PROFILES_FILE = path.join(scratch, "model-profiles.json");
     const useProfile = roles => write(live, { active: "a", previous: null, profiles: { a: { roles } } });
     const roles = { "worker-default": { model: "sonnet", effort: "low" }, "code-review": { model: "sonnet" } };
     useProfile(roles);
     Object.assign(request, { role: "worker-default", transport: "codex-cli" }); // as the product's settings name them
+    await assert.rejects(runtime.spawnWorker({ ...request, transport: "agy-cli" }), /request transport conflicts/, "only the product's own transport yields");
+    if (twoSteps) {
+      const pinsRequest = path.join(scratch, "pins-request.json"); write(pinsRequest, request);
+      const pins = spawnSync(process.execPath, [path.join(pack, "scripts/orchestrator/spawn.mjs"), "--pins", pinsRequest], { encoding: "utf8" });
+      assert.equal(pins.status, 0, pins.stderr);
+      request.modelRoutes = JSON.parse(pins.stdout);
+      useProfile({ "worker-default": { model: "gpt-latest" } });
+      await assert.rejects(runtime.spawnWorker({ ...request, transport: "agy-cli" }), /request transport conflicts/);
+    }
     await start("success");
     const launched = registry()[request.issue];
     assert.deepEqual([launched.transport, launched.model, launched.effort], ["claude-cli", "sonnet", "low"]);

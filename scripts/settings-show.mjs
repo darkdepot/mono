@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { CONFIG_FILE, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel } from './settings.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
+import { modelMismatch } from './login-preflight.mjs';
 import { workerLaunch, workerTransport } from './worker-transport.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
@@ -73,15 +74,21 @@ function workerSettings(settings, role, host, packRoot, active) {
   const transport = settings.raw.orchestration?.transport;
   if (transport != null && !workerTransport(transport)) return profileSettings(settings, role, host, packRoot, active);
   const own = settings.merged.models?.roles?.[role] ?? {}, product = productWorker(settings.merged, role, { packRoot, transport });
+  // The pinned transport of another family brought its engine and the legacy fields.
+  const inherited = product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
   let launch;
-  try { launch = workerLaunch(settings, role, active, packRoot); }
+  try {
+    launch = workerLaunch(settings, role, active, packRoot);
+    const mismatch = personal && modelMismatch(role, launch.route);
+    if (mismatch) throw new Error(mismatch);
+  }
   catch (error) { launch = { config: settings.merged, sources: {}, route: { error: error.message } }; }
-  const { models } = launch.config, laid = Object.hasOwn(active.roles, role) || product === own;
-  const merged = laid ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
+  const { models } = launch.config;
+  const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
   let aliases = [];
   try { ({ aliases } = resolveAliases(merged, packRoot)); } catch { /* the route names the reason */ }
-  const named = product === own ? {} : { engine: 'product', ...Object.fromEntries(['model', 'effort', 'provider']
-    .map(field => [field, product[field] !== undefined && !(field === 'model' && Object.hasOwn(packDefaults(packRoot).models.aliases, product.model)) ? 'product' : 'pack'])) };
+  const named = { ...(transport != null && { engine: 'product' }), ...(inherited && Object.fromEntries(['model', 'effort', 'provider']
+    .map(field => [field, product[field] !== undefined && !(field === 'model' && Object.hasOwn(packDefaults(packRoot).models.aliases, product.model)) ? 'product' : 'pack']))) };
   return { merged, aliases, effective: { models: { [host]: { [role]: launch.route } } },
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries({ ...named, ...launch.sources }).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
