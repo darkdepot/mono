@@ -120,7 +120,7 @@ test("MONO-1180 askMergedHeads accepts only the last commit of a merged PR", t =
 test("MONO-1180 the rest of an interrupted removal goes on the next pass, but not while a process is inside", async t => {
   const f = makeFixture(t), task = f.task("MONO-1"), trash = `${task.worktree}.mono-trash.noindex`;
   git(f.repo, "worktree", "move", task.worktree, trash);
-  fs.rmSync(path.join(trash, ".git"));
+  fs.rmSync(path.join(trash, ".git")); writeFile(path.join(f.root, "cleanup-checked/MONO-1"));
   const child = await waiter(t, trash);
   await sweep(f.root, { askMerged: none });
   assert.equal(fs.existsSync(trash), true);

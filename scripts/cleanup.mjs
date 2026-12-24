@@ -402,14 +402,20 @@ async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, 
     return abort(!afterClean.ok ? afterClean.reason : "unknown ignored files appeared before remove", { files, bytes });
   }
   const rest = measureTree(trash);
+  const mark = checkedMark(root, issue);
+  fs.mkdirSync(path.dirname(mark), { recursive: true });
+  fs.writeFileSync(mark, "");
   const rm = runGit(mainWorktree, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", trash], WORKTREE_REMOVE_TIMEOUT_MS);
   if (rm.error || rm.status !== 0) return abort(`git worktree remove refused: ${oneLine(rm.stderr || rm.error || rm.status)}`, { files, bytes });
+  fs.rmSync(mark, { force: true });
   return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
 }
 
-// Git deletes .git only after the whole copy passed the checks, so without it this is the rest of an interrupted removal.
+// Written once the whole copy has passed the checks: only then is a folder without .git the rest of our own removal.
+const checkedMark = (root, issue) => path.join(root, "cleanup-checked", issue);
 async function removeTrashRest({ root, issue, trash, busy, dryRun }) {
   const out = (action, reason, extra = {}) => ({ action, reason, path: trash, files: 0, bytes: 0, trim: [], ...extra });
+  if (!safeLstat(checkedMark(root, issue))) return out("keep", "trash without .git was not checked by this version");
   let row = out("remove", "rest of an interrupted removal");
   if (dryRun) return row;
   const locked = await tryWithAttemptLock(root, issue, () => {
@@ -417,6 +423,7 @@ async function removeTrashRest({ root, issue, trash, busy, dryRun }) {
     if (!free.ok) { row = out("keep", free.reason); return; }
     const stats = measureTree(trash);
     fs.rmSync(trash, { recursive: true, force: true });
+    fs.rmSync(checkedMark(root, issue), { force: true });
     row = out("remove", row.reason, stats);
   });
   return locked ? row : out("keep", "attempt lock held");

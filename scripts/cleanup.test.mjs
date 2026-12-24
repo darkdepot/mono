@@ -335,6 +335,8 @@ test("MONO-1177 leftover trash runs full verdict, restores deleted tracked files
   const fNoGit = makeWorktreeFixture(t, { issue: "MONO-44" }), tNoGit = `${fNoGit.worktree}.mono-trash.noindex`;
   git(fNoGit.repo, "worktree", "move", fNoGit.worktree, tNoGit); fs.rmSync(path.join(tNoGit, ".git"));
   const inside = { cwds: [tNoGit], commands: [] }, sweepRest = snapshot => removeWorktree({ root: fNoGit.root, issue: "MONO-44", worktree: fNoGit.worktree, busy: snapshot });
+  assert.match((await sweepRest(busy)).reason, /not checked/u);
+  writeFile(path.join(fNoGit.root, "cleanup-checked/MONO-44"));
   assert.equal((await sweepRest(inside)).action, "keep"); assert.equal(fs.existsSync(tNoGit), true);
   assert.equal((await sweepRest(busy)).action, "remove"); assert.equal(fs.existsSync(tNoGit), false);
 });
