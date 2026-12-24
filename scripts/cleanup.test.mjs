@@ -280,6 +280,34 @@ process.exit(res.status ?? 1);
     assert.equal(fs.readFileSync(path.join(f.worktree, "late.txt"), "utf8"), "do not lose\n", mode);
     assert.equal(fs.existsSync(`${f.worktree}.mono-trash.noindex`), false, mode);
   }
+
+  for (const [issue, triggerOn, withEnv] of [["MONO-33", 3, false], ["MONO-34", 2, true]]) {
+    const f = makeWorktreeFixture(t, { issue }), bin = path.join(f.scratch, "bin"), shim = path.join(bin, "git"), nFile = path.join(f.scratch, "n");
+    initNestedRepo(path.join(f.worktree, ".build/checkouts/pkg"));
+    if (withEnv) writeFile(path.join(f.worktree, ".env"), "KEEP=1\n");
+    writeFile(shim, `#!/usr/bin/env node
+const fs = require("node:fs"), path = require("node:path"), { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2), ci = args.indexOf("-C"), cwd = ci >= 0 ? args[ci + 1] : "", res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+if (res.status === 0 && cwd.endsWith(".build/checkouts/pkg") && args.includes("status")) {
+  const n = (fs.existsSync(${JSON.stringify(nFile)}) ? Number(fs.readFileSync(${JSON.stringify(nFile)}, "utf8")) : 0) + 1;
+  fs.writeFileSync(${JSON.stringify(nFile)}, String(n));
+  if (n === ${triggerOn}) fs.writeFileSync(path.join(cwd, "lib.swift"), "late edit\\n");
+}
+process.exit(res.status ?? 1);
+`);
+    fs.chmodSync(shim, 0o755);
+    const cli = spawnSync(process.execPath, [CLEANUP_SCRIPT, "--root", f.root, "--issue", issue, "--attempt", "1"], { encoding: "utf8", env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+    const out = JSON.parse(cli.stdout.trim()), saved = withEnv ? path.join(`${f.worktree}.mono-trim.noindex`, "0-.build/checkouts/pkg/lib.swift") : path.join(f.worktree, ".build/checkouts/pkg/lib.swift");
+    assert.equal(cli.status, 0, cli.stderr); assert.equal(out.action, "keep", issue); assert.equal(out.files, 0, issue); assert.equal(out.bytes, 0, issue);
+    if (withEnv) assert.match(out.reason, /0-\.build/u);
+    assert.equal(fs.readFileSync(saved, "utf8"), "late edit\n", issue);
+  }
+  const fLeft = makeWorktreeFixture(t, { issue: "MONO-35" }), trimDir = `${fLeft.worktree}.mono-trim.noindex`, pkg = path.join(trimDir, "0-.build/checkouts/pkg");
+  writeFile(path.join(fLeft.worktree, ".env"), "KEEP=1\n"); writeFile(path.join(trimDir, "1-node_modules/a.js"), "x".repeat(4096));
+  initNestedRepo(pkg); writeFile(path.join(pkg, "lib.swift"), "leftover edit\n");
+  const leftRes = await cleanAttempt(fLeft.root, "MONO-35", 1, { busy: { cwds: [], commands: [] } });
+  assert.equal(leftRes.action, "trim"); assert.match(leftRes.reason, /0-\.build/u); assert.equal(leftRes.files, 1);
+  assert.equal(fs.existsSync(path.join(trimDir, "1-node_modules")), false); assert.equal(fs.readFileSync(path.join(pkg, "lib.swift"), "utf8"), "leftover edit\n");
 });
 
 test("MONO-1177 leftover trash runs full verdict, restores deleted tracked files, and keeps dirty/env/no-git", async t => {

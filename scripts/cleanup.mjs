@@ -314,13 +314,36 @@ function safeTrimTarget(worktree, rel) {
   return target.startsWith(worktree + path.sep) ? target : null;
 }
 
+function deleteKnownFolder(target, baseName) {
+  const st = safeLstat(target);
+  if (!st) return { deleted: false, skipped: false, files: 0, bytes: 0 };
+  if (st.isSymbolicLink()) {
+    try { fs.unlinkSync(target); return { deleted: true, skipped: false, files: 1, bytes: statBytes(st) }; }
+    catch { return { deleted: false, skipped: true, files: 0, bytes: 0 }; }
+  }
+  if (!st.isDirectory() || safeRealpath(target) !== target || (baseName === ".build" && !isBuildCheckoutsClean(target))) return { deleted: false, skipped: true, files: 0, bytes: 0 };
+  const stats = measureTree(target);
+  try { fs.rmSync(target, { recursive: true, force: true }); return { deleted: true, skipped: false, ...stats }; }
+  catch { return { deleted: false, skipped: true, files: 0, bytes: 0 }; }
+}
+function drainTrimDir(trimDir) {
+  let files = 0, bytes = 0, names;
+  const skipped = [];
+  try { names = fs.readdirSync(trimDir).sort(); } catch { return { files: 0, bytes: 0, skipped: [trimDir] }; }
+  for (const name of names) {
+    const child = path.join(trimDir, name), res = deleteKnownFolder(child, name.replace(/^\d+-/u, ""));
+    if (res.deleted) { files += res.files; bytes += res.bytes; } else if (res.skipped) skipped.push(child);
+  }
+  if (!skipped.length) { try { fs.rmdirSync(trimDir); } catch { skipped.push(trimDir); } }
+  return { files, bytes, skipped };
+}
 function cleanLeftoverTrimDir(trimDir, busy, dryRun) {
   if (!isCanonicalDir(trimDir)) return { cleaned: false };
   const busyCheck = checkBusy(trimDir, busy);
   if (!busyCheck.ok) return { cleaned: false, reason: busyCheck.reason };
   if (dryRun) return { cleaned: false, dryRunReady: true };
-  const stats = measureTree(trimDir);
-  try { fs.rmSync(trimDir, { recursive: true, force: true }); return { cleaned: true, ...stats }; } catch { return { cleaned: false }; }
+  const { files, bytes, skipped } = drainTrimDir(trimDir);
+  return { cleaned: files > 0 || bytes > 0 || !skipped.length, files, bytes, skipped, reason: skipped.length ? `leftover trim skipped dirty: ${skipped.join(", ")}` : "leftover trim folder" };
 }
 function isOnlyTrackedDeletions(worktree, mergedHead) {
   const headRes = runGit(worktree, ["rev-parse", "--verify", "HEAD"]);
@@ -335,28 +358,28 @@ function isOnlyTrackedDeletions(worktree, mergedHead) {
 
 async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason, canMoveBack }) {
   const out = (action, msg, extra = {}) => ({ action, reason: msg, path: canMoveBack ? worktree : trash, files: 0, bytes: 0, trim: [], ...extra });
-  const abort = async msg => {
+  const abort = async (msg, extra = {}) => {
     if (canMoveBack) await tryWithAttemptLock(root, issue, () => { if (!safeLstat(worktree)) runGit(mainWorktree, ["worktree", "move", trash, worktree]); });
-    return out("keep", msg);
+    return out("keep", msg, extra);
   };
   const entries = listWorktrees(trash), linked = entries?.slice(1).find(e => safeRealpath(e.path) === trash);
   if (!entries || !linked || linked.locked || linked.prunable || hasNestedWorktree(trash, entries)) return abort("worktree changed during move");
   const postClean = checkTreeClean(trash, mergedHead), postIgnored = postClean.ok ? classifyIgnored(trash) : { ok: false };
   if (!postClean.ok || !postIgnored.ok || postIgnored.unknown.length) return abort("worktree changed during move");
-  const stats = measureTree(trash);
+  let files = 0, bytes = 0;
   for (const rel of postIgnored.knownDirs) {
-    const target = safeTrimTarget(trash, rel), st = target ? safeLstat(target) : null;
-    if (!st) continue;
-    try {
-      if (st.isSymbolicLink()) fs.unlinkSync(target);
-      else if (st.isDirectory() && safeRealpath(target) === target) fs.rmSync(target, { recursive: true, force: true });
-    } catch {}
+    const target = safeTrimTarget(trash, rel);
+    const res = target ? deleteKnownFolder(target, path.posix.basename(rel)) : null;
+    if (res?.deleted) { files += res.files; bytes += res.bytes; }
   }
   const afterClean = checkTreeClean(trash, mergedHead), afterIgnored = afterClean.ok ? classifyIgnored(trash) : { ok: false };
-  if (!afterClean.ok || !afterIgnored.ok || afterIgnored.unknown.length) return abort(!afterClean.ok ? afterClean.reason : "unknown ignored files appeared before remove");
+  if (!afterClean.ok || !afterIgnored.ok || afterIgnored.unknown.length) {
+    return abort(!afterClean.ok ? afterClean.reason : "unknown ignored files appeared before remove", { files, bytes });
+  }
+  const rest = measureTree(trash);
   const rm = runGit(mainWorktree, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", trash], WORKTREE_REMOVE_TIMEOUT_MS);
-  if (rm.error || rm.status !== 0) return abort(`git worktree remove refused: ${oneLine(rm.stderr || rm.error || rm.status)}`);
-  return out("remove", reason, stats);
+  if (rm.error || rm.status !== 0) return abort(`git worktree remove refused: ${oneLine(rm.stderr || rm.error || rm.status)}`, { files, bytes });
+  return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
 }
 
 async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, verdict }) {
@@ -389,12 +412,11 @@ async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, v
   });
   if (!locked) return out("keep", "attempt lock held");
   if (abortReason) return out("keep", abortReason);
-  if (movedDirs > 0) {
-    const stats = measureTree(trimDir);
-    files += stats.files; bytes += stats.bytes;
-    try { fs.rmSync(trimDir, { recursive: true, force: true }); } catch {}
-  }
-  return trimmed.length ? out("trim", verdict.reason, { files, bytes, trim: trimmed }) : out("keep", "nothing trimmed");
+  const drained = movedDirs > 0 ? drainTrimDir(trimDir) : { files: 0, bytes: 0, skipped: [] };
+  files += drained.files; bytes += drained.bytes;
+  if (!files && !bytes && drained.skipped.length) return out("keep", `skipped dirty: ${drained.skipped.join(", ")}`);
+  const note = drained.skipped.length ? `; skipped dirty: ${drained.skipped.join(", ")}` : "";
+  return trimmed.length ? out("trim", `${verdict.reason}${note}`, { files, bytes, trim: trimmed }) : out("keep", "nothing trimmed");
 }
 
 export async function removeWorktree({ root, issue, worktree, mergedHead, busy, dryRun = false } = {}) {
@@ -407,7 +429,7 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
     const wtStat = safeLstat(worktree), trashStat = safeLstat(trash);
 
     if (!wtStat && !trashStat) {
-      if (leftoverTrim.cleaned) return { action: "trim", reason: "leftover trim folder", path: trimDir, files: leftoverTrim.files, bytes: leftoverTrim.bytes, trim: [] };
+      if (leftoverTrim.cleaned) return { action: "trim", reason: leftoverTrim.reason, path: trimDir, files: leftoverTrim.files, bytes: leftoverTrim.bytes, trim: [] };
       if (leftoverTrim.dryRunReady) return { action: "trim", reason: "leftover trim folder", path: trimDir, files: 0, bytes: 0, trim: [] };
       return out("keep", leftoverTrim.reason ?? "worktree absent");
     }
@@ -444,7 +466,10 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
     }
 
     const verdict = worktreeVerdict({ worktree, mergedHead, busy: snapshot });
-    if (verdict.action === "keep") return leftoverTrim.cleaned ? { action: "trim", reason: "leftover trim folder", path: trimDir, files: leftoverTrim.files, bytes: leftoverTrim.bytes, trim: [] } : out("keep", verdict.reason);
+    if (verdict.action === "keep") {
+      if (leftoverTrim.cleaned) return { action: "trim", reason: leftoverTrim.reason, path: trimDir, files: leftoverTrim.files, bytes: leftoverTrim.bytes, trim: [] };
+      return out("keep", leftoverTrim.skipped?.length ? leftoverTrim.reason : verdict.reason);
+    }
     if (dryRun) return out(verdict.action, verdict.reason, { trim: verdict.trim });
     if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "")) return out("keep", "invalid root or issue");
     if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: worktree, trimDir, mergedHead, verdict });
