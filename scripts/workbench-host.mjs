@@ -13,6 +13,8 @@ export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
 export const isAgyProcess = file => typeof file === 'string' && file.length > 0 && /^(?:agy|antigravity)(?:\.(?:js|mjs))?$/u.test(path.basename(file));
 const isClaudeProcess = file => typeof file === 'string' && file.length > 0 && /^claude(?:\.(?:js|mjs))?$/iu.test(path.basename(file));
+// Clients that name their chat in the environment of every command. A Claude chat is found by its session file.
+const CHAT_ID = { antigravity: ['Antigravity', 'ANTIGRAVITY_CONVERSATION_ID'], codex: ['Codex', 'CODEX_THREAD_ID'] };
 export const PROCESS_BUDGET_MS = 25000;
 export const GUARD_JOURNAL_WAIT_MS = 8000;
 export const INITIAL_LINEAR_WAIT_MS = 8000;
@@ -121,10 +123,19 @@ function detectWorkerChild() {
       const child = rows[i - 1].comm;
       if (isAgyProcess(child)) return 'antigravity';
       if (isClaudeProcess(child)) return 'claude';
+      if (path.basename(child) === 'codex') return 'codex';
       return 'other';
     }
   }
   return null;
+}
+
+// The program right under the worker owns the Workbench chat: `codex exec` started from a Claude chat stays with
+// Claude. With no worker above, this is an ordinary Codex chat, whatever Claude left in the same folder.
+function codexChat() {
+  if (!process.env.CODEX_THREAD_ID) return null;
+  const child = detectWorkerChild();
+  return child === 'codex' ? 'workbench' : child === null ? 'outside' : null;
 }
 
 function findSessionInDir(configDir, cwd, requested) {
@@ -197,6 +208,7 @@ function isPreparedProfileDir(configDir, readyList = readReadyFiles()) {
 function detectWorkbenchClient(cwd) {
   const explicit = process.env.MONO_WORKBENCH_CLIENT;
   if (explicit === 'claude' || explicit === 'antigravity') return explicit;
+  if (codexChat()) return 'codex';
   if (process.env.CLAUDE_SESSION_ID) return 'claude';
   if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID) {
     return detectWorkerChild() === 'claude' ? 'claude' : 'antigravity';
@@ -205,7 +217,7 @@ function detectWorkbenchClient(cwd) {
     if (findSessionInDir(process.env.CLAUDE_CONFIG_DIR, cwd)) return 'claude';
     const child = detectWorkerChild();
     if (child === 'antigravity' || child === 'claude') return child;
-    if (child === 'other') return null;
+    if (child) return null;
     if (isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR)) return 'claude';
     return null;
   }
@@ -227,9 +239,9 @@ export function beforeStateChange(role, configDir, budget = processBudget(), req
   const kind = hostKind(role, budget);
   if (!configDir) return new CheckedOrigin(cwd, kind, false, null, null, null);
   try {
-    if (configDir === 'antigravity') {
-      const { session, started } = currentAntigravitySession(cwd, budget);
-      return new CheckedOrigin(cwd, kind, configDir, session, 'antigravity', started);
+    if (Object.hasOwn(CHAT_ID, configDir)) {
+      const { session, started } = currentChatSession(configDir, budget);
+      return new CheckedOrigin(cwd, kind, configDir, session, configDir, started);
     }
     const session = currentSession(configDir, cwd, budget, undefined, requested);
     return new CheckedOrigin(cwd, kind, configDir, session, 'claude', null);
@@ -245,9 +257,11 @@ export function hostKind(_role, budget = processBudget()) {
   if (budget instanceof CheckedOrigin) return budget.kind;
   const explicit = process.env.MONO_HOST;
   if (explicit && ['workbench', 'desktop', 'cli', 'legacy'].includes(explicit)) return explicit;
+  const codex = codexChat();
+  if (codex === 'workbench') return 'workbench';
   const cwd = fs.realpathSync('.');
   const inWorker = inside(workerDir, cwd);
-  const hasSessionEnv = Boolean(
+  const hasSessionEnv = !codex && Boolean(
     process.env.MONO_WORKBENCH_CLIENT ||
     process.env.CLAUDE_SESSION_ID ||
     process.env.ANTIGRAVITY_AGENT ||
@@ -259,6 +273,7 @@ export function hostKind(_role, budget = processBudget()) {
   if (hasSessionEnv && isWorkbenchWorkspace(cwd, readies())) return 'workbench';
   if (process.env.CLAUDE_DESKTOP || process.env.ELECTRON_RUN_AS_NODE) return 'desktop';
   if (process.env.TERM_PROGRAM || process.env.TMUX || process.env.SSH_TTY) return 'cli';
+  if (codex) return 'legacy';
   const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
   if (findSessionInDir(configDir, cwd)) return 'workbench';
   if (process.env.CLAUDE_CONFIG_DIR && isWorkbenchWorkspace(cwd, readies()) && isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR, readies())) {
@@ -286,32 +301,29 @@ export function currentSession(configDir, cwd = fs.realpathSync('.'), budget = p
   return sessionId;
 }
 
-export function currentAntigravitySession(cwd = fs.realpathSync('.'), budget = processBudget(), checkSession) {
-  if (budget instanceof CheckedOrigin && budget.client === 'antigravity' && budget.session) {
+export function currentChatSession(client, budget = processBudget(), checkSession) {
+  if (budget instanceof CheckedOrigin && budget.client === client && budget.session) {
     checkSession?.(budget.session);
     return { session: budget.session, started: budget.started };
   }
-  const sessionId = process.env.ANTIGRAVITY_CONVERSATION_ID;
-  if (!validSessionId(sessionId))
-    throw new Error('нет идентификатора сессии Antigravity (ANTIGRAVITY_CONVERSATION_ID)');
+  const [name, variable] = CHAT_ID[client], sessionId = process.env[variable];
+  if (!validSessionId(sessionId)) throw new Error(`нет идентификатора сессии ${name} (${variable})`);
   checkSession?.(sessionId);
   return { session: sessionId, started: Date.now() };
 }
 
 export function workbenchSession(cwd, budget = processBudget(), resolveClaudeConfigDir, checkSession, requested) {
   if (budget instanceof CheckedOrigin && budget.session) {
-    if (budget.client === 'antigravity') {
-      checkSession?.(budget.session, 'antigravity');
-      return { client: 'antigravity', session: budget.session, started: budget.started };
+    if (budget.client !== 'claude') {
+      checkSession?.(budget.session, budget.client);
+      return { client: budget.client, session: budget.session, started: budget.started };
     }
     const configDir = resolveClaudeConfigDir();
     checkSession?.(budget.session, 'claude');
     return { client: 'claude', session: budget.session, configDir };
   }
-  if (typeof resolveClaudeConfigDir === 'function' && detectWorkbenchClient(cwd) === 'antigravity') {
-    const { session, started } = currentAntigravitySession(cwd, budget, id => checkSession?.(id, 'antigravity'));
-    return { client: 'antigravity', session, started };
-  }
+  const client = typeof resolveClaudeConfigDir === 'function' ? detectWorkbenchClient(cwd) : null;
+  if (Object.hasOwn(CHAT_ID, client)) return { client, ...currentChatSession(client, budget, id => checkSession?.(id, client)) };
   const configDir = typeof resolveClaudeConfigDir === 'function' ? resolveClaudeConfigDir() : resolveClaudeConfigDir;
   const session = currentSession(configDir, cwd, budget, id => checkSession?.(id, 'claude'), requested);
   return { client: 'claude', session, configDir };

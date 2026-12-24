@@ -11,9 +11,9 @@ import { AGY_INSTALL_METADATA, agyTreeDigest, readAgyMetadata, verifyClaudeMarke
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
-import { currentAntigravitySession, processBudget, workbenchClient } from './workbench-host.mjs';
+import { currentChatSession, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
-import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 
@@ -1206,7 +1206,10 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   const pointer = expected ?? JSON.parse(saved);
   // MONO-1090 / side-by-side: respect MONO_BOUND_PACK_ROOT for continuing sessions even after
   // ready.json moves to a newer version (never redirect a bound session to the newer pack root).
-  const bound = readVerifiedBoundPack(options.boundPack ?? null, process.env);
+  // A Codex chat stays on the release its commands run from.
+  const ownPack = !expected && !boundPackRoot(process.env) && workbenchClient() === CODEX_PROFILE
+    ? path.resolve(import.meta.dirname, '..') : null;
+  const bound = readVerifiedBoundPack(options.boundPack ?? ownPack, process.env);
   if (bound) {
     requireState(pointer?.mode === 'work', 'не подтверждена рабочая установка');
     const selectedProduct = selectProduct(pointer, cwd);
@@ -1215,13 +1218,13 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
     }
     const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
     requireState(bound.packRoot === currentPack, 'не совпадает привязанный пакет');
-    if (profile === ANTIGRAVITY_PROFILE) {
+    if (profile === ANTIGRAVITY_PROFILE || profile === CODEX_PROFILE) {
       return {
         product: selectedProduct.binding.product,
         productRoot: selectedProduct.binding.productRoot,
         binding: selectedProduct.binding,
         mode: pointer.mode,
-        profile: ANTIGRAVITY_PROFILE,
+        profile,
         version: bound.version,
       };
     }
@@ -1240,7 +1243,7 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   if (!selected) {
     const budget = processBudget();
     if (workbenchClient('оркестратор', budget) === ANTIGRAVITY_PROFILE) {
-      currentAntigravitySession(cwd, budget);
+      currentChatSession(ANTIGRAVITY_PROFILE, budget);
       selected = antigravityProfile(pointer, home);
     } else {
       selected = sessionProfile(pointer, home, sessionDirectory(home));

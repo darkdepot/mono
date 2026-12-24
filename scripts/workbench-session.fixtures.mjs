@@ -74,6 +74,7 @@ const reIssue = (id = task.id, extra = {}) => ({ entities: [{ type: 'Issue', id 
 const linear = 'mcp__linear__';
 const allLinearMcp = [...NEW_LINEAR_READ_TOOLS, ...NEW_LINEAR_WRITE_TOOLS].sort().map(name => linear + name);
 const session = '00000000-0000-4000-b000-000000000004';
+const codexApp = '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/bin/codex';
 const write = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
@@ -201,7 +202,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
     "if (process.argv.includes('--foreground')) " + ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT' && key !== 'CLAUDE_CODE_SESSION_ID'));
+    !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT' && key !== 'CLAUDE_CODE_SESSION_ID' && key !== 'CODEX_THREAD_ID'));
   writeVideoTools(binDir);
   const env = { ...clean, MONO_HOUSEKEEP_BACKGROUND: '0', HOME: home, PATH: binDir + path.delimiter + (clean.PATH ?? ''), CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
@@ -577,6 +578,45 @@ syncBuiltinESMExports();
   assert.equal(readClient(bareEnv), 'antigravity');
   const bareProd = ok(spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env: bareEnv, encoding: 'utf8' }));
   assert.equal(bareProd.root, f.root);
+});
+
+test('MONO-1227: the program under the worker decides whose chat it is, not the Claude record of the folder', t => {
+  const f = fixture(t, 'claude');
+  const home = f.env.HOME, hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
+  delete f.env.CLAUDE_SESSION_ID;
+  const terminal = write(path.join(home, 'stub-terminal.mjs'), `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (bin, ...args) => bin === '/bin/ps' ? '1 /opt/homebrew/bin/codex' : original(bin, ...args);
+syncBuiltinESMExports();
+`);
+  const under = (comm, parentComm) => agyWorkerProcessStub(home, { comm, parentComm, file: 'stub-' + path.basename(comm) + '.mjs' });
+  const read = (stub, extra) => {
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { hostKind, workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify([hostKind(), workbenchClient()]));`],
+    { cwd: f.cwd, env: { ...f.env, TERM_PROGRAM: '', ...extra, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href }, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  const thread = { CODEX_THREAD_ID: '019a0000-0000-7000-8000-000000000001' };
+  const agy = { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session };
+  for (const [name, stub, extra, expected] of [
+    ['Codex in Workbench', under(codexApp), thread, ['workbench', 'codex']],
+    ['Codex in Workbench started from a terminal', under(codexApp), { ...thread, TERM_PROGRAM: 'ghostty' }, ['workbench', 'codex']],
+    ['Codex in Workbench with variables of a Claude chat', under(codexApp), { ...thread, CLAUDE_SESSION_ID: session }, ['workbench', 'codex']],
+    ['Codex in a terminal', terminal, { ...thread, TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
+    ['Codex outside Workbench without a terminal', terminal, { ...thread, CLAUDE_SESSION_ID: session }, ['legacy', 'codex']],
+    ['codex exec started by a Claude chat', under('claude', '/opt/homebrew/bin/codex'), thread, ['workbench', 'claude']],
+    ['Claude in Workbench', under('claude'), {}, ['workbench', 'claude']],
+    ['Antigravity in Workbench', under('/Users/operator/.local/bin/agy'), agy, ['workbench', 'antigravity']],
+  ]) assert.deepEqual(read(stub, extra), expected, name);
+
+  // An ordinary Codex chat gets the same product as the Workbench one.
+  Object.assign(f.env, thread, { TERM_PROGRAM: 'ghostty', NODE_OPTIONS: '--import=' + pathToFileURL(terminal).href });
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'cli');
+  const { product, config, root, teamKey } = ok(f.run([wb, 'product']));
+  assert.deepEqual([product, config, root, teamKey], ['demo', f.file, f.root, 'Q']);
 });
 
 test('new private chats select the pinned clone, reject a neighboring project, and return to the first product', t => {
@@ -976,12 +1016,14 @@ test('MONO-1216: a QA session of its own opens, runs, reports and continues a pa
   assert.equal(ok(open('--session', f.registration.sessionId)).launch.session, f.registration.sessionId);
 });
 
-test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to a confirmed publication', t => {
+test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to a confirmed publication beside a Claude record', t => {
   const f = fixture(t, 'claude-depot', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
-  // A Codex process: no Claude registration. The QA instruction passes on its thread id and the profile folder of the orchestrator.
+  // As installed: Codex runs its own release, which packRoots does not list. The Claude record of the folder stays.
   const thread = '019a0000-0000-7000-8000-000000000001';
-  fs.rmSync(f.sessionFile);
-  f.env.CODEX_THREAD_ID = f.env.CLAUDE_SESSION_ID = thread;
+  f.installed(f.pointer, { ...f.ready, packRoot: depot, packRoots: { claude: depot, 'claude-depot': depot } });
+  delete f.env.CLAUDE_SESSION_ID;
+  Object.assign(f.env, { CODEX_THREAD_ID: thread,
+    NODE_OPTIONS: '--import=' + pathToFileURL(agyWorkerProcessStub(f.env.HOME, { comm: codexApp, file: 'codex-process.mjs' })).href });
   const head = '1'.repeat(40);
   const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
   const attempt = roles => write(path.join(f.root, 'workers.json'), { [task.id]: { risk: 'risky', modelRoutes: { personalRoles: { qa: roles } } } });
@@ -1000,10 +1042,6 @@ test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to 
   const file = path.join(qa.dir, 'task-expected.json'), launchFile = path.join(qa.dir, 'task-launch.json');
   const publish = value => cmd('publish', '--session', thread, '--part', 'expected', '--file', write(path.join(f.root, 'input.json'), value));
 
-  // Without the variables of the instruction the known session id refuses to save anything.
-  delete f.env.CLAUDE_SESSION_ID;
-  refused(publish(expected), /нет регистрации сессии/, 1);
-  f.env.CLAUDE_SESSION_ID = thread;
   // The assignment check of launch-claude: another task, target, commit, model or effort opens nothing.
   refused(publish({ ...expected, issueId: other, projectId: other }), /QA/, 1);
   write(file, { ...expected, issueId: other, projectId: other });
@@ -1268,7 +1306,7 @@ test('MONO-862 Workbench retirement checks worktree Git ownership before reading
   assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
 });
 
-function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, includeAgyInReady = true, outside = false } = {}) {
+function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, includeAgyInReady = true, outside = false, codex: inCodex = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-wb-')));
   if (dispatch) guardScratch(home);
   t.after(async () => {
@@ -1296,7 +1334,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   const bundle = buildWorkbenchRoles({ productRoot: cwd, binding: bound, profile: 'claude-depot', hookRoot: path.join(shared, 'hooks'), mode: 'work' });
   const { version } = bundle;
   const sha = '1'.repeat(40);
-  const agyPack = path.join(home, '.gemini/config/plugins/mono');
+  const agyPack = path.join(home, inCodex ? '.mono-agent-workflow/releases/' + sha : '.gemini/config/plugins/mono');
   cloneTree(pack, agyPack);
   write(path.join(agyPack, 'plugin.json'), { name: 'mono', version, description: 'Mono', skills: ['./skills'] });
   const packDigest = agyTreeDigest(agyPack);
@@ -1330,9 +1368,9 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
     "if (process.argv.includes('--foreground')) " + ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    !key.startsWith('GIT_') && !key.startsWith('CLAUDE_') && !key.startsWith('ANTIGRAVITY_')));
+    !key.startsWith('GIT_') && !key.startsWith('CLAUDE_') && !key.startsWith('ANTIGRAVITY_') && key !== 'CODEX_THREAD_ID'));
   const env = { ...clean, HOME: home, TMPDIR: fs.mkdtempSync(path.join(home, 'tmp-')),
-    ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session,
+    ...(inCodex ? { CODEX_THREAD_ID: session } : { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session }),
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
   const run = (args, input) => spawnSync(process.execPath, args,
@@ -1340,12 +1378,14 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   return { home, cwd, root, shared, file, binding: bound, agyPack, metaFile, pointer, ready, env, run, version, sha };
 }
 
-test('Antigravity Workbench session passes host, workbench-install, product, dispatch, spawn, resume, retire and QA checks without ~/.claude', async t => {
+test('Antigravity and Codex Workbench sessions pass host, workbench-install, product, dispatch, spawn, resume, retire and QA checks without ~/.claude', async t => {
   for (const comm of [
     '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/antigravity',
     '/Users/operator/.local/bin/agy',
+    codexApp,
   ]) {
-    const f = agyFixture(t, { comm, parentComm: comm, dispatch: true });
+    const codex = comm === codexApp;
+    const f = agyFixture(t, { comm, parentComm: comm, dispatch: true, codex, includeAgyInReady: !codex });
     assert.equal(fs.existsSync(path.join(f.home, '.claude')), false);
     const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
     const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
@@ -1412,8 +1452,7 @@ else {
         '--worker-writable-roots', write(path.join(f.home, 'extras.json'), [extras]), '--skills-root', f.agyPack));
       assert.equal(launched.attempt, 1);
       const pins = JSON.parse(fs.readFileSync(launched.pins.file, 'utf8'));
-      assert.equal(pins.workbench.client, 'antigravity');
-      assert.equal(pins.workbench.session, session);
+      if (!codex) assert.deepEqual([pins.workbench.client, pins.workbench.session], ['antigravity', session]);
       assert.deepEqual(pins.workbench.binding, prod.workbench);
       assert.equal(pins.workbench.target.issue, task.id);
       assert.equal(pins.workbench.target.issueId, issue);
@@ -1436,7 +1475,7 @@ else {
         }
       }
     }
-    assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'Antigravity checks must never touch ~/.claude');
+    assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'neither client may touch ~/.claude');
   }
 });
 

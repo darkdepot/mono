@@ -10,6 +10,8 @@ import { AGY_PLUGIN_NAME, agyPlaceDir } from './pack-catalog.mjs';
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 export const ANTIGRAVITY_PROFILE = 'antigravity';
+// Not a key of ready.packRoots: Codex runs Mono from the release store, where mono-entry pins the version of a chat.
+export const CODEX_PROFILE = 'codex';
 export const WORKBENCH_PROFILES_V2 = true;
 export const PROFILES_FILE = 'workbench/profiles.json';
 export const antigravityPackDir = home => path.join(agyPlaceDir(home), 'plugins', AGY_PLUGIN_NAME);
