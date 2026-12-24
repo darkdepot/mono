@@ -805,7 +805,8 @@ export async function readUpdateStatusEverywhere(root, requestId = null, { home 
   const sent = local.found ? readRegularJson(updateMachinesPath(root, local.requestId)) : null;
   if (!sent) return local;
   const machines = await machineStatuses(sent, { home: realHome, env });
-  const { tag, commit } = local.status;
+  const { tag } = local.status;
+  const commit = local.status.commit ?? sent.find(row => row.commit)?.commit; // unknown here until this machine is installed
   const isSelected = row => row.selected?.tag === tag && row.selected.commit === commit;
   const summaryOf = row => (row.state !== 'active' || isSelected(row) ? row.summary : `сейчас выбрана ${row.selected?.tag ?? 'неизвестная версия'}, а не ${tag}`);
   return {
