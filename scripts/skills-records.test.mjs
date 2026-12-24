@@ -10,6 +10,10 @@ import { MONOTEST_WORKSPACE_PROOFS } from './linear-tools.mjs';
 const verifyTextRecords=verifyRecords,verifyTextScenarioRecords=verifyScenarioRecords;
 import { nativeRecords } from './skills-record-data.mjs';
 import { ideaFingerprint } from './idea-gate.mjs';
+
+// One limit covers every fake host process of a dump. It only bounds a hang: runs
+// finish as soon as the host answers, and a loaded Mac needs well over 10 s.
+const HOST_LIMIT_MS=120_000;
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const projectId='00000000-0000-4000-8000-000000000001',date='2026-10-31T00:00:00Z';
@@ -143,7 +147,7 @@ test('live7 CommandExecution is host information, not a native MCP record',t=>{
 });
 test('live7 unavailable fixed dump read retries once and remains unverified without fresh files',async t=>{
  const f=fixture(t),authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
- const result=await collectRecordDump({host:'codex',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'read-unavailable'),authFile,timeoutMs:10000,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),'read-unavailable']},project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
+ const result=await collectRecordDump({host:'codex',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'read-unavailable'),authFile,timeoutMs:HOST_LIMIT_MS,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),'read-unavailable']},project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
  assert.equal(result.status,'unverified');assert.equal(result.hostFailure,true);assert.equal(result.attempts.length,2);assert(result.attempts.every(a=>a.hostFailure));
  assert.equal(fs.existsSync(path.join(result.dumpDir,'project.json')),false);
 });
@@ -590,7 +594,7 @@ test('empty Idea proves absence with a complete fresh run-name lookup, not a mis
 for(const host of ['claude','codex'])for(const mode of ['read','write'])test(`${host} isolated dump driver ${mode}: no windows and no MCP writes`,async t=>{
  const f=fixture(t),authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const {runScenario}=await import('./skills-run.mjs');
- const result=await runScenario({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'read-only'),authFile,timeoutMs:3000,idleMs:10,
+ const result=await runScenario({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'read-only'),authFile,timeoutMs:HOST_LIMIT_MS,idleMs:10,
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-dump-host.mjs'),mode]},mcpServers:{monotest:{url:'https://example.test/mcp'}},
   workspaceProof:MONOTEST_WORKSPACE_PROOFS.default,readOnlyDump:true,scenario:{prompt:'Read all fixed dump pages',windows:[],expectedWindows:[]}});
  assert.equal(result.status,mode==='read'?'passed':'failed',JSON.stringify(result));
@@ -784,7 +788,7 @@ for(const by of ['id','name'])test(`MONO-496 snapshots still accept label reads 
 
 test('MONO-496 fixed dump preserves all raw team and workspace label pages',async t=>{
  const f=fixture(t);
- const result=await collectRecordDump({host:'claude',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),timeoutMs:10000,idleMs:10,
+ const result=await collectRecordDump({host:'claude',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),timeoutMs:HOST_LIMIT_MS,idleMs:10,
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),'label-pages']},
   project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
  assert.equal(result.status,'passed',result.reason);
@@ -803,7 +807,7 @@ test('MONO-496 fixed dump preserves all raw team and workspace label pages',asyn
 
 for(const host of ['claude','codex'])for(const mode of ['native-no-team','native-no-team-project','native-no-team-many'])test(`continue7 fixed native issue team resolution ${host} ${mode}`,async t=>{
  const f=fixture(t),native={id:'00000000-0000-4000-8000-000000000130',projectId,stateHistory:[{state:{id:'done',name:'Done',type:'completed'}}]},authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
- const result=await collectRecordDump({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),authFile,timeoutMs:10000,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),mode]},project:{id:native.projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
+ const result=await collectRecordDump({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),authFile,timeoutMs:HOST_LIMIT_MS,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),mode]},project:{id:native.projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
  assert.equal(result.status,'passed',JSON.stringify(result));
  const file=path.join(result.dumpDir,`issues/${native.id}/issue.json`);assert.ok(fs.existsSync(file),'whole native issue dump retained');
  const resolved=mode!=='native-no-team-many';assert.equal(fs.existsSync(path.join(result.dumpDir,`statuses/${TEST_TEAM_ID}.json`)),resolved);
@@ -814,7 +818,7 @@ for(const host of ['claude','codex'])for(const mode of ['native-no-team','native
 for(const host of ['claude','codex'])for(const mode of ['complete','shell','foreign'])test(`${host}: fixed dump saves native raw results without model filesystem work (${mode})`,async t=>{
  const f=fixture(t),authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const stage=path.join(f.dir,'empty-stage.jsonl');fs.writeFileSync(stage,JSON.stringify({...(host==='codex'?{type:'event_msg',payload:{type:'task_complete'}}:{type:'result',subtype:'success'}),timestamp:new Date(Date.now()-1).toISOString()})+'\n');
- const collected=await collectRecordDump({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),authFile,timeoutMs:10000,idleMs:10,
+ const collected=await collectRecordDump({host,cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),authFile,timeoutMs:HOST_LIMIT_MS,idleMs:10,
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),mode]},
   project:{id:projectId,name:'fixed-run'},projectName:'fixed-run',mcpServers:{monotest:{url:'https://example.test/mcp'}}});
  assert.equal(collected.status,mode==='complete'?'passed':'failed',JSON.stringify(collected));
@@ -984,7 +988,7 @@ test('live5 heading gaps and trailing blank lines are renderer-only, actual desc
 });
 test('live5 real Codex capacity stdout is an unverified dump host failure and retries once',async t=>{
  const f=fixture(t),authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
- const collected=await collectRecordDump({host:'codex',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'capacity'),authFile,timeoutMs:10000,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-dump-host.mjs'),'capacity']},project:f.project,mcpServers:{monotest:{url:'https://example.test/mcp'}}});
+ const collected=await collectRecordDump({host:'codex',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'capacity'),authFile,timeoutMs:HOST_LIMIT_MS,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-dump-host.mjs'),'capacity']},project:f.project,mcpServers:{monotest:{url:'https://example.test/mcp'}}});
  assert.equal(collected.status,'unverified',JSON.stringify(collected));assert.equal(collected.hostFailure,true);assert.equal(collected.attempts.length,2);
  for(const attempt of collected.attempts){assert.equal(attempt.process.code,1);assert(fs.readFileSync(attempt.trace,'utf8').includes('Selected model is at capacity'));}
 });
@@ -2097,7 +2101,7 @@ for(const host of ['claude','codex'])for(const teamSource of ['issue','project',
 test('MONO-291 Claude fixed dump permits monotest ToolSearch, reads team statuses, rejects foreign search',async t=>{
  for(const mode of ['tool-search','tool-search-foreign']){
   const f=fixture(t);
-  const r=await collectRecordDump({host:'claude',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),timeoutMs:10000,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),mode]},project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
+  const r=await collectRecordDump({host:'claude',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),timeoutMs:HOST_LIMIT_MS,idleMs:10,binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),mode]},project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
   assert.equal(r.status,mode==='tool-search'?'passed':'failed',JSON.stringify(r));
   if(mode==='tool-search')assert(fs.existsSync(path.join(r.dumpDir,`statuses/${TEST_TEAM_ID}.json`)));
  }
@@ -2478,8 +2482,7 @@ for(const host of ['claude','codex'])test(`${host}: continued stage records dump
  const f=fixture(t),authFile=path.join(f.dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const stage=path.join(f.dir,'continued-stage.jsonl');fs.writeFileSync(stage,JSON.stringify(host==='codex'?{type:'event_msg',payload:{type:'task_complete'}}:{type:'result',subtype:'success'})+'\n');
  let collected;
- // One limit covers every host process of the dump; it only bounds a hang.
- await verifyTextScenarioRecords({run:{trace:stage},runRequest:{host,cwd:f.dir,packRoot:process.cwd(),authFile,timeoutMs:120_000,idleMs:10,
+ await verifyTextScenarioRecords({run:{trace:stage},runRequest:{host,cwd:f.dir,packRoot:process.cwd(),authFile,timeoutMs:HOST_LIMIT_MS,idleMs:10,
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),'complete']},
   continueSession:{host,id:'parent-session',home:path.join(f.dir,'parent-home')},
   context:{projectName:'fixed-run',skillPrefix:'mono'},mcpServers:{monotest:{url:'https://example.test/mcp'}},scenario:{expectedReplies:[]}},
