@@ -50,6 +50,30 @@ export function checkCodexCompatibility() {
 
 const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 export const attemptLockFile = (root, issue) => path.join(root, "locks", `${issue}.lock`);
+export const TEMP_DIR_RE = /^mono-[A-Za-z0-9]{6}$/u;
+export function isOwnedCanonicalDir(target) {
+  if (typeof target !== "string" || !path.isAbsolute(target)) return false;
+  let st;
+  try { st = fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return false; }
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return false;
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+  try { return fs.realpathSync(target) === target; } catch { return false; }
+}
+function prepareAttemptTempDir(entry) {
+  const existing = entry?.tempDir;
+  if (typeof existing === "string" && TEMP_DIR_RE.test(path.basename(existing)) && isOwnedCanonicalDir(existing)) {
+    return { tempDir: existing, created: false };
+  }
+  let dir = null;
+  try {
+    dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "mono-"));
+    if (TEMP_DIR_RE.test(path.basename(dir)) && isOwnedCanonicalDir(dir)) return { tempDir: dir, created: true };
+    fs.rmdirSync(dir);
+  } catch {
+    if (dir) { try { fs.rmdirSync(dir); } catch {} }
+  }
+  return { tempDir: null, created: false };
+}
 export const workersLockFile = root => path.join(root, "workers.lock");
 export function readRegistrySafe(root) {
   const file = path.join(root, "workers.json");
@@ -254,17 +278,21 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
   const stderrOffset = fs.statSync(stderrLog, { throwIfNoEntry: false })?.size ?? 0;
   const piped = invocation.stdin !== undefined;
   const stdout = piped ? null : fs.openSync(entry.log, "a"), stderr = piped ? null : fs.openSync(stderrLog, "a", 0o600);
-  let child, spawned = false;
+  let child, spawned = false, tempDir = null, createdTempDir = false;
   try {
     const command = piped ? process.execPath : invocation.command;
     const args = piped ? [path.join(entry.packRoot, transport.journalRunner), entry.log,
       stderrLog, invocation.command, ...invocation.args] : invocation.args;
+    guard(root, resume);
+    ({ tempDir, created: createdTempDir } = prepareAttemptTempDir(entry));
+    if (tempDir) entry.tempDir = tempDir;
+    else delete entry.tempDir;
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...env,
+        ...(tempDir ? { TMPDIR: tempDir, TMP: tempDir, TEMP: tempDir } : {}),
         ...(entry.packRoot ? { MONO_BOUND_PACK_ROOT: entry.packRoot } : {}),
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
-    guard(root, resume);
     lifecycle.beforeSpawn?.({ spawned: false });
     guard(root, resume);
     child = spawn(command, args, options);
@@ -274,7 +302,10 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
       child.stdin.end(invocation.stdin);
     }
   } catch (error) {
-    if (!spawned) lifecycle.onRefusal?.();
+    if (!spawned) {
+      if (createdTempDir && tempDir) { try { fs.rmdirSync(tempDir); } catch {} }
+      lifecycle.onRefusal?.();
+    }
     throw error;
   } finally { if (stdout !== null) fs.closeSync(stdout); if (stderr !== null) fs.closeSync(stderr); }
   child.unref();

@@ -19,6 +19,7 @@ import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs
 import { verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { checkIdea, ideaFingerprint } from './idea-gate.mjs';
 import { preapplyRollbackBody } from './orchestrator/launch.mjs';
+import { cleanAttempt } from './cleanup.mjs';
 import { createHash } from 'node:crypto';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -639,4 +640,58 @@ test('MONO-857: verification defaults from fetched origin/main (never true) and 
     const shortPkg = JSON.parse(pass(f.dispatch()));
     assert.deepEqual(read(shortPkg.pins.file).verification, { command: 'node', args: ['scripts/verify.mjs'] });
   } finally { await f.cleanup(); }
+});
+
+test('MONO-1178: launch sets per-attempt mono-XXXXXX TMPDIR/TMP/TEMP (0700), records tempDir before spawn, and resume reuses or creates fresh', async () => {
+  const f = fixture();
+  try {
+    const tmp = path.join(f.scratch, 'tmp'), capture = path.join(f.scratch, 'env.json'), workersFile = path.join(f.root, 'workers.json');
+    fs.mkdirSync(tmp); f.env.TMPDIR = tmp; delete f.env.TMP; delete f.env.TEMP; delete f.env.CLAUDE_CODE_TMPDIR;
+    put(path.join(f.scratch, 'bin', 'codex'), `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nconst fs = require('node:fs'), reg = JSON.parse(fs.readFileSync(${JSON.stringify(workersFile)}, 'utf8'));\nfs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ TMPDIR: process.env.TMPDIR ?? null, TMP: process.env.TMP ?? null, TEMP: process.env.TEMP ?? null, CLAUDE_CODE_TMPDIR: process.env.CLAUDE_CODE_TMPDIR ?? null, recordedBeforeSpawn: reg[${JSON.stringify(f.issue)}]?.tempDir ?? null }));\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"watcher-fixture"}));\nsetInterval(()=>{},1000);\n`);
+    fs.chmodSync(path.join(f.scratch, 'bin', 'codex'), 0o700);
+    const expectTemp = d => {
+      assert.equal(path.dirname(d), tmp); assert.match(path.basename(d), /^mono-[A-Za-z0-9]{6}$/u); assert.equal(fs.lstatSync(d).mode & 0o777, 0o700);
+      assert.deepEqual(read(capture), { TMPDIR: d, TMP: d, TEMP: d, CLAUDE_CODE_TMPDIR: null, recordedBeforeSpawn: d });
+    };
+    const resumeFile = path.join(f.scratch, 'resume.md'), resumeReq = path.join(f.scratch, 'resume.json');
+    put(resumeFile, 'Continue.\n'); atomicJson(resumeReq, { root: f.root, issue: f.issue, resumeFile });
+    const resume = () => pass(f.call('orchestrator/resume.mjs', '--request', resumeReq));
+
+    pulse(f.root); pass(f.dispatch());
+    const dir1 = f.entry().tempDir; expectTemp(dir1);
+    assert.ok(Buffer.byteLength(path.join('/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T', path.basename(dir1), 'pymp-XXXXXXXX', 'listener-XXXXXXXX')) <= 103);
+
+    await stopped(f.entry().pid); put(path.join(dir1, 'keep.txt'), 'still-here\n'); resume();
+    expectTemp(dir1); assert.equal(fs.readFileSync(path.join(dir1, 'keep.txt'), 'utf8'), 'still-here\n');
+
+    await stopped(f.entry().pid); fs.rmSync(dir1, { recursive: true, force: true }); resume();
+    const dir2 = f.entry().tempDir; assert.notEqual(dir2, dir1); assert.equal(fs.existsSync(dir1), false); expectTemp(dir2);
+
+    // Symlink replacing recorded folder on resume: leave symlink untouched and create a fresh folder.
+    await stopped(f.entry().pid);
+    const outside = path.join(f.scratch, 'foreign-target'); fs.rmSync(dir2, { recursive: true, force: true });
+    put(path.join(outside, 'foreign.txt'), 'untouched\n'); fs.symlinkSync(outside, dir2); resume();
+    const dir3 = f.entry().tempDir; assert.notEqual(dir3, dir2); expectTemp(dir3);
+    assert.equal(fs.lstatSync(dir2).isSymbolicLink(), true); assert.equal(fs.readFileSync(path.join(outside, 'foreign.txt'), 'utf8'), 'untouched\n');
+
+    // If mkdtemp fails (non-directory TMPDIR): resume succeeds without variables or tempDir.
+    await stopped(f.entry().pid); fs.rmSync(dir3, { recursive: true, force: true });
+    const badTmp = path.join(f.scratch, 'not-a-dir'); put(badTmp, 'x\n'); f.env.TMPDIR = badTmp; resume();
+    assert.equal(f.entry().tempDir, undefined);
+    assert.deepEqual(read(capture), { TMPDIR: badTmp, TMP: null, TEMP: null, CLAUDE_CODE_TMPDIR: null, recordedBeforeSpawn: null });
+  } finally { await f.cleanup(); }
+});
+
+test('MONO-1178: two roots with same key and attempt do not collide after purge and cancel', async () => {
+  const f1 = fixture(), f2 = fixture();
+  try {
+    const tmp = path.join(f1.scratch, 'shared-tmp'); fs.mkdirSync(tmp);
+    for (const f of [f1, f2]) { f.env.TMPDIR = tmp; f.env.MONO_HOUSEKEEP_BACKGROUND = '0'; delete f.env.TMP; delete f.env.TEMP; pulse(f.root); }
+    pass(f1.dispatch()); const dir1 = f1.entry().tempDir; assert.ok(dir1 && fs.existsSync(dir1));
+    await stopped(f1.entry().pid); fs.rmSync(dir1, { recursive: true, force: true });
+    pass(f2.dispatch()); const dir2 = f2.entry().tempDir; put(path.join(dir2, 'live.txt'), 'keep-root2\n'); await stopped(f2.entry().pid);
+    pass(spawnSync(process.execPath, [path.join(f1.pack, 'scripts/orchestrator/retire.mjs'), '--root', f1.root, '--issue', f1.issue, '--attempt', '1', '--mode', 'cancel'], { cwd: f1.repo, env: { ...f1.env, PATH: process.env.PATH }, encoding: 'utf8' }));
+    await cleanAttempt(f1.root, f1.issue, 1, { busy: { cwds: [], commands: [] } });
+    assert.equal(fs.readFileSync(path.join(dir2, 'live.txt'), 'utf8'), 'keep-root2\n'); assert.notEqual(dir2, dir1);
+  } finally { await f1.cleanup(); await f2.cleanup(); }
 });

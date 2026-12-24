@@ -711,7 +711,7 @@ export async function retire(options, runtimeOptions = {}) {
       summaryText += `; review folder cleanup failed: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`;
     }
   }
-  if (didRetire && options.mode === "closeout" && runtimeOptions.cleanupWorktree !== false) {
+  if (didRetire && runtimeOptions.cleanupWorktree !== false) {
     try { spawnWorktreeCleanup({ root, issue, attempt, ...(runtimeOptions.cleanupOptions ?? {}) }); } catch {}
   }
   if (didRetire && runtimeOptions.housekeep !== false) {

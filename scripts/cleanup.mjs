@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain, withLock } from "./runtime.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
-import { attemptLockFile } from "./orchestrator/launch.mjs";
+import { attemptLockFile, isOwnedCanonicalDir, TEMP_DIR_RE } from "./orchestrator/launch.mjs";
 import { reviewSessionsDirectory } from "./review-rounds.mjs";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -158,15 +158,15 @@ function targetVariants(realPath) {
   }
   return [...set];
 }
-function checkBusy(realWorktree, busy) {
+function checkBusy(realWorktree, busy, label = "worktree") {
   if (!busy || !Array.isArray(busy.cwds) || !Array.isArray(busy.commands)) return { ok: false, reason: "process list unavailable" };
   const smallList = busy.cwds.length <= 64;
   for (const raw of busy.cwds) {
     if (typeof raw !== "string" || !raw.startsWith("/")) continue;
-    if (isSameOrInside(realWorktree, raw)) return { ok: false, reason: "process has cwd or open file inside worktree" };
+    if (isSameOrInside(realWorktree, raw)) return { ok: false, reason: `process has cwd or open file inside ${label}` };
     if (smallList || raw.startsWith("/tmp/") || raw.startsWith("/var/")) {
       const resolved = safeRealpath(raw);
-      if (resolved && isSameOrInside(realWorktree, resolved)) return { ok: false, reason: "process has cwd or open file inside worktree" };
+      if (resolved && isSameOrInside(realWorktree, resolved)) return { ok: false, reason: `process has cwd or open file inside ${label}` };
     }
   }
   const needles = targetVariants(realWorktree).map(v => (process.platform === "darwin" ? v.toLowerCase() : v));
@@ -178,16 +178,16 @@ function checkBusy(realWorktree, busy) {
       for (let pos = 0, idx; (idx = hay.indexOf(needle, pos)) !== -1; pos = idx + 1) {
         const before = idx === 0 ? "" : hay[idx - 1], after = idx + needle.length >= hay.length ? "" : hay[idx + needle.length];
         if ((!before || /[\s=:'"(,;`]/.test(before) || (before === "/" && hay.slice(0, idx).endsWith("://"))) &&
-            (!after || after === "/" || /[\s:'"),;`]/.test(after))) return { ok: false, reason: "process command line references worktree" };
+            (!after || after === "/" || /[\s:'"),;`]/.test(after))) return { ok: false, reason: `process command line references ${label}` };
       }
     }
   }
   return { ok: true };
 }
 
-const hasNestedWorktree = (wt, entries) => entries.some(e => {
+const hasNestedWorktree = (wt, entries, includeSelf = false) => entries.some(e => {
   const p = safeRealpath(e.path) ?? path.resolve(e.path);
-  return normPath(p) !== normPath(wt) && isSameOrInside(wt, p);
+  return (includeSelf || normPath(p) !== normPath(wt)) && isSameOrInside(wt, p);
 });
 function isBuildCheckoutsClean(buildDir) {
   const dir = path.join(buildDir, "checkouts"), st = safeLstat(dir);
@@ -290,11 +290,24 @@ function readPlainJson(file) {
   if (st.isSymbolicLink() || !st.isFile()) return { status: "error" };
   try { return { status: "ok", data: JSON.parse(fs.readFileSync(file, "utf8")) }; } catch { return { status: "error" }; }
 }
-function checkWorkersAbsent(root, issue) {
+function checkWorkersAbsent(root, issue, attempt = null, tempDir = null) {
   const res = readPlainJson(path.join(root, "workers.json"));
   if (res.status === "missing") return { ok: true };
   if (res.status !== "ok" || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) return { ok: false, reason: "workers.json unreadable" };
-  return Object.hasOwn(res.data, issue) ? { ok: false, reason: "issue is registered in workers.json" } : { ok: true };
+  if (tempDir !== null) {
+    const target = normPath(safeRealpath(tempDir) ?? path.resolve(tempDir));
+    if (Object.values(res.data).some(cur => typeof cur?.tempDir === "string" && path.isAbsolute(cur.tempDir) &&
+        normPath(safeRealpath(cur.tempDir) ?? path.resolve(cur.tempDir)) === target)) {
+      return { ok: false, reason: "tempDir is registered in workers.json" };
+    }
+  }
+  if (!Object.hasOwn(res.data, issue)) return { ok: true };
+  if (attempt !== null) {
+    const cur = res.data[issue];
+    if (cur && typeof cur === "object" && !Array.isArray(cur) && Number.isSafeInteger(cur.attempt) && cur.attempt > attempt) return { ok: true };
+    return { ok: false, reason: "attempt is registered in workers.json" };
+  }
+  return { ok: false, reason: "issue is registered in workers.json" };
 }
 async function tryWithAttemptLock(root, issue, fn) {
   let acquired = false;
@@ -382,7 +395,7 @@ async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, 
   return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
 }
 
-async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, verdict }) {
+async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, verdict, busy }) {
   const out = (action, reason, extra = {}) => ({ action, reason, path: targetWorktree, files: 0, bytes: 0, trim: [], ...extra });
   if (safeLstat(trimDir)) return out("keep", "trim staging path already exists");
   let abortReason = null, files = 0, bytes = 0, movedDirs = 0;
@@ -395,6 +408,8 @@ async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, v
     if (!clean.ok) { abortReason = clean.reason; return; }
     const ignored = classifyIgnored(targetWorktree);
     if (!ignored.ok) { abortReason = ignored.reason; return; }
+    const freshBusy = checkBusy(targetWorktree, busy === undefined ? readBusySnapshot() : busy);
+    if (!freshBusy.ok) { abortReason = freshBusy.reason; return; }
     const allowed = new Set(ignored.knownDirs);
     for (const rel of verdict.trim) {
       if (!allowed.has(rel)) continue;
@@ -452,7 +467,7 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
       }
       const verdict = worktreeVerdict({ worktree: trash, mergedHead, busy: snapshot });
       if (verdict.action === "keep" || dryRun) return out(verdict.action, verdict.reason, { path: trash, trim: verdict.trim });
-      if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: trash, trimDir, mergedHead, verdict });
+      if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: trash, trimDir, mergedHead, verdict, busy });
       let abortReason = null;
       const locked = await tryWithAttemptLock(root, issue, () => {
         const w = checkWorkersAbsent(root, issue);
@@ -472,7 +487,7 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
     }
     if (dryRun) return out(verdict.action, verdict.reason, { trim: verdict.trim });
     if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "")) return out("keep", "invalid root or issue");
-    if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: worktree, trimDir, mergedHead, verdict });
+    if (verdict.action === "trim") return performTrim({ root, issue, targetWorktree: worktree, trimDir, mergedHead, verdict, busy });
 
     const entries = listWorktrees(worktree), mainWorktree = entries ? safeRealpath(entries[0].path) : null;
     if (!mainWorktree) return out("keep", "git worktree list failed");
@@ -486,6 +501,8 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
       if (!clean.ok) { abortReason = clean.reason; return; }
       const ignored = classifyIgnored(worktree);
       if (!ignored.ok || ignored.unknown.length) { abortReason = ignored.ok ? "unknown ignored files appeared" : ignored.reason; return; }
+      const freshBusy = checkBusy(worktree, busy === undefined ? readBusySnapshot() : busy);
+      if (!freshBusy.ok) { abortReason = freshBusy.reason; return; }
       const mv = runGit(mainWorktree, ["worktree", "move", worktree, trash]);
       if (mv.error || mv.status !== 0) { abortReason = `git worktree move failed: ${oneLine(mv.stderr || mv.error || mv.status)}`; return; }
       moved = true;
@@ -496,10 +513,45 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
   } catch (error) { return out("keep", `error: ${oneLine(error)}`); }
 }
 
+function repoWorktreesFor(worktree) {
+  if (typeof worktree !== "string" || !path.isAbsolute(worktree)) return null;
+  const st = safeLstat(worktree);
+  if (st) return !st.isSymbolicLink() && st.isDirectory() && safeLstat(path.join(worktree, ".git")) ? listWorktrees(worktree) : null;
+  const resolved = path.resolve(worktree);
+  if (path.basename(path.dirname(resolved)) !== ".worktrees") return null;
+  const mainRepo = path.dirname(path.dirname(resolved));
+  const mainSt = safeLstat(mainRepo);
+  return mainSt && !mainSt.isSymbolicLink() && mainSt.isDirectory() && safeLstat(path.join(mainRepo, ".git")) ? listWorktrees(mainRepo) : null;
+}
+
+function removeTempDir({ root, issue, attempt, entry, busy, dryRun = false }) {
+  const tempDir = entry.tempDir;
+  const out = (action, reason, extra = {}) => ({ action, reason, path: typeof tempDir === "string" ? tempDir : null, files: 0, bytes: 0, ...extra });
+  try {
+    if (typeof tempDir !== "string" || !path.isAbsolute(tempDir)) return out("keep", "invalid tempDir path");
+    if (!TEMP_DIR_RE.test(path.basename(tempDir))) return out("keep", "tempDir basename does not match mono-XXXXXX");
+    const workers = checkWorkersAbsent(root, issue, attempt, tempDir);
+    if (!workers.ok) return out("keep", workers.reason);
+    if (!safeLstat(tempDir)) return out("keep", "tempDir absent");
+    if (!isOwnedCanonicalDir(tempDir)) return out("keep", "not a real canonical directory of current user");
+    const busyCheck = checkBusy(tempDir, busy === undefined ? readBusySnapshot() : busy, "tempDir");
+    if (!busyCheck.ok) return out("keep", busyCheck.reason);
+    const entries = repoWorktreesFor(entry.worktree);
+    if (!entries) return out("keep", "git worktree list failed");
+    if (hasNestedWorktree(tempDir, entries, true)) return out("keep", "contains a registered worktree");
+    if (dryRun) return out("remove", "attempt temp folder");
+    const stats = measureTree(tempDir);
+    if (!isOwnedCanonicalDir(tempDir)) return out("keep", "tempDir changed before remove");
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); }
+    catch (error) { return out("keep", `remove failed: ${oneLine(error)}`); }
+    return out("remove", "attempt temp folder", stats);
+  } catch (error) { return out("keep", `error: ${oneLine(error)}`); }
+}
+
 export async function cleanAttempt(root, issue, attempt, { dryRun = false, busy } = {}) {
-  const record = ({ path: targetPath = null, action, reason, files = 0, bytes = 0, trim = [] }) => {
+  const record = ({ path: targetPath = null, action, reason, files = 0, bytes = 0, trim = [] }, write = true) => {
     const row = { at: new Date().toISOString(), issue: issue ?? null, attempt: attempt ?? null, path: targetPath, action, reason, files, bytes };
-    if (!dryRun && typeof root === "string" && path.isAbsolute(root) && safeLstat(root)?.isDirectory()) {
+    if (write && !dryRun && typeof root === "string" && path.isAbsolute(root) && safeLstat(root)?.isDirectory()) {
       try { fs.appendFileSync(path.join(root, "cleanup.jsonl"), `${JSON.stringify(row)}\n`, { mode: 0o600 }); } catch {}
     }
     return { ...row, trim };
@@ -508,25 +560,34 @@ export async function cleanAttempt(root, issue, attempt, { dryRun = false, busy 
     if (typeof root !== "string" || !path.isAbsolute(root) || !KEY_RE.test(issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1) return record({ action: "keep", reason: "invalid arguments" });
     const files = retireFiles(root, issue, attempt), receipt = readPlainJson(files.receipt).data;
     if (!receipt || receipt.issue !== issue || receipt.attempt !== attempt) return record({ action: "keep", reason: "missing or mismatched retired.json" });
-    if (receipt.mode !== "closeout") return record({ action: "keep", reason: `mode is ${receipt.mode ?? "missing"}, not closeout` });
-    if (!receipt.deployRun?.merge) return record({ action: "keep", reason: "receipt has no deployRun.merge" });
-    const mergedHead = receipt.deployRun.head;
-    if (typeof mergedHead !== "string" || !HEX40_RE.test(mergedHead)) return record({ action: "keep", reason: "invalid deployRun.head" });
     const entry = readPlainJson(path.join(files.archive, "entry.json")).data;
     if (!entry || entry.issue !== issue || entry.attempt !== attempt) return record({ action: "keep", reason: "missing or mismatched retired/entry.json" });
+
+    let tempRow = null;
+    if (entry.tempDir !== undefined && entry.tempDir !== null) {
+      tempRow = record(removeTempDir({ root, issue, attempt, entry, busy, dryRun }));
+    }
+
+    if (receipt.mode !== "closeout") {
+      return tempRow ?? record({ action: "keep", reason: `mode is ${receipt.mode ?? "missing"}, not closeout` }, false);
+    }
+    const withTemp = wtRow => (tempRow ? { ...wtRow, temp: tempRow } : wtRow);
+    if (!receipt.deployRun?.merge) return withTemp(record({ action: "keep", reason: "receipt has no deployRun.merge" }));
+    const mergedHead = receipt.deployRun.head;
+    if (typeof mergedHead !== "string" || !HEX40_RE.test(mergedHead)) return withTemp(record({ action: "keep", reason: "invalid deployRun.head" }));
     const worktree = entry.worktree;
-    if (typeof worktree !== "string" || !path.isAbsolute(worktree)) return record({ action: "keep", reason: "entry has no absolute worktree" });
+    if (typeof worktree !== "string" || !path.isAbsolute(worktree)) return withTemp(record({ action: "keep", reason: "entry has no absolute worktree" }));
     const workers = checkWorkersAbsent(root, issue);
-    if (!workers.ok) return record({ path: worktree, action: "keep", reason: workers.reason });
+    if (!workers.ok) return withTemp(record({ path: worktree, action: "keep", reason: workers.reason }));
 
     const trash = `${worktree}${TRASH_SUFFIX}`, trimDir = `${worktree}${TRIM_SUFFIX}`;
     const probe = safeLstat(worktree) ? worktree : (safeLstat(trash) ? trash : (safeLstat(trimDir) ? trimDir : null));
-    if (!probe) return record({ path: worktree, action: "keep", reason: "worktree absent" });
-    if (!isCanonicalDir(probe)) return record({ path: probe, action: "keep", reason: "not a real canonical directory" });
+    if (!probe) return withTemp(record({ path: worktree, action: "keep", reason: "worktree absent" }));
+    if (!isCanonicalDir(probe)) return withTemp(record({ path: probe, action: "keep", reason: "not a real canonical directory" }));
     const wtList = listWorktrees(probe === trimDir ? path.dirname(path.dirname(trimDir)) : probe), mainWorktree = wtList ? safeRealpath(wtList[0].path) : null;
-    if (!mainWorktree) return record({ path: probe, action: "keep", reason: "git worktree list failed" });
-    if (worktree !== path.join(mainWorktree, ".worktrees", issue)) return record({ path: worktree, action: "keep", reason: "worktree path is not <main>/.worktrees/<ISSUE>" });
-    return record(await removeWorktree({ root, issue, worktree, mergedHead, busy, dryRun }));
+    if (!mainWorktree) return withTemp(record({ path: probe, action: "keep", reason: "git worktree list failed" }));
+    if (worktree !== path.join(mainWorktree, ".worktrees", issue)) return withTemp(record({ path: worktree, action: "keep", reason: "worktree path is not <main>/.worktrees/<ISSUE>" }));
+    return withTemp(record(await removeWorktree({ root, issue, worktree, mergedHead, busy, dryRun })));
   } catch (error) { return record({ action: "keep", reason: `error: ${oneLine(error)}` }); }
 }
 

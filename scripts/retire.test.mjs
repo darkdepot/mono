@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { currentBootUuid, disableGitAutoMaintenance, processStart, processStartEpoch, readJson, withLock } from "./runtime.mjs";
+import { SURFACE_REVISION, currentBootUuid, disableGitAutoMaintenance, processStart, processStartEpoch, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
 import { checkStandaloneWorktree, groupState, isRepoWorktree, stopAttempt } from "./orchestrator/retire.mjs";
 import { reviewSessionStore } from "./review-rounds.mjs";
@@ -713,4 +713,39 @@ test("MONO-1176 retire still exits 0 and removes entry when review folder cleanu
     assert.match(res.stdout.trim(), /; review folder cleanup failed: /u);
     assert.equal(fs.existsSync(store.directory), true);
   } finally { fs.chmodSync(store.directory, 0o700); }
+});
+
+test("MONO-1178 retire preserves tempDir in entry.json and removes temp folder for retry, cancel and closeout while keeping worktree for retry/cancel", { skip }, async t => {
+  const gitEnv = disableGitAutoMaintenance({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" });
+  const git = (cwd, ...args) => { const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { env: gitEnv, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr + r.stdout); return r.stdout.trim(); };
+  for (const [mode, issue] of [["retry", "MONO-171"], ["cancel", "MONO-172"], ["closeout", "MONO-173"]]) {
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-tmp-")));
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const root = path.join(scratch, "root"), repo = path.join(scratch, "repo"), worktree = path.join(repo, ".worktrees", issue);
+    const tempDir = fs.mkdtempSync(path.join(scratch, "mono-"));
+    for (const d of [repo, path.join(root, "reports"), path.join(root, "logs")]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(tempDir, "build.tmp"), "temp-data\n");
+    git(repo, "init", "-q"); git(repo, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init");
+    git(repo, "worktree", "add", "-q", "-b", `sasha/${issue.toLowerCase()}`, worktree, "HEAD");
+    const head = git(worktree, "rev-parse", "HEAD"), id = { packVersion: "fixture", surfaceRevision: SURFACE_REVISION };
+    atomicJson(path.join(root, "workers.json"), { [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree, tempDir, pid: null, spawned_at: "2026-12-01T00:00:00Z", ...id } });
+    atomicJson(path.join(root, "attempts.json"), { [issue]: 1 });
+    if (mode === "closeout") {
+      const base = { ...id, issue, attempt: 1, stage: "mono-deliver", sequence: 1, kind: "phase", head, publishedAt: "2026-12-01T00:01:00Z" };
+      const cap = phase => ({ phase, head, decisions: [], writable_roots: [worktree] });
+      for (const phase of ["code", "preflight"]) atomicJson(path.join(root, "reports", `${issue}-phase-${phase}.json`), { ...base, phase, capsule: cap(phase) });
+      atomicJson(path.join(root, "reports", `${issue}-phase-ship.json`), { ...base, phase: "ship", status: "green", certificate: `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`, capsule: cap("ship") });
+      atomicJson(path.join(root, "landing/deploy", `${head}.json`), { issue, repo: "test/product", pr: 1, head, merge: "b".repeat(40), closedAt: "2026-12-01T00:02:00Z", outcome: { outcome: "без выкладки", targets: [] }, targets: [] });
+    }
+    const args = [script, "--root", root, "--issue", issue, "--attempt", "1", "--mode", mode, ...(mode === "closeout" ? ["--closeout", `https://linear.app/darkdepot/issue/${issue}#comment-1`] : [])];
+    const res = spawnSync(process.execPath, args, { cwd: scratch, encoding: "utf8", env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "1" } });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.equal(readJson(path.join(retireFiles(root, issue, 1).archive, "entry.json")).tempDir, tempDir, mode);
+    const jsonlFile = path.join(root, "cleanup.jsonl"), expectedRows = mode === "closeout" ? 2 : 1, deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && (fs.existsSync(tempDir) || (fs.existsSync(jsonlFile) ? fs.readFileSync(jsonlFile, "utf8").trim().split("\n").filter(Boolean).length : 0) < expectedRows)) await sleep(100);
+    assert.equal(fs.existsSync(tempDir), false, `${mode} should remove tempDir`);
+    assert.equal(fs.existsSync(worktree), mode !== "closeout", `${mode} worktree expectation`);
+    const rows = fs.readFileSync(jsonlFile, "utf8").trim().split("\n").map(l => JSON.parse(l));
+    assert.equal(rows.length, expectedRows, mode); assert.equal(rows[0].path, tempDir, mode); assert.equal(rows[0].action, "remove", mode);
+  }
 });

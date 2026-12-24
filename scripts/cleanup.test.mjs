@@ -393,3 +393,131 @@ test("MONO-1177 retire closeout starts background cleanup and never fails if cle
   assert.ok(readBusySnapshot() !== null);
   assert.equal((await removeWorktree({ worktree: "relative" })).action, "keep");
 });
+
+const addTempDir = (f, { name = null, file = "cache.bin", text = "x".repeat(1024) } = {}) => {
+  const dir = name ? path.join(f.scratch, name) : fs.mkdtempSync(path.join(f.scratch, "mono-"));
+  writeFile(path.join(dir, file), text);
+  const entryFile = path.join(retireFiles(f.root, f.issue, f.attempt).archive, "entry.json");
+  writeJson(entryFile, { ...JSON.parse(fs.readFileSync(entryFile, "utf8")), tempDir: dir });
+  return dir;
+};
+
+test("MONO-1178 cleanAttempt removes attempt tempDir in all modes, first before worktree, even if worktree is gone or newer attempt is registered", async t => {
+  const busy = { cwds: [], commands: [] };
+  const fClose = makeWorktreeFixture(t, { issue: "MONO-181", mode: "closeout" }), tClose = addTempDir(fClose);
+  const dry = await cleanAttempt(fClose.root, "MONO-181", 1, { busy, dryRun: true });
+  assert.equal(dry.action, "remove"); assert.equal(dry.temp?.action, "remove");
+  assert.equal(fs.existsSync(tClose), true); assert.equal(fClose.jsonl().length, 0);
+  const resClose = await cleanAttempt(fClose.root, "MONO-181", 1, { busy });
+  assert.equal(resClose.action, "remove"); assert.equal(resClose.temp?.action, "remove");
+  assert.equal(fs.existsSync(tClose), false); assert.equal(fs.existsSync(fClose.worktree), false);
+  const closeRows = fClose.jsonl();
+  assert.equal(closeRows.length, 2); assert.equal(closeRows[0].path, tClose); assert.equal(closeRows[0].action, "remove");
+  assert.ok(closeRows[0].files > 0 && closeRows[0].bytes > 0);
+  assert.equal(closeRows[1].path, fClose.worktree); assert.equal(closeRows[1].action, "remove");
+
+  for (const [mode, issue] of [["retry", "MONO-182"], ["cancel", "MONO-183"]]) {
+    const f = makeWorktreeFixture(t, { issue, mode }), dir = addTempDir(f);
+    assert.equal((await cleanAttempt(f.root, issue, 1, { busy })).action, "remove", mode);
+    assert.equal(fs.existsSync(dir), false, mode); assert.equal(fs.existsSync(f.worktree), true, mode);
+    assert.equal(f.jsonl().length, 1, mode); assert.equal(f.jsonl()[0].path, dir, mode);
+  }
+  const fGone = makeWorktreeFixture(t, { issue: "MONO-184", mode: "retry" }), tGone = addTempDir(fGone);
+  git(fGone.repo, "worktree", "remove", "--force", fGone.worktree);
+  assert.equal((await cleanAttempt(fGone.root, "MONO-184", 1, { busy })).action, "remove"); assert.equal(fs.existsSync(tGone), false);
+
+  const fNewer = makeWorktreeFixture(t, { issue: "MONO-185", mode: "retry" }), t1 = addTempDir(fNewer);
+  const t2 = fs.mkdtempSync(path.join(fNewer.scratch, "mono-")); writeFile(path.join(t2, "a2.txt"), "keep-a2\n");
+  writeJson(path.join(fNewer.root, "workers.json"), { "MONO-185": { issue: "MONO-185", attempt: 2, stage: "mono-deliver", tempDir: t2 } });
+  assert.equal((await cleanAttempt(fNewer.root, "MONO-185", 1, { busy })).action, "remove");
+  assert.equal(fs.existsSync(t1), false); assert.equal(fs.readFileSync(path.join(t2, "a2.txt"), "utf8"), "keep-a2\n");
+});
+
+test("MONO-1178 cleanAttempt keeps tempDir on every safety guard", async t => {
+  const busy = { cwds: [], commands: [] };
+  const mk = (issue, name = null) => { const f = makeWorktreeFixture(t, { issue, mode: "retry" }); return { ...f, dir: addTempDir(f, { name, file: "data.txt", text: "keep\n" }) }; };
+
+  const fCwd = mk("MONO-191"); await spawnWaiter(t, { cwd: fCwd.dir });
+  const rCwd = await cleanAttempt(fCwd.root, "MONO-191", 1);
+  assert.equal(rCwd.action, "keep"); assert.match(rCwd.reason, /cwd/u); assert.equal(fs.existsSync(fCwd.dir), true);
+
+  const fNoProc = mk("MONO-192"), rNoProc = await cleanAttempt(fNoProc.root, "MONO-192", 1, { busy: null });
+  assert.equal(rNoProc.action, "keep"); assert.match(rNoProc.reason, /unavailable/u); assert.equal(fs.existsSync(fNoProc.dir), true);
+
+  const fNest = mk("MONO-193"), innerWt = path.join(fNest.dir, "inner-wt");
+  git(fNest.repo, "worktree", "add", "-q", "-b", "sasha/inner-193", innerWt, "HEAD");
+  assert.match((await cleanAttempt(fNest.root, "MONO-193", 1, { busy })).reason, /worktree/u);
+  git(fNest.repo, "worktree", "remove", "--force", fNest.worktree);
+  assert.match((await cleanAttempt(fNest.root, "MONO-193", 1, { busy })).reason, /worktree/u); assert.equal(fs.existsSync(innerWt), true);
+
+  const fUnreadable = mk("MONO-194");
+  writeJson(path.join(retireFiles(fUnreadable.root, "MONO-194", 1).archive, "entry.json"), { issue: "MONO-194", attempt: 1, stage: "mono-deliver", worktree: path.join(fUnreadable.scratch, "plain", ".worktrees", "MONO-194"), tempDir: fUnreadable.dir });
+  assert.match((await cleanAttempt(fUnreadable.root, "MONO-194", 1, { busy })).reason, /worktree list/u); assert.equal(fs.existsSync(fUnreadable.dir), true);
+
+  for (const bad of ["other-dir", "mono-MONO-195-a1"]) {
+    const fWrong = mk("MONO-195", bad);
+    assert.match((await cleanAttempt(fWrong.root, "MONO-195", 1, { busy })).reason, /basename/u); assert.equal(fs.existsSync(fWrong.dir), true);
+  }
+  const fLink = makeWorktreeFixture(t, { issue: "MONO-196", mode: "retry" });
+  const linkTarget = path.join(fLink.scratch, "outside"), linkPath = path.join(fLink.scratch, "mono-Ab12Cd");
+  writeFile(path.join(linkTarget, "secret.txt"), "safe\n"); fs.symlinkSync(linkTarget, linkPath);
+  const linkEntry = path.join(retireFiles(fLink.root, "MONO-196", 1).archive, "entry.json");
+  writeJson(linkEntry, { ...JSON.parse(fs.readFileSync(linkEntry, "utf8")), tempDir: linkPath });
+  assert.match((await cleanAttempt(fLink.root, "MONO-196", 1, { busy })).reason, /canonical/u);
+  assert.equal(fs.lstatSync(linkPath).isSymbolicLink(), true); assert.equal(fs.readFileSync(path.join(linkTarget, "secret.txt"), "utf8"), "safe\n");
+
+  const fReg = mk("MONO-197");
+  writeJson(path.join(fReg.root, "workers.json"), { "MONO-197": { issue: "MONO-197", attempt: 1 } });
+  assert.match((await cleanAttempt(fReg.root, "MONO-197", 1, { busy })).reason, /workers\.json/u);
+  writeJson(path.join(fReg.root, "workers.json"), { "MONO-198": { issue: "MONO-198", attempt: 2, tempDir: fReg.dir } });
+  assert.match((await cleanAttempt(fReg.root, "MONO-197", 1, { busy })).reason, /tempDir is registered/u); assert.equal(fs.existsSync(fReg.dir), true);
+});
+
+test("MONO-1178 process entering worktree after tempDir deletion or before move/trim keeps worktree", async t => {
+  const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+  const cases = [
+    ["after-temp", "MONO-186", true, false],
+    ["before-move", "MONO-187", false, false],
+    ["before-trim", "MONO-188", false, true],
+  ];
+  for (const [label, issue, withTemp, withTrim] of cases) await t.test(label, t => {
+    const f = makeWorktreeFixture(t, { issue, mode: "closeout" });
+    const tempDir = withTemp ? addTempDir(f, { file: "tmp.bin", text: "x\n" }) : null;
+    if (withTrim) { writeFile(path.join(f.worktree, ".env"), "SECRET=1\n"); writeFile(path.join(f.worktree, "node_modules/a/index.js"), "x\n"); }
+    const bin = path.join(f.scratch, "bin"), shim = path.join(bin, "git");
+    const pidFile = path.join(f.scratch, "waiter.pid"), readyFile = path.join(f.scratch, "waiter.ready");
+    t.after(() => { try { if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL"); } catch {} });
+    const waiterCode = `require("node:fs").writeFileSync(${JSON.stringify(readyFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const trigger = withTemp
+      ? `args.includes("worktree") && args.includes("list") && !fs.existsSync(${JSON.stringify(tempDir)})`
+      : `args.includes("status")`;
+    writeFile(shim, `#!/usr/bin/env node
+const fs = require("node:fs"), { spawn, spawnSync } = require("node:child_process"), args = process.argv.slice(2);
+if (${trigger} && !fs.existsSync(${JSON.stringify(pidFile)})) {
+  const child = spawn(${JSON.stringify(process.execPath)}, ["-e", ${JSON.stringify(waiterCode)}], { cwd: ${JSON.stringify(f.worktree)}, detached: true, stdio: "ignore" });
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid)); child.unref();
+  const sab = new Int32Array(new SharedArrayBuffer(4)), until = Date.now() + 5000;
+  while (!fs.existsSync(${JSON.stringify(readyFile)}) && Date.now() < until) Atomics.wait(sab, 0, 0, 10);
+}
+process.exit(spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" }).status ?? 1);
+`);
+    fs.chmodSync(shim, 0o755);
+    const cli = spawnSync(process.execPath, [CLEANUP_SCRIPT, "--root", f.root, "--issue", issue, "--attempt", "1"], {
+      encoding: "utf8", env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    const out = JSON.parse(cli.stdout.trim());
+    if (withTemp) { assert.equal(fs.existsSync(tempDir), false); assert.equal(out.temp?.action, "remove"); }
+    assert.equal(out.action, "keep"); assert.match(out.reason, /cwd/u); assert.equal(fs.existsSync(f.worktree), true);
+    if (withTrim) assert.equal(fs.existsSync(path.join(f.worktree, "node_modules/a/index.js")), true);
+  });
+});
+
+test("MONO-1178 temp folder fits Python multiprocessing AF_UNIX 103-byte limit under 56-char macOS tmpdir", async t => {
+  const { TEMP_DIR_RE } = await import("./orchestrator/launch.mjs");
+  const macTmp56 = "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T";
+  assert.equal(macTmp56.length, 56);
+  const name = path.basename(fs.mkdtempSync(path.join(makeScratch(t), "mono-")));
+  assert.match(name, TEMP_DIR_RE);
+  assert.ok(Buffer.byteLength(path.join(macTmp56, name, "pymp-XXXXXXXX", "listener-XXXXXXXX")) <= 103);
+});
