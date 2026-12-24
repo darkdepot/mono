@@ -4,6 +4,7 @@ import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
 import { recordedRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
+import { launchProfile } from '../model-profiles.mjs';
 import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { normalizeShipBinding } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
@@ -148,10 +149,17 @@ function progress(action, args, resumeLaunch) {
   throw new Error('progress: action must be start, step, pause or settle');
 }
 
+// MONO-822: the personal profile of one QA launch, read once. A task's attempt answers with its own record, an empty one
+// included; a check without an attempt or of a whole project takes the live profile.
+export function qaProfile({ root, issue, scope }) {
+  const routes = scope === 'task' ? recordedRisk(root, issue).modelRoutes : null;
+  return routes ? { roles: routes.personalRoles ?? {} } : launchProfile();
+}
+
 async function launchClaudeQa(identity, args, checkExpected, budget) {
   const name = args.name ?? 'mono:qa';
   const isWorkbench = Boolean(checkExpected) || wbName(name);
-  const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
+  const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config, profile: qaProfile(identity),
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
     definition: args.definition, name, 'session-started': args['session-started'] }, {}, budget);
   const { recording } = args;
@@ -306,7 +314,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         const launch = command === 'check-owner' ? readQaLaunch({ ...identity, launchId: args['launch-id'] }) : undefined;
         const session = { family: args.family, model: args.model, effort: args.effort };
-        checkOwnerQaSession({ ...session, file: args.config, launch });
+        checkOwnerQaSession({ ...session, file: args.config, launch, profile: launch ? undefined : qaProfile(identity) });
         const config = readGateConfig(args.config);
         if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
         console.log(JSON.stringify(launch ? { launch } : openQaPass({ ...identity, ...session, config,
@@ -317,7 +325,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
         // A pass that fails after opening has replaced the previous launch all the same.
-        try { console.log(JSON.stringify(await launchGptQa(identity, args, budget))); } finally { spawnQaWorkspaceCleanup(identity); }
+        try { console.log(JSON.stringify(await launchGptQa(identity, { ...args, profile: qaProfile(identity) }, budget))); } finally { spawnQaWorkspaceCleanup(identity); }
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);

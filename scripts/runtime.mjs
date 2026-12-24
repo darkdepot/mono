@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
 import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
+import { withProfile } from "./model-profiles.mjs";
 import { resolvePackSkillPath } from "./host-entry-core.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -1866,19 +1867,33 @@ export function baseModelConfig(worktree, base) {
 // laid over before any role resolves; `configDigest` stays the main file's. Launch, the pin check and the review use it.
 // Pins built this way say so (`modelRoutes.choices: true`); pins without it were built from the main file alone and keep
 // that rule (`choices: false`) until their attempt ends.
-export function attemptModelConfig(worktree, base, { choices = true } = {}) {
+// MONO-822: `personalRoles` are the personal profile's entries the attempt started with, laid over last; the live profile
+// file is never read here.
+export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot } = {}) {
   const raw = readBaseConfig(worktree, base);
-  return { raw, config: choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw, configDigest: digest(raw) };
+  const merged = choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw;
+  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root) };
+}
+// `transport` is the product's pinned one, or null when the profile names the worker's family (`personalWorker`).
+export function layPersonalRoles({ raw, merged }, personalRoles, packRoot) {
+  const pinned = raw.orchestration?.transport ?? null, sources = {};
+  let config = merged, personalWorker = false;
+  for (const role of Object.keys(personalRoles)) {
+    if (role === 'qa') continue; // Recorded for the attempt's QA pass only.
+    ({ config, sources: sources[role] } = withProfile(config, role, { packRoot, active: { roles: personalRoles }, transport: pinned }));
+    if (WORKER_ROLES.includes(role) && sources[role].engine) personalWorker = true;
+  }
+  return { config, sources, transport: personalWorker ? null : pinned, personalWorker };
 }
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
-export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, ...options } = {}) {
-  const { config, configDigest } = attemptModelConfig(worktree, base, { choices });
+export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, personalRoles, ...options } = {}) {
+  const { config, configDigest } = attemptModelConfig(worktree, base, { choices, personalRoles, packRoot: options.packRoot ?? options.skillsRoot });
   need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');
   const pinned = [...new Set([role, ...(legacyReviewer ? ['autoreview'] : REVIEW_ROUND_ROLES)])];
   const routeOptions = { ...options, configDigest };
-  return { base, configDigest, ...(choices ? { choices: true } : {}), ...(workerTransport ? { workerTransport } : {}),
+  return { base, configDigest, ...(choices ? { choices: true } : {}), ...(workerTransport ? { workerTransport } : {}), ...(personalRoles ? { personalRoles } : {}),
     roles: Object.fromEntries(pinned.map(name => [name, workerTransport && name === role
       ? resolveWorkerRole(name, config, workerTransport, routeOptions) : resolveRole(name, config, routeOptions)])) };
 }

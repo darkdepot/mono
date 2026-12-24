@@ -34,7 +34,7 @@ export function recordedRisk(root, issue) {
   let entry, pins;
   try { entry = read(path.join(root, 'workers.json'))[issue]; } catch { /* the launch pins may still answer */ }
   try { pins = read(entry?.pins?.file ?? lastPinsFile(root, issue)); } catch { /* an entry marked risky still waits */ }
-  return { risk: entry?.risk ?? pins?.risk ?? null, release: pins?.release === true };
+  return { risk: entry?.risk ?? pins?.risk ?? null, release: pins?.release === true, modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null };
 }
 function taskTesterMode(root, issue) {
   const { risk, release } = recordedRisk(root, issue);
