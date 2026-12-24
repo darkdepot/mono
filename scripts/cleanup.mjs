@@ -23,6 +23,9 @@ const KNOWN_DIRS = new Set([
 // Python tools put a .gitignore inside these folders, so git names their files one by one as well as the folder.
 const SELF_IGNORED_DIRS = new Set([".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv"]);
 
+// The worker's own drafts in the root of its copy. They leave only with the whole copy, a trim does not touch them.
+const DRAFTS_DIR = ".orchestrator";
+
 const isEmptyDir = target => { try { return fs.readdirSync(target).length === 0; } catch { return false; } };
 const isKnownFile = base => base === "next-env.d.ts" || base === ".DS_Store" || base.endsWith(".tsbuildinfo");
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
@@ -258,7 +261,7 @@ export function classifyIgnored(worktree) {
       continue;
     }
     if (!isDir && isKnownFile(base) && !st.isDirectory()) continue;
-    if (st.isDirectory() && isEmptyDir(full)) continue;
+    if (st.isDirectory() && (rel === DRAFTS_DIR || isEmptyDir(full))) continue;
     unknown.push(rel);
   }
   return { ok: true, knownDirs, unknown };
@@ -402,6 +405,14 @@ function restoreDeletedFiles(trash, mergedHead) {
   return checkTreeClean(trash, mergedHead).ok;
 }
 
+// Reports retirement left in the drafts (another attempt's, or of no clear owner) or never saw outlive the copy.
+function saveLeftReports({ root, issue, trash, mergedHead }) {
+  const drafts = path.join(trash, DRAFTS_DIR);
+  if (!safeLstat(drafts)?.isDirectory()) return;
+  for (const name of fs.readdirSync(drafts).filter(name => name.startsWith(`${issue}-`)))
+    fs.cpSync(path.join(drafts, name), path.join(root, "cleanup-left", issue, mergedHead, name), { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+}
+
 async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason, canMoveBack, removeTimeoutMs = WORKTREE_REMOVE_TIMEOUT_MS }) {
   const out = (action, msg, extra = {}) => ({ action, reason: msg, path: canMoveBack ? worktree : trash, files: 0, bytes: 0, trim: [], ...extra });
   const abort = async (msg, extra = {}, started = false) => {
@@ -425,6 +436,8 @@ async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, 
   if (!afterClean.ok || !afterIgnored.ok || afterIgnored.unknown.length) {
     return abort(!afterClean.ok ? afterClean.reason : "unknown ignored files appeared before remove", { files, bytes });
   }
+  try { saveLeftReports({ root, issue, trash, mergedHead }); }
+  catch (error) { return abort(`reports not saved: ${oneLine(error)}`, { files, bytes }); }
   const rest = measureTree(trash);
   const mark = checkedMark(root, issue);
   fs.mkdirSync(path.dirname(mark), { recursive: true });

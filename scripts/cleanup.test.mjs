@@ -246,6 +246,32 @@ test("MONO-1234 an empty ignored folder does not hold a merged copy, anything wo
   }
 });
 
+test("MONO-1238 the worker's drafts leave with a merged copy, its remaining reports are saved first", async t => {
+  const busy = { cwds: [], commands: [] };
+  const withDrafts = (issue, dir = ".orchestrator") => {
+    const f = makeWorktreeFixture(t, { issue });
+    writeFile(path.join(f.repo, ".git/info/exclude"), ".orchestrator\n");
+    writeFile(path.join(f.worktree, dir, "sample/tests.log")); writeFile(path.join(f.worktree, dir, `${issue}-proof.md`), "proof\n");
+    return f;
+  };
+  const gone = withDrafts("MONO-1"), saved = path.join(gone.root, "cleanup-left/MONO-1", gone.head);
+  assert.equal((await cleanAttempt(gone.root, gone.issue, 1, { busy })).action, "remove");
+  assert.equal(fs.existsSync(gone.worktree), false);
+  assert.deepEqual(fs.readdirSync(saved), ["MONO-1-proof.md"]);
+  assert.equal(fs.readFileSync(path.join(saved, "MONO-1-proof.md"), "utf8"), "proof\n");
+
+  const trimmed = withDrafts("MONO-2");
+  writeFile(path.join(trimmed.worktree, ".env")); writeFile(path.join(trimmed.worktree, "node_modules/a.js"));
+  const trim = await cleanAttempt(trimmed.root, trimmed.issue, 1, { busy });
+  assert.equal(trim.action, "trim"); assert.equal(trim.reason, "unknown ignored: .env");
+  const nested = withDrafts("MONO-3", "sub/.orchestrator"), unsaved = withDrafts("MONO-4");
+  assert.match((await cleanAttempt(nested.root, nested.issue, 1, { busy })).reason, /unknown ignored: sub/u);
+  writeFile(path.join(unsaved.root, "cleanup-left"));
+  assert.match((await cleanAttempt(unsaved.root, unsaved.issue, 1, { busy })).reason, /reports not saved/u);
+  for (const [f, dir] of [[trimmed, ".orchestrator"], [nested, "sub/.orchestrator"], [unsaved, ".orchestrator"]])
+    assert.deepEqual(fs.readdirSync(path.join(f.worktree, dir)).sort(), [`${f.issue}-proof.md`, "sample"]);
+});
+
 test("MONO-1234 a folder that cannot be read is not taken for an empty one", { skip: isRoot ? "running as root" : false }, async t => {
   const f = makeWorktreeFixture(t), dir = path.join(f.worktree, "plans");
   writeFile(path.join(dir, "note.md")); fs.chmodSync(dir, 0o000);
