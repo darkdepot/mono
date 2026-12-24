@@ -131,8 +131,9 @@ function readProcessPaths() {
     } catch { return null; }
   }
   const opts = { cwd: "/", encoding: "utf8", env: procEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, maxBuffer: 128 * 1024 * 1024 };
-  let res = spawnSync("lsof", ["-w", "-Fpfn"], opts);
-  if (res.error?.code === "ENOENT" && process.platform === "darwin") res = spawnSync("/usr/sbin/lsof", ["-w", "-Fpfn"], opts);
+  // -nP: without it lsof looks up a host name for every network connection, which takes seconds.
+  let res = spawnSync("lsof", ["-nP", "-w", "-Fpfn"], opts);
+  if (res.error?.code === "ENOENT" && process.platform === "darwin") res = spawnSync("/usr/sbin/lsof", ["-nP", "-w", "-Fpfn"], opts);
   return res.error || (res.status !== 0 && !(res.stdout ?? "").includes("\nn/")) ? null : parseLsofCwds(res.stdout, process.pid);
 }
 function readProcessCommands() {

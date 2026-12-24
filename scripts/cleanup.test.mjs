@@ -577,7 +577,6 @@ test("MONO-1178 process entering worktree after tempDir deletion or before move/
     if (withTrim) { writeFile(path.join(f.worktree, ".env"), "SECRET=1\n"); writeFile(path.join(f.worktree, "node_modules/a/index.js"), "x\n"); }
     const bin = path.join(f.scratch, "bin"), shim = path.join(bin, "git");
     const pidFile = path.join(f.scratch, "waiter.pid"), readyFile = path.join(f.scratch, "waiter.ready");
-    t.after(() => { try { if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL"); } catch {} });
     const waiterCode = `require("node:fs").writeFileSync(${JSON.stringify(readyFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
     const trigger = withTemp
       ? `args.includes("worktree") && args.includes("list") && !fs.existsSync(${JSON.stringify(tempDir)})`
@@ -596,6 +595,8 @@ process.exit(spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" }).s
     const cli = spawnSync(process.execPath, [CLEANUP_SCRIPT, "--root", f.root, "--issue", issue, "--attempt", "1"], {
       encoding: "utf8", env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
     });
+    // Stop the waiter here: the fixture removes the scratch folder, with this PID file, before later hooks run.
+    if (fs.existsSync(pidFile)) try { process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL"); } catch {}
     assert.equal(cli.status, 0, cli.stderr);
     const out = JSON.parse(cli.stdout.trim());
     if (withTemp) { assert.equal(fs.existsSync(tempDir), false); assert.equal(out.temp?.action, "remove"); }
