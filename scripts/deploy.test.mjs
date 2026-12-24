@@ -5113,6 +5113,17 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   assert.deepEqual([heldMerge.state, heldMerge.qa, heldMerge.reason], ['blocked', 'failed', 'QA: crash']);
   assert.equal(JSON.parse(fs.readFileSync(failedGate)).state, 'failed');
   assert.equal(failed.read().merged, false);
+  // Neither a risky retry without a new result, nor QA switched off, nor a removed recipe lifts it.
+  const kept = fs.readFileSync(failed.config, 'utf8'), settings = JSON.parse(kept);
+  registerRisk(failed.root, 'MONO-423', 'risky');
+  const { qa: recipe, ...bare } = settings;
+  for (const config of [settings, { ...settings, qa: { ...recipe, beforeMerge: false } }, bare]) {
+    fs.writeFileSync(failed.config, JSON.stringify(config));
+    assert.equal((await failed.call('merge', { afk: true })).qa, 'failed');
+    assert.equal(JSON.parse(fs.readFileSync(failedGate)).state, 'failed');
+  }
+  fs.writeFileSync(failed.config, kept);
+  registerRisk(failed.root, 'MONO-423', 'standard');
   fs.renameSync(aside, certificate);
   assert.equal((await failed.call('merge', { afk: true })).state, 'merged');
 });
