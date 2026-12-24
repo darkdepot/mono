@@ -23,7 +23,6 @@ import {
   isOperationProcessDead,
   pub0ReservePath,
   recordRollbackIntent,
-  resolveCrashRecoveryAction,
   restorePub0Pointer,
   swapReadyForwardFromPub0,
   updateOperation,
@@ -313,49 +312,6 @@ test('T4.1: Single machine operation record (linkSync), concurrent refusal in ev
   assert.equal(statusCli.status, 0, statusCli.stderr);
   assert.equal(JSON.parse(statusCli.stdout).operationId, detached.operationId);
   closeOperation(root, detached.operationId, { outcome: 'not-installed', removeActiveFile: true });
-
-  // 6. Crash recovery decision table («Фаза отката в файле» + «Не сошлось после исхода»).
-  assert.equal(resolveCrashRecoveryAction({
-    operation: { startedReplacement: false, rollbackIntent: null, outcome: null, readyAt: null },
-    placesMatchPreOp: true, pointerMatchesPreOp: true,
-  }).action, 'close-not-installed');
-  assert.equal(resolveCrashRecoveryAction({
-    operation: { startedReplacement: true, rollbackIntent: null, outcome: null, readyAt: null, publicationNumber: 2 },
-    placesMatchPreOp: false, pointerMatchesPreOp: true,
-  }).action, 'record-rollback-intent-and-rollback');
-  const afterIntent = resolveCrashRecoveryAction({
-    operation: { rollbackIntent: { publicationNumber: 3 }, outcome: null, readyAt: null },
-    progress: { phase: 'install' },
-  });
-  assert.equal(afterIntent.action, 'rollback');
-  assert.equal(afterIntent.publicationNumber, 3);
-  assert.equal(afterIntent.syncTagPhase, true);
-  const afterOutcomeMatch = resolveCrashRecoveryAction({
-    operation: { outcome: 'rolled-back', readyAt: null },
-    placesMatchTarget: true, pointerMatchesTarget: true,
-  });
-  assert.equal(afterOutcomeMatch.action, 'finish-finalization');
-  assert.equal(afterOutcomeMatch.needsReplacement, false);
-  const afterOutcomeMismatchFwd = resolveCrashRecoveryAction({
-    operation: { outcome: 'installed', readyAt: null },
-    placesMatchTarget: false, pointerMatchesTarget: true,
-  });
-  assert.equal(afterOutcomeMismatchFwd.action, 'mismatch-after-outcome');
-  assert.equal(afterOutcomeMismatchFwd.restorePauseFirst, true);
-  assert.equal(afterOutcomeMismatchFwd.nextAfterPause, 'rollback');
-  const afterOutcomeMismatchRb = resolveCrashRecoveryAction({
-    operation: { outcome: 'rolled-back', readyAt: null },
-    placesMatchTarget: false, pointerMatchesTarget: true,
-  });
-  assert.equal(afterOutcomeMismatchRb.action, 'mismatch-after-outcome');
-  assert.equal(afterOutcomeMismatchRb.nextAfterPause, 'rollback-incomplete');
-  const afterReadyAt = resolveCrashRecoveryAction({
-    operation: { outcome: 'rolled-back', readyAt: '2026-12-21T00:00:00.000Z' },
-    progress: { phase: 'rollback' },
-  });
-  assert.equal(afterReadyAt.action, 'finish-tag-outcome');
-  assert.equal(afterReadyAt.needsReplacement, false);
-  assert.equal(afterReadyAt.writeTagOutcome, true);
 });
 
 test('T4.4: Probe 41 (pub 0 RENAME_SWAP intact reserve, missing/tampered fallback, foreign live pointer) and end-to-end work rollback as publication N+1', async t => {

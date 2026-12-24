@@ -568,11 +568,9 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
       const installEnv = { ...env };
       if (request.codexHome) installEnv.CODEX_HOME = request.codexHome;
 
-      // Keep pack-install's temporary recovery agent active on real macOS runs (never force temporaryAgent: false),
-      // and set skipCollection: true so open sessions never block the next update with EOPOPEN.
+      // Set skipCollection: true so open sessions never block the next update with EOPOPEN.
       const installOverrides = overrides.installOverrides ?? {};
       const extra = overrides.installInputExtra ?? {};
-      const useTemporaryAgent = process.platform === 'darwin' && installEnv.MONO_DISABLE_TEMP_AGENT !== '1' && Object.keys(installOverrides).length === 0 && extra.temporaryAgent === undefined;
       const installInput = {
         root: request.root, productsRoot: request.productsRoot, tag: request.tag,
         ...(request.commit ? { commit: request.commit } : {}),
@@ -585,7 +583,6 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         antigravity: request.antigravity, codexOutsideWorkbench: request.codexOutsideWorkbench,
         codexIncompatibleWithPrior: request.codexIncompatibleWithPrior, breaking: request.breaking, wave: request.wave,
         home: resolvedHome, env: installEnv, skipCollection: true, _fromPackUpdate: true,
-        ...(useTemporaryAgent ? { useTemporaryAgent: true } : {}),
         ...extra,
       };
 
@@ -656,7 +653,18 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
       const verifiedCommit = installResult?.sha ?? request.commit ?? null;
       const releaseStore = installResult?.releaseStore ?? null;
 
-      if (installResult?.outcome === 'installed') {
+      const installedMatchesRequest = installResult?.outcome === 'installed' && (() => {
+        if (installResult.tag && installResult.tag !== request.tag) return false;
+        if (installResult.version && installResult.version !== request.version) return false;
+        if (request.commit && installResult.sha && installResult.sha.toLowerCase() !== String(request.commit).toLowerCase()) return false;
+        const verifiedPlaces = Array.isArray(installResult.places) ? installResult.places : [];
+        if (verifiedPlaces.some(p => p.kind !== 'codex' && p.actual && p.actual !== request.version)) return false;
+        if (installResult.workbench?.version && installResult.workbench.version !== request.version) return false;
+        if (releaseStore?.version && releaseStore.version !== request.version) return false;
+        return true;
+      })();
+
+      if (installedMatchesRequest) {
         const opRecord = opId ? readOperationById(realRoot, opId) : null;
         if (opRecord?.open === true && opRecord.readyAt) {
           try { closeOperation(realRoot, opId, { outcome: 'installed', exitKind: 'handedOver', collected: true, removeActiveFile: true }); } catch { /* ignore */ }
@@ -682,19 +690,23 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         shouldDrainPending = true;
         primaryResult = { code: 0, ok: true, requestId, state: 'active', status, installResult, summary: formatUpdateSummary(status) };
       } else {
-        const mappedState = installResult?.outcome === 'waiting' ? 'waiting' : installResult?.outcome === 'rolled-back' ? 'rolled-back' : 'failed';
+        const mismatchedVersion = installResult?.outcome === 'installed' && !installedMatchesRequest;
+        const mappedState = mismatchedVersion ? 'failed' : installResult?.outcome === 'waiting' ? 'waiting' : installResult?.outcome === 'rolled-back' ? 'rolled-back' : 'failed';
+        const failReason = mismatchedVersion
+          ? `установлена версия ${installResult.version ?? installResult.tag ?? 'другая'}, ожидалась ${request.version}`
+          : (installResult?.reason ?? `установка завершилась со статусом ${installResult?.outcome ?? 'stopped'}`);
         status = writePrivateJson(statusFile, {
-          ...status, state: mappedState, outcome: installResult?.outcome ?? 'stopped', operationId: opId,
+          ...status, state: mappedState, outcome: mismatchedVersion ? 'stopped' : (installResult?.outcome ?? 'stopped'), operationId: opId,
           codexDeferred: installResult?.codexDeferred ?? null, codexStatus: installResult?.codexStatus ?? null,
           codexDeferredReason: installResult?.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
           codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, releaseStore, holders: installResult?.holders ?? [],
-          reason: installResult?.reason ?? `установка завершилась со статусом ${installResult?.outcome ?? 'stopped'}`,
+          reason: failReason,
           finishedAt: mappedState === 'waiting' ? null : now(), updatedAt: now(),
         });
         appendLog(logFile, `${mappedState}: ${status.reason}`);
         shouldBootout = mappedState !== 'waiting';
         shouldDrainPending = mappedState !== 'waiting';
-        primaryResult = { code: installResult?.code ?? 1, ok: false, requestId, state: mappedState, reason: status.reason, status, installResult, summary: formatUpdateSummary(status) };
+        primaryResult = { code: mismatchedVersion ? 1 : (installResult?.code ?? 1), ok: false, requestId, state: mappedState, reason: status.reason, status, installResult, summary: formatUpdateSummary(status) };
       }
     } catch (error) {
       status = { ...status, state: 'failed', outcome: 'stopped', reason: error.message, finishedAt: now(), updatedAt: now() };

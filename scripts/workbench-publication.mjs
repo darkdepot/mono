@@ -4,15 +4,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { expectedReads, fullRead, reading, sha } from './workbench-transition-proof.mjs';
 
 export const PUBLICATION_SCHEMA = 1;
-export const ADOPTION_SCHEMA = 1;
 const MAX_U4_RULE_BYTES = 32 * 1024;
 const MAX_U4_RULE_LINES = 500;
 
 const VALID_ID_RE = /^[\w-]+$/u;
 
+const sha = text => crypto.createHash('sha256').update(text).digest('hex');
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 
 export function canonical(value) {
@@ -98,8 +97,6 @@ export const u4Dir = (root, pubNumber, profile, claudeId) =>
   path.join(root, 'workbench/publications', String(pubNumber), profile, claudeId);
 export const u4ManifestPath = (root, pubNumber, profile, claudeId) =>
   path.join(u4Dir(root, pubNumber, profile, claudeId), 'manifest.json');
-export const adoptionPath = (root, pubNumber, claudeId) =>
-  path.join(root, 'workbench/adoptions', String(pubNumber), `${claudeId}.json`);
 
 export function claudeReadyDigest(rawOrObj) {
   const obj = typeof rawOrObj === 'string' ? JSON.parse(rawOrObj) : rawOrObj;
@@ -452,258 +449,6 @@ export function prepareU4Bundle({
   return manifest;
 }
 
-export function readU4Bundle(root, pubNumber, profile, claudeId) {
-  const file = u4ManifestPath(root, pubNumber, profile, claudeId);
-  const raw = readRegularFile(file);
-  if (raw === null) return null;
-  let manifest;
-  try { manifest = JSON.parse(raw); }
-  catch { throw new Error('повреждён манифест U4: ' + file); }
-  if (!manifest || manifest.publicationNumber !== pubNumber || manifest.profile !== profile || manifest.claudeId !== claudeId) {
-    throw new Error('не совпадает манифест U4: ' + file);
-  }
-  return manifest;
-}
-
-// Parse main chat journal events across compaction boundaries without losing
-// pre-compaction Read calls and results.
-export function readJournalToolEvents(journalFile, expectedSessionId) {
-  const raw = readRegularFile(journalFile, { allowMultiLink: true });
-  if (raw === null) throw new Error('отсутствует журнал главного чата');
-  const events = [];
-  const seenCalls = new Set();
-  const seenResults = new Set();
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
-    const row = JSON.parse(line);
-    const sid = row.sessionId ?? row.session_id;
-    if (expectedSessionId && sid && sid !== expectedSessionId) {
-      throw new Error('другая сессия в журнале главного чата');
-    }
-    if (row.agentId !== undefined && row.agentId !== null) continue;
-    const content = row.message?.content;
-    if (!Array.isArray(content)) continue;
-    if (row.type === 'assistant') {
-      if (row.message?.model === '<synthetic>') continue;
-      for (const part of content) {
-        if (part?.type !== 'tool_use' || !part.id || seenCalls.has(part.id)) continue;
-        seenCalls.add(part.id);
-        events.push({ type: 'tool_use', id: part.id, name: part.name, input: part.input ?? {}, row });
-      }
-    } else if (row.type === 'user') {
-      for (const part of content) {
-        if (part?.type !== 'tool_result' || !part.tool_use_id || seenResults.has(part.tool_use_id)) continue;
-        seenResults.add(part.tool_use_id);
-        events.push({
-          type: 'tool_result',
-          tool_use_id: part.tool_use_id,
-          is_error: Boolean(part.is_error),
-          content: part.content,
-          row,
-        });
-      }
-    }
-  }
-  return events;
-}
-
-// Verify contiguous read-only U4 chain (list -> every rule whole -> role record)
-// inside the main chat transcript. Survives auto-compaction. Supports both
-// toolUseResult.file.content and line-numbered text (tab/arrow) via fullRead.
-export function verifyU4Chain(u4, journalFile, claudeId) {
-  if (!u4 || !u4.list || !Array.isArray(u4.rules) || !u4.rules.length || !u4.role) {
-    return { complete: false, failed: true, reads: [], nextIndex: 0, reason: 'нет списка правил U4' };
-  }
-  // Verify on-disk U4 files still match manifest and size limits.
-  const expected = expectedReads(u4);
-  for (const item of expected) {
-    const content = readRegularFile(item.file);
-    if (content === null) {
-      return { complete: false, failed: true, reads: [], nextIndex: 0, reason: 'отсутствует файл U4: ' + item.file };
-    }
-    try { checkU4RuleSize(item.file, content); }
-    catch (error) {
-      return { complete: false, failed: true, reads: [], nextIndex: 0, reason: error.message };
-    }
-    if (sha(content) !== item.sha256) {
-      return { complete: false, failed: true, reads: [], nextIndex: 0, reason: 'изменён файл U4: ' + item.file };
-    }
-  }
-
-  let events;
-  try { events = readJournalToolEvents(journalFile, claudeId); }
-  catch (error) {
-    return { complete: false, failed: true, reads: [], nextIndex: 0, reason: error.message };
-  }
-
-  // Find the start of the U4 chain (Read(u4.list.file)) — may occur anywhere in
-  // the session (e.g. after earlier work on previous publication, or before compaction).
-  const firstIdx = events.findIndex(e => e.type === 'tool_use' && reading(e, expected[0]));
-  if (firstIdx < 0) {
-    return { complete: false, failed: false, reads: [], nextIndex: 0, next: 'list', reason: null };
-  }
-
-  // Walk from the first Read(list) forward. Ignore unrelated events ONLY before firstIdx;
-  // once the U4 chain starts, require contiguous ordered full-file Reads with no Bash/writes/extras.
-  const reads = [];
-  let cursor = firstIdx;
-  for (let step = 0; step < expected.length; step++) {
-    const kind = step === 0 ? 'list' : step === expected.length - 1 ? 'role' : 'rules';
-    if (cursor >= events.length) {
-      return { complete: false, failed: false, reads, nextIndex: step, next: kind, reason: null };
-    }
-    const call = events[cursor++];
-    if (!reading(call, expected[step])) {
-      return { complete: false, failed: true, reads, nextIndex: step, next: kind, reason: 'нарушен порядок или состав цепочки чтения U4' };
-    }
-    if (cursor >= events.length) {
-      return { complete: false, failed: false, reads, nextIndex: step, next: kind, pendingCall: call.id, reason: null };
-    }
-    const res = events[cursor++];
-    if (res.type !== 'tool_result' || res.tool_use_id !== call.id) {
-      return { complete: false, failed: true, reads, nextIndex: step, next: kind, reason: 'лишний или параллельный вызов в цепочке U4' };
-    }
-    if (res.is_error) {
-      return { complete: false, failed: true, reads, nextIndex: step, next: kind, deniedCall: call.id, reason: 'отказ инструмента при чтении U4' };
-    }
-    if (!fullRead(res, expected[step])) {
-      return { complete: false, failed: true, reads, nextIndex: step, next: kind, reason: 'неполное или несовпавшее чтение файла U4' };
-    }
-    reads.push({
-      kind: expected[step].kind,
-      call: call.id,
-      file: expected[step].file,
-      sha256: expected[step].sha256,
-      timestamp: res.row?.timestamp ?? null,
-    });
-  }
-  return {
-    complete: true,
-    failed: false,
-    reads,
-    nextIndex: expected.length,
-    next: 'done',
-    lastCall: reads.at(-1).call,
-    lastResultAt: Date.parse(reads.at(-1).timestamp),
-    endIndex: cursor,
-    reason: null,
-  };
-}
-
-// Installer-only writer: verifies U4 chain and persists adoption record.
-export function recordAdoption({ root, publication, profile, claudeId, journalFile, clock = null }) {
-  if (!publication?.ready || !publication.readyAt) {
-    throw new Error('нельзя записать принятие до готовности публикации');
-  }
-  const u4 = readU4Bundle(root, publication.number, profile, claudeId);
-  if (!u4) {
-    throw new Error(`нет подготовленного списка U4 для этой сессии и публикации ${publication.number}; если чат стал оркестратором после установки, откройте новый чат`);
-  }
-  if (u4.readySha256 !== publication.readySha256 || u4.packRoot !== publication.packRoots[profile]) {
-    throw new Error('список U4 не соответствует текущей публикации');
-  }
-  const chain = verifyU4Chain(u4, journalFile, claudeId);
-  if (!chain.complete) {
-    throw new Error('цепочка чтения U4 не подтверждена: ' + (chain.reason ?? 'не завершена'));
-  }
-  const record = {
-    schema: ADOPTION_SCHEMA,
-    root: publication.root,
-    mode: publication.mode,
-    publicationNumber: publication.number,
-    version: publication.version,
-    profile,
-    claudeId,
-    readySha256: publication.readySha256,
-    packRoot: publication.packRoots[profile],
-    adoptedAt: new Date().toISOString(),
-    clock,
-    reads: chain.reads,
-  };
-  const file = adoptionPath(root, publication.number, claudeId);
-  atomicJson(file, record);
-  const check = readAdoption(root, publication.number, claudeId);
-  if (!check || canonical(check) !== canonical(record)) {
-    throw new Error('не удалось подтвердить запись принятия');
-  }
-  // If an open operation is collecting adoptions for this exact ready publication and EVERY
-  // selected transitioning session now has a valid adoption record, close collection automatically.
-  try {
-    const opFile = operationPath(root);
-    const opRaw = readRegularFile(opFile);
-    if (opRaw !== null) {
-      const op = JSON.parse(opRaw);
-      const pubMatches = op?.open === true && op.phase === 'collecting' && !op.collected &&
-        op.readyAt === publication.readyAt &&
-        (op.publicationNumber === publication.number || op.rollbackIntent?.publicationNumber === publication.number);
-      if (pubMatches) {
-        const expected = Array.isArray(op.selected?.sessions) && op.selected.sessions.length
-          ? op.selected.sessions
-          : (op.selected?.sessionIds ?? []).map(id => ({ claudeId: id, profile: null }));
-        const allAdopted = expected.length > 0 && expected.every(s => {
-          if (s.profile) return hasValidAdoption({ root, publication, profile: s.profile, claudeId: s.claudeId });
-          return (publication.profiles ?? [profile]).some(prof =>
-            hasValidAdoption({ root, publication, profile: prof, claudeId: s.claudeId })
-          );
-        });
-        if (allAdopted) {
-          const closed = {
-            ...op,
-            open: false,
-            phase: 'closed',
-            collected: true,
-            holdU3: false,
-            locksTaken: false,
-            updatedAt: new Date().toISOString(),
-          };
-          const historyDir = path.join(root, 'workbench/operations');
-          durableDir(historyDir);
-          atomicJson(path.join(historyDir, `${closed.id}.json`), closed);
-          fs.unlinkSync(opFile);
-          syncDir(path.dirname(opFile));
-        }
-      }
-    }
-  } catch { /* collection closeout stays fail-safe if operation file is absent or external */ }
-  return record;
-}
-
-export function readAdoption(root, pubNumber, claudeId) {
-  const file = adoptionPath(root, pubNumber, claudeId);
-  const raw = readRegularFile(file);
-  if (raw === null) return null;
-  let record;
-  try { record = JSON.parse(raw); }
-  catch { return null; }
-  if (!record || record.schema !== ADOPTION_SCHEMA || record.publicationNumber !== pubNumber || record.claudeId !== claudeId) {
-    return null;
-  }
-  return record;
-}
-
-export function hasValidAdoption({ root, publication, profile, claudeId, journalFile = null }) {
-  if (!publication?.ready || !publication.readyAt || publication.number < 1) return false;
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
-  const record = readAdoption(realRoot, publication.number, claudeId);
-  if (!record) return false;
-  if (record.root !== realRoot || record.mode !== publication.mode ||
-      record.publicationNumber !== publication.number ||
-      record.version !== publication.version ||
-      record.profile !== profile ||
-      record.readySha256 !== publication.readySha256 ||
-      record.packRoot !== publication.packRoots[profile]) {
-    return false;
-  }
-  if (journalFile) {
-    const u4 = readU4Bundle(realRoot, publication.number, profile, claudeId);
-    if (!u4) return false;
-    const chain = verifyU4Chain(u4, journalFile, claudeId);
-    if (!chain.complete) return false;
-  }
-  return true;
-}
-
-
 // Exact command shape emitted by the only released format of buildU3HookEntry (MONO-922, c004de70):
 // `/bin/sh -c '<6 or 9 fixed lines starting with # mono-workbench-u3:<tag> and ending with workbench-boundary.mjs ... --expected-sid "$sid" || exit 2>'`
 const SHELL_SINGLE_QUOTED = "'(?:[^']|'\\\\'')+'";
@@ -1010,22 +755,4 @@ export function neutralizeLegacyCompactionHook(hookFile, {
     deferred: true,
     warning: `файл ${hookFile} изменялся параллельно (${maxAttempts} попыток); оставлен без изменений, будет обновлён при следующем обновлении`,
   };
-}
-
-
-export function locateSessionJournal(configDir, claudeId, cwd = null) {
-  if (!configDir || !validId(claudeId)) return null;
-  const projDir = path.join(configDir, 'projects');
-  if (!stat(projDir)?.isDirectory()) return null;
-  if (cwd) {
-    const slug = path.resolve(cwd).replace(/[^A-Za-z0-9-]/gu, '-');
-    const direct = path.join(projDir, slug, `${claudeId}.jsonl`);
-    if (stat(direct)?.isFile()) return fs.realpathSync(direct);
-  }
-  for (const sub of fs.readdirSync(projDir, { withFileTypes: true })) {
-    if (!sub.isDirectory() || sub.isSymbolicLink()) continue;
-    const candidate = path.join(projDir, sub.name, `${claudeId}.jsonl`);
-    if (stat(candidate)?.isFile()) return fs.realpathSync(candidate);
-  }
-  return null;
 }

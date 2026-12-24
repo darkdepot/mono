@@ -2663,40 +2663,24 @@ starts the isolated installer process and returns the operation ID immediately;
 `--operation-status <id>` reads recorded outcome. Verified by
 `scripts/workbench-rollback.test.mjs`.
 
-### Temporary launchd agent, proven-death locks, and read-only process return (T5)
+### Background launchd helpers and proven-death locks
 
-`scripts/workbench-agent.mjs` runs a temporary user-domain `launchd` agent (`gui/<uid>`,
-plist in `<root>/workbench/op/<opId>/agent.plist` mode `0600`, `KeepAlive: { SuccessfulExit: false }`,
-`ThrottleInterval: 1`, `ProcessType: Interactive`, `LegacyTimers: true`, clean minimal env
-without test hooks or provider keys, no `~/Library/LaunchAgents` and no login autostart).
-It stages a SHA-256-verified copy of the agent and rollback installer, validates U2 clock,
-stale locks, repo/config access and read-only `probeLoginStatus` (with process-group kill on
-30 s timeout in `scripts/login-preflight.mjs`), waits `> ThrottleInterval` before writing its
-ready mark, runs a 30 s U2-clock pulse watchdog child (refreshing `pulse.json` on an unref'd 10 s timer
-while awaiting long recovery/rollback steps and waiting on a live `op.child` after restart), never kills a live installer for a slow step
-(all shared step thresholds in `INSTALLER_STEP_LIMITS_S` and `AGENT_COMMAND_TIMEOUT_S` are 10 minutes and log a warning to the
-operation log and stderr; recovery/rollback triggers only when the active process tree is dead or
-has had zero operation-record/heartbeat progress for 30 minutes of awake U2 time — applied both to `op.installer` and to a running
-or restarted rollback `op.child`, with `procStart`-verified process-group kill — and retries on the
-next tick if `killGroupFn` returns `killed: false`, throttling repeated failure warnings to at most once per minute per step and reason in the agent log only without duplicating to stderr; both `isolated()`
-in `scripts/pack-install.mjs` and the agent's rollback child redact secrets — including signed URL query
-parameters — before truncating and write to the 2 MiB rolling `<root>/workbench/agent-logs/<opId>.log`,
-emergency rollback reuses any persisted `tempRepo` and sanitized `packSource` — stored only when a source URL was actually used, never from `MONO_PACK_SOURCE` under `--repo`, with URL userinfo/secret query params stripped and runtime auth tokens taken only from env at fetch time — `--detach --mode rollback` checks factual rollback state before creating an operation and leaves foreign progress journals untouched until real work starts, and `rollbackOrigin` / `rollbackIntent.originalReason` &
-`originalStep` remain immutable across rollback retries), supports only `close`, `rollback` and
-`collect` modes (no new tag, never calls a model directly; Mode 3 `collect` verifies completed
-sequential U4 chains via `verifyU4Chain` and records adoptions automatically through
-`recordAdoption`, keeping broken or incomplete chains refused and closing `operation.json` once
-every selected session holds a verified adoption; sessions without a U4 bundle that became
-orchestrators after install receive a clear fresh-chat refusal across U3, `workbench-install.mjs`,
-and `workbench.mjs`), enforces max 3 failures (or active
-holder -> `rollback-incomplete` + exit `0`), and cleans up only after `collected` or closed
-operation (persistent outcome outside opDir first, `launchctl bootout` last with max 3 attempts
-and leftover cleanup on next run). `scripts/runtime.mjs` creates lock files atomically with
-`linkSync` and continuous open descriptors, implements proven-death `reclaimLock` (positive-control
-`lsof` for empty locks/settings locks without `packInstall`/empty `.reclaim` markers, `lockTreeDead`
-for full holders and `packInstall` settings locks, prior boot for group-less `launch.lock`), and
-adds gapless `transferLock` + adopted-lock handoff in `withLock`. Verified by
-`scripts/workbench-agent.test.mjs`.
+`scripts/workbench-agent.mjs` holds the shared macOS user-domain `launchd` helpers (`gui/<uid>`,
+plist rendering with clean minimal env without test hooks or provider keys, no `~/Library/LaunchAgents`,
+`launchctl bootout` with max 3 attempts and leftover cleanup on next run, and one-shot self-cleanup)
+used by `scripts/pack-update.mjs` and `scripts/pack-install.mjs`, together with redacted rolling
+operation-log helpers (redacting secrets and signed URL query params before truncating to the 2 MiB
+`<root>/workbench/agent-logs/<opId>.log` written by `isolated()` in `scripts/pack-install.mjs`).
+The separate per-operation temporary `launchd` recovery daemon (`com.darkdepot.mono.op.*`) and U4
+adoption collection loop were removed after `MONO-1090` (`MONO-1121`): background updates survive
+session restarts inside `scripts/pack-update.mjs`'s own `launchd` job (`com.darkdepot.mono.update.*`),
+and interrupted installs recover synchronously on the next `pack-install.mjs` or `pack-update.mjs` run
+(reusing persisted `tempRepo` and sanitized `packSource` with URL userinfo/secret query params stripped,
+preserving `rollbackOrigin`, and verifying pre-decision/post-decision state). `scripts/runtime.mjs`
+creates lock files atomically with `linkSync` and continuous open descriptors and implements proven-death
+`reclaimLock` (positive-control `lsof` for empty locks/settings locks without `packInstall`/empty
+`.reclaim` markers, `lockTreeDead` for full holders and `packInstall` settings locks, prior boot for
+group-less `launch.lock`). Verified by `scripts/workbench-agent.test.mjs` and `scripts/pack-update.test.mjs`.
 
 ### Non-blocking updates, integrity verification and crash recovery (MONO-1090)
 
