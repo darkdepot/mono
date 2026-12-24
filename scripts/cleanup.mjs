@@ -257,17 +257,22 @@ export function classifyIgnored(worktree) {
   return { ok: true, knownDirs, unknown };
 }
 
+function registeredReason(worktree, entries) {
+  const linked = entries.slice(1).find(e => safeRealpath(e.path) === worktree);
+  if (!linked) return "not a linked worktree";
+  if (linked.locked) return "worktree is locked";
+  if (linked.prunable) return "worktree is prunable";
+  return hasNestedWorktree(worktree, entries) ? "contains another registered worktree" : null;
+}
+
 export function worktreeVerdict({ worktree, mergedHead, busy } = {}) {
   try {
     if (typeof worktree !== "string" || !path.isAbsolute(worktree) || !isCanonicalDir(worktree)) return keepVerdict("not a real canonical directory");
     const entries = listWorktrees(worktree);
     if (!entries) return keepVerdict("git worktree list failed");
     if (safeRealpath(entries[0].path) === worktree) return keepVerdict("main worktree");
-    const linked = entries.slice(1).find(e => safeRealpath(e.path) === worktree);
-    if (!linked) return keepVerdict("not a linked worktree");
-    if (linked.locked) return keepVerdict("worktree is locked");
-    if (linked.prunable) return keepVerdict("worktree is prunable");
-    if (hasNestedWorktree(worktree, entries)) return keepVerdict("contains another registered worktree");
+    const registered = registeredReason(worktree, entries);
+    if (registered) return keepVerdict(registered);
     if (typeof mergedHead !== "string" || !HEX40_RE.test(mergedHead)) return keepVerdict("invalid mergedHead");
     const clean = checkTreeClean(worktree, mergedHead);
     if (!clean.ok) return keepVerdict(clean.reason);
@@ -382,14 +387,23 @@ function isOnlyTrackedDeletions(worktree, mergedHead) {
   return entries.length > 0 && entries.every(e => e.startsWith(" D "));
 }
 
-async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason, canMoveBack }) {
+// A removal cut short deletes only files git has. Without .git here, git would answer for the main checkout instead.
+function restoreDeletedFiles(trash, mergedHead) {
+  if (safeLstat(path.join(trash, ".git")) && isOnlyTrackedDeletions(trash, mergedHead)) runGit(trash, ["checkout-index", "-a"]);
+}
+
+async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason, canMoveBack, removeTimeoutMs = WORKTREE_REMOVE_TIMEOUT_MS }) {
   const out = (action, msg, extra = {}) => ({ action, reason: msg, path: canMoveBack ? worktree : trash, files: 0, bytes: 0, trim: [], ...extra });
   const abort = async (msg, extra = {}) => {
-    if (canMoveBack) await tryWithAttemptLock(root, issue, () => { if (!safeLstat(worktree)) runGit(mainWorktree, ["worktree", "move", trash, worktree]); });
+    if (canMoveBack) await tryWithAttemptLock(root, issue, () => {
+      if (safeLstat(worktree)) return;
+      restoreDeletedFiles(trash, mergedHead);
+      runGit(mainWorktree, ["worktree", "move", trash, worktree]);
+    });
     return out("keep", msg, extra);
   };
-  const entries = listWorktrees(trash), linked = entries?.slice(1).find(e => safeRealpath(e.path) === trash);
-  if (!entries || !linked || linked.locked || linked.prunable || hasNestedWorktree(trash, entries)) return abort("worktree changed during move");
+  const entries = listWorktrees(trash);
+  if (!entries || registeredReason(trash, entries)) return abort("worktree changed during move");
   const postClean = checkTreeClean(trash, mergedHead), postIgnored = postClean.ok ? classifyIgnored(trash) : { ok: false };
   if (!postClean.ok || !postIgnored.ok || postIgnored.unknown.length) return abort("worktree changed during move");
   let files = 0, bytes = 0;
@@ -406,7 +420,7 @@ async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, 
   const mark = checkedMark(root, issue);
   fs.mkdirSync(path.dirname(mark), { recursive: true });
   fs.writeFileSync(mark, "");
-  const rm = runGit(mainWorktree, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", trash], WORKTREE_REMOVE_TIMEOUT_MS);
+  const rm = runGit(mainWorktree, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", trash], removeTimeoutMs);
   if (rm.error || rm.status !== 0) return abort(`git worktree remove refused: ${oneLine(rm.stderr || rm.error || rm.status)}`, { files, bytes });
   fs.rmSync(mark, { force: true });
   return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
@@ -470,7 +484,7 @@ async function performTrim({ root, issue, targetWorktree, trimDir, mergedHead, v
 }
 
 // `snapshot` only saves the first look at a whole copy; leftovers and the check right before deletion read a fresh list.
-export async function removeWorktree({ root, issue, worktree, mergedHead, busy, snapshot: shared, dryRun = false } = {}) {
+export async function removeWorktree({ root, issue, worktree, mergedHead, busy, snapshot: shared, dryRun = false, removeTimeoutMs } = {}) {
   const out = (action, reason, extra = {}) => ({ action, reason, path: worktree ?? null, files: 0, bytes: 0, trim: [], ...extra });
   try {
     if (typeof worktree !== "string" || !path.isAbsolute(worktree)) return out("keep", "invalid worktree path");
@@ -492,12 +506,14 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
       if (!busyTrash.ok) return out("keep", busyTrash.reason, { path: trash });
       const entries = listWorktrees(trash), mainWorktree = entries ? safeRealpath(entries[0].path) : null;
       if (!mainWorktree) return out("keep", "git worktree list failed", { path: trash });
+      const registered = registeredReason(trash, entries);
+      if (registered) return out("keep", registered, { path: trash });
       if (!dryRun) {
         let abortReason = null;
         const locked = await tryWithAttemptLock(root, issue, () => {
           const w = checkWorkersAbsent(root, issue);
           if (!w.ok) { abortReason = w.reason; return; }
-          if (isOnlyTrackedDeletions(trash, mergedHead)) runGit(trash, ["checkout-index", "-a"]);
+          restoreDeletedFiles(trash, mergedHead);
         });
         if (!locked) return out("keep", "attempt lock held", { path: trash });
         if (abortReason) return out("keep", abortReason, { path: trash });
@@ -514,7 +530,7 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
       });
       if (!locked) return out("keep", "attempt lock held", { path: trash });
       if (abortReason) return out("keep", abortReason, { path: trash });
-      return finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason: "leftover trash worktree", canMoveBack: false });
+      return finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason: "leftover trash worktree", canMoveBack: false, removeTimeoutMs });
     }
 
     const verdict = worktreeVerdict({ worktree, mergedHead, busy: snapshot });
@@ -546,7 +562,7 @@ export async function removeWorktree({ root, issue, worktree, mergedHead, busy, 
     });
     if (!locked) return out("keep", "attempt lock held");
     if (abortReason || !moved) return out("keep", abortReason ?? "aborted before move");
-    return finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason: verdict.reason, canMoveBack: true });
+    return finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason: verdict.reason, canMoveBack: true, removeTimeoutMs });
   } catch (error) { return out("keep", `error: ${oneLine(error)}`); }
 }
 
