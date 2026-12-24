@@ -14,7 +14,7 @@ import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 const SELF_PATH = fileURLToPath(import.meta.url);
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
+export const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
 const SCOPES = ['task', 'project'], MODES = ['ship', 'given-version', 'main-final'];
 
 const need = (ok, message) => { if (!ok) throw new Error(message); };
@@ -184,7 +184,7 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = 
 
 // Over are the launch the caller has just closed and every launch the current <scope>-launch.json no longer names.
 // The current launch is read here, at removal time, so a late cleanup never takes the workspace of a newer launch.
-function finishedWorkspaceIds({ root, issue, head, scope, launchId }) {
+export function finishedWorkspaceIds({ root, issue, head, scope, launchId }) {
   const dir = qaPassFolder(fs.realpathSync(root), issue, head);
   const read = name => { try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return null; } };
   if (!safeLstat(dir)?.isDirectory()) return [];

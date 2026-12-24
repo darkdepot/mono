@@ -25,12 +25,13 @@ function log(root) {
   try { const value = readJson(path.join(root, SETUP_LOG)); return Array.isArray(value?.attempts) ? value : { attempts: [] }; }
   catch { return { attempts: [] }; }
 }
-function append(root, entry) {
+// Every write reads the log again under the state mutex, so no writer puts back an older copy.
+const append = (root, entry) => withStateMutex(root, () => {
   const value = log(root);
   value.attempts.push(entry);
   atomicJson(path.join(root, SETUP_LOG), value);
   return entry;
-}
+});
 const need = (ok, message) => { if (!ok) throw new Error(`qa-setup: ${message}`); };
 const checkPaths = ({ root, repo }) => {
   need(path.isAbsolute(root ?? '') && path.isAbsolute(repo ?? ''), 'absolute --root (orchestrator state) and --repo (product checkout) required');
