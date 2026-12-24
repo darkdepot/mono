@@ -380,16 +380,24 @@ test("MONO-1177 retire closeout starts background cleanup and never fails if cle
     const args = [RETIRE_SCRIPT, "--root", f.root, "--issue", issue, "--attempt", "1", "--mode", mode, ...(mode === "closeout" ? ["--closeout", `https://linear.app/darkdepot/issue/${issue}#comment-1`] : [])];
     return { ...f, run: (env = {}) => spawnSync(process.execPath, args, { cwd: f.scratch, encoding: "utf8", env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "1", ...env } }) };
   };
+  // The sweep prints its result last, so after that nothing writes into the folder this test deletes.
+  const sweepDone = async f => {
+    const log = path.join(f.root, "cleanup.log"), done = () => fs.existsSync(log) && fs.readFileSync(log, "utf8").includes('"unownedReviews"');
+    for (let i = 0; i < 200 && !done(); i += 1) await new Promise(r => setTimeout(r, 100));
+    assert.equal(done(), true, "background sweep should finish");
+  };
   const f1 = setupRetire("MONO-81", "closeout");
   writeFile(path.join(f1.worktree, "node_modules/a/index.js"), "x\n");
   const r1 = f1.run(); assert.equal(r1.status, 0, r1.stdout + r1.stderr);
   const deadline = Date.now() + 20_000;
   while ((fs.existsSync(f1.worktree) || !f1.jsonl().length) && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
   assert.equal(fs.existsSync(f1.worktree), false); assert.equal(f1.jsonl().at(-1)?.action, "remove");
+  await sweepDone(f1);
 
   for (const mode of ["retry", "cancel"]) {
     const f = setupRetire(mode === "retry" ? "MONO-82" : "MONO-83", mode);
     const r = f.run(); assert.equal(r.status, 0, r.stdout + r.stderr);
+    await sweepDone(f);
     assert.equal(fs.existsSync(f.worktree), true, mode); assert.equal(fs.existsSync(path.join(f.root, "cleanup.jsonl")), false, mode);
   }
   const f4 = setupRetire("MONO-84", "closeout");

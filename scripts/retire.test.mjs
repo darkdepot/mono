@@ -747,5 +747,9 @@ test("MONO-1178 retire preserves tempDir in entry.json and removes temp folder f
     assert.equal(fs.existsSync(worktree), mode !== "closeout", `${mode} worktree expectation`);
     const rows = fs.readFileSync(jsonlFile, "utf8").trim().split("\n").map(l => JSON.parse(l));
     assert.equal(rows.length, expectedRows, mode); assert.equal(rows[0].path, tempDir, mode); assert.equal(rows[0].action, "remove", mode);
+    // The sweep prints its result last, so after that nothing writes into the folder this test deletes.
+    const swept = () => fs.readFileSync(path.join(root, "cleanup.log"), "utf8").includes('"unownedReviews"');
+    while (Date.now() < deadline && !swept()) await sleep(100);
+    assert.equal(swept(), true, `${mode} background sweep should finish`);
   }
 });
