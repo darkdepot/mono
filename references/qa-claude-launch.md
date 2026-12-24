@@ -20,10 +20,11 @@
    (в Workbench добавь `--session`, `--target` с `issue` и `issueId`, при наличии `--read`).
    Для web и mobile укажи формат записи рецепта (`webm` или `mp4`). Для
    `no-behavior` передай `--video-omission-reason <reason>` вместо `--recording`.
-   Команда проверит роль и доступность, откроет проход и до вызова `Agent`
+   Команда проверит роль, доступность и программы для видео, откроет проход и до вызова `Agent`
    запишет `<scope>-launch.json`. Из результата возьми `launch.agent`, `launch.id`
    (его же передавай в `--launch-id` команды `qa.mjs copy`),
-   `launch.mainVideo` или `launch.videoOmissionReason` и, если есть, `progress.pass`.
+   `launch.mainVideo` (MP4) и `recording` (куда писать исходник) или
+   `launch.videoOmissionReason` и, если есть, `progress.pass`.
 2. Вызови `mono:qa` через `Agent` в переднем плане (передай `model` и/или `effort` из `agentParams`, если настройки продукта отличаются от шапки `agents/qa.md`). Первой строкой первого задания поставь `mono-qa launch: <launch.id>`.
    Попроси только ответить, что помощник готов. Узнай id из вызова `Agent` и
    найди его журнал `subagents/agent-<agent-id>.jsonl` в каталоге этой сессии

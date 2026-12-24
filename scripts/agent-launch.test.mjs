@@ -10,7 +10,7 @@ import { test } from './test-fixtures/shard.mjs';
 import { agentRoute, prepareAgentLaunch, renderAgentDefinition, runSecondVoiceProcess, SECOND_VOICE_STALL_NOTIFY_SEC, verifyAgentModel } from './agent-launch.mjs';
 import { lintResearchDraft } from './idea-gate.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
+import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
 
@@ -116,13 +116,14 @@ function qaCommands(t) {
   const choices = choice => f.write(CHOICES_FILE, config({ qa: choice }));
   const login = f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'{"loggedIn":true,"authMethod":"claude.ai"}\'\n');
   fs.chmodSync(login, 0o700);
-  const env = { ...process.env, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '' };
+  const tools = writeVideoTools(path.join(f.dir, 'video-tools'));
+  const env = { ...process.env, PATH: tools + path.delimiter + process.env.PATH, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '' };
   const run = (script, ...args) => spawnSync(process.execPath, ['--import', terminal, script, ...args], { encoding: 'utf8', env });
   const common = ['--root', f.dir, '--issue', qaIssue, '--head', qaHead];
   const expected = (scope, kind) => f.write(`qa/${qaIssue}/${qaHead}/${scope}-expected.json`, {
     kind, expectedItems: kind === 'no-behavior' ? [] : [{ id: 'C1', kind: 'action', expectation: 'Start copy' }],
   });
-  return { ...f, file, choices, login, run, common, expected };
+  return { ...f, file, choices, login, run, common, expected, env, tools };
 }
 
 const success = result => {
@@ -168,7 +169,8 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(task.launch.effort, 'medium');
   assert.equal(task.progress.pass, 1);
   assert.equal(path.dirname(task.launch.mainVideo), path.dirname(task.launchFile));
-  assert.equal(path.extname(task.launch.mainVideo), '.cast');
+  assert.equal(path.extname(task.launch.mainVideo), '.mp4');
+  assert.equal(task.recording, task.launch.mainVideo.replace(/mp4$/, 'cast'));
   assert.equal(fs.existsSync(task.launch.mainVideo), false);
   const retry = success(launch(started, ['--recording', 'cast']));
   assert.notEqual(retry.launch.id, task.launch.id);
@@ -177,7 +179,8 @@ test('QA renders the selected Claude route and records the assigned recording be
   f.expected('project', 'behavior');
   const project = success(launch(started, ['--scope', 'project', '--recording', 'webm']));
   assert.equal(project.launch.scope, 'project');
-  assert.equal(path.extname(project.launch.mainVideo), '.webm');
+  assert.equal(path.extname(project.launch.mainVideo), '.mp4');
+  assert.equal(path.extname(project.recording), '.webm');
 
   f.expected('task', 'no-behavior');
   const short = success(launch(started, ['--video-omission-reason', 'Only documentation changed']));
@@ -188,11 +191,27 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
 });
 
+test('MONO-1204: missing video tools stop Claude and owner QA before the pass opens', t => {
+  const f = qaCommands(t);
+  const launchFile = f.expected('task').replace('-expected.json', '-launch.json');
+  for (const tool of ['agg', 'ffmpeg']) fs.writeFileSync(path.join(f.tools, tool), '#!/bin/sh\nexit 127\n');
+  const definition = f.write('qa.md', f.run(launcher, 'render', '--role', 'qa',
+    '--host', claudeHost, '--config', f.file, '--definition', f.write('draft.md', qaSource)).stdout);
+  const started = new Date(Math.ceil(fs.statSync(definition).mtimeMs) + 1000).toISOString();
+  const launch = recording => f.run(qa, 'launch-claude', ...f.common, '--config', f.file, '--definition', definition,
+    '--name', qaAgent, '--session-started', started, '--recording', recording);
+  refusal(launch('cast'), /QA не начата.*brew install agg ffmpeg/);
+  for (const recording of ['webm', 'mp4']) refusal(launch(recording), /brew install ffmpeg$/m);
+  refusal(f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'claude', '--model', other, '--effort', 'low',
+    '--main-video', path.join(path.dirname(launchFile), 'main.mp4')), /brew install agg ffmpeg/);
+  assert.equal(fs.existsSync(launchFile), false);
+});
+
 test('owner QA refuses a different or unreadable session model and effort before writing a pass', t => {
   const f = qaCommands(t);
   const expected = f.expected('task');
   const launchFile = expected.replace('-expected.json', '-launch.json');
-  const video = path.join(path.dirname(expected), 'main.cast');
+  const video = path.join(path.dirname(expected), 'main.mp4');
   const open = (model, effort) => f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'claude',
     ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []), '--main-video', video);
   refusal(open(exact, 'low'), /qa \(claude-.*, low\).*модель сессии не совпадает.*Откройте сессию.*измените роль qa/);
@@ -289,7 +308,7 @@ test('MONO-1121: shared plugin roles surface model and effort overrides and veri
 test('MONO-669: Claude publication serializes continuation and never confirms an agent submission', t => {
   const f = qaCommands(t);
   const pass = writeQaFixtureInputs({ root: f.dir, issue: qaIssue, head: qaHead, base: 'b'.repeat(40) });
-  const opened = openQaPass({ ...pass, family: 'claude', agent: qaAgent, model: other, effort: 'low', recordingExtension: 'cast' });
+  const opened = openQaPass({ ...pass, family: 'claude', agent: qaAgent, model: other, effort: 'low', recordingExtension: 'mp4' });
   const { launch } = opened;
   writeFixtureVideo(launch.mainVideo);
   const report = fixtureReport({ ...pass, mainVideo: launch.mainVideo }, opened);
@@ -345,7 +364,7 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   assert.equal(linear.comments.length, 1);
   assert.equal(linear.attachments.length, 1);
   const [comment] = linear.comments, [attachment] = linear.attachments;
-  const download = path.join(f.dir, 'download.cast');
+  const download = path.join(f.dir, 'download.mp4');
   fs.writeFileSync(download, attachment.bytes);
   success(submit('confirm-publication', '--comment-id', comment.id, '--body-file', f.write('readback.md', comment.body),
     '--attachment-id', attachment.id, '--downloaded-file', download));

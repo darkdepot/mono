@@ -10,6 +10,7 @@ import { root as installerState, wbName, beforeStateChange, home } from './workb
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
+import { checkQaVideo } from './qa-video.mjs';
 
 export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 export const QA_HEAD = /^[a-f0-9]{40}$/;
@@ -108,11 +109,17 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
     if (relative && !relative.startsWith('..' + path.sep) && relative !== '..')
       mainVideo = path.join(fs.realpathSync(root), relative);
   }
-  const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
+  const id = crypto.randomUUID();
+  // A video already there belongs to an earlier pass and stays its evidence; this pass gets a free name beside it.
+  if (text(mainVideo) && fs.existsSync(mainVideo)) mainVideo = mainVideo.replace(/(\.[^./]+)?$/, `-${id}$1`);
+  const launch = { id, issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
     ...(mode !== undefined ? { mode } : {}),
     ...(workbench && { workbench }),
     ...(agent === undefined ? {} : { agent, claudeVerificationVersion: CLAUDE_VERIFICATION_VERSION }) };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
+  // Only a new pass: launches recorded with .cast or .webm stay readable and confirmed.
+  need(launch.mainVideo === null || path.extname(launch.mainVideo) === '.mp4',
+    'главное видео нового прохода должно быть .mp4: переведите запись через qa.mjs video');
   clearConfirmation(paths.confirmation);
   atomicJson(paths.launch, launch);
   return { launch, launchFile: paths.launch };
@@ -516,6 +523,7 @@ export function confirmQaPublication(input, budget) {
         const downloaded = videoDigest(downloadedFile, 'downloaded attachment');
         need(original.dev !== downloaded.dev || original.ino !== downloaded.ino, 'downloaded attachment must be a separate file');
         need(original.digest === downloaded.digest, 'downloaded attachment digest differs from the main video');
+        if (path.extname(launch.mainVideo) === '.mp4') checkQaVideo(launch.mainVideo);
         attachment = { id: attachmentId, sha256: downloaded.digest };
       }
       const confirmation = { launchId, commentId, ...hashes, attachment, ...(claudeVerification && { claudeVerification }) };

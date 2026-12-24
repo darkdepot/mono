@@ -44,7 +44,7 @@ function smallFixFixture(root, fingerprint) {
   const qa = writeQaFixtureInputs({ root, issue: source, head, base: "b".repeat(40) });
   const { launch } = recordQaLaunch({ ...qa, family: "claude", model: "fixture", effort: "high", kind: "behavior", mainVideo: qa.mainVideo });
   const report = fixtureReport(qa, { launch, verdict: "failed" });
-  const bodyFile = path.join(root, "qa-comment.md"), downloadedFile = path.join(root, "download.cast");
+  const bodyFile = path.join(root, "qa-comment.md"), downloadedFile = path.join(root, "download.mp4");
   write(path.join(qa.dir, "task-report.json"), report);
   const body = formatQaPublication({ ...qa, launchId: launch.id });
   write(bodyFile, body);

@@ -1092,7 +1092,7 @@ async function releaseQa(t, { legacy = false } = {}) {
     recordStep({ ...pass, pass: opened.progress.pass, item: pass.item.id, result: 'passed', evidence: [pass.mainVideo] });
     publishPassFile({ ...pass, part: 'report', value: fixtureReport(pass, opened) });
     assert.equal(settlePass(pass).action, 'closed');
-    const bodyFile = path.join(f.tmp, 'readback.md'), downloadedFile = path.join(f.tmp, 'download.cast');
+    const bodyFile = path.join(f.tmp, 'readback.md'), downloadedFile = path.join(f.tmp, 'download.mp4');
     fs.writeFileSync(bodyFile, formatQaPublication({ ...pass, launchId: opened.launch.id }));
     fs.copyFileSync(pass.mainVideo, downloadedFile);
     publication = { ...pass, launchId: opened.launch.id, commentId: 'readback-comment', bodyFile, downloadedFile };

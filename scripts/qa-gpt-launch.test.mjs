@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
+import { writeQaFixtureInputs, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { confirmQaPublication } from './qa-publication.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
@@ -86,6 +86,9 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const video = process.platform === 'darwin' ? args.at(-1) : args.at(-2).match(/'([^']+)'$/)[1];
     fs.copyFileSync(video, process.platform === 'darwin' ? args[1] : args.at(-1));
   `);
+  writeVideoTools(bin);
+  // The recipe holds each step on screen for 3 seconds; tests do not wait.
+  fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\n[ "$1" = 3 ] || exec /bin/sleep "$@"\n', { mode: 0o700 });
   executable('codex-native', `
     const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
     const args = process.argv.slice(2);
@@ -261,7 +264,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const linear = read(linearFile);
     const comment = linear.comments.find(row => row.launchId === launch.id);
     const bodyFile = write('body.md', comment.body);
-    const downloadedFile = path.join(root, 'download.cast');
+    const downloadedFile = path.join(root, 'download.mp4');
     const attachment = linear.attachments.find(row => row.title === path.basename(launch.mainVideo ?? ''));
     if (attachment) fs.writeFileSync(downloadedFile, Buffer.from(attachment.bytes, 'base64'));
     return confirmQaPublication({ ...f, launchId: launch.id, commentId: comment.id, bodyFile,
@@ -487,6 +490,9 @@ test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex se
   assert.equal(call.cwd, path.join(f.dir, 'gpt-' + outcome.launch.id));
   assert.equal(fs.readFileSync(call.inputs.recipe.resultsFile, 'utf8'), 'install[0]\t0\nready.command\t0\nstart\t0\n');
   assert.match(fs.readFileSync(call.inputs.recipe.transcript, 'utf8'), /install exact ; \$literal[\s\S]*start exact with a ' and a \$literal/);
+  assert.equal(path.extname(outcome.launch.mainVideo), '.mp4');
+  assert.equal(call.inputs.recording, outcome.launch.mainVideo.replace(/mp4$/, 'cast'));
+  assert.ok(fs.statSync(call.inputs.recording).size > 0);
   const publishing = f.read(f.publisherCalls);
   assert.equal(publishing.home, f.env.CODEX_HOME);
   assert.equal(path.dirname(publishing.cwd), f.dir);
@@ -503,6 +509,23 @@ test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex se
   assert.match(f.gate().reason, /не опубликовано/);
   assert.equal(f.confirm(outcome).launchId, outcome.launch.id);
   assert.equal(f.gate().state, 'passed');
+});
+
+test('MONO-1204: a missing video tool stops launch-gpt before the pass, a failed conversion before the tester', t => {
+  const f = fixture(t), ffmpeg = path.join(f.root, 'bin/ffmpeg');
+  const launchFile = path.join(f.dir, 'task-launch.json');
+  fs.writeFileSync(ffmpeg, '#!/bin/sh\nexit 127\n');
+  const missing = f.launch();
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /QA не начата.*brew install ffmpeg/);
+  assert.equal(fs.existsSync(launchFile), false);
+  fs.writeFileSync(ffmpeg, '#!/bin/sh\n[ "$1" = -version ] && exit 0\necho "bad stream" >&2\nexit 1\n');
+  const failed = f.launch();
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /не переведено в MP4, ffmpeg: bad stream/);
+  assert.equal(fs.existsSync(f.read(launchFile).mainVideo), false);
+  assert.equal(fs.existsSync(f.modelCalls), false);
+  assert.notEqual(f.gate().state, 'passed');
 });
 
 test('MONO-585: a changed QA block cannot replace host steps or produce passed', t => {

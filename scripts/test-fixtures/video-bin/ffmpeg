@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stand-in for the ffmpeg that decodes a main video: a file that starts with "damaged" has a broken frame.
+while [ $# -gt 0 ]; do [ "$1" = -i ] && file=$2; shift; done
+case "$(head -c 7 "$file")" in damaged) echo 'Invalid NAL unit size' >&2; exit 183 ;; esac

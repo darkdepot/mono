@@ -989,7 +989,7 @@ test('MONO-521 another key (recipe, expectations) starts the current list from n
 test('MONO-1135: a continued pass keeps only passed items with their evidence in place; the rest is checked again', t => {
   const f = passGate(t), gone = path.join(f.root, 'gone.txt');
   const launch = now => openQaPass({ ...f.base, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
-    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.cast'), now }).progress;
+    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.mp4'), now }).progress;
   const step = (item, result, evidence = [f.proof], pass = 1) => recordStep({ ...f.base, pass, item, result, evidence, now: at(1) });
   const resume = pass => startPass({ ...f.base, pass, config: f.config, now: at(5) });
   launch(at(0));
@@ -1018,7 +1018,7 @@ test('MONO-1135: a continued pass keeps only passed items with their evidence in
 test('MONO-1135: a GPT line `passed` without evidence is no result: it neither proves an item nor lifts a failure', t => {
   const f = passGate(t);
   const launch = now => openQaPass({ ...f.base, config: f.config, family: 'gpt', model: 'fixture-model', effort: 'high',
-    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.cast'), now }).progress;
+    mainVideo: path.join(f.root, 'qa', f.issue, f.head, 'pass.mp4'), now }).progress;
   const write = (...lines) => { const file = f.progress().itemsFile; fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, lines.map(line => JSON.stringify(line)).join('\n')); };
   const line = (id, outcome, evidence) => ({ id, outcome, evidence });
@@ -1034,7 +1034,7 @@ test('MONO-1135: a GPT line `passed` without evidence is no result: it neither p
 test('MONO-1135: a pass closed with a certificate is never continued, and another build starts from nothing', t => {
   const f = passGate(t);
   const launch = (now, head = f.head) => openQaPass({ ...f.base, head, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
-    mainVideo: path.join(f.root, 'qa', f.issue, head, 'pass.cast'), now }).progress;
+    mainVideo: path.join(f.root, 'qa', f.issue, head, 'pass.mp4'), now }).progress;
   launch(at(0));
   for (const [n, item] of ['A1', 'L1', 'V2'].entries())
     recordStep({ ...f.base, item, result: item === 'L1' ? 'failed' : 'passed', now: at(n + 1) });

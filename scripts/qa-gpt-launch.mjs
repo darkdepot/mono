@@ -17,6 +17,7 @@ import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { qaRecipeDigest } from './qa-gate.mjs';
 import { normalizeShipBinding } from './ship-certificate.mjs';
+import { convertQaVideo, recordingBeside, requireVideoTools } from './qa-video.mjs';
 import { hostGit, makeQaCopy, recordQaWorkspace } from './qa-workspace.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
@@ -169,6 +170,8 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft,
     '  status=$?',
     `  printf '%s\\t%s\\n' "$1" "$status" >> ${shellQuote(resultsFile)}`,
     '  printf "Exit %s: %s\\n" "$1" "$status"',
+    // Hold the result on screen long enough to read it in the video.
+    '  sleep 3',
     '  return "$status"',
     '}',
     ...steps.map(([label, command]) => `run_step ${shellQuote(label)} ${shellQuote(command)} || exit "$?"`),
@@ -333,9 +336,10 @@ export async function launchGptQa(identity, options, budget) {
     delete expectedInput.shipReport;
     if (boundShip) expectedInput.ship = boundShip;
     else delete expectedInput.ship;
+    if (!short) requireVideoTools('cast');
     const completed = await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
-        ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'cast' }) });
+        ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'mp4' }) });
       // Created only once the launch exists: a folder is on disk without its record for no longer than this line.
       workspace = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-');
       workspaceRecord = recordQaWorkspace({ ...identity, launchId: opened.launch.id, workspace });
@@ -350,12 +354,14 @@ export async function launchGptQa(identity, options, budget) {
       const copy = path.join(workspace, 'copy');
       const checkedHead = makeQaCopy({ repo, copy, expected, temp: hostTemp });
       const recipeChanged = [head, checkedHead].some(sha => changedQaBlock(copy, sha, mainConfig.qa));
+      const recording = short ? null : recordingBeside(opened.launch.mainVideo, 'cast');
       const recipe = short ? null : await collectRecipe({
-        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: opened.launch.mainVideo, timeLeft: hangGuard(),
+        recipe: mainConfig.qa, copy, temp: hostTemp, host, video: recording, timeLeft: hangGuard(),
       });
+      if (!short) convertQaVideo({ from: recording, to: opened.launch.mainVideo, timeout: processLimitMs });
       const inputsFile = path.join(host, 'inputs.json');
       atomicJson(inputsFile, { launchId: opened.launch.id, pass: opened.progress?.pass ?? null,
-        main, copy, checkedHead, recipeChanged, recipe, mainVideo: opened.launch.mainVideo });
+        main, copy, checkedHead, recipeChanged, recipe, recording, mainVideo: opened.launch.mainVideo });
       const latest = agentRoute(launchOptions);
       requireInput(latest.model === route.model && latest.effort === route.effort && latest.engine === route.engine,
         'маршрут изменился до запуска Codex');
