@@ -2468,4 +2468,6 @@ test('MONO-1135 verifyQaForAutoMerge waits only for risky non-release tasks and 
   assert.equal(failed.ok, false);
   assert.equal(failed.blocked, true);
   assert.equal(failed.state, 'failed');
+  // The owner switched QA off: its old failure holds nothing.
+  assert.equal(check({ ...qaConfig, qa: { ...qaConfig.qa, enabled: false } }).reason, 'владелец отключил тестировщика');
 });

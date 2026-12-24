@@ -390,7 +390,7 @@ async function checkChangedModels(before, after, options) {
 
 function callableRoles(config, sessionHost, defaults, workers) {
   const roles = ['idea-helper', 'scout', 'second-voice', 'code-review', 'code-review-checker'];
-  if (config.qa?.beforeMerge !== false) roles.push('qa');
+  if (config.qa?.beforeMerge !== false && config.qa?.enabled !== false) roles.push('qa');
   roles.push(...workers.map(({ role }) => role).filter(Boolean));
   if (sessionHost === 'claude-code') roles.push(...Object.keys(defaults.roles).filter(role => role.startsWith('stage-')));
   return roles;

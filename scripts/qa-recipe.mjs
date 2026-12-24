@@ -11,7 +11,7 @@ export const screenHostConflict = config => config?.qa?.screenCheck === true && 
 
 // MONO-532 (U7): the gate switches are not the recipe. A `qa` block holding only switches (for example the one line
 // `"qa": {"beforeMerge": false}`) is valid and leaves the product without a recipe of its own.
-export const QA_SWITCHES = ['beforeMerge', 'earlyStart', 'screenCheck'];
+export const QA_SWITCHES = ['enabled', 'beforeMerge', 'earlyStart', 'screenCheck'];
 export const hasQaRecipe = qa => object(qa) && Object.keys(qa).some(key => !QA_SWITCHES.includes(key));
 const PACK_DEFAULTS = fileURLToPath(new URL('./settings-defaults.json', import.meta.url));
 // The tester before merge: the product's switch, otherwise the pack's default (on).
@@ -30,7 +30,9 @@ export function qaEarlyStart(config) {
 export function validateQaConfig(qa, config = {}) {
   const need = (ok, message) => { if (!ok) throw new Error(`qa: ${message}`); };
   need(object(qa), 'must be an object');
-  need(Object.keys(qa).every(key => ['mode', 'install', 'start', 'ready', 'data', 'forbiddenActions', 'skills', 'beforeMerge', 'earlyStart', 'screenCheck', 'seats'].includes(key)), 'unknown field');
+  need(Object.keys(qa).every(key => ['mode', 'install', 'start', 'ready', 'data', 'forbiddenActions', 'skills', 'enabled', 'beforeMerge', 'earlyStart', 'screenCheck', 'seats'].includes(key)), 'unknown field');
+  // MONO-1135: the owner's answer. Absent without a recipe means the owner has not been asked yet.
+  if (Object.hasOwn(qa, 'enabled')) need(typeof qa.enabled === 'boolean', 'enabled must be boolean');
   if (Object.hasOwn(qa, 'beforeMerge')) need(typeof qa.beforeMerge === 'boolean', 'beforeMerge must be boolean');
   // On by default: the tester starts in parallel with review from the confirmed code report; false turns it off.
   if (Object.hasOwn(qa, 'earlyStart')) need(typeof qa.earlyStart === 'boolean', 'earlyStart must be boolean');

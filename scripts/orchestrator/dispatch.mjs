@@ -81,12 +81,13 @@ export function renderDispatch(template, values) {
 
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 // MONO-481/506: the screen check before review is on by default for a task with a mockup in its snapshot when the
-// product has a QA recipe (config or registry: someone must be able to run it); `qa.screenCheck: false` turns it off.
+// product has a QA recipe (config or registry: someone must be able to run it); `qa.screenCheck: false` or the owner's
+// `qa.enabled: false` turns it off.
 // It steps aside under host verification (worker code with host rights could forge it); only an explicit
 // `screenCheck: true` together with hostVerification refuses.
 export function screenCheckPinned(baseConfig, designSnapshot) {
   if (screenHostConflict(baseConfig)) throw new Error(SCREEN_HOST_CONFLICT);
-  if (!designSnapshot || baseConfig?.qa?.screenCheck === false || baseConfig?.orchestration?.delivery?.hostVerification === true) return false;
+  if (!designSnapshot || baseConfig?.qa?.screenCheck === false || baseConfig?.qa?.enabled === false || baseConfig?.orchestration?.delivery?.hostVerification === true) return false;
   return qaRecipeSource(baseConfig ?? {}) !== null;
 }
 export function dispatchDeliveryPins(baseConfig, packRoot) {
