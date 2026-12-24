@@ -220,6 +220,39 @@ test("MONO-1177 keeps worktree untouched on every safety guard and separates MON
   assert.equal(fs.existsSync(f.worktree), false); assert.equal(fs.existsSync(wt10), true);
 });
 
+test("MONO-1234 an empty ignored folder does not hold a merged copy, anything worth keeping still does", async t => {
+  const busy = { cwds: [], commands: [] };
+  const withEmpty = issue => { const f = makeWorktreeFixture(t, { issue }); fs.mkdirSync(path.join(f.worktree, "plans")); return f; };
+  const gone = withEmpty("MONO-1");
+  assert.deepEqual(worktreeVerdict({ worktree: gone.worktree, mergedHead: gone.head, busy }), { action: "remove", reason: "clean merged worktree", trim: [] });
+  assert.equal((await cleanAttempt(gone.root, gone.issue, 1, { busy })).action, "remove");
+  assert.equal(fs.existsSync(gone.worktree), false);
+  assert.equal(git(gone.repo, "worktree", "list", "--porcelain").includes(gone.worktree), false);
+
+  const holders = [
+    [f => writeFile(path.join(f.worktree, "plans/note.md")), /unknown ignored: plans/u],
+    [f => fs.mkdirSync(path.join(f.worktree, "plans/deep")), /unknown ignored: plans/u],
+    [f => writeFile(path.join(f.worktree, "notes.txt")), /uncommitted or untracked/u],
+    [f => writeFile(path.join(f.worktree, "tracked.txt"), "dirty\n"), /uncommitted or untracked/u],
+    [f => git(f.worktree, "commit", "-q", "--allow-empty", "-m", "extra"), /HEAD differs/u],
+    [f => spawnWaiter(t, { cwd: path.join(f.worktree, "plans") }), /cwd/u, {}],
+  ];
+  for (const [index, [hold, reason, opts = { busy }]] of holders.entries()) {
+    const f = withEmpty(`MONO-${index + 2}`);
+    await hold(f);
+    const res = await cleanAttempt(f.root, f.issue, 1, opts);
+    assert.equal(res.action, "keep", res.reason); assert.match(res.reason, reason);
+    assert.equal(fs.existsSync(path.join(f.worktree, "plans")), true);
+  }
+});
+
+test("MONO-1234 a folder that cannot be read is not taken for an empty one", { skip: isRoot ? "running as root" : false }, async t => {
+  const f = makeWorktreeFixture(t), dir = path.join(f.worktree, "plans");
+  writeFile(path.join(dir, "note.md")); fs.chmodSync(dir, 0o000);
+  try { assert.equal((await cleanAttempt(f.root, f.issue, 1, { busy: { cwds: [], commands: [] } })).action, "keep"); } finally { fs.chmodSync(dir, 0o700); }
+  assert.equal(fs.existsSync(path.join(dir, "note.md")), true);
+});
+
 test("MONO-1177 trims only known cache dirs, protects dist, nested worktrees, dirty .build/checkouts, and cleans leftover trim", async t => {
   const busy = { cwds: [], commands: [] };
   const f = makeWorktreeFixture(t), envFile = path.join(f.worktree, ".env"), planFile = path.join(f.worktree, "plans/note.md");
