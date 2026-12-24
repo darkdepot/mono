@@ -27,7 +27,43 @@ const POLISH_LABEL = 'Доводка';
 // that set it up is never held afterwards. An attempt in neither list, or a root without the records, gets the new order.
 export const TESTER_DEFAULT_FILE = 'qa/tester-default.json';
 export const SETUP_LOG = 'qa/setup.json';
-export const TESTER_LINES = { 'on-request': 'тестировщик по запросу', setup: 'тестировщик ещё не настроен', pending: 'тестировщик ещё не настроен', earlier: 'тестировщик не подключён' };
+export const TESTER_LINES = {
+  'on-request': 'тестировщик по запросу',
+  setup: 'тестировщик ещё не настроен',
+  pending: 'тестировщик ещё не настроен',
+  earlier: 'тестировщик не подключён',
+  release: 'тестировщик проверит выпуск целиком',
+  'no-risk': 'риск задачи не записан, тестировщик проверит её в выпуске',
+};
+const ORDINARY_RISKS = new Set(['tiny', 'standard', 'deep']);
+const hasCritical = value => typeof value === 'string' ? value.trim().length > 0 : value === true;
+
+// Host-recorded task risk from <root>/workers.json and its launch pins; never from a worker report.
+function taskTesterMode(root, issue) {
+  if (!root || !issue) return 'no-risk';
+  let entry;
+  try {
+    const workers = read(path.join(root, 'workers.json'));
+    if (!workers || typeof workers !== 'object' || Array.isArray(workers)) return 'no-risk';
+    entry = workers[issue];
+  } catch { return 'no-risk'; }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 'no-risk';
+  if (entry.issue !== undefined && entry.issue !== issue) return 'no-risk';
+  if (Number.isInteger(entry.attempt) && entry.attempt > 0 && fs.existsSync(path.join(root, 'consumed', `${issue}-a${entry.attempt}`, 'retired.json')))
+    return 'no-risk';
+  let pins = null;
+  const pinsFile = entry.pins?.file;
+  if (typeof pinsFile === 'string' && path.isAbsolute(pinsFile)) {
+    try {
+      const parsed = read(pinsFile);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pins = parsed;
+    } catch { /* pins read error must not turn a risky entry into non-waiting */ }
+  }
+  if (pins?.release === true) return 'release';
+  if (entry.risk === 'risky' || pins?.risk === 'risky' || hasCritical(pins?.critical) || hasCritical(entry.critical)) return 'gate';
+  const risk = typeof entry.risk === 'string' ? entry.risk : typeof pins?.risk === 'string' ? pins.risk : null;
+  return ORDINARY_RISKS.has(risk) ? 'release' : 'no-risk';
+}
 const listed = (rows, issue, head) => Array.isArray(rows) && sha(head) && rows.some(row => row?.issue === issue && row.head === head);
 export function testerDefault(root) {
   if (!root) return null;
@@ -45,16 +81,18 @@ const greenAtSetup = (root, issue, head) => {
     return attempts.some(row => ['writing', 'written'].includes(row?.outcome) && !refused.has(row.id) && listed(row.green, issue, head));
   } catch { return false; }
 };
-// How the tester stands before merge for this product and attempt: `gate` (recipe and switch on), `on-request`
-// (switched off), `setup` (on without a recipe: the agent composes one), `earlier` (held by the earlier order) or
-// `pending` (green before the agent wrote the recipe).
+// How the tester stands before merge for this product and attempt: `gate` (recipe, switch on, risky/critical non-release),
+// `release` (ordinary risk or pack release: checked at release), `no-risk` (no host-recorded risk: checked at release),
+// `on-request` (switched off), `setup` (on without a recipe), `earlier` (held by the earlier order) or `pending`
+// (green before the agent wrote the recipe).
 export function testerMode(config, { root, issue, head } = {}) {
   const recipe = qaRecipeSource(config);
   if (!qaBeforeMerge(config)) return 'on-request';
   const record = testerDefault(root);
   if (record?.connected === false && listed(record.green, issue, head)) return 'earlier';
   if (!recipe) return 'setup';
-  return root && greenAtSetup(root, issue, head) ? 'pending' : 'gate';
+  if (root && greenAtSetup(root, issue, head)) return 'pending';
+  return taskTesterMode(root, issue);
 }
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
@@ -119,17 +157,17 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
 // MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
 // its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
 // expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
-export function qaDeliveryState({ root, config, issue, head, ship, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, legacyPublications }) {
+export function qaDeliveryState({ root, config, issue, head, ship, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, forceGate = false, legacyPublications }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   const scopes = {}, scopeErrors = [];
   try {
     const recipeSource = qaRecipeSource(config);
-    // MONO-532 (R9): the merge goes on without the tester, with its line: switched off (on request and before a release),
-    // held by the earlier order, or on without a recipe yet (`setup`: the agent composes one on this delivery task).
-    // The polish closure on main is an explicit request and still checks both passes.
-    const tester = testerMode(config, { root, issue, head });
+    // MONO-532 (R9), MONO-1135: the merge goes on without the tester, with its line: switched off (on request and
+    // before a release), ordinary/release or unrecorded risk (checked at release), earlier order, or no recipe yet.
+    // The polish closure on main (`main-final`) and `ungatedTester` (`forceGate`) read passes for any risk.
+    const tester = forceGate ? 'gate' : testerMode(config, { root, issue, head });
     if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
       return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;
@@ -494,10 +532,10 @@ export function withQaGateBasis(root, issue, basis, action) {
 export function ungatedTester({ root, config, issue, head, ship, shipCertificate, state }) {
   // An outcome read later keeps the build of the merge after a project refresh.
   const basis = qaGateBasis(root, issue, state);
-  const seen = qaDeliveryState({ root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue, head,
+  const seen = qaDeliveryState({ root, config, issue, head,
     ...(ship !== undefined ? { ship } : {}),
     ...(shipCertificate !== undefined ? { shipCertificate } : {}),
-    scopes: true, ...(state ? { state } : {}) });
+    scopes: true, forceGate: true, ...(state ? { state } : {}) });
   const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
   return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
     tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none', ...(seen.scopes ? { scopes: seen.scopes } : {}),

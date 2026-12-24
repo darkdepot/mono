@@ -39,7 +39,7 @@ const snapshot = dir => {
 };
 // The host's registry with attempts whose Ship the host confirmed green (the stub stands for confirmedShip).
 const OTHER = 'FIX-2', LATER = 'c'.repeat(40);
-const registry = (f, rows) => fs.writeFileSync(path.join(f.root, 'workers.json'), JSON.stringify(Object.fromEntries(rows.map(([issue, head]) => [issue, { issue, head }]))));
+const registry = (f, rows) => fs.writeFileSync(path.join(f.root, 'workers.json'), JSON.stringify(Object.fromEntries(rows.map(([issue, head, risk = 'risky']) => [issue, { issue, head, risk }]))));
 const confirm = (root, entry) => { if (!entry.head) throw new Error('not green'); return { report: { head: entry.head } }; };
 const gate = (f, extra = {}) => qaDeliveryState({ root: f.root, config: readGateConfig(f.main), issue: ISSUE, head: HEAD, shipCertificate: 'fixture', ...extra });
 
@@ -151,7 +151,7 @@ test('an attempt green before the release that turned the tester on keeps the ea
   assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.61.0', at: after, confirm }), { written: [], errors: [] }, 'the moment never moves');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, TESTER_DEFAULT_FILE))), { since, packVersion: '0.60.0', connected: false, green: [{ issue: ISSUE, head: HEAD }] });
   // The polish release came earlier (polish rules still off); this PR turned green between the two releases.
-  registry(f, [[OTHER, null]]);
+  registry(f, [[ISSUE, null], [OTHER, null]]);
   writeRecipe({ ...f, recipe, confirm });
   assert.equal(testerMode(readGateConfig(f.main), { root: f.root, issue: ISSUE, head: HEAD }), 'earlier');
   assert.deepEqual(gate(f), { state: 'not-connected', reason: 'тестировщик не подключён' });
@@ -160,6 +160,7 @@ test('an attempt green before the release that turned the tester on keeps the ea
   assert.notEqual(gate(f, { head: LATER }).state, 'not-connected');
   // A root without the record has no earlier order.
   const g = product(t, oldShape({ qa: recipe }));
+  registry(g, [[ISSUE, HEAD]]);
   assert.equal(testerMode(readGateConfig(g.main), { root: g.root, issue: ISSUE, head: HEAD }), 'gate');
 });
 
@@ -168,6 +169,7 @@ test('a worker that backdates its Ship report gets no exception: only the host l
   registry(f, []);
   recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: '2026-12-03T12:00:00.000Z', confirm });
   writeRecipe({ ...f, recipe, at: '2026-12-03T13:00:00.000Z', confirm });
+  registry(f, [[OTHER, null]]);
   // The worker-writable mailbox claims a Ship green long before both moments.
   fs.mkdirSync(path.join(f.root, 'reports'));
   fs.writeFileSync(path.join(f.root, 'reports', `${OTHER}-phase-ship.json`), JSON.stringify({ issue: OTHER, head: LATER, phase: 'ship', status: 'green', publishedAt: '2020-01-01T00:00:00.000Z' }));
@@ -236,7 +238,7 @@ test('the settings comparison shows the merge gate of each pack: setup for a pro
   const own = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
   const summary = await effectiveSummary(own, oldShape());
   assert.equal(summary.tester.merge, 'setup');
-  assert.equal((await effectiveSummary(own, oldShape({ qa: recipe }))).tester.merge, 'gate');
+  assert.equal((await effectiveSummary(own, oldShape({ qa: recipe }))).tester.merge, 'risky-only');
   assert.equal((await effectiveSummary(own, oldShape({ qa: { ...recipe, beforeMerge: false } }))).tester.merge, 'on-request');
 });
 

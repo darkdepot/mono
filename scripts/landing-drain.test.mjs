@@ -711,6 +711,10 @@ test("landing U7 plugin layout runs record, status, verify and close outside sou
 
 function qaFixture(t) {
   const f = fixture(t);
+  atomicJson(f.entry.pins.file, { baseRef: 'origin/main', worktree: f.repo, release: false, risk: 'risky' });
+  f.entry.pins.digest = state.sha256File(f.entry.pins.file);
+  f.entry.risk = 'risky';
+  f.registry();
   const config = JSON.parse(fs.readFileSync(f.config));
   config.qa = { mode: 'terminal', install: [], start: 'node --version',
     ready: { command: 'git rev-parse HEAD', identity: 'detached copy SHA' },
@@ -938,9 +942,15 @@ test('QA connected standalone preparation uses read-back ship and still requires
   atomicJson(recovered, { issue: f.issue, head: f.head, certificate: f.report.certificate });
   const run = head => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
     '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', head, '--ship-report', recovered], { env: f.env, encoding: 'utf8' });
-  assert.notEqual(run(f.head).status, 0, 'connected product cannot skip missing QA');
   const status = () => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
     '--root', f.root, '--config', f.config, '--report', recovered], { env: f.env, encoding: 'utf8' });
+  // Without a registry entry (unrecorded risk), preparation proceeds openly without waiting for QA.
+  const unrecorded = run(f.head);
+  assert.equal(unrecorded.status, 0, unrecorded.stdout + unrecorded.stderr);
+  assert.deepEqual(JSON.parse(unrecorded.stdout), { state: 'not-connected', reason: 'риск задачи не записан, тестировщик проверит её в выпуске' });
+  // With host-recorded risky class, standalone read-back ship still requires QA without confirmFile.
+  atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: { issue: f.issue, risk: 'risky' } });
+  assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
   const waiting = status(); assert.match(waiting.stdout, /waiting/, waiting.stderr);
   assert.equal(JSON.parse(waiting.stdout).state, 'waiting');
   f.save();

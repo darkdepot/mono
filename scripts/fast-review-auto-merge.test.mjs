@@ -1060,6 +1060,7 @@ test('Astra #768 blocker 3: ship-pr.mjs ready --auto-merge and autoMergePr refus
   atomicJson(path.join(env.repo, '.agents/mono-workflow.config.json'), qaConfig);
   const head = env.commit({ '.agents/mono-workflow.config.json': JSON.stringify(qaConfig, null, 2) + '\n' }, 'enable qa');
   const issue = 'ACME-42';
+  atomicJson(path.join(env.root, 'workers.json'), { [issue]: { issue, risk: 'risky' } });
 
   // Record a failed QA gate for this exact head.
   atomicJson(path.join(env.root, 'qa', issue, head, 'gate.json'), {
@@ -1984,6 +1985,7 @@ test('MONO-1132 round 2: auto-merge accepts mixed-case repo in QA binding and re
   fs.mkdirSync(path.join(env.repo, '.agents'), { recursive: true });
   const head = env.commit({ '.agents/mono-workflow.config.json': JSON.stringify(qaConfig, null, 2) + '\n' }, 'enable qa');
   const issue = 'ACME-42';
+  atomicJson(path.join(env.root, 'workers.json'), { [issue]: { issue, risk: 'risky' } });
   const qaRoot = path.join(env.root, 'qa');
   const dir = path.join(qaRoot, issue, head);
   fs.mkdirSync(dir, { recursive: true });
@@ -2418,4 +2420,49 @@ test('MONO-1165 r1 #5: Go HTTP timeout errors wait via waiting-queue and retry t
       runDeploy: async () => ({ state: 'merged', closed: true, merge: 'f'.repeat(40) }),
     })).action, 'merged', issue);
   }
+});
+
+test('MONO-1135 verifyQaForAutoMerge waits only for risky/critical non-release tasks and still blocks on explicit failed gate.json', async t => {
+  const env = initRepo(t, 'mono-1135-automerge-qa-');
+  const qaConfig = {
+    schemaVersion: 1, projectName: 'QA Risk Fixture', linearTeam: 'Acme',
+    languages: { linear: 'Russian', repo: 'English' }, deploy: { targets: [{ kind: 'none' }] },
+    qa: { beforeMerge: true, mode: 'terminal', install: [], start: 'true',
+      ready: { command: 'true', identity: 'copy' }, data: { source: 'synthetic', description: 'fixture' },
+      forbiddenActions: ['no external writes'] },
+  };
+  fs.mkdirSync(path.join(env.repo, '.agents'), { recursive: true });
+  const head = env.commit({ '.agents/mono-workflow.config.json': JSON.stringify(qaConfig, null, 2) + '\n' }, 'enable qa');
+  const issue = 'ACME-1135';
+  const workersFile = path.join(env.root, 'workers.json');
+  const check = (config = qaConfig) => verifyQaForAutoMerge({ config, root: env.root, issue, head });
+
+  // Risky waits; tiny, standard, deep proceed without QA.
+  atomicJson(workersFile, { [issue]: { issue, risk: 'risky' } });
+  assert.equal(check().ok, false);
+  assert.equal(check().waiting, true);
+  for (const risk of ['tiny', 'standard', 'deep']) {
+    atomicJson(workersFile, { [issue]: { issue, risk } });
+    const res = check();
+    assert.deepEqual([res.ok, res.state, res.reason], [true, 'not-connected', 'тестировщик проверит выпуск целиком'], risk);
+  }
+  // Unrecorded risk (no risk class, no entry) proceeds openly.
+  atomicJson(workersFile, { [issue]: { issue } });
+  assert.deepEqual(check(), { ok: true, state: 'not-connected', reason: 'риск задачи не записан, тестировщик проверит её в выпуске' });
+  fs.rmSync(workersFile);
+  assert.deepEqual(check(), { ok: true, state: 'not-connected', reason: 'риск задачи не записан, тестировщик проверит её в выпуске' });
+  // Risky with unreadable pins still waits; beforeMerge: false with risky does not wait.
+  const pinsFile = path.join(env.root, 'dispatch', `${issue}-a1`, 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  fs.writeFileSync(pinsFile, '{ broken');
+  atomicJson(workersFile, { [issue]: { issue, risk: 'risky', pins: { file: pinsFile } } });
+  assert.equal(check().waiting, true);
+  assert.equal(check({ ...qaConfig, qa: { ...qaConfig.qa, beforeMerge: false } }).ok, true);
+  // Explicit failed gate.json on the same head still blocks even for an ordinary task.
+  atomicJson(workersFile, { [issue]: { issue, risk: 'standard' } });
+  atomicJson(path.join(env.root, 'qa', issue, head, 'gate.json'), { issue, head, state: 'failed', reason: 'QA: crash on head' });
+  const failed = check();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.blocked, true);
+  assert.equal(failed.state, 'failed');
 });

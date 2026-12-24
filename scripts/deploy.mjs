@@ -328,11 +328,13 @@ export async function runDeploy(command, request, clock = {}) {
     }
     const isPackRelease = () => {
       if (request.packRelease === true || run?.release === true) return true;
-      const registryFile = path.join(request.root, 'workers.json');
-      const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
-      if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
-        return effectivePins(worker).release === true;
-      }
+      try {
+        const registryFile = path.join(request.root, 'workers.json');
+        const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+        if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
+          return effectivePins(worker).release === true;
+        }
+      } catch {}
       return false;
     };
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
@@ -576,8 +578,11 @@ export async function runDeploy(command, request, clock = {}) {
           if (size) { run.size = size; run.sizeLine = formatSizeLine(size); persist(); }
         }
         if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
-          const registryFile = path.join(request.root, 'workers.json');
-          const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+          let entry = null;
+          try {
+            const registryFile = path.join(request.root, 'workers.json');
+            entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+          } catch {}
           if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
         }
         let corrected = null;
@@ -660,7 +665,14 @@ export async function runDeploy(command, request, clock = {}) {
           ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
           ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
         // MONO-529 (review 4): on a merged PR the rows already recorded stay; before the merge the latest check replaces.
-        const record = () => { const prev = merged ? gateOf() : null; if (prev !== undefined) save(file, merged ? keepConfirmedGate(prev, value()) : value()); };
+        const record = () => {
+          const prev = merged ? gateOf() : null;
+          if (prev !== undefined) {
+            const kept = merged ? keepConfirmedGate(prev, value()) : value();
+            save(file, kept);
+            if (merged && kept.state === 'passed') testerLine = null;
+          }
+        };
         if (qa.state === 'not-connected') {
           // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, with the
           // lists of a tester pass that did run on this head (an optional pass still feeds the polish task); an
