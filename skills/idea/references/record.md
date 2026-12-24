@@ -121,7 +121,7 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
 
 Сохрани в `<папка>/linear/` файл `project.json` (из `<папка>/project-read.json` шага 3, без лишнего повторного чтения проекта) и страницы комментариев из `RetrieveEntities`:
 
-- `project.json`: ответ `{entities:[...]}` шага 3 (`id`, `entityName`, `createdAt`, `status`, полный `content`, `trashed`, `identifier`, `url`, `teams`) без MCP-обёртки (`structuredContent` или распакованный `content[0].text`).
+- `project.json`: ответ `{entities:[...]}` шага 3 (`id`, `entityName`, `createdAt`, `status`, полный `content`, `identifier`, `url`, `teams`; у активного проекта `trashed` может не быть) без MCP-обёртки (`structuredContent` или распакованный `content[0].text`).
 - `comments-1.json`, `comments-2.json`…: `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"comments":{"offset":0,"limit":50}}}` (`comments: {page, items}`, полные ветки без обрезки ответов; уникальные `id`, ISO `createdAt`, не `trashed: true`, `body`). Сохраняй полный ответ `{entities:[...]}` так же без MCP-обёртки (из `structuredContent` или распакованного `content[0].text`), без изменений значений полей. Для `verify` можно опустить `body` только у комментариев без `mono-idea`; для `check --mode fresh --dump` поле `body` обязательно везде.
 - `comments-N.request.json` рядом с каждой страницей (без пропусков и лишних `comments-*.json`): `{}` или `{"offset":0}` для первой, `{"offset":<предыдущий offset + число элементов>}` для следующих (`hasMore: false` на последней, при наличии `totalCount` сумма совпадает с ним).
 
