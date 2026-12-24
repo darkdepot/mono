@@ -387,20 +387,21 @@ function isOnlyTrackedDeletions(worktree, mergedHead) {
   return entries.length > 0 && entries.every(e => e.startsWith(" D "));
 }
 
-// A removal cut short deletes only files git has. Without .git here, git would answer for the main checkout instead.
+// Says whether the copy is whole afterwards. Without .git here, git would answer for the main checkout instead.
 function restoreDeletedFiles(trash, mergedHead) {
-  if (safeLstat(path.join(trash, ".git")) && isOnlyTrackedDeletions(trash, mergedHead)) runGit(trash, ["checkout-index", "-a"]);
+  if (!safeLstat(path.join(trash, ".git"))) return false;
+  if (isOnlyTrackedDeletions(trash, mergedHead)) runGit(trash, ["checkout-index", "-a"]);
+  return checkTreeClean(trash, mergedHead).ok;
 }
 
 async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, mergedHead, reason, canMoveBack, removeTimeoutMs = WORKTREE_REMOVE_TIMEOUT_MS }) {
   const out = (action, msg, extra = {}) => ({ action, reason: msg, path: canMoveBack ? worktree : trash, files: 0, bytes: 0, trim: [], ...extra });
-  const abort = async (msg, extra = {}) => {
+  const abort = async (msg, extra = {}, started = false) => {
     if (canMoveBack) await tryWithAttemptLock(root, issue, () => {
-      if (safeLstat(worktree)) return;
-      restoreDeletedFiles(trash, mergedHead);
+      if (safeLstat(worktree) || (started && !restoreDeletedFiles(trash, mergedHead))) return;
       runGit(mainWorktree, ["worktree", "move", trash, worktree]);
     });
-    return out("keep", msg, extra);
+    return out("keep", msg, { path: safeLstat(trash) ? trash : worktree, ...extra });
   };
   const entries = listWorktrees(trash);
   if (!entries || registeredReason(trash, entries)) return abort("worktree changed during move");
@@ -421,7 +422,8 @@ async function finishTrashRemoval({ root, issue, worktree, trash, mainWorktree, 
   fs.mkdirSync(path.dirname(mark), { recursive: true });
   fs.writeFileSync(mark, "");
   const rm = runGit(mainWorktree, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", trash], removeTimeoutMs);
-  if (rm.error || rm.status !== 0) return abort(`git worktree remove refused: ${oneLine(rm.stderr || rm.error || rm.status)}`, { files, bytes });
+  // 128 is git refusing before it deletes anything; any other failure may have left the copy half deleted.
+  if (rm.error || rm.status !== 0) return abort(`git worktree remove refused: ${oneLine(rm.stderr || rm.error || rm.status)}`, { files, bytes }, rm.status !== 128);
   fs.rmSync(mark, { force: true });
   return out("remove", reason, { files: files + rest.files, bytes: bytes + rest.bytes });
 }
@@ -439,6 +441,8 @@ async function removeTrashRest({ root, issue, trash, busy, dryRun }) {
     const stats = measureTree(trash);
     fs.rmSync(trash, { recursive: true, force: true });
     fs.rmSync(checkedMark(root, issue), { force: true });
+    // git still lists the deleted copy and holds its branch; this drops that one record.
+    runGit(path.dirname(trash), ["worktree", "remove", trash]);
     row = out("remove", row.reason, stats);
   });
   return locked ? row : out("keep", "attempt lock held");
