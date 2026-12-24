@@ -775,7 +775,9 @@ function publishToReleaseStore(options, expectedRelease, entryTargets = {}) {
   const releasesRoot = options.releasesRoot
     ? path.resolve(options.releasesRoot)
     : defaultReleasesRoot(options.home ?? os.homedir());
-  const published = publishSideBySideRelease({
+  // The Antigravity step of a combined install reuses the pointer its Claude/Codex part has just published.
+  const reused = options.releaseStore?.commit === expectedRelease.sha ? options.releaseStore : null;
+  const published = reused ? null : publishSideBySideRelease({
     repo: options.repo,
     tag: expectedRelease.tag,
     commit: expectedRelease.sha,
@@ -788,7 +790,7 @@ function publishToReleaseStore(options, expectedRelease, entryTargets = {}) {
     excludePlaces: options.removePlaces ?? [],
     ...entryTargets,
   });
-  return {
+  const { entrypointWarnings, ...store } = reused ?? {
     releasesRoot: resolvedLocation(releasesRoot),
     pointerPath: currentPointerPath(releasesRoot),
     releaseDir: published.releaseDir,
@@ -798,6 +800,9 @@ function publishToReleaseStore(options, expectedRelease, entryTargets = {}) {
     sequence: published.current?.sequence ?? published.operationSequence,
     superseded: Boolean(published.superseded),
     alreadyStaged: Boolean(published.alreadyStaged),
+  };
+  return {
+    ...store,
     ...(entryRefresh.warnings.length ? { entrypointWarnings: entryRefresh.warnings } : {}),
   };
 }
@@ -3841,7 +3846,7 @@ export async function installPack(input, overrides = {}) {
     if (outcomeResult.outcome === 'installed') {
       let agy;
       try {
-        agy = await installAntigravity(input, overrides);
+        agy = await installAntigravity({ ...input, releaseStore: outcomeResult.releaseStore }, overrides);
       } catch (error) {
         agy = {
           kind: 'agy',
