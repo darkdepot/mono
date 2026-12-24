@@ -14,8 +14,9 @@ description: >-
 Прочитай, когда:
 - `templates/qa-output.md`: ожидания, отчёт, перепроверка, ранний старт, `kind`, продолжение, доводка.
 - `<корень>/references/qa-recipes.md`: только нужные разделы. Всегда «Копия и данные», «Общие условия» и своя платформа (`web`, `terminal` или `mobile`; для `mobile` ещё «Установка и старт» и «Готовность» из `web`). По случаю: «Сверка состава и вида экрана» при утверждённом макете, «Главное видео» и «Linear: что проверено при загрузке» для видео, «Продукт из скиллов» для `qa.skills`.
-- `<корень>/references/qa-claude-launch.md`: запуск через Claude, отдельная сессия QA в Workbench и сессия владельца.
-- `<корень>/references/qa-gpt-launch.md`: запуск через `qa.mjs launch-gpt`.
+- `<корень>/references/workbench.md`: отдельная сессия QA в Workbench на Claude или GPT.
+- `<корень>/references/qa-claude-launch.md`: помощник Claude и сессия владельца.
+- `<корень>/references/qa-gpt-launch.md`: запуск через `qa.mjs launch-gpt` вне Workbench.
 - `references/qa-skills.md`: проверка скиллов.
 
 ## Вход и границы

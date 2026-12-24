@@ -318,7 +318,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         const config = readGateConfig(args.config);
         if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
         if (launch) checkedState?.(readJson(path.join(qaPassFolder(identity.root, identity.issue, identity.head), `${identity.scope}-expected.json`)));
-        const open = () => openQaPass({ ...identity, ...session, checkExpected: checkedState, config,
+        const open = () => openQaPass({ ...identity, ...session, session: args.session, checkExpected: checkedState, config,
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] });
         console.log(JSON.stringify(launch ? { launch } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open()));
       } else if (command === 'launch-claude') {

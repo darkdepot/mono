@@ -526,7 +526,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
           ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
-        const ownSession = launch.family === 'claude' && !launch.agent && !launch.workbench;
+        const ownSession = !launch.agent && !launch.workbench;
         need(ownSession || launch.workbench?.session === ctx.session &&
           (launch.agent === ctx.bundle.roles.qa.name || launch.agent === 'mono:qa' || wbName(launch.agent)),
           'нет текущего поручения QA. Используйте open или launch-claude');

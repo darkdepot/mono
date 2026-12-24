@@ -208,7 +208,7 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 <!-- mono-qa product: Mono Agent Workflow -->
 
-Для оркестратора с тестировщиком на GPT [qa.mjs launch-gpt](qa-gpt-launch.md)
+Вне Workbench для тестировщика на GPT [qa.mjs launch-gpt](qa-gpt-launch.md)
 запускает сам рецепт на хосте. Он читает блок `qa` из `origin/main`,
 записывает `install`, `ready.command` и `start` в одном `.cast`, сохраняет
 коды шагов и текст проигрывания. При расхождении блока `qa` в копии пак
@@ -325,7 +325,7 @@ xcrun simctl io <udid> recordVideo --codec h264 --force <evidence>/mobile-sim.mp
 ```
 
 Запустить запись отдельным процессом с сохранением PID. Тапы делались
-инструментом iOS Simulator сессии Claude Code (`tap` по координатам устройства):
+инструментом iOS Simulator сессии тестировщика (`tap` по координатам устройства):
 вкладка операций сменила экран счетов, затем вкладка денежного потока открыла
 свой экран. Переходы подтверждены отдельными снимками до и после тапов.
 Одна запись или тап без видимой смены экрана этого не доказывает.

@@ -100,7 +100,7 @@ function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
 }
 
 // Called by the host opener under the same task mutex as progress and report writes.
-export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mode, mainVideo = null, videoOmissionReason = null, agent, workbench }) {
+export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mode, mainVideo = null, videoOmissionReason = null, agent, session, workbench }) {
   const paths = files(root, issue, head, scope);
   // The root can be given through a system alias (/tmp or /var on macOS).
   // Bind the path returned to the tester to the same physical root as the launch file.
@@ -114,6 +114,7 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
   if (text(mainVideo) && fs.existsSync(mainVideo)) mainVideo = mainVideo.replace(/(\.[^./]+)?$/, `-${id}$1`);
   const launch = { id, issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
     ...(mode !== undefined ? { mode } : {}),
+    ...(session && { session }),
     ...(workbench && { workbench }),
     ...(agent === undefined ? {} : { agent, claudeVerificationVersion: CLAUDE_VERIFICATION_VERSION }) };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
