@@ -202,7 +202,7 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
     scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', design: { tool: 'bogus' } });
     assert.ok(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors.some(error => error.startsWith('design: ')));
     // An explicit null is checked before the defaults fill in, as the config check reads it.
-    for (const [field, config] of [['ideaGate', { ideaGate: { since: null } }], ['polishGate', { polishGate: { since: null } }], ['design', { design: { tool: null } }]]) {
+    for (const [field, config] of [['ideaGate', { ideaGate: { since: null } }], ['design', { design: { tool: null } }]]) {
       scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', ...config });
       const run = show('--repo', dir, '--json');
       assert.equal(run.status, 1, field);
@@ -210,9 +210,15 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
       const check = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, '--check'], { cwd: own, encoding: 'utf8' });
       assert.equal(check.status, 1, `${field} config check`);
     }
-    // The pack's unset Polish date stays allowed.
-    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture' });
-    assert.deepEqual(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors, []);
+    // MONO-1162: an old config may still carry the removed polishGate; it is ignored, never an error.
+    for (const config of [{}, { polishGate: { since: null } }, { polishGate: { since: '2026-12-03T10:00:00Z' } }]) {
+      scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', ...config });
+      const view = settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') });
+      assert.deepEqual(view.errors, []);
+      assert.ok(!JSON.stringify(view).includes('unknown section') && !view.values.some(row => /olish/.test(row.key)));
+      const check = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, '--check'], { cwd: own, encoding: 'utf8' });
+      assert.ok(!/polish/i.test(check.stdout + check.stderr), check.stdout + check.stderr);
+    }
     for (const args of [['--print', '--json'], ['--print', '--show', '--json'], ['--check', '--json'], ['--show', '--write'], ['--show', '--clean'], ['--project-name', '--show']]) {
       const run = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, ...args], { cwd: own, encoding: 'utf8' });
       assert.equal(run.status, 2, args.join(' '));

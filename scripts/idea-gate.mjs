@@ -20,11 +20,6 @@ import { designArtifactNames, designArtifactFingerprint } from './design-artifac
 const RULES = packDefaults().rules;
 export const IDEA_GATE_DEFAULT_SINCE = RULES.ideaSince;
 export const RESEARCH_GATE_DEFAULT_SINCE = RULES.researchSince;
-// MONO-522 (U13): the release moment of the polish task rules, an exact UTC instant (YYYY-MM-DDTHH:MM:SSZ).
-// null until a separate switch-on after MONO-544 sets it: every package stays on the old rules unless a repair adds
-// the polish task.
-// A product overrides it with `polishGate.since` (scripts/polish-gate.mjs).
-export const POLISH_RULES_DEFAULT_SINCE = RULES.polishSince;
 // Entry and all record writers activate together; no product override (U14).
 const DESIGN_ROUTE_ENABLED = true;
 const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');
@@ -48,7 +43,7 @@ function date(value, cutoff = false) {
   if (!cutoff && (Number(value.slice(11, 13)) > 23 || Number(value.slice(14, 16)) > 59 || Number(value.slice(17, 19)) > 59)) return NaN;
   return Date.parse(value);
 }
-// The time of a dumped record (Z or an offset), as the dump reader accepts it; polish-gate reads package records by it.
+// The time of a dumped record (Z or an offset), as the dump reader accepts it.
 export const recordTime = value => date(value);
 
 function headingDictionary(headings = 'ru') {

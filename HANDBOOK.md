@@ -454,20 +454,8 @@ Ready — готовность, не старт: при «Ведёт оркес�
 Реализация из Ready, старый проект или нет Ready — из Discovery после проверок.
 Крупная правка снимает старт; класс 3 старого пакета возвращает Delivery/Ready в Discovery.
 
-Задача доводки (MONO-522): у пакета с макетом на новых правилах последней идёт одна
-задача с меткой `Доводка` и причиной нарезки `доводка` (договор задачи IS-023),
-заблокированная всеми задачами реализации.
-`mono:review handoff` проверяет её командой `scripts/polish-gate.mjs check`. Новые
-правила: первая версия записи пакета создана не раньше момента выпуска или ремонт
-добавил доводку. Момент выпуска — точное время UTC `POLISH_RULES_DEFAULT_SINCE` в
-`scripts/idea-gate.mjs`, значение `rules.polishSince` в `scripts/settings-defaults.json` (в 0.59.0 он `null`, и все пакеты идут по прежним правилам;
-его ставит отдельное включение после MONO-544), конфиг продукта переопределяет его `polishGate.since`
-(`YYYY-MM-DDTHH:MM:SSZ`; равенство уже новые правила). Пакет, записанный раньше, в
-том числе в тот же день или после мелкого ремонта без доводки, и старый пакет без
-записи идут по прежним правилам: начатые проекты продуктов остаются на них до
-ремонта пакета с доводкой. Доводка нужна только продукту с подключённым тестировщиком
-(без него `no-tester`), а проверка требует в выгрузке все задачи пакета
-(`tasks-missing`).
+Старый пакет с задачей доводки (метка и причина `доводка`, без размера) остаётся годным;
+Handoff новых таких задач не заводит. Поле `polishGate` в старом конфиге не читается.
 
 ## QA перед вливанием
 
@@ -563,13 +551,7 @@ setup](references/qa-recipes.md#recipe-setup-by-the-agent).
 провал вида уходит в доводку; для утверждённых снимков действует сверка состава
 и вида ниже. Вид или состояние, которых рецепт не умеет показать, идут в
 «не проверено стендом» и вливание не держат. Ожидания без `kind` проверяются
-по-прежнему. Хост пишет `kind` (`scripts/polish-gate.mjs kind`) только задачам
-проекта, чей действующий старт называет версию пакета с задачей доводки (проект по
-свежему чтению задачи в Linear, не по состоянию тестировщика), и задачам без
-проекта, запущенным не раньше момента выпуска; задача доводки, заведённая до старта
-своей версии, новых правил не включает. Старт считается только полным (запись с её
-`sha256`, задача на каждый пункт, `by`, одна строка `approval_status=approved`);
-неполный даёт `start-incomplete` с кодом 1.
+по-прежнему. Новым задачам хост `kind` не пишет.
 
 Доводка после сверки экранов охватывает строки шума из `lists.screenNotes`
 влитой сборки. `qa.mjs polish-remarks --noise-only true` отдаёт сглаживание и
@@ -951,7 +933,7 @@ Known limitation: inline code spanning multiple source lines refuses `unsupporte
 | GitHub | Branch, PR, code review, CI, deploy and merge history |
 | Worker report | Phase, exact head, decisions, collection request and verification result; Linear comments/statuses are written by the worker through Linear MCP |
 
-Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project resources and Issue references/snapshots, following [references/linear-links.md](references/linear-links.md) for each entity's format. Use stable requirement and acceptance IDs when required by risk. Handoff slices by independent verifiable goal (never by layer), with one named reason per Issue (`цель`, `shared-base`, `probe`; a mockup package on the polish rules adds the last `доводка` Issue without a size field at creation), with no cap on the count; Issues touching the same surfaces are chained. Mark **AFK** when an agent can execute alone, or **HITL** when a named human action remains. For a bug or performance issue, carry reproduction/baseline and fix-proof expectations, or an explicit reason that the symptom cannot yet be reproduced.
+Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project resources and Issue references/snapshots, following [references/linear-links.md](references/linear-links.md) for each entity's format. Use stable requirement and acceptance IDs when required by risk. Handoff slices by independent verifiable goal (never by layer), with one named reason per Issue (`цель`, `shared-base`, `probe`), with no cap on the count; Issues touching the same surfaces are chained. Mark **AFK** when an agent can execute alone, or **HITL** when a named human action remains. For a bug or performance issue, carry reproduction/baseline and fix-proof expectations, or an explicit reason that the symptom cannot yet be reproduced.
 
 Handoff aims for up to 600 counted lines per PR, occasionally up to 1000, including tests (excluding lockfiles, snapshots, generated and binary files) and assigns each new non-polish Issue a T-shirt size (`XS` ≤ 50, `S` ≤ 200, `M` ≤ 500, `L` ≤ 800, `XL` ≤ 1000) in the package record (`размер:` strictly after `зависит от:`), Issue `Зависимости` (`Размер:`) and Handoff summary; `L` and `XL` are checked for a second goal, and an indivisible goal over 1000 lines stays `XL` with `неделимая:` / `Неделимая:` and its own summary line. Legacy records with `одна`, `too-big` and without size fields remain valid.
 

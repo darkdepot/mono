@@ -79,7 +79,7 @@ test('uses readCommentDump (rejects truncated pages, merges valid pages) and sur
   assert.equal(prepareSnapshot({ issue: 'TEST-10', out: path.join(dir, 't4'), approvalComment: 'c-start', inputs: [deferred] }).code, 'start-deferred');
 });
 
-test('Blocked by via polish-gate extractBlockedBy requires --package-issues and validates predecessors via copyChainSnapshot', t => {
+test('Blocked by requires --package-issues and validates predecessors via copyChainSnapshot', t => {
   const dir = tmp(t);
   const blocked = rawInput(dir, 'blk.json', [ideaC('c-idea', '2026-12-22T06:05:00Z')], {
     issue: { id: ISSUE_ID, type: 'Issue', identifier: 'TEST-10', project: { id: PROJ }, description: 'Body',

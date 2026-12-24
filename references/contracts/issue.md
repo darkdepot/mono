@@ -164,11 +164,8 @@ forecast (`XS`–`XL`) by the shared counting categories (tests included;
 lockfiles, snapshots, generated and binary files excluded); an indivisible goal
 over 1000 lines stays `XL` with a recorded indivisibility reason. The Issue count
 is not capped. Legacy package records with `одна` and `too-big` and without size
-fields remain valid. A request for slicing is ineligible for `mono:issue`. A
-package with a mockup on the polish rules adds one more Issue with reason
-`доводка` and label `Доводка`: last, blocked by every implementation Issue,
-without a size field at package creation; its final pass checks every artboard
-1 to 1 (`scripts/polish-gate.mjs`).
+fields remain valid. A request for slicing is ineligible for `mono:issue`. A legacy
+`доводка` Issue (label `Доводка`) stays valid without a size.
 
 ## IS-024 — Ready before coding
 
