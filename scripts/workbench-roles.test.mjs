@@ -131,7 +131,15 @@ for (const [role, provider] of Object.entries({
   const options = fixture(t);
   const roles = { [role]: { engine: 'claude', provider } };
   fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, models: { roles } }));
-  assert.throws(() => buildWorkbenchRoles({ ...options, mode: 'work' }), new RegExp(role + '.*native Claude'));
+  const bundle = buildWorkbenchRoles({ ...options, mode: 'work' });
+  assert.equal(bundle.warnings?.length, 1);
+  assert.equal(bundle.warnings[0].product, 'sample');
+  assert.equal(bundle.warnings[0].role, role);
+  assert.match(bundle.warnings[0].reason, new RegExp(role + '.*native Claude'));
+  assert.match(bundle.routeErrors?.[role] ?? '', new RegExp(role + '.*native Claude'));
+  if (role === 'stage-handoff') assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native Claude/);
+  if (role === 'qa') assert.throws(() => selectWorkbenchRole(bundle, 'qa'), /qa.*native Claude/);
+  assert.equal(selectWorkbenchRole(bundle, 'idea').id, 'idea');
   assert.throws(() => buildWorkbenchRoles({ ...options, mode: 'probe' }), /Unknown Workbench profile or mode/);
 });
 
@@ -179,7 +187,7 @@ test('the CLI emits repeatable bundles, binds fingerprint to inputs, and leaves 
   };
   fs.writeFileSync(path.join(productRoot, CHOICES_FILE), JSON.stringify({ models: { roles } }));
   const updated = cli();
-  changed(updated);
+  assert.equal(updated.fingerprint, first.fingerprint);
   for (const item of Object.values(updated.roles)) {
     const route = roles[item.role] ?? defaults[item.role].claude;
     assert.equal(item.model, route.model);
@@ -200,7 +208,12 @@ test('unsafe profile names, unsafe paths, unsupported modes and non-native route
   fs.writeFileSync(path.join(options.productRoot, CHOICES_FILE), JSON.stringify({
     models: { roles: { 'stage-handoff': { engine: 'codex', ...defaults['stage-handoff'].gpt } } },
   }));
-  assert.throws(() => buildWorkbenchRoles(options), /stage-handoff/);
+  const withGpt = buildWorkbenchRoles(options);
+  assert.equal(withGpt.warnings?.length, 1);
+  assert.equal(withGpt.warnings[0].role, 'stage-handoff');
+  assert.match(withGpt.warnings[0].reason, /stage-handoff/);
+  assert.throws(() => selectWorkbenchRole(withGpt, 'handoff'), /stage-handoff/);
+  assert.equal(selectWorkbenchRole(withGpt, 'idea').id, 'idea');
 });
 
 test('profiles: any ~/.claude* folder, connector names from its own settings, shared agents folder', t => {
@@ -463,7 +476,7 @@ test('MONO-1121: checkWorkbenchState forwards budget (CheckedOrigin) to sessionC
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wb-budget-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cleanEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !k.startsWith('ANTIGRAVITY_') && k !== 'CLAUDE_SESSION_ID' && k !== 'CLAUDE_CONFIG_DIR' && k !== 'MONO_WORKBENCH_CLIENT'),
+    Object.entries(process.env).filter(([k]) => !k.startsWith('ANTIGRAVITY_') && k !== 'CLAUDE_SESSION_ID' && k !== 'CLAUDE_CODE_SESSION_ID' && k !== 'CLAUDE_CONFIG_DIR' && k !== 'MONO_WORKBENCH_CLIENT'),
   );
   const wbUrl = new URL('./workbench.mjs', import.meta.url).href;
   const hostUrl = new URL('./workbench-host.mjs', import.meta.url).href;
@@ -488,4 +501,42 @@ test('MONO-1121: checkWorkbenchState forwards budget (CheckedOrigin) to sessionC
     encoding: 'utf8',
   });
   assert.equal(res.status, 0, `stderr:\n${res.stderr}\nstdout:\n${res.stdout}`);
+});
+
+test('MONO-1170 #1: editing product settings and choices keeps fingerprint stable while live routes update', t => {
+  const options = fixture(t);
+  const first = buildWorkbenchRoles(options);
+  fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, design: { tool: 'figma' } }));
+  const afterConfig = buildWorkbenchRoles(options);
+  assert.equal(afterConfig.fingerprint, first.fingerprint);
+  fs.writeFileSync(path.join(options.productRoot, CHOICES_FILE), JSON.stringify({
+    design: { tool: 'paper' },
+    models: { roles: { 'stage-design': { model: defaults['stage-design'].claude.model, effort: 'max' } } },
+  }));
+  const afterChoices = buildWorkbenchRoles(options);
+  assert.equal(afterChoices.fingerprint, first.fingerprint);
+  assert.equal(afterChoices.roles.design.effort, 'max');
+});
+
+test('MONO-1170 #2: non-native Claude route emits warning without breaking other roles and refuses only that role', t => {
+  const options = fixture(t);
+  fs.writeFileSync(path.join(options.productRoot, CHOICES_FILE), JSON.stringify({
+    models: {
+      roles: {
+        'stage-handoff': { engine: 'codex', ...defaults['stage-handoff'].gpt },
+        scout: { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } },
+      },
+    },
+  }));
+  const bundle = buildWorkbenchRoles(options);
+  assert.ok(Array.isArray(bundle.warnings) && bundle.warnings.length === 2, JSON.stringify(bundle.warnings));
+  assert.deepEqual(bundle.warnings.map(w => ({ product: w.product, role: w.role })), [
+    { product: 'sample', role: 'stage-handoff' },
+    { product: 'sample', role: 'scout' },
+  ]);
+  for (const w of bundle.warnings) assert.match(w.reason, /native Claude/);
+  assert.equal(selectWorkbenchRole(bundle, 'idea').id, 'idea');
+  assert.equal(selectWorkbenchRole(bundle, 'qa').id, 'qa');
+  assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native Claude/);
+  assert.throws(() => selectWorkbenchRole(bundle, 'issue'), /stage-handoff.*native Claude/);
 });

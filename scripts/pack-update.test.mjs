@@ -29,6 +29,7 @@ import {
   updateStatusPath,
 } from './pack-update.mjs';
 import { installPack } from './pack-install.mjs';
+import { packDefaults } from './settings.mjs';
 import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { agentLeftoversPath } from './workbench-agent.mjs';
 import { createOperation, readOperation, updateOperation } from './workbench-operation.mjs';
@@ -159,7 +160,7 @@ test('MONO-1088: launchd plist, env hygiene, no stale queued overwrite after kic
     }
     return { ok: true, status: 0, stdout: '', stderr: '' };
   };
-  const polluted = { ...f.env, ANTHROPIC_API_KEY: 'sk-secret', OPENAI_API_KEY: 'sk-oai', GH_TOKEN: 'gho-sec', CLAUDE_CONFIG_DIR: f.claude, CODEX_HOME: f.codex, CLAUDE_SESSION_ID: 's1' };
+  const polluted = { ...f.env, ANTHROPIC_API_KEY: 'sk-secret', OPENAI_API_KEY: 'sk-oai', GH_TOKEN: 'gho-sec', CLAUDE_CONFIG_DIR: f.claude, CODEX_HOME: f.codex, CLAUDE_SESSION_ID: 's1', CLAUDE_CODE_SESSION_ID: 's2' };
 
   const enq = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: polluted }, {
     platform: 'darwin', uid: 501, bootUuid: BOOT_A,
@@ -181,7 +182,7 @@ test('MONO-1088: launchd plist, env hygiene, no stale queued overwrite after kic
   const xml = fs.readFileSync(plist, 'utf8');
   assert.match(xml, /<key>RunAtLoad<\/key>\s*<false\/>/);
   assert.match(xml, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
-  assert.doesNotMatch(xml, /sk-secret|sk-oai|gho-sec|CLAUDE_CONFIG_DIR|CODEX_HOME|CLAUDE_SESSION_ID|osascript|Terminal/);
+  assert.doesNotMatch(xml, /sk-secret|sk-oai|gho-sec|CLAUDE_CONFIG_DIR|CODEX_HOME|CLAUDE_SESSION_ID|CLAUDE_CODE_SESSION_ID|osascript|Terminal/);
   assert.deepEqual(launchCalls, [['bootstrap', 'gui/501', plist], ['kickstart', `gui/501/${enq.label}`]]);
   assert.deepEqual(Object.keys(buildUpdateEnv({ home: f.home, env: polluted })).sort(), ['HOME', 'LOGNAME', 'PATH', 'TMPDIR', 'USER']);
 
@@ -760,4 +761,120 @@ test('MONO-1121: post-decision crash on v1.2.0 followed by v1.3.0 finishes v1.2.
   const retryEnq = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v13.tag, commit: f2.v13.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
   assert.equal(retryEnq.alreadyActive ?? false, false, 'repeat enqueue must not claim alreadyActive after mismatch failure');
   assert.notEqual(retryEnq.requestId, reqMismatch.requestId, 'repeat enqueue must create a new request after failed mismatch');
+});
+
+test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking, settings edit keeps bundle valid, old ready.json upgrades, and launch refuses only that role', async t => {
+  const f = makeWorkspace(t, 'mono-1170-wb-');
+  const productDir = path.dirname(path.dirname(f.config));
+  const choicesFile = path.join(productDir, '.agents/mono-workflow.choices.json');
+  const installOpts = {
+    root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha,
+    home: f.home, env: f.env, jqBin: f.jqBin, codexOutsideWorkbench: true, skipCollection: true,
+  };
+  const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+
+  const gptHandoff = packDefaults(REPO_ROOT).models.roles['stage-handoff'].gpt;
+  const claudeIdea = packDefaults(REPO_ROOT).models.roles['stage-idea'].claude;
+  // Non-native Claude route on stage-handoff (GPT) and scout (custom provider) must NOT break installation.
+  atomicJson(choicesFile, {
+    models: {
+      roles: {
+        'stage-handoff': { engine: 'codex', ...gptHandoff },
+        scout: { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } },
+      },
+    },
+  });
+  const first = await installPack(installOpts, overrides);
+  assert.equal(first.code, 0, JSON.stringify(first));
+  assert.equal(first.outcome, 'installed');
+  assert.ok(Array.isArray(first.workbenchWarnings) && first.workbenchWarnings.length === 2, JSON.stringify(first.workbenchWarnings));
+  assert.deepEqual(first.workbenchWarnings.map(w => ({ product: w.product, role: w.role })), [
+    { product: 'mono-agent-workflow', role: 'stage-handoff' },
+    { product: 'mono-agent-workflow', role: 'scout' },
+  ]);
+  for (const w of first.workbenchWarnings) assert.match(w.reason, /native Claude/);
+
+  // Editing product settings/choices after install must NOT trigger «устаревшая сборка».
+  atomicJson(choicesFile, {
+    design: { tool: 'figma' },
+    models: {
+      roles: {
+        'stage-handoff': { engine: 'codex', ...gptHandoff },
+        scout: { engine: 'claude', provider: { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' } },
+        'stage-idea': { model: claudeIdea.model, effort: 'high' },
+      },
+    },
+  });
+  const installedPack = first.workbench.packRoots.claude;
+  const wbEnv = { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: '11111111-1111-4111-8111-111111111111' };
+  const ideaBefore = spawnSync(process.execPath, [
+    path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'idea', '--session', wbEnv.CLAUDE_SESSION_ID,
+  ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
+  assert.equal(ideaBefore.status, 0, `idea must succeed after settings edit: ${ideaBefore.stderr}\n${ideaBefore.stdout}`);
+  const handoffBefore = spawnSync(process.execPath, [
+    path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'handoff', '--session', wbEnv.CLAUDE_SESSION_ID,
+  ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
+  assert.equal(handoffBefore.status, 1, `handoff must refuse: ${handoffBefore.stdout}`);
+  assert.match(handoffBefore.stderr, /stage-handoff.*native Claude/);
+
+  const scoutCheck = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { checkLaunch } from ${JSON.stringify(new URL(path.join(installedPack, 'scripts/workbench.mjs'), 'file://').href)};
+    checkLaunch({ role: 'scout', kind: 'code', name: 'mono:code-scout', file: ${JSON.stringify(f.config)}, session: ${JSON.stringify(wbEnv.CLAUDE_SESSION_ID)} }, { engine: 'claude', model: 'sonnet', effort: 'medium' });
+  `], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
+  assert.equal(scoutCheck.status, 1, `custom-provider scout must refuse at launch: ${scoutCheck.stdout}`);
+  assert.match(scoutCheck.stderr, /scout.*native Claude/);
+
+  // Normal upgrade from an existing ready.json (even when prior ready.json held a different legacy fingerprint) passes cleanly.
+  const upgrade = await installPack({ ...installOpts, tag: f.v12.tag, commit: f.v12.sha }, overrides);
+  assert.equal(upgrade.code, 0, JSON.stringify(upgrade));
+  assert.equal(upgrade.outcome, 'installed');
+  assert.equal(upgrade.workbench.version, '1.2.0');
+});
+
+test('MONO-1170 #3: pack-install --background and pack-update enqueue refuse unsupported flags before creating queue files while allowing defaults', t => {
+  const f = makeWorkspace(t, 'mono-1170-bg-flags-');
+  const updatesDir = path.join(f.root, 'workbench/updates');
+  const unsupportedCases = [
+    { flag: '--check-admission', args: ['--check-admission'], input: { checkAdmission: true } },
+    { flag: '--antigravity-only', args: ['--antigravity-only'], input: { antigravityOnly: true } },
+    { flag: '--mode', args: ['--mode', 'rollback'], input: { mode: 'rollback' } },
+    { flag: '--skip-fresh', args: ['--skip-fresh'], input: { skipFresh: true } },
+    { flag: '--no-skip-fresh', args: ['--no-skip-fresh'], input: { skipFresh: false } },
+    { flag: '--side-by-side', args: ['--side-by-side'], input: { sideBySide: true } },
+    { flag: '--detach', args: ['--detach'], input: { detach: true } },
+    { flag: '--operation-id', args: ['--operation-id', 'op-1'], input: { operationId: 'op-1' } },
+    { flag: '--operation-status', args: ['--operation-status', 'op-1'], input: { operationStatus: 'op-1' } },
+    { flag: '--request-id', args: ['--request-id', 'upd-1-abcd1234'], input: { requestId: 'upd-1-abcd1234' } },
+  ];
+
+  for (const c of unsupportedCases) {
+    assert.throws(
+      () => enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, home: f.home, env: f.env, ...c.input }, { launchMode: 'none' }),
+      err => err.message.includes(c.flag) && /--background/.test(err.message),
+      `enqueueBackgroundUpdate must refuse ${c.flag}`,
+    );
+
+    const viaInstall = spawnSync(process.execPath, [
+      PACK_INSTALL_SCRIPT, '--background', '--root', f.root, '--repo', f.repo, '--config', f.config, '--tag', f.v12.tag, ...c.args,
+    ], { env: f.env, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(viaInstall.status, 1, `pack-install --background ${c.flag} must fail: ${viaInstall.stdout} ${viaInstall.stderr}`);
+    const outInstall = JSON.parse(viaInstall.stdout.trim());
+    assert.ok(outInstall.reason.includes(c.flag) && /--background/.test(outInstall.reason), `bad reason for pack-install ${c.flag}: ${outInstall.reason}`);
+
+    const viaUpdate = spawnSync(process.execPath, [
+      PACK_UPDATE_SCRIPT, 'enqueue', '--root', f.root, '--repo', f.repo, '--config', f.config, '--tag', f.v12.tag, ...c.args,
+    ], { env: f.env, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(viaUpdate.status, 1, `pack-update enqueue ${c.flag} must fail: ${viaUpdate.stdout} ${viaUpdate.stderr}`);
+    const outUpdate = JSON.parse(viaUpdate.stdout.trim());
+    assert.ok(outUpdate.reason.includes(c.flag) && /--background/.test(outUpdate.reason), `bad reason for pack-update ${c.flag}: ${outUpdate.reason}`);
+  }
+  assert.equal(fs.existsSync(updatesDir), false, 'refused requests must NOT create workbench/updates');
+
+  // Ordinary --background --tag and default-behavior --codex-outside-workbench still work.
+  const okDefault = enqueueBackgroundUpdate(
+    { root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, home: f.home, env: f.env, background: true, codexOutsideWorkbench: true },
+    { launchMode: 'none' },
+  );
+  assert.equal(okDefault.code, 0, JSON.stringify(okDefault));
+  assert.equal(okDefault.started, true);
 });

@@ -2611,8 +2611,8 @@ list is refused with a request to reinstall. A profile may link its `agents`
 folder to another Claude profile's real `agents` folder.
 Without `ready.json` the checks report that Mono for Workbench is not
 installed on this machine. The fingerprint covers the binding,
-physical copies, profile, connector names, roots, pack version, templates, policy, guard,
-settings, choices and routes. A missing binding blocks publication.
+physical copies, profile, connector names, roots, pack version, shared plugin role files, policy and guard
+(product settings, choices and model routes are read live at launch and do not require reinstalling). A missing binding blocks publication.
 
 ### Installed role checks
 
@@ -2625,7 +2625,7 @@ Reject a neighboring project, an old role and a foreign helper. Verify the
 actual child and nested model and effort before acting and at completion.
 Never issue live writes during the check.
 
-Only native Claude subscription routes are supported. Use a fresh build for `checkWorkbenchRole(bundle,
+Only native Claude subscription routes can run in Claude Workbench; a role configured with another engine or non-native provider emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
 The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research`,

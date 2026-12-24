@@ -2563,6 +2563,7 @@ async function installMultiPlace(input, overrides = {}) {
                   codexDeferred: codexOutsideWorkbench,
                 });
                 wbHasFileRoles = Boolean(verifyWorkbench.hasFileRoles);
+                if (verifyWorkbench.warnings?.length) result.workbenchWarnings = verifyWorkbench.warnings;
               }
               if (activeOp) {
                 activeOp = updateOperation(wb.root, activeOp.id, op => {
@@ -4130,7 +4131,7 @@ async function runPackInstallCli() {
     else {
       options = parsePackCliArgs(args);
       resolvedRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
-      if (options.operationStatus) {
+      if (options.operationStatus && !options.background) {
         const opRoot = resolvedRoot;
         const op = readOperationById(opRoot, options.operationStatus);
         if (!op) {

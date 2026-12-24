@@ -1475,7 +1475,7 @@ test('round 3: archived outgoing wave does not block a partly completed rollback
 function workbenchFixture(t) {
   const f = fixture(t, { tagInstaller: true, workbench: true });
   const home = fs.realpathSync(f.home);
-  for (const key of ['MONO_HOST', 'MONO_WORKBENCH_CLIENT', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'CLAUDE_SESSION_ID']) {
+  for (const key of ['MONO_HOST', 'MONO_WORKBENCH_CLIENT', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID']) {
     delete f.env[key];
   }
   Object.assign(f.env, { HOME: home, CODEX_HOME: path.join(home, '.codex') });

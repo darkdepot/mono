@@ -20,6 +20,7 @@ import { agyPlaceDir, agyTreeDigest, readAgyMetadata } from './pack-catalog.mjs'
 import {
   AGY_CONVERSATION_ENV,
   BOUND_PACK_ENV,
+  CLAUDE_CODE_SESSION_ENV,
   CLAUDE_SESSION_ENV,
   DEFAULT_BINDING_PRODUCT,
   HOST_ALIASES,
@@ -42,6 +43,7 @@ import {
 export {
   AGY_CONVERSATION_ENV,
   BOUND_PACK_ENV,
+  CLAUDE_CODE_SESSION_ENV,
   CLAUDE_SESSION_ENV,
   DEFAULT_BINDING_PRODUCT,
   HOST_ALIASES,
@@ -59,7 +61,7 @@ export {
   resolvePackSkillPath,
 };
 
-export const HOST_ENTRY_VERSION = '1.1.0';
+export const HOST_ENTRY_VERSION = '1.2.0';
 export const HOST_ENTRY_NAME = 'mono-entry';
 export const HOST_ENTRY_SOURCE = 'darkdepot/mono';
 export const LEGACY_ENTRY_RESOLVER_SHA256 = Object.freeze({
@@ -179,7 +181,9 @@ export function renderStandaloneHostResolver(defaultHost) {
 function renderEntrySkill({ host, resolverScript, pointerFile, entryVersion = HOST_ENTRY_VERSION }) {
   const canonicalHost = normalizeHostName(host);
   const sessionNote = canonicalHost === 'claude-code'
-    ? '; falls back to `CLAUDE_SESSION_ID` when `--session-id` is omitted, and prefers the project-scoped install matching `cwd` when `current.json` is absent'
+    ? (entryVersion === '1.0.0'
+      ? '; falls back to `CLAUDE_SESSION_ID` when `--session-id` is omitted, and prefers the project-scoped install matching `cwd` when `current.json` is absent'
+      : '; falls back to `CLAUDE_SESSION_ID` or `CLAUDE_CODE_SESSION_ID` when `--session-id` is omitted, and prefers the project-scoped install matching `cwd` when `current.json` is absent')
     : '; falls back to `ANTIGRAVITY_CONVERSATION_ID` when `--session-id` is omitted';
   return [
     '---',

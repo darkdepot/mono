@@ -131,7 +131,38 @@ export function buildUpdatePlist({ label, nodeBin = process.execPath, updateScri
   });
 }
 
+const UNSUPPORTED_BACKGROUND_BOOL_FLAGS = [
+  ['checkAdmission', '--check-admission'],
+  ['antigravityOnly', '--antigravity-only'],
+  ['sideBySide', '--side-by-side'],
+  ['detach', '--detach'],
+];
+const UNSUPPORTED_BACKGROUND_VALUE_FLAGS = [
+  ['mode', '--mode'],
+  ['operationId', '--operation-id'],
+  ['operationStatus', '--operation-status'],
+  ['requestId', '--request-id'],
+];
+
+export function unsupportedBackgroundFlags(input = {}) {
+  const bad = [];
+  for (const [key, flag] of UNSUPPORTED_BACKGROUND_BOOL_FLAGS) {
+    if (input?.[key]) bad.push(flag);
+  }
+  if (input?.skipFresh === true) bad.push('--skip-fresh');
+  else if (input?.skipFresh === false) bad.push('--no-skip-fresh');
+  for (const [key, flag] of UNSUPPORTED_BACKGROUND_VALUE_FLAGS) {
+    if (input?.[key] != null && input[key] !== '') bad.push(flag);
+  }
+  return bad;
+}
+
 export function normalizeUpdateRequest(input = {}, { home = os.homedir() } = {}) {
+  const unsupported = unsupportedBackgroundFlags(input);
+  if (unsupported.length) {
+    const label = unsupported.length === 1 ? 'флаг' : 'флаги';
+    throw new Error(`фоновый режим не поддерживает ${label} ${unsupported.join(', ')}; запустите pack-install.mjs напрямую без --background`);
+  }
   const resolvedHome = resolvedLocation(path.resolve(input.home ?? home));
   const tag = assertClean(input.tag, 'tag');
   if (!TAG_RE.test(tag)) throw new Error('нужен тег выпуска формата v<VERSION>');
@@ -674,8 +705,13 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
           ...status, state: 'active', outcome: 'installed', commit: verifiedCommit, operationId: opId,
           codexDeferred: installResult.codexDeferred ?? null, codexStatus: installResult.codexStatus ?? null,
           codexDeferredReason: installResult.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
-          codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, releaseStore, reason: null, finishedAt: doneAt, updatedAt: doneAt,
+          codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, releaseStore,
+          ...(installResult.workbenchWarnings?.length ? { workbenchWarnings: installResult.workbenchWarnings } : {}),
+          reason: null, finishedAt: doneAt, updatedAt: doneAt,
         });
+        for (const w of installResult.workbenchWarnings ?? []) {
+          appendLog(logFile, `warning [${w.product}/${w.role}]: ${w.reason}`);
+        }
         const latestActive = readRegularJson(updateActivePath(realRoot));
         if (!latestActive || !Number.isInteger(latestActive.sequence) || request.sequence >= latestActive.sequence) {
           writePrivateJson(updateActivePath(realRoot), {
