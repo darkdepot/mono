@@ -173,13 +173,13 @@ status. Codex is updated in the same run through the release store and its
 `mono-entry` entrypoint, also on a first install and without closing ChatGPT
 or Codex: open tasks stay on their release, new ones read the new one. Then the
 old plugin leaves: `codex plugin remove mono@mono-marketplace` and
-`codex plugin marketplace remove mono-marketplace`. If a started task still reads
+`codex plugin marketplace remove mono-marketplace`, and the `plugin-install-*`
+folders Codex left in that plugin's cache are deleted. If a started task still reads
 the plugin folder, `config.toml` lists plugins as `plugins = {…}` (Codex breaks
 such a file) or the removal fails, the plugin stays until the next update, the
 update succeeds and its summary and `codexDeferredReason` name the cause. Codex
 is deferred (`codexDeferred: true` with the reason) only if the release store or
-its entrypoint cannot be installed. Only an explicit `--include-codex` still
-installs the old plugin, and the next ordinary update removes it; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
+its entrypoint cannot be installed; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
 reports it.
 
 With `--antigravity`, live Antigravity work can keep its plugin busy. The
@@ -278,8 +278,9 @@ For manual plugin updates outside that path follow these steps.
    from `agy plugin list --json` with matching `source`, `tag`, `revision`, and
    tree `digest`.
 5. Legacy non-side-by-side fresh check (skipped when side-by-side `current.json`
-   is active, see `shouldSkipFreshCalls`): `claude -p`, `codex exec`, and (when
-   opting in) `agy -p --no-server` load a Mono skill from the new version folder.
+   is active, see `shouldSkipFreshCalls`): `claude -p` and (when opting in)
+   `agy -p --no-server` load a Mono skill from the new version folder. Codex has
+   no model check: its `mono-entry` and `current.json` are verified instead.
    In Claude, an open orchestrator chat checks `pack-releases.mjs current` at turn
    start and, when `current.version` differs from `<pack-root>/VERSION`, reads
    `<current.packRoot>/skills/orchestrator/SKILL.md` directly, switches its
@@ -493,7 +494,7 @@ follow the same real-directory, `agents`-link and three-tier connector rules as
 checks the exact roles and hooks and switches that file once. Its `packRoots`
 keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in it, or a machine without that file, gets a clear refusal; repeat the install. Give Deploy the complete result as `packResult` and run its outcome check from the verified release with the same persistent config. Keep the release open until the [private checks](../HANDBOOK.md#workbench-role-validation) pass before release and again after installation. Live workers stay on their bound release without U3/U4/U5/U11 adoption hooks, history scans, or entry locks (in Claude, an open orchestrator chat checks `pack-releases.mjs current` at turn start and, on a version change, reads `<current.packRoot>/skills/orchestrator/SKILL.md` directly and switches `<pack-root>` to `current.packRoot` instead of re-invoking the skill; in Codex and Antigravity in-session reload is unverified), and an unfinished update journal never locks Workbench entry or blocks a newer tag (newer installs supersede older unfinished `.progress.json` records cleanly).
 
-Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes; if an install is interrupted mid-switch, `launchd` restart or the next `pack-install.mjs` / `pack-update.mjs` run finishes recovery or rollback cleanly, restoring the previous verified copies and pointer. Under `--codex-outside-workbench`, Codex stays outside the Workbench transaction and its rollback, and is updated in the same run whether or not ChatGPT/Codex is open (`«Codex отложен»` only without the release store or if installing its entrypoint fails). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
+Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes; if an install is interrupted mid-switch, `launchd` restart or the next `pack-install.mjs` / `pack-update.mjs` run finishes recovery or rollback cleanly, restoring the previous verified copies and pointer. Codex always stays outside the Workbench transaction and its rollback, and is updated in the same run whether or not ChatGPT/Codex is open (`«Codex отложен»` only without the release store or if installing its entrypoint fails). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
 
 From each new Workbench chat run the [session checks](workbench.md) with the
 profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep

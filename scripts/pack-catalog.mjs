@@ -41,10 +41,8 @@ export function releaseGit(repo, env) {
   return (...args) => run('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args], { env: gitEnv }).trim();
 }
 
-// Only an absent record outside a wave allows Git. Keep the recorded
-// revision separate: Workbench recovery concerns lost metadata, not HEAD.
-export function codexProof(folder, env, wave) {
-  // Only null proves a missing revision. A read failure leaves it unknown.
+// Only null proves a missing revision. A read failure leaves it unknown.
+export function codexProof(folder) {
   const unreadable = { gitCommitSha: null, revision: undefined, lastUpdated: null };
   const missing = { ...unreadable, revision: null };
   if (!path.isAbsolute(folder ?? '')) return unreadable;
@@ -57,14 +55,8 @@ export function codexProof(folder, env, wave) {
       return { gitCommitSha: info.nlink === 1 ? revision : null, revision, lastUpdated: info.mtime.toISOString() };
     }
   } catch (error) {
-    // An interrupted JSON write can still use the existing Workbench repair.
     return error instanceof SyntaxError ? missing : unreadable;
   }
-  // Do not borrow HEAD from a parent checkout containing the cache.
-  if (wave === false) try {
-    if (fs.lstatSync(path.join(folder, '.git')).isDirectory())
-      return { ...missing, gitCommitSha: releaseGit(folder, env)('--git-dir=.git', 'rev-parse', 'HEAD') };
-  } catch { /* No usable Git proof. */ }
   return missing;
 }
 

@@ -182,7 +182,7 @@ function collectReadersInventory({ repo, config, home = os.homedir(), env = proc
       if (useDefaultCodex) {
         const listed = codexEntriesWithMeta(place, env, { marketplace: 'mono-marketplace', timeoutMs: codexTimeoutMs, retries: codexRetries });
         codexCache.set(codexHome, listed);
-        rows = codexInstalledFromEntries(listed.entries, env);
+        rows = codexInstalledFromEntries(listed.entries);
       } else {
         rows = h.installed(place, env);
       }

@@ -1918,7 +1918,9 @@ from a staged `git archive v<VERSION>` (skipped cleanly on machines without
 `agy`), records tag and tree digest in `.mono-agy-install.json`, checks a fresh
 `agy -p --no-server` session, and rolls back only its own verified copy on
 failure. It compares every version cache with `git archive v<VERSION>` and
-checks that a fresh `claude -p` and `codex exec` load the new version; in Claude,
+checks that a fresh `claude -p` loads the new version (skipped when `current.json`
+is active); Codex is checked by `mono-entry` and `current.json`, with no model
+call. In Claude,
 an open orchestrator chat checks `pack-releases.mjs current` at turn start and,
 when `current.version` differs from `<pack-root>/VERSION`, reads
 `<current.packRoot>/skills/orchestrator/SKILL.md` directly and switches its

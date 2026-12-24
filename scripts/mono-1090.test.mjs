@@ -784,9 +784,9 @@ function oldPluginPlace(t) {
   const seed = text => { fs.mkdirSync(pack, { recursive: true }); fs.writeFileSync(path.join(pack, 'VERSION'), '1.1.0\n'); fs.writeFileSync(config, text); };
   fs.mkdirSync(path.join(home, 'bin'));
   fs.writeFileSync(path.join(home, 'bin/codex'), `#!/bin/sh\necho "$*" >> "${log}"\n[ "$2" = marketplace ] && rm -rf "${folder}"\nexit 0\n`, { mode: 0o755 });
-  const remove = () => {
+  const remove = (codexHome = place) => {
     fs.rmSync(log, { force: true });
-    const reason = removeOldCodexPlugin(place, { home, root: path.join(home, 'products/mono'), env: { PATH: `${home}/bin:/usr/bin:/bin` } });
+    const reason = removeOldCodexPlugin(codexHome, { home, root: path.join(home, 'products/mono'), env: { PATH: `${home}/bin:/usr/bin:/bin` } });
     return { reason, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
   };
   return { home, place, config, pack, folder, seed, remove };
@@ -820,6 +820,41 @@ test('MONO-1221: an open chat bound through the release store keeps the old plug
   assert.deepEqual(bound.calls, []);
 });
 
+test('MONO-1230: a started task keeps its pack through another case of CODEX_HOME and through a moved plugin folder', t => {
+  const { home, place, pack, seed, remove } = oldPluginPlace(t);
+  const upper = path.join(home, '.CODEX'), workers = path.join(home, 'products/mono/workers.json');
+  const chat = path.join(place, 'sessions/2026/12/25/rollout-2026-12-25T10-00-00-chat-9.jsonl');
+  const bind = { releasesRoot: defaultReleasesRoot(home), host: 'codex', profile: place, product: 'mono', sessionId: 'chat-9', env: {}, legacyFallbackPackRoot: pack };
+  const guarded = (label, codexHome) => {
+    fs.mkdirSync(path.dirname(chat), { recursive: true });
+    fs.writeFileSync(chat, '');
+    assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача chat-9$/.test(reason), calls]), [[true, []]], `${label}: chat`);
+    fs.rmSync(chat);
+    atomicJson(workers, { 'MONO-7': { issue: 'MONO-7', attempt: 1, packRoot: pack } });
+    assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача MONO-7$/.test(reason), calls]), [[true, []]], `${label}: worker`);
+    fs.rmSync(workers);
+  };
+  seed('[plugins."mono@mono-marketplace"]\nenabled = true\n');
+  resolveOrBindPackRoot(bind);
+  if (fs.existsSync(upper)) guarded('case', upper);
+  const mono = path.dirname(pack), moved = path.join(home, 'moved-mono');
+  fs.renameSync(mono, moved);
+  fs.symlinkSync(moved, mono);
+  guarded('moved', place);
+});
+
+test('MONO-1230: a plugin and interrupted copies behind a link to another marketplace are left alone', t => {
+  const { place, remove } = oldPluginPlace(t);
+  const cache = path.join(place, 'plugins/cache'), foreign = path.join(cache, 'other-marketplace/plugin-install-X5pc8M');
+  fs.mkdirSync(foreign, { recursive: true });
+  fs.symlinkSync(path.dirname(foreign), path.join(cache, 'mono-marketplace'));
+  assert.deepEqual(remove(), { reason: null, calls: [] });
+  const plugin = path.join(path.dirname(foreign), 'mono/1.1.0');
+  fs.mkdirSync(plugin, { recursive: true });
+  assert.deepEqual(remove(), { reason: null, calls: [] }, 'codex would remove the foreign plugin through the link');
+  assert.deepEqual([foreign, plugin].map(dir => fs.existsSync(dir)), [true, true]);
+});
+
 test('MONO-1221: a marketplace folder left after a half-done removal is retried', t => {
   const { place, config, folder, remove } = oldPluginPlace(t);
   fs.mkdirSync(place, { recursive: true });
@@ -828,6 +863,11 @@ test('MONO-1221: a marketplace folder left after a half-done removal is retried'
   assert.deepEqual(remove(), { reason: null, calls: OLD_PLUGIN_REMOVAL }, 'the leftover marketplace folder is retried');
   assert.equal(fs.existsSync(folder), false);
   assert.deepEqual(remove().calls, []);
+  const copy = path.join(place, 'plugins/cache/mono-marketplace/plugin-install-P5WWR2');
+  const foreign = path.join(place, 'plugins/cache/other-marketplace/plugin-install-X5pc8M');
+  for (const dir of [copy, foreign]) fs.mkdirSync(path.join(dir, 'mono/0.75.0'), { recursive: true });
+  assert.deepEqual(remove(), { reason: null, calls: [] }, 'an interrupted Codex copy needs no codex command');
+  assert.deepEqual([copy, foreign].map(dir => fs.existsSync(dir)), [false, true], 'only the Mono copy is removed');
   for (const other of ['[marketplaces.mono-marketplace-dev]', '[plugins."mono@mono-marketplace-dev"]', '[marketplaces.my-mono-marketplace]', '# [marketplaces.mono-marketplace]', 'model = "x" # mono-marketplace']) {
     fs.writeFileSync(config, `${other}\n`);
     assert.deepEqual(remove(), { reason: null, calls: [] }, other);

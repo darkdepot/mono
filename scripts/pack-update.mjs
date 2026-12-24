@@ -203,7 +203,6 @@ export function normalizeUpdateRequest(input = {}, { home = os.homedir() } = {})
     watcherConfigs,
     codexHome: optAbs(input.codexHome, 'codexHome'),
     antigravity: Boolean(input.antigravity),
-    codexOutsideWorkbench: input.codexOutsideWorkbench !== false,
     codexIncompatibleWithPrior: Boolean(input.codexIncompatibleWithPrior),
     breaking: Boolean(input.breaking),
     wave: Boolean(input.wave),
@@ -341,7 +340,6 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
       state: 'queued', outcome: null, operationId: null, publisher: null, launchMode: effectiveMode,
       label: updateLabelFor(root, reqId),
       plistPath: effectiveMode === 'launchd' ? updatePlistPath(root, reqId) : null,
-      codexOutsideWorkbench: normalized.codexOutsideWorkbench,
       codexDeferred: null, codexStatus: null, codexDeferredReason: null, codexActualVersion: null, codexCacheIntact: null,
       hosts: null, releaseStore: null, reason: null, launchError: null, createdAt, startedAt: null, finishedAt: null, updatedAt: createdAt,
     });
@@ -684,7 +682,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         ...(request.issue ? { issue: request.issue } : {}),
         ...(request.shipCertificate ? { shipCertificate: request.shipCertificate } : {}),
         profiles: request.profiles, removePlaces: request.removePlaces, watcherConfigs: request.watcherConfigs,
-        antigravity: request.antigravity, codexOutsideWorkbench: request.codexOutsideWorkbench,
+        antigravity: request.antigravity,
         codexIncompatibleWithPrior: request.codexIncompatibleWithPrior, breaking: request.breaking, wave: request.wave,
         home: resolvedHome, env: installEnv, skipCollection: true, _fromPackUpdate: true,
         ...extra,
@@ -745,7 +743,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
           publisher,
           startedAt: status.startedAt ?? now(), updatedAt: now(),
         });
-        appendLog(logFile, `preparing ${request.tag} (seq=${request.sequence}, codexOutside=${request.codexOutsideWorkbench})`);
+        appendLog(logFile, `preparing ${request.tag} (seq=${request.sequence})`);
 
         let attemptRes = null;
         let openConflict = null;
@@ -930,7 +928,7 @@ async function runPackUpdateCli() {
   try {
     const [command, ...rest] = process.argv.slice(2);
     if (!command || command === '--help' || command === '-h' || rest.includes('--help') || rest.includes('-h')) {
-      console.log('pack-update.mjs <enqueue|run|status> [--root STATE] [--tag v<VERSION>] [--commit SHA] [--repo DIR | --source URL_OR_DIR] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--profile DIR] [--remove-place DIR] [--watcher-config ROOT=FILE] [--codex-home DIR] [--antigravity] [--include-codex] [--detached] [--request-id ID]');
+      console.log('pack-update.mjs <enqueue|run|status> [--root STATE] [--tag v<VERSION>] [--commit SHA] [--repo DIR | --source URL_OR_DIR] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--profile DIR] [--remove-place DIR] [--watcher-config ROOT=FILE] [--codex-home DIR] [--antigravity] [--detached] [--request-id ID]');
     } else {
       const options = parsePackCliArgs(rest);
       const root = options.root ? path.resolve(options.root) : defaultStateRoot(os.homedir());
