@@ -721,6 +721,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     const choicesFile = path.join(repo, ".agents/mono-workflow.choices.json");
     const { verifyModelPins } = await import(pathToFileURL(path.join(pack, "scripts/gate.mjs")));
     const { packDefaults } = await import(pathToFileURL(path.join(pack, "scripts/settings.mjs")));
+    const { modelName } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/dispatch.mjs")));
     const defaults = packDefaults(pack).models.roles;
     // MONO-1246: a dead or stopped attempt with uncommitted work continues on another engine in the same worktree.
     const switchEngine = ({ issue, dispatch, flags, exhausted, transport }) => {
@@ -757,9 +758,15 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
       assert.deepEqual(state(), work, "uncommitted work, index, branch and head are the same");
       const gate = spawnSync(process.execPath, [path.join(pack, "scripts/gate.mjs"), "start", "--request", output.gateFile], { encoding: "utf8" });
       assert.match(gate.stdout, /gate start: pass: .*uncommitted changes of the previous attempt kept/, gate.stderr);
-      assert.match(fs.readFileSync(output.dispatchFile, "utf8"), /## Слияние main \(отложено\)/);
+      const prompt = fs.readFileSync(output.dispatchFile, "utf8"), [was, now] = [before, entry].map(item => modelName(item.model));
+      assert.match(prompt, /## Слияние main \(отложено\)/);
+      // MONO-1247: the new worker reads what happened from the records; the first attempt had neither section.
+      for (const part of ["## Продолжение", `Прошлая модель исполнителя: ${was}\n`, `Причина остановки: у ${was} кончился лимит\n`, before.log, "git status",
+        `> Начал на ${was}, продолжил на ${now}: у ${was} кончился лимит\n`]) assert.ok(prompt.includes(part), part);
+      assert.doesNotMatch(fs.readFileSync(before.dispatchFile, "utf8"), /## Продолжение|## Строка для итогов/);
       assert.match(fs.readFileSync(path.join(root, "ledger.md"), "utf8"), /merge deferred to worker \(uncommitted changes kept\)/);
       const saved = JSON.parse(fs.readFileSync(path.join(root, "dispatch", `${issue}-a2`, "spawn.json"), "utf8"));
+      assert.equal(saved.ownModels.worker, was, "the model this attempt would run on without the flag");
       assert.doesNotThrow(() => verifyModelPins(saved, saved.base));
       if (output.collector?.pid) try { process.kill(output.collector.pid, "SIGTERM"); } catch {}
       return { entry, output };

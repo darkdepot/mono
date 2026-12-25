@@ -8,8 +8,10 @@ import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs
 import { REVIEW_PRODUCER } from './runtime.mjs';
 import { checkSpawnAvailability } from './orchestrator/launch.mjs';
 import { uncountedFile } from './orchestrator/command-state.mjs';
+import { continuation, modelName, renderDispatch } from './orchestrator/dispatch.mjs';
 import { confirmedLinearWrites, DEATH_EXITS, recordWorkerDeath, RESUME_RECONCILIATION, workerDeaths } from './orchestrator/worker-deaths.mjs';
 import { QA_MARKER } from './qa-certificate.mjs';
+import { packDefaults } from './settings.mjs';
 import { validatePreflight, progressStop } from './gate.mjs';
 import { summarizeEntries } from './change-size.mjs';
 
@@ -373,4 +375,56 @@ test('several blocking bugs on one item in one pass are not a returned blocker (
   const qa = n => ({ kind: 'qa', at: `2026-11-27T0${n}:00:00Z`, stalled: true, blockers: [1, 2, 3].map(() => ({ id: 'qa:AC-1', critical: true })) });
   assert.equal(progressStop([qa(1)]), null);
   assert.equal(progressStop([qa(1), { kind: 'qa', at: '2026-11-27T02:00:00Z', stalled: true, blockers: [{ id: 'qa:AC-1', critical: true }] }]), null);
+});
+
+test('MONO-1247: a dispatch on a spare model tells what the earlier attempts recorded', () => {
+  const f = fixture();
+  try {
+    const models = (worker, review = 'Astra') => ({ worker, review: [review, review] }), standard = packDefaults().models.roles['worker-default'];
+    const ids = { Opus: standard.claude.model, Astra: standard.gpt.model, Neon: `${standard.antigravity.model}-high` };
+    const log = attempt => path.join(f.root, 'logs', `${ISSUE}-a${attempt}.jsonl`);
+    const past = (attempt, { worker, review = 'Astra', stop, by = 'orchestrator', death, own }) => {
+      const entry = { issue: ISSUE, attempt, pid: 7, procStart: `start ${attempt}`, model: ids[worker], log: log(attempt), ...(stop ? { stopRequested: { reason: stop, by } } : {}),
+        modelRoutes: { roles: { 'code-review': { model: ids[review] }, 'code-review-checker': { model: ids[review] } } } };
+      atomicJson(path.join(f.root, 'consumed', `${ISSUE}-a${attempt}`, 'retired/entry.json'), entry);
+      atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a${attempt}`, 'worker-deaths.json'), death ? [{ instance: `7:start ${attempt}`, cause: death }] : []);
+      atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a${attempt}`, 'spawn.json'), own ? { ownModels: own } : {});
+    };
+    const next = (attempt, now, own = models('Opus')) => continuation({ root: f.root, issue: ISSUE, attempt, now, own });
+    assert.deepEqual(['opus', ...Object.values(ids)].map(modelName), ['Opus', 'Opus', 'Astra', 'Neon']);
+
+    // A new task: only the line, and nothing at all when the flag moved no role.
+    assert.deepEqual(next(1, models('Neon')), { model_line: 'Шла на Neon: у Opus кончился лимит' });
+    assert.deepEqual(next(1, models('Opus', 'Neon')), { model_line: 'Проверка шла на Neon: у Astra кончился лимит; исполнитель Opus' });
+    assert.deepEqual(next(1, models('Opus')), {});
+
+    past(1, { worker: 'Opus', death: 'usage-limit', stop: 'other words' });
+    assert.deepEqual(next(2, models('Astra', 'Neon')), { model_line: 'Начал на Opus, продолжил на Astra: у Opus кончился лимит',
+      previous_attempt: 1, previous_model: 'Opus', previous_reason: 'у Opus кончился лимит', previous_log: log(1) });
+    past(2, { worker: 'Astra', stop: 'capacity' });
+    assert.equal(next(3, models('Neon')).model_line, 'Начал на Opus, продолжил на Astra: у Opus кончился лимит, затем на Neon: перегрузка у Astra');
+    assert.equal(next(3, models('Astra')).model_line, 'Начал на Opus, продолжил на Astra: у Opus кончился лимит', 'a repeat on the same model adds nothing');
+    past(1, { worker: 'Astra', stop: 'usage-limit', own: models('Opus') });
+    assert.equal(next(2, models('Neon')).model_line, 'Начал на Astra (у Opus кончился лимит), продолжил на Neon: у Astra кончился лимит');
+
+    // Only the review moved: the spent limit is the reviewer's.
+    past(1, { worker: 'Opus', stop: 'usage-limit' });
+    const review = next(2, models('Opus', 'Neon'));
+    assert.deepEqual([review.model_line, review.previous_model, review.previous_reason],
+      ['Проверку перевели с Astra на Neon: у Astra кончился лимит; исполнитель прежний, Opus', 'Opus', 'у Astra кончился лимит']);
+
+    // retire.mjs's own stamp and an unknown death are not a reason; the orchestrator's words are.
+    past(1, { worker: 'Opus', stop: 'retire:retry', by: 'retire', death: 'other' });
+    assert.equal(next(2, models('Astra')).previous_reason, 'причина не записана');
+    past(1, { worker: 'Opus', stop: 'Лимит\nдо вечера.' });
+    assert.equal(next(2, models('Astra')).model_line, 'Начал на Opus, продолжил на Astra: Лимит до вечера');
+
+    const template = fs.readFileSync(path.join(path.dirname(script), '../../skills/orchestrator/templates/orchestrator-dispatch.md'), 'utf8');
+    const values = Object.fromEntries([...template.matchAll(/\{\{(\w+)\}\}/g)].map(([, key]) => [key, `<${key}>`]));
+    const { previous_attempt: _a, previous_model: _m, previous_reason: _r, previous_log: _l, model_line: _line, ...plain } = values;
+    const before = template.replace(/<!-- continuation:start -->[\s\S]*<!-- model-line:end -->\n/, '');
+    assert.equal(renderDispatch(template, plain), renderDispatch(before, plain), 'without the flag the dispatch is the same byte for byte');
+    const fresh = renderDispatch(template, { ...plain, model_line: 'L' });
+    assert.ok(fresh.includes('## Строка для итогов') && !fresh.includes('## Продолжение'));
+  } finally { f.cleanup(); }
 });

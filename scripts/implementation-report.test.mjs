@@ -488,6 +488,9 @@ test('implementation comment opens with the outcome for people and folds the mac
   assert.equal(own.split('\n')[0], 'Готово. От владельца ничего.');
   const later = implementationComment({ ...report, summary: 'Готово.\nОт владельца ничего.' }).payload.body;
   assert.equal(later.split('\n')[0], 'Готово. От владельца ничего не нужно.', 'only the first line counts as the owner line');
+  const line = 'Начал на Opus, продолжил на Astra: у Opus кончился лимит'; // MONO-1247
+  const switched = implementationComment({ ...report, text: `${report.text ?? 'Готово'}\n${line}` }).payload.body.split('\n');
+  assert.ok(switched.includes(line) && switched.indexOf(line) < switched.indexOf('>>> **Для агента**'), 'the owner sees the model change');
   const technical = implementationComment({ ...report, phase_result: 'blocked', question: 'Какой таймаут взять?',
     tests: { run: 'node --test scripts/x.test.mjs', result: 'зелёные' } }).payload.body.split('\n');
   assert.match(technical[0], / Нужен ответ на вопрос ниже\.$/, 'a technical question is not put to the owner');
