@@ -443,7 +443,7 @@ test("MONO-881 pack-install admission enforces releaseVerification record + stat
 
   // v1.0.0 without releaseVerification
   atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), {
-    schemaVersion: 1, projectName: "Mono", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
+    schemaVersion: 1, projectName: "Demo", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
     qa: { beforeMerge: false }, orchestration: { delivery: { releaseVerification: false } },
   });
   fs.writeFileSync(path.join(repo, "VERSION"), "1.0.0\n");
@@ -451,7 +451,7 @@ test("MONO-881 pack-install admission enforces releaseVerification record + stat
 
   // v1.1.0 with releaseVerification: true and qa.beforeMerge: false (testerMode off)
   atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), {
-    schemaVersion: 1, projectName: "Mono", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
+    schemaVersion: 1, projectName: "Demo", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
     qa: { beforeMerge: false },
     orchestration: { dispatch: { verification: cmd }, delivery: { releaseVerification: true } },
   });
