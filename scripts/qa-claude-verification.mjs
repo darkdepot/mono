@@ -29,7 +29,7 @@ function returnedReport(rows, agentId, session, launch) {
   let checking = false;
   let publishing = false;
   let reports = [];
-  let handback, delivered = false, pauseText = false;
+  let handback, delivered = false, ended = false, pauseText = false;
   const launchMarker = `mono-qa launch: ${launch.id}`;
   const checkMarker = `mono-qa check: ${launch.id}`;
   const video = `mono-qa video: ${launch.mainVideo ?? launch.videoOmissionReason}`;
@@ -58,7 +58,7 @@ function returnedReport(rows, agentId, session, launch) {
       if (!launched) {
         launched = lines[0] === launchMarker;
       } else if (reports.length) {
-        if ((launch.workbench && !delivered) || check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
+        if ((launch.workbench && !delivered && !ended) || check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
         publishing = true;
       } else if (check) {
         checking = lines.includes(checkMarker) && lines.includes(video) && /\bmono:qa\b/u.test(body);
@@ -105,10 +105,12 @@ function returnedReport(rows, agentId, session, launch) {
         !(Array.isArray(content) && content.some(part => part?.type === 'tool_use' || part?.type === 'server_tool_use'));
       const text = messageText(row);
       reports = terminal ? fencedReports(text) : [];
+      // In Workbench a report without a handback counts only when the journal itself records the end of the turn.
+      ended = terminal && stop === 'end_turn';
       pauseText = terminal && !!text.trim() && !/`{3}|~{3}/u.test(text);
     }
   }
-  if (handback || !reports.length || (launch.workbench && !delivered)) throw new Error(incomplete);
+  if (handback || !reports.length || (launch.workbench && !delivered && !ended)) throw new Error(incomplete);
   if (reports.length !== 1) throw new Error(differs);
   return reports[0];
 }

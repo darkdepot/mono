@@ -27,8 +27,8 @@ import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { diagnostic, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, ProcessTimeout } from './workbench-host.mjs';
 import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs, writeVideoTools } from './fixtures/qa-publication.mjs';
-import { publishPassFile, settlePass } from './qa-progress.mjs';
-import { formatQaPublication } from './qa-publication.mjs';
+import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
+import { formatQaPublication, qaPublicationTask } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 
@@ -1170,6 +1170,100 @@ test('MONO-1216: a QA session of its own opens, runs, reports and continues a pa
   assert.equal(ok(cmd('confirm-publication', ...id, '--comment-id', 'c1', '--body-file', write(path.join(f.root, 'body.md'), body.stdout),
     '--attachment-id', 'v1', '--downloaded-file', attachment)).commentId, 'c1');
   assert.equal(ok(open('--session', f.registration.sessionId)).launch.session, f.registration.sessionId);
+});
+
+test('MONO-1240: Workbench confirms a QA report returned by a plain final message or by SubagentHandback', t => {
+  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
+  const head = '1'.repeat(40);
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
+  const { workbench } = ok(f.run([wb, 'product']));
+  write(path.join(qa.dir, 'task-expected.json'), { ...qa.expected, workbench, issueId: issue, projectId: project });
+  const opened = openQaPass({ ...qa, family: 'claude', agent: 'mono:qa', model: f.role.model, effort: f.role.effort, recordingExtension: 'mp4',
+    workbench: { root: f.root, session, order: { target: { issue: task.id, issueId: issue, projectId: project } } } });
+  const { launch } = opened;
+  writeFixtureVideo(launch.mainVideo);
+  const report = fixtureReport({ ...qa, mainVideo: launch.mainVideo }, opened);
+  publishPassFile({ ...qa, part: 'report', value: report });
+  assert.equal(settlePass(qa).action, 'closed');
+
+  const says = (content, stop) => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model, content,
+    ...(stop === undefined ? {} : { stop_reason: stop }) } });
+  const fenced = value => '`````json\n' + JSON.stringify(value) + '\n`````';
+  const text = (body, stop = 'end_turn') => says([{ type: 'text', text: body }], stop);
+  const check = original(['mono-qa check: ' + launch.id, 'mono-qa video: ' + launch.mainVideo, 'Выполни mono:qa.'].join('\n'));
+  const start = [original('mono-qa launch: ' + launch.id), check, use('look', 'Read'), answer('look', { ok: true })];
+  const final = text('Проверка пройдена.\n\n' + fenced(report));
+  const handback = (id, input = { summary: 'ok' }) => use(id, 'SubagentHandback', input);
+  const delivered = id => answer(id, { delivered: true });
+  const publication = original(qaPublicationTask(launch));
+  const incomplete = 'журнал не охватывает проверку', differs = 'отчёт помощника и сохранённый различаются';
+  const other = { ...report, certificate: report.certificate.replace('"passed"', '"failed"') };
+  assert.notDeepEqual(other, report);
+  const cases = [
+    ['plain final message', [final]],
+    ['plain final message after thinking', [says([{ type: 'thinking', thinking: '' }], 'end_turn'), final]],
+    ['plain final message, then the publication task', [final, publication, text('Опубликовал.')]],
+    ['pause, continuation, plain final message', [text('Пауза.'), original('Продолжи.'), final]],
+    ['report, then a receipted handback', [text(fenced(report), null), handback('h'), delivered('h')]],
+    ['handback carrying the report', [handback('h', { message: fenced(report) }), delivered('h')]],
+    ['handback, then the publication task', [final, handback('h'), delivered('h'), publication, text('Опубликовал.')]],
+    ['no stop reason and no handback', [text(fenced(report), null)], incomplete],
+    ['stop reason absent and no handback', [says([{ type: 'text', text: fenced(report) }])], incomplete],
+    ['no stop reason, then the publication task', [text(fenced(report), null), publication], incomplete],
+    ['message cut off', [text(fenced(report), 'max_tokens')], incomplete],
+    ['tool call in the reporting message', [says([{ type: 'text', text: fenced(report) }, use('more', 'Read')], 'end_turn')], incomplete],
+    ['work after the report', [final, use('more', 'Read'), answer('more', { ok: true })], differs],
+    ['words after the report', [final, text('Дополнение.')], differs],
+    ['handback refused', [final, handback('h'), answer('h', { delivered: false })], incomplete],
+    ['handback failed', [final, handback('h'), { ...delivered('h'), is_error: true }], incomplete],
+    ['handback unanswered', [final, handback('h')], incomplete],
+    ['refused handback, then a plain report', [handback('h', { message: fenced(report) }), answer('h', { delivered: false }), final], incomplete],
+    ['changed report', [text(fenced(other))], differs],
+    ['report of another launch', [text(fenced({ ...report, launchId: other.launchId.replace(/^./, c => c === '0' ? '1' : '0') }))], differs],
+    ['two reports', [text(fenced(report) + '\n\n' + fenced(report))], differs],
+    ['pause instead of a report', [text('Пауза.')], incomplete],
+    ['new check after the report', [final, check], incomplete],
+    ['new check after the publication', [final, publication, text('Опубликовал.'), check], incomplete],
+    ['other instruction after the report', [final, original('Проверь ещё раз.')], incomplete],
+    ['report of another agent', [{ ...final, agentId: 'a2' }], /другому помощнику/],
+    ['report of another session', [{ ...final, sessionId: other.launchId }], /не подтвердила модель/],
+  ];
+  f.parent.push(f.call);
+  f.sync();
+  const log = f.base(f.agent) + '.jsonl';
+  // logs() writes the session and the agent of this pass; a foreign row keeps its own.
+  const journal = rows => f.logs([...start, ...rows], f.agent);
+  const script = write(path.join(f.root, 'cases.mjs'), `import fs from 'node:fs';
+import { verifyClaudeQaPassLog } from ${JSON.stringify(pathToFileURL(path.join(pack, 'scripts/qa-claude-verification.mjs')).href)};
+const { log, agent, launch, report, journals } = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+console.log(JSON.stringify(journals.map(text => { fs.writeFileSync(log, text); return verifyClaudeQaPassLog(log, agent, launch, report); })));`);
+  const results = ok(f.run([script, write(path.join(f.root, 'cases.json'),
+    { log, agent: f.agent, launch, report, journals: cases.map(([, rows]) => journal(rows)) })]));
+  assert.deepEqual(cases.map(([name, , reason], i) => [name, reason?.test?.(results[i].reason) ? reason : results[i].reason ?? null]),
+    cases.map(([name, , reason]) => [name, reason ?? null]));
+
+  // The command the orchestrator runs next takes the same journal.
+  write(log, journal([final]));
+  const cli = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name,
+    '--root', f.root, '--issue', task.id, '--head', head, '--launch-id', launch.id, ...args]);
+  const begin = () => cli('publication-claude-begin', '--agent-id', f.agent, '--log', log);
+  const turn = ok(begin());
+  assert.ok(turn.prompt.startsWith(qaPublicationTask(launch)));
+  ok(cli('publication-claude-end', '--token', turn.token));
+  write(log, journal([final, original(turn.prompt), text('Linear не ответил.')]));
+  assert.equal(ok(begin()).turn, 2);
+});
+
+test('MONO-1240: a record behind a symbolic link is refused with that reason', t => {
+  const f = fixture(t, 'claude');
+  const folder = path.dirname(f.pointer), real = folder + '-real';
+  fs.renameSync(folder, real);
+  fs.symlinkSync(real, folder);
+  refused(f.run([wb, 'product']), /символическую ссылку.*настоящий путь/, 1);
+  fs.unlinkSync(folder);
+  fs.mkdirSync(folder);
+  fs.symlinkSync(path.join(real, 'ready.json'), f.pointer);
+  refused(f.run([wb, 'product']), /символическую ссылку.*настоящий путь/, 1);
 });
 
 test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to a confirmed publication beside a Claude record', t => {
