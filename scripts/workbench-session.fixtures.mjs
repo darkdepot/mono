@@ -712,19 +712,20 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and secon
 });
 
 test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the models a Claude lead gets', async t => {
-  const { agentRoute } = await import('./agent-launch.mjs');
+  const { agentRoute, launchView } = await import('./agent-launch.mjs');
   const defaults = packDefaults().models.roles;
-  for (const outside of [false, true]) {
+  for (const [place, terminal, comms] of [['workbench'], ['cli', 'ghostty', ['/Users/operator/.local/bin/agy', '/bin/zsh']],
+    ['legacy', '', ['language_server', '/Applications/Antigravity.app/Contents/MacOS/Antigravity']]]) {
+    const outside = place !== 'workbench';
     const f = agyFixture(t, { outside });
-    if (outside) Object.assign(f.env, { TERM_PROGRAM: 'ghostty',
-      NODE_OPTIONS: '--import=' + pathToFileURL(chainStub(f.home, ['/Users/operator/.local/bin/agy', '/bin/zsh'])).href });
+    if (outside) Object.assign(f.env, { TERM_PROGRAM: terminal, NODE_OPTIONS: '--import=' + pathToFileURL(chainStub(f.home, comms)).href });
     const script = (name, ...args) => f.run([path.join(f.agyPack, 'scripts', name), ...args]);
     const check = (role, ...args) => ok(script('agent-launch.mjs', 'check', '--host', 'antigravity', '--role', role, '--config', f.file, ...args));
     const stage = () => ok(script('agent-launch.mjs', 'stage', '--role', 'stage-research', '--config', f.file, '--project', record.url,
       '--title', 'Demo', '--lead', 'orchestrator', '--open-target', 'other', '--open-model', 'other'));
 
     // Entry and state need no Claude session: the fixture has no ~/.claude at all.
-    assert.equal(script('workbench.mjs', 'host').stdout.trim(), outside ? 'cli' : 'workbench');
+    assert.equal(script('workbench.mjs', 'host').stdout.trim(), place);
     const { product, root } = ok(script('workbench.mjs', 'product'));
     assert.deepEqual([product, root], ['demo', f.root]);
 
@@ -741,6 +742,17 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
       }
       const { engine: opened, model: named, spawnAgent } = stage();
       assert.deepEqual([opened, named, Boolean(spawnAgent)], [engine, model, true]);
+      // QA on Antigravity is MONO-1226. QA, workers and review run where they do from a Claude chat.
+      if (engine === 'antigravity') continue;
+      const roles = ['qa', 'code-review', 'code-review-checker', 'worker-default', 'worker-complex'];
+      save(Object.fromEntries(roles.map(role => [role, choice])));
+      for (const role of roles) {
+        const view = host => launchView({ role, host, file: f.file, workbench: !outside });
+        const { route, problem } = await view('antigravity');
+        assert.deepEqual(route, (await view('claude-code')).route, `${role} ${model}`);
+        if (role === 'qa') assert.equal(problem, null, model);
+      }
+      if (outside) assert.equal(check('qa').mode, mode);
     }
     // An old config names a model without its program: it still runs where a Claude lead runs it.
     save({ scout: { model: 'sonnet' }, 'idea-helper': { model: 'claude-fixture' } });
