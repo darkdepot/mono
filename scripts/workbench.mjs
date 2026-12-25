@@ -11,11 +11,10 @@ import { home, root, hostKind, wbName, workbenchSession, processBudget, diagnost
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { checkLinearTarget, uuid } from './workbench-linear.mjs';
-import { inheritedPack } from './codex-entry.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { boundPackRoot, digest, isMain } from './runtime.mjs';
+import { boundPackRoot, digest, inheritedPack, isMain } from './runtime.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';

@@ -13,6 +13,7 @@ import {
   BOUND_PACK_ENV,
   atomicJson,
   durableDirectory,
+  inheritedPack,
   isMain,
   processTable,
   readJson,
@@ -306,17 +307,6 @@ function resultFromBinding(bound, { defaultSource, surface, inherited, codexHome
     sessionId,
     bindingFile: bound.file,
   };
-}
-
-// The release a parent task passed on through MONO_BOUND_PACK_ROOT; null when the variable is not set.
-export function inheritedPack(env = process.env) {
-  const value = env?.[BOUND_PACK_ENV];
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const packRoot = path.resolve(value.trim());
-  if (!stat(packRoot)?.isDirectory()) throw new Error(`привязанный каталог Mono отсутствует: ${packRoot}`);
-  const version = readVersionFile(packRoot);
-  if (!version) throw new Error(`в привязанном каталоге Mono отсутствует VERSION: ${packRoot}`);
-  return { packRoot, version };
 }
 
 export function resolveCodexTaskPack({
