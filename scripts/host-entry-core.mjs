@@ -1,11 +1,12 @@
 // Shared zero-external-dependency core for Claude Code and Antigravity stable entrypoints.
 // Imported directly by scripts/host-entry.mjs and scripts/pack-releases.mjs, and bundled verbatim
-// into each installed <entryDir>/resolve.mjs so standalone resolvers can never drift.
+// (with the function of its one local import) into each installed <entryDir>/resolve.mjs so standalone resolvers can never drift.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { monoHome } from './mono-home.mjs';
 
 export const HOST_ENTRY_SCHEMA = 1;
 export const BOUND_PACK_ENV = 'MONO_BOUND_PACK_ROOT';
@@ -139,7 +140,7 @@ function syncDir(dir) {
   } catch { /* best effort on platforms without dir fsync */ }
 }
 
-export const releasesRootDir = (home = os.homedir()) => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/releases');
+export const releasesRootDir = (home = os.homedir()) => path.join(monoHome(resolvedLocation(path.resolve(home))), 'releases');
 export const currentPointerPath = (home = os.homedir()) => path.join(releasesRootDir(home), 'current.json');
 export const bindingsRootDir = (home = os.homedir()) => path.join(releasesRootDir(home), 'bindings');
 export const agyConfigDir = (home = os.homedir()) => path.resolve(path.join(resolvedLocation(path.resolve(home)), '.gemini/config'));
@@ -447,7 +448,7 @@ export function resolveHostTaskPack({
     }
   }
 
-  // 3. Active side-by-side pointer (~/.mono-agent-workflow/releases/current.json) for new tasks.
+  // 3. Active side-by-side pointer (~/.mono/releases/current.json) for new tasks.
   const current = readCurrentReleasePointer(resolvedHome);
   if (current.found) {
     if (!current.valid) throw new Error(current.reason);

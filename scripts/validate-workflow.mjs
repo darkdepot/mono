@@ -16,6 +16,7 @@ import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
 import { renderAgentDefinition } from "./agent-launch.mjs";
 import { loadCatalog } from './skills-catalog.mjs';
 import { isShard, shardSections } from './test-fixtures/shard.mjs';
+import { monoHome } from "./mono-home.mjs";
 
 let root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Fixture watchers and roles never read the real Claude login or start the real CLI.
@@ -1266,9 +1267,9 @@ function validateIssueOwnerFixtures() {
   const owner = "00000000-0000-4000-8000-000000000001";
   const other = "00000000-0000-4000-8000-000000000002";
   const dir = createHostVerificationTemp();
-  const decisions = path.join(dir, ".mono-agent-workflow", "decisions");
+  const decisions = path.join(monoHome(dir), "decisions");
   fs.mkdirSync(decisions, { recursive: true });
-  recordProductCatalog(path.join(dir, ".mono-agent-workflow", "orchestrator"), { home: dir, env: {} });
+  recordProductCatalog(path.join(monoHome(dir), "orchestrator"), { home: dir, env: {} });
   const resolver = path.join(root, "scripts/resolve-issue-context.mjs");
   const run = (...args) => spawnSync(process.execPath, [resolver, ...args], { encoding: "utf8", env: { ...process.env, HOME: dir } });
   const writeJson = (name, value) => {

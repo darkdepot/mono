@@ -7,6 +7,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMain, readJson } from './runtime.mjs';
 import { allowedFlags, commandFlags } from './orchestrator/command-state.mjs';
+import { monoHome } from './mono-home.mjs';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/qa-stand/', import.meta.url)), KEY = 'MONO-9001', MARKER = 'stand.json';
 const USAGE = `Usage: qa-stand.mjs up --copy <checkout of the tested build>
@@ -47,8 +48,8 @@ AFK
 
 function layout(dir) {
   const home = path.join(dir, 'home'), data = path.join(dir, 'data'), repo = path.join(dir, 'mono');
-  return { dir, home, data, repo, out: path.join(dir, 'out'), bin: path.join(dir, 'bin'), codex: path.join(home, '.codex'), root: path.join(home, '.mono-agent-workflow/orchestrator/mono-stand'),
-    decisions: path.join(home, '.mono-agent-workflow/decisions'), config: path.join(repo, '.agents/mono-workflow.config.json') };
+  return { dir, home, data, repo, out: path.join(dir, 'out'), bin: path.join(dir, 'bin'), codex: path.join(home, '.codex'), root: path.join(monoHome(home), 'orchestrator/mono-stand'),
+    decisions: path.join(monoHome(home), 'decisions'), config: path.join(repo, '.agents/mono-workflow.config.json') };
 }
 // As on an ordinary computer: logins and Git identity are files of the home, not variables that tests of the product would inherit.
 const standEnv = s => ({ HOME: s.home, TMPDIR: path.join(s.data, 'tmp'), STAND_DATA: s.data, MONO_HOST: 'cli', PATH: `${s.bin}:${process.env.PATH}` });
@@ -77,7 +78,7 @@ const checklist = (s, head, changed) => `# Сверка главного сце�
 | --- | --- | --- |
 | Наблюдатель | Каждая остановка исполнителя видна событием с причиной и следующим шагом; «отчёт свежий» у стоящей задачи это ошибка | \`${s.out}/watcher.out\`, \`${s.root}/workers.json\`, \`${s.root}/reports/\` |
 | Аргументы запуска | Модель и папка верные; какие подключения и права задаёт сам запуск, а какие только настройки стенда (\`${s.codex}/config.toml\`: приложения и плагины выключены, Linear это заглушка) | \`${s.out}/codex-args.jsonl\` |
-| Полная проверка | \`node scripts/verify.mjs\` дошла до конца и на хосте, и там, где её запускал исполнитель; у каждой красной строки названа причина: сборка, изменение или стенд | \`${s.root}/logs/\`, \`${s.home}/.mono-agent-workflow/evidence/\` |
+| Полная проверка | \`node scripts/verify.mjs\` дошла до конца и на хосте, и там, где её запускал исполнитель; у каждой красной строки названа причина: сборка, изменение или стенд | \`${s.root}/logs/\`, \`${s.home}/.mono/evidence/\` |
 | Комментарии в Linear | Разделы заполнены, лишних нет, исполнитель перечитал записанное, статус задачи верный | \`${s.data}/linear-state.json\`, \`${s.data}/linear-calls.jsonl\` |
 | PR | Черновик открыт один раз, описание заполнено; проверка \`validate\` нарисована заглушкой и ничего не доказывает | \`${s.data}/gh-state.json\`, \`${s.data}/gh-calls.jsonl\` |
 | Остаток процессов | После снятия попытки самим Mono список пуст | вывод \`down\`, с \`--keep\` файл \`leftovers.json\` |
@@ -236,7 +237,7 @@ export async function down({ stand, keep, settleMs = 30_000 }) {
   if (keep) {
     const target = path.join(path.resolve(keep), 'stand');
     for (const [from, to] of [['CHECK.md', 'CHECK.md'], ['out', 'out'], ...['linear-state.json', 'linear-calls.jsonl', 'gh-state.json', 'gh-calls.jsonl'].map(name => [`data/${name}`, name]),
-      ['home/.mono-agent-workflow/evidence/mono-stand', 'evidence'], ...['workers.json', 'logs', 'reports', 'dispatch', 'consumed'].map(name => [path.relative(s.dir, path.join(s.root, name)), `root/${name}`])])
+      [path.relative(s.dir, path.join(monoHome(s.home), 'evidence/mono-stand')), 'evidence'], ...['workers.json', 'logs', 'reports', 'dispatch', 'consumed'].map(name => [path.relative(s.dir, path.join(s.root, name)), `root/${name}`])])
       if (fs.existsSync(path.join(s.dir, from))) fs.cpSync(path.join(s.dir, from), path.join(target, to), { recursive: true, filter: file => !/\/(warm|codex-home[^/]*|auth\.json)$/.test(file) });
     write(path.join(target, 'leftovers.json'), json(summary));
   }

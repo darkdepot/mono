@@ -40,7 +40,7 @@ function makeIsolatedCodexHome(t, prefix = 'mono-codex-entry-') {
   fs.mkdirSync(codexHome, { recursive: true });
 
   const makeReleaseDir = (version, commit) => {
-    const dir = path.join(home, '.mono-agent-workflow/releases', commit);
+    const dir = path.join(home, '.mono/releases', commit);
     fs.mkdirSync(path.join(dir, 'skills/ship'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'VERSION'), `${version}\n`);
     fs.writeFileSync(path.join(dir, 'skills/ship/SKILL.md'), `# ship v${version}\n`);

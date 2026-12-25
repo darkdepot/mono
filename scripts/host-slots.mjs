@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { processStartEpoch, tryDescriptorLock } from './runtime.mjs';
+import { monoHome } from './mono-home.mjs';
 
 export const HOST_SLOTS_DEFAULT = 2;
 export const SLOT_POLL_MS = 2000;
@@ -17,7 +18,7 @@ const UNWRITABLE = new Set(['EACCES', 'EPERM', 'EROFS']);
 
 export function hostSlotsDir(env = process.env) {
   if (env.MONO_HOST_SLOTS_DIR) return env.MONO_HOST_SLOTS_DIR;
-  return path.join(env.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), '.mono-agent-workflow'), 'host-slots');
+  return path.join(env.MONO_WORKFLOW_STATE_ROOT || monoHome(), 'host-slots');
 }
 export function hostSlotCount(env = process.env) {
   const value = Number(env.MONO_HOST_SLOTS);

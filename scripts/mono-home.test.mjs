@@ -1,0 +1,159 @@
+import './test-fixtures/orphan-guard.mjs';
+import './test-fixtures/decision-home.mjs'; // moves HOME and TMPDIR outside /tmp and the user temp, both writable for Codex
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { installCodexStableEntry } from './codex-entry.mjs';
+import { commentsPath, decisionRoots, evidenceStorage, readProductCatalogs, recordProductCatalog, workerGrants } from './decision-storage.mjs';
+import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
+import { currentName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder } from './mono-home.mjs';
+import { atomicJson, durableDirectory, findMonoStateRoot, readJson } from './runtime.mjs';
+
+const OLD = '.mono-agent-workflow', NEW = '.mono', PRODUCT = 'mono-agent-workflow';
+function makeHome(t) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-home-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+const folder = (home, ...names) => fs.mkdirSync(path.join(home, ...names), { recursive: true });
+const link = (home, name, target) => fs.symlinkSync(target, path.join(home, name));
+// The move of the next task: both levels renamed, the old names stay as links.
+function move(home) {
+  fs.rmSync(path.join(home, NEW), { force: true });
+  fs.renameSync(path.join(home, OLD), path.join(home, NEW));
+  link(home, OLD, NEW);
+  const installer = path.join(home, NEW, 'orchestrator', PRODUCT);
+  if (!fs.existsSync(installer)) return;
+  fs.renameSync(installer, path.join(home, NEW, 'orchestrator/mono'));
+  link(path.dirname(installer), PRODUCT, 'mono');
+}
+
+const LAYOUTS = [
+  ['a clean home', () => {}, NEW, 'mono'],
+  ['only the old folder', home => folder(home, OLD, 'orchestrator', PRODUCT), OLD, PRODUCT],
+  ['the old folder without an installer folder', home => folder(home, OLD), OLD, 'mono'],
+  ['the old folder and the short link', home => { folder(home, OLD, 'orchestrator', PRODUCT); link(home, NEW, OLD); }, OLD, PRODUCT],
+  ['~/.mono with a link at the old name', home => { folder(home, OLD, 'orchestrator', PRODUCT); move(home); }, NEW, 'mono'],
+  ['a link at the old name to ~/.mono without the orchestrator', home => { folder(home, NEW, 'decisions'); link(home, OLD, NEW); }, NEW, 'mono'],
+  ['a foreign ~/.mono with a registry', home => { folder(home, NEW, 'registry'); folder(home, OLD, 'orchestrator', PRODUCT); }, OLD, PRODUCT],
+  ['an empty old folder beside our ~/.mono', home => { folder(home, OLD); folder(home, NEW, 'orchestrator'); }, NEW, 'mono'],
+  ['two full folders', home => { folder(home, OLD, 'orchestrator', PRODUCT); folder(home, NEW, 'orchestrator', PRODUCT); }, NEW, PRODUCT],
+  ['the old folder is a link to another disk', home => { folder(home, 'disk/orchestrator', PRODUCT); link(home, OLD, 'disk'); }, OLD, PRODUCT],
+  ['that disk is not connected', home => link(home, OLD, 'disk'), OLD, 'mono'],
+];
+for (const [name, prepare, expected, installer] of LAYOUTS) {
+  test(`the Mono folder: ${name}`, t => {
+    const home = makeHome(t);
+    prepare(home);
+    const before = fs.readdirSync(home).sort();
+    assert.equal(monoHome(home), path.join(home, expected));
+    assert.equal(installerFolder(home), path.join(home, expected, 'orchestrator', installer));
+    assert.equal(productFolder(path.join(home, 'orchestrator'), 'demo'), path.join(home, 'orchestrator/demo'));
+    const shell = execFileSync('/bin/sh', ['-s'], { input: `set -eu\n${monoHomeShell}\nprintf '%s\\n' "$mono" "$installer"\n`, env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+    assert.deepEqual(shell.trim().split('\n'), [monoHome(home), installerFolder(home)], 'the shell of another machine follows the same rule');
+    assert.deepEqual(fs.readdirSync(home).sort(), before, 'the rule creates nothing');
+  });
+}
+
+test('the short link appears only beside a real old folder and never replaces anything', t => {
+  const home = makeHome(t), target = () => fs.readlinkSync(path.join(home, NEW));
+  linkShortName(home);
+  assert.deepEqual(fs.readdirSync(home), []);
+  folder(home, OLD, 'orchestrator');
+  linkShortName(home); linkShortName(home);
+  assert.equal(target(), OLD);
+  assert.equal(monoHome(home), path.join(home, OLD));
+  fs.rmSync(path.join(home, NEW));
+  folder(home, NEW, 'registry');
+  linkShortName(home);
+  assert.deepEqual(fs.readdirSync(path.join(home, NEW)), ['registry']);
+  linkShortName(path.join(home, 'missing')); // a failure is not an error
+});
+
+test('only the own link of Mono is rewritten', t => {
+  const home = makeHome(t), at = (...names) => path.join(home, ...names);
+  folder(home, OLD, 'orchestrator', PRODUCT);
+  link(home, NEW, OLD);
+  assert.equal(currentName(at(NEW, 'decisions/new.json')), at(OLD, 'decisions/new.json'));
+  assert.equal(currentName(at(OLD, 'x')), at(OLD, 'x'));
+  move(home);
+  assert.equal(currentName(at(OLD, 'orchestrator', PRODUCT, 'workers.json')), at(NEW, 'orchestrator/mono/workers.json'));
+  assert.equal(currentName(at('repo', PRODUCT)), at('repo', PRODUCT));
+  link(at(NEW), 'foreign', home);
+  assert.equal(currentName(at(OLD, 'foreign/x')), at(NEW, 'foreign/x'));
+  for (const value of [undefined, null, '', 'relative']) assert.equal(currentName(value), value);
+  assert.equal(findMonoStateRoot(at(OLD, 'orchestrator/demo')), at(NEW));
+  durableDirectory(at(NEW, 'logs'));
+  assert.ok(fs.existsSync(at(NEW, '.metadata_never_index')));
+});
+
+test('state saved with old paths works by both names after the move, and Codex gets no links', t => {
+  const home = makeHome(t), at = (...names) => path.join(home, ...names), env = {};
+  const root = at(OLD, 'orchestrator', PRODUCT), evidence = at(OLD, 'evidence', PRODUCT), worktree = at('worktree');
+  const reports = path.join(root, 'reports'), attempt = path.join(root, 'dispatch/M-1-a1');
+  for (const dir of [reports, evidence, attempt, worktree, at(OLD, 'decisions')]) fs.mkdirSync(dir, { recursive: true });
+  const grants = { workerWritableRoots: [reports, worktree], worktree, evidenceRoot: evidence, transport: 'codex-cli' };
+  atomicJson(path.join(attempt, 'pins.json'), { ...grants, root });
+  atomicJson(path.join(root, 'workers.json'), { 'M-1': { issue: 'M-1', attempt: 1, ...grants, pins: { file: path.join(attempt, 'pins.json') } } });
+  atomicJson(at(OLD, 'decisions/comments.json'), []);
+  recordProductCatalog(path.dirname(root), { home, env });
+  const saved = fs.readFileSync(path.join(root, 'workers.json'), 'utf8');
+  link(home, NEW, OLD);
+  const check = (real, installer) => {
+    for (const name of [OLD, NEW]) for (const last of new Set([PRODUCT, installer])) {
+      const given = at(name, 'orchestrator', last);
+      const rights = workerGrants(given, { home, env });
+      assert.ok(rights.includes(at(real, 'orchestrator', installer, 'reports')) && rights.includes(worktree));
+      for (const dir of rights.filter(dir => fs.existsSync(dir))) assert.equal(fs.realpathSync(dir), dir, 'a write permission through a link');
+      assert.equal(evidenceStorage(at(name, 'evidence', PRODUCT), rights, 'codex-cli', { home, env }), at(real, 'evidence', PRODUCT));
+      assert.equal(commentsPath(at(name, 'decisions/comments.json'), '--owner-comments', rights, { home }), at(real, 'decisions/comments.json'));
+      assert.throws(() => evidenceStorage(at(name, 'orchestrator', last, 'reports'), rights, 'codex-cli', { home, env }), /no overlapping grants/);
+    }
+    assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [at(real, 'orchestrator')]);
+    assert.equal(decisionRoots([], { home }).service, at(real, 'decisions'));
+  };
+  check(OLD, PRODUCT);
+  move(home);
+  check(NEW, 'mono');
+  assert.equal(fs.readFileSync(at(NEW, 'orchestrator/mono/workers.json'), 'utf8'), saved, 'saved records are not rewritten');
+  assert.throws(() => commentsPath(at('worktree/c.json'), '--owner-comments', [], { home }), error => error.message.includes(at(NEW, 'decisions')));
+  fs.symlinkSync(at(NEW, 'evidence'), at(NEW, 'linked'));
+  assert.throws(() => evidenceStorage(at(NEW, 'linked', PRODUCT), [], 'codex-cli', { home, env }), /without symlinks/);
+});
+
+test('command arguments reach a script with the real folder name', t => {
+  const home = makeHome(t), script = path.join(home, 'args.mjs');
+  folder(home, OLD, 'orchestrator');
+  link(home, NEW, OLD);
+  fs.writeFileSync(script, `await import(${JSON.stringify(path.join(import.meta.dirname, 'runtime.mjs'))}); console.log(JSON.stringify(process.argv.slice(2)));`);
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [script, ...args], { encoding: 'utf8' }));
+  assert.deepEqual(run('--root', path.join(home, NEW, 'orchestrator/x'), `--log=${path.join(home, NEW, 'a')}`, 'text about .mono'),
+    ['--root', path.join(home, OLD, 'orchestrator/x'), `--log=${path.join(home, OLD, 'a')}`, 'text about .mono']);
+});
+
+test('installed resolve.mjs files find the release on a clean, an old and a moved home', t => {
+  for (const [name, prepare, expected] of [LAYOUTS[0], LAYOUTS[1], LAYOUTS[3], LAYOUTS[4]]) {
+    const home = makeHome(t);
+    prepare(home);
+    const pack = path.join(home, expected, 'releases', 'a'.repeat(40)), claude = path.join(home, '.claude'), codex = path.join(home, '.codex');
+    for (const dir of [claude, codex, path.join(home, '.gemini/config'), path.join(pack, 'skills/ship')]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(pack, 'VERSION'), '1.0.0\n');
+    fs.writeFileSync(path.join(pack, 'skills/ship/SKILL.md'), '# ship\n');
+    // After a move the pointer still names the old path.
+    const pointer = expected === NEW && fs.existsSync(path.join(home, OLD)) ? pack.replace(`/${NEW}/`, `/${OLD}/`) : pack;
+    atomicJson(path.join(home, expected, 'releases/current.json'), { schema: 1, sequence: 1, version: '1.0.0', tag: 'v1.0.0', commit: 'a'.repeat(40), packRoot: pointer });
+    const scripts = [
+      [installClaudeStableEntry({ home, profileDir: claude }).resolverScript, '--host', 'claude'],
+      [installAgyStableEntry({ home }).resolverScript, '--host', 'agy'],
+      [installCodexStableEntry({ home, codexHome: codex }).resolverScript],
+    ];
+    for (const [script, ...args] of scripts) {
+      const found = JSON.parse(execFileSync(process.execPath, [script, 'resolve', '--home', home, '--skill', 'ship', ...args], { env: { HOME: home, PATH: process.env.PATH }, encoding: 'utf8' }));
+      assert.equal(fs.realpathSync(found.packRoot), pack, `${name}: ${script}`);
+      assert.equal(found.version, '1.0.0');
+    }
+  }
+});

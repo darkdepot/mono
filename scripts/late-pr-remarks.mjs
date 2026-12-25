@@ -6,6 +6,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { currentName } from './mono-home.mjs';
 import process from 'node:process';
 import { promisify } from 'node:util';
 import { atomicJson, canonical, digest, identity, IDENTITY_FIELDS, isMain, readJson, resolvedLocation, validateEvidenceGrants, withLockSync } from './runtime.mjs';
@@ -484,9 +485,9 @@ export const lateRemarksFile = root => path.join(root, 'late-remarks.json');
 export const lateRemarksLockFile = root => path.join(root, 'late-remarks.lock');
 
 const expandHomePath = value =>
-  typeof value === 'string' && (value === '~' || value.startsWith('~/')) && process.env.HOME
+  currentName(typeof value === 'string' && (value === '~' || value.startsWith('~/')) && process.env.HOME
     ? path.join(process.env.HOME, value.slice(1))
-    : value;
+    : value);
 const isoOrNull = value => {
   if (typeof value !== 'string' || !value.trim()) return null;
   const ms = Date.parse(value);

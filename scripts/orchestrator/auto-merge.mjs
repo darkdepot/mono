@@ -33,6 +33,7 @@ import { inFlight, readLedger } from '../review-rounds.mjs';
 import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
 import { enqueueIssueMerged, resolveOutboxRoot } from '../linear-sync.mjs';
 import { extractIssueKey } from '../speed-report.mjs';
+import { monoHome } from '../mono-home.mjs';
 
 const SHA40 = /^[a-f0-9]{40}$/;
 export const AUTO_MERGE_POLL_CI_MS = 15_000;
@@ -512,7 +513,7 @@ function attemptEvidenceContext(entry, config, options = {}) {
     config?.orchestration?.dispatch?.evidenceRoot ??
     (() => {
       const slug = productId(config);
-      return slug ? path.join(os.homedir(), '.mono-agent-workflow/evidence', slug) : null;
+      return slug ? path.join(monoHome(), 'evidence', slug) : null;
     })();
   const grants = pins?.workerWritableRoots ?? entry?.workerWritableRoots ?? undefined;
   return { pins, evidenceRoot, grants };

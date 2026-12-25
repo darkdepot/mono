@@ -4,6 +4,7 @@
 // deploy.lock, dispatch.lock and launch.lock (the order of deploy and landing bookkeeping).
 import fs from "node:fs";
 import path from "node:path";
+import { currentName } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -236,7 +237,7 @@ function attemptProcesses(root, issue, attempt, entry) {
 }
 function hostRuns(root, issue, attempt) {
   const pins = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
-  return hostRunsInProgress(root).map(marker => ({ marker, state: readJson(marker) })).filter(({ state }) => state.pinsFile === pins && state.group !== null)
+  return hostRunsInProgress(root).map(marker => ({ marker, state: readJson(marker) })).filter(({ state }) => currentName(state.pinsFile) === pins && state.group !== null)
     .map(({ marker, state }) => ({ name: `host check ${path.basename(marker, ".running")}`, host: true, group: state.group, procStart: state.procStart ?? null, procStartEpoch: state.procStartEpoch ?? null }));
 }
 function collectorHolder(root, issue, attempt) {
@@ -580,12 +581,12 @@ function checkRetirement(owner, options, files, entry, plan) {
   function check(row) {
     allowed(row?.stage === "mono-deliver" && row.issue === issue && row.attempt === attempt &&
       row.product_name === owner.product && row.config === owner.config && row.worktree === worktree &&
-      row.dispatchFile === path.join(dir, "dispatch.md") && row.pins?.file === file);
+      currentName(row.dispatchFile) === path.join(dir, "dispatch.md") && currentName(row.pins?.file) === file);
     physical(file);
     const data = fs.readFileSync(file);
     allowed(crypto.createHash("sha256").update(data).digest("hex") === row.pins.digest);
     const pins = JSON.parse(data);
-    allowed(pins.product === owner.product && path.resolve(pins.root) === root && pins.worktree === worktree &&
+    allowed(pins.product === owner.product && path.resolve(currentName(pins.root)) === root && pins.worktree === worktree &&
       pins.shipRepo?.toLowerCase() === owner.workbench.repository &&
       (!pins.workbench || canonical(pins.workbench.binding) === canonical(owner.workbench)));
   }

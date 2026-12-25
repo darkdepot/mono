@@ -848,10 +848,10 @@ async function runSecondVoice(options) {
   if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала и файл задания');
   const log = path.resolve(options.log), prompt = path.resolve(options.prompt);
   const { service } = decisionRoots(grants);
-  if (path.dirname(log) !== service) throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
+  if (path.dirname(log) !== service) throw new Error('second-voice --log: use a new file in ' + service);
   protectedLocation(log, 'second-voice --log', grants);
   if (path.dirname(prompt) !== service || fs.realpathSync(prompt) !== prompt)
-    throw new Error('second-voice --prompt: save the draft in ~/.mono-agent-workflow/decisions');
+    throw new Error('second-voice --prompt: save the draft in ' + service);
   protectedInput(prompt, 'second-voice --prompt', grants);
   const cwd = decisionScratch('mono-second-voice-', grants);
   try {

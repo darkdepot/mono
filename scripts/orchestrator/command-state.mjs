@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { normalizeShipBinding, shipBinding } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
+import { currentName } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { commentsPath, decisionScratch, protectedInput, workerGrants } from "../decision-storage.mjs";
 import { execFileSync } from "node:child_process";
@@ -268,7 +269,7 @@ function qaConfig(root, entry, provided) {
     const launchFile = path.join(path.dirname(entry.pins.file), 'spawn.json');
     if (fs.existsSync(launchFile)) {
       const launch = readJson(launchFile);
-      if (launch.root !== root || launch.issue !== entry.issue || launch.attempt !== entry.attempt ||
+      if (currentName(launch.root) !== root || launch.issue !== entry.issue || launch.attempt !== entry.attempt ||
           launch.worktree !== entry.worktree || canonical(launch.pins) !== canonical(entry.pins))
         throw new Error('QA: host configuration launch identity mismatch');
       file = launch.config;
@@ -295,7 +296,7 @@ export function attemptDeployContext(root, entry, report, overrides = {}) {
     const launchFile = path.join(path.dirname(entry.pins.file), "spawn.json");
     if (fs.existsSync(launchFile)) {
       const launch = readJson(launchFile);
-      const launchRoot = typeof launch.root === "string" && path.isAbsolute(launch.root) ? path.resolve(launch.root) : launch.root;
+      const launchRoot = typeof launch.root === "string" && path.isAbsolute(launch.root) ? path.resolve(currentName(launch.root)) : launch.root;
       if (launchRoot !== normalizedRoot || launch.issue !== entry.issue || launch.attempt !== entry.attempt ||
           launch.worktree !== entry.worktree || canonical(launch.pins) !== canonical(entry.pins))
         throw new Error("deploy: host configuration launch identity mismatch");
@@ -465,7 +466,7 @@ export function checkCollectionRequest(request, { checkHistory = true } = {}) {
   const pins = effectivePins(entry);
   if (admission && admission.requestDigest !== requestDigest(request)) requestMismatch("admission", "the admitted round request for collectionId");
   const expected = collectionPinsBinding(entry);
-  if (expected.file !== path.join(root, "dispatch", `${entry.issue}-a${entry.attempt}`, "pins.json")) requestMismatch("pins.file", "registered dispatch pins file");
+  if (currentName(expected.file) !== path.join(root, "dispatch", `${entry.issue}-a${entry.attempt}`, "pins.json")) requestMismatch("pins.file", "registered dispatch pins file");
   if (!request.pins) requestMismatch("pins", expected);
   if (request.pins.file !== expected.file) requestMismatch("pins.file", expected.file);
   if (canonical(request.pins) !== canonical(expected)) requestMismatch("pins.digest", expected.digest);

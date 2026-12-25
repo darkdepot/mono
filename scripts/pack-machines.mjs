@@ -1,21 +1,22 @@
 // Installs a Mono release on the user's other machines over ssh. The list lives outside the pack in
-// ~/.mono-agent-workflow/machines.json; without it nothing here runs. Each machine updates itself with
+// ~/.mono/machines.json; without it nothing here runs. Each machine updates itself with
 // its own background job, so an unreachable machine never affects the local update.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { parseGithubRepo, readAndValidateReleaseRecord, releaseVerificationFile, resolveCommit, resolveTree } from './pack-release.mjs';
+import { monoHome, monoHomeShell } from './mono-home.mjs';
 
 const SSH_TIMEOUT_MS = 15 * 60_000;
 // Set for the remote command, so machines that list each other do not start an endless exchange.
 const LOCAL_ONLY_ENV = 'MONO_UPDATE_THIS_MACHINE_ONLY';
 // Names the checkout made for this very `enqueue`; the update removes it once the version is installed.
 export const OWN_COPY_ENV = 'MONO_UPDATE_OWN_COPY';
-export const releaseCopiesDir = home => path.join(home, '.mono-agent-workflow/release-copies');
+export const releaseCopiesDir = home => path.join(monoHome(home), 'release-copies');
 
 const quote = value => `'${String(value).replaceAll("'", `'\\''`)}'`;
-export const machinesFile = home => path.join(home, '.mono-agent-workflow/machines.json');
+export const machinesFile = home => path.join(monoHome(home), 'machines.json');
 
 export function readMachines(home, env = process.env) {
   const file = machinesFile(home);
@@ -45,14 +46,14 @@ function runRemote(machine, script, env) {
       'set -eu',
       `export ${LOCAL_ONLY_ENV}=1`,
       ...(machine.path ? [`export PATH=${quote(machine.path)}:"$PATH"`] : []),
-      script, '',
+      monoHomeShell, script, '',
     ].join('\n'));
   });
 }
 
 const remoteRoot = machine => {
   const at = (machine.args ?? []).indexOf('--root');
-  return at >= 0 ? quote(machine.args[at + 1]) : '"$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"';
+  return at >= 0 ? quote(machine.args[at + 1]) : '"$installer"';
 };
 
 function deliveryScript(machine, request, { commit, tree, url, record }, copy) {
@@ -64,7 +65,7 @@ function deliveryScript(machine, request, { commit, tree, url, record }, copy) {
     ...(machine.args ?? []),
   ];
   return `
-copy="$HOME/.mono-agent-workflow/release-copies/${copy}"
+copy="$mono/release-copies/${copy}"
 mkdir -p "\${copy%/*}"
 mkdir "$copy"
 trap 'rm -rf "$copy"' EXIT # nobody else knows this new folder until the request exists
@@ -121,8 +122,8 @@ export async function machineStatuses(sent, { home, env = process.env }) {
       // A finished update has removed its copy: then the installed version answers.
       const status = await runRemote(machine, `
 ask() { node "$1/scripts/pack-update.mjs" status --root ${remoteRoot(machine)} --request-id ${quote(row.requestId)}; }
-ask "$HOME/.mono-agent-workflow/release-copies/${row.copy}" ||
-  ask "$(node -p 'require(process.env.HOME + "/.mono-agent-workflow/releases/current.json").packRoot')" || true`, env);
+ask "$mono/release-copies/${row.copy}" ||
+  ask "$(node -p 'require(process.argv[1]).packRoot' "$mono/releases/current.json")" || true`, env);
       return { machine: row.machine, requestId: row.requestId, state: status.state, selected: status.selected ?? null, summary: status.summary ?? status.reason };
     } catch (error) {
       return { machine: row.machine, requestId: row.requestId, state: null, summary: `состояние неизвестно: ${error.message}` };

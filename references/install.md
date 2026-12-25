@@ -401,7 +401,7 @@ against the known repository and a previously verified release commit.
 git -C "$copy" rev-parse --show-toplevel
 git -C "$copy" config --local --get-all remote.origin.url
 git -C "$copy" merge-base --is-ancestor "$anchor" HEAD
-PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+PRODUCT_STATE="$(node "$TAG_COPY/scripts/mono-home.mjs" installer)"
 registry="$PRODUCT_STATE/workbench/products.json"
 node "$TAG_COPY/scripts/workbench-products.mjs" "$registry"
 ```
@@ -470,7 +470,7 @@ already match, a compatible standalone run prepares roles without changing
 plugins, waiting for an open Codex client or restarting neighboring watchers.
 
 ```bash
-PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+PRODUCT_STATE="$(node "$TAG_COPY/scripts/mono-home.mjs" installer)"
 node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
   --tag "v$RELEASE_VERSION" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG" \
   --issue "$RELEASE_ISSUE"

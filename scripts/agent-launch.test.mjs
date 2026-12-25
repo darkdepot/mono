@@ -755,12 +755,12 @@ if (args.includes('auth')) {
       f.write(CHOICES_FILE, config({ 'second-voice': { engine, model, effort: 'low' } }));
       const auth = f.write('codex-home/auth.json', {});
       for (const [promptText, reason] of [['stop with SIGTERM', 'остановлен сигналом SIGTERM'], ['exit with code 1', 'вернул код 1']]) {
-        const prompt = path.join(os.homedir(), '.mono-agent-workflow/decisions/prompt.md');
+        const prompt = path.join(os.homedir(), '.mono/decisions/prompt.md');
         fs.mkdirSync(path.dirname(prompt), { recursive: true });
         fs.writeFileSync(prompt, promptText);
         const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', host,
           '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
-          '--log', path.join(os.homedir(), '.mono-agent-workflow/decisions', engine + promptText + '.jsonl')], {
+          '--log', path.join(os.homedir(), '.mono/decisions', engine + promptText + '.jsonl')], {
           cwd: f.dir, encoding: 'utf8', timeout: 120_000,
           env: { ...process.env, PATH: path.dirname(binary) + path.delimiter + process.env.PATH,
             CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -886,13 +886,13 @@ if (engine === 'claude') {
 }
 `;
   for (const engine of ['claude', 'codex']) fs.chmodSync(f.write('bin/' + engine, fake(engine)), 0o700);
-  const prompt = path.join(os.homedir(), '.mono-agent-workflow/decisions/prompt.md');
+  const prompt = path.join(os.homedir(), '.mono/decisions/prompt.md');
   fs.mkdirSync(path.dirname(prompt), { recursive: true });
   fs.writeFileSync(prompt, 'Сверь договор и черновик.');
   const file = f.write(CONFIG_FILE, config({}));
   const choose = route => f.write(CHOICES_FILE, config({ 'second-voice': route }));
   let runs = 0;
-  const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions'), draft = prompt, roots = []) => {
+  const run = (host, family, state, dir = path.join(os.homedir(), '.mono/decisions'), draft = prompt, roots = []) => {
     f.write('mode', state);
     return spawnSync(process.execPath, ['--import', terminal, '--import', observeTimeout, launcher, 'second-voice', '--host', host,
       '--author-family', family, '--config', file, '--prompt', draft, '--log', path.join(dir, `run-${++runs}.jsonl`), ...roots,
@@ -1574,7 +1574,7 @@ test('MONO-1223: Antigravity goes on with its model under either name and keeps 
 const helperChoices = { codex: { engine: 'codex', model: defaults.roles.scout.gpt.model, effort: 'low' }, claude: { engine: 'claude', model: other, effort: 'low' },
   antigravity: { engine: 'antigravity', model: 'gemini-4-neon', effort: 'low' } };
 function helperFixture(t) {
-  const f = stageFixture(t), decisions = path.join(os.homedir(), '.mono-agent-workflow/decisions');
+  const f = stageFixture(t), decisions = path.join(os.homedir(), '.mono/decisions');
   let runs = 0;
   const run = (command, role, choice, { host = claudeHost, where = 'cli', author = 'gpt' } = {}) => {
     const dir = role === 'second-voice' ? decisions : f.dir, name = `${path.basename(f.dir)}-${++runs}`, prompt = path.join(dir, name + '.md');

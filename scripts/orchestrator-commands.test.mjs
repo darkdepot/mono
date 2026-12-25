@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { monoHome } from "./mono-home.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, spawnSync, execFile, execFileSync } from "node:child_process";
@@ -34,7 +35,7 @@ const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: t
 // MONO-548: an issue-only start re-verifies the owner on a fresh comment read (RetrieveEntities shape).
 const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture", fingerprint = "", start = "сейчас") => ({ id, createdAt: at, author: { id: author },
   body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: ${start}\nOwner principal: ${author}` });
-const protectedComment = name => path.join(os.homedir(), ".mono-agent-workflow", "decisions", name);
+const protectedComment = name => path.join(monoHome(), "decisions", name);
 const ownerComments = (file, comments) => { write(file, { comments }); return file; };
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout.trim(); };
 const issueFor = ids => `# Покрытие PRD/Spec\n${ids}\n`;
@@ -1132,7 +1133,7 @@ test("installed command workflow on scratch: refusals, dispatch, sessions, round
       for (const args of [[spawnScript, "--request", saved], [command, ...laneOptions.slice(0, -2)]]) {
         const refused = run(process.execPath, [...args, ...extra]);
         assert.notEqual(refused.status, 0);
-        assert.ok(refused.stderr.includes(flag) && refused.stderr.includes(".mono-agent-workflow/decisions"), refused.stderr);
+        assert.ok(refused.stderr.includes(flag) && refused.stderr.includes(path.join(monoHome(), "decisions")), refused.stderr);
       }
     }
     assert.match(retrySmall(), /Источник requires absolute --source-comments/u);

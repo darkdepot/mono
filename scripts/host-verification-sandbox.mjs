@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, readJson, samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
 import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount, verificationTemp } from "./decision-storage.mjs";
+import { monoHome } from "./mono-home.mjs";
 
 // /usr/bin/git's Xcode wrapper uses this cache even when a test changes HOME and TMPDIR.
 const XCRUN_CACHE = '^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$';
@@ -125,7 +126,7 @@ const QUEUE_WAIT_MS = 15 * 60 * 1000;
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 let queueFd = null;
 function inDiskQueue(action) {
-  const queue = path.join(fs.realpathSync(os.userInfo().homedir), '.mono-agent-workflow', 'verification-disk-queue');
+  const queue = path.join(monoHome(fs.realpathSync(os.userInfo().homedir)), 'verification-disk-queue');
   fs.mkdirSync(queue, { recursive: true, mode: 0o700 });
   const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   try {
@@ -394,7 +395,7 @@ export function sandboxBootId(platform = process.platform) {
 
 export function sandboxProbeCacheFile(env = process.env) {
   if (env?.MONO_SANDBOX_PROBE_CACHE) return env.MONO_SANDBOX_PROBE_CACHE;
-  const stateRoot = env?.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), ".mono-agent-workflow");
+  const stateRoot = env?.MONO_WORKFLOW_STATE_ROOT || monoHome();
   return path.join(stateRoot, "sandbox-probe.json");
 }
 

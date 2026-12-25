@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { attemptState } from "./orchestrator/command-state.mjs";
 import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
 import { requireCompatiblePack, packLayout, isMain, isSameOrAncestorPath, resolvedLocation, processTable, processStart } from "./runtime.mjs";
+import { monoHome } from './mono-home.mjs';
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
 const PACK_TREE_KINDS = new Set(["plain", "git", "claude", "codex", "agy"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
@@ -487,7 +488,7 @@ export function verifyQuiescence(control, workers) {
   if (blockers.length > 0) fail(`not quiescent: ${blockers.join("; ")}`);
 }
 
-export function updateBlockers(folder, productsRoot = path.join(os.homedir(), '.mono-agent-workflow/orchestrator'), options = {}) {
+export function updateBlockers(folder, productsRoot = path.join(monoHome(), 'orchestrator'), options = {}) {
   const blockers = [], unknown = [];
   if (!fs.existsSync(productsRoot)) return { blockers, unknown };
   for (const product of fs.readdirSync(productsRoot, { withFileTypes: true }).filter(entry => entry.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {

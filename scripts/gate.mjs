@@ -30,6 +30,7 @@ import {
 } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, pinsHistoryFloorNs, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
+import { monoHome } from "./mono-home.mjs";
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -1311,7 +1312,7 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
       if (!fs.lstatSync(productCatalogsFile(), { throwIfNoEntry: false })) {
         const bootstrapCatalog = pins?.root
           ? path.dirname(protectedLocation(pins.root, "product root", []))
-          : path.join(os.homedir(), ".mono-agent-workflow", "orchestrator");
+          : path.join(monoHome(), "orchestrator");
         recordProductCatalog(bootstrapCatalog);
       }
       const grants = [...(pins?.workerWritableRoots ?? []), ...workerGrants(pins?.root)];
@@ -3230,7 +3231,7 @@ preflight request: {product,collectionId,root,worktree,head,issue?,skillsRoot,ri
   Worker only: collect:false, reads <evidenceRoot>/<head>.json without creating files.
   Registered attempts require their dispatch pins in every collection request.
   Pending worker collection exits 2 with publishRequest; write exactly that request as the round request (delivery-state.mjs wait-round). Pass exits 0; refusal exits 1.
-  Use ~/.mono-agent-workflow/evidence/<product>/ outside EVERY worker-writable root,
+  Use ~/.mono/evidence/<product>/ outside EVERY worker-writable root,
   including worktree, orchestrator root and additional workerWritableRoots. Pin that list in dispatch.
   workerVerification: the worker's own run of the pinned full verification on this head; a receipt passes only with exitCode 0 on its head.
   collect:true runs the read-only review round first (reviewer and checker from different model families, both CLIs logged in by subscription),

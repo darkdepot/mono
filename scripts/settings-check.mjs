@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { productFolder } from './mono-home.mjs';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
@@ -133,7 +134,7 @@ function collectReadersInventory({ repo, config, home = os.homedir(), env = proc
   try { places.push(...productWorktrees(repo)); } catch (error) { pushUnique(earlyWaits, error.message); }
   // The product's registry: attempts that have not landed, and the profiles of their pack folders.
   const product = productId(config);
-  const registryRoot = root ?? (product ? path.join(stateRoot(env), 'orchestrator', product) : null);
+  const registryRoot = root ?? (product ? productFolder(path.join(stateRoot(env), 'orchestrator'), product) : null);
   let workers = {};
   if (registryRoot && fs.existsSync(path.join(registryRoot, 'workers.json'))) {
     try { workers = readJson(path.join(registryRoot, 'workers.json')); if (!object(workers)) throw new Error('not an object'); }
@@ -644,7 +645,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     const targetRefusal = ciVerificationTargetRefusal(config.deploy);
     if (!delivery.releaseVerification || targetRefusal) {
       const productSlug = productId(input.main);
-      const registryRoot = root ?? (productSlug ? path.join(stateRoot(env), 'orchestrator', productSlug) : null);
+      const registryRoot = root ?? (productSlug ? productFolder(path.join(stateRoot(env), 'orchestrator'), productSlug) : null);
       const activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : [];
       if (activeCi.length) {
         const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ''}`).join(', ');
@@ -755,7 +756,7 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
         catch (error) { throw choiceRefusal(error.message); }
         const beforeCi = before.orchestration?.delivery?.ciVerification != null || input.main.orchestration?.delivery?.ciVerification != null;
         const productSlug = productId(after) ?? productId(input.main);
-        const registryRoot = root ?? (productSlug ? path.join(stateRoot(env), 'orchestrator', productSlug) : null);
+        const registryRoot = root ?? (productSlug ? productFolder(path.join(stateRoot(env), 'orchestrator'), productSlug) : null);
         let activeCi = [];
         if (beforeCi || !nextDelivery.releaseVerification || Object.keys(values).some(key => key === 'deploy' || key.startsWith('deploy.'))) {
           try { activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : []; }

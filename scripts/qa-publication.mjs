@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { currentName } from './mono-home.mjs';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
@@ -93,7 +94,7 @@ function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
     // continuing or confirming a publication.
     const legacy = historical && state === installerState && launch.workbench &&
       !Object.hasOwn(launch.workbench, 'root') && /^mono-mono-wb-[a-f0-9]{20}-qa$/.test(launch.agent);
-    need((launch.agent === 'mono:qa' || wbName(launch.agent)) && (legacy || launch.workbench?.root === state) &&
+    need((launch.agent === 'mono:qa' || wbName(launch.agent)) && (legacy || currentName(launch.workbench?.root) === state) &&
       launch.workbench.order?.target?.issue === issue, 'Workbench: другое состояние или поручение QA');
   }
   checkVideoPlan(launch, dir);

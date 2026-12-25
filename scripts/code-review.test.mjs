@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { monoHome } from './mono-home.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
@@ -1745,7 +1746,7 @@ test('MONO-792: the reviewer receives the entire urgent bot message in ordinary 
 
 test('Claude checker can open the pinned export and S9 peer grants block review', async t => {
   const f = fixture(t), runner = responder({ findings: [sample] });
-  const service = path.join(os.homedir(), '.mono-agent-workflow', 'decisions');
+  const service = path.join(monoHome(), 'decisions');
   const trees = path.join(os.homedir(), '.mono-review-trees');
   for (const grant of [service, path.join(trees, 'nested')]) {
     const refused = await runReviewRound({ ...f.request, workerWritableRoots: [grant] }, runner);

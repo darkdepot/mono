@@ -24,6 +24,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { commentsPath, evidenceStorage, protectedInput, workerGrants } from "./decision-storage.mjs";
 import path from "node:path";
+import { currentName } from "./mono-home.mjs";
 import process from "node:process";
 import { readConfigFile, releasePolicy, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
@@ -732,7 +733,7 @@ function reviewSmallFixFinding(root, [, issue, attempt, runId, key]) {
   }
   if (receipt?.producer !== REVIEW_PRODUCER) throw new Error(`receipt.producer must be ${REVIEW_PRODUCER}`);
   if (receipt.runId !== runId) throw new Error("receipt.runId must match the named receipt");
-  if (receipt.pins?.file !== pinsFile) throw new Error("receipt.pins.file must match the named Issue and attempt");
+  if (currentName(receipt.pins?.file) !== pinsFile) throw new Error("receipt.pins.file must match the named Issue and attempt");
   if (receipt.consistency?.passed !== true || receipt.consistency.error !== null)
     throw new Error("receipt.consistency must confirm a consistent review round");
   const { successors, record } = receipt.review ?? {};

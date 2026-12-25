@@ -16,6 +16,7 @@ import { registrations, selectProduct, checkProduct, checkTeamTargets } from './
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
+import { installerFolder, monoHome } from './mono-home.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -168,7 +169,7 @@ function verifyBundles(bundles) {
 }
 
 export function workbenchLocation({ home, root, config = null, profiles: extra = [], removePlaces = [], env = {} }, installedReady) {
-  const state = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const state = installerFolder(home);
   let productRoot = null;
   if (config) {
     const raw = readJson(config);
@@ -573,7 +574,7 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
   requireState(realPlugin === expectedDir && stat(realPlugin)?.isDirectory(),
     'неверный путь пакета Antigravity ' + pluginDir);
   if (!releaseSupportsAntigravity(realPlugin, expected)) return null;
-  const expectedRoot = path.join(realHome, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const expectedRoot = installerFolder(realHome);
   requireState(fs.realpathSync(root) === expectedRoot, 'неверная папка состояния Workbench');
   const lockFile = path.join(path.dirname(root), 'pack-install.lock');
   return await withLock(lockFile, () => {
@@ -620,13 +621,13 @@ function workbenchProfileAgents(location, ready) {
 }
 
 // Move unchanged mono-*-wb-*.md role files whose SHA-256 matches workbench/agent-files.json
-// into ~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/. Never deletes files,
+// into ~/.mono/archive/agent-files/<date>/<profile>/. Never deletes files,
 // skips anything modified, foreign, or referenced in any product's workers.json.
 export function archiveLegacyAgentFiles({ location, ready, productRoots = [], now = new Date() }) {
   if (!location?.home || !location?.root || !ready) return { archiveDir: null, archivedCount: 0, keptCount: 0 };
   const { realHome, profiles, allowedOwners } = workbenchProfileAgents(location, ready);
   const parsedDate = now instanceof Date ? now : new Date(now);
-  const archiveRoot = path.join(realHome, '.mono-agent-workflow/archive/agent-files', (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate).toISOString().slice(0, 10));
+  const archiveRoot = path.join(monoHome(realHome), 'archive/agent-files', (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate).toISOString().slice(0, 10));
   let ledgerFiles = null;
   try {
     const parsed = JSON.parse(readRegularFile(agentFilesLedgerPath(location.root)) ?? 'null');
@@ -1199,7 +1200,7 @@ function readVerifiedBoundPack(explicitBound = null, env = process.env) {
 // The pointer, journal and caches are shared. Settings and roles are local.
 export function verifyWorkPair(cwd, expected, profile, before = Infinity, options = {}) {
   const home = fs.realpathSync(os.homedir());
-  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const root = installerFolder(home);
   const file = path.join(root, 'workbench/ready.json');
   const saved = expected ? undefined : contents(file);
   if (saved === null) throw new Error(NOT_INSTALLED);

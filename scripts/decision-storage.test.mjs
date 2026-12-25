@@ -152,7 +152,7 @@ test('S9 #2: missing, symlinked, hard-linked, or grant-overlapping product-catal
   const catFile = productCatalogsFile(home);
   recordProductCatalog(catalogA, { home, env: {} });
   assert.deepEqual(readProductCatalogs([], { home }).catalogs, [
-    path.join(home, '.mono-agent-workflow', 'orchestrator'),
+    path.join(home, '.mono', 'orchestrator'),
     catalogA,
   ]);
   assert.equal(fs.lstatSync(catFile).mode & 0o777, 0o600);
@@ -173,11 +173,11 @@ test('S9 #2: missing, symlinked, hard-linked, or grant-overlapping product-catal
 
   // Catalog file overlapping worker grant refused (including /System/Volumes/Data spelling).
   assert.throws(
-    () => workerGrants(rootA, { home, proposed: [path.join(home, '.mono-agent-workflow')], platform: 'darwin' }),
+    () => workerGrants(rootA, { home, proposed: [path.join(home, '.mono')], platform: 'darwin' }),
     /product catalogs must be outside/,
   );
   assert.throws(
-    () => workerGrants(rootA, { home, proposed: ['/System/Volumes/Data' + path.join(home, '.mono-agent-workflow')], platform: 'darwin' }),
+    () => workerGrants(rootA, { home, proposed: ['/System/Volumes/Data' + path.join(home, '.mono')], platform: 'darwin' }),
     /product catalogs must be outside/,
   );
   // Direct grant on a catalog root itself is also refused.
@@ -196,13 +196,13 @@ test('MONO-1236: the product catalog lives in the state root, and without the va
   const env = { MONO_WORKFLOW_STATE_ROOT: state };
   recordProductCatalog(catalog, { home, env });
   assert.equal(fs.existsSync(path.join(state, 'product-catalogs.json')), true);
-  assert.equal(fs.existsSync(path.join(home, '.mono-agent-workflow')), false);
+  assert.equal(fs.existsSync(path.join(home, '.mono')), false);
   assert.doesNotThrow(() => workerGrants(product, { home, env }));
   assert.throws(() => workerGrants(product, { home, env: {} }), /product catalog file missing/);
   const stamp = localGrantStamp(product, { home, env });
   recordProductCatalog(path.join(dir, 'other'), { home, env });
   assert.notEqual(localGrantStamp(product, { home, env }), stamp, 'the launch notices a changed catalog');
-  assert.equal(productCatalogsFile(home, {}), path.join(home, '.mono-agent-workflow', 'product-catalogs.json'));
+  assert.equal(productCatalogsFile(home, {}), path.join(home, '.mono', 'product-catalogs.json'));
 });
 
 test('S9 #3: unregistered --root, --delivery-root, and --products-root are rejected immediately', t => {
@@ -247,7 +247,7 @@ test('S9 #1: workerGrants reads live attempts across peer catalogs without touch
   recordProductCatalog(catalogB, { home, env: {} });
 
   // Active worker in peer catalog B grants write to decisions storage: seen even without --root (agent-launch) or from catalog A (gate/code-review/remark-check).
-  const decisionsDir = path.join(home, '.mono-agent-workflow', 'decisions');
+  const decisionsDir = path.join(home, '.mono', 'decisions');
   atomicJson(path.join(prodB, 'workers.json'), {
     'B-1': {
       issue: 'B-1',
@@ -462,7 +462,7 @@ process.exit(12);`;
   assert.equal(fs.existsSync(catFile), true);
   assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [
     path.join(customState, 'orchestrator'),
-    path.join(home, '.mono-agent-workflow', 'orchestrator'),
+    path.join(home, '.mono', 'orchestrator'),
     products,
   ]);
 
@@ -472,11 +472,11 @@ process.exit(12);`;
   assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason);
   assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [
     path.join(customState, 'orchestrator'),
-    path.join(home, '.mono-agent-workflow', 'orchestrator'),
+    path.join(home, '.mono', 'orchestrator'),
     products,
   ]);
 
-  // Round-1 regression #2: live attempt granting write to ~/.mono-agent-workflow refuses install before writing product-catalogs.json.
+  // Round-1 regression #2: live attempt granting write to ~/.mono refuses install before writing product-catalogs.json.
   const homePoison = path.join(tmp, 'home-poison');
   const productsPoison = path.join(tmp, 'products-poison');
   const rootPoison = path.join(productsPoison, 'mono');
@@ -488,7 +488,7 @@ process.exit(12);`;
   });
   atomicJson(path.join(rootPoison, 'dispatch', 'POISON-1-a1', 'pins.json'), {
     worktree: path.join(tmp, 'wt-poison'),
-    workerWritableRoots: [path.join(homePoison, '.mono-agent-workflow')],
+    workerWritableRoots: [path.join(homePoison, '.mono')],
   });
   const poisonRes = await installPack({
     ...baseOptions,
@@ -538,7 +538,7 @@ process.exit(15);`);
   const agyInstall = await installAntigravity({ root: agyRoot, repo, tag: 'v1.0.0', home: agyHome, env: agyEnvOpts, productsRoot: agyProducts }, host);
   assert.equal(agyInstall.outcome, 'installed', agyInstall.reason);
   assert.deepEqual(readProductCatalogs([], { home: agyHome }).catalogs, [
-    path.join(agyHome, '.mono-agent-workflow', 'orchestrator'),
+    path.join(agyHome, '.mono', 'orchestrator'),
     agyProducts,
   ]);
 });
@@ -865,7 +865,7 @@ test('MONO-1127: workerGrants skips grants from 2000 retired pins.json while pro
     /product catalog overlaps worker write grant/,
   );
   assert.throws(
-    () => workerGrants(products[0], { home, env, platform: 'darwin', proposed: ['/System/Volumes/Data' + path.join(home, '.mono-agent-workflow')] }),
+    () => workerGrants(products[0], { home, env, platform: 'darwin', proposed: ['/System/Volumes/Data' + path.join(home, '.mono')] }),
     /product catalogs must be outside/,
   );
 

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { monoHome } from "./mono-home.mjs";
 import { test } from "./test-fixtures/shard.mjs";
 import { runHostVerification } from "./gate.mjs";
 import {
@@ -528,7 +529,7 @@ test("macOS opt-in verification runs in parallel outside the verification disk q
   const git = (...args) => execFileSync("git", args, { cwd: repo });
   git("init", "-q");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "queue check");
-  const queue = path.join(fs.realpathSync(os.userInfo().homedir), ".mono-agent-workflow", "verification-disk-queue");
+  const queue = path.join(monoHome(fs.realpathSync(os.userInfo().homedir)), "verification-disk-queue");
   const runtime = new URL("./runtime.mjs", import.meta.url).href;
   const log = await verifyFixture(root, repo, {
     command: process.execPath,
@@ -565,7 +566,7 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   const products = path.join(root, "products"), own = path.join(products, "own");
   fs.mkdirSync(products, { recursive: true });
   registerFixtureCatalog(products, { t });
-  for (const product of [path.join(os.homedir(), ".mono-agent-workflow/orchestrator/peer"), path.join(products, "legacy")]) {
+  for (const product of [path.join(monoHome(), "orchestrator/peer"), path.join(products, "legacy")]) {
     fs.mkdirSync(product, { recursive: true });
     try {
       const otherEvidence = path.join(root, "other-evidence");
@@ -739,7 +740,7 @@ test("a second busy create keeps both causes and waits for the disk queue holder
   const parent = path.dirname(checkout);
   t.mock.method(os, "userInfo", () => ({ homedir: parent }));
   const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage";
-  const queue = path.join(fs.realpathSync(parent), ".mono-agent-workflow", "verification-disk-queue");
+  const queue = path.join(monoHome(fs.realpathSync(parent)), "verification-disk-queue");
   fs.mkdirSync(queue, { recursive: true });
   const released = path.join(parent, "holder-released");
   // Another Mono process holds the queue and exits without closing it.
@@ -831,7 +832,7 @@ test("disk queue is freed immediately after holder process crashes with SIGKILL"
 }, async t => {
   const { checkout } = layout(t);
   const parent = path.dirname(checkout);
-  const queue = path.join(fs.realpathSync(parent), ".mono-agent-workflow", "verification-disk-queue");
+  const queue = path.join(monoHome(fs.realpathSync(parent)), "verification-disk-queue");
   fs.mkdirSync(queue, { recursive: true });
   const runtime = new URL("./runtime.mjs", import.meta.url).href;
   const holder = childProcess.spawn(process.execPath, ["--input-type=module", "-e",
@@ -855,7 +856,7 @@ test("a disk queue timeout before create waits once and leaves no recovery recor
   const parent = path.dirname(checkout);
   t.mock.method(os, "userInfo", () => ({ homedir: parent }));
   const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage";
-  const queue = path.join(fs.realpathSync(parent), ".mono-agent-workflow", "verification-disk-queue");
+  const queue = path.join(monoHome(fs.realpathSync(parent)), "verification-disk-queue");
   fs.mkdirSync(queue, { recursive: true });
   // Another Mono process holds the queue for the whole test.
   const runtime = new URL("./runtime.mjs", import.meta.url).href;

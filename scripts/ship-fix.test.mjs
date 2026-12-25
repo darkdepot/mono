@@ -8,6 +8,7 @@ import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { monoHome } from './mono-home.mjs';
 import { promisify } from 'node:util';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { resolveModelRoutes } from './runtime.mjs';
@@ -228,7 +229,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     atomicJson(collectorFile, holder);
     atomicJson(path.join(root, 'reports', issue + '-collector-a1.lock'), holder);
     if (live) {
-      const dirs = [path.join(env.HOME, '.mono-agent-workflow/decisions'), path.join(env.HOME, '.mono-review-trees')];
+      const dirs = [path.join(monoHome(env.HOME), 'decisions'), path.join(env.HOME, '.mono-review-trees')];
       for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
       denyProtected([pinsFile, collectorFile, ...[...dirs, evidence].map(dir => path.join(dir, 'denied'))]);
     }

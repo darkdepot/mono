@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { monoHome } from "./mono-home.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
@@ -1817,7 +1818,7 @@ test("MONO-1119 Astra #5: agy-cli detects middle-of-log overwrite (same-size mti
 
 test("MONO-1119 load guard: growing 32 MiB agy log reads at most 8 KiB verification + appended tail per tick, and verifies once before terminal state", t => {
   const scratchBase = (() => {
-    const preferred = path.join(os.homedir(), ".mono-agent-workflow", "verify-wt");
+    const preferred = path.join(monoHome(), "verify-wt");
     try { fs.mkdirSync(preferred, { recursive: true }); return preferred; }
     catch { return os.tmpdir(); }
   })();

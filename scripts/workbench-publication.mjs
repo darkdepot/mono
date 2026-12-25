@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { currentName, installerFolder } from './mono-home.mjs';
 
 export const PUBLICATION_SCHEMA = 1;
 const MAX_U4_RULE_BYTES = 32 * 1024;
@@ -84,7 +85,7 @@ export function readRegularFile(file, { allowMultiLink = false } = {}) {
 
 export function monoStateRoot(home) {
   const realHome = fs.realpathSync(path.resolve(home || os.homedir()));
-  return path.join(realHome, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  return installerFolder(realHome);
 }
 
 export function validId(id) {
@@ -195,7 +196,7 @@ export function readPublication(root, { home = os.homedir(), mode = null, allowL
       !Number.isInteger(pub.number) || pub.number < 1 ||
       pub.mode !== 'work' ||
       (mode && pub.mode !== mode) ||
-      pub.root !== realRoot ||
+      currentName(pub.root) !== realRoot ||
       typeof pub.version !== 'string' || !pub.version.trim() ||
       typeof pub.readySha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(pub.readySha256) ||
       !pub.packRoots || typeof pub.packRoots !== 'object' || Array.isArray(pub.packRoots) ||
@@ -516,7 +517,7 @@ function isMonoPreCompactHookCommand(hook) {
   if (!scriptPath.endsWith(suffix)) return false;
   const scriptRoot = scriptPath.slice(0, -suffix.length).replace(/\/+$/, '');
   if (!scriptRoot || scriptRoot !== argRoot) return false;
-  return /^(?:~|\/).*\/\.mono-agent-workflow\/orchestrator\/[^/]+$/u.test(scriptRoot);
+  return /^(?:~|\/).*\/\.mono(?:-agent-workflow)?\/orchestrator\/[^/]+$/u.test(scriptRoot);
 }
 
 export function isLegacyMonoPreCompactEntry(entry) {

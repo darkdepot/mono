@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { currentName } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -221,10 +222,10 @@ export async function markTaskChange(request) {
     const directory = path.join(root, "dispatch", `${issue}-a${attempt}`);
     requireControlDirectory(directory);
     const pinsFile = path.join(directory, "pins.json");
-    requireThat(worker.pins?.file === pinsFile, "registered dispatch pins file mismatch");
+    requireThat(currentName(worker.pins?.file) === pinsFile, "registered dispatch pins file mismatch");
     bytes(pinsFile);
     const binding = worker.pins, pins = effectivePins(worker);
-    requireThat(pins.root === root && pins.worktree === worker.worktree && pins.branch === worker.branch &&
+    requireThat(currentName(pins.root) === root && pins.worktree === worker.worktree && pins.branch === worker.branch &&
       pins.packRoot === worker.packRoot && pins.packVersion === worker.packVersion && pins.surfaceRevision === worker.surfaceRevision,
     "registered attempt does not match dispatch pins");
     const running = hostRunsInProgress(root);
@@ -265,7 +266,7 @@ export async function markTaskChange(request) {
       alreadyRemoved = !!mark && activeBefore !== null && sha256(activeBefore) === mark.remainingSha256;
       if (alreadyRemoved) rollback = [...JSON.parse(activeBefore), mark.change];
       const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, [root, pins.worktree, ...(pins.workerWritableRoots ?? [])]);
-      requireThat(evidenceRoot === pins.evidenceRoot, "evidence root changed during resolution");
+      requireThat(evidenceRoot === currentName(pins.evidenceRoot), "evidence root changed during resolution");
       pack = await pinnedPack(pins);
       if (pins.idea) pack.verifyIdeaArtifact(pins.idea, issue);
       const active = pack.taskChanges(directory);
