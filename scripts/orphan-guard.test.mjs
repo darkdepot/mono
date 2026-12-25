@@ -57,7 +57,7 @@ async function realRunner(t, victim) {
   const pidFile = path.join(dir, 'pids');
   fs.writeFileSync(testFile, `import { test } from ${JSON.stringify(shard)};
 import fs from 'node:fs'; test('blocks', async () => {
-  fs.writeFileSync(${JSON.stringify(pidFile)}, process.ppid + ' ' + process.pid);
+  fs.writeFileSync(${JSON.stringify(pidFile)}, process.ppid + ' ' + process.pid + '\\n');
   const wait = new Int32Array(new SharedArrayBuffer(4));
   for (;;) Atomics.wait(wait, 0, 0, 1000);
 });
@@ -71,8 +71,11 @@ import fs from 'node:fs'; test('blocks', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const until = Date.now() + 20_000;
-  while (!fs.existsSync(pidFile) && Date.now() < until) await delay(50);
-  pids = fs.readFileSync(pidFile, 'utf8').trim().split(' ').map(Number);
+  // The file appears before its text does: wait for the whole line, not for the file.
+  let line = null;
+  while (!(line = /^(\d+) (\d+)\n$/.exec(fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8') : '')) && Date.now() < until) await delay(50);
+  assert.ok(line, 'the test file did not report its process numbers');
+  pids = line.slice(1).map(Number);
   const [runner, file] = pids;
   await delay(600);
   assert.equal(alive(file), true, 'the guard must not stop a test whose runner is alive');

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
-const [mode,...args]=process.argv.slice(2),home=process.env.CODEX_HOME;
+// Only the Claude command line has a session id; its host must not touch a Codex home the user happens to export.
+const [mode,...args]=process.argv.slice(2),home=args.includes('--session-id')?undefined:process.env.CODEX_HOME;
 if(args[0]==='plugin')process.exit(0);
 const answer=prompt=>prompt==='Начни idea'?'Что: колонка Источник.\nУтверждаем?':'Записал утверждение.';
 const append=(file,rows)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.appendFileSync(file,rows.map(row=>JSON.stringify({timestamp:new Date().toISOString(),...row})+'\n').join(''));};

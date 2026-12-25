@@ -174,7 +174,8 @@ test("landing U2 installed dispatch validates release and reserves a single rele
   } finally {
     if (pid) { try { process.kill(pid, "SIGTERM"); } catch { /* already exited */ } }
     catalog.unregister();
-    fs.rmSync(scratch, { recursive: true, force: true });
+    // The detached collector may still write one more file while its folder goes.
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     // MONO-463: detached worker and collector children never outlive the test.
     const leaked = await reapScratch(scratch, { graceMs: 20_000 });
     if (passed) assert.deepEqual(leaked.map(row => row.command), [], "no fixture child outlives its test");
