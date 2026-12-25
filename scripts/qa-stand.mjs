@@ -199,7 +199,7 @@ export async function compare({ stand, test, name }) {
     if (boxed && own) {
       temp = own.createHostVerificationTemp(); env = { ...env, TMPDIR: temp, TMP: temp, TEMP: temp };
       const box = own.hostVerificationSandbox(copy, temp); command = [box.command, ...box.args, ...command];
-    } else if (boxed) { command = [path.join(s.bin, 'codex'), 'sandbox', '--', ...command]; env.CODEX_HOME = s.codex; }
+    } else if (boxed) { command = [path.join(s.bin, 'codex'), 'sandbox', '-c', 'sandbox_mode="workspace-write"', '--', ...command]; env.CODEX_HOME = s.codex; }
     const run = spawnSync(command[0], command.slice(1), { cwd: copy, env, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 600_000 }), output = run.stdout + run.stderr;
     if (temp) fs.rmSync(temp, { recursive: true, force: true });
     const passed = Number(/^(?:ℹ|#) pass (\d+)/m.exec(output)?.[1] ?? 0), log = path.join(s.out, `compare-${path.basename(test, '.test.mjs')}-${place}.log`);
