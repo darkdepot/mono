@@ -137,8 +137,9 @@ export function startGate(request, { beforeSpawn = false } = {}) {
   requireThat(git(request.worktree, "branch", "--show-current") === request.branch && !["main", "master", ""].includes(request.branch), "wrong delivery branch");
   git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
   // MONO-1246: an attempt launched with --exhausted continues over the uncommitted work of the previous one.
-  if (pins?.exhausted?.length && !cleanTree(request.worktree)) return "pack identity and branch base verified; uncommitted changes of the previous attempt kept";
-  requireCleanTree(request.worktree);
+  const clean = cleanTree(request.worktree);
+  if (!clean && pins?.exhausted?.length) return "pack identity and branch base verified; uncommitted changes of the previous attempt kept";
+  requireThat(clean, "working tree is dirty");
   return "pack identity, branch base and clean tree verified";
 }
 

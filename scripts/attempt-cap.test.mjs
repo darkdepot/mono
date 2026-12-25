@@ -294,8 +294,16 @@ test('MONO-1245: overload and a short 429 share one count, and a spent limit par
     const steps = ["stop.mjs' MONO-900 --root", "retire.mjs' --root", "--attempt '1' --mode 'retry'", "dispatch.mjs' --issue 'MONO-900'", "--snapshot '<snapshot>' --exhausted 'codex'; or resume.mjs"];
     const places = steps.map(step => named.indexOf(step));
     assert.ok(places[0] > 0 && places.every((place, index) => !index || place > places[index - 1]), named);
-    atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a1`, 'spawn.json'), { dispatchArgs: { issue: ISSUE, root: f.root, config: '/c.json', snapshot: '/s', 'live-run': true, exhausted: 'claude', 'approach-changed': 'once' } });
-    assert.match(scan(quota), /--config '\/c\.json' --snapshot '\/s' --live-run --exhausted 'claude,codex'; or/);
+    atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a1`, 'spawn.json'), { dispatchArgs: { issue: ISSUE, root: f.root, config: '/c.json', snapshot: '/s', 'owner-comments': '/gone.json', 'live-run': true, exhausted: 'claude', 'approach-changed': 'once' } });
+    const other = path.join(f.root, 'dispatch', 'MONO-901-a1');
+    fs.mkdirSync(other, { recursive: true });
+    atomicJson(path.join(other, 'pins.json'), { modelRoutes: { workerTransport: 'claude-cli' } });
+    // The attempt started 5 minutes ago: only a reset since then frees Claude; an older one says nothing about its new limit.
+    for (const [minutesAgo, engines] of [[null, 'claude,codex'], [60, 'claude,codex'], [1, 'codex'], [-60, 'claude,codex']]) {
+      if (minutesAgo !== null) atomicJson(path.join(other, 'worker-deaths.json'), [{ cause: 'usage-limit', resetsAt: Date.now() - minutesAgo * 60_000 }]);
+      const event = scan(quota);
+      assert.ok(event.includes(`--config '/c.json' --snapshot '/s' --owner-comments '<fresh owner-comments>' --live-run --exhausted '${engines}'; or`), event);
+    }
     assert.match(scan("You've hit your usage limit."), /cause=usage-limit reset time unknown; continue on another model/);
   } finally { f.cleanup(); }
 });
