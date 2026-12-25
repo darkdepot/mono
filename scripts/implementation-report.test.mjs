@@ -473,7 +473,11 @@ test('implementation comment opens with the outcome for people and folds the mac
     assert.equal(lines.slice(0, fold).some(line => line.includes(field)), false, `${field} stays out of the human zone`);
     assert.ok(lines.slice(fold).some(line => line.includes(field)), `${field} sits in the fold`);
   }
-  assert.match(body, /\nНе проверено\n[\s\S]*\nНайдена поломка\n[\s\S]*\nДоказательства\n- Справка называет действующую команду: confirmed\./);
+  assert.match(body, /\n\nДоказательства\n- Справка называет действующую команду: confirmed\./);
+  assert.doesNotMatch(body, /Не проверено|Найдена поломка|Не строил/, 'a section without lines is left out');
+  const full = implementationComment({ ...report, criteria: [...report.criteria, { ...report.criteria[0], criterion: 'Пример запускается', outcome: 'broken', result: 'код 1' }],
+    not_verified: [{ what: 'Windows', why: 'нет машины', risk: 'малый' }], not_built: [{ what: 'Перевод', reason: 'не просили' }] }).payload.body;
+  assert.match(full, /\n\nНе проверено\n- Windows: нет машины\. Риск: малый\n\nНайдена поломка\n- Пример запускается: код 1\n\nДоказательства\n[\s\S]*\n\nНе строил\n- Перевод: не просили\n/);
   const asked = implementationComment({ ...report, phase_result: 'needs-human', question: 'Какой текст оставить?',
     capsule: { ...report.capsule, decisions: ['Сверка ```diff``` и ````md````'] } }).payload.body.split('\n');
   assert.match(asked[0], /От владельца: нужен ответ на вопрос ниже\.$/);

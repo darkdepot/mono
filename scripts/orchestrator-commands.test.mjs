@@ -1566,7 +1566,8 @@ console.log('gate preflight: pass: fixture reconciliation');
     const first = f.poll();
     const collectPeer = () => collectOnce({ root, issue: peerIssue, attempt });
     try {
-      for (let i = 0; i < 200 && !fs.existsSync(reached); i++) await new Promise(resolve => setTimeout(resolve, 20));
+      // The file appears before its text does.
+      for (let i = 0; i < 200 && !(fs.existsSync(reached) && fs.readFileSync(reached, "utf8")); i++) await new Promise(resolve => setTimeout(resolve, 20));
       assert.equal(fs.readFileSync(reached, "utf8"), "gate\n");
       // Peer collector completes immediately while first attempt's gate is still running.
       await collectPeer();

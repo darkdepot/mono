@@ -117,6 +117,7 @@ test("Claude watcher recognizes foreground round waits, a stopped collector, pro
   f.journal([...f.events, { type: "tool_progress", session_id: f.entry.thread_id, tool_use_id: "fixture-call", elapsed_time_seconds: 30 }]);
   assert.doesNotMatch(f.watch(), /EVENT:(deadline|dead)/);
   fs.unlinkSync(f.reportFile);
+  fs.unlinkSync(lock);
   f.journal([...f.events, { type: "result", session_id: f.entry.thread_id, is_error: false }]);
   assert.match(f.watch(), /EVENT:completed-without-report/);
   f.journal([...f.events, { type: "result", session_id: f.entry.thread_id, is_error: true }]);
@@ -181,6 +182,14 @@ test("Claude monitoring evicts retired journals and rebuilds their current-insta
     assert.equal(transport.waitingPhase(f.entry, f.confirmation)?.callId, "fixture-call");
     assert.ok(bytes <= 128, "reused log is cached again");
   } finally { fs.readSync = read; }
+}));
+
+test("MONO-1243: a finished turn is not reported while the collector of its round lives", () => withFixture(f => {
+  put(path.join(f.root, "workers.json"), { [f.entry.issue]: f.entry });
+  f.journal([...f.events, { type: "result", session_id: f.entry.thread_id, is_error: false }]);
+  assert.doesNotMatch(f.watch(), /EVENT:(completed-without-report|dead|deadline)/);
+  fs.unlinkSync(path.join(f.root, "reports", `${f.entry.issue}-collector-a1.lock`));
+  assert.match(f.watch(), /EVENT:completed-without-report/, "a dead collector will not wake the worker");
 }));
 
 test("Claude terminal report correlation rejects foreign attempt and pack", () => withFixture(f => {

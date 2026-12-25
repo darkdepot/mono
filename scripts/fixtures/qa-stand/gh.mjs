@@ -22,8 +22,14 @@ function view(pr) {
   return { ...pr, headRefOid, baseRefOid: git('rev-parse', `refs/heads/${pr.baseRefName}`), baseRef: { branchProtectionRule: null }, author: { login: 'qa-stand' },
     mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', isCrossRepository: false, statusCheckRollup: [check(headRefOid)], reviews: [] };
 }
+// Against the merge base, as on GitHub: later commits of main are not files of the PR.
+function files(pr) {
+  const range = `refs/heads/${pr.baseRefName}...refs/heads/${pr.headRefName}`, rows = git('diff', '--no-renames', '--name-status', '-z', range).split('\0');
+  return Array.from({ length: Math.floor(rows.length / 2) }, (_, at) => ({ filename: rows[at * 2 + 1], status: { A: 'added', D: 'removed' }[rows[at * 2]] ?? 'modified',
+    patch: git('diff', '--no-renames', range, '--', `:(literal)${rows[at * 2 + 1]}`).replace(/^[^]*?(?=^@@ )/m, '') }));
+}
 const rest = pr => ({ number: pr.number, html_url: pr.url, title: pr.title, body: pr.body, draft: pr.isDraft, state: pr.state.toLowerCase(), created_at: pr.createdAt,
-  updated_at: pr.updatedAt, user: { login: 'qa-stand' }, head: { sha: view(pr).headRefOid, ref: pr.headRefName }, base: { sha: view(pr).baseRefOid, ref: pr.baseRefName } });
+  updated_at: pr.updatedAt, user: { login: 'qa-stand' }, head: { sha: view(pr).headRefOid, ref: pr.headRefName }, base: { sha: view(pr).baseRefOid, ref: pr.baseRefName }, changed_files: files(pr).length });
 
 function pullRequest(command) {
   if (command === 'list') return state.prs.filter(pr => !flag('--head') || pr.headRefName === flag('--head')).map(view);
@@ -65,6 +71,7 @@ function api() {
   if (kind === 'pulls' && !id) return pages(state.prs.map(rest));
   if (kind === 'pulls' && !sub) return rest(find(id));
   if (kind === 'pulls' && ['comments', 'reviews'].includes(sub)) return pages([]);
+  if (kind === 'pulls' && sub === 'files') return pages(files(find(id)));
   if (kind === 'pulls' && sub === 'commits') return pages(git('rev-list', '--reverse', `refs/heads/${find(id).baseRefName}..refs/heads/${find(id).headRefName}`).split('\n').filter(Boolean).map(sha => ({ sha })));
   return missing();
 }

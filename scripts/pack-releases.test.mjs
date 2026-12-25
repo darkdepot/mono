@@ -132,6 +132,22 @@ test('MONO-1089 PR1: stage writes immutable relative-path release dir; interrupt
   assert.equal(verifyReleaseDir(curAfterCrash.packRoot, { fullHash: true }).ok, true);
 });
 
+test('MONO-1243: the next publish removes what a killed one left, and nothing else', t => {
+  const f = makeReleasesFixture(t, 'mono-1243-killed-');
+  const temporary = () => fs.readdirSync(f.releasesRoot).filter(name => /^\.(?:staging|archive)-/.test(name)).sort();
+  // Killed with both temporaries on disk: the archive is already unpacked, the folder is not yet renamed.
+  const script = `const { stageReleaseVersion } = await import(${JSON.stringify(new URL('./pack-releases.mjs', import.meta.url).href)});
+const fs = await import('node:fs');
+stageReleaseVersion({ repo: ${JSON.stringify(f.repo)}, tag: 'v1.2.0', releasesRoot: ${JSON.stringify(f.releasesRoot)}, beforeRename: ({ stagingDir }) => {
+  fs.writeFileSync(stagingDir.replace('.staging-', '.archive-') + '.tar', 'tar'); process.kill(process.pid, 'SIGKILL'); } });`;
+  assert.equal(spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' }).signal, 'SIGKILL');
+  assert.equal(temporary().length, 2, 'the killed publish leaves its folder and archive');
+  const kept = [`.archive-aaaaaaaaaaaa-${process.pid}-00000000.tar`, `.staging-aaaaaaaaaaaa-${process.pid}-00000000`, '.staging-notes'];
+  for (const name of kept) fs.writeFileSync(path.join(f.releasesRoot, name), 'keep');
+  publishSideBySideRelease({ repo: f.repo, tag: f.v11.tag, releasesRoot: f.releasesRoot });
+  assert.deepEqual(temporary(), kept, 'a live process and an unknown name keep theirs');
+});
+
 test('MONO-1089 PR1: concurrent operations — late completion of older sequence never overwrites newer current.json', async t => {
   const f = makeReleasesFixture(t, 'mono-1089-race-');
 

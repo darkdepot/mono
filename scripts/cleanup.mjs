@@ -26,7 +26,8 @@ const SELF_IGNORED_DIRS = new Set([".pytest_cache", ".mypy_cache", ".ruff_cache"
 // The worker's own drafts in the root of its copy. They leave only with the whole copy, a trim does not touch them.
 const DRAFTS_DIR = ".orchestrator";
 
-const isEmptyDir = target => { try { return fs.readdirSync(target).length === 0; } catch { return false; } };
+// Nothing but folders at any depth; a folder that cannot be read counts as holding something.
+const isEmptyDir = target => { try { return fs.readdirSync(target, { withFileTypes: true }).every(entry => entry.isDirectory() && isEmptyDir(path.join(target, entry.name))); } catch { return false; } };
 const isKnownFile = base => base === "next-env.d.ts" || base === ".DS_Store" || base.endsWith(".tsbuildinfo");
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
 const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };

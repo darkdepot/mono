@@ -822,7 +822,7 @@ function isDecisionWaitPhase(latestPhase, log, entry) {
 // `log` here is the ATTEMPT log: the scan passes the registry-named attempt when
 // there is one and the mtime-selected log otherwise, so a superseded attempt that
 // keeps writing cannot hide the silence of the current one.
-function checkLog(log, report, registry, nowMs, phasePending = false, latestPhase = null, getPower = powerEvents) {
+function checkLog(log, report, registry, nowMs, phasePending = false, latestPhase = null, getPower = powerEvents, collecting = false) {
   const registryEntry = registry[log.issue];
   // A visible session writes no journal here: its silence says nothing, its reports and phases are checked elsewhere.
   if (isStopRequested(registryEntry) || visibleState(registryEntry)) {
@@ -899,7 +899,8 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
     const event = turn.status === "failed" ? "failed" : "completed-without-report";
     const detail = `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report`;
     if (event === "failed") emitDeath(event, log.issue, detail, registryEntry, log.filePath, nowMs);
-    else emitEvent(event, log.issue, detail, `${event}:${log.name}:${registryEntry?.pid ?? ""}:${registryEntry?.procStart ?? ""}`, nowMs, Infinity);
+    // The worker may end its turn while the collector works on its round: the result will wake it.
+    else if (!collecting) emitEvent(event, log.issue, detail, `${event}:${log.name}:${registryEntry?.pid ?? ""}:${registryEntry?.procStart ?? ""}`, nowMs, Infinity);
     return;
   }
   const hasResumeOffsetAtEnd = Number.isFinite(registryEntry?.logOffset) && log.stat.size <= registryEntry.logOffset;
@@ -1356,9 +1357,10 @@ function checkPhase(log, entry, nowMs) {
     if (admissionFor(readLedger(args.root, log.issue, entry.attempt), round.request?.collectionId)?.result) return { waiting: false, pending: false, latest };
   } catch { return { waiting: false, pending: false, latest }; }
   const transport = workerTransport(entry.transport);
-  const waiting = collectorAlive(args.root, log.issue, entry.attempt) && (!transport?.waitingPhase ||
+  const collecting = collectorAlive(args.root, log.issue, entry.attempt);
+  const waiting = collecting && (!transport?.waitingPhase ||
     (writerPidState(entry) === "alive" && processStart(entry.pid) === entry.procStart && transport.waitingPhase(entry, roundFile) !== null));
-  return { waiting, pending: true, latest };
+  return { waiting, collecting, pending: true, latest };
 }
 
 // A worker that stopped (parked, blocked, needs a decision, failed) or finished
@@ -1496,7 +1498,7 @@ function scan() {
     // leaves the phase unannounced so the next scan retries its publishedAt.
     if (!waitingOnPhase?.awaitingGreenShip || report?.report.status !== "green") checkReport(log, report, nowMs);
     if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
-    if (!waitingOnPhase?.waiting) checkLog(attemptLog, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null, getPower);
+    if (!waitingOnPhase?.waiting) checkLog(attemptLog, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null, getPower, waitingOnPhase?.collecting);
   }
   checkRegistry(registry, nowMs);
   try {

@@ -220,9 +220,9 @@ test("MONO-1177 keeps worktree untouched on every safety guard and separates MON
   assert.equal(fs.existsSync(f.worktree), false); assert.equal(fs.existsSync(wt10), true);
 });
 
-test("MONO-1234 an empty ignored folder does not hold a merged copy, anything worth keeping still does", async t => {
+test("MONO-1234 MONO-1243 an ignored folder with nothing but empty folders does not hold a merged copy, anything worth keeping still does", async t => {
   const busy = { cwds: [], commands: [] };
-  const withEmpty = issue => { const f = makeWorktreeFixture(t, { issue }); fs.mkdirSync(path.join(f.worktree, "plans")); return f; };
+  const withEmpty = issue => { const f = makeWorktreeFixture(t, { issue }); fs.mkdirSync(path.join(f.worktree, "plans/run-1/logs"), { recursive: true }); return f; };
   const gone = withEmpty("MONO-1");
   assert.deepEqual(worktreeVerdict({ worktree: gone.worktree, mergedHead: gone.head, busy }), { action: "remove", reason: "clean merged worktree", trim: [] });
   assert.equal((await cleanAttempt(gone.root, gone.issue, 1, { busy })).action, "remove");
@@ -231,7 +231,8 @@ test("MONO-1234 an empty ignored folder does not hold a merged copy, anything wo
 
   const holders = [
     [f => writeFile(path.join(f.worktree, "plans/note.md")), /unknown ignored: plans/u],
-    [f => fs.mkdirSync(path.join(f.worktree, "plans/deep")), /unknown ignored: plans/u],
+    [f => writeFile(path.join(f.worktree, "plans/run-1/logs/note.md")), /unknown ignored: plans/u],
+    [f => fs.symlinkSync(f.scratch, path.join(f.worktree, "plans/run-1/link")), /unknown ignored: plans/u],
     [f => writeFile(path.join(f.worktree, "notes.txt")), /uncommitted or untracked/u],
     [f => writeFile(path.join(f.worktree, "tracked.txt"), "dirty\n"), /uncommitted or untracked/u],
     [f => git(f.worktree, "commit", "-q", "--allow-empty", "-m", "extra"), /HEAD differs/u],
@@ -273,7 +274,7 @@ test("MONO-1238 the worker's drafts leave with a merged copy, its remaining repo
 });
 
 test("MONO-1234 a folder that cannot be read is not taken for an empty one", { skip: isRoot ? "running as root" : false }, async t => {
-  const f = makeWorktreeFixture(t), dir = path.join(f.worktree, "plans");
+  const f = makeWorktreeFixture(t), dir = path.join(f.worktree, "plans/run-1");
   writeFile(path.join(dir, "note.md")); fs.chmodSync(dir, 0o000);
   try { assert.equal((await cleanAttempt(f.root, f.issue, 1, { busy: { cwds: [], commands: [] } })).action, "keep"); } finally { fs.chmodSync(dir, 0o700); }
   assert.equal(fs.existsSync(path.join(dir, "note.md")), true);

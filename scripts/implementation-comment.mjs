@@ -35,24 +35,26 @@ function ownerNeed(report, first) {
   return /От владельца/.test(first) ? '' : 'От владельца ничего не нужно.';
 }
 
+const section = (title, lines) => lines.length ? ['', title, ...lines] : [];
+
 export function implementationComment(report) {
   const refusal = preCaptureStop(report);
   const [first, ...rest] = report.summary.split('\n'), owner = ownerNeed(report, first);
   const human = [owner ? `${first} ${owner}` : first, ...rest,
     ...(report.question ? [`Вопрос: ${report.question}`] : []),
     ...(report.recommendation ? [`Рекомендация: ${report.recommendation}`] : []),
-    ...environmentProblemLines(report.environment_problems).flatMap(line => ['', line]), '', 'Не проверено',
-    ...report.not_verified.map(x => `- ${x.what}: ${x.why}. Риск: ${x.risk}`), '', 'Найдена поломка',
-    ...report.criteria.filter(x => x.outcome === 'broken').map(x => `- ${x.criterion}: ${x.result}`), '', 'Доказательства',
-    ...(refusal ? [`Остановка до захвата: ${refusal.reason}`,
+    ...environmentProblemLines(report.environment_problems).flatMap(line => ['', line]),
+    ...section('Не проверено', report.not_verified.map(x => `- ${x.what}: ${x.why}. Риск: ${x.risk}`)),
+    ...section('Найдена поломка', report.criteria.filter(x => x.outcome === 'broken').map(x => `- ${x.criterion}: ${x.result}`)),
+    ...section('Доказательства', [...(refusal ? [`Остановка до захвата: ${refusal.reason}`,
       `Ожидаемый формат: ${refusal.expected_format.join(' → ')}`,
       ...(refusal.missing_labels.length ? [`Недостающие метки: ${refusal.missing_labels.join(', ')}`] : [])] : []),
     ...report.criteria.map(x => `- ${x.criterion}: ${x.outcome}. ${x.proof}. ${x.result}`),
-    ...(report.verification_items ?? []).map(x => `- ${x.item}: ${x.status}. ${x.evidence}`),
+    ...(report.verification_items ?? []).map(x => `- ${x.item}: ${x.status}. ${x.evidence}`)]),
     ...(report.text ? ['', report.text] : []),
     ...(report.tests ? ['', `Результат проверок: ${report.tests.result}`] : []),
-    ...(report.notes ? [report.notes] : []), '', 'Не строил',
-    ...report.not_built.map(x => `- ${x.what}: ${x.reason}`)];
+    ...(report.notes ? [report.notes] : []),
+    ...section('Не строил', report.not_built.map(x => `- ${x.what}: ${x.reason}`))];
   const machine = [`phase_result=${report.phase_result}; reason=${report.reason ?? 'none'}`,
     ...(refusal ? [`Команда: ${report.pre_capture_stop.command}; exit=${report.pre_capture_stop.exit}`] : []),
     ...report.criteria.map(x => `- ${x.criterion}: done=${x.done}, ${x.outcome}. head=${x.head}; worktree=${x.worktree_fingerprint}`),

@@ -54,6 +54,14 @@ test('the stand keeps comments, opens a PR on its own origin and is removed with
   const snapshot = sh(stand, `STAND_GH_USER='greptile-apps[bot]' gh pr comment 1 --body замечание >/dev/null && node --input-type=module -e "import { readShipSnapshot } from '${pack}/scripts/gate.mjs'; const s = readShipSnapshot('qa-stand/mono', 1); console.log(JSON.stringify([s.isDraft, s.checks[0].name, s.botComments[0].body]))"`);
   assert.deepEqual(JSON.parse(snapshot.stdout || 'null'), [true, 'validate', 'замечание'], snapshot.stderr);
   assert.equal(sh(stand, 'gh repo delete qa-stand/mono').status, 1);
+  // Deploy reads the PR's own files even when main has moved on, and compares their number with changed_files.
+  const files = sh(stand, `echo строка > 'новый файл.md' && git rm -q VERSION && git add -A && git commit -qm files && git push -q origin HEAD:refs/heads/mono/x &&
+    git switch -q main && git commit -q --allow-empty -m later && echo x > later.md && git add later.md && git commit -qm later && git push -q origin main && git switch -q mono/x &&
+    gh api --paginate --slurp repos/qa-stand/mono/pulls/1/files && gh api repos/qa-stand/mono/pulls/1 --jq .changed_files`);
+  assert.equal(files.status, 0, files.stderr);
+  const [rows, count] = files.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual([rows.flat().map(row => [row.filename, row.status]), count], [[['VERSION', 'removed'], ['новый файл.md', 'added']], 2]);
+  assert.match(rows.flat()[1].patch, /^@@ .*\n\+строка$/);
 
   // Commands of the scenario never see the owner's home, login variables or Codex settings.
   const seen = sh(stand, 'echo "$HOME|$GH_TOKEN|${OPENAI_API_KEY-unset}|${MONO_HOUSEKEEP_BACKGROUND-unset}"; CODEX_HOME=' + codexHome + ' codex exec "две строки"', { MONO_HOUSEKEEP_BACKGROUND: '0', GH_TOKEN: 'owner', OPENAI_API_KEY: 'set after up' });
@@ -78,7 +86,15 @@ test('the stand keeps comments, opens a PR on its own origin and is removed with
 test('the build starts its own worker from the ready task and the attempt is retired by down', async t => {
   // Raised from a stand's own product copy, as in the full check of the stand's worker.
   const f = await raise(t, path.join((await raise(t)).stand, 'mono'));
-  const started = spawnSync('bash', [f.start], { encoding: 'utf8' });
+  const child = spawn('bash', [f.start], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] }), started = { stdout: '', stderr: '' };
+  for (const name of ['stdout', 'stderr']) child[name].on('data', chunk => { started[name] += chunk; });
+  await new Promise(resolve => child.on('close', resolve));
+  // A closing terminal hangs up the whole group of the script; the watcher outlives it.
+  const watchers = () => standProcesses(f.stand).filter(row => row.command.includes('watch-workers.mjs')).length;
+  assert.equal(watchers(), 1);
+  try { process.kill(-child.pid, 'SIGHUP'); } catch (error) { assert.equal(error.code, 'ESRCH'); }
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(watchers(), 1, 'the watcher survives the end of the terminal');
   // The fake codex never starts a thread: dispatch got as far as launching it with the stand's snapshot and config.
   const launched = path.join(f.stand, 'out/codex-args.jsonl');
   assert.ok(fs.existsSync(launched), started.stdout + started.stderr);
@@ -101,6 +117,23 @@ test('down removes only a folder made by up', async () => {
   assert.ok(fs.existsSync(path.join(copy, 'VERSION')));
   await assert.rejects(up({ copy: dir, base: base }));
   assert.ok(!fs.existsSync(base) || !fs.readdirSync(base).length, 'a failed up leaves nothing');
+});
+
+test('up stopped by a signal removes its folder and the Linear stub', { timeout: 300_000 }, async t => {
+  // Once while the product is being cloned, once when the stub already runs.
+  for (const [name, reached] of [['SIGTERM', 'mono'], ['SIGINT', 'data/port']]) {
+    const own = path.join(dir, `mqa-${name}`);
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `const { up } = await import(${JSON.stringify(new URL('./qa-stand.mjs', import.meta.url).href)});
+      await up({ copy: ${JSON.stringify(copy)}, base: ${JSON.stringify(own)} }).then(() => console.log('raised'), error => { console.error(error.message); process.exitCode = 1; });`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => { child.kill('SIGKILL'); for (const { pid } of standProcesses(own)) try { process.kill(pid, 'SIGKILL'); } catch {} });
+    let output = ''; for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+    const closed = new Promise(resolve => child.on('close', (code, signal) => resolve({ code, signal })));
+    while (child.exitCode === null && !(fs.existsSync(own) && fs.readdirSync(own).some(stand => fs.existsSync(path.join(own, stand, reached))))) await new Promise(resolve => setTimeout(resolve, 5));
+    child.kill(name);
+    assert.deepEqual(await closed, { code: 1, signal: null }, output);
+    assert.match(output, new RegExp(name));
+    assert.deepEqual([fs.existsSync(own), standProcesses(own)], [false, []]);
+  }
 });
 
 test('progress settle names the missing flag in one line', () => {
