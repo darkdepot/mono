@@ -138,7 +138,7 @@ node mono/scripts/codex-entry.mjs install
 
 ## Быстрый старт
 
-1. **Подключите продукт.** Из копии этого репозитория создайте настройки в репозитории продукта. Mono добавляет туда один файл, `.agents/mono-workflow.config.json`, и больше ничего.
+1. **Подключите продукт.** Из копии этого репозитория создайте настройки в репозитории продукта. Mono добавляет туда один файл, `.agents/mono.config.json`, и больше ничего.
 
    ```bash
    node scripts/project-config.mjs --repo /path/to/product --project-name "Product" --write
@@ -161,7 +161,7 @@ node mono/scripts/codex-entry.mjs install
 
 ## Настройка
 
-Всё, что Mono нужно знать о продукте, лежит в `.agents/mono-workflow.config.json`. Чаще всего меняют эти поля:
+Всё, что Mono нужно знать о продукте, лежит в `.agents/mono.config.json`. Чаще всего меняют эти поля:
 
 | Поле | За что отвечает |
 | --- | --- |

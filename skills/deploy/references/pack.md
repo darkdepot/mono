@@ -9,7 +9,7 @@
 Если `outcome` релизного PR вернул `projectUpdateAllowed: true`, выполни в проверенной копии тега `v<VERSION>`:
 
 ```bash
-node scripts/changelog-assemble.mjs --worktree . --config .agents/mono-workflow.config.json --issues <VERSION>
+node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json --issues <VERSION>
 ```
 
 По правилам [апдейта проекта](project-update.md) сгруппируй ключи из `issues` (кроме задачи выпуска) по проектам и опубликуй по одному апдейту (уже есть для этой версии: «уже был»). Если у проекта не осталось открытых задач, сначала переведи его в `Completed` с узким обратным чтением статуса, затем пиши итоговый апдейт (тематический проект не закрывай).

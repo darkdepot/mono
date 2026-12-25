@@ -1,6 +1,6 @@
 # Вход и повторный вход
 
-Команды из продукта. `<конфиг>` = `.agents/mono-workflow.config.json`;
+Команды из продукта. `<конфиг>` = `.agents/mono.config.json`;
 `<папка>` = `$TMPDIR/mono-tech-evaluation/<короткое имя проекта>/`.
 Черновики вне продукта.
 

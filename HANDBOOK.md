@@ -938,7 +938,7 @@ Handoff aims for up to 600 counted lines per PR, occasionally up to 1000, includ
 
 One shared module (`scripts/change-size.mjs`) holds the exclusion lists, test-path patterns, T-shirt thresholds, and post-work warning limits (above the 600-line target, with `больше XL` named above 1000; above 50 files; or above 2 task changes). Dispatch pins `sizeForecast` from the Issue's `Размер:` line (`прогноза нет` for legacy packages, projectless tasks, and unsized polish); `gate.mjs` counts fork-to-head changes with rename detection, records `size` on the receipt, prints forecast/actual/test share and any triggered warning reasons on every review line, and passes the same reasons through `progressStop` without blocking attempts or PRs. At merge, `deploy.mjs` emits `size` and `sizeLine` (`Размер: прогноз M, факт 640 строк (тесты 41%), L`) for the Linear closeout comment; legacy receipts with only `oversized` stay readable.
 
-Linear estimates (`scripts/linear-estimates.mjs`) map T-shirt sizes by position according to effective `linearEstimates.scale` read via `settings-show.mjs --repo <product> --json` / `readSettings` (overlaying `.agents/mono-workflow.choices.json` over `.agents/mono-workflow.config.json`; `tshirt` default and `fibonacci`: `1, 2, 3, 5, 8`; `exponential`: `1, 2, 4, 8, 16`; `linear`: `1–5`; zero and extended values unreachable). `project-config.mjs --check`, `settings-check.mjs`, `settings-show.mjs`, and `settings.mjs choose` reject unknown scales. Handoff creates every package Issue without `estimate`, reads it back, and sets `estimate` in a separate update with read-back (except `доводка`, which starts without size or estimate); write refusals, mismatched read-backs (cleared and re-read), and unreadable read-backs (cleared once without re-read) are reported in the summary using the S1 failure phrases without blocking Ready or creating duplicate Issues on lost responses, and `mono:review` does not require estimates. For new-rule sized packages (excluding legacy-package polish tasks per U3), after QA the orchestrator leaves the polish Issue body and package record unchanged, sets its Linear estimate via the same rule, writes the forecast T-shirt size in its QA/closeout comment, and passes `--size-forecast <XS|S|M|L|XL>` to `dispatch.mjs` so the forecast flows into review lines and merge closeout; polish closed without a PR ensures the Linear estimate is empty (clearing any prior estimate) and writes «без прогноза, без PR». Probe samples and the skipped-probe limitation live in [scripts/fixtures/linear-estimate-probe/README.md](scripts/fixtures/linear-estimate-probe/README.md) (live Mono probe skipped on 21.12.2026 while T-shirt estimates were not yet enabled; owners enable T-shirt estimates manually in Linear for Zeni, Whispr, and Mono).
+Linear estimates (`scripts/linear-estimates.mjs`) map T-shirt sizes by position according to effective `linearEstimates.scale` read via `settings-show.mjs --repo <product> --json` / `readSettings` (overlaying `.agents/mono.choices.json` over `.agents/mono.config.json`; `tshirt` default and `fibonacci`: `1, 2, 3, 5, 8`; `exponential`: `1, 2, 4, 8, 16`; `linear`: `1–5`; zero and extended values unreachable). `project-config.mjs --check`, `settings-check.mjs`, `settings-show.mjs`, and `settings.mjs choose` reject unknown scales. Handoff creates every package Issue without `estimate`, reads it back, and sets `estimate` in a separate update with read-back (except `доводка`, which starts without size or estimate); write refusals, mismatched read-backs (cleared and re-read), and unreadable read-backs (cleared once without re-read) are reported in the summary using the S1 failure phrases without blocking Ready or creating duplicate Issues on lost responses, and `mono:review` does not require estimates. For new-rule sized packages (excluding legacy-package polish tasks per U3), after QA the orchestrator leaves the polish Issue body and package record unchanged, sets its Linear estimate via the same rule, writes the forecast T-shirt size in its QA/closeout comment, and passes `--size-forecast <XS|S|M|L|XL>` to `dispatch.mjs` so the forecast flows into review lines and merge closeout; polish closed without a PR ensures the Linear estimate is empty (clearing any prior estimate) and writes «без прогноза, без PR». Probe samples and the skipped-probe limitation live in [scripts/fixtures/linear-estimate-probe/README.md](scripts/fixtures/linear-estimate-probe/README.md) (live Mono probe skipped on 21.12.2026 while T-shirt estimates were not yet enabled; owners enable T-shirt estimates manually in Linear for Zeni, Whispr, and Mono).
 
 Project labels (`scripts/project-labels.mjs`) follow the optional `projectLabels` section of the product settings: one team label group and an ordered list of labels, each with a name and a one-line rule; the first match wins. Idea and Initiative set the label when they create a project, Handoff rechecks it before Ready, and the orchestrator labels open projects that have none on `resume` ([project labels](references/project-labels.md)). Without the section, with `false`, or with an invalid scheme no label is set and work continues; only `settings.mjs choose` refuses an invalid scheme.
 
@@ -2015,7 +2015,7 @@ checkout. These sessions do not change the installed pack.
 
 ## Deploy targets
 
-The product session owns `.agents/mono-workflow.config.json`. Configure `deploy`
+The product session owns `.agents/mono.config.json`. Configure `deploy`
 as `{ "targets": [...] }`; without a block Deploy still merges after the same
 pre-merge gates and closes «выкатили, не проверено» with the reason that the
 product has no deploy settings, no version proof and no project update; an
@@ -2111,7 +2111,7 @@ Deploy does not alter design memory.
 
 ## Project Config
 
-Settings, one rule: the product file `.agents/mono-workflow.config.json` keeps only
+Settings, one rule: the product file `.agents/mono.config.json` keeps only
 the product's explicit choices; everything else comes from the pack's defaults
 in [scripts/settings-defaults.json](scripts/settings-defaults.json) (role models
 and efforts per family, known older model names, delivery timings, Ship and
@@ -2136,7 +2136,7 @@ attempts. Changing a model, or moving it to an alias, is a product file edit wit
 no Linear record; when the pack writes it, it goes through the same choice helper
 (`--set models.roles.<role>.model=<name or alias>`, below). While the main file has the old shape (it carries a deprecated field other
 than `workflows.deploy` and `workflows.qa`), a choice the pack writes itself goes
-to `.agents/mono-workflow.choices.json` next to it and the main file stays as it
+to `.agents/mono.choices.json` next to it and the main file stays as it
 is; with a new-shape file the choice goes into the main file
 (`node scripts/settings.mjs choose --repo <product> --set field=value`, under a
 lock; commit it the product's usual way). The choices file overlays the main file
@@ -2308,9 +2308,9 @@ Outside Workbench, orchestrated GPT QA supports terminal recipes through
 recipe on the host, stops its process group, verifies that the Codex turn's
 commands finished and settles the certificate.
 
-Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate. Pre-applied `.agents/mono-workflow.config.json` bytes are validated against delivery rules (`orchestration.delivery.ciVerification` requires `releaseVerification: true` and Mono release-step targets `pack`/`local`, refusing `vercel` and `none`-only lists) and refused when they disable `releaseVerification` while `ciVerification` is enabled on BASE or any unfinished attempt in `workers.json` carries a `ciVerification` pin. Dispatch pins `ciVerification` from BASE per attempt, so turning CI off applies only to new attempts.
+Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate. Pre-applied `.agents/mono.config.json` bytes are validated against delivery rules (`orchestration.delivery.ciVerification` requires `releaseVerification: true` and Mono release-step targets `pack`/`local`, refusing `vercel` and `none`-only lists) and refused when they disable `releaseVerification` while `ciVerification` is enabled on BASE or any unfinished attempt in `workers.json` carries a `ciVerification` pin. Dispatch pins `ciVerification` from BASE per attempt, so turning CI off applies only to new attempts.
 
-Product repositories keep only `.agents/mono-workflow.config.json` for Mono. Do not vendor skill bodies, wrappers, locks, local workflow checkers, hooks or updater CI there.
+Product repositories keep only `.agents/mono.config.json` for Mono. Do not vendor skill bodies, wrappers, locks, local workflow checkers, hooks or updater CI there.
 
 ```bash
 node scripts/project-config.mjs --repo /path/to/product --project-name Product --write --clean
@@ -2364,7 +2364,7 @@ in config, dispatch, registry or receipts. Resumes keep their original pins.
 
 The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` when needed (no artificial parallel-worker cap; a legacy `orchestration.maxParallelWorkers` field is ignored silently). Delivery settings default (values in the defaults file) to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and an advisory warning after three counted attempts per task. Every product has the issue-only lane without a switch (`issueOnlyLane.enabled` is ignored); optional `issueOnlyLane.ownerPrincipal` pins the approving owner, otherwise the Linear user of the approving session owns it. Plugin compatibility and helper policy: [guide](references/install.md).
 
-The shared MCP list defaults to `linear`, `context7`, `exa`, `figma`, `wonder`, `paper` and `playwright`. Codex workers use this list. A product can extend it in `.agents/mono-workflow.config.json`.
+The shared MCP list defaults to `linear`, `context7`, `exa`, `figma`, `wonder`, `paper` and `playwright`. Codex workers use this list. A product can extend it in `.agents/mono.config.json`.
 
 ```json
 {

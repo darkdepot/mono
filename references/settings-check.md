@@ -35,7 +35,7 @@
 
 ## Оценки Linear
 
-`linearEstimates.scale` в основном файле или `.agents/mono-workflow.choices.json` (чтение: `settings-show.mjs --repo <продукт> --json`) задаёт шкалу `scripts/linear-estimates.mjs`: `tshirt` (по умолчанию), `fibonacci`, `exponential`, `linear`. Неизвестная шкала, `null`, не-объект и лишние ключи отклоняются.
+`linearEstimates.scale` в основном файле или `.agents/mono.choices.json` (чтение: `settings-show.mjs --repo <продукт> --json`) задаёт шкалу `scripts/linear-estimates.mjs`: `tshirt` (по умолчанию), `fibonacci`, `exponential`, `linear`. Неизвестная шкала, `null`, не-объект и лишние ключи отклоняются.
 
 ## Лейблы проектов
 

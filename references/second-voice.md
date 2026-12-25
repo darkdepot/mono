@@ -8,7 +8,7 @@
 
 ```bash
 node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex|antigravity>" \
-  --author-family "<claude|gpt|antigravity>" --config "<repo>/.agents/mono-workflow.config.json" \
+  --author-family "<claude|gpt|antigravity>" --config "<repo>/.agents/mono.config.json" \
   --work-started "<stage-or-approval-start-ISO>" \
   --prompt "<prompt-file>" --log "<new-log.jsonl>" > "<new-result.json>"
 ```
