@@ -3100,7 +3100,7 @@ function validateWatcherContaminationBehavior() {
   }
 }
 
-function waitForWatcherFixture(predicate, timeoutMs = 5_000) {
+function waitForWatcherFixture(predicate, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const result = predicate();
@@ -3108,6 +3108,21 @@ function waitForWatcherFixture(predicate, timeoutMs = 5_000) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
   }
   return null;
+}
+
+// The watcher stamps watcher.json at the start of every scan, so after `passes` + 1
+// new stamps that many whole scans have run since this call, however slow the Mac is.
+function waitForWatcherPasses(fixtureRoot, label, passes = 2) {
+  const beat = () => {
+    try { return JSON.parse(fs.readFileSync(path.join(fixtureRoot, "watcher.json"), "utf8")).beatAt; } catch { return null; }
+  };
+  let last = beat(), seen = 0;
+  const scanned = waitForWatcherFixture(() => {
+    const current = beat();
+    if (current !== last) { last = current; seen += 1; }
+    return seen > passes;
+  });
+  if (!scanned) fail(`watcher ${label} fixture did not complete ${passes} scan(s)`);
 }
 
 function watcherClockFixture(fixtureRoot) {
@@ -3154,7 +3169,7 @@ function startWatcherFixture(fixtureRoot, extraArgs = []) {
         const timeout = setTimeout(() => {
           child.kill("SIGKILL");
           reject(new Error(`watcher fixture did not exit after SIGTERM: ${fixtureRoot}`));
-        }, 5_000);
+        }, 60_000);
         child.once("exit", () => {
           clearTimeout(timeout);
           resolve();
@@ -3234,7 +3249,7 @@ async function validateWatcherV3Behavior() {
     });
     if (!first) fail("watcher report create fixture did not emit exactly once");
 
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_150);
+    waitForWatcherPasses(reportCycleRoot, "unchanged report");
     const unchanged = watcherOutput(watcher.stdoutPath);
     if ((unchanged.match(/EVENT:report MONO-201\b/g) || []).length !== 1) {
       fail("watcher unchanged report fixture must stay silent across scans");
@@ -3408,8 +3423,10 @@ async function validateWatcherV3Behavior() {
   }
 
   // AC2 threshold/no-spam plus live codex and pid-less non-codex blockers.
+  // Idle legitimately repeats once --idle-sec passes after its own event, so the
+  // no-spam case keeps that hour far away from the scans it waits for.
   for (const [label, workers, expectIdle, idleSec] of [
-    ["empty registry threshold", {}, true, "2"],
+    ["empty registry threshold", {}, true, "3600"],
     ["live codex worker", registryFor("MONO-206", "/missing-but-registered.jsonl"), false, "1"],
     ["pid-less non-codex worker", registryFor("MONO-207", null, { transport: "fallback", pid: null, log: null }), false, "1"],
   ]) {
@@ -3420,10 +3437,11 @@ async function validateWatcherV3Behavior() {
       const workersPath = path.join(fixtureRoot, "workers.json");
       writeJson(workersPath, workers);
       writeJson(path.join(fixtureRoot, "control.json"), { state: Object.keys(workers).length === 0 ? "idle" : "active" });
-      const old = new Date(Date.now() - 10_000);
+      const old = new Date(Date.now() - Number(idleSec) * 1000 - 10_000);
       fs.utimesSync(workersPath, old, old);
       const watcher = startWatcherFixture(fixtureRoot, ["--idle-sec", idleSec]);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_150);
+      if (expectIdle) waitForWatcherFixture(() => watcherOutput(watcher.stdoutPath).includes("EVENT:idle"));
+      waitForWatcherPasses(fixtureRoot, label);
       await watcher.stop();
       const idleEvents = watcherOutput(watcher.stdoutPath).match(/EVENT:idle\b/g) || [];
       if (expectIdle && idleEvents.length !== 1) fail(`watcher ${label} fixture must emit once without spam`);
@@ -3458,7 +3476,7 @@ async function validateWatcherV3Behavior() {
     writeJson(controlPath, { state: "draining" });
     const old = new Date(Date.now() - 10_000);
     fs.utimesSync(workersPath, old, old);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_150);
+    waitForWatcherPasses(retirementRoot, "active/draining registry");
     if (watcherOutput(watcher.stdoutPath).includes("EVENT:idle")) {
       fail("watcher active/draining registry entries must block idle");
     }
@@ -3474,8 +3492,7 @@ async function validateWatcherV3Behavior() {
     writeJson(controlPath, { state: "idle" });
     fs.utimesSync(workersPath, old, old);
     const idleLine = waitForWatcherFixture(() =>
-      watcherOutput(watcher.stdoutPath).split("\n").find((line) => line.includes("EVENT:idle")),
-      4_000
+      watcherOutput(watcher.stdoutPath).split("\n").find((line) => line.includes("EVENT:idle"))
     );
     await watcher.stop();
     if (!idleLine) {
