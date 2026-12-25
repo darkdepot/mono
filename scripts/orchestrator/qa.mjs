@@ -265,8 +265,9 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       console.log(JSON.stringify(acceptScreenRemark(path.resolve(args.root), args.issue, args)));
     } else if (command === 'progress') {
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'evidence', 'stand', 'reason', 'ship-report', 'pass', ...(checkedState ? ['launch-id'] : [])]);
-      for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
+      const missing = ['root', 'issue', 'head', ...(['start', 'settle'].includes(argv[0]) ? ['config'] : [])].filter(key => !args[key]);
+      if (missing.length) throw new Error(`progress ${argv[0]}: missing ${missing.map(key => `--${key}`).join(', ')}` +
+        (missing.includes('config') ? ' (--config <product>/.agents/mono-workflow.config.json)' : ''));
       console.log(JSON.stringify(progress(argv[0], args, checkedState)));
     } else if (['open', 'copy', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {

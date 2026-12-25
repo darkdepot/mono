@@ -215,8 +215,21 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 выставляет `unverified`. Ожидания, требующие других действий на хосте, остаются
 `unverified`, пока у тестировщика нет подтверждённых результатов.
 
-Источник — проверяемая версия пака, данные — его локальные скрипты и fixtures.
-Сеть, настоящий продукт и порт серверу не нужны. Копию для `ship` и
+Главный сценарий с живым исполнителем иди на стенде: копия сборки с готовой
+задачей, свой дом, заглушки Linear и GitHub.
+
+```bash
+node <корень>/scripts/qa-stand.mjs up --copy <qa-copy>
+<stand>/start.sh
+node <корень>/scripts/qa-stand.mjs down --stand <stand> --keep <evidence>
+```
+
+`up` печатает папку стенда. До `down` пройди по строкам `<stand>/CHECK.md`: что ожидать
+и в каком файле это видно. Свои команды запускай после `. <stand>/env.sh`.
+`down` снимает попытку, показывает оставшиеся процессы и удаляет стенд.
+
+Остальные проверки идут на локальных скриптах и fixtures версии.
+Копию для `ship` и
 `given-version` создаёт `qa.mjs copy` (раздел «Копия и данные»): она сама
 проверяет SHA, пустой remote и историю и сохраняет
 `copy-<launch.id>-<name>.json`. В `given-version` история после `head` и
@@ -240,12 +253,8 @@ asciinema rec --headless --overwrite \
   <evidence>/mono-pack-session.cast
 ```
 
-Это запись живого выполнения, не склейка подготовленного вывода. `--headless`
-работает без TTY; asciinema 3.2.1 создала asciicast v3: JSON-заголовок, события
-`o`, завершающее `x` с кодом `0`. В записи были cwd копии, её head и
-`Read budget: 99770 bytes / ~24942.5 tokens; 25 files; ceiling 99882 bytes; PASS`.
-Это замер пробы, не требуемое значение.
-`exit` относится к последней команде конвейера.
+Это запись живого выполнения, не склейка подготовленного вывода. В ней видны
+cwd копии и её head; `exit` относится к последней команде конвейера.
 Полный набор тестов QA не запускает, а читает запись `verify` своего дерева:
 
 ```bash
@@ -263,12 +272,8 @@ script -q <evidence>/mono-playback.typescript asciinema play <evidence>/mono-pac
 asciinema convert --overwrite <evidence>/mono-pack-session.cast <evidence>/mono-pack-session.txt
 ```
 
-Прямой `asciinema play -i 0.01 file.cast` без TTY падал с
-`Device not configured (os error 6)`. Через `script` запись проигралась целиком:
-20 строк, включая `PASS`, `exit=0`, затем `::: Playback ended`.
-Считать файл typescript: если вывод `script` пустить трубой в инструмент агента,
-часть теряется. `convert` дал чистый текст; `asciinema cat` в версии 3 склеивает
-минимум две записи и для одной не подходит. После сохранения доказательств
+Без TTY `asciinema play` падает, поэтому он идёт через `script`; читай файл
+typescript, а не вывод трубы. `asciinema cat` для одной записи не подходит. После сохранения доказательств
 останови свои процессы в `workspace`; рабочую папку Mono удалит автоматически
 при закрытии прохода или подтверждении публикации.
 
