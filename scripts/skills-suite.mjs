@@ -17,6 +17,7 @@ import { permittedStages } from './skills-stage-driver.mjs';
 import { rubricDigest } from './skills-rubric.mjs';
 import { MONOTEST_WORKSPACE_PROOFS, isPinnedMonoTestWorkspaceProof } from './linear-tools.mjs';
 import { isMonoHomeName } from './mono-home.mjs';
+import { configFile } from './settings.mjs';
 
 const json = file => JSON.parse(fs.readFileSync(file,'utf8'));
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -81,7 +82,7 @@ function testDesignHome({designMemoryFile: file, cwd}) {
     if(fs.lstatSync(entry,{throwIfNoEntry:false})?.isSymbolicLink())invalid();
   }
   if(fs.existsSync(home)&&fs.realpathSync(home)===fs.realpathSync(os.homedir()))invalid();
-  const config=json(path.join(cwd,'.agents/mono-workflow.config.json'));
+  const config=json(configFile(cwd));
   if(designProductDirectory(config,path.resolve(cwd),root)!==product)invalid();
   return home;
 }
@@ -218,7 +219,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           ...(scenario.stage==='design'?{writableRoots:[path.dirname(designMemoryFile),path.join(path.dirname(designMemoryFile),'approved'),exportRunDir]}:{}),
           timeoutMs:request.timeoutMs ?? 1_800_000,idleMs:20_000,maxTurns:request.maxTurns??128,mcpServers:servers,
           workspaceProof:proof,
-          ...(seed?{seed:{prompt:seedPrompt({seed,projectName,projectFile:seedProjectFile,dumpDir,packRoot:request.packRoot,brief}),projectName,projectFile:seedProjectFile,dumpDir,expectedStage:seed.entryStage??null,configFile:path.join(request.cwd,'.agents/mono-workflow.config.json')}}:{}),
+          ...(seed?{seed:{prompt:seedPrompt({seed,projectName,projectFile:seedProjectFile,dumpDir,packRoot:request.packRoot,brief}),projectName,projectFile:seedProjectFile,dumpDir,expectedStage:seed.entryStage??null,configFile:configFile(request.cwd)}}:{}),
           context:{skillPrefix:catalog.index.skillPrefix,projectName,projectFile,project,entryStage:scenario.stage,followingStage:next},scenario:{prompt,brief,allowedTools:['*'],...flow,rubricDefinition:fs.readFileSync(path.join(path.dirname(scenario.file),'rubric.md'),'utf8')}};
         fs.writeFileSync(outputDir+'-request.json',JSON.stringify(runRequest,null,2)+'\n',{flag:'wx'});
         checkPack(request.packRoot,selection.head);

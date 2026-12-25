@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, explicitWorkerRoute, isMain, modelFamily, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
-import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
+import { CHOICES_FILE, choicesFileOf, configFile, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, modelRolesInChoice, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS, CHAT_HOSTS,
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
@@ -461,14 +461,14 @@ const CHOICE_FIELDS = [/^design\.tool$/, /^design\.parts\.[A-Za-z0-9_-]+\.(path|
 function leaves(value, prefix = '') {
   return object(value) && Object.keys(value).length ? Object.entries(value).flatMap(([key, entry]) => leaves(entry, prefix ? `${prefix}.${key}` : key)) : [[prefix, value]];
 }
-export function choiceEntries(choices) {
+export function choiceEntries(choices, name = CHOICES_FILE) {
   const entries = leaves(choices ?? {}).filter(([field]) => field);
   const foreign = entries.filter(([field]) => !CHOICE_FIELDS.some(pattern => pattern.test(field))).map(([field]) => field);
-  if (foreign.length) throw new Error(`в ${CHOICES_FILE} есть поля, которые пак сам не пишет (${foreign.join(', ')}): перенеси их вручную, потом перепись`);
+  if (foreign.length) throw new Error(`в ${name} есть поля, которые пак сам не пишет (${foreign.join(', ')}): перенеси их вручную, потом перепись`);
   return entries.filter(([field]) => field !== 'qa.seats');
 }
-export function rewritePlan(main, choices, packRoot = OWN_ROOT) {
-  const moved = choiceEntries(choices);
+export function rewritePlan(main, choices, packRoot = OWN_ROOT, choicesName) {
+  const moved = choiceEntries(choices, choicesName);
   // Simulator seats are the main file's alone (the reader and the seat queue ignore them in the choices file).
   const { seats, ...qaChoices } = object(choices?.qa) ? choices.qa : {};
   let usable = object(choices) ? { ...choices } : null;
@@ -538,6 +538,7 @@ export function readRefusals(env = process.env) {
     throw new Error(`память отказов ${REFUSALS_FILE} повреждена`);
   return value;
 }
+const choicesName = repo => path.relative(repo, choicesFileOf(configFile(repo)));
 const productKey = (config, repo) => productId(config) ?? path.basename(repo);
 
 const node = `node ${shellWord(path.join(OWN_ROOT, 'scripts', 'settings-check.mjs'))}`;
@@ -557,7 +558,7 @@ function render(result, repo, root) {
     if (plan.pairs) lines.push(`- убрать записи пар моделей (${plan.pairs}): пак их больше не проверяет;`);
     const empty = plan.removed.filter(entry => entry.kind === 'empty').map(entry => label(entry.field));
     if (empty.length) lines.push(`- убрать пустые поля, равные стандарту: ${empty.join(', ')};`);
-    if (plan.choices) lines.push(`- перенести выборы из ${CHOICES_FILE} в основной файл и удалить его: ${plan.moved.map(([field, value]) => `${field} = ${JSON.stringify(value).slice(0, 60)}`).join(', ') || 'выборов нет'};`);
+    if (plan.choices) lines.push(`- перенести выборы из ${choicesName(repo)} в основной файл и удалить его: ${plan.moved.map(([field, value]) => `${field} = ${JSON.stringify(value).slice(0, 60)}`).join(', ') || 'выборов нет'};`);
     if (plan.kept.length) lines.push(`- оставить: ${plan.kept.map(label).join(', ')};`);
     for (const entry of plan.humanText) lines.push(`- текст в ${label(entry.field)} остаётся: «${String(entry.text).slice(0, 120)}»; предлагаю перенести его туда, где его читают люди (например, README продукта);`);
     if (plan.standard.length) lines.push(`- отдельно: роли, записанные моделью, равной стандарту: ${plan.standard.map(entry => `${roleLabel(entry.role)} (${entry.model})`).join(', ')}; оставляю закреплёнными, скажи, если перевести их на «следует за паком»;`);
@@ -599,7 +600,7 @@ function render(result, repo, root) {
 export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = process.env, root = null, host,
   sessionHost = chatHost() ?? 'claude-code', roles } = {}) {
   repo = path.resolve(repo);
-  if (!fs.existsSync(path.join(repo, CONFIG_FILE))) return { offers: [], waits: [], errors: [], text: '' };
+  if (!fs.existsSync(configFile(repo))) return { offers: [], waits: [], errors: [], text: '' };
   const input = inputs(repo, packRoot), defaults = packDefaults(packRoot);
   // An unreadable refusal store offers nothing (a «нет» is never repeated); the error line says why.
   const product = productKey(input.main, repo), refused = readRefusals(env)[product]?.[input.version] ?? {};
@@ -617,7 +618,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const confirm = () => readers ??= evaluateReaders(getInventory());
   if ((result.shape === 'old' || result.choicesFile) && !refused.rewrite) {
     try {
-      const plan = rewritePlan(input.main, input.choices, packRoot);
+      const plan = rewritePlan(input.main, input.choices, packRoot, choicesName(repo));
       await verifyPlan(plan.merged, plan.after, packRoot, input);
       const state = confirm();
       result.waits = state.waits;
@@ -879,7 +880,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
     return saved;
   }
   if (!isOldShape(input.main) && input.choicesBytes === null) throw refusedChange('файл уже нового вида: переписывать нечего');
-  const plan = rewritePlan(input.main, input.choices, packRoot);
+  const plan = rewritePlan(input.main, input.choices, packRoot, choicesName(repo));
   for (const role of follow) {
     if (!plan.standard.some(entry => entry.role === role)) throw new Error(`${role} is not a role written with the standard model`);
     removeField(plan.after, `models.roles.${role}.model`);
@@ -920,7 +921,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
 export function settingsRefuse({ repo, offers, packRoot = OWN_ROOT, env = process.env, at = new Date().toISOString() }) {
   repo = path.resolve(repo);
   if (!offers?.length || offers.some(offer => offer !== 'rewrite' && !/^model:[a-z-]+$/.test(offer))) throw new Error('--offer rewrite|model:ROLE required');
-  const config = readJson(path.join(repo, CONFIG_FILE)), product = productKey(config, repo), version = packVersion(packRoot);
+  const config = readJson(configFile(repo)), product = productKey(config, repo), version = packVersion(packRoot);
   const file = path.join(stateRoot(env), REFUSALS_FILE);
   return withLockSync(`${file}.lock`, () => {
     const all = readRefusals(env), entry = ((all[product] ??= {})[version] ??= {});

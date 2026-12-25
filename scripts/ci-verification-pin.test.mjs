@@ -480,3 +480,25 @@ test("MONO-883 regression(3): validateWorktreeDelivery catches preapplied releas
     /при включённом ciVerification на BASE/,
   );
 });
+
+test("MONO-1253: settings are guarded under both names, and a new file beside the old one is no way around it", t => {
+  const f = makeGitRepo(t), names = [".agents/mono.config.json", ".agents/mono-workflow.config.json"];
+  const on = baseProductConfig({ targets: [{ kind: "pack" }] });
+  const off = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: false, ciVerification: null });
+  const bytes = config => JSON.stringify(config) + "\n", refused = /при включённом ciVerification на BASE/;
+  for (const name of names) assert.throws(() => validatePreapplyDelivery({ entries: [{ path: name, bytes: bytes(off) }] }, { baseConfig: on, root: f.root }), refused);
+  assert.throws(() => validatePreapplyDelivery({ entries: [{ path: names[0], bytes: bytes(on) }, { path: names[1], bytes: bytes(off) }] }, { baseConfig: on, root: f.root }), refused);
+  const base = f.commitConfig("1.0.0", on), check = () => validateWorktreeDelivery(f.repo, base.sha, { root: f.root });
+  const [added, old] = names.map(name => path.join(f.repo, name));
+  assert.doesNotThrow(check);
+  fs.writeFileSync(added, bytes(off));
+  assert.throws(check, refused);
+  fs.writeFileSync(added, bytes(on));
+  assert.doesNotThrow(check);
+  fs.writeFileSync(old, bytes(off));
+  assert.throws(check, refused);
+  fs.rmSync(old);
+  assert.doesNotThrow(check);
+  fs.rmSync(added);
+  assert.throws(check, refused);
+});

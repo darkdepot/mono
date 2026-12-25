@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
-import { CONFIG_FILE, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel } from './settings.mjs';
+import { configFile, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel, settingsFile } from './settings.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 import { workerLaunch, workerTransport } from './worker-transport.mjs';
@@ -182,7 +182,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
     if (view.model?.legacy && !legacyModels.some(entry => entry.role === role && entry.model === view.model.resolved))
       legacyModels.push({ role, host, model: view.model.resolved, packModel: view.model.standard });
   return {
-    file: file ?? (worktree ? path.join(worktree, CONFIG_FILE) : null), pack: { root: packRoot, version: version(packRoot) },
+    file: file ?? (worktree ? configFile(worktree) : null), pack: { root: packRoot, version: version(packRoot) },
     ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
   };
 }
@@ -274,7 +274,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       console.log('Usage: settings-show.mjs (--repo PRODUCT_DIR | --config CONFIG_FILE) [--to PACK_DIR | --to-ref TAG] [--json]');
       process.exitCode = options.help ? 0 : 2;
     } else {
-      const file = options.config ? path.resolve(options.config) : path.join(path.resolve(options.repo), CONFIG_FILE);
+      const file = options.config ? settingsFile(path.resolve(options.config)) : configFile(path.resolve(options.repo));
       if (!fs.existsSync(file)) throw new Error(`settings file missing: ${file}`);
       extracted = options['to-ref'] ? extractRef(options['to-ref']) : null;
       const to = extracted ?? (options.to ? path.resolve(options.to) : null);

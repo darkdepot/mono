@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, readJson, isMain } from './runtime.mjs';
-import { CONFIG_FILE, readGateConfig, writeChoice } from './settings.mjs';
+import { configFile, readGateConfig, writeChoice } from './settings.mjs';
 import { QA_SWITCHES, hasQaRecipe, qaRecipeSource, validateQaConfig } from './qa-recipe.mjs';
 import { withStateMutex } from './qa-mutex.mjs';
 import { TESTER_LINES, testerMode } from './qa-gate.mjs';
@@ -35,12 +35,12 @@ const append = (root, entry) => withStateMutex(root, () => {
 const need = (ok, message) => { if (!ok) throw new Error(`qa-setup: ${message}`); };
 const checkPaths = ({ root, repo }) => {
   need(path.isAbsolute(root ?? '') && path.isAbsolute(repo ?? ''), 'absolute --root (orchestrator state) and --repo (product checkout) required');
-  need(fs.existsSync(path.join(repo, CONFIG_FILE)), `${CONFIG_FILE} missing in ${repo}`);
+  need(fs.existsSync(configFile(repo)), `${path.relative(repo, configFile(repo))} missing in ${repo}`);
 };
 
 export function setupStatus({ root, repo }) {
   checkPaths({ root, repo });
-  const config = readGateConfig(path.join(repo, CONFIG_FILE));
+  const config = readGateConfig(configFile(repo));
   const mode = testerMode(config), recipe = qaRecipeSource(config);
   const tester = ['off', 'on-request', 'ask', 'setup'].includes(mode) ? mode : 'gate';
   const attempts = log(root).attempts, asked = attempts.findLast(row => row?.outcome === 'asked')?.at ?? null;
@@ -54,7 +54,7 @@ export function writeRecipe({ root, repo, recipe, at = new Date().toISOString() 
   const extra = Object.keys(recipe).filter(key => [...QA_SWITCHES, 'seats'].includes(key));
   need(!extra.length, `the recipe carries ${extra.join(', ')}: the switches are the owner's and simulator seats the product's main file`);
   need(!skillsProduct(repo) || object(recipe.skills), 'a set of skills needs the skills check in its recipe (qa.skills); if it cannot run, record `fail --unsupported` with the reason');
-  const config = readGateConfig(path.join(repo, CONFIG_FILE));
+  const config = readGateConfig(configFile(repo));
   validateQaConfig(recipe, config);
   const values = Object.fromEntries(Object.entries(recipe).map(([key, value]) => [`qa.${key}`, value]));
   // The owner's consent and the missing recipe are checked again under the settings lock.

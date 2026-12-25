@@ -1,4 +1,4 @@
-import { readBaseConfig } from '../settings.mjs';
+import { configFile as repoConfig, readBaseConfig, settingsFile } from '../settings.mjs';
 import { greptileModeAtBase } from '../greptile-ship.mjs';
 import fs from "node:fs";
 import { normalizeShipBinding, shipBinding } from "../ship-certificate.mjs";
@@ -111,7 +111,7 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sou
   const extracted = extractCommentsPayload(read);
   const comments = extracted?.complete ? extracted.comments : null;
   if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
-  protectedInput(configFile, "--config", workerWritableRoots);
+  protectedInput(settingsFile(configFile), "--config", workerWritableRoots);
   const fingerprint = typeof lane?.fingerprint === "string" ? lane.fingerprint.trim() : "";
   const savedId = typeof lane?.ownerApproval?.id === "string" ? lane.ownerApproval.id : null;
   const deny = reason => new Error(`owner approval: ${reason}; the task does not start`);
@@ -307,14 +307,14 @@ export function attemptDeployContext(root, entry, report, overrides = {}) {
   if (!trustedConfig && typeof entry?.worktree === "string" && path.isAbsolute(entry.worktree)) {
     const wt = path.resolve(entry.worktree);
     if (path.basename(path.dirname(wt)) === ".worktrees") {
-      const candidate = path.join(path.dirname(path.dirname(wt)), ".agents", "mono-workflow.config.json");
+      const candidate = repoConfig(path.dirname(path.dirname(wt)));
       if (fs.existsSync(candidate)) discoveredConfig = candidate;
     }
   }
   let config = trustedConfig ?? discoveredConfig;
   if (overrideConfig !== undefined) {
     if (!path.isAbsolute(overrideConfig)) throw new Error("deploy: absolute --config path required");
-    if (config && resolvedLocation(overrideConfig) !== resolvedLocation(config))
+    if (config && resolvedLocation(settingsFile(overrideConfig)) !== resolvedLocation(settingsFile(config)))
       throw new Error(`deploy: --config (${overrideConfig}) differs from recorded attempt config (${config})`);
     config ??= overrideConfig;
   }

@@ -7,7 +7,7 @@ import { isNativeRoute } from './login-preflight.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { DEFAULT_CONNECTORS, validProfile } from './workbench-profiles.mjs';
 import { checkSettings } from './workbench-products.mjs';
-import { CONFIG_FILE, productId, readSettings } from './settings.mjs';
+import { configFile, productId, readSettings } from './settings.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const read = file => fs.readFileSync(path.join(pack, file), 'utf8');
@@ -53,7 +53,7 @@ const notNative = (role, route, stage = role.startsWith('stage-') || role === 's
   : `${role}: Workbench requires a native ${stage ? '' : 'Claude '}route. Select a subscription without a custom endpoint or key.`;
 // The role's model now, from the live settings and the personal profile, not the one recorded at install.
 export function currentRoute(bundle, role, profile, id) {
-  const route = agentRoute({ role, host: 'claude-code', file: path.join(bundle.productRoot, CONFIG_FILE), profile });
+  const route = agentRoute({ role, host: 'claude-code', file: configFile(bundle.productRoot), profile });
   const reason = notNative(role, route, id === 'issue' ? false : undefined);
   if (reason) throw new Error(reason);
   return route;
@@ -70,7 +70,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     throw new Error('Workbench: рабочий корень не принимает отзыв прав кандидата');
   }
   productRoot = fs.realpathSync(productRoot);
-  const { raw, choices, merged } = readSettings({ file: path.join(productRoot, CONFIG_FILE) });
+  const { raw, choices, merged } = readSettings({ file: configFile(productRoot) });
   const product = productId(raw);
   if (binding?.productRoot !== productRoot) throw new Error('Workbench: не совпал корень регистрации');
   checkSettings(binding, raw, mode);

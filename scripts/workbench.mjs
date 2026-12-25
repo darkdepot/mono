@@ -13,9 +13,9 @@ import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { checkLinearTarget, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { CONFIG_FILE } from './settings.mjs';
+import { configFile, sameSettingsFile } from './settings.mjs';
 import { boundPackRoot, digest, inheritedPack, isMain } from './runtime.mjs';
-import { currentName, productFolder } from './mono-home.mjs';
+import { currentName, currentProduct, productFolder, sameBinding, sameProduct } from './mono-home.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';
@@ -355,9 +355,9 @@ function sessionContext(requested, budget) {
 
 function assignment({ bundle, state }) {
   return {
-    product: bundle.product, config: path.join(bundle.productRoot, CONFIG_FILE), root: state,
+    product: currentProduct(bundle.product), config: configFile(bundle.productRoot), root: state,
     teamKey: bundle.binding.teamKey, mode: bundle.mode, workbench: {
-      product: bundle.product, repository: bundle.binding.repository,
+      product: currentProduct(bundle.product), repository: bundle.binding.repository,
       workspace: bundle.binding.workspace, teamId: bundle.binding.teamId,
     },
   };
@@ -367,7 +367,7 @@ const ignoredProjectRow = row => (Array.isArray(row.labels) && row.labels.includ
   ['canceled', 'duplicate'].includes(row.statusType);
 
 function verifyState(ctx, state) {
-  need(isDeepStrictEqual(state.workbench, assignment(ctx).workbench), 'другое состояние QA');
+  need(sameBinding(state.workbench, assignment(ctx).workbench), 'другое состояние QA');
   need(Object.keys(state.tasks ?? {}).length, 'нет задач QA');
   const members = new Set();
   for (const [projectId, project] of Object.entries(state.projects ?? {})) {
@@ -394,7 +394,7 @@ function verifyState(ctx, state) {
 
 function checkExpected(ctx, args, expected, target) {
   const current = assignment(ctx), scope = args.scope ?? 'task';
-  need(isDeepStrictEqual(expected.workbench, current.workbench) && args.root === current.root &&
+  need(sameBinding(expected.workbench, current.workbench) && args.root === current.root &&
     expected.issue === args.issue && expected.head === args.head && expected.scope === scope &&
     currentName(expected.evidenceRoot) === qaPassFolder(current.root, args.issue, args.head) &&
     (scope !== 'project' || expected.project && expected.project === expected.projectId),
@@ -406,7 +406,7 @@ function checkExpected(ctx, args, expected, target) {
   if (scope !== 'project') return;
   const state = json(path.join(current.root, 'qa/state.json'));
   const task = state.tasks?.[issue], members = state.projects?.[projectId]?.issues;
-  need(isDeepStrictEqual(state.workbench, current.workbench) && task?.project === projectId &&
+  need(sameBinding(state.workbench, current.workbench) && task?.project === projectId &&
     task.issueId === issueId && task.head === args.head && Array.isArray(members) && Array.isArray(expected.build),
     'сверьте состояние проекта QA перед публикацией ожиданий');
   const build = new Map(), seen = new Set();
@@ -489,7 +489,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
     if (role === 'dispatch') need(args.root && args.config && args.issue, 'нет полного поручения dispatch');
     need(!Object.keys(process.env).some(key => gitOverride.test(key)), 'переопределена рабочая копия Git');
     need(current.mode === 'work' && (!args.root || stateRoot(args.root) === current.root) &&
-      (!args.config || args.config === current.config) &&
+      (!args.config || sameSettingsFile(args.config, current.config)) &&
       (!args.repo || args.repo.toLowerCase() === binding.repository) &&
       (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние ' + role);
     if (args.root) args.root = current.root;
@@ -548,8 +548,8 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       }
     }
     const worker = role === 'spawn' ? args : role === 'resume' ? command : null;
-    if (worker) need(worker.issue === args.issue && worker.config === current.config && worker.pins?.file &&
-      worker.product_name === current.product && worker.worktree === path.join(binding.productRoot, '.worktrees', args.issue),
+    if (worker) need(worker.issue === args.issue && sameSettingsFile(worker.config, current.config) && worker.pins?.file &&
+      sameProduct(worker.product_name, current.product) && worker.worktree === path.join(binding.productRoot, '.worktrees', args.issue),
       'другой запуск исполнителя');
     if (args.taskChange) {
       const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + args.issue;
@@ -568,12 +568,12 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         const saved = json(path.join(dir, 'spawn.json'));
         saved.root = stateRoot(saved.root);
         need(path.basename(dir) === args.issue + '-a' + worker.attempt && saved.root === current.root &&
-          saved.issue === args.issue && saved.attempt === worker.attempt && saved.config === current.config &&
-          saved.product_name === current.product && saved.worktree === worker.worktree &&
+          saved.issue === args.issue && saved.attempt === worker.attempt && sameSettingsFile(saved.config, current.config) &&
+          sameProduct(saved.product_name, current.product) && saved.worktree === worker.worktree &&
           saved.dispatchFile === worker.dispatchFile && currentName(saved.dispatchFile) === path.join(dir, 'dispatch.md') &&
           isDeepStrictEqual(saved.pins, worker.pins), 'другое поручение исполнителя');
         const order = pins.workbench;
-        need(isDeepStrictEqual(order?.binding, current.workbench) && order.target.issue === args.issue &&
+        need(sameBinding(order?.binding, current.workbench) && order.target.issue === args.issue &&
           order.target.projectId === (pins.idea?.projectId ?? null) && currentName(pins.idea?.path) === path.join(dir, 'snapshot'),
           role === 'resume' ? 'старая попытка без поручения Workbench. Сверьте состояние и порядок retire перед новой попыткой'
             : 'повторите dispatch после сверки задачи в Workbench');
@@ -596,7 +596,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
           }
         }
       }
-      need(stateRoot(pins.root) === current.root && pins.product === current.product &&
+      need(stateRoot(pins.root) === current.root && sameProduct(pins.product, current.product) &&
         pins.shipRepo?.toLowerCase() === binding.repository, 'другой продукт попытки QA');
       if (args.report?.includes('://')) {
         const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + match[1];
@@ -686,14 +686,14 @@ function launch(ctx, options) {
     const info = PLUGIN_ROLES[options.name];
     currentRoute(bundle, info.role, options.profile);
     need(info.role === options.role && (!options.kind || info.kind === options.kind) &&
-      options.file === path.join(bundle.productRoot, CONFIG_FILE), 'не совпали роль, файл или настройки');
+      sameSettingsFile(options.file, configFile(bundle.productRoot)), 'не совпали роль, файл или настройки');
     return;
   }
   const { role, file } = uniqueDefinition(ctx, options.name);
   need(options.definition && options.file, 'нужны определение роли и настройки продукта');
   if (options.definition !== file && role.bytes !== undefined) checkWorkbenchRole(bundle, options.name, rawBytes(options.definition));
   need(role.role === options.role && (!options.kind || id.endsWith('-' + options.kind + '-scout')) &&
-    options.file === path.join(bundle.productRoot, CONFIG_FILE),
+    sameSettingsFile(options.file, configFile(bundle.productRoot)),
     'не совпали роль, файл или настройки');
 }
 
@@ -702,7 +702,7 @@ export function checkLaunch(options, route, budget) {
   try {
     ctx = sessionContext(options.session, budget);
     if (!route) {
-      need(options.file && options.file === path.join(ctx.bundle.productRoot, CONFIG_FILE),
+      need(options.file && sameSettingsFile(options.file, configFile(ctx.bundle.productRoot)),
         'нужны настройки зарегистрированного продукта');
       return { adopted: Boolean(ctx.adopted), publication: null };
     }

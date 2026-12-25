@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { CONFIG_FILE, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
+import { configFile, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
 import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
@@ -223,7 +223,7 @@ async function report(roles, options, active) {
   const { hostKind, chatHost } = await import('./workbench-host.mjs');
   const host = options.host ?? chatHost() ?? 'codex';
   const workbench = hostKind() === 'workbench';
-  const local = path.resolve(options.config ?? CONFIG_FILE), file = options.config || fs.existsSync(local) ? local : undefined;
+  const local = path.resolve(options.config ?? configFile('.')), file = options.config || fs.existsSync(local) ? local : undefined;
   const label = role => ROLE_LABELS[role] ?? role;
   const lines = [], blocked = [];
   for (const role of roles.filter(takesProfile)) {

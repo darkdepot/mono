@@ -3090,15 +3090,19 @@ test('MONO-882 review round 2: missing .git fails closed, post-rollback foreign 
     assert.equal((await f.call('outcome')).state, 'stopped');
   }
 
-  // 1b. Missing .git with old local config and GitHub contents showing releaseVerification=true fails closed before install.
-  {
+  // 1b. Missing .git with old local config and GitHub contents showing releaseVerification=true fails closed before install,
+  // under either name of the settings file and with the new one first (MONO-1253).
+  for (const files of [{ 'mono-workflow': true }, { mono: true }, { mono: true, 'mono-workflow': false }]) {
     const f = fixture(t, [local]);
     f.mutate(s => {
-      s.commitConfigs[M] = { orchestration: { delivery: { releaseVerification: true } } };
+      delete s.commitConfigs[M];
+      s.contentsByRef = { [M]: Object.fromEntries(Object.entries(files).map(([name, releaseVerification]) =>
+        [`.agents/${name}.config.json`, JSON.stringify({ orchestration: { delivery: { releaseVerification } } })])) };
     });
     await f.call('merge');
     const res = await f.call('local');
     assert.equal(res.state, 'stopped');
+    assert.doesNotMatch(res.reason, /не удалось прочитать настройки/);
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
     assert.notEqual((await f.call('outcome')).outcome, 'выкатили и проверили');
   }

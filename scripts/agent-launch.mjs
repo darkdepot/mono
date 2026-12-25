@@ -11,7 +11,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { CHAT_HOSTS, CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { CHAT_HOSTS, choicesFileOf, packDefaults, readSettings, roleRoute, settingsFile } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
@@ -833,11 +833,8 @@ async function runSecondVoice(options) {
   if (!options.file) throw new Error('second-voice: укажите конфиг продукта через --config');
   const grants = workerGrants(options.root, { productsRoot: options['products-root'], deliveryRoot: options['delivery-root'] });
   const verifySettings = () => {
-    const file = protectedInput(path.resolve(options.file), 'second-voice --config', grants);
-    if (path.basename(file) === path.basename(CONFIG_FILE)) {
-      const choices = path.join(path.dirname(file), path.basename(CHOICES_FILE));
-      if (fs.lstatSync(choices, { throwIfNoEntry: false })) protectedInput(choices, 'second-voice choices', grants);
-    }
+    const file = protectedInput(settingsFile(path.resolve(options.file)), 'second-voice --config', grants), choices = choicesFileOf(file);
+    if (choices && fs.lstatSync(choices, { throwIfNoEntry: false })) protectedInput(choices, 'second-voice choices', grants);
   };
   verifySettings();
   const launch = { ...options, role: 'second-voice' };

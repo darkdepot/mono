@@ -243,7 +243,7 @@ test('S8: a choice written after the show stops the write; a rewrite killed betw
   const f = fixture(t);
   writeChoice(f.repo, { 'design.tool': 'wonder' });
   const shown = await settingsCheck(f.options);
-  assert.match(shown.text, /перенести выборы из \.agents\/mono-workflow\.choices\.json/);
+  assert.match(shown.text, /перенести выборы из \.agents\/mono\.choices\.json/);
   writeChoice(f.repo, { 'qa.beforeMerge': false });
   const before = f.bytes();
   await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');

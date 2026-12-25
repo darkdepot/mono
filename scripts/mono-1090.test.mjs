@@ -331,7 +331,7 @@ test('MONO-1090 Astra #2: MONO_BOUND_PACK_ROOT pins a continuing session to 1.1.
     cwd: f.productDir, env: { ...wbEnv, [BOUND_PACK_ENV]: pack11 }, encoding: 'utf8', timeout: 15_000,
   });
   assert.equal(wbProduct11.status, 0, wbProduct11.stdout + wbProduct11.stderr);
-  assert.equal(JSON.parse(wbProduct11.stdout).product, 'mono-agent-workflow');
+  assert.equal(JSON.parse(wbProduct11.stdout).product, 'mono');
 
   // 3. Unbound session gets 1.2.0 as expected.
   const unbound = spawnSync(process.execPath, [path.join(pack12, 'scripts/workbench-install.mjs')], {

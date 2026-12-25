@@ -162,5 +162,5 @@ test('progress settle names the missing flag in one line', () => {
   const result = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'progress', 'settle', '--root', '/x', '--issue', 'MONO-1', '--head', 'a'.repeat(40)],
     { encoding: 'utf8', env: { ...process.env, MONO_HOST: 'cli' } });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /^\S*\s*progress settle: missing --config \(--config <product>\/\.agents\/mono-workflow\.config\.json\)\n$/);
+  assert.match(result.stderr, /^\S*\s*progress settle: missing --config \(--config <product>\/\.agents\/mono\.config\.json\)\n$/);
 });

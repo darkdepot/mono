@@ -26,7 +26,7 @@ import { commentsPath, evidenceStorage, protectedInput, workerGrants } from "./d
 import path from "node:path";
 import { currentName } from "./mono-home.mjs";
 import process from "node:process";
-import { readConfigFile, releasePolicy, smallFixPermission } from "./settings.mjs";
+import { configRepo, readConfigFile, settingsFile, releasePolicy, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
 import { extractCommentsPayload } from "./linear-tools.mjs";
 import { readJson, REVIEW_PRODUCER, validateLanding } from "./runtime.mjs";
@@ -162,7 +162,7 @@ function parseArgs(argv) {
   if (args.issue) args.issue = path.resolve(args.issue);
   if (args.verifyOwner) args.verifyOwner = path.resolve(args.verifyOwner);
   if (args.marker) args.marker = path.resolve(args.marker);
-  if (args.config) args.config = path.resolve(args.config);
+  if (args.config) args.config = settingsFile(path.resolve(args.config));
   return args;
 }
 
@@ -1012,12 +1012,9 @@ function verifyStandingRelease(args, lines, configuredPrincipal) {
     violation(`standing release: Задачи выпуска must list unique Issue keys (${tasksRaw})`);
   }
   if (!path.isAbsolute(args.root ?? "")) violation("standing release: requires an absolute --root path");
-  let repo = args.repo;
-  if (!repo && path.basename(args.config) === "mono-workflow.config.json" && path.basename(path.dirname(args.config)) === ".agents") {
-    repo = path.dirname(path.dirname(args.config));
-  }
+  const repo = args.repo || configRepo(args.config);
   if (!path.isAbsolute(repo ?? "")) {
-    violation("standing release: requires an absolute --repo path (or --config at <repo>/.agents/mono-workflow.config.json)");
+    violation("standing release: requires an absolute --repo path (or --config at <repo>/.agents/mono.config.json)");
   }
   let prevCommit, candCommit;
   try {

@@ -23,10 +23,10 @@ import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { allExhausted, attemptPersonalRoles, exhaustedEngines, spareRoles, withProfile } from '../model-profiles.mjs';
 import { knownResets, workerDeaths, workerInstance } from './worker-deaths.mjs';
-import { orchestrationTools, pinToolAddress, productId, readBaseConfig, roleRoute, withQaChoices, CHOICES_FILE, TRANSPORT_ENGINES } from '../settings.mjs';
+import { orchestrationTools, pinToolAddress, productId, readBaseConfig, roleRoute, settingsFile, withQaChoices, CHOICES_FILE, TRANSPORT_ENGINES } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange, workbenchClient } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
-import { monoHome } from "../mono-home.mjs";
+import { monoHome, productFolder } from "../mono-home.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -183,6 +183,7 @@ export async function dispatch(args) {
   const issue = args.issue;
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue)) throw new Error("valid --issue required");
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
+  args.config = settingsFile(args.config);
   // MONO-1246: engines with a spent subscription limit; this attempt's roles leave them.
   const exhausted = args.exhausted === undefined ? [] : exhaustedEngines(args.exhausted);
   if (allExhausted(exhausted)) {
@@ -352,7 +353,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
-  const evidenceRoot = settings.evidenceRoot ?? path.join(monoHome(), "evidence", product);
+  const evidenceRoot = settings.evidenceRoot ?? productFolder(path.join(monoHome(), "evidence"), product);
   // Lock ONLY local state writes for this single issue/attempt; zero network calls inside.
   const prepared = await withLock(attemptLockFile(args.root, issue), async () => {
     const cleanup = {};

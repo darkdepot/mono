@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { atomicJson, isMain, readJson } from '../runtime.mjs';
 import { unwrapMcpPayload, entityTypeOf, extractEntities, normalizeProjectEntity, normalizeIssueEntity } from '../linear-tools.mjs';
 import { checkResearchSnapshot, isDirectIdeaApproval, parsePackageStart, readCommentDump, recordTime } from '../idea-gate.mjs';
+import { readConfigFile, settingsFile } from '../settings.mjs';
 import { dispatchIdea } from './command-state.mjs';
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 
@@ -60,7 +61,7 @@ export function prepareSnapshot({ issue, out, approvalComment, config: configFil
   if (fs.existsSync(out) && (!fs.statSync(out).isDirectory() || fs.readdirSync(out).length > 0))
     throw new Error(`--out must be a new or empty directory: ${out}`);
   const missing = [], notes = [], written = [];
-  const cfg = configFile && fs.existsSync(configFile) ? readJson(configFile) : {};
+  const cfg = configFile && fs.existsSync(settingsFile(configFile)) ? readConfigFile(configFile) : {};
   const language = normLang(cfg?.languages?.linear);
   const allInputs = [...inputs];
   if (inDir) {

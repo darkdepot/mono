@@ -3,6 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { readConfigFile } from "./settings.mjs";
 import { validateLanding, resolvedLocation, syncDir } from "./runtime.mjs";
 
 const fragmentMarker = /^<!-- fragment: ([A-Z][A-Z0-9]*-\d+) sha256:([a-f0-9]{64}) -->\r?$/gm;
@@ -59,7 +60,7 @@ function releaseIssues(text, version) {
 }
 
 function assemble(args) {
-  const config = JSON.parse(fs.readFileSync(path.resolve(args.config), "utf8"));
+  const config = readConfigFile(path.resolve(args.config));
   const policy = validateLanding(config)?.changelog;
   if (!policy && args.issues) throw new Error("landing.changelog is not configured");
   if (!policy) { console.log("changelog: not configured"); return; }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } from "./runtime.mjs";
-import { CHOICES_FILE, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, releasePolicy, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
+import { choicesFileOf, configFile, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, releasePolicy, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { activeProfile } from "./model-profiles.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
@@ -16,7 +16,7 @@ import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { deliveryCapability, workerTransport } from "./worker-transport.mjs";
 
-const CONFIG_RELATIVE_PATH = ".agents/mono-workflow.config.json";
+const configPathIn = (repo) => path.relative(repo, configFile(repo));
 const LEGACY_CONFIG_RELATIVE_PATH = ".agents/mono-workflow.config.md";
 const PREVIOUS_CONFIG_RELATIVE_PATH = ".agents/linear-workflow.config.json";
 const PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH = ".agents/linear-workflow.config.md";
@@ -175,13 +175,13 @@ function readJsonConfig(configPath, failures = []) {
   try {
     return JSON.parse(fs.readFileSync(configPath, "utf8"));
   } catch (error) {
-    failures.push(`Project config is not valid JSON: ${CONFIG_RELATIVE_PATH} (${error.message})`);
+    failures.push(`Project config is not valid JSON: ${path.join(".agents", path.basename(configPath))} (${error.message})`);
     return null;
   }
 }
 
 function configFromRepo(repo, projectName) {
-  const jsonPath = path.join(repo, CONFIG_RELATIVE_PATH);
+  const jsonPath = configFile(repo);
   const legacyPath = path.join(repo, LEGACY_CONFIG_RELATIVE_PATH);
   const previousJsonPath = path.join(repo, PREVIOUS_CONFIG_RELATIVE_PATH);
   const previousLegacyPath = path.join(repo, PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH);
@@ -407,7 +407,7 @@ function cleanLegacyProjectFiles(repo) {
 }
 
 function writeConfig(repo, config) {
-  const configPath = path.join(repo, CONFIG_RELATIVE_PATH);
+  const configPath = configFile(repo);
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 }
@@ -415,17 +415,17 @@ function writeConfig(repo, config) {
 function checkProject(repo) {
   const failures = [];
   const warnings = [];
-  const configPath = path.join(repo, CONFIG_RELATIVE_PATH);
+  const configPath = configFile(repo);
   if (!fs.existsSync(configPath)) {
-    failures.push(`Missing project config: ${CONFIG_RELATIVE_PATH}`);
+    failures.push(`Missing project config: ${configPathIn(repo)}`);
   } else {
     const config = readJsonConfig(configPath, failures);
     // The pack's own choices for an old-shape file live next to it (MONO-545, U9); the check covers both together.
-    const choicesPath = path.join(repo, CHOICES_FILE);
+    const choicesPath = choicesFileOf(configPath), choicesName = path.relative(repo, choicesPath);
     let choices = null;
     if (config && fs.existsSync(choicesPath)) {
-      try { choices = JSON.parse(fs.readFileSync(choicesPath, "utf8")); } catch (error) { failures.push(`Choices file is not valid JSON: ${CHOICES_FILE} (${error.message})`); }
-      if (choices !== null && (typeof choices !== "object" || Array.isArray(choices))) { failures.push(`Choices file must be a JSON object: ${CHOICES_FILE}`); choices = null; }
+      try { choices = JSON.parse(fs.readFileSync(choicesPath, "utf8")); } catch (error) { failures.push(`Choices file is not valid JSON: ${choicesName} (${error.message})`); }
+      if (choices !== null && (typeof choices !== "object" || Array.isArray(choices))) { failures.push(`Choices file must be a JSON object: ${choicesName}`); choices = null; }
     }
     let checked = config;
     if (config && choices) {
@@ -442,7 +442,7 @@ function checkProject(repo) {
     }
     // MONO-566: an unknown top-level section of either file warns (with a close known name), never fails.
     for (const { field, file, suggestion } of unknownSections(config, choices)) {
-      warnings.push(`Warning: unknown field ${sectionLabel(field)}${file === "choices" ? ` in ${CHOICES_FILE}` : ""}${suggestion ? ` (did you mean ${suggestion}?)` : ""}`);
+      warnings.push(`Warning: unknown field ${sectionLabel(field)}${file === "choices" ? ` in ${choicesName}` : ""}${suggestion ? ` (did you mean ${suggestion}?)` : ""}`);
     }
   }
   for (const warning of warnings) console.log(warning);
@@ -469,7 +469,7 @@ if (isMain(import.meta.url)) {
   }
 
   const projectName = args.projectName || titleize(path.basename(args.repo));
-  const monoConfigPath = path.join(args.repo, CONFIG_RELATIVE_PATH);
+  const monoConfigPath = configFile(args.repo);
   const migratableConfigPaths = [
     LEGACY_CONFIG_RELATIVE_PATH,
     PREVIOUS_CONFIG_RELATIVE_PATH,
@@ -485,7 +485,7 @@ if (isMain(import.meta.url)) {
       process.exit(1);
     }
     writeConfig(args.repo, config);
-    console.log(`Wrote ${CONFIG_RELATIVE_PATH} for ${args.repo}`);
+    console.log(`Wrote ${configPathIn(args.repo)} for ${args.repo}`);
   }
 
   if (args.clean) {
@@ -495,7 +495,7 @@ if (isMain(import.meta.url)) {
       migratableConfigPaths.some((configPath) => fs.existsSync(configPath))
     ) {
       console.error(
-        `Refusing to clean the only project config. Run with --write --clean to migrate it to ${CONFIG_RELATIVE_PATH}.`
+        `Refusing to clean the only project config. Run with --write --clean to migrate it to ${configPathIn(args.repo)}.`
       );
       process.exit(1);
     }

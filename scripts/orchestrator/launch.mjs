@@ -13,7 +13,7 @@ import { selectWorkerAttempt, spawnAgentParams, visibleState, workerTransport } 
 import { effectivePins, attemptState, validateTaskChange, recordTaskChange, dropTaskChange, recordPendingTaskChange, confirmPendingTaskChange, dropPendingTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
-import { isMcpServerName, orchestrationTools } from "../settings.mjs";
+import { configRepo, isMcpServerName, orchestrationTools } from "../settings.mjs";
 import { validateWorktreeDelivery } from "./preapply.mjs";
 import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
@@ -554,10 +554,7 @@ export async function spawnWorker(request, preparation = {}) {
   const pinned = launch.pins ? readJson(launch.pins.file) : null;
   if (pinned) {
     if (pinned.packageKind === "issue-only") {
-      const releaseRepo = pinned.release === true && typeof request.config === "string" &&
-        path.basename(path.dirname(request.config)) === ".agents"
-        ? path.dirname(path.dirname(request.config))
-        : undefined;
+      const releaseRepo = pinned.release === true && configRepo(request.config) || undefined;
       verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config,
         { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk, release: pinned.release === true, repo: releaseRepo, base: pinned.base, workerWritableRoots: pinned.workerWritableRoots });
     }

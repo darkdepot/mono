@@ -940,7 +940,7 @@ function validateProjectConfigBehavior() {
 
     runNode(["scripts/project-config.mjs", "--repo", repo, "--write", "--clean"]);
 
-    const configPath = path.join(repo, ".agents", "mono-workflow.config.json");
+    const configPath = path.join(repo, ".agents", "mono.config.json");
     if (!fs.existsSync(configPath)) fail("project-config must write JSON config");
     const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
     if (config.projectName !== "Fixture") fail("project-config must preserve legacy Consumer as projectName");
@@ -1078,7 +1078,7 @@ function validateProjectConfigBehavior() {
     }
     runNode(["scripts/project-config.mjs", "--repo", jsonMigrationRepo, "--write", "--clean", "--check"]);
     const migratedJsonConfig = JSON.parse(
-      fs.readFileSync(path.join(jsonMigrationRepo, ".agents", "mono-workflow.config.json"), "utf8")
+      fs.readFileSync(path.join(jsonMigrationRepo, ".agents", "mono.config.json"), "utf8")
     );
     if (migratedJsonConfig.projectName !== previousJsonConfig.projectName) {
       fail("project-config must preserve previous-brand JSON config during migration");
@@ -4696,7 +4696,7 @@ const STRING_PINS = [
   ["skills/review/references/review-rubric.md","advisory-ready"],
   ["skills/review/references/review-rubric.md","needs-fixes"],
   ["skills/review/references/review-rubric.md","blocked"],
-  ["references/install.md",".agents/mono-workflow.config.json"],
+  ["references/install.md",".agents/mono.config.json"],
   ["skills/orchestrator/references/dispatch.md","claude-code-desktop"],
   ["skills/orchestrator/references/delivery.md","scope-drift-needs-handoff"],
   ["skills/orchestrator/references/dispatch.md","codex-cli"],
@@ -5214,7 +5214,7 @@ const MACHINE_TOKENS = new Set([
   "--surface-revision '<dispatch surfaceRevision>'",
   "scripts/watch-workers.mjs",
   "scripts/wave-cost.mjs",
-  ".agents/mono-workflow.config.json",
+  ".agents/mono.config.json",
   "scripts/resolve-issue-context.mjs",
   ".orchestrator/",
   "Acceptance IDs",

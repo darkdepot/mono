@@ -1530,7 +1530,7 @@ test('Workbench installs only the installer profile when the default is excluded
   const run = (...args) => execFileSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench.mjs'), ...args],
     { cwd, env, encoding: 'utf8' }).trim();
   assert.equal(run('host'), 'workbench');
-  assert.equal(JSON.parse(run('product')).product, binding.product);
+  assert.equal(JSON.parse(run('product')).product, 'mono');
   assert.equal(JSON.parse(run('before', '--role', 'handoff', '--target', JSON.stringify(target))).name, role.name);
 });
 
@@ -3665,7 +3665,7 @@ test('Antigravity Workbench install: --antigravity and --antigravity-only regist
   const product = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench.mjs'), 'product'],
     { cwd: f.product, env: agyEnv, encoding: 'utf8' });
   assert.equal(product.status, 0, product.stderr);
-  assert.equal(JSON.parse(product.stdout).product, 'mono-agent-workflow');
+  assert.equal(JSON.parse(product.stdout).product, 'mono');
 
   // 4. Missing .mono-agy-install.json fails closed for Antigravity, while Claude depot stays green.
   const metaFile = path.join(pluginDir, '.mono-agy-install.json');

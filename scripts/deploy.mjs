@@ -15,7 +15,7 @@ import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, ve
 import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
-import { productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
@@ -713,7 +713,7 @@ export async function runDeploy(command, request, clock = {}) {
       }
       if (!run) {
         run = { head: request.head, repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
-        if (productId(config) === 'mono-agent-workflow') run.workbenchRequired = true;
+        if (productId(config) === 'mono') run.workbenchRequired = true;
         if (isPackRelease()) run.release = true;
         for (const target of run.targets) if (target.recipe.kind === 'vercel') {
           const current = domain(target);
@@ -1013,7 +1013,11 @@ export async function runDeploy(command, request, clock = {}) {
         }
       } else {
         try {
-          const entry = gh(`repos/${run?.repo ?? request.repo}/contents/.agents/mono-workflow.config.json?ref=${sha}`);
+          let entry;
+          configName(name => {
+            try { entry = gh(`repos/${run?.repo ?? request.repo}/contents/${name}?ref=${sha}`); return true; }
+            catch (error) { if (name !== CONFIG_FILES.at(-1) && /HTTP 404/.test(error.stderr ?? '')) return false; throw error; }
+          });
           if (entry?.encoding !== 'base64' || typeof entry?.content !== 'string') throw new Error('unexpected contents response');
           parsed = JSON.parse(Buffer.from(entry.content.replace(/\s+/g, ''), 'base64').toString('utf8'));
         } catch (error) {

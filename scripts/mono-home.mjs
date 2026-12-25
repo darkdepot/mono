@@ -18,19 +18,26 @@ export function monoHome(home = os.homedir()) {
 export const monoHomeSource = monoHome.toString();
 
 const PAIRS = [['.mono', '.mono-agent-workflow'], ['mono', 'mono-agent-workflow']];
+const PRODUCT_PARENTS = ['orchestrator', 'evidence', 'design'];
 const linksTo = (file, target) => {
   try { return path.resolve(path.dirname(file), fs.readlinkSync(file)) === path.resolve(target); } catch { return false; }
 };
 export const isMonoHomeName = name => PAIRS[0].includes(name);
 
-// The folder of one product inside `orchestrator`. Mono's own product shares it with the installer: `mono` on a new
-// machine, `mono-agent-workflow` where that folder already exists.
-export function productFolder(orchestrator, product) {
-  if (product !== PAIRS[1][1]) return path.join(orchestrator, product);
-  const [name, old] = PAIRS[1].map(item => path.join(orchestrator, item));
+// Mono's own product is `mono`; records written earlier call it `mono-agent-workflow` and stay as they are.
+export const currentProduct = product => product === PAIRS[1][1] ? PAIRS[1][0] : product;
+export const sameProduct = (a, b) => currentProduct(a) === currentProduct(b);
+// Two saved assignments of one product, whichever name each was written with.
+export const sameBinding = (a, b) => isDeepStrictEqual(...[a, b].map(item => item && { ...item, product: currentProduct(item.product) }));
+
+// The folder of one product inside `orchestrator`, `evidence` or `design`. Mono's own: `mono` on a new machine,
+// `mono-agent-workflow` where that folder already exists; in `orchestrator` it is shared with the installer.
+export function productFolder(parent, product) {
+  if (!PAIRS[1].includes(product)) return path.join(parent, product);
+  const [name, old] = PAIRS[1].map(item => path.join(parent, item));
   return fs.lstatSync(old, { throwIfNoEntry: false }) && !linksTo(old, name) ? old : name;
 }
-export const folderProduct = folder => path.basename(folder) === PAIRS[1][0] ? PAIRS[1][1] : path.basename(folder);
+export const folderProduct = folder => currentProduct(path.basename(folder));
 export const installerFolder = home => productFolder(path.join(monoHome(home), 'orchestrator'), PAIRS[1][1]);
 
 // Rewrites a path that goes through Mono's own link to the real folder name. Any other link stays as written.
@@ -39,7 +46,7 @@ export function currentName(file) {
   const parts = file.split(path.sep);
   for (let i = 0; i < parts.length; i++) {
     const pair = isMonoHomeName(parts[i]) ? PAIRS[0]
-      : PAIRS[1].includes(parts[i]) && parts[i - 1] === 'orchestrator' && isMonoHomeName(parts[i - 2]) ? PAIRS[1] : null;
+      : PAIRS[1].includes(parts[i]) && PRODUCT_PARENTS.includes(parts[i - 1]) && isMonoHomeName(parts[i - 2]) ? PAIRS[1] : null;
     if (!pair) continue;
     const at = name => [...parts.slice(0, i), name].join(path.sep), other = pair.find(name => name !== parts[i]);
     if (linksTo(at(parts[i]), at(other))) parts[i] = other;
@@ -51,7 +58,7 @@ export function currentName(file) {
 export function formerName(file) {
   const parts = file.split(path.sep);
   for (let i = 0; i < parts.length; i++) {
-    const pair = parts[i] === PAIRS[0][0] ? PAIRS[0] : parts[i] === PAIRS[1][0] && parts[i - 1] === 'orchestrator' ? PAIRS[1] : null;
+    const pair = parts[i] === PAIRS[0][0] ? PAIRS[0] : parts[i] === PAIRS[1][0] && PRODUCT_PARENTS.includes(parts[i - 1]) ? PAIRS[1] : null;
     const at = name => [...parts.slice(0, i), name].join(path.sep);
     if (pair && linksTo(at(pair[1]), at(pair[0]))) parts[i] = pair[1];
   }
