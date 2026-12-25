@@ -92,7 +92,7 @@
 ## Среда запуска
 
 - Транспорт: {{transport}} | Скилл доставки: {{delivery_skill}} (для `codex-cli` прочитай полностью)
-- Конфиг продукта: `.agents/mono-workflow.config.json`
+- Конфиг продукта: `.agents/mono.config.json`
 - Проверка пака: выполни команду ниже (одинарные кавычки, exit 0, `pack-state: identity verified`, не подменяй `SURFACE_REVISION`)
 - Песочница: штатные настройки хоста (запись в `workerWritableRoots` выше, сеть включена), границы фаз сохраняются
 - Отчёт: {{mailbox}}; запасной {{fallback}}

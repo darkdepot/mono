@@ -2,7 +2,7 @@
 
 ## Общие файлы
 
-Параллельные ветки не правят общие файлы релиза. Политика включается блоком `landing` в `.agents/mono-workflow.config.json`; отсутствующий подблок отключает свою часть. Пример: [landing-config.json](../examples/landing-config.json).
+Параллельные ветки не правят общие файлы релиза. Политика включается блоком `landing` в `.agents/mono.config.json`; отсутствующий подблок отключает свою часть. Пример: [landing-config.json](../examples/landing-config.json).
 
 ## Конфигурация
 
@@ -30,8 +30,8 @@
 ## Сборка changelog
 
 ```bash
-node scripts/changelog-assemble.mjs --worktree . --config .agents/mono-workflow.config.json --check
-node scripts/changelog-assemble.mjs --worktree . --config .agents/mono-workflow.config.json
+node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json --check
+node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json
 ```
 
 В установленном паке путь `<pack-root>/scripts/changelog-assemble.mjs` (также `--issues <VERSION>` возвращает задачи версии; без `landing.changelog` выводит `not configured` с кодом 0). `--check` печатает итог без записи. Имена фрагментов: `<PREFIX>-<NUM>.md` (`MONO-107.md`); записи помечаются `<!-- fragment: <KEY> sha256:<digest> -->` под первым `heading`, файл заменяется атомарно до удаления фрагментов (повтор после сбоя безопасен). После сборки перенеси записи в раздел версии (оставив пустой `## [Unreleased]`) и обнови `VERSION`; тег публикует `mono:deploy`.

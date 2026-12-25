@@ -1,6 +1,6 @@
 # Вход и повторный вход
 
-`<конфиг>` = `.agents/mono-workflow.config.json` продукта; файлы только
+`<конфиг>` = `.agents/mono.config.json` продукта; файлы только
 в `$TMPDIR/mono-handoff/<короткое имя проекта>/`.
 
 ## Вход

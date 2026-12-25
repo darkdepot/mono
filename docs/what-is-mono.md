@@ -52,6 +52,6 @@ node mono/scripts/codex-entry.mjs install
 
 ## Первый запуск
 
-Создайте настройки в репозитории продукта с помощью [`scripts/project-config.mjs`](../scripts/project-config.mjs) из Mono. Укажите команду Linear в поле `linearTeam` файла `.agents/mono-workflow.config.json`. Откройте новую сессию в проекте. В Claude Code введите [`/mono:idea`](../skills/idea/SKILL.md) и опишите замысел. В Codex откройте `/skills` и выберите `idea` из Mono.
+Создайте настройки в репозитории продукта с помощью [`scripts/project-config.mjs`](../scripts/project-config.mjs) из Mono. Укажите команду Linear в поле `linearTeam` файла `.agents/mono.config.json`. Откройте новую сессию в проекте. В Claude Code введите [`/mono:idea`](../skills/idea/SKILL.md) и опишите замысел. В Codex откройте `/skills` и выберите `idea` из Mono.
 
 [Idea](stages/idea.md)

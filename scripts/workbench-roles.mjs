@@ -70,7 +70,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     throw new Error('Workbench: рабочий корень не принимает отзыв прав кандидата');
   }
   productRoot = fs.realpathSync(productRoot);
-  const { raw, choices, merged } = readSettings({ file: configFile(productRoot) });
+  const { raw, merged } = readSettings({ file: configFile(productRoot) });
   const product = productId(raw);
   if (binding?.productRoot !== productRoot) throw new Error('Workbench: не совпал корень регистрации');
   checkSettings(binding, raw, mode);

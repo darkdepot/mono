@@ -60,7 +60,7 @@
 
 ````markdown
 # Предприменение
-- `.agents/mono-workflow.config.json` sha256 `<sha256>`
+- `.agents/mono.config.json` sha256 `<sha256>`
 ```text
 <точные байты файла с завершающим LF>
 ```

@@ -605,7 +605,7 @@ QA в новом продукте включает только владелец
 
 ```json
 {
-  "configFile":"/product/.agents/mono-workflow.config.json",
+  "configFile":"/product/.agents/mono.config.json",
   "worktree":"/product", "base":"origin/main", "head":"HEAD",
   "purpose":"change", "expectedFile":"/host/task-inputs.json",
   "taskExpectedFile":"/host/task-expected.json", "output":"/host/selection.json"

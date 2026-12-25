@@ -59,7 +59,7 @@
 ## Общие решения
 - U1. <решение, нужное нескольким задачам; отказы, проверка, выпуск и откат, если относятся>. Покрывает R2, R5
   - Предприменение:
-    - `.agents/mono-workflow.config.json` sha256 `<sha256>`
+    - `.agents/mono.config.json` sha256 `<sha256>`
 ```text
 <точные байты файла с завершающим LF>
 ```
@@ -102,7 +102,7 @@ mono-package: recorded project=<uuid проекта> version=<n> previous=<id к
 - Требования к отказам, проверке, выпуску и откату, которые нёс бы Tech Spec,
   живут в пунктах `U` и в задачах; замена Tech Spec их не ослабляет.
 - Deep или risky: хотя бы один пункт `U`. Без предприменения пункт `Предприменение`
-  не пишешь.
+  не пишешь. Путь файла настроек бери тот, что уже есть в репозитории.
 - В записи нет `approval_status`, `mono-idea:` и `mono-idea-snapshot`: эти строки
   принадлежат записи старта и записи идеи.
 - Поля `размер: <XS|S|M|L|XL>` и (для неделимой цели > 1000 строк) `неделимая: <почему>`
@@ -185,7 +185,7 @@ mono-package: recorded project=<uuid проекта> version=<n> previous=<id к
 и выбирается по итоговой настройке продукта `linearEstimates.scale` из
 `node <корень>/scripts/settings-show.mjs --repo <продукт> --json` (или
 `readSettings` в `<корень>/scripts/settings.mjs`, который накладывает
-`.agents/mono-workflow.choices.json` поверх `.agents/mono-workflow.config.json`
+`.agents/mono.choices.json` поверх `.agents/mono.config.json`
 для старого вида конфига; без настройки — `tshirt`):
 - `tshirt` и `fibonacci`: `XS=1`, `S=2`, `M=3`, `L=5`, `XL=8`;
 - `exponential`: `XS=1`, `S=2`, `M=4`, `L=8`, `XL=16`;
