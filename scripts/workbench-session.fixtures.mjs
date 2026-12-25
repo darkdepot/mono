@@ -1256,6 +1256,14 @@ console.log(JSON.stringify(journals.map(text => { fs.writeFileSync(log, text); r
 
 test('MONO-1240: a record behind a symbolic link is refused with that reason', t => {
   const f = fixture(t, 'claude');
+  // An input file handed over through a linked folder, as /tmp is on macOS.
+  const inputs = path.join(f.root, 'inputs'), linked = path.join(f.root, 'linked');
+  write(path.join(inputs, 'expected.json'), {});
+  fs.symlinkSync(inputs, linked);
+  const publish = folder => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'publish', '--root', f.root, '--issue', task.id,
+    '--head', '1'.repeat(40), '--part', 'expected', '--file', path.join(folder, 'expected.json')]);
+  refused(publish(linked), /символическую ссылку.*настоящий путь/, 1);
+  assert.doesNotMatch(publish(inputs).stderr, /символическую ссылку/);
   const folder = path.dirname(f.pointer), real = folder + '-real';
   fs.renameSync(folder, real);
   fs.symlinkSync(real, folder);
