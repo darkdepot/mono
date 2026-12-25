@@ -17,7 +17,7 @@ import { packDefaults } from './settings.mjs';
 const ISSUE = 'TEST-1', HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40);
 const cli = (script, ...args) => spawnSync(process.execPath, [new URL(script, import.meta.url).pathname, ...args], { encoding: 'utf8' });
 function fixture(t, options = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-publication-')));
+  const root = options.root ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-publication-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const f = writeQaFixtureInputs({ root, issue: ISSUE, head: HEAD, base: BASE, ...options });
   const short = f.expected.kind === 'no-behavior';
@@ -664,6 +664,21 @@ test('MONO-721: formatQaPublication rejects malformed certificate inputs', t => 
     atomicJson(f.files.report, { ...report, certificate });
     assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }));
   }
+});
+
+test('MONO-1252: a pass confirmed before the Mono folder moved stays valid after it', t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-moved-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/demo');
+  fs.mkdirSync(root, { recursive: true });
+  const f = fixture(t, { root }), opened = f.open();
+  save(f, opened);
+  confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+  assert.equal(f.gate().state, 'passed');
+  fs.renameSync(path.join(home, '.mono-agent-workflow'), path.join(home, '.mono'));
+  fs.symlinkSync('.mono', path.join(home, '.mono-agent-workflow'));
+  for (const name of ['.mono', '.mono-agent-workflow'])
+    assert.equal(qaDeliveryState({ ...f, root: path.join(home, name, 'orchestrator/demo'), mode: 'ship' }).state, 'passed', name);
 });
 
 test('MONO-1204: a new pass takes only MP4 as its main video and a refusal keeps the previous confirmation', t => {

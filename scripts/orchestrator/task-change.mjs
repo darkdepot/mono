@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { currentName } from "../mono-home.mjs";
+import { currentName, samePath, sameRecord } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -164,11 +164,11 @@ function readReceipts(pins, binding, digests, entry, producer) {
       if (raw === null) continue;
       const { receipt } = JSON.parse(raw);
       if (inHistory) historyReceipts.push({ receipt });
-      if (receipt?.pins?.file !== binding.file) continue;
+      if (!samePath(receipt?.pins?.file, binding.file)) continue;
       // History is authoritative. A mutable copy can corroborate a known collection.
       const previous = receipts.get(receipt.collectionId);
       if (!inHistory && !previous) continue;
-      requireThat(same(receipt.pins, binding), `receipt pins digest mismatch: ${file}`);
+      requireThat(sameRecord(receipt.pins, binding), `receipt pins digest mismatch: ${file}`);
       requireThat(receipt.producer === producer && typeof receipt.runId === "string" &&
         typeof receipt.collectionId === "string", `ambiguous attempt receipt: ${file}`);
       // The gate captures the reviewed contract before running review. Its
@@ -206,7 +206,7 @@ export function acceptedReceipt(receipts, context, restoredDigest, pins, pack, p
 }
 
 export async function markTaskChange(request) {
-  const { root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile } = request;
+  const { issue, attempt, entry, entrySha256, decisionUrl, commentsFile } = request, root = currentName(request.root);
   requireThat(typeof root === "string" && path.isAbsolute(root) && fs.statSync(root).isDirectory() &&
     typeof commentsFile === "string" && path.isAbsolute(commentsFile) && positive(attempt) && positive(entry) && sha(entrySha256),
   "mark requires {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths");

@@ -9,7 +9,9 @@ import { test } from 'node:test';
 import { installCodexStableEntry } from './codex-entry.mjs';
 import { commentsPath, decisionRoots, evidenceStorage, readProductCatalogs, recordProductCatalog, workerGrants } from './decision-storage.mjs';
 import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
-import { currentName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder } from './mono-home.mjs';
+import { currentName, currentNames, folderProduct, formerName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder } from './mono-home.mjs';
+import { liveRunRequestHeads, openHostRun, readCiFallback, readLiveRun, readScreenCheck, readScreenItems, recoverHostRun, writeCiFallback, writeLiveRun, writeLiveRunRequest, writeScreenFindings, writeScreenItems } from './review-rounds.mjs';
+import { workbenchLocation } from './workbench-install.mjs';
 import { atomicJson, durableDirectory, findMonoStateRoot, readJson } from './runtime.mjs';
 
 const OLD = '.mono-agent-workflow', NEW = '.mono', PRODUCT = 'mono-agent-workflow';
@@ -86,6 +88,8 @@ test('only the own link of Mono is rewritten', t => {
   assert.equal(currentName(at(OLD, 'foreign/x')), at(NEW, 'foreign/x'));
   for (const value of [undefined, null, '', 'relative']) assert.equal(currentName(value), value);
   assert.equal(findMonoStateRoot(at(OLD, 'orchestrator/demo')), at(NEW));
+  assert.deepEqual(currentNames({ a: [at(OLD, 'x'), 1, null], b: { c: 'text' } }), { a: [at(NEW, 'x'), 1, null], b: { c: 'text' } });
+  assert.deepEqual([OLD, NEW].map(name => folderProduct(currentName(at(name, 'orchestrator', PRODUCT)))), [PRODUCT, PRODUCT]);
   durableDirectory(at(NEW, 'logs'));
   assert.ok(fs.existsSync(at(NEW, '.metadata_never_index')));
 });
@@ -100,7 +104,7 @@ test('state saved with old paths works by both names after the move, and Codex g
   atomicJson(path.join(root, 'workers.json'), { 'M-1': { issue: 'M-1', attempt: 1, ...grants, pins: { file: path.join(attempt, 'pins.json') } } });
   atomicJson(at(OLD, 'decisions/comments.json'), []);
   recordProductCatalog(path.dirname(root), { home, env });
-  const saved = fs.readFileSync(path.join(root, 'workers.json'), 'utf8');
+  const saved = fs.readFileSync(path.join(root, 'workers.json'), 'utf8'), savedCatalogs = readJson(at(OLD, 'product-catalogs.json')).catalogs;
   link(home, NEW, OLD);
   const check = (real, installer) => {
     for (const name of [OLD, NEW]) for (const last of new Set([PRODUCT, installer])) {
@@ -116,12 +120,57 @@ test('state saved with old paths works by both names after the move, and Codex g
     assert.equal(decisionRoots([], { home }).service, at(real, 'decisions'));
   };
   check(OLD, PRODUCT);
+  assert.equal(formerName(root), root);
   move(home);
   check(NEW, 'mono');
+  assert.equal(formerName(installerFolder(home)), root);
   assert.equal(fs.readFileSync(at(NEW, 'orchestrator/mono/workers.json'), 'utf8'), saved, 'saved records are not rewritten');
+  recordProductCatalog(at(NEW, 'orchestrator'), { home, env });
+  assert.deepEqual(readJson(at(NEW, 'product-catalogs.json')).catalogs, savedCatalogs, 'a repeated install keeps the saved catalogs');
   assert.throws(() => commentsPath(at('worktree/c.json'), '--owner-comments', [], { home }), error => error.message.includes(at(NEW, 'decisions')));
   fs.symlinkSync(at(NEW, 'evidence'), at(NEW, 'linked'));
   assert.throws(() => evidenceStorage(at(NEW, 'linked', PRODUCT), [], 'codex-cli', { home, env }), /without symlinks/);
+});
+
+// A saved record and a fresh one name the same attempt by different paths; both directions must meet.
+test('checks recorded on either side of the move are read on the other', async t => {
+  const home = makeHome(t), at = (...names) => path.join(home, ...names), head = 'a'.repeat(40), later = 'b'.repeat(40);
+  const root = at(OLD, 'orchestrator/demo'), evidence = at(OLD, 'evidence/demo'), file = path.join(root, 'dispatch/M-1-a1/pins.json');
+  atomicJson(file, { screenCheck: true, evidenceRoot: evidence });
+  atomicJson(path.join(path.dirname(file), 'snapshot/design.json'), { images: 'v1' });
+  atomicJson(path.join(root, 'workers.json'), { 'M-1': { issue: 'M-1', attempt: 1 } });
+  atomicJson(path.join(evidence, 'history/earlier.json'), { receipt: { producer: 'gate-review-v3', pins: { file }, collectionId: `preflight-collect:${later}:1` } });
+  const before = { file, digest: 'd'.repeat(64) }, id = `preflight-collect:${head}:1`;
+  const write = (sha, pins) => {
+    writeScreenItems(sha, [{ id: 'L', kind: 'look', artboard: 'settings', mode: 'default', source: 'design', expectation: 'Same.' }], pins);
+    writeScreenFindings(sha, [{ id: 'L', outcome: 'passed', evidence: [pins.file] }], 'report', pins);
+    writeLiveRunRequest(sha, pins, id);
+    assert.deepEqual(liveRunRequestHeads(pins), [sha]);
+    writeCiFallback(sha, 'CI is down', pins);
+  };
+  const read = (sha, pins) => {
+    assert.ok(readScreenItems(sha, pins)); assert.ok(readScreenCheck(sha, pins)); assert.ok(readCiFallback(sha, pins));
+    assert.deepEqual(liveRunRequestHeads(pins), [sha]);
+    writeLiveRun({ head: sha, outcome: 'passed', report: 'https://linear.app/demo/issue/M-1/task#comment-1' }, pins);
+    for (const known of [before, pins]) assert.ok(readLiveRun(sha, known));
+    fs.rmSync(path.join(path.dirname(path.dirname(path.dirname(pins.file))), 'consumed/M-1-a1/live-run-request'), { recursive: true, force: true });
+  };
+  write(head, before);
+  openHostRun(evidence, id, file);
+  move(home);
+  const after = { ...before, file: at(NEW, 'orchestrator/demo/dispatch/M-1-a1/pins.json') };
+  read(head, after);
+  write(later, after);
+  read(later, before);
+  assert.equal(await recoverHostRun(at(NEW, 'evidence/demo'), id, after.file), 'host run interrupted', 'an interrupted full check finds its evidence untouched');
+  assert.deepEqual(fs.readdirSync(at(NEW, 'evidence/demo/history')), ['earlier.json']);
+  assert.equal(fs.existsSync(at(NEW, 'evidence/demo/quarantine')), false);
+});
+
+test('the installer folder is accepted by its short name', t => {
+  const home = makeHome(t);
+  folder(home, OLD, 'orchestrator', PRODUCT); link(home, NEW, OLD);
+  assert.equal(workbenchLocation({ home, root: path.join(home, NEW, 'orchestrator', PRODUCT) }).root, path.join(home, OLD, 'orchestrator', PRODUCT));
 });
 
 test('command arguments reach a script with the real folder name', t => {

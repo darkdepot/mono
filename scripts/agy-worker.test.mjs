@@ -579,7 +579,18 @@ test("settingsCheck reports agy-cli delivery readiness and warns when complex wo
 
 async function setupLaunchFixture(t, issue = "AGY-FIX", { withPins = false } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg-")));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  t.after(async () => {
+    // This hook runs before those of the test itself: the attempt's collector still writes under scratch.
+    const consumed = path.join(scratch, "control", "consumed");
+    for (const attempt of fs.existsSync(consumed) ? fs.readdirSync(consumed) : []) {
+      const file = path.join(consumed, attempt, "collector.json");
+      if (!fs.existsSync(file)) continue;
+      const { pid } = JSON.parse(fs.readFileSync(file, "utf8"));
+      try { process.kill(pid, "SIGTERM"); } catch {}
+      assert.equal(await waitForExit(pid, 60_000), true, `collector ${pid} must exit before its folder is removed`);
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
   registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, "repo");
   const root = path.join(scratch, "control");

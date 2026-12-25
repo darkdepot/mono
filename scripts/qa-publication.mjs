@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { currentName } from './mono-home.mjs';
+import { currentName, samePath } from './mono-home.mjs';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
@@ -73,7 +73,7 @@ function checkVideoPlan(launch, dir) {
     return;
   }
   need(launch.kind === 'behavior' && text(launch.mainVideo) && path.isAbsolute(launch.mainVideo)
-    && path.resolve(launch.mainVideo) === launch.mainVideo && launch.mainVideo.startsWith(dir + path.sep)
+    && path.resolve(launch.mainVideo) === launch.mainVideo && currentName(launch.mainVideo).startsWith(dir + path.sep)
     && launch.videoOmissionReason === null, 'a behavior pass requires an absolute main video path in the pass folder');
 }
 
@@ -130,7 +130,7 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
 function checkReportLaunch(report, launch) {
   need(report.launchId === launch.id, 'report launch id differs from the current launch');
   need(report.family === undefined || report.family === launch.family, 'report family differs from the current launch');
-  need((report.mainVideo ?? null) === launch.mainVideo, 'report main video path differs from the current launch');
+  need(samePath(report.mainVideo ?? null, launch.mainVideo), 'report main video path differs from the current launch');
   if (launch.agent && launch.kind === 'no-behavior') {
     need(reportCertificate(report)?.reason === launch.videoOmissionReason, 'report video omission reason differs from the current launch');
   }
@@ -291,7 +291,7 @@ function turnPrompt(launch, dir, turn) {
 function workbenchVideo(launch, dir) {
   const file = launch.mainVideo;
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  need(stat?.isFile() && stat.nlink === 1 && file === fs.realpathSync(file), 'нужен обычный файл записи текущего прохода QA');
+  need(stat?.isFile() && stat.nlink === 1 && currentName(file) === fs.realpathSync(file), 'нужен обычный файл записи текущего прохода QA');
   return mainVideoDigest(launch, dir).digest;
 }
 

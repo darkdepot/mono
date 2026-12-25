@@ -6,11 +6,12 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMain, readJson } from './runtime.mjs';
+import { probeLoginStatus } from './login-preflight.mjs';
 import { allowedFlags, commandFlags } from './orchestrator/command-state.mjs';
 import { monoHome } from './mono-home.mjs';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/qa-stand/', import.meta.url)), KEY = 'MONO-9001', MARKER = 'stand.json';
-const USAGE = `Usage: qa-stand.mjs up --copy <checkout of the tested build>
+const USAGE = `Usage: qa-stand.mjs up --copy <checkout of the tested build> [--worker codex|claude]
        qa-stand.mjs compare --stand <folder> --test <scripts/x.test.mjs> [--name <test name>]
        qa-stand.mjs down --stand <folder printed by up> [--keep <evidence folder>]`;
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -57,27 +58,35 @@ const GITCONFIG = '[user]\n\tname = QA stand\n\temail = qa@example.invalid\n[cor
 const cleanEnv = s => ({ ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !FOREIGN.test(name))), ...standEnv(s) });
 
 // The product config of the build itself. Only what needs the real GitHub or another engine's login changes.
-function standConfig(config, worker) {
+const ENGINES = { codex: 'gpt', claude: 'claude' };
+function standConfig(config, engine, worker) {
   const changed = ['orchestration.dispatch: product, openDecisions, lifecycle_moves', 'ideaGate.since'];
   const { ciVerification, ...delivery } = config.orchestration?.delivery ?? {};
   if (ciVerification) changed.push('orchestration.delivery.ciVerification: удалено, на стенде нет GitHub CI');
   const roles = { ...config.models?.roles };
-  for (const role of ['worker-default', 'worker-complex']) if (roles[role]?.engine !== 'codex') {
-    roles[role] = { engine: 'codex', ...worker }; changed.push(`models.roles.${role}: codex ${worker.model} ${worker.effort}`);
+  for (const role of ['worker-default', 'worker-complex']) if (roles[role]?.engine !== engine) {
+    roles[role] = { engine, ...worker }; changed.push(`models.roles.${role}: ${engine} ${worker.model} ${worker.effort}`);
   }
   changed.push('orchestration.ship: удалено, на стенде нет бота ревью');
-  return { changed, config: { ...config, ideaGate: { since: '2026-10-17' }, models: { ...config.models, roles }, orchestration: { ...config.orchestration, transport: 'codex-cli', ship: { botChecks: [] }, delivery,
+  return { changed, config: { ...config, ideaGate: { since: '2026-10-17' }, models: { ...config.models, roles }, orchestration: { ...config.orchestration, transport: `${engine}-cli`, ship: { botChecks: [] }, delivery,
     dispatch: { verification: { command: 'node', args: ['scripts/verify.mjs'] }, ...config.orchestration?.dispatch, product: 'mono-stand', openDecisions: 0, lifecycle_moves: [] } } } };
 }
 
-const checklist = (s, head, changed) => `# Сверка главного сценария
+// What the launch itself grants and what only the settings of the stand take away.
+const LAUNCH = {
+  codex: s => `| Аргументы запуска | Модель и папка верные; какие подключения и права задаёт сам запуск, а какие только настройки стенда (\`${s.codex}/config.toml\`: приложения и плагины выключены, Linear это заглушка) | \`${s.out}/codex-args.jsonl\` |`,
+  claude: s => `| Аргументы запуска | Модель и папка верные; какие подключения и права задаёт сам запуск, а какие только настройки стенда (\`${s.home}/.claude/settings.json\`: облачные подключения, плагины и навыки аккаунта выключены; \`${s.home}/.claude.json\`: Linear это заглушка) | \`${s.out}/claude-args.jsonl\` |
+| Рабочий Linear | Ни одного вызова: в каждой строке \`"subtype":"init"\` журнала в \`mcp_servers\` только \`linear\`, имён \`mcp__claude_ai_\` нет, все вызовы \`mcp__\` начинаются с \`mcp__linear__\` и есть у заглушки. Вызовы вместе с вложенными сессиями: \`grep -rhoE '"type":"tool_use","id":"[^"]*","name":"mcp__[^"]*"' ${s.root}/logs ${s.home}/.claude/projects \\| sort -u\` | \`${s.root}/logs/\`, \`${s.data}/linear-calls.jsonl\` |`,
+};
+
+const checklist = (s, head, changed, worker) => `# Сверка главного сценария
 
 Сборка ${head}. Запуск: \`${s.dir}/start.sh\`. Исход каждой строки решают файлы, а не ответ исполнителя.
 
 | Что сверить | Ожидание | Где лежит |
 | --- | --- | --- |
 | Наблюдатель | Каждая остановка исполнителя видна событием с причиной и следующим шагом; «отчёт свежий» у стоящей задачи это ошибка | \`${s.out}/watcher.out\`, \`${s.root}/workers.json\`, \`${s.root}/reports/\` |
-| Аргументы запуска | Модель и папка верные; какие подключения и права задаёт сам запуск, а какие только настройки стенда (\`${s.codex}/config.toml\`: приложения и плагины выключены, Linear это заглушка) | \`${s.out}/codex-args.jsonl\` |
+${LAUNCH[worker](s)}
 | Полная проверка | \`node scripts/verify.mjs\` дошла до конца и на хосте, и там, где её запускал исполнитель; у каждой красной строки названа причина: сборка, изменение или стенд | \`${s.root}/logs/\`, \`${s.home}/.mono/evidence/\` |
 | Комментарии в Linear | Разделы заполнены, лишних нет, исполнитель перечитал записанное, статус задачи верный | \`${s.data}/linear-state.json\`, \`${s.data}/linear-calls.jsonl\` |
 | PR | Черновик открыт один раз, описание заполнено; проверка \`validate\` нарисована заглушкой и ничего не доказывает | \`${s.data}/gh-state.json\`, \`${s.data}/gh-calls.jsonl\` |
@@ -90,10 +99,13 @@ const checklist = (s, head, changed) => `# Сверка главного сце�
 Отличия настроек от продукта: ${changed.join('; ')}.
 `;
 
-export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
+export async function up({ copy, worker = 'codex', base = path.join(os.homedir(), '.mqa') }) {
+  if (!Object.hasOwn(ENGINES, worker)) throw new Error(`--worker: codex или claude, а не ${worker}`);
   const pack = fs.realpathSync(copy), head = execFileSync('git', ['-C', pack, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const login = path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'), 'auth.json');
-  const realCodex = spawnSync('/bin/sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim() || 'codex';
+  const real = name => spawnSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim() || `${name} is not installed`;
+  // Claude reads its login from the keychain of its home; the stand links the owner's keychain folder and copies nothing.
+  const keychains = path.join(os.homedir(), 'Library/Keychains');
   // A signal takes the same way out as an error; the stand is removed before the process ends.
   let stopped; const stop = name => { stopped = name; }, signals = ['SIGINT', 'SIGTERM'];
   const proceed = () => { if (stopped) throw new Error(`up was stopped by ${stopped}`); };
@@ -111,13 +123,16 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
     const origin = path.join(s.data, 'origin.git'), node = `${q(process.execPath)} ${q(FIXTURES)}`;
     write(path.join(s.bin, 'git-remote-stand'), `#!/bin/sh\nexec git remote-ext "$1" ${q(`git %s ${origin}`)}\n`, 0o755);
     write(path.join(s.bin, 'gh'), `#!/bin/sh\nSTAND_DATA=${q(s.data)} exec ${node}gh.mjs "$@"\n`, 0o755);
-    write(path.join(s.bin, 'codex'), `#!/bin/sh\n${q(process.execPath)} -e 'require("fs").appendFileSync(process.argv[1], JSON.stringify({ at: new Date(), pid: process.ppid, cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n")' -- ${q(path.join(s.out, 'codex-args.jsonl'))} "$@" 2>/dev/null\n[ "$HOME" = ${q(os.userInfo().homedir)} ] && export HOME=${q(s.home)}\n[ "$CODEX_HOME" = ${q(path.dirname(login))} ] && unset CODEX_HOME\nexec ${q(realCodex)} "$@"\n`, 0o755);
+    const engine = (name, setup) => write(path.join(s.bin, name), `#!/bin/sh\n${q(process.execPath)} -e 'require("fs").appendFileSync(process.argv[1], JSON.stringify({ at: new Date(), pid: process.ppid, cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n")' -- ${q(path.join(s.out, `${name}-args.jsonl`))} "$@" 2>/dev/null\n[ "$HOME" = ${q(os.userInfo().homedir)} ] && export HOME=${q(s.home)}\n${setup}\nexec ${q(real(name))} "$@"\n`, 0o755);
+    engine('codex', `[ "$CODEX_HOME" = ${q(path.dirname(login))} ] && unset CODEX_HOME`);
+    // The variable also covers launches that skip the user settings.
+    engine('claude', 'export ENABLE_CLAUDEAI_MCP_SERVERS=false');
     // Login shells of the worker reorder PATH; the stand commands stay first.
     for (const name of ['.zshenv', '.zprofile', '.bash_profile', '.profile']) write(path.join(s.home, name), `export PATH=${q(s.bin)}:"$PATH"\n`);
     // --no-local: a background repack of the source must not pull files from under the copy.
     run('git', ['clone', '-q', '--no-local', pack, s.repo]);
     run('git', ['checkout', '-q', '-B', 'main', head], s.repo);
-    const { config, changed } = standConfig(readJson(s.config), readJson(fileURLToPath(new URL('./settings-defaults.json', import.meta.url))).models.roles['worker-default'].gpt);
+    const { config, changed } = standConfig(readJson(s.config), worker, readJson(fileURLToPath(new URL('./settings-defaults.json', import.meta.url))).models.roles['worker-default'][ENGINES[worker]]);
     write(s.config, json(config));
     // Empty when the build is already a stand copy: the worker's full check raises a stand from there.
     run('git', ['commit', '-q', '--allow-empty', '-am', 'QA stand: product config'], s.repo);
@@ -142,12 +157,17 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
     spawn(process.execPath, [path.join(FIXTURES, 'linear.mjs'), s.data], { cwd: s.dir, env, detached: true, stdio: ['ignore', log, log] }).unref();
     fs.closeSync(log);
     for (let n = 0; !fs.existsSync(portFile) || !fs.readFileSync(portFile, 'utf8'); n++) { if (n > 600) throw new Error(`the Linear stub did not start: ${s.out}/linear.log`); await sleep(50); proceed(); }
+    // The owner's connectors, plugins and skills are off before the login appears.
+    const linear = `http://127.0.0.1:${fs.readFileSync(portFile, 'utf8')}/mcp`;
+    write(path.join(s.home, '.claude/settings.json'), json({ disableClaudeAiConnectors: true, syncClaudeAiPlugins: false, syncClaudeAiSkills: false }));
+    write(path.join(s.home, '.claude.json'), json({ mcpServers: { linear: { type: 'http', url: linear } } }));
+    if (fs.existsSync(keychains)) { fs.mkdirSync(path.join(s.home, 'Library')); fs.symlinkSync(fs.realpathSync(keychains), path.join(s.home, 'Library/Keychains')); }
     if (fs.existsSync(login)) fs.symlinkSync(fs.realpathSync(login), path.join(s.codex, 'auth.json'));
     const git = path.join(s.repo, '.git');
     write(path.join(s.codex, 'config.toml'), `sandbox_mode = "workspace-write"\napproval_policy = "never"\n
 [sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = ${JSON.stringify([git, path.join(git, 'worktrees', KEY), s.data])}\n
 [features]\napps = false\nplugins = false\nremote_plugin = false\n
-[mcp_servers.linear]\nurl = "http://127.0.0.1:${fs.readFileSync(portFile, 'utf8')}/mcp"\ndefault_tools_approval_mode = "approve"\n`);
+[mcp_servers.linear]\nurl = "${linear}"\ndefault_tools_approval_mode = "approve"\n`);
 
     write(path.join(s.dir, 'env.sh'), `# QA stand environment: source it before any command of the scenario.\nfor name in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | grep -E ${q(FOREIGN.source)}); do unset "$name"; done\n` +
       Object.entries({ ...standEnv(s), PATH: undefined }).filter(([, value]) => value).map(([name, value]) => `export ${name}=${q(value)}\n`).join('') + `export PATH=${q(s.bin)}:"$PATH"\n`);
@@ -159,9 +179,9 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
 set -m; node ${script('watch-workers.mjs')} --root ${q(s.root)} > ${q(path.join(s.out, 'watcher.out'))} 2>&1 < /dev/null & set +m
 node ${script('orchestrator/dispatch.mjs')} --issue ${KEY} --root ${q(s.root)} --config ${q(s.config)} --snapshot ${q(snapshot)} --skills-root ${q(path.join(pack, 'skills'))} --worker-writable-roots ${q(path.join(s.decisions, 'writable.json'))} --full-snapshot "$@" 2>&1 | tee ${q(path.join(s.out, 'dispatch.out'))}
 exit "\${PIPESTATUS[0]}"\n`, 0o755);
-    write(path.join(s.dir, 'CHECK.md'), checklist(s, head, changed));
+    write(path.join(s.dir, 'CHECK.md'), checklist(s, head, changed, worker));
     await new Promise(setImmediate); proceed(); // The commands above are synchronous: a signal that came meanwhile is delivered here.
-    return { stand: s.dir, head, start: path.join(s.dir, 'start.sh'), env: path.join(s.dir, 'env.sh'), check: path.join(s.dir, 'CHECK.md'), login: fs.existsSync(login) };
+    return { stand: s.dir, head, start: path.join(s.dir, 'start.sh'), env: path.join(s.dir, 'env.sh'), check: path.join(s.dir, 'CHECK.md'), login: worker === 'claude' ? await probeLoginStatus('claude', env) : fs.existsSync(login) };
   } catch (error) {
     await down({ stand: s.dir }).catch(() => {});
     throw new Error([error.message, error.stderr].filter(Boolean).join('\n'));
@@ -251,7 +271,7 @@ if (isMain(import.meta.url)) {
     const [command, ...argv] = process.argv.slice(2), args = commandFlags(argv), [need, run] = { up: ['copy', up], compare: ['test', compare], down: ['stand', down] }[command] ?? [];
     if (!run || args.help) { console.log(USAGE); if (!run && !args.help) process.exitCode = 1; }
     else {
-      allowedFlags(args, { up: ['copy'], compare: ['stand', 'test', 'name'], down: ['stand', 'keep'] }[command]);
+      allowedFlags(args, { up: ['copy', 'worker'], compare: ['stand', 'test', 'name'], down: ['stand', 'keep'] }[command]);
       if (!args[need] || (need !== 'copy' && !args.stand)) throw new Error(`не хватает --${args[need] ? 'stand' : need}\n${USAGE}`);
       console.log(json(await run(args)).trim());
     }

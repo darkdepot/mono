@@ -289,6 +289,12 @@ For manual plugin updates outside that path follow these steps.
    return the cached old version; live workers stay on their bound version); in
    Codex and Antigravity in-session reload is unverified, so running sessions keep
    old rules until restarted.
+   After a compaction the orchestrator always rereads that file in full. In Claude
+   the plugin's `SessionStart` hook (`compact`, `scripts/compact-hint.mjs`) names the
+   installed version and the path; it stays silent for a session bound to a version.
+   A chat opened on a plugin version without the hook gets it only after
+   `/reload-plugins` or a restart (checked on Claude Code 2.1.355); later updates need
+   neither. Codex has no such hook, only the rule in the skill.
 
 A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place

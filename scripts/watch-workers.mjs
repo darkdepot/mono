@@ -44,7 +44,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 
 import fs from "node:fs";
 import path from "node:path";
-import { currentName } from "./mono-home.mjs";
+import { currentName, samePath } from "./mono-home.mjs";
 import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
@@ -740,7 +740,7 @@ function emitLiveRun(entry, waiting, nowMs) {
   if (!entry.pins || effectivePins(entry).liveRun !== true) return;
   const heads = new Set(liveRunRequestHeads(entry.pins));
   if (waiting?.reason === LIVE_RUN_WAIT && waiting.until >= nowMs && waiting.issue === entry.issue &&
-      waiting.pins?.file === entry.pins.file && waiting.pins?.digest === entry.pins.digest &&
+      samePath(waiting.pins?.file, entry.pins.file) && waiting.pins?.digest === entry.pins.digest &&
       /^[a-f0-9]{40}$/u.test(waiting.head ?? "")) heads.add(waiting.head);
   for (const head of heads) if (!readLiveRun(head, entry.pins))
     emitEvent("live-run", entry.issue, `live run needed: ${entry.issue} head ${head} attempt ${entry.attempt}`, `live-run:${entry.issue}:${entry.attempt}:${head}`, nowMs);

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, requireCompatiblePack, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
+import { currentNames, samePath } from "../mono-home.mjs";
 import { findShipReportFile } from "../delivery-state.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, dispatchEvidenceRoots, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
@@ -95,7 +96,7 @@ function attention(options, subject, text) {
 }
 // The receipt is trusted because evidenceRoot is outside every worker grant (launch and gate check it);
 // it is a regular file named by its runId in history and bound to the admitted request.
-function verifyReceipt(file, request) {
+export function verifyReceipt(file, request) {
   const envelope = readJson(file), receipt = envelope.receipt;
   if (!fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink() ||
       receipt?.producer !== REVIEW_PRODUCER || !/^[a-f0-9-]{36}$/.test(receipt.runId ?? "") ||
@@ -105,7 +106,8 @@ function verifyReceipt(file, request) {
     root: fs.realpathSync(request.root), worktree: fs.realpathSync(request.worktree), evidenceRoot: fs.realpathSync(request.evidenceRoot),
     risk: request.risk, critical: request.critical, workerWritableRoots: request.workerWritableRoots.map(resolvedLocation).sort(),
     modelRoutes: request.modelRoutes ?? null };
-  for (const [name, value] of Object.entries(expected)) if (canonical(receipt[name] ?? null) !== canonical(value)) throw new Error(`receipt binding mismatch: ${name}`);
+  const written = (name, value) => canonical(name === "workerWritableRoots" ? currentNames(value ?? []).sort() : currentNames(value ?? null));
+  for (const [name, value] of Object.entries(expected)) if (written(name, receipt[name]) !== written(name, value)) throw new Error(`receipt binding mismatch: ${name}`);
   if (!verificationCommandMatches(receipt.verification, request.verification)) throw new Error("receipt binding mismatch: verification");
   return envelope;
 }
@@ -237,7 +239,7 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   const locks = [lockPath(options), heldLock].filter(Boolean);
   child.stdin.on("error", () => {}); // Child exit may close the release pipe.
   if (observed) child.on("message", ({ markerState }) => {
-    if (markerState?.collectionId === request.collectionId && markerState.pinsFile === request.pins.file) observed.markerState = markerState;
+    if (markerState?.collectionId === request.collectionId && samePath(markerState.pinsFile, request.pins.file)) observed.markerState = markerState;
     if (markerState === null && observed.markerState) observed.markerState = null;
   });
   let gate;
@@ -631,7 +633,7 @@ export async function collectorStart(options) {
     const entry = registryEntry(root, issue, attempt);
     requireCompatiblePack(packLayout().identity(), entry);
     const request = readJson(options.confirmedFix);
-    if (request.collect !== false || request.pins?.file !== entry.pins?.file)
+    if (request.collect !== false || !samePath(request.pins?.file, entry.pins?.file))
       throw new Error("expected this attempt's preflight request with collect:false");
     const { verifyPreflight } = await import('../gate.mjs');
     const { fixScope } = await verifyPreflight(request, null, true, { confirmFix: true });

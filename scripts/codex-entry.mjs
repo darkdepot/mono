@@ -43,7 +43,7 @@ export const CODEX_THREAD_ENV = 'CODEX_THREAD_ID';
 export const DEFAULT_BINDING_PRODUCT = 'default';
 const LEGACY_ENTRY_DESCRIPTION = 'Stable Mono entrypoint for Codex and ChatGPT; resolves active release from current.json or task binding without restarting the app.';
 const ENTRY_DESCRIPTION = '"Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, issue, initiative, implementation, delivery, review, ship, qa, deploy and orchestrator."';
-const NO_RELEASE_REASON = 'активный релиз Mono не найден: нет ~/.mono/releases/current.json. Установите Mono заново из копии репозитория: node scripts/pack-releases.mjs publish --repo "$PWD" --tag "v$(cat VERSION)"';
+const NO_RELEASE_REASON = 'активный релиз Mono не найден: нет <folder>/current.json. Установите Mono заново из копии репозитория: node scripts/pack-releases.mjs publish --repo "$PWD" --tag "v$(cat VERSION)"';
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
@@ -402,7 +402,7 @@ export function resolveCodexTaskPack({
       surface, inherited: false, codexHome: resolvedCodex, sessionId: resolvedSessionId,
     };
   }
-  throw new Error(NO_RELEASE_REASON);
+  throw new Error(NO_RELEASE_REASON.replace('<folder>', releasesRoot));
 }
 
 export function resolveCodexSkill({ skill, ...rest } = {}) {
@@ -657,7 +657,7 @@ function main() {
   const ref = readLegacyRef(codexHome);
   const refVer = typeof ref === 'string' && ref.startsWith('v') ? ref.slice(1) : ref;
   const active = (refVer && versions.find(v => v.version === refVer)) ?? versions.at(-1) ?? null;
-  if (!active) throw new Error(${JSON.stringify(NO_RELEASE_REASON)});
+  if (!active) throw new Error(${JSON.stringify(NO_RELEASE_REASON)}.replace('<folder>', releasesRoot));
   if (bind && sessionId) {
     const bound = bindOnce(releasesRoot, { surface, profile, product, sessionId, packRoot: active.packRoot, version: active.version, commit: null, source: 'legacy-cache', legacy: true });
     return finish(fromBound(bound, { defaultSource: 'legacy-cache', surface, inherited: false, codexHome, sessionId }));

@@ -16,7 +16,7 @@ import { registrations, selectProduct, checkProduct, checkTeamTargets } from './
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
-import { installerFolder, monoHome } from './mono-home.mjs';
+import { currentName, formerName, installerFolder, monoHome } from './mono-home.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -169,6 +169,7 @@ function verifyBundles(bundles) {
 }
 
 export function workbenchLocation({ home, root, config = null, profiles: extra = [], removePlaces = [], env = {} }, installedReady) {
+  root = currentName(root);
   const state = installerFolder(home);
   let productRoot = null;
   if (config) {
@@ -500,7 +501,7 @@ function creations(location, journal) {
     const owned = targets.some(row => Object.entries(row?.profiles ?? {}).some(([profile, id]) => {
       if (!/^[a-f\d]{64}$/.test(id)) return false;
       const prefix = rolePrefix(row.binding?.product ?? 'mono', id);
-      if (file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) return true;
+      if (currentName(file) === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) return true;
       if (!path.basename(file).startsWith(prefix) || !/^[a-z-]+\.md$/.test(path.basename(file).slice(prefix.length))) return false;
       const agents = savedAgents(location, journal, profile, targetProfiles, allowedOwners);
       return Boolean(agents) && path.dirname(file) === agents;
@@ -963,7 +964,7 @@ export function retireWorkbenchPlaces(location, journal, isRemoved, persist) {
       for (const targetRow of targets) {
         for (const [profile, id] of Object.entries(targetRow?.profiles ?? {})) {
           if (!/^[a-f\d]{64}$/.test(id)) continue;
-          if (row.file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) {
+          if (currentName(row.file) === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) {
             matched = { kind: 'hook', profile };
             break;
           }
@@ -1271,8 +1272,11 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
   for (const { name: profile, dir } of profiles) {
     const connectors = ready.connectors?.[profile];
     requireState(connectors, 'нет подключений профиля ' + profile);
-    const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
-      hookRoot: path.join(root, 'hooks'), connectors });
+    const build = dir => buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
+      hookRoot: path.join(dir, 'hooks'), connectors });
+    let bundle = build(root);
+    // The fingerprint covers the folder path: after the move of the Mono folder it is the one taken before.
+    if (bundle.fingerprint !== ids[profile] && formerName(root) !== root) bundle = build(formerName(root));
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);

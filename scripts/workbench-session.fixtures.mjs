@@ -296,7 +296,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     }
     sync();
   }
-  return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
+  return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, restart: () => runner?.call({ kind: 'close' }, 5_000), parent, child, main, meta, sync, call, logs,
     agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
 }
 
@@ -1129,6 +1129,11 @@ test('Workbench validates the complete QA project build before saving expectatio
   ok(launch());
 });
 
+function moveMonoFolder(f) {
+  const [old, next] = ['.mono-agent-workflow', '.mono'].map(name => path.join(f.env.HOME, name));
+  fs.renameSync(old, next); fs.symlinkSync('.mono', old); f.restart();
+}
+
 test('MONO-1216: a QA session of its own opens, runs, reports and continues a pass in Claude Workbench', t => {
   const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
   const head = '1'.repeat(40);
@@ -1156,6 +1161,9 @@ test('MONO-1216: a QA session of its own opens, runs, reports and continues a pa
   writeFixtureVideo(launch.mainVideo);
   ok(cmd('progress step', ...id, '--pass', String(progress.pass), '--item', qa.item.id, '--result', 'passed', '--evidence', launch.mainVideo));
   // A resumed session answers to the record of its own pass and to the same assignment.
+  assert.equal(ok(cmd('check-owner', ...id, ...session)).launch.id, launch.id);
+  // MONO-1252: ~/.mono-agent-workflow becomes ~/.mono in the middle of the pass, which then goes on to its confirmation.
+  moveMonoFolder(f);
   assert.equal(ok(cmd('check-owner', ...id, ...session)).launch.id, launch.id);
   write(file, { ...expected, issueId: other, projectId: other });
   refused(cmd('check-owner', ...id, ...session), /QA/, 1);
@@ -1251,6 +1259,7 @@ console.log(JSON.stringify(journals.map(text => { fs.writeFileSync(log, text); r
   assert.ok(turn.prompt.startsWith(qaPublicationTask(launch)));
   ok(cli('publication-claude-end', '--token', turn.token));
   write(log, journal([final, original(turn.prompt), text('Linear не ответил.')]));
+  moveMonoFolder(f); // MONO-1252: the second turn finds the saved video in the renamed folder.
   assert.equal(ok(begin()).turn, 2);
 });
 
