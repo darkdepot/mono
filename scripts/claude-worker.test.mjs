@@ -834,10 +834,10 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         }
         if (scenario.name === "MONO-1215 visible Claude") {
           fs.rmSync(profiles, { force: true });
-          const { entry: next, output } = switchEngine({ issue, dispatch, flags: ["--visible-session", title], exhausted: "claude", transport: "agy-cli" });
-          assert.deepEqual([output.spawnAgent.target, output.spawnAgent.model], ["antigravity", "gemini-4-neon"]);
-          assert.deepEqual(next.modelRoutes.personalRoles, { "worker-default": { engine: "antigravity" }, "code-review": { engine: "codex" }, qa: { engine: "codex" } });
-          assert.equal(next.modelRoutes.roles["code-review"].engine, "codex");
+          const { entry: next, output } = switchEngine({ issue, dispatch, flags: ["--visible-session", title], exhausted: "claude", transport: "codex-cli" });
+          assert.deepEqual([output.spawnAgent.target, output.spawnAgent.model], ["codex", next.model]);
+          assert.deepEqual(next.modelRoutes.personalRoles, { "worker-default": { engine: "codex" }, "code-review": { engine: "antigravity" }, qa: { engine: "codex" } });
+          assert.equal(next.modelRoutes.roles["code-review"].engine, "antigravity");
         }
         return;
       }

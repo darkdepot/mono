@@ -30,20 +30,24 @@ export function workerDeaths(root, issue, attempt) {
 }
 
 // MONO-1246: the ready commands, in order, that continue a parked attempt on another engine; null when its death does
-// not blame the model's subscription. The launch repeats the flags its dispatch saved in spawn.json.
+// not blame the model's subscription. The launch repeats the flags its dispatch saved in spawn.json, except the comment
+// files, which are read anew for every launch, and the engines whose limit was reset during this attempt.
 export function switchCommands(root, entry, cause) {
   const engine = TRANSPORT_ENGINES[entry.transport], { issue, attempt } = entry;
   if (!engine || ![USAGE_LIMIT, ...TRANSIENT].includes(cause)) return null;
   let saved = {};
   try { saved = readJson(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'spawn.json')).dispatchArgs ?? {}; } catch {}
   const { 'approach-changed': _approach, exhausted, ...flags } = saved;
+  for (const name of ['owner-comments', 'source-comments']) if (flags[name]) flags[name] = `<fresh ${name}>`;
+  const resets = knownResets(root), started = Date.parse(entry.spawned_at);
+  const spent = (exhausted?.split(',') ?? []).map(name => name.trim()).filter(name => !(resets[name] > started && resets[name] <= Date.now()));
   const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
   const command = (script, options, ...words) => ['node', quote(path.join(import.meta.dirname, script)), ...words,
     ...Object.entries(options).flatMap(([name, value]) => value === true ? [`--${name}`] : [`--${name}`, quote(value)])].join(' ');
   return [command('stop.mjs', { root, reason: cause }, issue),
     command('retire.mjs', { root, issue, attempt, mode: 'retry' }),
     command('dispatch.mjs', { issue, root, config: entry.config ?? '<config>', snapshot: '<snapshot>', ...flags,
-      exhausted: [...new Set([...(exhausted?.split(',') ?? []), engine])].join(',') })].join(' && ');
+      exhausted: [...new Set([...spent, engine])].join(',') })].join(' && ');
 }
 
 // The latest known reset of each engine's spent limit, from the death journals of every attempt.

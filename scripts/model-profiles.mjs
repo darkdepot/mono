@@ -158,7 +158,7 @@ export function spareRoles(personalRoles, { exhausted, workerRole, engines }) {
     if (engine) roles[role] = { engine };
     return engine;
   };
-  const worker = move(workerRole, reviewers.map(role => engines[role]));
+  const worker = move(workerRole, [engines['code-review']]); // the checker's pass is off (MONO-1101)
   for (const role of reviewers) move(role, [worker]);
   const qa = move('qa', [worker], free.filter(name => name !== 'antigravity'));
   return { personalRoles: Object.keys(roles).length ? roles : undefined, qaWaits: qa === undefined };

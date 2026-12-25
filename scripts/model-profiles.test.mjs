@@ -321,8 +321,8 @@ test('MONO-1246: roles leave exhausted engines, the worker away from review and 
     [[X, C, C, C], 'claude,antigravity', [X, X, X, X]],
     [[X, C, C, C], 'codex,antigravity', [C, C, C, C]],
     [[A, X, X, C], 'codex', [A, C, C, C]],
-    [[A, C, X, C], 'antigravity', [C, C, X, C]], // review holds both free engines: the general order
-    [[C, C, X, C], 'claude', [A, X, X, X]],
+    [[A, C, X, C], 'antigravity', [X, C, X, C]], // the checker does not run, so its engine counts as free
+    [[C, C, X, C], 'claude', [X, A, X, X]],
     [[C, X, X, X], 'codex', [C, A, A, C]], // QA skips Antigravity
   ]) for (const workerRole of ['worker-default', 'worker-complex']) {
     const names = [workerRole, 'code-review', 'code-review-checker', 'qa'];
