@@ -294,7 +294,7 @@ function stateOwners(location, entries, prior) {
         'нельзя сменить владельца состояния установщика');
     }
     const identity = { repository, workspace, teamId };
-    requireState(!owners.has(product) || canonical(owners.get(product)) === canonical(identity),
+    requireState([...owners].every(([name, owner]) => !sameProduct(name, product) || canonical(owner) === canonical(identity)),
       'у состояния ' + product + ' другой владелец');
     owners.set(product, identity);
   }

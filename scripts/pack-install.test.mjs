@@ -1785,6 +1785,13 @@ test('Workbench Plugin Updates already at tag still needs full install, new labe
   assert.ok(legacy.places.every(place => place.verified && place.actual === '1.0.0'));
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(checkInstalled(f, '1.2.0'), old);
+  // Mono under its new name is the same product: another workspace cannot take its state, the same one goes on (MONO-1253).
+  const products = registryPath(f.root), [mono] = read(products);
+  atomicJson(products, [{ ...mono, product: 'mono', workspace: 'other-space' }]);
+  assert.match((await f.run()).reason, /другой владелец/);
+  atomicJson(products, [{ ...mono, product: 'mono' }]);
+  const renamed = await f.run();
+  assert.equal(renamed.outcome, 'installed', renamed.reason);
 });
 
 test('Workbench refuses a conflicting definition or symlink in Depot, rolls back the first profile, preserves Desktop and other products', async t => {

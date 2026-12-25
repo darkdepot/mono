@@ -114,7 +114,7 @@ function validateConfigEntry(entry, { baseConfig, root, packRoot }) {
   }
 }
 
-// Re-check the worktree's settings, both names if both are there, against BASE and the live registry under launch.lock
+// Re-check the worktree's settings, the name in force and any other the branch changed, against BASE and the live registry under launch.lock
 // so direct spawn.mjs --request retries cannot bypass delivery rollback guards after a concurrent CI-pinned launch.
 export function validateWorktreeDelivery(worktree, base, { root = null, packRoot } = {}) {
   if (!worktree || !base) return;
@@ -125,7 +125,12 @@ export function validateWorktreeDelivery(worktree, base, { root = null, packRoot
     validatePreapplyDelivery({ entries: [{ path: CONFIG_FILE, bytes: "{}\n" }] }, { baseConfig, root, packRoot });
     return;
   }
-  const entries = present.map(name => ({ path: name, bytes: fs.readFileSync(path.join(worktree, name), "utf8") }));
+  const read = name => fs.readFileSync(path.join(worktree, name), "utf8");
+  const onBase = name => {
+    try { return execFileSync("git", ["show", `${base}:${name}`], { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); }
+    catch { return null; }
+  };
+  const entries = present.filter((name, i) => i === 0 || read(name) !== onBase(name)).map(name => ({ path: name, bytes: read(name) }));
   validatePreapplyDelivery({ entries }, { baseConfig: baseConfig ?? {}, root, packRoot });
 }
 

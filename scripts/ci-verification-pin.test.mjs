@@ -501,4 +501,16 @@ test("MONO-1253: settings are guarded under both names, and a new file beside th
   assert.doesNotThrow(check);
   fs.rmSync(added);
   assert.throws(check, refused);
+  // Both on BASE, the older one stale: an untouched branch starts, a changed stale file or the loss of the new one does not.
+  fs.writeFileSync(added, bytes(on));
+  fs.writeFileSync(old, bytes(off));
+  for (const args of [["add", "-f", "."], ["commit", "-qm", "both"]]) execFileSync("git", args, { cwd: f.repo });
+  const both = execFileSync("git", ["rev-parse", "HEAD"], { cwd: f.repo, encoding: "utf8" }).trim();
+  const checkBoth = () => validateWorktreeDelivery(f.repo, both, { root: f.root });
+  assert.doesNotThrow(checkBoth);
+  fs.appendFileSync(old, "\n");
+  assert.throws(checkBoth, refused);
+  fs.writeFileSync(old, bytes(off));
+  fs.rmSync(added);
+  assert.throws(checkBoth, refused);
 });
