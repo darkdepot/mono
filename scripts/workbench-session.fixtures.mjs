@@ -28,7 +28,7 @@ import { definitionParts } from './agent-launch.mjs';
 import { diagnostic, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, ProcessTimeout } from './workbench-host.mjs';
 import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
-import { formatQaPublication, qaPublicationTask } from './qa-publication.mjs';
+import { qaPublicationTask } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 
