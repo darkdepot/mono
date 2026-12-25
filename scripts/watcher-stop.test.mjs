@@ -43,9 +43,12 @@ function writeJsonl(file, lines, ageSec = 400) {
   fs.utimesSync(file, past, past);
 }
 
+// A quiet power log by default: the Mac's own recent sleep must not decide what the watcher reports here.
 function watchOnce(root, extra = [], env = process.env) {
+  const powerLog = path.join(root, "quiet-pmset.log");
+  fs.writeFileSync(powerLog, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
   const res = spawnSync(process.execPath, [watchScript, "--root", root, "--once", ...extra], {
-    cwd: checkout, encoding: "utf8", env, timeout: 30_000,
+    cwd: checkout, encoding: "utf8", env: { MONO_POWER_LOG_FILE: powerLog, ...env }, timeout: 30_000,
   });
   assert.ifError(res.error);
   assert.equal(res.status, 0, res.stdout + res.stderr);
