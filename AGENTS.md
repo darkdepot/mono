@@ -32,6 +32,7 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 
 - Open a Linear Issue first; add `changelog.d/<ISSUE-KEY>.md` (one bullet ending `(<ISSUE-KEY>)`; [Landing](references/landing.md#сборка-changelog)).
 - Edit [HANDBOOK.md](HANDBOOK.md) only when behavior it describes changes. Keep `README.md` short for people (no release/task notes); release upgrades go in [UPGRADING.md](UPGRADING.md).
+- Commits and PRs go out in the owner's name: author from their git settings, no agent signatures or co-authorship.
 
 ## Validation
 
