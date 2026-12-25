@@ -15,19 +15,24 @@ const sh = (stand, command, env = {}) => spawnSync('bash', ['-c', `. ${stand}/en
 
 // The tested build: the working tree of this pack as one commit, whatever the checkout depth is.
 fs.mkdirSync(TMP, { recursive: true });
-const dir = fs.realpathSync(fs.mkdtempSync(path.join(TMP, 'mono-stand-'))), copy = path.join(dir, 'copy'), bin = path.join(dir, 'bin'), codexHome = path.join(dir, 'owner-codex'), base = path.join(dir, 'mqa');
+const dir = fs.realpathSync(fs.mkdtempSync(path.join(TMP, 'mono-stand-'))), copy = path.join(dir, 'copy'), bin = path.join(dir, 'bin'), codexHome = path.join(dir, 'owner-codex'), base = path.join(dir, 'mqa'), ownerKeys = path.join(dir, 'owner/Library/Keychains');
 after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
-for (const folder of [copy, bin, codexHome]) fs.mkdirSync(folder);
+for (const folder of [copy, bin, codexHome, ownerKeys]) fs.mkdirSync(folder, { recursive: true });
 for (const name of ['.agents', '.claude-plugin', '.codex-plugin', 'scripts', 'skills', 'references', 'templates', 'agents', 'VERSION'])
   if (fs.existsSync(path.join(pack, name))) fs.cpSync(path.join(pack, name), path.join(copy, name), { recursive: true });
 for (const args of [['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'build']])
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: copy, stdio: 'ignore' });
 fs.writeFileSync(path.join(codexHome, 'auth.json'), '{"owner":"login"}');
 fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\necho "home=${CODEX_HOME:-$HOME/.codex}"\n', { mode: 0o755 });
-Object.assign(process.env, { PATH: `${bin}:${process.env.PATH}`, CODEX_HOME: codexHome, GH_TOKEN: 'owner' });
+fs.writeFileSync(path.join(ownerKeys, 'login.keychain-db'), 'owner login');
+fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh
+[ "$1" = auth ] && { grep -q owner "$HOME/Library/Keychains/login.keychain-db" && echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit; }
+echo "home=$HOME connectors=$ENABLE_CLAUDEAI_MCP_SERVERS config=\${CLAUDE_CONFIG_DIR-unset}"
+`, { mode: 0o755 });
+Object.assign(process.env, { HOME: path.join(dir, 'owner'), PATH: `${bin}:${process.env.PATH}`, CODEX_HOME: codexHome, GH_TOKEN: 'owner' });
 
-async function raise(t, from = copy) {
-  const result = await up({ copy: from, base });
+async function raise(t, from = copy, worker) {
+  const result = await up({ copy: from, base, worker });
   t.after(async () => { if (fs.existsSync(result.stand)) await down({ stand: result.stand, settleMs: 0 }); });
   return result;
 }
@@ -104,6 +109,22 @@ test('the build starts its own worker from the ready task and the attempt is ret
   assert.ok(args.includes(`model="${model}"`), args.join(' '));
   const result = await down({ stand: f.stand });
   assert.deepEqual([result.leftovers, result.removed, result.alive], [[], true, 0]);
+});
+
+test('a Claude worker starts with the login of the owner and only the Linear stub', async t => {
+  await assert.rejects(up({ copy, base, worker: 'kimi' }), /--worker/);
+  const f = await raise(t, copy, 'claude'), { stand } = f, read = file => JSON.parse(fs.readFileSync(path.join(stand, file), 'utf8'));
+  assert.equal(f.login, true);
+  assert.deepEqual(read('home/.claude/settings.json'), { disableClaudeAiConnectors: true, syncClaudeAiPlugins: false, syncClaudeAiSkills: false });
+  assert.deepEqual(read('home/.claude.json').mcpServers, { linear: { type: 'http', url: `http://127.0.0.1:${read('data/port')}/mcp` } });
+  assert.match(sh(stand, 'claude --print x', { CLAUDE_CONFIG_DIR: '/owner', ENABLE_CLAUDEAI_MCP_SERVERS: 'true' }).stdout, new RegExp(`^home=${stand}/home connectors=false config=unset$`, 'm'));
+  const started = spawnSync('bash', [f.start], { encoding: 'utf8' });
+  const { args } = fs.readFileSync(path.join(stand, 'out/claude-args.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).find(row => row.args.includes('--session-id')) ?? assert.fail(started.stdout + started.stderr);
+  const { model } = JSON.parse(fs.readFileSync(path.join(pack, 'scripts/settings-defaults.json'), 'utf8')).models.roles['worker-default'].claude;
+  assert.equal(args[args.indexOf('--model') + 1], model);
+  assert.match(fs.readFileSync(f.check, 'utf8'), /Рабочий Linear.*mcp__claude_ai_/);
+  const result = await down({ stand });
+  assert.deepEqual([result.removed, result.alive, fs.readFileSync(path.join(ownerKeys, 'login.keychain-db'), 'utf8')], [true, 0, 'owner login']);
 });
 
 test('compare tells a broken build from its sandbox and from the stand', () => {

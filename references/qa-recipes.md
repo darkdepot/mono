@@ -219,13 +219,15 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 задачей, свой дом, заглушки Linear и GitHub.
 
 ```bash
-node <корень>/scripts/qa-stand.mjs up --copy <qa-copy>
+node <корень>/scripts/qa-stand.mjs up --copy <qa-copy> [--worker codex|claude]
 <stand>/start.sh
 node <корень>/scripts/qa-stand.mjs down --stand <stand> --keep <evidence>
 ```
 
 `up` печатает папку стенда. До `down` пройди по строкам `<stand>/CHECK.md`: что ожидать
 и в каком файле это видно. Свои команды запускай после `. <stand>/env.sh`.
+`--worker claude` поднимает исполнителя Claude: вход владельца виден через ссылку на связку
+ключей, облачные подключения, плагины и навыки аккаунта выключены. Без флага исполнитель Codex.
 `down` снимает попытку, показывает оставшиеся процессы и удаляет стенд.
 
 Остальные проверки идут на локальных скриптах и fixtures версии.
