@@ -380,12 +380,12 @@ test('several blocking bugs on one item in one pass are not a returned blocker (
 test('MONO-1247: a dispatch on a spare model tells what the earlier attempts recorded', () => {
   const f = fixture();
   try {
-    const models = (worker, review = 'Astra') => ({ worker, review: [review, review] }), standard = packDefaults().models.roles['worker-default'];
+    const models = (worker, review = 'Astra') => ({ worker, review }), standard = packDefaults().models.roles['worker-default'];
     const ids = { Opus: standard.claude.model, Astra: standard.gpt.model, Neon: `${standard.antigravity.model}-high` };
     const log = attempt => path.join(f.root, 'logs', `${ISSUE}-a${attempt}.jsonl`);
     const past = (attempt, { worker, review = 'Astra', stop, by = 'orchestrator', death, own }) => {
-      const entry = { issue: ISSUE, attempt, pid: 7, procStart: `start ${attempt}`, model: ids[worker], log: log(attempt), ...(stop ? { stopRequested: { reason: stop, by } } : {}),
-        modelRoutes: { roles: { 'code-review': { model: ids[review] }, 'code-review-checker': { model: ids[review] } } } };
+      const entry = { issue: ISSUE, attempt, pid: 7, procStart: `start ${attempt}`, transport: { Opus: 'claude-cli', Astra: 'codex-cli', Neon: 'agy-cli' }[worker], model: ids[worker], log: log(attempt), ...(stop ? { stopRequested: { reason: stop, by } } : {}),
+        modelRoutes: { roles: { 'code-review': { model: ids[review] } } } };
       atomicJson(path.join(f.root, 'consumed', `${ISSUE}-a${attempt}`, 'retired/entry.json'), entry);
       atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a${attempt}`, 'worker-deaths.json'), death ? [{ instance: `7:start ${attempt}`, cause: death }] : []);
       atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a${attempt}`, 'spawn.json'), own ? { ownModels: own } : {});
@@ -412,6 +412,14 @@ test('MONO-1247: a dispatch on a spare model tells what the earlier attempts rec
     const review = next(2, models('Opus', 'Neon'));
     assert.deepEqual([review.model_line, review.previous_model, review.previous_reason],
       ['Проверку перевели с Astra на Neon: у Astra кончился лимит; исполнитель прежний, Opus', 'Opus', 'у Astra кончился лимит']);
+
+    past(2, { worker: 'Opus', review: 'Neon', death: 'usage-limit' });
+    assert.equal(next(3, models('Astra', 'Neon')).model_line,
+      'Проверку перевели с Astra на Neon: у Astra кончился лимит; исполнитель прежний, Opus. Затем исполнитель перешёл с Opus на Astra: у Opus кончился лимит');
+    // The review's limit ended the attempt while the worker's own model came back.
+    past(1, { worker: 'Astra', review: 'Neon', stop: 'usage-limit', own: models('Opus', 'Neon') });
+    assert.equal(next(2, models('Opus', 'Astra'), { ...models('Opus', 'Neon'), exhausted: ['antigravity'] }).model_line,
+      'Начал на Astra (у Opus кончился лимит), продолжил на Opus: у Neon кончился лимит');
 
     // retire.mjs's own stamp and an unknown death are not a reason; the orchestrator's words are.
     past(1, { worker: 'Opus', stop: 'retire:retry', by: 'retire', death: 'other' });

@@ -92,12 +92,11 @@ export function modelName(model) {
 const REASONS = { "usage-limit": name => `у ${name} кончился лимит`, capacity: name => `перегрузка у ${name}`,
   "rate-limit": name => `у ${name} временное ограничение запросов`, network: () => "сбой сети", model: name => `модель ${name} недоступна` };
 const reasonText = (cause, name) => cause ? REASONS[cause]?.(name) ?? cause : "причина не записана";
-const reviewModels = roles => ["code-review", "code-review-checker"].map(role => modelName(roles?.[role]?.model ?? "не записана"));
-const entryModels = entry => ({ worker: modelName(entry.model ?? "не записана"), review: reviewModels(entry.modelRoutes?.roles) });
+const attemptModels = (worker, review) => ({ worker: modelName(worker ?? "не записана"), review: modelName(review ?? "не записана") });
 
 // What an attempt launched with --exhausted is told about the earlier ones, only from their records: the registry entry
-// retire.mjs kept, the death journal, the stop reason and the replacement its own dispatch saved. `now` and `own` name
-// the models of this attempt with the flag and without it. An unreadable record never stops the launch.
+// retire.mjs kept, the death journal, the stop reason and `own`, saved by its dispatch: the models without the flag and
+// the engines the flag named. `now` names the models of this attempt. An unreadable record never stops the launch.
 export function continuation({ root, issue, attempt, existing, now, own }) {
   const read = file => { try { return readJson(file); } catch { return null; } };
   const earlier = [];
@@ -107,31 +106,33 @@ export function continuation({ root, issue, attempt, existing, now, own }) {
     let death = null;
     try { death = workerDeaths(root, issue, number).findLast(row => row.instance === workerInstance(entry) && row.cause !== "other")?.cause ?? null; } catch {}
     const stop = entry.stopRequested?.by === "retire" ? null : entry.stopRequested?.reason?.replace(/\s+/gu, " ").trim().replace(/\.$/u, "") || null;
-    earlier.push({ number, entry, death, cause: death ?? stop, models: entryModels(entry), own: read(path.join(root, "dispatch", `${issue}-a${number}`, "spawn.json"))?.ownModels });
+    earlier.push({ number, entry, death, cause: death ?? stop, models: attemptModels(entry.model, entry.modelRoutes?.roles?.["code-review"]?.model), own: read(path.join(root, "dispatch", `${issue}-a${number}`, "spawn.json"))?.ownModels });
   }
   const attempts = [...earlier, { models: now, own }], first = attempts[0];
-  const movedReview = (from, to) => from.review.findIndex((name, index) => name !== to.review[index]);
   const limit = name => reasonText("usage-limit", name);
-  let workerLine = "", moved = false;
-  const reviewLines = [];
-  if (first.own && first.own.worker !== first.models.worker) workerLine = `Шла на ${first.models.worker}: ${limit(first.own.worker)}`;
-  else if (first.own) {
-    const index = movedReview(first.own, first.models);
-    if (index >= 0) reviewLines.push(`Проверка шла на ${first.models.review[index]}: ${limit(first.own.review[index])}; исполнитель ${first.models.worker}`);
-  }
-  let reason = null;
+  const story = []; // One sentence per change in the order it happened; worker changes in a row share one.
+  let replaced = "", chained = false, reason = null;
+  if (first.own && first.own.worker !== first.models.worker) replaced = limit(first.own.worker);
+  else if (first.own && first.own.review !== first.models.review)
+    story.push(`Проверка шла на ${first.models.review}: ${limit(first.own.review)}; исполнитель ${first.models.worker}`);
+  if (replaced) story.push(`Шла на ${first.models.worker}: ${replaced}`);
   for (let index = 1; index < attempts.length; index++) {
-    const from = attempts[index - 1], to = attempts[index], review = movedReview(from.models, to.models);
-    const workerMoved = from.models.worker !== to.models.worker;
-    // A worker stopped only to move the review did not hit the limit itself.
-    reason = reasonText(from.cause, workerMoved || from.death || review < 0 ? from.models.worker : from.models.review[review]);
+    const from = attempts[index - 1], to = attempts[index], next = to.models;
+    const workerMoved = from.models.worker !== next.worker, reviewMoved = from.models.review !== next.review;
+    // A worker stopped only to move the review did not hit the limit itself, even when it changes too.
+    const spent = to.own?.exhausted?.includes(TRANSPORT_ENGINES[from.entry.transport]) ?? true;
+    reason = reasonText(from.cause, from.death || !reviewMoved || (workerMoved && spent) ? from.models.worker : from.models.review);
     if (workerMoved) {
-      if (moved) workerLine += `, затем на ${to.models.worker}: ${reason}`;
-      else workerLine = `Начал на ${from.models.worker}${workerLine ? ` (${limit(first.own.worker)})` : ""}, продолжил на ${to.models.worker}: ${reason}`;
-      moved = true;
-    } else if (review >= 0) reviewLines.push(`Проверку перевели с ${from.models.review[review]} на ${to.models.review[review]}: ${reason}; исполнитель прежний, ${to.models.worker}`);
+      if (chained) story[story.length - 1] += `, затем на ${next.worker}: ${reason}`;
+      else if (story.length === (replaced ? 1 : 0)) story[0] = `Начал на ${from.models.worker}${replaced ? ` (${replaced})` : ""}, продолжил на ${next.worker}: ${reason}`;
+      else story.push(`Затем исполнитель перешёл с ${from.models.worker} на ${next.worker}: ${reason}`);
+      chained = true;
+    } else if (reviewMoved) {
+      story.push(`Проверку перевели с ${from.models.review} на ${next.review}: ${reason}; исполнитель прежний, ${next.worker}`);
+      chained = false;
+    }
   }
-  const line = [workerLine, ...reviewLines].filter(Boolean).join(". "), last = earlier.at(-1);
+  const line = story.join(". "), last = earlier.at(-1);
   return { ...(line ? { model_line: line } : {}),
     ...(last ? { previous_attempt: last.number, previous_model: last.models.worker, previous_reason: reason,
       previous_log: `${last.entry.log ?? "не записан"}${last.entry.visible ? " (попытка шла в видимой сессии: в журнале только запуск, переписки нет)" : ""}` } : {}) };
@@ -203,8 +204,8 @@ function withoutExhausted(repo, base, personalRoles, { exhausted, requestedRole,
     "code-review": engine("code-review"), "code-review-checker": engine("code-review-checker"),
     qa: engine("qa", withProfile(config, "qa", { packRoot, active: { roles: personalRoles ?? {} } }).config) } });
   if (spare.qaWaits) console.error("warning: QA has no free engine and stays on its own until the limit resets");
-  const reviewers = Object.fromEntries(["code-review", "code-review-checker"].map(role => [role, roleRoute(role, config, { packRoot })]));
-  return { personalRoles: spare.personalRoles, ownModels: { worker: modelName(resolveWorkerRole(ownRole, config, transport.transport, { packRoot }).model), review: reviewModels(reviewers) } };
+  const own = attemptModels(resolveWorkerRole(ownRole, config, transport.transport, { packRoot }).model, roleRoute("code-review", config, { packRoot }).model);
+  return { personalRoles: spare.personalRoles, ownModels: { ...own, exhausted } };
 }
 
 function dispatchGrants(args, prior = null) {
@@ -472,7 +473,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         chain_context: chainSnapshot ? JSON.stringify(formatChainContext(chainSnapshot, snapshot), null, 2) : 'В этом пакете нет предшественников из Blocked by.',
         design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'Утверждённого макета для этой задачи нет; опирайся на текстовые правила вкуса из контекста задачи.' };
       if (ownModels) Object.assign(values, continuation({ root: args.root, issue, attempt, existing, own: ownModels,
-        now: entryModels({ model: modelRoutes.roles[role].model, modelRoutes }) }));
+        now: attemptModels(modelRoutes.roles[role].model, modelRoutes.roles["code-review"].model) }));
       if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
         landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
       const dispatchTemplatePath = fs.existsSync(layout.file("skills/orchestrator/templates/orchestrator-dispatch.md"))
