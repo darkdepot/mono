@@ -28,7 +28,6 @@ const kinds = ['code', 'linear', 'web'];
 const NATIVE = { 'claude-code': ['claude', 'claude-agent'], codex: ['codex', 'codex-agent'], antigravity: [] };
 const PROCESSES = { claude: 'claude-cli', codex: 'codex-cli', antigravity: 'agy-cli' };
 const isHelper = role => ['scout', 'idea-helper'].includes(role);
-const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
 export const SECOND_VOICE_STALL_NOTIFY_SEC = 1800;
 const SECOND_VOICE_STALL_NOTIFY_MS = SECOND_VOICE_STALL_NOTIFY_SEC * 1000;
 
@@ -224,7 +223,7 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
   if (isHelper(role)) {
     if (role === 'scout' && !kinds.includes(kind)) reject(role, route, 'укажите вид разведчика: code, linear или web');
     // The Agent call takes only a short Claude name: an exact version needs a definition that names it, or a process.
-    if (agent === 'claude-agent' && !shortClaudeModel.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
+    if (agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
   } else if (workbench && (route.engine !== 'claude' || otherChat)) {
     // A standalone issue borrows the handoff role but is no project stage.
     if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
@@ -383,7 +382,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
 }
 
 function observedClaudeModel(observed, requested) {
-  return observed === requested || (shortClaudeModel.test(requested) && typeof observed === 'string' &&
+  return observed === requested || (SHORT_CLAUDE_MODEL.test(requested) && typeof observed === 'string' &&
     observed.startsWith(`claude-${requested}-`));
 }
 
