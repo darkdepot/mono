@@ -1362,7 +1362,7 @@ if (mode === 'broken') { console.error('not signed in ' + process.env.GH_TOKEN);
 if (mode === 'nameless-hang') { fs.writeFileSync(dir + '/ready', ''); setInterval(() => {}, 1000); return; }
 const model = after('--model'), answer = mode === 'secret' ? 'Design tokens: оставить прежние? Basic Settings. Session: https://linear.app/one. Ключ "lin_api_fixtureStageKey12345", GH ' + process.env.GH_TOKEN : resumed ? 'Записал: ' + input : 'Какой срок?';
 const effort = engine === 'codex' ? args.find(arg => arg.startsWith('model_reasoning_effort=')).split('"')[1] : after('--effort');
-const schema = after(engine === 'codex' ? '--output-schema' : '--json-schema'), worked = mode === 'other-model' ? 'another-model' : model;
+const schema = after(engine === 'codex' ? '--output-schema' : '--json-schema'), worked = mode === 'other-model' ? 'another-model' : mode === 'full-name' ? 'claude-' + model + '-fixture' : model;
 if (schema) JSON.parse(engine === 'codex' ? fs.readFileSync(schema, 'utf8') : schema);
 const verdict = mode === 'off-schema' ? undefined : { verdict: 'block', conclusion: 'Нет срока, ключ lin_api_fixtureStageKey12345' };
 const spoken = !schema ? answer : mode === 'off-schema' ? 'approve' : engine === 'codex' ? JSON.stringify(verdict) : 'Вот заключение: ' + JSON.stringify(verdict);
@@ -1605,8 +1605,13 @@ test('MONO-1225: a scout and the idea helper answer from any chat on the chosen 
       }
     });
   const f = helperFixture(t);
-  const short = ok(f.run('check', 'idea-helper', { model: 'opus', effort: 'low' }, { where: 'workbench' }));
-  assert.deepEqual([short.mode, short.agentParams], ['claude-agent', { model: 'opus', effort: 'low' }]);
+  for (const model of ['opus', 'sonnet', 'haiku', 'fable']) {
+    const short = ok(f.run('check', 'idea-helper', { model, effort: 'low' }, { where: 'workbench' }));
+    assert.deepEqual([short.mode, short.agentParams], ['claude-agent', { model, effort: 'low' }]);
+    // Claude Code answers with the full name of the short one.
+    f.write('mode', 'full-name');
+    for (const host of ['codex', 'antigravity']) assert.equal(ok(f.run('scout', 'scout', { engine: 'claude', model, effort: 'low' }, { host })).model, `claude-${model}-fixture`);
+  }
 });
 
 test('MONO-1225: the second voice gives its verdict by schema on every program, and the family follows the model', async t => {

@@ -108,7 +108,7 @@
         "antigravity": { "model": "gemini-4-neon", "effort": "high" }
       }
     },
-    "hostFamilies": { "claude-code": "claude", "codex": "gpt" },
+    "hostFamilies": { "claude-code": "claude", "codex": "gpt", "antigravity": "antigravity" },
     "claudeModels": {
       "claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
       "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],

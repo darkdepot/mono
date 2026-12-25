@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CONFIG_FILE, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { providerFor, stateRoot, withLockSync } from './runtime.mjs';
+import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -76,7 +76,7 @@ function entryEngine({ engine, transport, model } = {}) {
   if (typeof model !== 'string') return undefined;
   if (Object.hasOwn(aliases, model)) return families[aliases[model]];
   if (/^gpt-/u.test(model)) return 'codex';
-  if (/^(claude-.+|opus|sonnet|haiku|fable)$/u.test(model) || Object.hasOwn(claudeModels, model)) return 'claude';
+  if (/^claude-.+$/u.test(model) || SHORT_CLAUDE_MODEL.test(model) || Object.hasOwn(claudeModels, model)) return 'claude';
   if (/^gemini-/u.test(model) || Object.hasOwn(antigravityModels, model)) return 'antigravity';
   return undefined;
 }
@@ -194,9 +194,8 @@ function editRoles(data, command, options) {
 async function report(roles, options, active) {
   const { launchView } = await import('./agent-launch.mjs');
   const { ROLE_LABELS } = await import('./settings-show.mjs');
-  const { hostKind, workbenchClient } = await import('./workbench-host.mjs');
-  const client = workbenchClient();
-  const host = options.host ?? ((client ? client === 'claude' : process.env.CLAUDECODE) ? 'claude-code' : 'codex');
+  const { hostKind, chatHost } = await import('./workbench-host.mjs');
+  const host = options.host ?? chatHost() ?? 'codex';
   const workbench = hostKind() === 'workbench';
   const local = path.resolve(options.config ?? CONFIG_FILE), file = options.config || fs.existsSync(local) ? local : undefined;
   const label = role => ROLE_LABELS[role] ?? role;
@@ -230,7 +229,7 @@ async function main([command, ...args]) {
     activate(data, data.previous);
   }, { checkRoles: false });
   else if (command !== 'show') throw new Error('Usage: model-profiles.mjs show | set --role ROLE[,ROLE] [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile NAME]\n' +
-    '  | unset --role ROLE[,ROLE] [--profile NAME] | on --profile NAME | off | back   [--host claude-code|codex] [--config FILE]');
+    '  | unset --role ROLE[,ROLE] [--profile NAME] | on --profile NAME | off | back   [--host claude-code|codex|antigravity] [--config FILE]');
   const active = activeProfile();
   if (active.problem) { warned = true; console.log(active.problem); }
   console.log(active.name ? `Включён профиль «${active.name}»` : 'Личный профиль не включён, действуют обычные настройки');

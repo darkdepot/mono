@@ -11,11 +11,11 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { CHAT_HOSTS, CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
@@ -24,12 +24,10 @@ import { checkLaunch, after } from './workbench.mjs';
 
 const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
-const hosts = ['claude-code', 'codex'];
-// The helper built into each host's program, and the process of each program.
-const NATIVE = { 'claude-code': ['claude', 'claude-agent'], codex: ['codex', 'codex-agent'] };
+// The helper built into each host's program (Antigravity has none for Mono), and the process of each program.
+const NATIVE = { 'claude-code': ['claude', 'claude-agent'], codex: ['codex', 'codex-agent'], antigravity: [] };
 const PROCESSES = { claude: 'claude-cli', codex: 'codex-cli', antigravity: 'agy-cli' };
 const isHelper = role => ['scout', 'idea-helper'].includes(role);
-const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
 export const SECOND_VOICE_STALL_NOTIFY_SEC = 1800;
 const SECOND_VOICE_STALL_NOTIFY_MS = SECOND_VOICE_STALL_NOTIFY_SEC * 1000;
 
@@ -192,7 +190,7 @@ export function renderAgentDefinition(text, route) {
 
 // `profile` is the personal profile a started attempt recorded; without it the live one applies.
 export function agentRoute({ role, host, file, profile }, settings) {
-  if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
+  if (!CHAT_HOSTS.includes(host)) throw new Error('укажите хост claude-code, codex или antigravity');
   const defaults = packDefaults(packRoot).models;
   if (!isHelper(role) && !['second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
     throw new Error('неизвестная роль запуска: ' + role);
@@ -215,7 +213,7 @@ const reject = (role, route, reason) => { throw new Error(`${role} (${route.mode
 
 const isStage = role => /^stage-/u.test(role);
 
-function launchMode({ role, kind, host, delegated, definition, name }, route, workbench, codexChat) {
+function launchMode({ role, kind, host, delegated, definition, name }, route, workbench, otherChat) {
   const [engine, agent] = NATIVE[host];
   if (role === 'second-voice') return PROCESSES[route.engine];
   if (role === 'qa') {
@@ -225,8 +223,8 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
   if (isHelper(role)) {
     if (role === 'scout' && !kinds.includes(kind)) reject(role, route, 'укажите вид разведчика: code, linear или web');
     // The Agent call takes only a short Claude name: an exact version needs a definition that names it, or a process.
-    if (agent === 'claude-agent' && !shortClaudeModel.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
-  } else if (workbench && (route.engine !== 'claude' || codexChat)) {
+    if (agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
+  } else if (workbench && (route.engine !== 'claude' || otherChat)) {
     // A standalone issue borrows the handoff role but is no project stage.
     if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
     return 'workbench-session';
@@ -290,7 +288,7 @@ export async function launchView({ role, host, file, workbench }) {
     if (workbench && role === 'qa') return ['claude', 'codex'].includes(route.engine) ? null : `${route.model}: Workbench запускает эту роль только на Claude или Codex`;
     if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent' || role === 'idea-helper') return null;
     const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
-    return !model || /^(opus|sonnet|haiku|fable)$/u.test(model) ? null
+    return !model || SHORT_CLAUDE_MODEL.test(model) ? null
       : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
   })().catch(error => error.message);
   return { route, problem };
@@ -299,15 +297,15 @@ export async function launchView({ role, host, file, workbench }) {
 export async function prepareAgentLaunch(options, _probes = {}, budget = processBudget()) {
   let workbench = wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
-  const codexChat = workbench && workbenchClient(options.role, budget) === 'codex';
-  const voice = options.role === 'second-voice' && (options.host === 'claude-code' || codexChat);
+  const otherChat = workbench && ['codex', 'antigravity'].includes(workbenchClient(options.role, budget));
+  const voice = options.role === 'second-voice' && (options.host === 'claude-code' || otherChat);
   if (workbench && voice) checkLaunch(options, undefined, budget);
   const route = agentRoute(options);
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
-  const mode = launchMode(options, route, workbench, codexChat);
+  const mode = launchMode(options, route, workbench, otherChat);
   const started = ['claude-agent', 'workbench-session'].includes(mode) ||
-    isHelper(options.role) && (mode.endsWith('-cli') || codexChat);
+    isHelper(options.role) && (mode.endsWith('-cli') || otherChat);
   if (workbench && !voice && !started) reject(options.role, route, 'Workbench требует установленную роль Claude');
   let agentParams;
   // The idea helper has no definition of its own: the task goes to an ordinary helper of the host.
@@ -356,7 +354,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
   // The owner's personal choice is exact; a product's `opus` and any exact Opus are one model.
   const sameModel = openModel === session.model || (!sources.model &&
-    [[openModel, session.model], [session.model, openModel]].some(([full, short]) => /^(opus|sonnet|haiku|fable)$/u.test(short) && full.startsWith(`claude-${short}-`)));
+    [[openModel, session.model], [session.model, openModel]].some(([full, short]) => SHORT_CLAUDE_MODEL.test(short) && full.startsWith(`claude-${short}-`)));
   const answer = { role, engine, model, effort, chosen };
   if (!chosen || (sameProgram && sameModel)) return { ...answer, spawnAgent: null };
   // A resumed session keeps its model and effort.
@@ -384,7 +382,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
 }
 
 function observedClaudeModel(observed, requested) {
-  return observed === requested || (shortClaudeModel.test(requested) && typeof observed === 'string' &&
+  return observed === requested || (SHORT_CLAUDE_MODEL.test(requested) && typeof observed === 'string' &&
     observed.startsWith(`claude-${requested}-`));
 }
 

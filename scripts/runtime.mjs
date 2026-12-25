@@ -1746,7 +1746,8 @@ function modelState(config, skillsRoot, host = 'codex') {
       ? models.families[spec.defaultFamily]
       // A review role named by model alone keeps that model's engine when the pack default changes family (MONO-1207).
       // Other roles keep the default engine: they already run this way, and their pins and transport depend on it.
-      : (REVIEW_ROUND_ROLES.includes(role) && reviewEngine(override.model, models.claudeModels)) || defaultEngine;
+      // Only an Antigravity chat defaults to its engine; `sonnet` or a GPT there means the same program as in Claude.
+      : ((REVIEW_ROUND_ROLES.includes(role) || defaultEngine === 'antigravity') && reviewEngine(override.model, models.claudeModels)) || defaultEngine;
     const engine = override.transport === undefined ? override.engine ?? implicitEngine : TRANSPORT_ENGINES[override.transport];
     const family = Object.keys(models.families).find(name => models.families[name] === engine);
     const pack = spec[family];
@@ -1802,11 +1803,13 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
 }
 // Pairing records do not change the native-subscription requirement.
 export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude', antigravity: 'antigravity' })[engine] ?? null;
-// The engine a review model belongs to; null for a name of no known family.
+// Claude Code's own short model names.
+export const SHORT_CLAUDE_MODEL = /^(opus|sonnet|haiku|fable)$/u;
+// The engine a model name belongs to; null for a name of no known family.
 function reviewEngine(model, claudeModels = {}) {
   if (/^gpt-/.test(model)) return 'codex';
   if (/^gemini-/.test(model)) return 'antigravity';
-  return /^claude-/.test(model) || Object.hasOwn(claudeModels, model) ? 'claude' : null;
+  return /^claude-/.test(model) || SHORT_CLAUDE_MODEL.test(model) || Object.hasOwn(claudeModels, model) ? 'claude' : null;
 }
 // A model's own family whatever engine runs it: Claude inside Antigravity is still Claude.
 const modelEngine = (route, packRoot) => reviewEngine(route.model, modelPolicy(packRoot).claudeModels) ?? route.engine;

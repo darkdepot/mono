@@ -13,7 +13,7 @@ import {
   normalizeProjectEntity,
 } from './linear-tools.mjs';
 import { digest, isMain } from './runtime.mjs';
-import { packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { CHAT_HOSTS, packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { launchConfig } from './model-profiles.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
 
@@ -1389,7 +1389,7 @@ function authoringMain(argv) {
     validateIdeaGate(config.ideaGate);
     if (command === 'record') return recordIdea(options, config);
     if (command === 'helper') {
-      if (!['claude-code', 'codex'].includes(options['--host'])) fail('read-failed');
+      if (!CHAT_HOSTS.includes(options['--host'])) fail('read-failed');
       // Preserve the inspect-only route and fingerprint. Launches use agent-launch.mjs check/scout.
       const target = { host: options['--host'], packRoot: path.resolve(import.meta.dirname, '..') };
       const launched = launchConfig(config, 'scout', target);
@@ -1569,7 +1569,7 @@ function main(argv) {
     console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
        idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--decision FILE]
        idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG [--reference-read FILE ...]
-       idea-gate.mjs helper --host claude-code|codex [--config CONFIG]
+       idea-gate.mjs helper --host claude-code|codex|antigravity [--config CONFIG]
        idea-gate.mjs check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]
        idea-gate.mjs check --mode fresh|approved --snapshot DIR [--config CONFIG]
        idea-gate.mjs research --snapshot DIR [--config CONFIG]

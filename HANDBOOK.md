@@ -693,7 +693,7 @@ windows, and reading budget overruns during verification produce warnings.
 All 15 pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`, and
 Linear templates/examples are written in Russian; machine tokens
 (commands, paths, keys and codes) stay English. Idea and Research use `scout`, resolved by
-`agent-launch.mjs check` for `claude-code` or `codex`. `models.roles.scout` overrides
+`agent-launch.mjs check` for `claude-code`, `codex` or `antigravity`. `models.roles.scout` overrides
 the host default from the [roles table](references/model-policy.md#roles).
 The `idea-helper` role is retained for now; removal is a separate task after 0.34.0.
 
@@ -843,8 +843,8 @@ JSON с машинным кодом. Скрипт не обращается в L
 `agent-launch.mjs check --role scout` проверяет перед вызовом маршрут и усилие
 [role:scout](references/model-policy.md#roles) из настроек продукта без предварительного
 опроса входа или каталога моделей. Модель программы, в которой открыт чат, идёт встроенным
-помощником; другая программа (Claude Code, Codex или Antigravity) запускается одним процессом
-с одним ответом, в том числе в Workbench. Так же работает `idea-helper`.
+помощником; другая программа (Claude Code, Codex или Antigravity), а в чате Antigravity любая,
+запускается одним процессом с одним ответом, в том числе в Workbench. Так же работает `idea-helper`.
 Модель и усилие берутся из журнала программы; чего там нет, названо неподтверждённым,
 а расхождение с настройкой останавливает вызов.
 [Порядок вызова](references/scout-launch.md) описывает запуск помощника,
@@ -2756,11 +2756,13 @@ Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
 (`MONO_HOST`, `MONO_WORKBENCH_CLIENT`, `CLAUDE_SESSION_ID`, `CLAUDE_CONFIG_DIR`,
 `ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, terminal/Desktop
 variables, registered checkouts and profile session files) without refusing commands by
-launch location. With `CODEX_THREAD_ID`, the topmost client in the process chain (`ps`)
-owns the chat: a `codex exec` started from Claude or Antigravity stays with its parent,
-anything else is a Codex chat, in Workbench when the worker is above it. When the chain
-cannot be read, the variables of a parent chat and the worker folder decide. A Codex chat ignores Claude session records and stays on the release
-its commands run from; `packRoots` has no Codex entry.
+launch location. With `CODEX_THREAD_ID` or `ANTIGRAVITY_*`, the topmost client in the process
+chain (`ps`) owns the chat: a `codex exec` started from Claude or Antigravity stays with its
+parent, anything else is a Codex or Antigravity chat, in Workbench when the worker is above it
+(for Antigravity also in a worker folder). When the chain cannot be read, the variables of a
+parent chat and the worker folder decide. Both chats ignore Claude session records. A Codex chat
+stays on the release its commands run from; `packRoots` has no Codex entry. `chatHost` turns the
+same answer into the `--host` of settings and launches.
 `verify.mjs`, `skills-run.mjs` and `skills-suite.mjs`
 run identically from Terminal and Workbench chats. Process-ownership checks before signaling foreign processes remain in
 `retire.mjs` and `runtime.mjs`. The parent session journal is optional and

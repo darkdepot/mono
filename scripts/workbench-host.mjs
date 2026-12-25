@@ -11,7 +11,7 @@ export const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agen
 export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
-export const isAgyProcess = file => typeof file === 'string' && file.length > 0 && /^(?:agy|antigravity)(?:\.(?:js|mjs))?$/u.test(path.basename(file));
+export const isAgyProcess = file => typeof file === 'string' && file.length > 0 && /^(?:agy|antigravity)(?:\.(?:js|mjs))?$/iu.test(path.basename(file));
 const isClaudeProcess = file => typeof file === 'string' && file.length > 0 && /^claude(?:\.(?:js|mjs))?$/iu.test(path.basename(file));
 const isCodexProcess = file => /^codex(?:\.(?:js|mjs))?$/iu.test(path.basename(file));
 // Clients that name their chat in the environment of every command. A Claude chat is found by its session file.
@@ -131,21 +131,28 @@ function detectWorkerChild() {
   return null;
 }
 
-// The topmost client below the worker (below launchd outside Workbench) owns the chat, so `codex exec` started from a
-// Claude or Antigravity chat stays with it, also through a shell. Under the worker an unknown name is Codex itself:
-// only Codex sets CODEX_THREAD_ID. What Claude left in the same folder never matters.
-function codexChat() {
-  if (!process.env.CODEX_THREAD_ID) return null;
+// Whose chat runs this command when Codex or Antigravity left its variables, and where; null when they do not tell. The
+// topmost client below the worker (below launchd outside Workbench) owns the chat, so a program started from another
+// chat stays with it, also through a shell. What Claude left in the same folder never matters to a confirmed owner.
+function ownChat() {
+  const codex = process.env.CODEX_THREAD_ID;
+  const agy = process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID;
+  if (!codex && !agy) return null;
   const { rows, complete } = readAncestors();
   const worker = rows.findIndex(row => isWorkerComm(row.comm));
   const owner = (worker < 0 ? rows : rows.slice(0, worker))
-    .findLast(({ comm }) => isCodexProcess(comm) || isClaudeProcess(comm) || isAgyProcess(comm));
-  if (owner && !isCodexProcess(owner.comm)) return null;
-  if (worker >= 0) return 'workbench';
-  if (complete) return 'outside';
-  // The chain is unreadable: only the variables of a parent chat and the folder are left to tell.
-  if (process.env.CLAUDECODE || process.env.ANTIGRAVITY_AGENT) return null;
-  return inside(workerDir, fs.realpathSync('.')) ? 'workbench' : 'outside';
+    .findLast(({ comm }) => isCodexProcess(comm) || isClaudeProcess(comm) || isAgyProcess(comm))?.comm ?? '';
+  // Without the whole chain a Codex thread may belong to a parent chat that only its variables show.
+  const hidden = worker < 0 && !complete && (process.env.CLAUDECODE || process.env.ANTIGRAVITY_AGENT);
+  let client;
+  if (isClaudeProcess(owner)) client = 'claude';
+  else if (agy && isAgyProcess(owner)) client = 'antigravity';
+  else if (codex && !hidden) client = 'codex';
+  else if (agy && !process.env.CLAUDE_SESSION_ID) client = 'antigravity';
+  else return null;
+  // A Workbench folder is enough for Antigravity: its commands were never required to run below the worker.
+  const byFolder = (!complete || client === 'antigravity') && inside(workerDir, fs.realpathSync('.'));
+  return { client, workbench: worker >= 0 || byFolder };
 }
 
 function findSessionInDir(configDir, cwd, requested) {
@@ -218,11 +225,9 @@ function isPreparedProfileDir(configDir, readyList = readReadyFiles()) {
 function detectWorkbenchClient(cwd) {
   const explicit = process.env.MONO_WORKBENCH_CLIENT;
   if (explicit === 'claude' || explicit === 'antigravity') return explicit;
-  if (codexChat()) return 'codex';
+  const chat = ownChat();
+  if (chat) return chat.client;
   if (process.env.CLAUDE_SESSION_ID) return 'claude';
-  if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID) {
-    return detectWorkerChild() === 'claude' ? 'claude' : 'antigravity';
-  }
   if (process.env.CLAUDE_CONFIG_DIR) {
     if (findSessionInDir(process.env.CLAUDE_CONFIG_DIR, cwd)) return 'claude';
     const child = detectWorkerChild();
@@ -263,15 +268,22 @@ export function workbenchClient(_role, budget = processBudget()) {
   return detectWorkbenchClient(fs.realpathSync('.'));
 }
 
+// The `--host` of this chat; null when nothing tells, and the caller names its own default.
+export function chatHost() {
+  const client = workbenchClient();
+  if (Object.hasOwn(CHAT_ID, client)) return client;
+  return client === 'claude' || process.env.CLAUDECODE ? 'claude-code' : null;
+}
+
 export function hostKind(_role, budget = processBudget()) {
   if (budget instanceof CheckedOrigin) return budget.kind;
   const explicit = process.env.MONO_HOST;
   if (explicit && ['workbench', 'desktop', 'cli', 'legacy'].includes(explicit)) return explicit;
-  const codex = codexChat();
-  if (codex === 'workbench') return 'workbench';
+  const owner = ownChat(), chat = owner?.client === 'claude' ? null : owner;
+  if (chat?.workbench) return 'workbench';
   const cwd = fs.realpathSync('.');
   const inWorker = inside(workerDir, cwd);
-  const hasSessionEnv = !codex && Boolean(
+  const hasSessionEnv = !chat && Boolean(
     process.env.MONO_WORKBENCH_CLIENT ||
     process.env.CLAUDE_SESSION_ID ||
     process.env.ANTIGRAVITY_AGENT ||
@@ -283,7 +295,7 @@ export function hostKind(_role, budget = processBudget()) {
   if (hasSessionEnv && isWorkbenchWorkspace(cwd, readies())) return 'workbench';
   if (process.env.CLAUDE_DESKTOP || process.env.ELECTRON_RUN_AS_NODE) return 'desktop';
   if (process.env.TERM_PROGRAM || process.env.TMUX || process.env.SSH_TTY) return 'cli';
-  if (codex) return 'legacy';
+  if (chat) return 'legacy';
   const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
   if (findSessionInDir(configDir, cwd)) return 'workbench';
   if (process.env.CLAUDE_CONFIG_DIR && isWorkbenchWorkspace(cwd, readies()) && isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR, readies())) {

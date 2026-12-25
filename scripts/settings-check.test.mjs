@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import childProcess, { spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape, settingsLockFile } from './settings.mjs';
 import { settingsCheck, settingsApply, settingsChoose, settingsRefuse, readersState, rewritePlan, legacyOffers, packVersion, REFUSALS_FILE } from './settings-check.mjs';
@@ -17,6 +17,7 @@ import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './idea-gate.mjs';
 import { resolveWorkerPins, spawnWorker } from './orchestrator/launch.mjs';
+import { chainStub } from './fixtures/workbench.mjs';
 import { QA_REGISTRY } from './qa-recipe.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -354,6 +355,23 @@ test('the command never stops a stage entry and prints nothing for a new-shape f
   result = run();
   assert.equal(result.status, 0);
   assert.match(result.stdout, /^Проверка настроек не удалась: /);
+});
+
+test('MONO-1228: without --host the check takes the chat that runs it, whatever CLAUDECODE it inherited', t => {
+  // Each choice fits the scout of one chat only, so the refusals tell which chat the check saw.
+  const native = id => ({ provider: { id, endpoint: null, credentialEnv: null } });
+  const checks = [['antigravity', { effort: 'none' }], ['codex', native('openai')], ['claude', native('anthropic')]].map(([chat, scout]) =>
+    [chat, fixture(t, { schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', models: { roles: { scout } } })]);
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(CLAUDE|CODEX_|ANTIGRAVITY_|MONO_)/u.test(name)));
+  const agy = { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: owner };
+  for (const [name, comm, extra] of [['antigravity', 'agy', agy], ['codex', 'codex', { CODEX_THREAD_ID: owner }], ['claude', 'claude', agy]]) {
+    for (const [chat, f] of checks) {
+      const env = { ...clean, ...f.env, HOME: f.home, CLAUDECODE: '1', ...extra, NODE_OPTIONS: '--import=' + pathToFileURL(chainStub(f.tmp, [comm, '/bin/zsh'])).href };
+      const out = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), '--repo', f.repo, '--roles', 'scout', '--json'], { encoding: 'utf8', env });
+      assert.equal(out.status, 0, out.stderr);
+      assert.equal(JSON.parse(out.stdout).errors.length === 0, chat === name, `${name} chat, ${chat} choice: ${out.stdout}`);
+    }
+  }
 });
 
 test('every entry point with a person runs the check (U16)', () => {
@@ -906,6 +924,8 @@ test('AE2: save a Claude review pair and second voice with warnings, even with a
   const check = await settingsCheck({ ...f.options, sessionHost: 'claude-code', roles: ['code-review', 'code-review-checker', 'second-voice'] });
   assert.deepEqual(check.errors, []);
   assert.match(check.warnings.join('\n'), /code-review.*одна семья/u);
+  // MONO-1228: started from an Antigravity chat, every role of the project resolves as it does from Claude.
+  assert.deepEqual((await settingsCheck({ ...f.options, sessionHost: 'antigravity' })).errors, (await settingsCheck({ ...f.options, sessionHost: 'claude-code' })).errors);
   const swapped = await settingsChoose({ ...f.options, values: { 'models.roles.code-review.model': 'gpt-latest' } });
   assert.doesNotMatch(swapped.warnings.join('\n'), /code-review.*одна семья/u);
   // MONO-1222: Claude run by Antigravity is no independent view beside the Claude checker.

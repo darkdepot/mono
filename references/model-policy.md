@@ -25,7 +25,7 @@
 | `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Владелец |
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Владелец |
 
-`idea-helper` и `scout` следуют за хостом, выбор другой программы запускает процесс ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
+`idea-helper` и `scout` следуют за хостом (в чате Antigravity это `gemini-4-neon`, `high`), выбор другой программы запускает процесс ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
 
 ## Ревьюер и автор
 

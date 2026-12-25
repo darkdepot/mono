@@ -21,6 +21,8 @@ export const CONFIG_FILE = '.agents/mono-workflow.config.json';
 export const CHOICES_FILE = '.agents/mono-workflow.choices.json';
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const SETTINGS_HOSTS = ['claude-code', 'codex'];
+// Every program a lead chat may be open in. Settings files are compared and shown on the two above.
+export const CHAT_HOSTS = [...SETTINGS_HOSTS, 'antigravity'];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
@@ -625,7 +627,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       } else options[key.slice(2)] = value;
     }
     if (command === 'role') {
-      if (!options.role || !SETTINGS_HOSTS.includes(options.host ?? 'codex')) throw new Error('role requires --role ROLE [--host claude-code|codex] [--config FILE]');
+      if (!options.role || !CHAT_HOSTS.includes(options.host ?? 'codex')) throw new Error('role requires --role ROLE [--host claude-code|codex|antigravity] [--config FILE]');
       const merged = options.config ? readSettings({ file: path.resolve(options.config) }).merged : {};
       console.log(JSON.stringify(roleRoute(options.role, merged, { host: options.host ?? 'codex' })));
     } else if (command === 'choose') {
@@ -645,7 +647,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       for (const warning of warnings) console.error(`Проверка настроек: ${warning}`);
       console.log(file);
     } else {
-      console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (compare old and new effective settings: settings-compare.mjs)');
+      console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex|antigravity] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (compare old and new effective settings: settings-compare.mjs)');
       if (command !== '--help') process.exitCode = 2;
     }
   } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : error.code === 'WAIT' ? 4 : 1; }

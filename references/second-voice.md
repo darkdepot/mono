@@ -7,7 +7,7 @@
 Подготовь файл задания с точным черновиком, нужными текстами из Linear (у процесса нет коннекторов) и абсолютными путями в репозиторий. Сохрани файл задания в `~/.mono-agent-workflow/decisions` (каталог с правами `0700`, реальные пути без симлинков). Для журнала и результата выбери новые пути в том же каталоге. Файл `--log` заранее не создавай, его создаёт скрипт (иначе скрипт откажет на `--prompt` или `--log`):
 
 ```bash
-node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>" \
+node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex|antigravity>" \
   --author-family "<claude|gpt|antigravity>" --config "<repo>/.agents/mono-workflow.config.json" \
   --work-started "<stage-or-approval-start-ISO>" \
   --prompt "<prompt-file>" --log "<new-log.jsonl>" > "<new-result.json>"
