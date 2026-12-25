@@ -101,8 +101,8 @@ test('MONO-1222: Antigravity failures give the ordinary causes', async t => {
   const failed = error => ({ result: { conversation_id: ID, status: 'ERROR', response: '', error, usage: usage(0, 0, 0) } });
   for (const [name, reply, cause, reason] of [
     ['login', { stderr: "Error: authentication required. Run 'agy login' to log in, then retry.", code: 1 }, 'login', /^вход Antigravity истёк или не найден/],
-    ['quota', { ...failed('individual quota reached'), code: 3 }, 'rate-limit', /role failed \(3\)/],
-    ['quota on a clean exit', failed('RESOURCE_EXHAUSTED (code 429): individual quota reached'), 'rate-limit', /quota reached/],
+    ['quota', { ...failed('individual quota reached'), code: 3 }, 'usage-limit', /role failed \(3\)/],
+    ['quota on a clean exit', failed('RESOURCE_EXHAUSTED (code 429): individual quota reached'), 'usage-limit', /quota reached/],
     ['capacity', failed('Our servers are experiencing high traffic right now, please try again in a minute.'), 'capacity', /high traffic/],
     ['no structured output', success(null), 'other', /structured output missing/],
     ['another shape', success({ completed: true, verdict: 'authentication required' }), 'other', /response fields differ from schema/],
@@ -110,12 +110,21 @@ test('MONO-1222: Antigravity failures give the ordinary causes', async t => {
     const f = fixture(t, [reply, reply]), record = await f.round(f.commit(2));
     assert.equal(record.outcome, 'not-reviewed');
     const attempts = record.failures.filter(failure => failure.role);
-    assert.deepEqual(attempts.map(failure => failure.cause), [cause, cause]);
+    assert.deepEqual(attempts.map(failure => failure.cause), cause === 'usage-limit' ? [cause] : [cause, cause]);
     assert.match(attempts[0].reason, reason);
     assert.equal(record.cause, cause === 'other' ? 'review' : 'environment');
   });
   assert.equal(stderrInfraCause('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}'), 'rate-limit');
   assert.equal(infraCause('disk quota reached'), null);
+});
+
+test('MONO-1245: a resumed review at a spent limit is not started again', async t => {
+  const quota = { result: { conversation_id: ID, status: 'ERROR', response: '', error: 'Individual quota reached. Resets in 1h.', usage: usage(0, 0, 0) } };
+  const f = fixture(t, [success(answer([finding])), quota, success(answer([]))]);
+  const first = await f.round(f.commit(2)), before = Date.now(), second = await f.round(f.commit(3), first);
+  const attempts = second.failures.filter(failure => failure.role && failure.head === second.failures.at(-1).head);
+  assert.deepEqual([second.outcome, second.cause, attempts.map(failure => failure.cause)], ['not-reviewed', 'environment', ['usage-limit']]);
+  assert.ok(attempts[0].resetsAt >= before + 3_600_000 && attempts[0].resetsAt <= Date.now() + 3_600_000);
 });
 
 test('MONO-1222: Claude on Antigravity without a named effort runs on high', () => {

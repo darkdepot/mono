@@ -18,7 +18,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 //       first line followed by valid events is contamination and warns once;
 //   (d) a log that stopped growing with no writer process evidence
 //       (registry pid gone, or silent for 2x the stall threshold) -> dead.
-//       MONO-504: its detail ends with cause=capacity|rate-limit|network|other from the log's last CLI event.
+//       MONO-504: its detail ends with cause=capacity|rate-limit|usage-limit|network|other from the log's last CLI event.
 // Stall and dead (both branches) are suppressed when the same correlated
 // report snapshot used for delivery shows the stage completed: issue, stage,
 // A5 identity, registry log, and freshness all match. The report is at least
@@ -64,7 +64,7 @@ import {
   scanLateRemarks,
 } from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
-import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
+import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, USAGE_LIMIT, workerDeath } from "./runtime.mjs";
 import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
 
 import { visibleState, workerTransport } from "./worker-transport.mjs";
@@ -723,14 +723,15 @@ function emitDeath(event, issue, detail, entry, log, nowMs) {
     emitEvent("warning", issue, `death journal: ${error.message}`, `death-journal:${issue}`, nowMs);
     return;
   }
-  const cause = recorded?.cause ?? workerDeathCause(log) ?? "other";
+  const { cause, resetsAt } = recorded ?? workerDeath(log, undefined, undefined, nowMs) ?? { cause: "other" };
+  const reset = cause !== USAGE_LIMIT ? "" : resetsAt ? ` resets ${new Date(resetsAt).toISOString()}` : " reset time unknown";
   const key = `${event}:${entry?.log ?? log}:${recorded?.instance ?? "legacy"}`;
   if (recorded && recorded.retryAt === null) {
-    emitEvent("parked", issue, `reason=needs-decision cause=${cause} repeated without progress; ${DEATH_EXITS}`, key, nowMs);
+    emitEvent("parked", issue, `reason=needs-decision cause=${cause}${reset || " repeated without progress"}; ${DEATH_EXITS}`, key, nowMs);
     return;
   }
   const next = recorded ? `; resume.mjs on the same attempt at ${new Date(recorded.retryAt).toISOString()}` : "";
-  emitEvent(event, issue, `${detail} cause=${cause}${next}`, key, nowMs);
+  emitEvent(event, issue, `${detail} cause=${cause}${reset}${next}`, key, nowMs);
 }
 
 function emitLiveRun(entry, waiting, nowMs) {

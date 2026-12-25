@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, mkdtempNoIndex, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, modelFamily, modelProvider, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { digest, atomicJson, readJson, mkdtempNoIndex, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, modelFamily, modelProvider, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, USAGE_LIMIT, cliFailure, codexTurnFailed } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 function decodeChildBytes(value) {
@@ -678,7 +678,7 @@ export function runInvocation(
           if (interrupted) throw Object.assign(new Error('review interrupted; role process group stopped'), { rawAnswer: result.stdout });
           const exceeded = outputLimit;
           if (code !== 0 || exceeded) throw Object.assign(new Error(`role failed (${outputLimit ? 'output limit' : code}); no response admitted`),
-            { rawAnswer: result.stdout, stderrText: result.stderr, exceeded, timedOut: false, outputLimit, processFailure: true, infra: exceeded ? null : streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr) });
+            { rawAnswer: result.stdout, stderrText: result.stderr, exceeded, timedOut: false, outputLimit, processFailure: true, ...(exceeded ? {} : infraFailure(cliFailure(result.stdout, result.stderr))) });
           resolve(result);
         } catch (error) { error.interrupted = interrupted; error.outputHead = Buffer.concat(stdout).subarray(0, 4096).toString('latin1'); reject(error); }
       });
@@ -733,7 +733,7 @@ async function executeRole({ role, route, prompt, worktree, sourceRepo = null, h
   } catch (error) {
     error.rawAnswer ??= captured;
     // MONO-504: a CLI that exits cleanly on a failed turn (an overloaded model, a rate limit) names that cause too.
-    if (!error.processFailure && !error.infra) error.infra = streamFailureCause(error.rawAnswer);
+    if (!error.processFailure && !error.infra) Object.assign(error, infraFailure(cliFailure(error.rawAnswer, '')));
     if (boundary) observeServedModels(boundary, error.rawAnswer);
     // A failed first turn is never resumed, so its saved conversation goes at once.
     if (route.engine === 'codex' && sessionPersistence && !resumeSessionId)
@@ -765,7 +765,8 @@ async function executeRole({ role, route, prompt, worktree, sourceRepo = null, h
 // model, a rate limit) let the orchestrator retry the review after restoring the host without a task change and without
 // a round; everything else (a malformed answer, a CLI that could not start, an output limit, an interruption) is 'other'
 // and stays with the work.
-export const ENVIRONMENT_CAUSES = ['timeout', 'host-slept', 'network', 'login', 'capacity', 'rate-limit', 'model'];
+export const ENVIRONMENT_CAUSES = ['timeout', 'host-slept', 'network', 'login', 'capacity', 'rate-limit', USAGE_LIMIT, 'model'];
+const infraFailure = failure => ({ infra: failure?.cause ?? null, resetsAt: failure?.resetsAt ?? null });
 export const SLEEP_GAP_MS = 60_000;
 // MONO-504: an overloaded model or a rate limit waits this long before the role's second attempt (scaled by secondMs).
 export const INFRA_PAUSE_SEC = 60;
@@ -780,6 +781,9 @@ export function roleFailureCause(error, { answered = false, slept = false } = {}
   if (error?.processFailure && error?.network) return 'network';
   return 'other';
 }
+// The recorded reason of a failed attempt; a spent subscription limit names its reset (MONO-1245).
+const failureReason = (error, cause) => clipped(String(error?.message ?? error)).text + (cause !== USAGE_LIMIT ? ''
+  : `; ${USAGE_LIMIT}, ${error.resetsAt ? `resets ${new Date(error.resetsAt).toISOString()}` : 'reset time unknown'}`);
 // Wall clock against monotonic clock: on macOS the monotonic clock stands still while the host sleeps.
 const systemClock = { wall: () => Date.now(), mono: () => performance.now() };
 const hostLoad = () => ({ load1: os.loadavg()[0], cpus: os.cpus().length });
@@ -1304,6 +1308,13 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
             return parsed;
           } catch (error) {
             if (error?.interrupted === true) { roleFailure = true; throw Object.assign(new Error(clipped(String(error?.message ?? error)).text), { interrupted: true }); }
+            // A fresh session meets the same spent limit: the role returns at once and keeps its session.
+            if (roleFailureCause(error) === USAGE_LIMIT) {
+              const reason = failureReason(error, USAGE_LIMIT);
+              costs.push({ ...cost, attempt: 1, resumed: true, elapsedMs: Date.now() - started, usage: null, boundary: error.boundary ?? null, failure: true });
+              record.failures.push({ head, round: number, role, ...(group ? { group } : {}), attempt: 1, reason, cause: USAGE_LIMIT, resetsAt: error.resetsAt ?? null, answer: clipped(error.rawAnswer) });
+              roleFailure = true; throw new Error(reason);
+            }
             // Resume failure never gates or burns the retry budget: clear stale session and fall back transparently to fresh.
             sessionStore.delete(role);
             costs.push({ ...cost, attempt: 0, resumed: true, resumeFallback: true, elapsedMs: started === undefined ? 0 : Date.now() - started, usage, boundary: resumed?.boundary ?? error?.boundary ?? null, failure: true });
@@ -1334,11 +1345,11 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
         } catch (error) {
           // A malformed or failed answer is retried once; an interrupted role is never relaunched.
           if (persist && answered) dropCodexSession({ engine: route.engine, sessionId: result?.sessionId });
-          const reason = clipped(String(error?.message ?? error)).text, interrupted = error?.interrupted === true;
-          const cause = roleFailureCause(error, { answered, slept: started !== undefined && gap(wall, mono) });
+          const interrupted = error?.interrupted === true;
+          const cause = roleFailureCause(error, { answered, slept: started !== undefined && gap(wall, mono) }), reason = failureReason(error, cause);
           if (!answered) costs.push({ ...cost, attempt, elapsedMs: started === undefined ? 0 : Date.now() - started, usage: null, boundary: error?.boundary ?? null, failure: true });
-          record.failures.push({ head, round: number, role, ...(group ? { group } : {}), attempt, reason, cause, answer: error?.answerDiagnostic ?? clipped(answered ? result?.response : error?.rawAnswer) });
-          if (attempt === 2 || interrupted) { roleFailure = true; throw Object.assign(new Error(reason), { interrupted }); }
+          record.failures.push({ head, round: number, role, ...(group ? { group } : {}), attempt, reason, cause, ...(cause === USAGE_LIMIT ? { resetsAt: error.resetsAt ?? null } : {}), answer: error?.answerDiagnostic ?? clipped(answered ? result?.response : error?.rawAnswer) });
+          if (attempt === 2 || interrupted || cause === USAGE_LIMIT) { roleFailure = true; throw Object.assign(new Error(reason), { interrupted }); }
           if (cause === 'capacity' || cause === 'rate-limit') await pause(INFRA_PAUSE_SEC * secondMs);
         }
       }

@@ -1093,7 +1093,7 @@ test("regression(10): worker-deaths recognizes confirmed Linear writes from agy 
   assert.equal(second.cause, "rate-limit");
   assert.equal(second.progress.writes.length, 1, "agy step_update UpdateIssue + RetrieveEntities must count as confirmed Linear write");
   assert.equal(second.repeat, 1, "confirmed Linear write between 429s must reset repeat counter");
-  assert.equal(second.retryAt, t1 + 5 * 60_000, "second 429 after progress must retry in 5 minutes, not park");
+  assert.equal(second.retryAt, t1 + 60_000, "a 429 after progress starts the pauses again");
 });
 
 async function waitUntil(predicate, timeoutMs = 5000) {
