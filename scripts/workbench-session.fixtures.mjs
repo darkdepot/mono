@@ -9,7 +9,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from './test-fixtures/shard.mjs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { awaitSweeps, guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { collectorLock } from './review-rounds.mjs';
@@ -580,13 +580,9 @@ syncBuiltinESMExports();
   assert.equal(bareProd.root, f.root);
 });
 
-test('MONO-1227: the program under the worker decides whose chat it is, not the Claude record of the folder', t => {
-  const f = fixture(t, 'claude');
-  const home = f.env.HOME, hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
-  delete f.env.CLAUDE_SESSION_ID;
-  // The process table from the parent of the command upwards; `cut` denies `ps` after these rows.
-  let stubs = 0;
-  const chain = (comms, cut = false) => write(path.join(home, `stub-chain-${++stubs}.mjs`), `
+// The process table from the parent of the command upwards; `cut` denies `ps` after these rows.
+function chainStub(home, comms, cut = false) {
+  return write(path.join(home, `stub-chain-${randomUUID()}.mjs`), `
 import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const original = child.execFileSync, comms = ${JSON.stringify(comms)}, first = 98765001;
@@ -598,8 +594,16 @@ child.execFileSync = (bin, ...args) => {
 };
 syncBuiltinESMExports();
 `);
+}
+
+test('MONO-1227: the program under the worker decides whose chat it is, not the Claude record of the folder', t => {
+  const f = fixture(t, 'claude');
+  const home = f.env.HOME, hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
+  delete f.env.CLAUDE_SESSION_ID;
+  const chain = (...args) => chainStub(home, ...args);
   const worker = home + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
   const cli = '/opt/homebrew/bin/codex', agyCli = '/Users/operator/.local/bin/agy';
+  const agyApp = '/Applications/Antigravity.app/Contents/MacOS/Antigravity';
   const read = (stub, extra, cwd = f.cwd) => {
     const out = spawnSync(process.execPath, ['--input-type=module', '-e',
       `import { hostKind, workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify([hostKind(), workbenchClient()]));`],
@@ -631,6 +635,15 @@ syncBuiltinESMExports();
     ['codex exec started by Claude Code in a terminal', chain([cli, '/bin/zsh', 'claude', '/bin/zsh']), { ...thread, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'claude']],
     ['Claude in Workbench', chain(['claude', worker]), {}, ['workbench', 'claude']],
     ['Antigravity in Workbench', chain([agyCli, worker]), agy, ['workbench', 'antigravity']],
+    ['Antigravity in Workbench outside the worker folder', chain([agyCli, worker]), agy, ['workbench', 'antigravity'], outside],
+    ['Antigravity in a worker folder without the worker above it', chain([agyCli]), agy, ['workbench', 'antigravity']],
+    ['ps denied for Antigravity in a worker folder', chain([]), agy, ['workbench', 'antigravity']],
+    ['agy in a terminal beside a Claude session id', chain([agyCli, '/bin/zsh']), { ...agy, CLAUDE_SESSION_ID: session, TERM_PROGRAM: 'ghostty' }, ['cli', 'antigravity'], outside],
+    ['the Antigravity app', chain(['/Applications/Antigravity.app/Contents/Resources/bin/language_server', agyApp]), agy, ['legacy', 'antigravity'], outside],
+    ['codex exec started by the Antigravity app', chain([cli, agyApp]), { ...thread, ...agy }, ['legacy', 'antigravity'], outside],
+    ['Codex in the terminal of the Antigravity app', chain([cli, '/bin/zsh', agyApp]), { ...thread, TERM_PROGRAM: 'vscode' }, ['cli', 'codex'], outside],
+    ['agy started by a Codex chat', chain([agyCli, cli, worker]), { ...thread, ...agy }, ['workbench', 'codex']],
+    ['agy started by a Claude chat', chain([agyCli, 'claude', worker]), { ...agy, CLAUDE_SESSION_ID: session }, ['workbench', 'claude']],
   ]) assert.deepEqual(read(stub, extra, cwd), expected, name);
 
   // An ordinary Codex chat gets the same product as the Workbench one.
@@ -695,6 +708,58 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and secon
   for (const marker of ['', '1']) {
     assert.match(show(codex, marker, 'show'), new RegExp(`: ${scout.gpt.model}, глубина high`));
     assert.match(show(claude, marker, 'show'), new RegExp(`: ${scout.claude.model}, глубина high`));
+  }
+});
+
+test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the models a Claude lead gets', async t => {
+  const { agentRoute } = await import('./agent-launch.mjs');
+  const defaults = packDefaults().models.roles;
+  for (const outside of [false, true]) {
+    const f = agyFixture(t, { outside });
+    if (outside) Object.assign(f.env, { TERM_PROGRAM: 'ghostty',
+      NODE_OPTIONS: '--import=' + pathToFileURL(chainStub(f.home, ['/Users/operator/.local/bin/agy', '/bin/zsh'])).href });
+    const script = (name, ...args) => f.run([path.join(f.agyPack, 'scripts', name), ...args]);
+    const check = (role, ...args) => ok(script('agent-launch.mjs', 'check', '--host', 'antigravity', '--role', role, '--config', f.file, ...args));
+    const stage = () => ok(script('agent-launch.mjs', 'stage', '--role', 'stage-research', '--config', f.file, '--project', record.url,
+      '--title', 'Demo', '--lead', 'orchestrator', '--open-target', 'other', '--open-model', 'other'));
+
+    // Entry and state need no Claude session: the fixture has no ~/.claude at all.
+    assert.equal(script('workbench.mjs', 'host').stdout.trim(), outside ? 'cli' : 'workbench');
+    const { product, root } = ok(script('workbench.mjs', 'product'));
+    assert.deepEqual([product, root], ['demo', f.root]);
+
+    const config = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+    const save = roles => write(f.file, { ...config, models: { roles } });
+    for (const [engine, model, mode] of [['codex', 'gpt-fixture', 'codex-cli'], ['claude', 'claude-fixture', 'claude-cli'],
+      ['claude', 'sonnet', 'claude-cli'], ['antigravity', 'gemini-4-neon-high', 'agy-cli']]) {
+      const choice = { engine, model, effort: 'high' };
+      save(Object.fromEntries(['scout', 'idea-helper', 'second-voice', 'stage-research'].map(role => [role, choice])));
+      for (const role of ['scout', 'idea-helper', 'second-voice', 'stage-research']) {
+        const { mode: started, role: _role, ...route } = check(role, '--kind', 'code');
+        assert.deepEqual(route, agentRoute({ role, host: 'claude-code', file: f.file }), `${role} ${model}`);
+        assert.equal(started, role === 'stage-research' && !outside ? 'workbench-session' : mode, `${role} ${model}`);
+      }
+      const { engine: opened, model: named, spawnAgent } = stage();
+      assert.deepEqual([opened, named, Boolean(spawnAgent)], [engine, model, true]);
+    }
+    // An old config names a model without its program: it still runs where a Claude lead runs it.
+    save({ scout: { model: 'sonnet' }, 'idea-helper': { model: 'claude-fixture' } });
+    for (const role of ['scout', 'idea-helper']) {
+      const { mode, role: _role, ...route } = check(role, '--kind', 'code');
+      assert.deepEqual(route, agentRoute({ role, host: 'claude-code', file: f.file }), role);
+      assert.equal(mode, 'claude-cli', role);
+    }
+    // Without a choice helpers follow the chat, the second voice takes another family, the rest is the pack's.
+    write(f.file, config);
+    for (const [role, family] of [['scout', 'antigravity'], ['idea-helper', 'antigravity'], ['second-voice', 'gpt'], ['stage-research', 'claude']])
+      assert.equal(check(role, '--kind', 'code').model, defaults[role][family].model, role);
+    // Settings recognize the chat by itself, whatever CLAUDECODE it inherited.
+    Object.assign(f.env, { CLAUDECODE: '1', MONO_MODEL_PROFILES_FILE: path.join(f.home, 'model-profiles.json') });
+    const shown = script('model-profiles.mjs', 'set', '--role', 'scout', '--effort', 'high', '--config', f.file);
+    assert.equal(shown.status, 0, shown.stderr);
+    assert.match(shown.stdout, new RegExp(`: ${defaults.scout.antigravity.model}, глубина high`));
+    const host = f.run(['--input-type=module', '-e', `import { chatHost } from ${JSON.stringify(pathToFileURL(path.join(f.agyPack, 'scripts/workbench-host.mjs')).href)}; console.log(chatHost());`]);
+    assert.equal(host.stdout.trim(), 'antigravity', host.stderr);
   }
 });
 

@@ -906,6 +906,8 @@ test('AE2: save a Claude review pair and second voice with warnings, even with a
   const check = await settingsCheck({ ...f.options, sessionHost: 'claude-code', roles: ['code-review', 'code-review-checker', 'second-voice'] });
   assert.deepEqual(check.errors, []);
   assert.match(check.warnings.join('\n'), /code-review.*одна семья/u);
+  // MONO-1228: started from an Antigravity chat, every role of the project resolves as it does from Claude.
+  assert.deepEqual((await settingsCheck({ ...f.options, sessionHost: 'antigravity' })).errors, (await settingsCheck({ ...f.options, sessionHost: 'claude-code' })).errors);
   const swapped = await settingsChoose({ ...f.options, values: { 'models.roles.code-review.model': 'gpt-latest' } });
   assert.doesNotMatch(swapped.warnings.join('\n'), /code-review.*одна семья/u);
   // MONO-1222: Claude run by Antigravity is no independent view beside the Claude checker.

@@ -17,7 +17,7 @@ import { atomicJson, explicitWorkerRoute, isMain, modelFamily, processTable, rea
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, modelRolesInChoice, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
-  settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS,
+  settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS, CHAT_HOSTS,
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, codexInstalledFromEntries, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
@@ -31,6 +31,7 @@ import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
+import { chatHost } from './workbench-host.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // The full-set marker (S12): a pack whose defaults file carries it reads a rewritten file. Later releases keep it (U17).
@@ -340,7 +341,7 @@ function reviewWarnings(config, packRoot, hosts = HOSTS) {
     const family = modelFamily(voice, packRoot);
     const authors = [];
     if (family === models.hostFamilies[host]) authors.push('сессия ' + host);
-    if (host === 'claude-code') {
+    if (host !== 'codex') {
       for (const stage of Object.keys(models.roles).filter(name => name.startsWith('stage-'))) {
         if (modelFamily(role(stage), packRoot) === family) authors.push(stage);
       }
@@ -393,7 +394,7 @@ function callableRoles(config, sessionHost, defaults, workers) {
   const roles = ['idea-helper', 'scout', 'second-voice', 'code-review', 'code-review-checker'];
   if (config.qa?.beforeMerge !== false && config.qa?.enabled !== false) roles.push('qa');
   roles.push(...workers.map(({ role }) => role).filter(Boolean));
-  if (sessionHost === 'claude-code') roles.push(...Object.keys(defaults.roles).filter(role => role.startsWith('stage-')));
+  if (sessionHost !== 'codex') roles.push(...Object.keys(defaults.roles).filter(role => role.startsWith('stage-')));
   return roles;
 }
 
@@ -595,7 +596,7 @@ function render(result, repo, root) {
 
 // The check: read only. Returns what to propose and what to wait for.
 export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = process.env, root = null, host,
-  sessionHost = env.CLAUDECODE || !env.CODEX_THREAD_ID ? 'claude-code' : 'codex', roles } = {}) {
+  sessionHost = chatHost() ?? 'claude-code', roles } = {}) {
   repo = path.resolve(repo);
   if (!fs.existsSync(path.join(repo, CONFIG_FILE))) return { offers: [], waits: [], errors: [], text: '' };
   const input = inputs(repo, packRoot), defaults = packDefaults(packRoot);
@@ -948,9 +949,9 @@ if (isMain(import.meta.url)) {
     if (['greptile', 'audience', 'security-review', 'branch-consent'].some(key => options[key] !== undefined) &&
         (command !== 'apply' || options.greptile === undefined)) throw new Error('Greptile options require apply --greptile MODE');
     if ((options.host !== undefined || options.roles !== undefined) && command !== 'check') throw new Error('--host and --roles are check options');
-    if (options.host !== undefined && !HOSTS.includes(options.host)) throw new Error('--host must be claude-code or codex');
+    if (options.host !== undefined && !CHAT_HOSTS.includes(options.host)) throw new Error('--host must be claude-code, codex or antigravity');
     if (!options.repo || !['check', 'apply', 'refuse'].includes(command)) {
-      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex] [--roles ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN [--rewrite] [--follow ROLE,...] [--latest ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --greptile MODE [--audience AUDIENCE --security-review ANSWER] [--branch-consent TOKEN]\n       settings-check.mjs refuse --repo DIR --offer rewrite|model:ROLE [--offer ...]');
+      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN [--rewrite] [--follow ROLE,...] [--latest ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --greptile MODE [--audience AUDIENCE --security-review ANSWER] [--branch-consent TOKEN]\n       settings-check.mjs refuse --repo DIR --offer rewrite|model:ROLE [--offer ...]');
       process.exitCode = 2;
     } else if (command === 'check') {
       // The check never stops a stage entry: a failure is one line and exit 0.

@@ -13,7 +13,7 @@
 
 Виды: `code`, `linear`, `web`. Перед каждым запуском выполни
 `node <корень>/scripts/agent-launch.mjs check --role scout --kind <вид> --host <хост> --config <конфиг>`.
-Хост: `claude-code` или `codex`. Без файла настроек опусти `--config`.
+Хост: `claude-code`, `codex` или `antigravity`, по программе своего чата. Без файла настроек опусти `--config`.
 В делегированном этапе добавь `--delegated`. Для нативного Claude добавь
 `--definition <загруженный-файл> --name <имя> --session-started <ISO-время-старта>`.
 Нужны имя, видимое в текущей сессии, и его файл с учётом приоритета определений.
@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | Claude по короткому имени, чат в Claude | `claude-agent` | Вызов `Agent`. Разведчики общие, из плагина (`mono:linear-scout`, `mono:code-scout`, `mono:web-scout`), `--definition` не нужен. Передай `model` и `effort` из `agentParams`, если они там есть |
 | GPT, чат в Codex | `codex-agent` | Встроенный субагент с `fork_turns: "none"`, выданными `model` и `effort` и телом определения из `agents/` без шапки |
-| Другая программа или точная модель Claude, чат любой, включая Claude Workbench | `claude-cli`, `codex-cli`, `agy-cli` | Один процесс с одним ответом, команда ниже |
+| Другая программа, точная модель Claude или чат в Antigravity (своего помощника Mono там нет), в Workbench и вне его | `claude-cli`, `codex-cli`, `agy-cli` | Один процесс с одним ответом, команда ниже |
 
 ```sh
 node <корень>/scripts/agent-launch.mjs scout --role <scout|idea-helper> [--kind <вид>] --host <хост> --config <конфиг> --prompt <файл-задания> --log <новый-файл-jsonl>

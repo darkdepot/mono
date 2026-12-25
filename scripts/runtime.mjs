@@ -1746,7 +1746,8 @@ function modelState(config, skillsRoot, host = 'codex') {
       ? models.families[spec.defaultFamily]
       // A review role named by model alone keeps that model's engine when the pack default changes family (MONO-1207).
       // Other roles keep the default engine: they already run this way, and their pins and transport depend on it.
-      : (REVIEW_ROUND_ROLES.includes(role) && reviewEngine(override.model, models.claudeModels)) || defaultEngine;
+      // Only an Antigravity chat defaults to its engine; `sonnet` or a GPT there means the same program as in Claude.
+      : ((REVIEW_ROUND_ROLES.includes(role) || defaultEngine === 'antigravity') && reviewEngine(override.model, models.claudeModels)) || defaultEngine;
     const engine = override.transport === undefined ? override.engine ?? implicitEngine : TRANSPORT_ENGINES[override.transport];
     const family = Object.keys(models.families).find(name => models.families[name] === engine);
     const pack = spec[family];
