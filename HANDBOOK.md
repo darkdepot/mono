@@ -1930,6 +1930,9 @@ when `current.version` differs from `<pack-root>/VERSION`, reads
 return the cached old version; live workers stay on their bound version), while
 in Codex and Antigravity in-session reload is unverified so running sessions
 there need a restart to load new rules.
+After a compaction the orchestrator always rereads that file in full; in Claude the
+plugin's `SessionStart` hook (`scripts/compact-hint.mjs`, declared in
+`.claude-plugin/plugin.json`) reminds it of the installed version and path.
 Exact commands and allowed service files:
 [Plugin Updates](references/install.md#plugin-updates).
 
