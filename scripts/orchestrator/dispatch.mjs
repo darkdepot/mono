@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, baseModelConfig, validateLanding, attemptModelConfig, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, baseModelConfig, validateLanding, attemptModelConfig, ownFragment, packLayout, resolveWorkerRole, runtimePackRoot } from "../runtime.mjs";
 import { commentsPath, decisionRoots, evidenceStorage, localGrantStamp, outsideUserTemp, protectedInput, protectedLocation, workerGrants } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section, extractSizeForecast, countOpenPrdQuestions } from "./snapshot.mjs";
@@ -22,7 +22,7 @@ import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, isDirectIdeaApproval, p
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { allExhausted, attemptPersonalRoles, exhaustedEngines, spareRoles, withProfile } from '../model-profiles.mjs';
-import { knownResets } from './worker-deaths.mjs';
+import { knownResets, workerDeaths, workerInstance } from './worker-deaths.mjs';
 import { orchestrationTools, pinToolAddress, productId, readBaseConfig, roleRoute, withQaChoices, CHOICES_FILE, TRANSPORT_ENGINES } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange, workbenchClient } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
@@ -74,12 +74,67 @@ export function renderDispatch(template, values) {
   if (values.screen_check !== true) source = source.replace(/<!-- screen-check:start -->[\s\S]*?<!-- screen-check:end -->\s*/u, "");
   if (values.issue_only !== true) source = source.replace(/<!-- issue-only:start -->[\s\S]*?<!-- issue-only:end -->\s*/u, "");
   if (values.include_brief !== true) source = source.replace(/<!-- project-brief:start -->[\s\S]*?<!-- project-brief:end -->\s*/u, "");
+  if (values.previous_attempt === undefined) source = source.replace(/<!-- continuation:start -->[\s\S]*?<!-- continuation:end -->\s*/u, "");
+  if (values.model_line === undefined) source = source.replace(/<!-- model-line:start -->[\s\S]*?<!-- model-line:end -->\s*/u, "");
   const rendered = source.replace(/\{\{([^{}]*)\}\}/gu, (_, key) => {
     if (!Object.hasOwn(values, key) || values[key] === undefined || values[key] === null || String(values[key]).trim() === "")
       throw new Error(`unfilled dispatch placeholder: ${key}`);
     return String(values[key]);
   });
   return rendered;
+}
+
+// MONO-1247: a model the way the owner calls it, by its own word: Opus, Astra, Neon; without the family, version and effort.
+export function modelName(model) {
+  const word = String(model).split(/[^a-z]+/iu).find(part => part && !/^(claude|gpt|gemini|latest|low|medium|high|xhigh|max)$/iu.test(part));
+  return word ? word[0].toUpperCase() + word.slice(1) : String(model);
+}
+const REASONS = { "usage-limit": name => `у ${name} кончился лимит`, capacity: name => `перегрузка у ${name}`,
+  "rate-limit": name => `у ${name} временное ограничение запросов`, network: () => "сбой сети", model: name => `модель ${name} недоступна` };
+const reasonText = (cause, name) => cause ? REASONS[cause]?.(name) ?? cause : "причина не записана";
+const reviewModels = roles => ["code-review", "code-review-checker"].map(role => modelName(roles?.[role]?.model ?? "не записана"));
+const entryModels = entry => ({ worker: modelName(entry.model ?? "не записана"), review: reviewModels(entry.modelRoutes?.roles) });
+
+// What an attempt launched with --exhausted is told about the earlier ones, only from their records: the registry entry
+// retire.mjs kept, the death journal, the stop reason and the replacement its own dispatch saved. `now` and `own` name
+// the models of this attempt with the flag and without it. An unreadable record never stops the launch.
+export function continuation({ root, issue, attempt, existing, now, own }) {
+  const read = file => { try { return readJson(file); } catch { return null; } };
+  const earlier = [];
+  for (let number = 1; number < attempt; number++) {
+    const entry = existing?.attempt === number ? existing : read(path.join(root, "consumed", `${issue}-a${number}`, "retired/entry.json"));
+    if (!entry) continue;
+    let death = null;
+    try { death = workerDeaths(root, issue, number).findLast(row => row.instance === workerInstance(entry) && row.cause !== "other")?.cause ?? null; } catch {}
+    const stop = entry.stopRequested?.by === "retire" ? null : entry.stopRequested?.reason?.replace(/\s+/gu, " ").trim().replace(/\.$/u, "") || null;
+    earlier.push({ number, entry, death, cause: death ?? stop, models: entryModels(entry), own: read(path.join(root, "dispatch", `${issue}-a${number}`, "spawn.json"))?.ownModels });
+  }
+  const attempts = [...earlier, { models: now, own }], first = attempts[0];
+  const movedReview = (from, to) => from.review.findIndex((name, index) => name !== to.review[index]);
+  const limit = name => reasonText("usage-limit", name);
+  let workerLine = "", moved = false;
+  const reviewLines = [];
+  if (first.own && first.own.worker !== first.models.worker) workerLine = `Шла на ${first.models.worker}: ${limit(first.own.worker)}`;
+  else if (first.own) {
+    const index = movedReview(first.own, first.models);
+    if (index >= 0) reviewLines.push(`Проверка шла на ${first.models.review[index]}: ${limit(first.own.review[index])}; исполнитель ${first.models.worker}`);
+  }
+  let reason = null;
+  for (let index = 1; index < attempts.length; index++) {
+    const from = attempts[index - 1], to = attempts[index], review = movedReview(from.models, to.models);
+    const workerMoved = from.models.worker !== to.models.worker;
+    // A worker stopped only to move the review did not hit the limit itself.
+    reason = reasonText(from.cause, workerMoved || from.death || review < 0 ? from.models.worker : from.models.review[review]);
+    if (workerMoved) {
+      if (moved) workerLine += `, затем на ${to.models.worker}: ${reason}`;
+      else workerLine = `Начал на ${from.models.worker}${workerLine ? ` (${limit(first.own.worker)})` : ""}, продолжил на ${to.models.worker}: ${reason}`;
+      moved = true;
+    } else if (review >= 0) reviewLines.push(`Проверку перевели с ${from.models.review[review]} на ${to.models.review[review]}: ${reason}; исполнитель прежний, ${to.models.worker}`);
+  }
+  const line = [workerLine, ...reviewLines].filter(Boolean).join(". "), last = earlier.at(-1);
+  return { ...(line ? { model_line: line } : {}),
+    ...(last ? { previous_attempt: last.number, previous_model: last.models.worker, previous_reason: reason,
+      previous_log: `${last.entry.log ?? "не записан"}${last.entry.visible ? " (попытка шла в видимой сессии: в журнале только запуск, переписки нет)" : ""}` } : {}) };
 }
 
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -141,14 +196,15 @@ export async function dispatch(args) {
 // The attempt's own record of the replaced roles; the product settings and the owner's profile stay as they are.
 function withoutExhausted(repo, base, personalRoles, { exhausted, requestedRole, packRoot }) {
   const { config, transport: pinned, personalWorker } = attemptModelConfig(repo, base, { personalRoles, packRoot });
-  const { transport } = selectWorkerAttempt(config, requestedRole, { transport: pinned, personalWorker, packRoot });
+  const { transport, role: ownRole } = selectWorkerAttempt(config, requestedRole, { transport: pinned, personalWorker, packRoot });
   const workerRole = requestedRole === "worker-complex" ? requestedRole : "worker-default";
   const engine = (role, settings = config) => roleRoute(role, settings, { packRoot }).engine;
   const spare = spareRoles(personalRoles, { exhausted, workerRole, engines: { [workerRole]: TRANSPORT_ENGINES[transport.transport],
     "code-review": engine("code-review"), "code-review-checker": engine("code-review-checker"),
     qa: engine("qa", withProfile(config, "qa", { packRoot, active: { roles: personalRoles ?? {} } }).config) } });
   if (spare.qaWaits) console.error("warning: QA has no free engine and stays on its own until the limit resets");
-  return spare.personalRoles;
+  const reviewers = Object.fromEntries(["code-review", "code-review-checker"].map(role => [role, roleRoute(role, config, { packRoot })]));
+  return { personalRoles: spare.personalRoles, ownModels: { worker: modelName(resolveWorkerRole(ownRole, config, transport.transport, { packRoot }).model), review: reviewModels(reviewers) } };
 }
 
 function dispatchGrants(args, prior = null) {
@@ -279,7 +335,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
   // MONO-822: the only read of the personal profile; the attempt records the entries it uses.
   const ownRoles = attemptPersonalRoles(args.role);
-  const personalRoles = exhausted.length ? withoutExhausted(repo, base, ownRoles, { exhausted, requestedRole: args.role, packRoot }) : ownRoles;
+  const { personalRoles, ownModels } = exhausted.length ? withoutExhausted(repo, base, ownRoles, { exhausted, requestedRole: args.role, packRoot }) : { personalRoles: ownRoles };
   const { config: attemptConfig, transport: pinnedTransport, personalWorker } = attemptModelConfig(repo, base, { personalRoles, packRoot });
   const { transport, role } = selectWorkerAttempt(attemptConfig, args.role, { transport: pinnedTransport, personalWorker, packRoot });
   const reason = args.reason ?? null;
@@ -375,7 +431,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       Object.assign(gate, { root: args.root, issue, attempt, risk, critical, pins: { file: pinsFile, digest: pinsDigest } });
       atomicJson(gateFile, gate);
       fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
-      const request = { ...gate, root: args.root, issue, dispatchArgs: args, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
+      const request = { ...gate, root: args.root, issue, dispatchArgs: args, ...(ownModels ? { ownModels } : {}), role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
         delivery_skill: layout.skill("delivery"),
         writable_roots: lockedGrants.extras, workerWritableRoots: roots, lifecycle_moves: moves, config: args.config, product_name: product, profile,
         pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}),
@@ -415,6 +471,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
           : (extracts.note ?? "Упомянутые определения с транзитивным покрытием и общие разделы"), spawn_request: spawnFile, base,
         chain_context: chainSnapshot ? JSON.stringify(formatChainContext(chainSnapshot, snapshot), null, 2) : 'В этом пакете нет предшественников из Blocked by.',
         design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'Утверждённого макета для этой задачи нет; опирайся на текстовые правила вкуса из контекста задачи.' };
+      if (ownModels) Object.assign(values, continuation({ root: args.root, issue, attempt, existing, own: ownModels,
+        now: entryModels({ model: modelRoutes.roles[role].model, modelRoutes }) }));
       if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
         landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
       const dispatchTemplatePath = fs.existsSync(layout.file("skills/orchestrator/templates/orchestrator-dispatch.md"))
