@@ -120,16 +120,17 @@ test('down removes only a folder made by up', async () => {
 });
 
 test('up stopped by a signal removes its folder and the Linear stub', { timeout: 300_000 }, async t => {
-  // Once while the product is being cloned, once when the stub already runs.
-  for (const [name, reached] of [['SIGTERM', 'mono'], ['SIGINT', 'data/port']]) {
+  // Once from outside while the product is being cloned, once from its own first pause: the stub is started, up waits for its port.
+  for (const name of ['SIGTERM', 'SIGINT']) {
     const own = path.join(dir, `mqa-${name}`);
     const child = spawn(process.execPath, ['--input-type=module', '-e', `const { up } = await import(${JSON.stringify(new URL('./qa-stand.mjs', import.meta.url).href)});
+      ${name === 'SIGINT' ? "const timer = setInterval(() => { clearInterval(timer); process.kill(process.pid, 'SIGINT'); }, 1);" : ''}
       await up({ copy: ${JSON.stringify(copy)}, base: ${JSON.stringify(own)} }).then(() => console.log('raised'), error => { console.error(error.message); process.exitCode = 1; });`], { stdio: ['ignore', 'pipe', 'pipe'] });
     t.after(() => { child.kill('SIGKILL'); for (const { pid } of standProcesses(own)) try { process.kill(pid, 'SIGKILL'); } catch {} });
     let output = ''; for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
     const closed = new Promise(resolve => child.on('close', (code, signal) => resolve({ code, signal })));
-    while (child.exitCode === null && !(fs.existsSync(own) && fs.readdirSync(own).some(stand => fs.existsSync(path.join(own, stand, reached))))) await new Promise(resolve => setTimeout(resolve, 5));
-    child.kill(name);
+    while (name === 'SIGTERM' && child.exitCode === null && !(fs.existsSync(own) && fs.readdirSync(own).some(stand => fs.existsSync(path.join(own, stand, 'mono'))))) await new Promise(resolve => setTimeout(resolve, 5));
+    if (name === 'SIGTERM') child.kill(name);
     assert.deepEqual(await closed, { code: 1, signal: null }, output);
     assert.match(output, new RegExp(name));
     assert.deepEqual([fs.existsSync(own), standProcesses(own)], [false, []]);
