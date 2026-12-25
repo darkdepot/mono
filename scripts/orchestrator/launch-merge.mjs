@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { requireCleanTree } from "../gate.mjs";
+import { cleanTree } from "../gate.mjs";
 
 const NETWORK_TIMEOUT_MS = 60_000;
 const SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
@@ -91,12 +91,16 @@ function refuseExecutableSettings(worktree, pattern = RUNNERS) {
 }
 
 // Called first in beforeStart (under launch.lock, after the registry and limit checks), before pre-application.
-export function mergeBaseOnLaunch({ worktree, branch, base, issue, attempt }) {
+// `keepChanges` (MONO-1246): uncommitted work stays as it is, and the worker merges main after committing it.
+export function mergeBaseOnLaunch({ worktree, branch, base, issue, attempt, keepChanges = false }) {
   const originalHead = git(worktree, "rev-parse", "HEAD");
   requireAuthor(worktree);
-  try { requireCleanTree(worktree); } catch (error) { refuse(error.message); }
+  let dirty;
+  try { dirty = !cleanTree(worktree); } catch (error) { refuse(error.message); }
+  if (dirty && !keepChanges) refuse("working tree is dirty");
   const state = { originalHead, commit: null, ignored: [], deferred: false, conflicts: [], conflictDetail: null };
   if (run(worktree, ["merge-base", "--is-ancestor", base, "HEAD"]).status === 0) return state;
+  if (dirty) return { ...state, deferred: true, dirty };
   refuseExecutableSettings(worktree);
   // Paths of ignored files, one by one, without reading them: the same paths after the merge do not stop a rollback.
   state.ignored = ignoredFiles(worktree);

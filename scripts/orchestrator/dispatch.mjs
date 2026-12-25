@@ -21,8 +21,9 @@ import { settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, isDirectIdeaApproval, parsePackageStart } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { attemptPersonalRoles } from '../model-profiles.mjs';
-import { orchestrationTools, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { allExhausted, attemptPersonalRoles, exhaustedEngines, spareRoles, withProfile } from '../model-profiles.mjs';
+import { knownResets } from './worker-deaths.mjs';
+import { orchestrationTools, pinToolAddress, productId, readBaseConfig, roleRoute, withQaChoices, CHOICES_FILE, TRANSPORT_ENGINES } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange, workbenchClient } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
 
@@ -109,7 +110,7 @@ export async function dispatch(args) {
     checkSnapshot = checkWorkbenchState(args, 'dispatch', undefined, budget);
   }
   allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "role", "reason", "full-snapshot", "preapply",
-    "skills-root", "moves", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast", "visible-session"]);
+    "skills-root", "moves", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast", "visible-session", "exhausted"]);
   if (args["visible-session"] !== undefined && !String(args["visible-session"]).trim()) throw new Error("--visible-session requires the Issue title");
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
@@ -125,10 +126,29 @@ export async function dispatch(args) {
   const issue = args.issue;
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue)) throw new Error("valid --issue required");
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
+  // MONO-1246: engines with a spent subscription limit; this attempt's roles leave them.
+  const exhausted = args.exhausted === undefined ? [] : exhaustedEngines(args.exhausted);
+  if (allExhausted(exhausted)) {
+    const resets = knownResets(args.root);
+    throw new Error(`no engine is free: ${exhausted.map(name => `${name} ${resets[name] ? `resets ${new Date(resets[name]).toISOString()}` : "reset time unknown"}`).join(", ")}; nothing changed, attempt not spent`);
+  }
   // Validate grants and explicit owner halt before touching the network or acquiring any lock.
   const preGrants = dispatchGrants(args);
   guard(args.root);
-  return prepareDispatch(args, checkSnapshot, budget, { approach, release, explicitForecast, preGrants });
+  return prepareDispatch(args, checkSnapshot, budget, { approach, release, explicitForecast, preGrants, exhausted });
+}
+
+// The attempt's own record of the replaced roles; the product settings and the owner's profile stay as they are.
+function withoutExhausted(repo, base, personalRoles, { exhausted, requestedRole, packRoot }) {
+  const { config, transport: pinned, personalWorker } = attemptModelConfig(repo, base, { personalRoles, packRoot });
+  const { transport } = selectWorkerAttempt(config, requestedRole, { transport: pinned, personalWorker, packRoot });
+  const workerRole = requestedRole === "worker-complex" ? requestedRole : "worker-default";
+  const engine = (role, settings = config) => roleRoute(role, settings, { packRoot }).engine;
+  const spare = spareRoles(personalRoles, { exhausted, workerRole, engines: { [workerRole]: TRANSPORT_ENGINES[transport.transport],
+    "code-review": engine("code-review"), "code-review-checker": engine("code-review-checker"),
+    qa: engine("qa", withProfile(config, "qa", { packRoot, active: { roles: personalRoles ?? {} } }).config) } });
+  if (spare.qaWaits) console.error("warning: QA has no free engine and stays on its own until the limit resets");
+  return spare.personalRoles;
 }
 
 function dispatchGrants(args, prior = null) {
@@ -154,7 +174,7 @@ function dispatchGrants(args, prior = null) {
   return { repo, worktree, inputGrants, grantIndex, control, extras, stamp, hostGrants };
 }
 
-async function prepareDispatch(args, checkSnapshot, budget, { approach, release, explicitForecast, preGrants }) {
+async function prepareDispatch(args, checkSnapshot, budget, { approach, release, explicitForecast, preGrants, exhausted }) {
   const issue = args.issue;
   const layout = packLayout(runtimePackRoot()), packRoot = layout.root;
   const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
@@ -258,7 +278,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const landing = validateLanding(baseConfig);
   const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
   // MONO-822: the only read of the personal profile; the attempt records the entries it uses.
-  const personalRoles = attemptPersonalRoles(args.role);
+  const ownRoles = attemptPersonalRoles(args.role);
+  const personalRoles = exhausted.length ? withoutExhausted(repo, base, ownRoles, { exhausted, requestedRole: args.role, packRoot }) : ownRoles;
   const { config: attemptConfig, transport: pinnedTransport, personalWorker } = attemptModelConfig(repo, base, { personalRoles, packRoot });
   const { transport, role } = selectWorkerAttempt(attemptConfig, args.role, { transport: pinnedTransport, personalWorker, packRoot });
   const reason = args.reason ?? null;
@@ -314,6 +335,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         ...(sizeForecast ? { sizeForecast } : {}),
         tools,
         ...(args["live-run"] === true ? { liveRun: true } : {}),
+        ...(exhausted.length ? { exhausted } : {}),
         // From BASE, immutable for the attempt: hostVerification and ciVerification pins.
         ...deliveryPins };
       atomicJson(gateFile, gate);
@@ -353,7 +375,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       Object.assign(gate, { root: args.root, issue, attempt, risk, critical, pins: { file: pinsFile, digest: pinsDigest } });
       atomicJson(gateFile, gate);
       fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
-      const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
+      const request = { ...gate, root: args.root, issue, dispatchArgs: args, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
         delivery_skill: layout.skill("delivery"),
         writable_roots: lockedGrants.extras, workerWritableRoots: roots, lifecycle_moves: moves, config: args.config, product_name: product, profile,
         pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}),
@@ -417,15 +439,16 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const beforeStart = () => {
         // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
         // MONO-738: on conflict with main, defer the merge to the worker instead of refusing launch.
-        launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
+        launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt, keepChanges: exhausted.length > 0 });
         if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
+        else if (launchMerge.dirty) appendDispatch(`\n## Слияние main (отложено)\n\nВ рабочей копии остались незакоммиченные правки прошлой попытки, поэтому запуск не вливал базу ${base}. Сначала проверь и закоммить эти правки, затем влей \`git merge ${base}\` сам и продолжай работу.\n`);
         else if (launchMerge.deferred) {
           const detail = launchMerge.conflicts.length ? launchMerge.conflicts.join(", ") : (launchMerge.conflictDetail || "см. git merge");
           appendDispatch(`\n## Слияние main (конфликт)\n\nАвтослияние базы ${base} в ветку ${branch} дало конфликт (${detail}). Ветка оставлена на ${launchMerge.originalHead}: влей \`git merge ${base}\` сам, разреши конфликты (включая файлы в \`.agents/\`, если main их обновил), закоммить слияние и продолжай работу.\n`);
         }
         originalHead = git(worktree, "rev-parse", "HEAD");
         if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
-        preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
+        preapplied = manifest ? applyPreapply(worktree, issue, manifest, base, { keepChanges: exhausted.length > 0 }) : null;
         preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
         if (preapplied && !hasActivePreapplyLedger(ledgerFile, preapplyLine)) {
           appendLedgerLine(ledgerFile, preapplyLine);
@@ -477,7 +500,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   spawnWorktreeCleanup({ root: args.root });
   appendLedgerLine(
     path.join(args.root, "ledger.md"),
-    `DISPATCHED ${issue} a${launched.attempt}: ${prepared.dispatchFile}; pins ${prepared.pinsDigest}; profile ${profile}${prepared.launchMerge?.commit ? `; merged main ${base} as ${prepared.launchMerge.commit}` : prepared.launchMerge?.deferred ? `; main ${base} merge deferred to worker (conflict in ${prepared.launchMerge.conflicts.join(", ") || "git merge"})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}`,
+    `DISPATCHED ${issue} a${launched.attempt}: ${prepared.dispatchFile}; pins ${prepared.pinsDigest}; profile ${profile}${prepared.launchMerge?.commit ? `; merged main ${base} as ${prepared.launchMerge.commit}` : prepared.launchMerge?.deferred ? `; main ${base} merge deferred to worker (${prepared.launchMerge.dirty ? "uncommitted changes kept" : `conflict in ${prepared.launchMerge.conflicts.join(", ") || "git merge"}`})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}${exhausted.length ? `; exhausted ${exhausted.join(",")}: ${prepared.request.transport}, review ${prepared.request.modelRoutes.roles["code-review"].engine}` : ""}`,
   );
   return { ...launched, pins: prepared.request.pins, gateFile: prepared.gateFile, dispatchFile: prepared.dispatchFile, spawnFile: prepared.spawnFile, snapshot: prepared.snapshot };
 }
@@ -485,7 +508,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
 if (isMain(import.meta.url)) {
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--visible-session TITLE] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse or control.state admission; explicit owner control.halt still stops launch. --visible-session registers the attempt without a process and returns spawnAgent, the ready parameters of the Workbench spawn_agent tool. Only per-attempt local writes are locked (no network calls under lock).");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--visible-session TITLE] [--exhausted claude,codex,antigravity] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse or control.state admission; explicit owner control.halt still stops launch. --visible-session registers the attempt without a process and returns spawnAgent, the ready parameters of the Workbench spawn_agent tool. --exhausted names engines with a spent limit: this attempt's worker, review and QA leave them, and uncommitted changes in the worktree stay for the new worker. Only per-attempt local writes are locked (no network calls under lock).");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

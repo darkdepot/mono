@@ -15,6 +15,7 @@ import {
   unwrapSingleEntity,
 } from '../linear-tools.mjs';
 import { atomicJson, digest, readJson, USAGE_LIMIT, workerDeath, withLockSync } from '../runtime.mjs';
+import { TRANSPORT_ENGINES } from '../settings.mjs';
 
 export const RETRY_MINUTES = [1, 5, 15];
 // MONO-1245: an overload and a short 429 pass by themselves, so they share one count and use every pause before parking.
@@ -26,6 +27,35 @@ const journalFile = (root, issue, attempt) => path.join(root, 'dispatch', `${iss
 export function workerDeaths(root, issue, attempt) {
   const file = journalFile(root, issue, attempt);
   return fs.existsSync(file) ? readJson(file) : [];
+}
+
+// MONO-1246: the ready commands, in order, that continue a parked attempt on another engine; null when its death does
+// not blame the model's subscription. The launch repeats the flags its dispatch saved in spawn.json.
+export function switchCommands(root, entry, cause) {
+  const engine = TRANSPORT_ENGINES[entry.transport], { issue, attempt } = entry;
+  if (!engine || ![USAGE_LIMIT, ...TRANSIENT].includes(cause)) return null;
+  let saved = {};
+  try { saved = readJson(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'spawn.json')).dispatchArgs ?? {}; } catch {}
+  const { 'approach-changed': _approach, exhausted, ...flags } = saved;
+  const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const command = (script, options, ...words) => ['node', quote(path.join(import.meta.dirname, script)), ...words,
+    ...Object.entries(options).flatMap(([name, value]) => value === true ? [`--${name}`] : [`--${name}`, quote(value)])].join(' ');
+  return [command('stop.mjs', { root, reason: cause }, issue),
+    command('retire.mjs', { root, issue, attempt, mode: 'retry' }),
+    command('dispatch.mjs', { issue, root, config: entry.config ?? '<config>', snapshot: '<snapshot>', ...flags,
+      exhausted: [...new Set([...(exhausted?.split(',') ?? []), engine])].join(',') })].join(' && ');
+}
+
+// The latest known reset of each engine's spent limit, from the death journals of every attempt.
+export function knownResets(root) {
+  const resets = {}, directory = path.join(root, 'dispatch');
+  for (const name of fs.existsSync(directory) ? fs.readdirSync(directory) : []) try {
+    const rows = readJson(path.join(directory, name, 'worker-deaths.json')).filter(row => row.cause === USAGE_LIMIT && row.resetsAt);
+    if (!rows.length) continue;
+    const engine = TRANSPORT_ENGINES[readJson(path.join(directory, name, 'pins.json')).modelRoutes?.workerTransport];
+    if (engine) resets[engine] = Math.max(resets[engine] ?? 0, ...rows.map(row => row.resetsAt));
+  } catch { /* an attempt without a journal or with an unreadable one names no time */ }
+  return resets;
 }
 
 function parse(value) {

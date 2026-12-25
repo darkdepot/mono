@@ -14,7 +14,7 @@
 
 Команда: `node <корень>/scripts/orchestrator/dispatch.mjs --issue <KEY> --root <DIR> --config <FILE> --snapshot <DIR>`
 
-Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--visible-session "<название задачи>"`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
+Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono-agent-workflow/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono-agent-workflow/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--visible-session "<название задачи>"`, `--exhausted <движки>`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
 
 Скрипт сам забирает `origin/main` вне блокировок, готовит `.worktrees/<KEY>` (сливает свежий `main` или передаёт конфликты исполнителю), собирает привязки, выжимки U12, промпт из `templates/orchestrator-dispatch.md`, запускает `spawn.mjs` и пишет строку в `ledger.md`. Отказ до запуска попытку не тратит.
 
@@ -66,6 +66,19 @@
 4. **Продолжение**: простое сообщение отправь сразу через `message_agent`. Изменение задачи, повтор ревью или продолжение после остановки веди через `resume.mjs`: он сделает записи и вернёт `message`, передай этот текст в `message_agent`.
 5. **Остановка**: `stop.mjs`, затем `archive_agent` с `stop: true`. Так же закрой сессию после слияния и до установки релиза, иначе она считается активной и держит установку. После закрытия задачи сними попытку через `retire.mjs`.
 6. **Возобновление оркестратора**: для каждой видимой попытки (`visible: true` в `workers.json`) найди сессию в `list_agents` по ключу задачи, при `scope: tree` и `scope: workbench`, в том числе среди архивных: сообщение возвращает архивную сессию в работу. Если сессии точно нет (запуск оборвался между `dispatch.mjs` и `spawn_agent`), сними попытку через `retire.mjs --mode retry` и запусти заново.
+
+### Переход на запасную модель
+
+Когда у модели кончился лимит (или перегрузка не прошла за три повтора), переведи задачу сам, владельца не спрашивай. Команды с нужным движком уже названы в `EVENT:parked`:
+
+1. `stop.mjs <KEY> --root <DIR> --reason <TEXT>`.
+2. Видимая сессия: `archive_agent` с `stop: true`, затем проверь в `list_agents` при `scope: tree`, что она остановлена. Скрипты саму сессию не видят, это подтверждаешь ты до запуска замены.
+3. `retire.mjs --root <DIR> --issue <KEY> --attempt <N> --mode retry`: рабочая папка, ветка, PR и незакоммиченные правки остаются.
+4. `dispatch.mjs` с прежними параметрами, свежим снимком и `--exhausted claude|codex|antigravity` (несколько через запятую). [Какой движок возьмут исполнитель, ревью и QA](<корень>/references/model-policy.md#запасной-движок). С флагом грязная рабочая папка разрешена, слияние `main` отложено исполнителю; без флага она отказывает как раньше. `--role worker-claude` для перехода не подходит.
+
+- **Лимит у ревью, исполнитель жив**: тот же порядок с движком ревью; исполнитель остаётся на своей модели.
+- **До времени сброса** передавай флаг и новым задачам; движок и срок держи в `ledger.md`, после срока флаг не нужен.
+- **Граница**: если лимит кончился у модели, на которой идёт сам оркестратор, переход никто не выполнит, пока владелец не откроет ведущий чат на Codex или Antigravity.
 
 ### Песочница и проверка пака
 

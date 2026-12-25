@@ -253,7 +253,7 @@ test('MONO-677: watcher records deaths before thread.started with ' + progress, 
         fs.appendFileSync(log, failure);
         const next = scan(exitedPid(), offset), row = workerDeaths(f.root, ISSUE, 1).at(-1);
         assert.equal(row.retryAt === null ? null : row.retryAt - row.at, parks ? null : 900_000);
-        assert.equal(/EVENT:parked .*reason=needs-decision cause=rate-limit repeated without progress/.test(next), parks);
+        assert.equal(/EVENT:parked .*reason=needs-decision cause=rate-limit repeated without progress; continue on another model: .*--exhausted 'codex'/.test(next), parks);
       }
     } else {
       assert.doesNotMatch(second, /EVENT:parked/);
@@ -290,8 +290,13 @@ test('MONO-1245: overload and a short 429 share one count, and a spent limit par
       return result.stdout;
     };
     const named = scan(quota), row = workerDeaths(f.root, ISSUE, 1).at(-1);
-    assert.match(named, new RegExp(`EVENT:parked .*reason=needs-decision cause=usage-limit resets ${new Date(row.resetsAt).toISOString()}; resume\\.mjs`));
-    assert.match(scan("You've hit your usage limit."), /cause=usage-limit reset time unknown; resume\.mjs/);
+    assert.match(named, new RegExp(`EVENT:parked .*reason=needs-decision cause=usage-limit resets ${new Date(row.resetsAt).toISOString()}; continue on another model: node `));
+    const steps = ["stop.mjs' MONO-900 --root", "retire.mjs' --root", "--attempt '1' --mode 'retry'", "dispatch.mjs' --issue 'MONO-900'", "--snapshot '<snapshot>' --exhausted 'codex'; or resume.mjs"];
+    const places = steps.map(step => named.indexOf(step));
+    assert.ok(places[0] > 0 && places.every((place, index) => !index || place > places[index - 1]), named);
+    atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a1`, 'spawn.json'), { dispatchArgs: { issue: ISSUE, root: f.root, config: '/c.json', snapshot: '/s', 'live-run': true, exhausted: 'claude', 'approach-changed': 'once' } });
+    assert.match(scan(quota), /--config '\/c\.json' --snapshot '\/s' --live-run --exhausted 'claude,codex'; or/);
+    assert.match(scan("You've hit your usage limit."), /cause=usage-limit reset time unknown; continue on another model/);
   } finally { f.cleanup(); }
 });
 

@@ -691,7 +691,9 @@ attempt. The second consecutive death of the same cause without a new commit,
 report or confirmed Linear write parks with the available commands. An overloaded
 model or a short 429 parks only after three retries (1, 5 and 15 minutes), and
 progress starts that count again; a spent subscription limit (`usage-limit`)
-parks at once with its reset time when the refusal names one. Only
+parks at once with its reset time when the refusal names one. Both parks name
+the ready commands that continue the work on another engine
+([`dispatch.mjs --exhausted`](skills/orchestrator/references/dispatch.md#переход-на-запасную-модель)). Only
 `dispatch.mjs --approach-changed` counts a new attempt. Three counted attempts,
 stalled review or QA progress, expired Ship evidence or lifecycle read-back
 windows, and reading budget overruns during verification produce warnings.
