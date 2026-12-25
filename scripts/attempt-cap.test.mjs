@@ -175,7 +175,7 @@ test('MONO-977: review line and progressStop report forecast/actual and warn sep
 });
 
 for (const [cause, message] of [['other', 'progress ended'], ['rate-limit', 'HTTP 429 Too Many Requests']])
-test(`MONO-623: ${cause} resumes after one minute and parks on recurrence without progress`, () => {
+test(`MONO-623: ${cause} resumes after one minute and parks without progress`, () => {
   const f = fixture(3);
   try {
     f.round(3, []);
@@ -187,10 +187,13 @@ test(`MONO-623: ${cause} resumes after one minute and parks on recurrence withou
     const death = (pid, now) => recordWorkerDeath(f.root, { issue: ISSUE, attempt: 3, pid, log, worktree, procStart: String(pid) }, now);
     assert.equal(death(1, 1000).retryAt, 61_000);
     assert.equal(death(1, 9000).at, 1000, 'watcher polling does not count the same process twice');
-    assert.equal(death(2, 62_000).retryAt, null);
+    // MONO-1245: an overload or a short 429 uses all three pauses before it parks; any other cause parks on its second death.
+    const transient = cause === 'rate-limit';
+    assert.equal(death(2, 62_000).retryAt, transient ? 362_000 : null);
+    if (transient) assert.deepEqual([death(21, 400_000).retryAt, death(22, 1_400_000).retryAt], [1_300_000, null]);
     assert.match(DEATH_EXITS, /resume.mjs.*retire.mjs.*dispatch.mjs --approach-changed/);
     git('commit', '-qm', 'progress', '--allow-empty');
-    assert.equal(death(3, 70_000).retryAt, 970_000);
+    assert.equal(death(3, 2_000_000).retryAt, transient ? 2_060_000 : 2_900_000);
     assert.equal(f.spawnCheck().uncounted, `attempt 3: cause=${cause}`);
     assert.equal(f.spawnCheck({ approach: CHANGED }).uncounted, null);
     atomicJson(uncountedFile(f.root), { [ISSUE]: [{ attempt: 4, reason: f.spawnCheck().uncounted }] });
@@ -243,14 +246,52 @@ test('MONO-677: watcher records deaths before thread.started with ' + progress, 
     const deaths = workerDeaths(f.root, ISSUE, 1);
     assert.equal(deaths.length, 2);
     if (progress === 'none') {
-      assert.match(second, /EVENT:parked .*reason=needs-decision cause=rate-limit repeated without progress/);
-      assert.equal(deaths[1].retryAt, null);
+      assert.doesNotMatch(second, /EVENT:parked/);
+      assert.equal(deaths[1].retryAt - deaths[1].at, 300_000);
+      for (const parks of [false, true]) {
+        const offset = fs.statSync(log).size;
+        fs.appendFileSync(log, failure);
+        const next = scan(exitedPid(), offset), row = workerDeaths(f.root, ISSUE, 1).at(-1);
+        assert.equal(row.retryAt === null ? null : row.retryAt - row.at, parks ? null : 900_000);
+        assert.equal(/EVENT:parked .*reason=needs-decision cause=rate-limit repeated without progress/.test(next), parks);
+      }
     } else {
       assert.doesNotMatch(second, /EVENT:parked/);
       assert.match(second, /EVENT:spawn-fail .*resume.mjs on the same attempt at /);
-      assert.equal(deaths[1].retryAt - deaths[1].at, 300_000);
+      assert.equal(deaths[1].retryAt - deaths[1].at, progress === 'different cause' ? 300_000 : 60_000);
     }
     assert.equal(deaths[1].cause, progress === 'different cause' ? 'other' : 'rate-limit');
+  } finally { f.cleanup(); }
+});
+
+test('MONO-1245: overload and a short 429 share one count, and a spent limit parks at once with its reset', () => {
+  const f = fixture();
+  try {
+    f.round(1, []);
+    const log = path.join(f.root, 'logs', ISSUE + '-mono-deliver-a1.jsonl');
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    const error = message => JSON.stringify({ type: 'error', message }) + '\n';
+    let pid = 0;
+    const death = message => { fs.writeFileSync(log, error(message)); return recordWorkerDeath(f.root, { issue: ISSUE, attempt: 1, pid: ++pid, log }, 1000); };
+    const busy = 'Selected model is at capacity.', short = 'HTTP 429 Too Many Requests';
+    assert.deepEqual([busy, short, busy, short].map(message => death(message).retryAt), [61_000, 301_000, 901_000, null]);
+    const quota = 'Individual quota reached. Resets in 57h5m16s.';
+    const spent = death(quota);
+    assert.deepEqual([spent.cause, spent.retryAt, spent.resetsAt], ['usage-limit', null, 1000 + 205_516_000]);
+    assert.equal(f.spawnCheck().uncounted, 'attempt 1: cause=usage-limit');
+
+    const watcher = fileURLToPath(new URL('./watch-workers.mjs', import.meta.url));
+    const scan = message => {
+      fs.writeFileSync(log, error(message));
+      atomicJson(path.join(f.root, 'workers.json'), { [ISSUE]: { issue: ISSUE, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1, packVersion: 'test', surfaceRevision: 6,
+        thread_id: null, spawned_at: new Date(Date.now() - 300_000).toISOString(), gates: ['identity'], log, worktree: f.root, logOffset: 0, pid: spawnSync(process.execPath, ['-e', '']).pid } });
+      const result = spawnSync(process.execPath, [watcher, '--root', f.root, '--once'], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
+    const named = scan(quota), row = workerDeaths(f.root, ISSUE, 1).at(-1);
+    assert.match(named, new RegExp(`EVENT:parked .*reason=needs-decision cause=usage-limit resets ${new Date(row.resetsAt).toISOString()}; resume\\.mjs`));
+    assert.match(scan("You've hit your usage limit."), /cause=usage-limit reset time unknown; resume\.mjs/);
   } finally { f.cleanup(); }
 });
 
@@ -297,7 +338,7 @@ test(`MONO-678: recorded Claude connector comment with ${readBack} read-back bet
     fs.appendFileSync(log, events.join('\n') + '\n' + failure);
     const second = death(2, Buffer.byteLength(failure), 62_000);
     assert.equal(second.cause, 'rate-limit');
-    assert.equal(second.retryAt, readBack === 'matching' ? 362_000 : null);
+    assert.equal(second.retryAt, readBack === 'matching' ? 122_000 : 362_000);
   } finally { f.cleanup(); }
 });
 

@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, runInvocation, roleFailureCause, INFRA_PAUSE_SEC } from './code-review.mjs';
 import { installReviewClis } from './test-fixtures/review-clis.mjs';
-import { streamFailureCause, infraCause, workerDeathCause } from './runtime.mjs';
+import { streamFailureCause, infraCause, workerDeath, workerDeathCause } from './runtime.mjs';
 
 // MONO-483: every failed role attempt names its cause, and the round names the host load and a sleep.
 // Role processes are small node scripts; clocks and host load are injected.
@@ -144,4 +144,53 @@ test('a Codex role that exits cleanly on a failed turn of an overloaded model is
   process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
   const record = await runReviewRound(f, { ensureLogin: async () => ({ status: 'fresh' }), secondMs: 1 });
   assert.deepEqual([record.outcome, record.cause, record.failures.filter(item => item.role).map(item => item.cause)], ['not-reviewed', 'environment', ['capacity', 'capacity']]);
+});
+
+// MONO-1245: the end of a real Claude journal at a spent weekly limit, without its personal fields.
+const LIMIT_TEXT = "You've hit your weekly limit · resets Dec 22 at 5pm (Asia/Makassar)";
+const rateEvent = (status, extra = {}) => ({ type: 'rate_limit_event', rate_limit_info: { status, resetsAt: 1797930000, rateLimitType: 'seven_day', overageStatus: 'rejected', ...extra } });
+const said = { type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: LIMIT_TEXT }] } };
+const refused = { type: 'result', subtype: 'success', is_error: true, api_error_status: 429, result: LIMIT_TEXT };
+const idle = { type: 'system', subtype: 'session_state_changed', state: 'idle' };
+
+test('MONO-1245: a spent subscription limit is its own cause with the reset time', t => {
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-limit-')), 'worker.jsonl');
+  t.after(() => fs.rmSync(path.dirname(log), { recursive: true, force: true }));
+  const at = Date.parse('2026-12-20T06:30:21Z'), reset = 1797930000 * 1000;
+  const death = events => { fs.writeFileSync(log, events.map(event => JSON.stringify(event)).join('\n') + '\n'); return workerDeath(log, undefined, {}, at); };
+  const turnFailed = message => [{ type: 'error', message }, { type: 'turn.failed', error: { message } }];
+  const agyFailed = error => [{ event: 'result', result: { status: 'ERROR', error } }];
+  const quota = 'Individual quota reached. Contact your administrator to enable overages. Resets in 57h5m16s.';
+  for (const [name, events, cause, resetsAt] of [
+    ['Claude', [rateEvent('rejected'), said, refused, idle], 'usage-limit', reset],
+    ['Claude without a result line', [rateEvent('rejected'), said, idle], 'usage-limit', reset],
+    ['Claude by its text alone', [said, refused, idle], 'usage-limit', null],
+    ['Codex', turnFailed("You've hit your usage limit. Upgrade to Pro or try again later."), 'usage-limit', null],
+    ['Antigravity', agyFailed(quota), 'usage-limit', at + ((57 * 60 + 5) * 60 + 16) * 1000],
+    ['Antigravity with a provider status', agyFailed(`RESOURCE_EXHAUSTED (code 429): ${quota}`), 'usage-limit', at + 205_516_000],
+    ['a short Claude 429', [rateEvent('allowed'), { ...refused, result: 'API Error: 429 rate_limit_error' }, idle], 'rate-limit', null],
+    ['a limit that was lifted before a short 429', [rateEvent('rejected'), rateEvent('allowed'), { ...refused, result: 'API Error' }], 'rate-limit', null],
+    ['a limit of an earlier run', [rateEvent('rejected'), { type: 'mono.worker-instance' }, { ...refused, result: 'API Error' }], 'rate-limit', null],
+    ['an overloaded Claude', [rateEvent('allowed'), { ...refused, api_error_status: 529, result: 'API Error' }, idle], 'capacity', null],
+    ['an overloaded Codex', turnFailed('Selected model is at capacity. Please try a different model.'), 'capacity', null],
+    ['a short Codex 429', turnFailed('unexpected status 429 Too Many Requests'), 'rate-limit', null],
+    ['a successful run', [rateEvent('allowed'), { type: 'result', is_error: false, result: 'done' }, idle], 'other', null],
+    ['a successful run that quotes the limit', [rateEvent('allowed_warning'), said, { type: 'result', is_error: false, result: LIMIT_TEXT }, idle], 'other', null],
+    ['an answer that quotes the limit', [rateEvent('allowed'), { ...said, message: { ...said.message, model: 'fixture-model' } }, idle], 'other', null],
+    ['a Codex answer that quotes the limit', [{ type: 'item.completed', item: { type: 'agent_message', text: "You've hit your usage limit" } }], 'other', null],
+  ]) {
+    assert.deepEqual(death(events), { cause, resetsAt }, name);
+    assert.equal(workerDeathCause(log), cause, name);
+  }
+});
+
+test('MONO-1245: a review role at a spent limit returns at once with the cause and the reset, no round spent', async t => {
+  const f = fixture(t), pauses = [];
+  const limited = await failure(node(`console.log(${JSON.stringify([rateEvent('rejected'), said, refused, idle].map(event => JSON.stringify(event)).join('\n'))}); process.exit(1)`));
+  assert.deepEqual([roleFailureCause(limited), limited.resetsAt], ['usage-limit', 1797930000 * 1000]);
+  let calls = 0;
+  const record = await runReviewRound(f, { runRole: async () => { calls++; throw limited; }, ensureLogin: async () => ({ status: 'fresh' }), pause: async ms => { pauses.push(ms); } });
+  const failures = record.failures.filter(item => item.role);
+  assert.deepEqual([record.outcome, record.cause, record.round, failures.map(item => item.cause), pauses, calls], ['not-reviewed', 'environment', null, ['usage-limit'], [], 1]);
+  assert.match(record.failures.at(-1).reason, /usage-limit, resets 2026-12-22T09:00:00\.000Z/);
 });

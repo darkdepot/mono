@@ -14,9 +14,11 @@ import {
   stripLinearPrefix,
   unwrapSingleEntity,
 } from '../linear-tools.mjs';
-import { atomicJson, digest, readJson, workerDeathCause, withLockSync } from '../runtime.mjs';
+import { atomicJson, digest, readJson, USAGE_LIMIT, workerDeath, withLockSync } from '../runtime.mjs';
 
 export const RETRY_MINUTES = [1, 5, 15];
+// MONO-1245: an overload and a short 429 pass by themselves, so they share one count and use every pause before parking.
+const TRANSIENT = ['capacity', 'rate-limit'];
 export const DEATH_EXITS = 'resume.mjs to continue, retire.mjs --mode retry then dispatch.mjs --approach-changed for a new approach, or retire.mjs --mode retry to remove';
 export const RESUME_RECONCILIATION = 'Перед повтором PR, комментария или статуса в Linear найди уже сделанное и сверь результат.';
 const journalFile = (root, issue, attempt) => path.join(root, 'dispatch', `${issue}-a${attempt}`, 'worker-deaths.json');
@@ -202,7 +204,8 @@ export function recordWorkerDeath(root, entry, now = Date.now()) {
   if (previous) return previous;
   // Compute git HEAD, log parsing and pin discovery outside launch.lock so the lock is held only for the quick write.
   try { dispatchEvidenceRoots(root); } catch {}
-  const cause = workerDeathCause(entry.log, undefined, entry) ?? 'other';
+  const { cause, resetsAt } = workerDeath(entry.log, undefined, entry, now) ?? { cause: 'other', resetsAt: null };
+  const transient = TRANSIENT.includes(cause);
   const observed = progress(root, entry);
   return withLockSync(path.join(root, 'launch.lock'), () => {
     if (hostRunsInProgress(root).length) throw new Error('waiting for host verification to settle before recording the death');
@@ -214,9 +217,11 @@ export function recordWorkerDeath(root, entry, now = Date.now()) {
     const advanced = !last || (observed.head && observed.head !== last.progress.head) ||
       observed.reports.some(item => !last.progress.reports.includes(item)) ||
       observed.writes.some(item => !last.progress.writes.includes(item));
-    const repeat = last?.cause === cause && !advanced ? last.repeat + 1 : 1;
-    const delay = RETRY_MINUTES[Math.min(journal.length, RETRY_MINUTES.length - 1)] * 60_000;
-    const row = { instance, cause, at: now, progress: observed, repeat, retryAt: repeat >= 2 ? null : now + delay };
+    const same = last?.cause === cause || (transient && TRANSIENT.includes(last?.cause));
+    const repeat = same && !advanced ? last.repeat + 1 : 1;
+    const parks = cause === USAGE_LIMIT || repeat > (transient ? RETRY_MINUTES.length : 1);
+    const pause = RETRY_MINUTES[Math.min(transient ? repeat - 1 : journal.length, RETRY_MINUTES.length - 1)];
+    const row = { instance, cause, at: now, progress: observed, repeat, retryAt: parks ? null : now + pause * 60_000, resetsAt };
     atomicJson(file, [...journal, row]);
     return row;
   }, { tries: 1 });

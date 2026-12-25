@@ -685,7 +685,10 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 
 The watcher records every worker death and gives the time to resume the same
 attempt. The second consecutive death of the same cause without a new commit,
-report or confirmed Linear write parks with the available commands. Only
+report or confirmed Linear write parks with the available commands. An overloaded
+model or a short 429 parks only after three retries (1, 5 and 15 minutes), and
+progress starts that count again; a spent subscription limit (`usage-limit`)
+parks at once with its reset time when the refusal names one. Only
 `dispatch.mjs --approach-changed` counts a new attempt. Three counted attempts,
 stalled review or QA progress, expired Ship evidence or lifecycle read-back
 windows, and reading budget overruns during verification produce warnings.
@@ -1123,7 +1126,7 @@ A worker death of any cause, including before Codex emits
 `thread.started`, is recorded beside the attempt pins. Resume in the
 same attempt at the watcher time (1, 5 or 15 minutes, then every 15). A second
 identical failure without progress parks with the resume, retry and retire
-commands. See [attempts and progress](skills/orchestrator/references/delivery.md#ожидания-со-сроком-и-события-сторожа). Dispatch and launch
+commands (an overload or a short 429 after its third retry, `usage-limit` at once). See [attempts and progress](skills/orchestrator/references/delivery.md#ожидания-со-сроком-и-события-сторожа). Dispatch and launch
 lock only per-attempt local writes (`locks/<ISSUE>.lock`, with brief `workers.lock` for registry updates and zero network calls under lock), start directly without watcher PID/pulse or `control.state` admission (explicit owner `control.halt: true` still stops launch, and dead/stale PIDs in `workers.json` do not block new attempts). Collector
 admissions use `launch.lock`. The collector admits each round request into the
 host-owned ledger (`consumed/KEY-aN/rounds/`): a new collectionId only after every

@@ -1454,14 +1454,16 @@ export function requireCompatiblePack(installed, expected) {
 export const NETWORK_SIGNS = /could not resolve host|failed to lookup address|getaddrinfo|ENOTFOUND|EAI_AGAIN|nodename nor servname|name or service not known|temporary failure in name resolution|dns error|ECONNRESET|connection reset|ECONNABORTED|connection aborted|ECONNREFUSED|connection refused|ENETUNREACH|network is unreachable|EHOSTUNREACH|socket hang up|stream disconnected|error sending request|connection closed before/i;
 // MONO-504: the environmental causes of a model CLI failure: an overloaded model, a rate limit, the network. They are read
 // only from an error message or an error event, never from the model's own output.
-export const INFRA_CAUSES = Object.freeze(["capacity", "rate-limit", "network"]);
+// MONO-1245: `usage-limit` is a spent subscription limit (it lasts until its reset); `rate-limit` is a short 429.
+export const USAGE_LIMIT = "usage-limit";
+export const INFRA_CAUSES = Object.freeze(["capacity", "rate-limit", USAGE_LIMIT, "network"]);
 // 529 and 429 count only as an HTTP status or the provider's own error type or message, never as a bare number in prose;
 // a tool's own limit (search, files) is not the model's.
 const httpStatus = code => new RegExp(`(?:\\bstatus(?: code)?[:=]?\\s*|"status"\\s*:\\s*|\\bHTTP(?:/[\\d.]+)?\\s+)${code}\\b`, "i");
 const CAPACITY = [httpStatus(529), /\bmodel is (?:currently )?at capacity\b|\boverloaded_error\b|\b529 overloaded\b/i,
   /\bMODEL_CAPACITY_EXHAUSTED\b|\bservers are (?:overloaded|experiencing high traffic)\b|\bmodel API is currently overloaded\b/i];
-const RATE_LIMIT = [httpStatus(429), /\brate_limit_error\b|\b429 too many requests\b|\brate limit reached for \S+ in organization\b|\byou've hit your usage limit\b|\bclaude ai usage limit reached\b/i,
-  /\bRESOURCE_EXHAUSTED\b|\b(?:individual|third-party|model) quota reached\b/i];
+const RATE_LIMIT = [httpStatus(429), /\brate_limit_error\b|\b429 too many requests\b|\brate limit reached for \S+ in organization\b|\bRESOURCE_EXHAUSTED\b/i];
+const USAGE_SPENT = /\byou['’]ve hit your (?!rate )(?:[\w-]+ ){0,3}limit\b|\bclaude ai usage limit reached\b|\b(?:individual|third-party|model) quota reached\b/i;
 // MONO-548 (U5): the installed CLI did not run the pinned model (Claude Code does not know it, or the provider has no such
 // model). An environmental cause too, but not an outage: resuming repeats it. The attempt after it does not count; the
 // owner updates the CLI or pins an earlier model. `[claude-code:unrecognized_model]` is Claude Code's own stderr line.
@@ -1470,16 +1472,24 @@ const MODEL_UNAVAILABLE = [/\[claude-code:unrecognized_model\]/, /\bissue with t
 export function infraCause(message) {
   const text = String(message ?? "");
   if (CAPACITY.some(sign => sign.test(text))) return "capacity";
+  if (USAGE_SPENT.test(text)) return USAGE_LIMIT;
   if (RATE_LIMIT.some(sign => sign.test(text))) return "rate-limit";
   if (MODEL_UNAVAILABLE.some(sign => sign.test(text))) return MODEL_CAUSE;
   return NETWORK_SIGNS.test(text) ? "network" : null;
 }
+// A failure with the time its limit resets (epoch ms): Claude names an absolute time, Antigravity one counted from the failure.
+const failureOf = (cause, resetsAt = null) => cause ? { cause, resetsAt } : null;
+function messageFailure(message, at) {
+  const cause = infraCause(message);
+  const left = cause === USAGE_LIMIT ? /\bresets in ((?:\d+[dhms]\s*)+)/i.exec(message)?.[1] : null;
+  const seconds = { d: 86_400, h: 3600, m: 60, s: 1 };
+  return failureOf(cause, left ? at + [...left.matchAll(/(\d+)([dhms])/gi)].reduce((sum, [, count, unit]) => sum + count * seconds[unit.toLowerCase()], 0) * 1000 : null);
+}
 const statusCause = status => status === 529 ? "capacity" : status === 429 ? "rate-limit" : status === 404 ? MODEL_CAUSE : null;
 const typeCause = type => type === "overloaded_error" ? "capacity" : type === "rate_limit_error" ? "rate-limit" : type === "not_found_error" ? MODEL_CAUSE : null;
 // A CLI's stderr: the same provider-only rules, line by line; a line about a tool's failure is the tool's, not the model's.
-export function stderrInfraCause(stderr) {
-  return infraCause(String(stderr ?? "").split("\n").filter(line => !/\btool\b/i.test(line)).join("\n"));
-}
+const stderrFailure = (stderr, at) => messageFailure(String(stderr ?? "").split("\n").filter(line => !/\btool\b/i.test(line)).join("\n"), at);
+export const stderrInfraCause = stderr => stderrFailure(stderr)?.cause ?? null;
 // A Codex exec --json stream that failed its turn: a top-level error, a failed turn, or an error item
 // that is not a warning. Codex reports startup notices (unstable features, marketplace refresh) as
 // error items with severity "warning"; they do not fail the turn.
@@ -1489,21 +1499,43 @@ export function codexTurnFailed(events) {
 }
 // The failure a CLI's JSONL event stream (Codex exec --json, Claude stream-json) ended on: only its last CLI event counts
 // (an error, a failed turn, a retry or an error result) after the latest worker instance; anything later means it was not the end.
-export function streamFailureCause(stdout) {
+export const streamFailureCause = stdout => streamFailure(stdout)?.cause ?? null;
+export const cliFailure = (stdout, stderr, at = Date.now()) => streamFailure(stdout, at) ?? stderrFailure(stderr, at);
+// Claude Code writes its idle state after the result of every run, a failed one too.
+const isIdleNotice = event => event?.type === "system" && event.subtype === "session_state_changed";
+// Claude's latest word on the subscription limit in this run: the rejected window, or null. Other statuses come in ordinary work.
+function rejectedLimit(lines, end) {
+  for (let i = end; i >= 0; i--) {
+    let event; try { event = JSON.parse(lines[i]); } catch { continue; }
+    if (event?.type === "mono.worker-instance") return null;
+    if (event?.type === "rate_limit_event") return event.rate_limit_info?.status === "rejected" ? event.rate_limit_info : null;
+  }
+  return null;
+}
+function streamFailure(stdout, at) {
   const lines = String(stdout ?? "").split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!lines[i].trim()) continue;
     // A malformed tail is not a known failure.
     let event; try { event = JSON.parse(lines[i]); } catch { return null; }
     if (!event || typeof event !== "object") return null;
-    if (event.type === "turn.failed") return infraCause(event.error?.message);
-    if (event.type === "error") return infraCause(event.message);
-    if (event.type === "system" && event.subtype === "api_retry") return statusCause(event.error_status);
-    // A Claude result counts only by its provider status or error type, never by its text.
-    if (event.type === "result") return event.is_error === true ? statusCause(event.api_error_status) ?? typeCause(event.error?.type) : null;
+    if (isIdleNotice(event)) continue;
+    if (event.type === "turn.failed") return messageFailure(event.error?.message, at);
+    if (event.type === "error") return messageFailure(event.message, at);
+    if (event.type === "system" && event.subtype === "api_retry") return failureOf(statusCause(event.error_status));
+    // A Claude result counts only by its provider status or error type, never by its text; the text only tells a spent
+    // limit from a short 429. A run cut before its result ends on the refusal itself.
+    const cut = event.type === "rate_limit_event" || (event.type === "assistant" && event.message?.model === "<synthetic>");
+    if (event.type === "result" || cut) {
+      const cause = event.is_error === true ? statusCause(event.api_error_status) ?? typeCause(event.error?.type) : null;
+      if (cause !== "rate-limit" && !cut) return failureOf(cause);
+      const limit = rejectedLimit(lines, i);
+      if (limit) return failureOf(USAGE_LIMIT, Number.isFinite(limit.resetsAt) ? limit.resetsAt * 1000 : null);
+      return failureOf(cause && USAGE_SPENT.test(String(event.result ?? "")) ? USAGE_LIMIT : cause);
+    }
     if (event.event === "result") {
       if (event.result?.status !== "ERROR") return null;
-      return /\binvalid model selection\b/i.test(String(event.result?.error ?? "")) ? MODEL_CAUSE : infraCause(event.result?.error);
+      return /\binvalid model selection\b/i.test(String(event.result?.error ?? "")) ? failureOf(MODEL_CAUSE) : messageFailure(event.result?.error, at);
     }
     // Any other event (more work, or a pack line such as a resumed worker instance) means the failure was not the end.
     return null;
@@ -1519,20 +1551,21 @@ function logTail(file, bytes, offset) {
   const text = buffer.toString("utf8");
   return start > offset ? text.slice(text.indexOf("\n") + 1) : text;
 }
-// Why a worker died, from the last 64 KB of its attempt log: capacity | rate-limit | network | model | other; null when
+// Why a worker died, from the last 64 KB of its attempt log: capacity | rate-limit | usage-limit | network | model | other; null when
 // unreadable. `model`: the run ended on an error result and Claude Code's stderr beside the log named the model unknown.
-export function workerDeathCause(logFile, bytes = 64 * 1024, { logOffset = 0, stderrOffset = 0 } = {}) {
+export const workerDeathCause = (logFile, bytes, offsets) => workerDeath(logFile, bytes, offsets)?.cause ?? null;
+// The same with `resetsAt`: when a spent limit resets (epoch ms), null when the refusal names no such time.
+export function workerDeath(logFile, bytes = 64 * 1024, { logOffset = 0, stderrOffset = 0 } = {}, at = Date.now()) {
   let text;
   try { text = logTail(logFile, bytes, logOffset); } catch { return null; }
-  const found = streamFailureCause(text);
+  const found = streamFailure(text, at);
   if (found) return found;
   try {
-    const last = text.split("\n").filter(line => line.trim()).at(-1);
-    const event = last ? JSON.parse(last) : null;
+    const event = text.split("\n").filter(line => line.trim()).map(line => { try { return JSON.parse(line); } catch { return null; } }).findLast(item => !isIdleNotice(item));
     if (logFile.endsWith(".jsonl") && event?.type === "result" && event.is_error === true &&
-        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes, stderrOffset))) return MODEL_CAUSE;
+        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes, stderrOffset))) return failureOf(MODEL_CAUSE);
   } catch {}
-  return "other";
+  return failureOf("other");
 }
 // The orchestrator state root of this host: MONO_WORKFLOW_STATE_ROOT, otherwise ~/.mono-agent-workflow.
 export function stateRoot(env = process.env, home = os.homedir()) {

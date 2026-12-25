@@ -524,6 +524,7 @@ const programErrors = (name, program = name) => ({
   model: `выбранная модель недоступна в ${program}`,
   capacity: `модель ${name} временно перегружена`,
   'rate-limit': `достигнут лимит запросов ${name}`,
+  'usage-limit': `кончился лимит подписки ${name}`,
   network: `ошибка сети при запуске ${name}`,
 });
 const claudeErrors = programErrors('Claude', 'Claude Code');
