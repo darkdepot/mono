@@ -4,12 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMain, readJson } from './runtime.mjs';
 import { allowedFlags, commandFlags } from './orchestrator/command-state.mjs';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/qa-stand/', import.meta.url)), KEY = 'MONO-9001', MARKER = 'stand.json';
 const USAGE = `Usage: qa-stand.mjs up --copy <checkout of the tested build>
+       qa-stand.mjs compare --stand <folder> --test <scripts/x.test.mjs> [--name <test name>]
        qa-stand.mjs down --stand <folder printed by up> [--keep <evidence folder>]`;
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const json = value => JSON.stringify(value, null, 2) + '\n';
@@ -46,13 +47,12 @@ AFK
 
 function layout(dir) {
   const home = path.join(dir, 'home'), data = path.join(dir, 'data'), repo = path.join(dir, 'mono');
-  return { dir, home, data, repo, out: path.join(dir, 'out'), bin: path.join(dir, 'bin'), codex: path.join(dir, 'codex'), root: path.join(home, '.mono-agent-workflow/orchestrator/mono-stand'),
+  return { dir, home, data, repo, out: path.join(dir, 'out'), bin: path.join(dir, 'bin'), codex: path.join(home, '.codex'), root: path.join(home, '.mono-agent-workflow/orchestrator/mono-stand'),
     decisions: path.join(home, '.mono-agent-workflow/decisions'), config: path.join(repo, '.agents/mono-workflow.config.json') };
 }
-function standEnv(s) {
-  return { HOME: s.home, CODEX_HOME: s.codex, GH_CONFIG_DIR: path.join(s.home, '.config/gh'), TMPDIR: path.join(s.data, 'tmp'), STAND_DATA: s.data, MONO_HOST: 'cli', PATH: `${s.bin}:${process.env.PATH}`,
-    GIT_PAGER: 'cat', PAGER: 'cat', ...Object.fromEntries(['AUTHOR', 'COMMITTER'].flatMap(who => [[`GIT_${who}_NAME`, 'QA stand'], [`GIT_${who}_EMAIL`, 'qa@example.invalid']])) };
-}
+// As on an ordinary computer: logins and Git identity are files of the home, not variables that tests of the product would inherit.
+const standEnv = s => ({ HOME: s.home, TMPDIR: path.join(s.data, 'tmp'), STAND_DATA: s.data, MONO_HOST: 'cli', PATH: `${s.bin}:${process.env.PATH}` });
+const GITCONFIG = '[user]\n\tname = QA stand\n\temail = qa@example.invalid\n[core]\n\tpager = cat\n';
 const cleanEnv = s => ({ ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !FOREIGN.test(name))), ...standEnv(s) });
 
 // The product config of the build itself. Only what needs the real GitHub or another engine's login changes.
@@ -82,6 +82,10 @@ const checklist = (s, head, changed) => `# Сверка главного сце�
 | PR | Черновик открыт один раз, описание заполнено; проверка \`validate\` нарисована заглушкой и ничего не доказывает | \`${s.data}/gh-state.json\`, \`${s.data}/gh-calls.jsonl\` |
 | Остаток процессов | После снятия попытки самим Mono список пуст | вывод \`down\`, с \`--keep\` файл \`leftovers.json\` |
 
+Красную строку полной проверки не относи к сборке сразу. Повтори её файл тремя способами на этой же сборке без правок исполнителя:
+\`node ${q(fileURLToPath(import.meta.url))} compare --stand ${s.dir} --test scripts/<файл>.test.mjs --name '<имя теста>'\`
+Ответ называет причину: сборка, песочница, стенд или не повторилось. Песочница и стенд это сбой среды: пиши его отдельной строкой с этим ответом. Но если из-за песочницы исполнитель не может закончить задачу, это ошибка сборки.
+
 Отличия настроек от продукта: ${changed.join('; ')}.
 `;
 
@@ -94,14 +98,15 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
   write(path.join(s.dir, MARKER), json({ stand: 'mono-qa-stand', head, pack, issue: KEY }));
   try {
     const env = cleanEnv(s), run = (command, args, cwd = s.dir) => execFileSync(command, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    for (const dir of [s.out, path.join(s.data, 'tmp'), path.join(s.root, 'reports'), s.codex, env.GH_CONFIG_DIR]) fs.mkdirSync(dir, { recursive: true });
+    for (const dir of [s.out, path.join(s.data, 'tmp'), path.join(s.root, 'reports'), s.codex, path.join(s.home, '.config/gh')]) fs.mkdirSync(dir, { recursive: true });
     fs.mkdirSync(s.decisions, { recursive: true, mode: 0o700 });
+    write(path.join(s.home, '.gitconfig'), GITCONFIG);
 
     // The product: a clone of the build with its own origin. Its address looks like GitHub, git-remote-stand serves the local one.
     const origin = path.join(s.data, 'origin.git'), node = `${q(process.execPath)} ${q(FIXTURES)}`;
     write(path.join(s.bin, 'git-remote-stand'), `#!/bin/sh\nexec git remote-ext "$1" ${q(`git %s ${origin}`)}\n`, 0o755);
     write(path.join(s.bin, 'gh'), `#!/bin/sh\nSTAND_DATA=${q(s.data)} exec ${node}gh.mjs "$@"\n`, 0o755);
-    write(path.join(s.bin, 'codex'), `#!/bin/sh\n${q(process.execPath)} -e 'require("fs").appendFileSync(process.argv[1], JSON.stringify({ at: new Date(), pid: process.ppid, cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n")' -- ${q(path.join(s.out, 'codex-args.jsonl'))} "$@" 2>/dev/null\nCODEX_HOME=${q(s.codex)} exec ${q(realCodex)} "$@"\n`, 0o755);
+    write(path.join(s.bin, 'codex'), `#!/bin/sh\n${q(process.execPath)} -e 'require("fs").appendFileSync(process.argv[1], JSON.stringify({ at: new Date(), pid: process.ppid, cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n")' -- ${q(path.join(s.out, 'codex-args.jsonl'))} "$@" 2>/dev/null\n[ "$HOME" = ${q(os.userInfo().homedir)} ] && export HOME=${q(s.home)}\n[ "$CODEX_HOME" = ${q(path.dirname(login))} ] && unset CODEX_HOME\nexec ${q(realCodex)} "$@"\n`, 0o755);
     // Login shells of the worker reorder PATH; the stand commands stay first.
     for (const name of ['.zshenv', '.zprofile', '.bash_profile', '.profile']) write(path.join(s.home, name), `export PATH=${q(s.bin)}:"$PATH"\n`);
     // --no-local: a background repack of the source must not pull files from under the copy.
@@ -171,6 +176,40 @@ export function standProcesses(dir) {
 }
 const signal = (rows, name) => { for (const { pid } of rows) try { process.kill(pid, name); } catch {} };
 
+export function cause({ plain, sandbox, stand }) {
+  const red = ({ exit, passed }) => exit !== 0 || !passed;
+  if (red(plain)) return 'сборка: красный и без песочницы, либо такого теста нет';
+  if (red(sandbox)) return 'песочница: вне её на этой же сборке зелёный';
+  return red(stand) ? 'стенд: в обычной копии зелёный и в песочнице' : 'не повторилось: правка исполнителя или случайный сбой';
+}
+
+// One test of the build, untouched by the worker: in a plain copy, in the sandbox of its full verification, and in that sandbox on the stand.
+export async function compare({ stand, test, name }) {
+  const s = layout(fs.realpathSync(stand)), { pack, head } = readJson(path.join(s.dir, MARKER)), copy = path.join(s.data, 'compare'), home = path.join(s.data, 'plain-home');
+  if (!fs.existsSync(copy)) execFileSync('git', ['clone', '-q', '--no-local', pack, copy]);
+  execFileSync('git', ['checkout', '-q', '--detach', head], { cwd: copy });
+  write(path.join(home, '.gitconfig'), GITCONFIG);
+  const module = path.join(copy, 'scripts/host-verification-sandbox.mjs'), own = fs.existsSync(module) ? await import(pathToFileURL(module)) : null;
+  const plain = { ...cleanEnv(s), HOME: home, TMPDIR: os.tmpdir(), PATH: process.env.PATH }, result = { test, name, head };
+  for (const key of ['STAND_DATA', 'MONO_HOST']) delete plain[key];
+  for (const [place, base, boxed] of [['plain', plain, false], ['sandbox', plain, true], ['stand', cleanEnv(s), true]]) {
+    let env = { ...base }, command = [process.execPath, '--test', ...(name ? [`--test-name-pattern=${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`] : []), test], temp;
+    delete env.MONO_HOST;
+    // Builds without a sandbox of their own let the worker verify inside the one of Codex.
+    if (boxed && own) {
+      temp = own.createHostVerificationTemp(); env = { ...env, TMPDIR: temp, TMP: temp, TEMP: temp };
+      const box = own.hostVerificationSandbox(copy, temp); command = [box.command, ...box.args, ...command];
+    } else if (boxed) { command = [path.join(s.bin, 'codex'), 'sandbox', '--', ...command]; env.CODEX_HOME = s.codex; }
+    const run = spawnSync(command[0], command.slice(1), { cwd: copy, env, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 600_000 }), output = run.stdout + run.stderr;
+    if (temp) fs.rmSync(temp, { recursive: true, force: true });
+    const passed = Number(/^(?:ℹ|#) pass (\d+)/m.exec(output)?.[1] ?? 0), log = path.join(s.out, `compare-${path.basename(test, '.test.mjs')}-${place}.log`);
+    write(log, output); result[place] = { exit: run.status, passed, log };
+  }
+  result.cause = cause(result);
+  fs.appendFileSync(path.join(s.out, 'compare.jsonl'), JSON.stringify(result) + '\n');
+  return result;
+}
+
 export async function down({ stand, keep, settleMs = 30_000 }) {
   const s = layout(fs.realpathSync(stand)), marker = path.join(s.dir, MARKER);
   if (!fs.existsSync(marker) || readJson(marker).stand !== 'mono-qa-stand') throw new Error(`not a QA stand: ${stand}`);
@@ -190,8 +229,8 @@ export async function down({ stand, keep, settleMs = 30_000 }) {
   if (keep) {
     const target = path.join(path.resolve(keep), 'stand');
     for (const [from, to] of [['CHECK.md', 'CHECK.md'], ['out', 'out'], ...['linear-state.json', 'linear-calls.jsonl', 'gh-state.json', 'gh-calls.jsonl'].map(name => [`data/${name}`, name]),
-      ...['workers.json', 'logs', 'reports', 'dispatch', 'consumed'].map(name => [path.relative(s.dir, path.join(s.root, name)), `root/${name}`])])
-      if (fs.existsSync(path.join(s.dir, from))) fs.cpSync(path.join(s.dir, from), path.join(target, to), { recursive: true });
+      ['home/.mono-agent-workflow/evidence/mono-stand', 'evidence'], ...['workers.json', 'logs', 'reports', 'dispatch', 'consumed'].map(name => [path.relative(s.dir, path.join(s.root, name)), `root/${name}`])])
+      if (fs.existsSync(path.join(s.dir, from))) fs.cpSync(path.join(s.dir, from), path.join(target, to), { recursive: true, filter: file => !/\/(warm|codex-home[^/]*|auth\.json)$/.test(file) });
     write(path.join(target, 'leftovers.json'), json(summary));
   }
   fs.rmSync(s.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -201,11 +240,11 @@ export async function down({ stand, keep, settleMs = 30_000 }) {
 
 if (isMain(import.meta.url)) {
   try {
-    const [command, ...argv] = process.argv.slice(2), args = commandFlags(argv), [need, run] = { up: ['copy', up], down: ['stand', down] }[command] ?? [];
+    const [command, ...argv] = process.argv.slice(2), args = commandFlags(argv), [need, run] = { up: ['copy', up], compare: ['test', compare], down: ['stand', down] }[command] ?? [];
     if (!run || args.help) { console.log(USAGE); if (!run && !args.help) process.exitCode = 1; }
     else {
-      allowedFlags(args, command === 'up' ? ['copy'] : ['stand', 'keep']);
-      if (!args[need]) throw new Error(`не хватает --${need}\n${USAGE}`);
+      allowedFlags(args, { up: ['copy'], compare: ['stand', 'test', 'name'], down: ['stand', 'keep'] }[command]);
+      if (!args[need] || (need !== 'copy' && !args.stand)) throw new Error(`не хватает --${args[need] ? 'stand' : need}\n${USAGE}`);
       console.log(json(await run(args)).trim());
     }
   } catch (error) { console.error(`qa-stand: ${error.message}`); process.exitCode = 1; }

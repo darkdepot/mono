@@ -5,7 +5,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { down, standProcesses, up } from './qa-stand.mjs';
+import { cause, down, standProcesses, up } from './qa-stand.mjs';
 
 const pack = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const KEY = 'MONO-9001';
@@ -23,7 +23,7 @@ for (const name of ['.agents', '.claude-plugin', '.codex-plugin', 'scripts', 'sk
 for (const args of [['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'build']])
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: copy, stdio: 'ignore' });
 fs.writeFileSync(path.join(codexHome, 'auth.json'), '{"owner":"login"}');
-fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\necho "home=$CODEX_HOME"\n', { mode: 0o755 });
+fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\necho "home=${CODEX_HOME:-$HOME/.codex}"\n', { mode: 0o755 });
 Object.assign(process.env, { PATH: `${bin}:${process.env.PATH}`, CODEX_HOME: codexHome, GH_TOKEN: 'owner' });
 
 async function raise(t) {
@@ -56,20 +56,23 @@ test('the stand keeps comments, opens a PR on its own origin and is removed with
   assert.equal(sh(stand, 'gh repo delete qa-stand/mono').status, 1);
 
   // Commands of the scenario never see the owner's home, login variables or Codex settings.
-  const seen = sh(stand, 'echo "$HOME|$GH_TOKEN|${OPENAI_API_KEY-unset}|${MONO_HOUSEKEEP_BACKGROUND-unset}"; CODEX_HOME=/elsewhere codex exec "две строки"', { MONO_HOUSEKEEP_BACKGROUND: '0', GH_TOKEN: 'owner', OPENAI_API_KEY: 'set after up' });
+  const seen = sh(stand, 'echo "$HOME|$GH_TOKEN|${OPENAI_API_KEY-unset}|${MONO_HOUSEKEEP_BACKGROUND-unset}"; CODEX_HOME=' + codexHome + ' codex exec "две строки"', { MONO_HOUSEKEEP_BACKGROUND: '0', GH_TOKEN: 'owner', OPENAI_API_KEY: 'set after up' });
   assert.match(seen.stdout, new RegExp(`^${stand}/home\\|\\|unset\\|unset\n`));
-  assert.ok(seen.stdout.includes(`home=${stand}/codex`));
+  assert.ok(seen.stdout.includes(`home=${stand}/home/.codex`));
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stand, 'out/codex-args.jsonl'), 'utf8')).args, ['exec', 'две строки']);
-  assert.match(fs.readFileSync(path.join(stand, 'codex/config.toml'), 'utf8'), /apps = false\nplugins = false/);
+  assert.match(fs.readFileSync(path.join(stand, 'home/.codex/config.toml'), 'utf8'), /apps = false\nplugins = false/);
 
+  const evidence = path.join(stand, 'home/.mono-agent-workflow/evidence/mono-stand'), role = path.join(evidence, 'codex-home-code-review');
+  for (const folder of [path.join(evidence, 'verification/warm'), role]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(evidence, 'verification/run.log'), 'full verification'); fs.symlinkSync(path.join(codexHome, 'auth.json'), path.join(role, 'auth.json'));
   const stray = spawn('sleep', ['300'], { cwd: path.join(stand, 'mono'), detached: true, stdio: 'ignore' });
   const keep = path.join(dir, 'evidence'), result = await down({ stand, keep, settleMs: 0 });
   if (spawnSync('lsof', ['-v']).status !== null) assert.ok(result.leftovers.some(row => row.pid === stray.pid), 'a leftover process is reported');
   else stray.kill();
   assert.deepEqual([result.removed, result.alive, fs.existsSync(stand), standProcesses(stand)], [true, 0, false, []]);
   assert.equal(fs.readFileSync(path.join(codexHome, 'auth.json'), 'utf8'), '{"owner":"login"}', 'the owner login survives');
-  for (const name of ['CHECK.md', 'linear-state.json', 'gh-calls.jsonl', 'out/codex-args.jsonl', 'leftovers.json']) assert.ok(fs.existsSync(path.join(keep, 'stand', name)), name);
-  assert.ok(!fs.existsSync(path.join(keep, 'stand/codex')), 'no login in the evidence');
+  for (const name of ['CHECK.md', 'linear-state.json', 'gh-calls.jsonl', 'out/codex-args.jsonl', 'leftovers.json', 'evidence/verification/run.log']) assert.ok(fs.existsSync(path.join(keep, 'stand', name)), name);
+  assert.deepEqual(fs.readdirSync(keep, { recursive: true }).filter(name => /auth\.json|codex-home|warm/.test(name)), [], 'no login in the evidence');
 });
 
 test('the build starts its own worker from the ready task and the attempt is retired by down', async t => {
@@ -84,6 +87,12 @@ test('the build starts its own worker from the ready task and the attempt is ret
   assert.ok(args.includes(`model="${model}"`), args.join(' '));
   const result = await down({ stand: f.stand });
   assert.deepEqual([result.leftovers, result.removed, result.alive], [[], true, 0]);
+});
+
+test('compare tells a broken build from its sandbox and from the stand', () => {
+  const green = { exit: 0, passed: 1 }, red = { exit: 1, passed: 0 }, missing = { exit: 0, passed: 0 };
+  assert.deepEqual([[red, red, red], [missing, missing, missing], [green, red, red], [green, green, red], [green, green, green]]
+    .map(([plain, sandbox, stand]) => cause({ plain, sandbox, stand }).split(':')[0]), ['сборка', 'сборка', 'песочница', 'стенд', 'не повторилось']);
 });
 
 test('down removes only a folder made by up', async () => {

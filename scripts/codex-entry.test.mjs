@@ -437,11 +437,9 @@ test('Round 2 regression: symlinked CODEX_HOME (/tmp vs /private/tmp) canonicali
   fs.symlinkSync(f.codexHome, symlinkAlias);
   const pairs = [[symlinkAlias, f.codexHome]];
   if (fs.existsSync('/tmp') && fs.realpathSync('/tmp') !== '/tmp') {
-    const rawTmpBase = fs.mkdtempSync('/tmp/mono-codex-tmp-');
-    t.after(() => fs.rmSync(rawTmpBase, { recursive: true, force: true }));
-    const rawCodex = path.join(rawTmpBase, 'codex-profile');
-    fs.mkdirSync(rawCodex, { recursive: true });
-    const realCodex = fs.realpathSync(rawCodex);
+    // A profile that does not exist yet: the test only names /tmp, its files stay in TMPDIR.
+    const rawCodex = `/tmp/${path.basename(f.tmp)}/codex-profile`;
+    const realCodex = path.join(fs.realpathSync('/tmp'), path.relative('/tmp', rawCodex));
     assert.notEqual(rawCodex, realCodex, 'expected /tmp and /private/tmp paths to differ on macOS');
     pairs.push([rawCodex, realCodex]);
   }
