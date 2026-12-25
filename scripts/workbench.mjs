@@ -22,7 +22,9 @@ const validId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 function rawBytes(file, before = Infinity) {
   const info = stat(file);
-  need(info?.isFile() && fs.realpathSync(file) === file && info.mtimeMs < before,
+  need(!info?.isSymbolicLink() && (!info || fs.realpathSync(file) === file),
+    'путь к файлу идёт через символическую ссылку (на Mac так устроен и /tmp): укажите настоящий путь, его покажет realpath');
+  need(info?.isFile() && info.mtimeMs < before,
     'нет обычного файла, подготовленного до старта сессии');
   return fs.readFileSync(file);
 }

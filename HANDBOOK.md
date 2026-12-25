@@ -2847,8 +2847,10 @@ a duplicate write but cannot confirm publication. When Claude Code persists a
 large `RetrieveEntities` comments response to a file instead of inline JSON, Workbench does
 not permanently block the helper or parent; it rejects writes and read-back
 until comments are reread from the first page in smaller `limit` pages.
-In Workbench both forms of QA report require a successful SubagentHandback
-receipt before publication. A pause needs a separate continuation.
+In Workbench a QA report is ready for publication after a successful
+SubagentHandback receipt or when it is the helper's final message, recorded with
+`end_turn` and no later work. A handback that was refused or left unanswered
+does not count. A pause needs a separate continuation.
 
 ## Validation
 
