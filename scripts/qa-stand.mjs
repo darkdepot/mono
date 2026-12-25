@@ -93,6 +93,10 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
   const pack = fs.realpathSync(copy), head = execFileSync('git', ['-C', pack, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const login = path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'), 'auth.json');
   const realCodex = spawnSync('/bin/sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim() || 'codex';
+  // A signal takes the same way out as an error; the stand is removed before the process ends.
+  let stopped; const stop = name => { stopped = name; }, signals = ['SIGINT', 'SIGTERM'];
+  const proceed = () => { if (stopped) throw new Error(`up was stopped by ${stopped}`); };
+  for (const name of signals) process.on(name, stop);
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   const s = layout(fs.realpathSync(fs.mkdtempSync(path.join(base, 's'))));
   write(path.join(s.dir, MARKER), json({ stand: 'mono-qa-stand', head, pack, issue: KEY }));
@@ -136,7 +140,7 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
     const log = fs.openSync(path.join(s.out, 'linear.log'), 'a'), portFile = path.join(s.data, 'port');
     spawn(process.execPath, [path.join(FIXTURES, 'linear.mjs'), s.data], { cwd: s.dir, env, detached: true, stdio: ['ignore', log, log] }).unref();
     fs.closeSync(log);
-    for (let n = 0; !fs.existsSync(portFile) || !fs.readFileSync(portFile, 'utf8'); n++) { if (n > 600) throw new Error(`the Linear stub did not start: ${s.out}/linear.log`); await sleep(50); }
+    for (let n = 0; !fs.existsSync(portFile) || !fs.readFileSync(portFile, 'utf8'); n++) { if (n > 600) throw new Error(`the Linear stub did not start: ${s.out}/linear.log`); await sleep(50); proceed(); }
     if (fs.existsSync(login)) fs.symlinkSync(fs.realpathSync(login), path.join(s.codex, 'auth.json'));
     const git = path.join(s.repo, '.git');
     write(path.join(s.codex, 'config.toml'), `sandbox_mode = "workspace-write"\napproval_policy = "never"\n
@@ -150,15 +154,17 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
     write(path.join(s.dir, 'start.sh'), `#!/bin/bash
 # Starts the watcher and one live worker of the tested build.
 . ${q(path.join(s.dir, 'env.sh'))}; cd ${q(pack)} || exit 1
-nohup node ${script('watch-workers.mjs')} --root ${q(s.root)} > ${q(path.join(s.out, 'watcher.out'))} 2>&1 < /dev/null &
+# Its own process group (set -m): Node drops the protection of nohup, and the closing terminal hangs up the group of this script.
+set -m; node ${script('watch-workers.mjs')} --root ${q(s.root)} > ${q(path.join(s.out, 'watcher.out'))} 2>&1 < /dev/null & set +m
 node ${script('orchestrator/dispatch.mjs')} --issue ${KEY} --root ${q(s.root)} --config ${q(s.config)} --snapshot ${q(snapshot)} --skills-root ${q(path.join(pack, 'skills'))} --worker-writable-roots ${q(path.join(s.decisions, 'writable.json'))} --full-snapshot "$@" 2>&1 | tee ${q(path.join(s.out, 'dispatch.out'))}
 exit "\${PIPESTATUS[0]}"\n`, 0o755);
     write(path.join(s.dir, 'CHECK.md'), checklist(s, head, changed));
+    await new Promise(setImmediate); proceed(); // The commands above are synchronous: a signal that came meanwhile is delivered here.
     return { stand: s.dir, head, start: path.join(s.dir, 'start.sh'), env: path.join(s.dir, 'env.sh'), check: path.join(s.dir, 'CHECK.md'), login: fs.existsSync(login) };
   } catch (error) {
     await down({ stand: s.dir }).catch(() => {});
     throw new Error([error.message, error.stderr].filter(Boolean).join('\n'));
-  }
+  } finally { for (const name of signals) process.off(name, stop); }
 }
 
 // Every process whose command or working folder is inside the stand, with its children; never the caller's own chain.

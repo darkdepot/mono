@@ -224,11 +224,20 @@ export function verifyReleaseDir(releaseDir, { expectedCommit = null, expectedMa
   return { ok: true, releaseDir: realDir, manifest };
 }
 
+// A killed publish cannot clean up after itself; the pid in the name tells its leftovers from live work.
+function dropDeadStaging(rootDir) {
+  for (const name of fs.readdirSync(rootDir)) {
+    const pid = /^\.(?:staging-[0-9a-f]{12}-(\d+)-[0-9a-f]{8}|archive-[0-9a-f]{12}-(\d+)-[0-9a-f]{8}\.tar)$/.exec(name)?.slice(1).find(Boolean);
+    if (pid && !isPidAlive(Number(pid))) try { fs.rmSync(path.join(rootDir, name), { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
 export function stageReleaseVersion({ repo, tag, commit = null, releasesRoot = defaultReleasesRoot(), env = process.env, now = () => new Date().toISOString(), beforeRename = null } = {}) {
   if (!path.isAbsolute(repo ?? '')) throw new Error('нужен абсолютный путь --repo');
   if (!TAG_RE.test(tag ?? '')) throw new Error('нужен тег выпуска формата v<VERSION>');
   const rootDir = realOrResolved(releasesRoot);
   durableDirectory(rootDir);
+  dropDeadStaging(rootDir);
 
   const expected = readReleaseTree(repo, tag, env);
   if (commit && expected.sha.toLowerCase() !== commit.toLowerCase()) throw new Error(`тег ${tag} указывает на ${expected.sha}, ожидался ${commit}`);

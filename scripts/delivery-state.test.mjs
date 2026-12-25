@@ -106,7 +106,7 @@ test('pre-rename stage fixture: queued certificate comments are refused and the 
     assert.equal(publishedCode.capsule.open_queue?.length ?? 0, 0, 'the code exit publishes no queue; the worker posts its comment');
     const printed = spawnSync(process.execPath, [path.join(checkout, 'scripts/delivery-state.mjs'), 'comment', '--report', codeFile], { encoding: 'utf8' });
     assert.equal(printed.status, 0, printed.stderr);
-    assert.match(printed.stdout, /\nНе проверено\n/);
+    assert.match(printed.stdout, /\nДоказательства\n/);
     assert.doesNotMatch(printed.stdout, /delivery-state comment: pass/);
     assert.throws(() => publishPhase(ready, path.join(reports, 'MONO-993-phase-preflight.json')), /queued writes no longer exist/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
