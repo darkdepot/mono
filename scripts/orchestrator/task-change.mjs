@@ -206,7 +206,7 @@ export function acceptedReceipt(receipts, context, restoredDigest, pins, pack, p
 }
 
 export async function markTaskChange(request) {
-  const { root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile } = request;
+  const { issue, attempt, entry, entrySha256, decisionUrl, commentsFile } = request, root = currentName(request.root);
   requireThat(typeof root === "string" && path.isAbsolute(root) && fs.statSync(root).isDirectory() &&
     typeof commentsFile === "string" && path.isAbsolute(commentsFile) && positive(attempt) && positive(entry) && sha(entrySha256),
   "mark requires {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths");

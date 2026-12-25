@@ -73,7 +73,7 @@ function checkVideoPlan(launch, dir) {
     return;
   }
   need(launch.kind === 'behavior' && text(launch.mainVideo) && path.isAbsolute(launch.mainVideo)
-    && path.resolve(launch.mainVideo) === launch.mainVideo && launch.mainVideo.startsWith(dir + path.sep)
+    && path.resolve(launch.mainVideo) === launch.mainVideo && currentName(launch.mainVideo).startsWith(dir + path.sep)
     && launch.videoOmissionReason === null, 'a behavior pass requires an absolute main video path in the pass folder');
 }
 

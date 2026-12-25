@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { installCodexStableEntry } from './codex-entry.mjs';
 import { commentsPath, decisionRoots, evidenceStorage, readProductCatalogs, recordProductCatalog, workerGrants } from './decision-storage.mjs';
 import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
-import { currentName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder } from './mono-home.mjs';
+import { currentName, currentNames, folderProduct, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder } from './mono-home.mjs';
 import { atomicJson, durableDirectory, findMonoStateRoot, readJson } from './runtime.mjs';
 
 const OLD = '.mono-agent-workflow', NEW = '.mono', PRODUCT = 'mono-agent-workflow';
@@ -86,6 +86,8 @@ test('only the own link of Mono is rewritten', t => {
   assert.equal(currentName(at(OLD, 'foreign/x')), at(NEW, 'foreign/x'));
   for (const value of [undefined, null, '', 'relative']) assert.equal(currentName(value), value);
   assert.equal(findMonoStateRoot(at(OLD, 'orchestrator/demo')), at(NEW));
+  assert.deepEqual(currentNames({ a: [at(OLD, 'x'), 1, null], b: { c: 'text' } }), { a: [at(NEW, 'x'), 1, null], b: { c: 'text' } });
+  assert.deepEqual([OLD, NEW].map(name => folderProduct(currentName(at(name, 'orchestrator', PRODUCT)))), [PRODUCT, PRODUCT]);
   durableDirectory(at(NEW, 'logs'));
   assert.ok(fs.existsSync(at(NEW, '.metadata_never_index')));
 });

@@ -25,10 +25,11 @@ export const isMonoHomeName = name => PAIRS[0].includes(name);
 // The folder of one product inside `orchestrator`. Mono's own product shares it with the installer: `mono` on a new
 // machine, `mono-agent-workflow` where that folder already exists.
 export function productFolder(orchestrator, product) {
-  const [name, old] = PAIRS[1].map(item => path.join(orchestrator, item));
   if (product !== PAIRS[1][1]) return path.join(orchestrator, product);
+  const [name, old] = PAIRS[1].map(item => path.join(orchestrator, item));
   return fs.lstatSync(old, { throwIfNoEntry: false }) && !linksTo(old, name) ? old : name;
 }
+export const folderProduct = folder => path.basename(folder) === PAIRS[1][0] ? PAIRS[1][1] : path.basename(folder);
 export const installerFolder = home => productFolder(path.join(monoHome(home), 'orchestrator'), PAIRS[1][1]);
 
 // Rewrites a path that goes through Mono's own link to the real folder name. Any other link stays as written.
@@ -43,6 +44,13 @@ export function currentName(file) {
     if (linksTo(at(parts[i]), at(other))) parts[i] = other;
   }
   return parts.join(path.sep);
+}
+
+// The same for every path inside a saved record. Records keep the names they were written with, so compare copies.
+export function currentNames(value) {
+  if (Array.isArray(value)) return value.map(currentNames);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, currentNames(item)]));
+  return currentName(value);
 }
 
 // Lets a machine with the old folder open it as ~/.mono too. Mono works without the link, so a failure is not an error.

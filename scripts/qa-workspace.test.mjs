@@ -129,6 +129,16 @@ test('a repeat keeps a finished copy and a folder Mono did not create', async t 
   assert.equal(fs.existsSync(path.join(f.dir, `copy-${f.opened.launch.id}-foreign.json`)), false);
 });
 
+test('MONO-1252: a pass started before the Mono folder moved keeps its workspace, and cleanup still removes it', t => {
+  const f = makeFixture(t), pass = { issue: f.issue, head: f.head, scope: 'task', launchId: f.opened.launch.id };
+  const workspace = ensureQaWorkspace({ root: f.root, ...pass }), next = path.join(f.scratch, '.mono');
+  fs.renameSync(f.stateRoot, next); fs.symlinkSync('.mono', f.stateRoot);
+  const root = f.root.replace(f.stateRoot, next), moved = workspace.replace(f.stateRoot, next);
+  assert.equal(ensureQaWorkspace({ root, ...pass }), moved);
+  assert.equal(cleanQaWorkspace({ root, ...pass }).action, 'remove');
+  assert.equal(fs.existsSync(moved), false);
+});
+
 test('4: pause and resume preserve workspace and contents; second copy reuses same workspace', t => {
   const f = makeFixture(t), first = JSON.parse(f.copy().stdout);
   const buildNote = path.join(first.workspace, 'DerivedData', 'build.marker');

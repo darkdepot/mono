@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, lockTreeDead, syncDir, processInfo, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { currentName, currentNames } from "./mono-home.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
@@ -21,7 +22,7 @@ export const roundsDirectory = (root, issue, attempt) => path.join(root, "consum
 export const collectorLock = (root, issue, attempt) => path.join(root, "reports", `${issue}-collector-a${attempt}.lock`);
 export const requestDigest = request => digest({ ...request, collect: false });
 export function receiptMatchesCollection(receipt, collectionId, pins) {
-  return !!receipt && receipt.collectionId === collectionId && canonical(receipt.pins ?? null) === canonical(pins ?? null);
+  return !!receipt && receipt.collectionId === collectionId && canonical(currentNames(receipt.pins ?? null)) === canonical(currentNames(pins ?? null));
 }
 export function directoryEntries(directory) {
   try { return fs.readdirSync(directory); }
@@ -161,11 +162,11 @@ export function quarantineEvidence(evidenceRoot, file) {
   const target = path.join(evidenceRoot, "quarantine", `${Date.now()}-${path.basename(file)}`);
   fs.mkdirSync(path.dirname(target), { recursive: true }); fs.renameSync(file, target);
 }
-const attemptOf = (receiptPins, pinsFile) => typeof receiptPins === "string" && path.dirname(receiptPins) === path.dirname(pinsFile);
+const attemptOf = (receiptPins, pinsFile) => typeof receiptPins === "string" && path.dirname(currentName(receiptPins)) === path.dirname(currentName(pinsFile));
 // MONO-502: the review gate reads history receipts of earlier attempts of the same issue (their record carries over),
 // so in history any receipt of the issue is judged and kept like this attempt's own.
 const issueOf = file => /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(file)))?.[1];
-const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string" && path.dirname(path.dirname(receiptPins)) === path.dirname(path.dirname(pinsFile)) &&
+const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string" && path.dirname(path.dirname(currentName(receiptPins))) === path.dirname(path.dirname(currentName(pinsFile))) &&
   !!issueOf(pinsFile) && issueOf(receiptPins) === issueOf(pinsFile);
 // Sandboxed runs protect this attempt and the issue history it consumes.
 // Legacy root-wide snapshots retain their original settlement semantics.
@@ -975,7 +976,7 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
 }
 function retiredHostRun(root, registry, pinsFile) {
   const named = typeof pinsFile === "string" && /^([A-Z][A-Z0-9]*-\d+)-a([1-9][0-9]*)$/u.exec(path.basename(path.dirname(pinsFile)));
-  return named && hostRunRoot(pinsFile) === root && registry[named[1]]?.attempt !== Number(named[2]);
+  return named && hostRunRoot(currentName(pinsFile)) === currentName(root) && registry[named[1]]?.attempt !== Number(named[2]);
 }
 // A marker is recovered by its attempt's collector (recoverHostRun once its gate is dead). An attempt no longer in the
 // registry has no collector left: the next opening settles its marker here, under launch.lock. Only a marker that names

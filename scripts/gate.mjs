@@ -30,7 +30,7 @@ import {
 } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, pinsHistoryFloorNs, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
-import { monoHome } from "./mono-home.mjs";
+import { currentName, currentNames, monoHome } from "./mono-home.mjs";
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -218,7 +218,7 @@ const openDefects = record => openItems(leftover(record));
 // Rounds are counted across attempts of the same issue from receipt history; a task change continues the record. The strict path
 // keeps the count across attempts; the fast path has one round per contract (onContract: rounds on the current one).
 // receipts: history in evidenceRoot, any producer or issue. reuse: a completed round on this exact head.
-const sameAttempt = (file, pinsFile) => typeof file === 'string' && path.dirname(file) === path.dirname(pinsFile);
+const sameAttempt = (file, pinsFile) => typeof file === 'string' && path.dirname(currentName(file)) === path.dirname(currentName(pinsFile));
 // MONO-483: a not-reviewed receipt names its cause; an old one without it counts as the work's own.
 const notReviewedCause = receipt => receipt.review.cause === 'environment' ? 'environment' : 'review';
 // MONO-502: sources are spent receipts of earlier attempts of the same issue on the same branch (sourceReceipts):
@@ -233,7 +233,7 @@ export function reviewHistory(receipts, { pins, head, base, contractDigest, retr
     !sameAttempt(receipt.pins?.file, pins.file) && ancestor(receipt.base, base) && ancestor(receipt.head, head)).length;
   const same = receipt => receipt.base === base && receipt.review.contractDigest === contractDigest;
   // A not-reviewed streak belongs to one contract: a task change after restoring the CLIs may try again.
-  const onHead = mine.filter(receipt => receipt.head === head && receipt.pins.file === pins.file && receipt.review.outcome !== 'refused' &&
+  const onHead = mine.filter(receipt => receipt.head === head && currentName(receipt.pins.file) === currentName(pins.file) && receipt.review.outcome !== 'refused' &&
     receipt.review.contractDigest === contractDigest);
   let start = onHead.length;
   while (start > 0 && onHead[start - 1].review.outcome === 'not-reviewed') start--;
@@ -1783,7 +1783,7 @@ export function sourceReceipts(evidenceRoot, pinsFile, current, scannedEntries =
   if (!own || Number(own[2]) <= 1) return [];
   const earlierPins = earlierAttemptPinsFiles(pinsFile);
   if (!earlierPins.length) return [];
-  const dispatchDir = path.dirname(path.dirname(pinsFile));
+  const dispatchDir = path.dirname(path.dirname(currentName(pinsFile)));
   const pinsOf = new Map();
   const sameBranch = file => {
     if (!pinsOf.has(file)) {
@@ -1801,7 +1801,7 @@ export function sourceReceipts(evidenceRoot, pinsFile, current, scannedEntries =
   const entries = scannedEntries ?? receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(earlierPins), rejectHardLinks: false });
   return entries.flatMap(({ receipt }) => {
     const file = receipt?.pins?.file, key = attemptKey(file);
-    const earlier = key && path.dirname(path.dirname(file)) === dispatchDir && key[1] === own[1] && Number(key[2]) < Number(own[2]);
+    const earlier = key && path.dirname(path.dirname(currentName(file))) === dispatchDir && key[1] === own[1] && Number(key[2]) < Number(own[2]);
     return earlier && receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true && receipt.risk === current.risk &&
       (receipt.critical ?? null) === (current.critical ?? null) && !receiptHasOpenHostRun(evidenceRoot, receipt) &&
       sameBranch(file) ? [receipt] : [];
@@ -2286,7 +2286,8 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     requireThat(canonical(receipt.prRemarks ?? null) === canonical(request.prRemarks?.length ? request.prRemarks : null), 'receipt prRemarks differ from the request');
     requireThat(canonical(receipt.workerVerification ?? null) === canonical(workerCheck ?? null), 'receipt workerVerification differs from the request');
     for (const [key, value] of Object.entries(binding)) {
-      requireThat(canonical(receipt[key]) === canonical(value), `receipt ${key} differs from dispatch request`);
+      const [saved, asked] = [receipt[key], value].map(item => canonical(key === "workerWritableRoots" ? currentNames(item ?? []).sort() : currentNames(item)));
+      requireThat(saved === asked, `receipt ${key} differs from dispatch request`);
     }
     requireThat(verificationCommandMatches(receipt.verification, request.verification), "receipt verification differs from dispatch request");
     // A delivered task change («Изменение задачи») changes the reviewed contract: an earlier round no longer counts.

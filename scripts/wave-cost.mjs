@@ -8,7 +8,7 @@ import process from "node:process";
 import { workerTransport, workerLog } from "./worker-transport.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "./token-usage.mjs";
 import { canonical, packLayout, REVIEW_PRODUCER } from "./runtime.mjs";
-import { monoHome } from "./mono-home.mjs";
+import { folderProduct, monoHome } from "./mono-home.mjs";
 
 const PHASE_USAGE_NOTE = "по фазам недоступно";
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/;
@@ -780,7 +780,7 @@ async function main() {
   const { worker, oldRule, logResults } = collectWorker(root, logs);
   const reports = loadJsonReports(root, args.issue);
   const ledger = ledgerEntries(root, args.issue);
-  const evidenceRoot = args.evidenceRoot || path.join(process.env.MONO_WORKFLOW_STATE_ROOT || monoHome(), "evidence", path.basename(root));
+  const evidenceRoot = args.evidenceRoot || path.join(process.env.MONO_WORKFLOW_STATE_ROOT || monoHome(), "evidence", folderProduct(root));
   // Attempts from before review moved into the gate have no such receipts: their logs hold the helper output.
   const autoreview = collectReviewReceipts(evidenceRoot, args.issue) ?? collectAutoreview(logResults);
   const orchestratorUsage = parseTranscriptUsage(args.orchestratorTranscript, args.issue);
