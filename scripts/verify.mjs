@@ -253,6 +253,7 @@ const steps = [
   { id: "skills-continuation", weight: 2, label: "node --test skills continuation", cmd: "node", cmdArgs: ["--test", "scripts/skills-continuation.test.mjs"] },
   { id: "sim-seats", weight: [10, 7, 10], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
   { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-workspace.test.mjs"] },
+  { id: "qa-stand", weight: 12, label: "node --test QA stand", cmd: "node", cmdArgs: ["--test", "scripts/qa-stand.test.mjs"] },
   { id: "qa-gpt-launch", weight: [5, 2, 6, 6], shards: 4, label: "node --test QA GPT launch", cmd: "node", cmdArgs: ["--test", "scripts/qa-gpt-launch.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },

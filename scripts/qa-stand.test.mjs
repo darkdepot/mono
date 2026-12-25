@@ -56,8 +56,8 @@ test('the stand keeps comments, opens a PR on its own origin and is removed with
   assert.equal(sh(stand, 'gh repo delete qa-stand/mono').status, 1);
 
   // Commands of the scenario never see the owner's home, login variables or Codex settings.
-  const seen = sh(stand, 'echo "$HOME|$GH_TOKEN|${MONO_HOUSEKEEP_BACKGROUND-unset}"; CODEX_HOME=/elsewhere codex exec "две строки"', { MONO_HOUSEKEEP_BACKGROUND: '0', GH_TOKEN: 'owner' });
-  assert.match(seen.stdout, new RegExp(`^${stand}/home\\|\\|`));
+  const seen = sh(stand, 'echo "$HOME|$GH_TOKEN|${OPENAI_API_KEY-unset}|${MONO_HOUSEKEEP_BACKGROUND-unset}"; CODEX_HOME=/elsewhere codex exec "две строки"', { MONO_HOUSEKEEP_BACKGROUND: '0', GH_TOKEN: 'owner', OPENAI_API_KEY: 'set after up' });
+  assert.match(seen.stdout, new RegExp(`^${stand}/home\\|\\|unset\\|unset\n`));
   assert.ok(seen.stdout.includes(`home=${stand}/codex`));
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stand, 'out/codex-args.jsonl'), 'utf8')).args, ['exec', 'две строки']);
   assert.match(fs.readFileSync(path.join(stand, 'codex/config.toml'), 'utf8'), /apps = false\nplugins = false/);

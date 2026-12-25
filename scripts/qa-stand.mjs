@@ -21,7 +21,7 @@ const FOREIGN = /^(CLAUDE|CODEX|MONO_|LINEAR|GH_|GITHUB_|GIT_|OPENAI|ANTHROPIC|A
 const ISSUE = `# ${KEY} Обрезка длинной строки для отчётов
 
 # Что сделать
-Добавь модуль \`scripts/clip-text.mjs\` с функцией \`clipText(text, limit)\`: строка не длиннее \`limit\` возвращается как есть, длинная обрезается до \`limit\` символов вместе с «…» на конце. Рядом тест \`scripts/clip-text.test.mjs\` и строка в \`changelog.d/${KEY}.md\`, которая заканчивается на \`(${KEY})\`.
+Добавь модуль \`scripts/clip-text/clip-text.mjs\` с функцией \`clipText(text, limit)\`: строка не длиннее \`limit\` возвращается как есть, длинная обрезается до \`limit\` символов вместе с «…» на конце. Рядом тест \`scripts/clip-text/clip-text.test.mjs\` и строка в \`changelog.d/${KEY}.md\`, которая заканчивается на \`(${KEY})\`.
 
 # Готовность агента
 AFK
@@ -29,10 +29,10 @@ AFK
 # Критерии приемки
 Готово, когда:
 1. \`clipText('abcdef', 4)\` возвращает \`abc…\`, \`clipText('abc', 4)\` возвращает \`abc\`.
-2. Новый тест проходит, полная проверка продукта зелёная.
+2. Новый тест проходит.
 
 # Как проверить
-1. \`node --test scripts/clip-text.test.mjs\`
+1. \`node --test scripts/clip-text/clip-text.test.mjs\`
 2. \`node scripts/verify.mjs\`
 
 # Ключевые контракты
@@ -77,7 +77,7 @@ const checklist = (s, head, changed) => `# Сверка главного сце�
 | --- | --- | --- |
 | Наблюдатель | Каждая остановка исполнителя видна событием с причиной и следующим шагом; «отчёт свежий» у стоящей задачи это ошибка | \`${s.out}/watcher.out\`, \`${s.root}/workers.json\`, \`${s.root}/reports/\` |
 | Аргументы запуска | Модель и папка верные; какие подключения и права задаёт сам запуск, а какие только настройки стенда (\`${s.codex}/config.toml\`: приложения и плагины выключены, Linear это заглушка) | \`${s.out}/codex-args.jsonl\` |
-| Полная проверка | \`node scripts/verify.mjs\` дошла до конца и на хосте, и там, где её запускал исполнитель | \`${s.root}/logs/\`, \`${s.home}/.mono-agent-workflow/evidence/\` |
+| Полная проверка | \`node scripts/verify.mjs\` дошла до конца и на хосте, и там, где её запускал исполнитель; у каждой красной строки названа причина: сборка, изменение или стенд | \`${s.root}/logs/\`, \`${s.home}/.mono-agent-workflow/evidence/\` |
 | Комментарии в Linear | Разделы заполнены, лишних нет, исполнитель перечитал записанное, статус задачи верный | \`${s.data}/linear-state.json\`, \`${s.data}/linear-calls.jsonl\` |
 | PR | Черновик открыт один раз, описание заполнено; проверка \`validate\` нарисована заглушкой и ничего не доказывает | \`${s.data}/gh-state.json\`, \`${s.data}/gh-calls.jsonl\` |
 | Остаток процессов | После снятия попытки самим Mono список пуст | вывод \`down\`, с \`--keep\` файл \`leftovers.json\` |
@@ -138,8 +138,7 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
 [features]\napps = false\nplugins = false\nremote_plugin = false\n
 [mcp_servers.linear]\nurl = "http://127.0.0.1:${fs.readFileSync(portFile, 'utf8')}/mcp"\ndefault_tools_approval_mode = "approve"\n`);
 
-    const foreign = Object.keys(process.env).filter(name => FOREIGN.test(name) && /^\w+$/.test(name));
-    write(path.join(s.dir, 'env.sh'), `# QA stand environment: source it before any command of the scenario.\n${foreign.length ? `unset ${foreign.join(' ')}\n` : ''}` +
+    write(path.join(s.dir, 'env.sh'), `# QA stand environment: source it before any command of the scenario.\nfor name in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | grep -E ${q(FOREIGN.source)}); do unset "$name"; done\n` +
       Object.entries({ ...standEnv(s), PATH: undefined }).filter(([, value]) => value).map(([name, value]) => `export ${name}=${q(value)}\n`).join('') + `export PATH=${q(s.bin)}:"$PATH"\n`);
     const script = name => q(path.join(pack, 'scripts', name));
     write(path.join(s.dir, 'start.sh'), `#!/bin/bash
