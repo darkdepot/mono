@@ -120,8 +120,8 @@ test('a Claude worker starts with the login of the owner and only the Linear stu
   assert.match(sh(stand, 'claude --print x', { CLAUDE_CONFIG_DIR: '/owner', ENABLE_CLAUDEAI_MCP_SERVERS: 'true' }).stdout, new RegExp(`^home=${stand}/home connectors=false config=unset$`, 'm'));
   const started = spawnSync('bash', [f.start], { encoding: 'utf8' });
   const { args } = fs.readFileSync(path.join(stand, 'out/claude-args.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).find(row => row.args.includes('--session-id')) ?? assert.fail(started.stdout + started.stderr);
-  const { model } = JSON.parse(fs.readFileSync(path.join(pack, 'scripts/settings-defaults.json'), 'utf8')).models.roles['worker-default'].claude;
-  assert.equal(args[args.indexOf('--model') + 1], model);
+  // A build that already has a Claude worker keeps its own model.
+  assert.equal(args[args.indexOf('--model') + 1], read('mono/.agents/mono-workflow.config.json').models.roles['worker-default'].model);
   assert.match(fs.readFileSync(f.check, 'utf8'), /Рабочий Linear.*mcp__claude_ai_/);
   const result = await down({ stand });
   assert.deepEqual([result.removed, result.alive, fs.readFileSync(path.join(ownerKeys, 'login.keychain-db'), 'utf8')], [true, 0, 'owner login']);
