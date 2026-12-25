@@ -9,14 +9,14 @@ import { atomicJson, boundPackRoot, canonical, durableDirectory, inheritedPack, 
 import { RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
-import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
+import { choicesBeside, choicesFileOf, configFile, productId, settingsFile } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
 import { currentChatSession, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
-import { currentName, formerName, installerFolder, monoHome } from './mono-home.mjs';
+import { currentName, currentProduct, sameProduct, formerName, installerFolder, monoHome } from './mono-home.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -173,16 +173,17 @@ export function workbenchLocation({ home, root, config = null, profiles: extra =
   const state = installerFolder(home);
   let productRoot = null;
   if (config) {
+    config = settingsFile(config);
     const raw = readJson(config);
-    if (productId(raw) !== 'mono-agent-workflow') {
+    if (productId(raw) !== 'mono') {
       requireState(path.resolve(root) !== state && (!stat(root) || fs.realpathSync(root) !== state),
         'изменён продукт в настройках Mono');
       return null;
     }
     productRoot = fs.realpathSync(path.dirname(path.dirname(config)));
     contents(config);
-    contents(path.join(productRoot, CHOICES_FILE));
-    requireState(root === state && config === path.join(productRoot, CONFIG_FILE),
+    contents(choicesFileOf(config) ?? config);
+    requireState(root === state && config === configFile(productRoot),
       'нужны постоянная папка Mono и настройки продукта');
   } else {
     requireState(root === state, 'нужна постоянная папка состояния Workbench');
@@ -289,11 +290,11 @@ function stateOwners(location, entries, prior) {
   for (const binding of [...(prior?.products ?? []).map(row => row.binding), ...entries]) {
     const { product, repository, workspace, teamId, productRoot } = binding;
     if (location.productRoot !== null) {
-      requireState((product === 'mono-agent-workflow') === (productRoot === location.productRoot),
+      requireState((currentProduct(product) === 'mono') === (productRoot === location.productRoot),
         'нельзя сменить владельца состояния установщика');
     }
     const identity = { repository, workspace, teamId };
-    requireState(!owners.has(product) || canonical(owners.get(product)) === canonical(identity),
+    requireState([...owners].every(([name, owner]) => !sameProduct(name, product) || canonical(owner) === canonical(identity)),
       'у состояния ' + product + ' другой владелец');
     owners.set(product, identity);
   }
@@ -304,24 +305,25 @@ function stateOwners(location, entries, prior) {
 // identity and watcher root here, never a second source of launch authority.
 function reservations(location, previous, entries) {
   if (location.productRoot === null) {
-    requireState(!entries.some(row => row.product === 'mono-agent-workflow'),
-      'для продукта mono-agent-workflow передайте его --config');
+    requireState(!entries.some(row => currentProduct(row.product) === 'mono'),
+      'для продукта mono передайте его --config');
   }
   const file = path.join(location.root, 'workbench/owners.json');
   const saved = JSON.parse(contents(file) ?? '[]');
   const all = [...saved, ...(previous?.products ?? []).map(row => row.binding), ...entries];
   stateOwners(location, all, previous);
+  // The records keep the name each was registered with; one product under two of them is still one (MONO-1253).
   const roots = new Map(), products = new Map();
   for (const { product, productRoot, repository, workspace, teamId, anchor, teamName } of all) {
-    requireState(!products.has(productRoot) || products.get(productRoot) === product,
+    requireState(!products.has(productRoot) || sameProduct(products.get(productRoot), product),
       'постоянный корень занят другим продуктом ' + productRoot);
     products.set(productRoot, product);
-    requireState(!roots.has(product) || roots.get(product).productRoot === productRoot,
+    requireState(!roots.has(currentProduct(product)) || roots.get(currentProduct(product)).productRoot === productRoot,
       'изменён постоянный корень ' + product);
-    roots.set(product, { product, productRoot, repository, workspace, teamId, anchor, teamName });
+    roots.set(currentProduct(product), { product, productRoot, repository, workspace, teamId, anchor, teamName });
   }
   for (const { product, checkouts } of entries) {
-    for (const { dir } of checkouts) requireState(!products.has(dir) || products.get(dir) === product,
+    for (const { dir } of checkouts) requireState(!products.has(dir) || sameProduct(products.get(dir), product),
       'копия занимает постоянный корень другого продукта ' + dir);
   }
   const owners = [...roots.values()];
@@ -741,7 +743,7 @@ export function publishWorkbench(location, journal, persist, places, expected, p
     return {
       entries,
       snapshot: canonical([entries, profileList, ...roots.map(dir => {
-        const config = path.join(dir, CONFIG_FILE);
+        const config = configFile(dir);
         return [readJson(config), choicesBeside(config)];
       })]),
     };

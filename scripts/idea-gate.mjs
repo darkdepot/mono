@@ -13,10 +13,10 @@ import {
   normalizeProjectEntity,
 } from './linear-tools.mjs';
 import { digest, isMain } from './runtime.mjs';
-import { CHAT_HOSTS, packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { CHAT_HOSTS, packDefaults, readConfigFile, readSettings, roleRoute } from './settings.mjs';
 import { launchConfig } from './model-profiles.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
-import { monoHome } from './mono-home.mjs';
+import { currentProduct, monoHome, productFolder } from './mono-home.mjs';
 
 // MONO-545 (U2): the rule dates live in the pack's defaults file (`rules` in scripts/settings-defaults.json).
 const RULES = packDefaults().rules;
@@ -1274,12 +1274,12 @@ export function designProductDirectory(config, repository, designRoot = DESIGN_H
   if (typeof config.projectName !== 'string' || !config.projectName.trim() || !repository) fail('bad-record');
   const slug = config.projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   if (!slug) fail('bad-record');
+  const first = productFolder(designRoot, currentProduct(slug));
   for (let n = 1; ; n++) {
-    const directory = path.join(designRoot, slug + (n === 1 ? '' : `-${n}`));
+    const directory = first + (n === 1 ? '' : `-${n}`);
     const memory = path.join(directory, 'memory.md');
     if (!fs.existsSync(memory)) return directory;
-    const first = fs.readFileSync(memory, 'utf8').split(/\r?\n/)[0];
-    if (first === `Репозиторий: ${repository}`) return directory;
+    if (fs.readFileSync(memory, 'utf8').split(/\r?\n/)[0] === `Репозиторий: ${repository}`) return directory;
   }
 }
 
@@ -1337,7 +1337,7 @@ function approvalMain(command, argv) {
     if (options['--design-dir'] !== undefined && !path.isAbsolute(options['--design-dir'])) fail('bad-record');
     const check = { route: checkRouteDump, tech: checkTechDump, design: checkDesignDump, initiative: checkInitiativeDump }[command];
     const configFile = options['--config'];
-    result = check(options['--dump'], configFile ? readJson(configFile) : {},
+    result = check(options['--dump'], configFile ? readConfigFile(configFile) : {},
       configFile ? path.dirname(path.dirname(path.resolve(configFile))) : null,
       command === 'design' ? (options['--design-dir'] ?? null) : undefined,
       options['--reference-read']);
@@ -1556,7 +1556,7 @@ function researchDraftMain(argv) {
       options[key] = argv.shift();
     }
     if (!options['--draft'] || (options['--project'] && !uuid(options['--project']))) fail('read-failed');
-    const config = options['--config'] ? readJson(options['--config']) : {};
+    const config = options['--config'] ? readConfigFile(options['--config']) : {};
     const linear = config.languages?.linear;
     const language = ({ Russian: 'ru', English: 'en' })[linear] ?? (['ru', 'en'].includes(linear) ? linear : 'ru');
     result = lintResearchDraft(fs.readFileSync(options['--draft'], 'utf8'), { language, project: options['--project'] });
@@ -1624,7 +1624,7 @@ only a missing, misplaced, invalid or foreign mono-research block (or read-faile
     }
     if (research) {
       if (!options['--snapshot'] || options['--dump'] || options['--mode']) fail('read-failed');
-      result = checkResearchSnapshot(options['--snapshot'], options['--config'] ? readJson(options['--config']) : {});
+      result = checkResearchSnapshot(options['--snapshot'], options['--config'] ? readConfigFile(options['--config']) : {});
       console.log(`research-gate: ${result.ok ? 'pass' : 'fail'}: ${result.code} project=${result.projectId}`);
       process.exitCode = result.ok ? 0 : 1;
       return;
@@ -1636,7 +1636,7 @@ only a missing, misplaced, invalid or foreign mono-research block (or read-faile
     const rawProj = raw ? normalizeProjectEntity(Array.isArray(raw.entities) && raw.entities.length === 1 ? raw.entities[0] : raw) : null;
     projectId = rawProj?.uuid ?? project?.id ?? null;
     if (options['--dump'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--config'])) fail('read-failed');
-    const config = options['--config'] ? readJson(options['--config']) : {};
+    const config = options['--config'] ? readConfigFile(options['--config']) : {};
     try { validateIdeaGate(config.ideaGate); } catch (error) {
       fail(error.code === 'bad-since' ? 'bad-since' : 'read-failed');
     }

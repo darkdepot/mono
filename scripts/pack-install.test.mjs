@@ -1530,7 +1530,7 @@ test('Workbench installs only the installer profile when the default is excluded
   const run = (...args) => execFileSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench.mjs'), ...args],
     { cwd, env, encoding: 'utf8' }).trim();
   assert.equal(run('host'), 'workbench');
-  assert.equal(JSON.parse(run('product')).product, binding.product);
+  assert.equal(JSON.parse(run('product')).product, 'mono');
   assert.equal(JSON.parse(run('before', '--role', 'handoff', '--target', JSON.stringify(target))).name, role.name);
 });
 
@@ -1785,6 +1785,13 @@ test('Workbench Plugin Updates already at tag still needs full install, new labe
   assert.ok(legacy.places.every(place => place.verified && place.actual === '1.0.0'));
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(checkInstalled(f, '1.2.0'), old);
+  // Mono under its new name is the same product: another workspace cannot take its state, the same one goes on (MONO-1253).
+  const products = registryPath(f.root), [mono] = read(products);
+  atomicJson(products, [{ ...mono, product: 'mono', workspace: 'other-space' }]);
+  assert.match((await f.run()).reason, /другой владелец/);
+  atomicJson(products, [{ ...mono, product: 'mono' }]);
+  const renamed = await f.run();
+  assert.equal(renamed.outcome, 'installed', renamed.reason);
 });
 
 test('Workbench refuses a conflicting definition or symlink in Depot, rolls back the first profile, preserves Desktop and other products', async t => {
@@ -3665,7 +3672,7 @@ test('Antigravity Workbench install: --antigravity and --antigravity-only regist
   const product = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench.mjs'), 'product'],
     { cwd: f.product, env: agyEnv, encoding: 'utf8' });
   assert.equal(product.status, 0, product.stderr);
-  assert.equal(JSON.parse(product.stdout).product, 'mono-agent-workflow');
+  assert.equal(JSON.parse(product.stdout).product, 'mono');
 
   // 4. Missing .mono-agy-install.json fails closed for Antigravity, while Claude depot stays green.
   const metaFile = path.join(pluginDir, '.mono-agy-install.json');

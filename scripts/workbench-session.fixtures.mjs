@@ -115,7 +115,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const cwd = path.join(home, outside ? 'registered' : '.linear/local-coding-worker/worktrees/mono');
   const shared = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const pointer = path.join(shared, 'workbench/ready.json');
-  const root = path.join(path.dirname(shared), product);
+  const root = product === 'mono' ? shared : path.join(path.dirname(shared), product);
   fs.mkdirSync(root, { recursive: true });
   recordProductCatalog(path.dirname(shared), { home, env: {} });
   const customRoot = customDir && !customDir.startsWith('.') ? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono901-prof-'))) : null;
@@ -1437,12 +1437,13 @@ test('MONO-860 Workbench rejects stale held member commit before state-write, pu
   assert.equal(fs.existsSync(launchPath), true);
 });
 
-test('Workbench retirement checks the actual legacy worker, saved plan and fallback paths under lock', t => {
-  const f = fixture(t, 'claude');
+for (const [product, saved, name] of [['demo', 'demo', 'mono.config.json'], ['mono', 'mono-agent-workflow', 'mono-workflow.config.json']])
+test(`Workbench retirement checks the actual legacy worker, saved plan and fallback paths under lock: ${saved}`, t => {
+  const f = fixture(t, 'claude', 'handoff', 'work', false, product);
   const dir = path.join(f.root, 'dispatch/Q-1-a1');
   const worktree = path.join(f.cwd, '.worktrees', task.id);
-  const file = write(path.join(dir, 'pins.json'), { worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app' });
-  const entry = { stage: 'mono-deliver', issue: task.id, attempt: 1, product_name: 'demo', config: f.file,
+  const file = write(path.join(dir, 'pins.json'), { worktree, product: saved, root: f.root, shipRepo: 'sample-0/app' });
+  const entry = { stage: 'mono-deliver', issue: task.id, attempt: 1, product_name: saved, config: path.join(path.dirname(f.file), name),
     worktree, dispatchFile: path.join(dir, 'dispatch.md'), pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
   const registry = path.join(f.root, 'workers.json');
   f.env.WB_FIXTURE_RETIRE = '1';

@@ -10,7 +10,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { execFileSync } from 'node:child_process';
 import { REVIEW_PRODUCER, atomicJson, digest, isMain, readJson, shipBotChecks, stateRoot } from '../runtime.mjs';
-import { CONFIG_FILE, deliveryConfig, packDefaults, productId, readBaseConfig, readGateConfig } from '../settings.mjs';
+import { configFile, deliveryConfig, packDefaults, productId, readBaseConfig, readGateConfig } from '../settings.mjs';
 import {
   ShipPending,
   evaluateShip,
@@ -33,7 +33,7 @@ import { inFlight, readLedger } from '../review-rounds.mjs';
 import { admitCollection, allowedFlags, commandFlags, confirmedShip, effectivePins, registryEntry } from './command-state.mjs';
 import { enqueueIssueMerged, resolveOutboxRoot } from '../linear-sync.mjs';
 import { extractIssueKey } from '../speed-report.mjs';
-import { monoHome } from '../mono-home.mjs';
+import { monoHome, productFolder } from '../mono-home.mjs';
 
 const SHA40 = /^[a-f0-9]{40}$/;
 export const AUTO_MERGE_POLL_CI_MS = 15_000;
@@ -348,12 +348,12 @@ function loadProductConfig({ config = null, configPath = null, worktree = null, 
   if (config && typeof config === 'object') return config;
   if (configPath) return readGateConfig(configPath);
   if (worktree) {
-    const worktreeConfig = path.join(worktree, CONFIG_FILE);
+    const worktreeConfig = configFile(worktree);
     if (fs.existsSync(worktreeConfig)) return readGateConfig(worktreeConfig);
     if (baseRef && SHA40.test(head ?? '')) {
       try {
         const base = execFileSync('git', ['merge-base', head, baseRef], { cwd: worktree, encoding: 'utf8' }).trim();
-        if (SHA40.test(base)) return readBaseConfig(worktree, base, CONFIG_FILE, null);
+        if (SHA40.test(base)) return readBaseConfig(worktree, base, undefined, null);
       } catch {}
     }
   }
@@ -513,7 +513,7 @@ function attemptEvidenceContext(entry, config, options = {}) {
     config?.orchestration?.dispatch?.evidenceRoot ??
     (() => {
       const slug = productId(config);
-      return slug ? path.join(monoHome(), 'evidence', slug) : null;
+      return slug ? productFolder(path.join(monoHome(), 'evidence'), slug) : null;
     })();
   const grants = pins?.workerWritableRoots ?? entry?.workerWritableRoots ?? undefined;
   return { pins, evidenceRoot, grants };

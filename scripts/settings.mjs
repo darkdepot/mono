@@ -15,10 +15,34 @@ import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 import { validateLinearEstimatesConfig, resolveEstimateScale } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
+import { currentProduct } from './mono-home.mjs';
 
 export const SETTINGS_DEFAULTS_FILE = 'scripts/settings-defaults.json';
-export const CONFIG_FILE = '.agents/mono-workflow.config.json';
-export const CHOICES_FILE = '.agents/mono-workflow.choices.json';
+export const CONFIG_FILE = '.agents/mono.config.json';
+export const CHOICES_FILE = '.agents/mono.choices.json';
+// The main file and its choices file, the acting pair first (MONO-1253). Products keep the older name until they rename it.
+const CONFIG_PAIRS = [[CONFIG_FILE, CHOICES_FILE], ['.agents/mono-workflow.config.json', '.agents/mono-workflow.choices.json']];
+export const CONFIG_FILES = CONFIG_PAIRS.map(([main]) => main);
+// The one order for a folder, a commit and GitHub: `has` answers for a name; the current name when neither is there.
+export const configName = has => CONFIG_FILES.find(has) ?? CONFIG_FILE;
+export const configFile = repo => path.join(repo, configName(name => fs.existsSync(path.join(repo, name))));
+const isConfigName = file => typeof file === 'string' && CONFIG_FILES.some(name => path.basename(name) === path.basename(file));
+// A settings path as given: under either name it means the file acting in that folder; any other path stays as it is.
+export function settingsFile(file) {
+  if (!isConfigName(file)) return file;
+  // Only the name changes: a path through a link and `..` still means what it says.
+  const beside = name => file.slice(0, -path.basename(file).length) + path.basename(name);
+  const acting = beside(configName(name => fs.existsSync(beside(name))));
+  return fs.existsSync(acting) ? acting : file;
+}
+export const sameSettingsFile = (a, b) => settingsFile(a) === settingsFile(b);
+// The product checkout a settings path belongs to; null for a copy elsewhere.
+export const configRepo = file => isConfigName(file) && path.basename(path.dirname(file)) === '.agents' ? path.dirname(path.dirname(file)) : null;
+// The choices file beside a main settings file; null for a copy under another name.
+export const choicesFileOf = file => {
+  const pair = CONFIG_PAIRS.find(([main]) => path.basename(main) === path.basename(file));
+  return pair ? path.join(path.dirname(file), path.basename(pair[1])) : null;
+};
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const SETTINGS_HOSTS = ['claude-code', 'codex'];
 // Every program a lead chat may be open in. Settings files are compared and shown on the two above.
@@ -41,7 +65,7 @@ export function productId(config) {
   const explicit = config?.orchestration?.dispatch?.product;
   const product = explicit ?? (typeof config?.projectName === 'string'
     ? config.projectName.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '') : undefined);
-  return typeof product === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(product) ? product : null;
+  return typeof product === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(product) ? currentProduct(product) : null;
 }
 
 function positive(value, fallback, name) {
@@ -73,7 +97,7 @@ export function validateCiVerification(value) {
 
 // Delivery timings: the product's orchestration.delivery over the pack's defaults.
 export function deliveryConfig(source, packRoot = OWN_ROOT) {
-  const root = typeof source === 'string' ? readJson(source) : source ?? {};
+  const root = typeof source === 'string' ? readConfigFile(source) : source ?? {};
   const configured = root?.orchestration?.delivery;
   if (configured !== undefined && !object(configured)) throw new Error('orchestration.delivery must be an object');
   const config = configured ?? {}, pack = packDefaults(packRoot).delivery;
@@ -217,17 +241,23 @@ export function greptileModeAtBase(mode, readConfig) {
 }
 
 // The product file (or another settings file) at an immutable commit; `missing` is returned when it is absent.
+// The main and the choices file go by the name this commit has, whatever the checkout holds.
 export function readBaseConfig(worktree, base, file = CONFIG_FILE, missing = {}) {
   if (!/^[a-f0-9]{40}$/.test(base)) throw new Error('models: immutable base commit required');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
   const git = args => execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false', ...args], { cwd: worktree, env, encoding: 'utf8' });
+  const pair = CONFIG_PAIRS[0].indexOf(file);
+  if (pair >= 0) {
+    const names = git(['ls-tree', '--name-only', '--full-tree', base, '--', ...CONFIG_FILES]).split('\n');
+    file = CONFIG_PAIRS[CONFIG_FILES.indexOf(configName(name => names.includes(name)))][pair];
+  }
   if (!git(['ls-tree', base, '--', file]).trim()) return missing;
   return JSON.parse(git(['show', `${base}:${file}`]));
 }
 // Raw product file by path: what gates and comparisons use (no overlay, no defaults).
 export function readConfigFile(file) {
-  return readJson(file);
+  return readJson(settingsFile(file));
 }
 
 const has = (value, dotted) => {
@@ -389,14 +419,10 @@ export function resolveAliases(config, packRoot = OWN_ROOT) {
   return { config: resolved, aliases };
 }
 
-function sibling(file, name) {
-  return path.basename(file) === path.basename(CONFIG_FILE) ? path.join(path.dirname(file), path.basename(name)) : null;
-}
 function readChoices({ file, worktree, base, choices }) {
   if (choices !== undefined) return choices;
   if (base) return readBaseConfig(worktree, base, CHOICES_FILE, null);
-  const choicesFile = file ? sibling(file, CHOICES_FILE) : worktree ? path.join(worktree, CHOICES_FILE) : null;
-  return choicesFile && fs.existsSync(choicesFile) ? readJson(choicesFile) : null;
+  return file || worktree ? choicesBeside(file ?? configFile(worktree)) : null;
 }
 
 // MONO-532 (U7, U9): what the tester gates read: the main file with the `qa` of the choices file laid over it (the
@@ -408,13 +434,13 @@ export function withQaChoices(raw, choices) {
   // The same deep overlay as the settings reader, so both see one recipe.
   return { ...raw, qa: overlayChoices({ qa: object(raw?.qa) ? raw.qa : {} }, { qa }).qa };
 }
-// The choices file beside a main settings file; null without one (a copy such as cap4.local has none).
+// The choices beside a main settings file; null without them (a copy such as cap4.local has none).
 export function choicesBeside(file) {
-  const choicesFile = sibling(file, CHOICES_FILE);
+  const choicesFile = choicesFileOf(settingsFile(file));
   return choicesFile && fs.existsSync(choicesFile) ? readJson(choicesFile) : null;
 }
 export function readGateConfig(file) {
-  return withQaChoices(readJson(file), choicesBeside(file));
+  return withQaChoices(readConfigFile(file), choicesBeside(file));
 }
 
 // One route per role and host with the product's choices and aliases resolved.
@@ -429,8 +455,8 @@ export function roleRoute(role, config, { host = 'codex', packRoot = OWN_ROOT } 
 // or a parsed `config`. A sibling choices file overlays the main one (U9) unless `overlay` is false.
 export function readSettings({ file, worktree, base, config, choices, overlay = true, packRoot = OWN_ROOT } = {}) {
   const defaults = packDefaults(packRoot);
-  const raw = config ?? (file ? readJson(file) : base ? readBaseConfig(worktree, base) : (() => {
-    const main = path.join(worktree, CONFIG_FILE);
+  const raw = config ?? (file ? readConfigFile(file) : base ? readBaseConfig(worktree, base) : (() => {
+    const main = configFile(worktree);
     return fs.existsSync(main) ? readJson(main) : {};
   })());
   const chosen = overlay ? readChoices({ file, worktree, base, choices }) : null;
@@ -534,19 +560,19 @@ export function writeFileBytesAtomic(file, bytes) {
 // the merge (MONO-532). Lock order there: deploy.lock, the QA mutexes, this lock, launch.lock; a writer takes this one alone.
 export const SETTINGS_LOCK_OPTIONS = { tries: 100, delayMs: 20 };
 export function settingsLockFile(mainFile) {
-  return path.basename(mainFile) === path.basename(CONFIG_FILE) ? path.join(path.dirname(mainFile), 'mono-workflow.settings.lock') : null;
+  return isConfigName(mainFile) ? path.join(path.dirname(mainFile), 'mono-workflow.settings.lock') : null;
 }
 function settingsBytes(file) {
   try { return fs.readFileSync(file); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 export function settingsSnapshot(repo) {
-  const mainFile = path.join(repo, CONFIG_FILE), choicesFile = path.join(repo, CHOICES_FILE);
+  const mainFile = configFile(repo), choicesFile = choicesFileOf(mainFile);
   const mainBytes = settingsBytes(mainFile), choicesBytes = settingsBytes(choicesFile);
   if (mainBytes === null) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
   const main = JSON.parse(mainBytes), choices = choicesBytes === null ? null : JSON.parse(choicesBytes);
-  if (!object(main)) throw new Error(`${CONFIG_FILE} is not a JSON object`);
-  if (choicesBytes !== null && !object(choices)) throw new Error(`${CHOICES_FILE} is not a JSON object; fix it by hand first`);
+  if (!object(main)) throw new Error(`${path.relative(repo, mainFile)} is not a JSON object`);
+  if (choicesBytes !== null && !object(choices)) throw new Error(`${path.relative(repo, choicesFile)} is not a JSON object; fix it by hand first`);
   return { mainFile, choicesFile, mainBytes, choicesBytes, main, choices };
 }
 export function sameSettingsBytes({ mainFile, choicesFile, mainBytes, choicesBytes }) {
@@ -591,7 +617,7 @@ export function workerChoiceWarnings(before, after, { packRoot, beforeTransport,
 }
 
 export function writeChoice(repo, values, { unless } = {}) {
-  const main = path.join(repo, CONFIG_FILE);
+  const main = configFile(repo);
   if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
   return withLockSync(settingsLockFile(main), () => {
     const { file, current } = choicePlan(settingsSnapshot(repo), values, { unless });

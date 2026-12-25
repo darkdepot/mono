@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { currentName } from './mono-home.mjs';
+import { configRepo } from './settings.mjs';
 import process from 'node:process';
 import { promisify } from 'node:util';
 import { atomicJson, canonical, digest, identity, IDENTITY_FIELDS, isMain, readJson, resolvedLocation, validateEvidenceGrants, withLockSync } from './runtime.mjs';
@@ -580,9 +581,8 @@ export function ensureLateRemarksStarted(root, { nowMs = Date.now(), journal = n
 
 export function resolveConfigGithubRepo(configPath) {
   if (typeof configPath !== 'string' || !configPath.trim()) return null;
-  const resolved = path.resolve(expandHomePath(configPath));
-  if (path.basename(resolved) !== 'mono-workflow.config.json' || path.basename(path.dirname(resolved)) !== '.agents') return null;
-  const repoDir = path.dirname(path.dirname(resolved));
+  const repoDir = configRepo(path.resolve(expandHomePath(configPath)));
+  if (!repoDir) return null;
   try {
     if (!fs.existsSync(repoDir) || !fs.statSync(repoDir).isDirectory()) return null;
     const url = execFileSync('git', ['-C', repoDir, 'remote', 'get-url', 'origin'], {

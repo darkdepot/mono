@@ -808,8 +808,8 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
   assert.equal(first.outcome, 'installed');
   assert.ok(Array.isArray(first.workbenchWarnings) && first.workbenchWarnings.length === 2, JSON.stringify(first.workbenchWarnings));
   assert.deepEqual(first.workbenchWarnings.map(w => ({ product: w.product, role: w.role })), [
-    { product: 'mono-agent-workflow', role: 'stage-handoff' },
-    { product: 'mono-agent-workflow', role: 'scout' },
+    { product: 'mono', role: 'stage-handoff' },
+    { product: 'mono', role: 'scout' },
   ]);
   for (const w of first.workbenchWarnings) assert.match(w.reason, /requires a native/);
 
@@ -1174,13 +1174,13 @@ test('MONO-1170 Astra #1: crash after installed decision and before readyAt pres
   assert.equal(recovered.state, 'active');
   assert.equal(recovered.installResult.finalizedWithoutReplacement, true);
   assert.equal(recovered.installResult.workbenchWarnings?.length, 1, JSON.stringify(recovered.installResult));
-  assert.equal(recovered.installResult.workbenchWarnings[0].product, 'mono-agent-workflow');
+  assert.equal(recovered.installResult.workbenchWarnings[0].product, 'mono');
   assert.equal(recovered.installResult.workbenchWarnings[0].role, 'stage-handoff');
   assert.match(recovered.installResult.workbenchWarnings[0].reason, /requires a native/);
   const savedStatus = readJson(updateStatusPath(f.root, r12.requestId));
   assert.deepEqual(savedStatus.workbenchWarnings, recovered.installResult.workbenchWarnings);
   const logText = fs.readFileSync(updateLogPath(f.root, r12.requestId), 'utf8');
-  assert.match(logText, /warning \[mono-agent-workflow\/stage-handoff\]:.*native/);
+  assert.match(logText, /warning \[mono\/stage-handoff\]:.*native/);
 });
 
 test('MONO-1190: recovery after a crash reports Codex as deferred with the reason when its entrypoint cannot be written', async t => {

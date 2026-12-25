@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { parseDocument, extractSnapshot } from "./snapshot.mjs";
-import { CONFIG_FILE, deliveryConfig, readBaseConfig } from "../settings.mjs";
+import { CONFIG_FILE, CONFIG_FILES, deliveryConfig, readBaseConfig } from "../settings.mjs";
 import { ciVerificationTargetRefusal } from "../deploy-config.mjs";
 import { unfinishedCiPinnedAttempts } from "./command-state.mjs";
 
@@ -84,18 +84,19 @@ export function preapplyMandate(config) {
   return mandate;
 }
 
-// MONO-883 (U6, U15): pre-applied .agents/mono-workflow.config.json bytes must satisfy delivery rules and cannot
+// MONO-883 (U6, U15): pre-applied settings bytes, under either name of the file, must satisfy delivery rules and cannot
 // disable releaseVerification or switch away from Mono release-step targets while ciVerification is enabled
 // (in the new bytes or on BASE) or while unfinished attempts in root carry a ciVerification pin.
 export function validatePreapplyDelivery(manifest, { baseConfig = {}, root = null, packRoot } = {}) {
   if (!manifest?.entries?.length) return;
-  const entry = manifest.entries.find(item => item.path === CONFIG_FILE);
-  if (!entry) return;
+  for (const entry of manifest.entries) if (CONFIG_FILES.includes(entry.path)) validateConfigEntry(entry, { baseConfig, root, packRoot });
+}
+function validateConfigEntry(entry, { baseConfig, root, packRoot }) {
   let nextConfig;
   try { nextConfig = JSON.parse(entry.bytes); }
-  catch (error) { throw new Error(`preapply ${CONFIG_FILE} is not valid JSON: ${error.message}`); }
+  catch (error) { throw new Error(`preapply ${entry.path} is not valid JSON: ${error.message}`); }
   if (!nextConfig || typeof nextConfig !== "object" || Array.isArray(nextConfig)) {
-    throw new Error(`preapply ${CONFIG_FILE} must be a JSON object`);
+    throw new Error(`preapply ${entry.path} must be a JSON object`);
   }
   const nextDelivery = deliveryConfig(nextConfig, packRoot);
   const baseDelivery = deliveryConfig(baseConfig ?? {}, packRoot);
@@ -113,19 +114,24 @@ export function validatePreapplyDelivery(manifest, { baseConfig = {}, root = nul
   }
 }
 
-// Re-check the worktree's .agents/mono-workflow.config.json against BASE and the live registry under launch.lock
+// Re-check the worktree's settings, the name in force and any other the branch changed, against BASE and the live registry under launch.lock
 // so direct spawn.mjs --request retries cannot bypass delivery rollback guards after a concurrent CI-pinned launch.
 export function validateWorktreeDelivery(worktree, base, { root = null, packRoot } = {}) {
   if (!worktree || !base) return;
-  const baseConfig = readBaseConfig(worktree, base, CONFIG_FILE, null);
-  const configFile = path.join(worktree, CONFIG_FILE);
-  if (!fs.existsSync(configFile)) {
+  const baseConfig = readBaseConfig(worktree, base, undefined, null);
+  const present = CONFIG_FILES.filter(name => fs.existsSync(path.join(worktree, name)));
+  if (!present.length) {
     if (!baseConfig) return;
     validatePreapplyDelivery({ entries: [{ path: CONFIG_FILE, bytes: "{}\n" }] }, { baseConfig, root, packRoot });
     return;
   }
-  const bytes = fs.readFileSync(configFile, "utf8");
-  validatePreapplyDelivery({ entries: [{ path: CONFIG_FILE, bytes }] }, { baseConfig: baseConfig ?? {}, root, packRoot });
+  const read = name => fs.readFileSync(path.join(worktree, name), "utf8");
+  const onBase = name => {
+    try { return execFileSync("git", ["show", `${base}:${name}`], { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); }
+    catch { return null; }
+  };
+  const entries = present.filter((name, i) => i === 0 || read(name) !== onBase(name)).map(name => ({ path: name, bytes: read(name) }));
+  validatePreapplyDelivery({ entries }, { baseConfig: baseConfig ?? {}, root, packRoot });
 }
 
 export function applyPreapply(worktree, issue, manifest, base, { keepChanges = false } = {}) {

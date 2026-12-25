@@ -9,7 +9,8 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { folderProduct, productFolder } from "./mono-home.mjs";
+import { currentProduct, folderProduct, productFolder, sameProduct } from "./mono-home.mjs";
+import { CONFIG_FILES } from "./settings.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
@@ -270,11 +271,11 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
       .filter((x) => x && typeof x === "object");
     if (repoLower) {
       const exact = list.find(
-        (e) => e.product === productName && typeof e.repository === "string" && e.repository.toLowerCase() === repoLower,
+        (e) => sameProduct(e.product, productName) && typeof e.repository === "string" && e.repository.toLowerCase() === repoLower,
       );
       if (exact) return exact;
     }
-    const byProduct = list.find((e) => e.product === productName);
+    const byProduct = list.find((e) => sameProduct(e.product, productName));
     if (byProduct) return byProduct;
     if (allowRepoFallback && repoLower) {
       const repoMatches = list.filter((e) => typeof e.repository === "string" && e.repository.toLowerCase() === repoLower);
@@ -293,7 +294,7 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
       ? entry.targets.projectIds.map((id) => String(id).toLowerCase())
       : null;
     if (!teamKey && !teamId && !teamName && !projectIds) return null;
-    return { product: entry.product || productName, teamKey, teamId, teamName, projectIds, source };
+    return { product: currentProduct(entry.product) || productName, teamKey, teamId, teamName, projectIds, source };
   };
 
   for (const [rel, unwrap] of [
@@ -306,12 +307,12 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
     if (scope) return scope;
   }
 
-  for (const rel of ["config.json", "orchestrator.json", "mono-workflow.config.json", path.join(".agents", "mono-workflow.config.json")]) {
+  for (const rel of ["config.json", "orchestrator.json", ...CONFIG_FILES.map((name) => path.basename(name)), ...CONFIG_FILES]) {
     const scope = toScope(readJsonSafe(path.join(absRoot, rel)), rel);
     if (scope) return scope;
   }
 
-  const siblingWb = path.join(productFolder(path.dirname(absRoot), "mono-agent-workflow"), "workbench");
+  const siblingWb = path.join(productFolder(path.dirname(absRoot), "mono"), "workbench");
   if (isDirectory(siblingWb)) {
     for (const [name, unwrap] of [
       ["products.json", (d) => d],

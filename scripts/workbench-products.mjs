@@ -3,7 +3,8 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CONFIG_FILE, CHOICES_FILE, productId } from './settings.mjs';
+import { choicesFileOf, configFile, productId, settingsFile } from './settings.mjs';
+import { sameProduct } from './mono-home.mjs';
 import { isMain, readJson } from './runtime.mjs';
 import { checkLinear } from './workbench-linear.mjs';
 
@@ -79,16 +80,17 @@ function checkout(dir, { repository, anchor }) {
 export function checkWatcher(binding, config) {
   if (!binding) return;
   const { productRoot, repository, product, anchor, teamName } = binding;
-  regular(config);
-  const settings = readJson(config);
-  requireProduct(config === path.join(productRoot, CONFIG_FILE) && productId(settings) === product &&
+  const file = settingsFile(config);
+  regular(file);
+  const settings = readJson(file);
+  requireProduct(file === configFile(productRoot) && sameProduct(productId(settings), product) &&
     (!teamName || settings.linearTeam === teamName), 'watcher config does not match product ' + product);
   checkout(productRoot, { repository, anchor: anchor ?? 'HEAD' });
 }
 
 export function checkSettings(binding, raw, mode) {
   checkLinear(binding, mode);
-  requireProduct(productId(raw) === binding.product && !!binding.product && typeof binding.teamName === 'string' &&
+  requireProduct(sameProduct(productId(raw), binding.product) && !!binding.product && typeof binding.teamName === 'string' &&
     binding.teamName.trim() && binding.teamName === raw.linearTeam, 'изменён продукт или команда ' + binding.product);
 }
 
@@ -146,9 +148,9 @@ function worktreeOwner(cwd, allowStandalone = false) {
 }
 
 function checkProductConfig(binding, mode) {
-  const config = path.join(binding.productRoot, CONFIG_FILE);
+  const config = configFile(binding.productRoot);
   regular(config);
-  regular(path.join(binding.productRoot, CHOICES_FILE), true);
+  regular(choicesFileOf(config), true);
   checkSettings(binding, readJson(config), mode);
 }
 
@@ -169,10 +171,10 @@ export function checkProduct(binding, cwd, mode, common) {
 export function checkTeamTargets(entries, owners = entries) {
   const seen = new Map();
   for (const { product, teamId, targets, probe } of entries) {
-    requireProduct(targets || !owners.some(owner => owner.teamId === teamId && owner.product !== product),
+    requireProduct(targets || !owners.some(owner => owner.teamId === teamId && !sameProduct(owner.product, product)),
       'общая команда Linear. Укажите targets для ' + product);
     for (const id of [...Object.values(targets ?? {}).flat(), ...(probe ? [probe.projectId, teamId + '/' + probe.project] : [])]) {
-      requireProduct(!seen.has(id) || seen.get(id) === product, 'цель Linear занята другим продуктом ' + product);
+      requireProduct(!seen.has(id) || sameProduct(seen.get(id), product), 'цель Linear занята другим продуктом ' + product);
       seen.set(id, product);
     }
   }

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import * as runtime from './runtime.mjs';
-import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE } from './settings.mjs';
+import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE, configFile, configName, productId, readBaseConfig, readConfigFile, sameSettingsFile } from './settings.mjs';
 import { legacyOffers, rewritePlan } from './settings-check.mjs';
 import { settingsView } from './settings-show.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
@@ -292,6 +292,7 @@ test('a new product gets a minimal file of explicit choices that passes the chec
   try {
     const write = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--project-name', 'Fixture New', '--write'], { encoding: 'utf8' });
     assert.equal(write.status, 0, write.stderr);
+    assert.deepEqual(fs.readdirSync(path.join(repo, '.agents')), ['mono.config.json']);
     const config = JSON.parse(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8'));
     assert.deepEqual(Object.keys(config), ['schemaVersion', 'projectName', 'linearTeam', 'languages']);
     assert.equal(isOldShape(config), false);
@@ -748,4 +749,62 @@ test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defa
     dispatchDeliveryPins({ orchestration: { delivery: { hostVerification: true, hostVerificationDarwinUserTemp: true } } }),
     { hostVerification: true, hostVerificationDarwinUserTemp: true },
   );
+});
+
+const OLD_CONFIG = '.agents/mono-workflow.config.json', OLD_CHOICES = '.agents/mono-workflow.choices.json';
+function namedRepo(t, files) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-name-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'));
+  for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(repo, name), JSON.stringify(value));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, encoding: 'utf8' }).trim();
+  const commit = () => { git('add', '-A'); git('commit', '-qm', 'x'); return git('rev-parse', 'HEAD'); };
+  git('init', '-q');
+  return { repo, git, commit };
+}
+
+test('MONO-1253: one order of the two names on disk, in a commit and on GitHub', t => {
+  const file = name => ({ projectName: name });
+  for (const [files, expected, choices] of [
+    [{ [CONFIG_FILE]: file('new'), [CHOICES_FILE]: { a: 'new' } }, 'new', 'new'],
+    [{ [OLD_CONFIG]: file('old'), [OLD_CHOICES]: { a: 'old' } }, 'old', 'old'],
+    [{ [CONFIG_FILE]: file('new'), [OLD_CONFIG]: file('old'), [OLD_CHOICES]: { a: 'old' } }, 'new', undefined],
+  ]) {
+    const { repo, commit } = namedRepo(t, files), sha = commit();
+    for (const name of [CONFIG_FILE, OLD_CONFIG]) assert.equal(readConfigFile(path.join(repo, name)).projectName, expected);
+    assert.ok(sameSettingsFile(path.join(repo, CONFIG_FILE), path.join(repo, OLD_CONFIG)));
+    for (const name of [configName(name => Object.hasOwn(files, name)), path.relative(repo, configFile(repo))])
+      assert.equal(name, expected === 'new' ? CONFIG_FILE : OLD_CONFIG);
+    fs.rmSync(path.join(repo, '.agents'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.agents'));
+    fs.writeFileSync(path.join(repo, expected === 'new' ? OLD_CONFIG : CONFIG_FILE), '{"projectName":"disk"}');
+    assert.equal(readBaseConfig(repo, sha).projectName, expected);
+    assert.equal(readBaseConfig(repo, sha, CHOICES_FILE, null)?.a, choices);
+  }
+  assert.equal(configName(() => false), CONFIG_FILE);
+});
+
+test('MONO-1253: choices keep the name of the main file; renaming both by a commit changes no setting', t => {
+  const { repo, git, commit } = namedRepo(t, { [OLD_CONFIG]: productShapes.redShape });
+  assert.equal(writeChoice(repo, { 'design.tool': 'wonder' }), path.join(repo, OLD_CHOICES));
+  const show = name => {
+    const run = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--config', path.join(repo, name), '--json'], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout).values;
+  };
+  const before = show(OLD_CONFIG), beforeBase = readBaseConfig(repo, commit());
+  git('mv', OLD_CONFIG, CONFIG_FILE); git('mv', OLD_CHOICES, CHOICES_FILE);
+  assert.deepEqual([show(CONFIG_FILE), show(OLD_CONFIG)], [before, before]);
+  assert.deepEqual(readBaseConfig(repo, commit()), beforeBase);
+  assert.equal(writeChoice(repo, { 'design.tool': 'paper' }), path.join(repo, CHOICES_FILE));
+  const old = namedRepo(t, { [OLD_CONFIG]: productShapes.redShape }).repo;
+  const written = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', old, '--write', '--check'], { encoding: 'utf8' });
+  assert.equal(written.status, 0, written.stderr);
+  assert.deepEqual(fs.readdirSync(path.join(old, '.agents')), ['mono-workflow.config.json']);
+});
+
+test('MONO-1253: the product of Mono is mono under every spelling', () => {
+  const dispatch = product => ({ orchestration: { dispatch: { product } } });
+  assert.deepEqual([dispatch('mono'), dispatch('mono-agent-workflow'), { projectName: 'Mono Agent Workflow' }].map(productId), ['mono', 'mono', 'mono']);
+  assert.equal(productId({ projectName: 'Mono Wiki' }), 'mono-wiki');
 });

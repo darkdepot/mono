@@ -4,7 +4,8 @@
 // deploy.lock, dispatch.lock and launch.lock (the order of deploy and landing bookkeeping).
 import fs from "node:fs";
 import path from "node:path";
-import { currentName } from "../mono-home.mjs";
+import { currentName, sameBinding, sameProduct } from "../mono-home.mjs";
+import { configRepo, sameSettingsFile } from "../settings.mjs";
 import crypto from "node:crypto";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -392,9 +393,8 @@ export function isRepoWorktree(repo, worktree) {
 }
 function expectedRepo(entry) {
   if (typeof entry?.config === "string" && path.isAbsolute(entry.config)) {
-    const cfg = path.resolve(entry.config);
-    if (path.basename(path.dirname(cfg)) === ".agents" && path.basename(cfg) === "mono-workflow.config.json")
-      return path.dirname(path.dirname(cfg));
+    const repo = configRepo(path.resolve(entry.config));
+    if (repo) return repo;
   }
   if (typeof entry?.worktree === "string" && path.isAbsolute(entry.worktree)) {
     const wt = path.resolve(entry.worktree);
@@ -580,15 +580,15 @@ function checkRetirement(owner, options, files, entry, plan) {
   };
   function check(row) {
     allowed(row?.stage === "mono-deliver" && row.issue === issue && row.attempt === attempt &&
-      row.product_name === owner.product && row.config === owner.config && row.worktree === worktree &&
+      sameProduct(row.product_name, owner.product) && sameSettingsFile(row.config, owner.config) && row.worktree === worktree &&
       currentName(row.dispatchFile) === path.join(dir, "dispatch.md") && currentName(row.pins?.file) === file);
     physical(file);
     const data = fs.readFileSync(file);
     allowed(crypto.createHash("sha256").update(data).digest("hex") === row.pins.digest);
     const pins = JSON.parse(data);
-    allowed(pins.product === owner.product && path.resolve(currentName(pins.root)) === root && pins.worktree === worktree &&
+    allowed(sameProduct(pins.product, owner.product) && path.resolve(currentName(pins.root)) === root && pins.worktree === worktree &&
       pins.shipRepo?.toLowerCase() === owner.workbench.repository &&
-      (!pins.workbench || canonical(pins.workbench.binding) === canonical(owner.workbench)));
+      (!pins.workbench || sameBinding(pins.workbench.binding, owner.workbench)));
   }
   const sources = { reports: path.join(root, "reports"), fallback: path.join(worktree, ".orchestrator") };
   for (const folder of [...Object.values(sources), files.archive]) physical(folder);

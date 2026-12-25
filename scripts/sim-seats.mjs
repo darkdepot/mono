@@ -15,7 +15,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonical, processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile, screenDesignDigest } from './review-rounds.mjs';
-import { productId, readSettings, withQaChoices, choicesBeside } from './settings.mjs';
+import { productId, readConfigFile, readSettings, withQaChoices, choicesBeside } from './settings.mjs';
 import { qaRecipeMode } from './qa-recipe.mjs';
 import { monoHome } from './mono-home.mjs';
 
@@ -136,7 +136,7 @@ export function validateRequest(input) {
 // recipe (config block or registry record) takes a seat; web, terminal and no recipe are refused.
 export function configRequest(file) {
   let raw, settings;
-  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { throw new SeatError(`--config ${file} unreadable: ${error.code ?? error.message}`); }
+  try { raw = readConfigFile(file); } catch (error) { throw new SeatError(`--config ${file} unreadable: ${error.code ?? error.message}`); }
   need(raw !== null && typeof raw === 'object' && !Array.isArray(raw), `--config ${file} must hold a settings object`);
   let mode;
   // MONO-532 (U9): the recipe may be one the pack wrote into the choices file; the seats stay the main file's.

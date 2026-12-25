@@ -9,6 +9,7 @@ import { isMain, readJson } from './runtime.mjs';
 import { probeLoginStatus } from './login-preflight.mjs';
 import { allowedFlags, commandFlags } from './orchestrator/command-state.mjs';
 import { monoHome } from './mono-home.mjs';
+import { configFile } from './settings.mjs';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/qa-stand/', import.meta.url)), KEY = 'MONO-9001', MARKER = 'stand.json';
 const USAGE = `Usage: qa-stand.mjs up --copy <checkout of the tested build> [--worker codex|claude]
@@ -50,7 +51,7 @@ AFK
 function layout(dir) {
   const home = path.join(dir, 'home'), data = path.join(dir, 'data'), repo = path.join(dir, 'mono');
   return { dir, home, data, repo, out: path.join(dir, 'out'), bin: path.join(dir, 'bin'), codex: path.join(home, '.codex'), root: path.join(monoHome(home), 'orchestrator/mono-stand'),
-    decisions: path.join(monoHome(home), 'decisions'), config: path.join(repo, '.agents/mono-workflow.config.json') };
+    decisions: path.join(monoHome(home), 'decisions'), get config() { return configFile(repo); } };
 }
 // As on an ordinary computer: logins and Git identity are files of the home, not variables that tests of the product would inherit.
 const standEnv = s => ({ HOME: s.home, TMPDIR: path.join(s.data, 'tmp'), STAND_DATA: s.data, MONO_HOST: 'cli', PATH: `${s.bin}:${process.env.PATH}` });

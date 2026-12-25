@@ -363,8 +363,10 @@ if (args[1] === 'graphql') send({ data: { repository: {
 } } });
 else if (args.includes('user')) send({ login: 'tester' });
 else if (args.includes('repos/test/product/compare/' + baseRefOid + '...' + head + '?per_page=1')) send({ merge_base_commit: { sha: base } });
-else if (args.includes('repos/test/product/contents/.agents/mono-workflow.config.json?ref=' + base)) {
-  const config = mode ? { orchestration: { ship: { greptile: mode === 'none' ? { mode } : { mode, audience: 'internal', securityReview: 'declined' } } } } : {};
+else if (args.some(arg => arg.includes('/contents/.agents/mono'))) {
+  const has = (process.env.MONO_TEST_CONFIG ?? 'mono-workflow').split(','), name = /mono[a-z-]*/.exec(args.find(arg => arg.includes('/contents/')).split('/.agents/')[1])[0];
+  if (!has.includes(name) || !args.some(arg => arg.endsWith('?ref=' + base))) { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
+  const config = name !== has[0] ? { orchestration: { ship: { greptile: { mode: 'own', audience: 'internal', securityReview: 'declined' } } } } : mode ? { orchestration: { ship: { greptile: mode === 'none' ? { mode } : { mode, audience: 'internal', securityReview: 'declined' } } } } : {};
   send({ type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(config)).toString('base64') });
 } else if (args.includes('POST') && args.includes('repos/test/product/issues/1/comments')) {
   const saved = comments(), body = args.at(-1).slice('body='.length);
@@ -384,7 +386,10 @@ else process.exit(93);
   const decision = ['--head', head, '--decision', 'skip', '--reason', 'Только тексты'];
   const comment = path.join(work, 'published.json');
   assert.deepEqual(JSON.parse(run('none').stdout), { mentioned: false });
-  assert.match(run('on-demand').stdout, /manual mention refused/);
+  for (const names of ['mono-workflow', 'mono', 'mono,mono-workflow']) {
+    assert.deepEqual(JSON.parse(run('none', 'mention', [], { MONO_TEST_CONFIG: names }).stdout), { mentioned: false }, names);
+    assert.match(run('on-demand', 'mention', [], { MONO_TEST_CONFIG: names }).stdout, /manual mention refused/, names);
+  }
   assert.match(run('on-demand', 'decide', [...decision.slice(0, -1), ' ']).stdout, /nonempty reason/);
   assert.equal(fs.existsSync(comment), false);
   for (const [command, flags] of [['decide', decision], ['mention', []]])

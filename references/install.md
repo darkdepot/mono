@@ -444,7 +444,7 @@ same tag already present after those steps. If the plugins have already been
 updated manually, still run it. Do not edit agent files from a Claude session.
 
 Use a persistent physical Mono checkout for `PRODUCT_CONFIG`
-(`.agents/mono-workflow.config.json` in the product, including the current
+(`.agents/mono.config.json` in the product, including the current
 model choices) when this machine owns a Mono checkout. A disposable tag
 checkout is suitable for `TAG_COPY` only. On a machine without a permanent
 Mono copy, omit `--config` (and optionally `--root` and `--repo`, using
@@ -579,8 +579,11 @@ blocker. The checkout verifies Git objects; GitHub is the plugin copy source.
 
 ## Project Config Contract
 
-Product repos keep only `.agents/mono-workflow.config.json`; never vendor skill
-bodies, wrappers, workflow lockfiles, checkers or updater CI. Use
+Product repos keep only `.agents/mono.config.json`; never vendor skill
+bodies, wrappers, workflow lockfiles, checkers or updater CI. A repo that still has
+`.agents/mono-workflow.config.json` keeps working: every command finds the file under
+either name, and the new name wins when both exist. Rename the `choices` file beside it
+in the same commit. Use
 `scripts/project-config.mjs --repo /path/to/product --write --clean` for config
 migration and `--check` for shape, required fields, placeholders and forbidden files;
 `scripts/settings-show.mjs --repo /path/to/product` shows effective settings and each value's source;

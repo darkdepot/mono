@@ -89,7 +89,7 @@ test('only the own link of Mono is rewritten', t => {
   for (const value of [undefined, null, '', 'relative']) assert.equal(currentName(value), value);
   assert.equal(findMonoStateRoot(at(OLD, 'orchestrator/demo')), at(NEW));
   assert.deepEqual(currentNames({ a: [at(OLD, 'x'), 1, null], b: { c: 'text' } }), { a: [at(NEW, 'x'), 1, null], b: { c: 'text' } });
-  assert.deepEqual([OLD, NEW].map(name => folderProduct(currentName(at(name, 'orchestrator', PRODUCT)))), [PRODUCT, PRODUCT]);
+  assert.deepEqual([OLD, NEW].map(name => folderProduct(currentName(at(name, 'orchestrator', PRODUCT)))), ['mono', 'mono']);
   durableDirectory(at(NEW, 'logs'));
   assert.ok(fs.existsSync(at(NEW, '.metadata_never_index')));
 });
@@ -204,5 +204,20 @@ test('installed resolve.mjs files find the release on a clean, an old and a move
       assert.equal(fs.realpathSync(found.packRoot), pack, `${name}: ${script}`);
       assert.equal(found.version, '1.0.0');
     }
+  }
+});
+
+test('MONO-1253: evidence, design and orchestrator folders of Mono: the real older one, else the new', t => {
+  const home = makeHome(t);
+  for (const parent of ['orchestrator', 'evidence', 'design']) {
+    const root = path.join(home, parent), expect = name => {
+      for (const product of ['mono', PRODUCT]) assert.equal(productFolder(root, product), path.join(root, name));
+    };
+    expect('mono');
+    folder(home, parent, PRODUCT);
+    expect(PRODUCT);
+    fs.renameSync(path.join(root, PRODUCT), path.join(root, 'mono'));
+    link(root, PRODUCT, 'mono');
+    expect('mono');
   }
 });

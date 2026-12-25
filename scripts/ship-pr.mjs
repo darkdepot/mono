@@ -12,7 +12,7 @@ import { decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
 import { ShipPending, verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipGateResult, shipPolicyAtBase } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { effectivePins, pinnedShipPolicy, commandFlags } from './orchestrator/command-state.mjs';
-import { CONFIG_FILE } from './settings.mjs';
+import { configFile, configName } from './settings.mjs';
 import { remarkDigest, prRemarkFindings } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
@@ -106,7 +106,7 @@ const WORDS = {
 };
 export function prLanguage(worktree) {
   let linear;
-  try { linear = readJson(path.join(worktree, CONFIG_FILE)).languages?.linear; } catch {}
+  try { linear = readJson(configFile(worktree)).languages?.linear; } catch {}
   const name = String(linear ?? '').trim();
   return !name || /^(?:Russian|русский|ru(?:[-_][A-Za-z]+)?)$/i.test(name) ? 'ru' : 'en';
 }
@@ -292,7 +292,7 @@ function standalonePolicy(repo, snapshot) {
     let file;
     try { file = ghJson('api', '--method', 'GET', `repos/${repo}/contents/${name}?ref=${base}`); }
     catch (error) {
-      if (/\(HTTP 404\)/.test(error.stderr ?? '')) return {};
+      if (/\(HTTP 404\)/.test(error.stderr ?? '')) return null;
       throw error;
     }
     requireThat(file?.type === 'file' && file.encoding === 'base64' && typeof file.content === 'string', 'base settings unavailable');
@@ -300,9 +300,11 @@ function standalonePolicy(repo, snapshot) {
     requireThat(config && typeof config === 'object' && !Array.isArray(config), 'base settings must be a JSON object');
     return config;
   };
-  const config = readConfig(CONFIG_FILE);
+  let config;
+  configName(name => config = readConfig(name));
+  config ??= {};
   return { botChecks: shipBotChecks(config),
-    shipBotMode: greptileModeAtBase(shipBotMode(config), () => readConfig('.greptile/config.json')) };
+    shipBotMode: greptileModeAtBase(shipBotMode(config), () => readConfig('.greptile/config.json') ?? {}) };
 }
 
 function manualOnly({ worktree, request, repo, number, pr }) {

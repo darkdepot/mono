@@ -267,7 +267,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'evidence', 'stand', 'reason', 'ship-report', 'pass', ...(checkedState ? ['launch-id'] : [])]);
       const missing = ['root', 'issue', 'head', ...(['start', 'settle'].includes(argv[0]) ? ['config'] : [])].filter(key => !args[key]);
       if (missing.length) throw new Error(`progress ${argv[0]}: missing ${missing.map(key => `--${key}`).join(', ')}` +
-        (missing.includes('config') ? ' (--config <product>/.agents/mono-workflow.config.json)' : ''));
+        (missing.includes('config') ? ' (--config <product>/.agents/mono.config.json)' : ''));
       console.log(JSON.stringify(progress(argv[0], args, checkedState)));
     } else if (['open', 'copy', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {

@@ -13,7 +13,7 @@ import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanit
 import { isBenchRoot, inspectBenchRoot, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
-import { readConfigFile, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
@@ -983,10 +983,10 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
     let uniqueRecorded = null;
     try {
       const workers = optional(path.join(dir, 'workers.json'), {});
-      const recorded = [...new Set(Object.values(workers ?? {}).map(r => r?.config).filter(v => path.isAbsolute(v ?? '')))];
+      const recorded = [...new Set(Object.values(workers ?? {}).map(r => settingsFile(r?.config)).filter(v => path.isAbsolute(v ?? '')))];
       if (recorded.length === 1) uniqueRecorded = recorded[0];
     } catch { /* ignore */ }
-    const config = (entry.argvConfig && fs.existsSync(entry.argvConfig) ? entry.argvConfig : null)
+    const config = (entry.argvConfig && fs.existsSync(settingsFile(entry.argvConfig)) ? entry.argvConfig : null)
       ?? configured ?? registered ?? uniqueRecorded ?? entry.argvConfig ?? null;
     running.push({ ...entry, config });
   }
@@ -1120,6 +1120,7 @@ function checkRollbackNeededBeforeOpen({ root, tag = null, opSupported = true, i
 
 async function installMultiPlace(input, overrides = {}) {
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
+  options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [dir, settingsFile(file)]));
   const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
@@ -1218,6 +1219,7 @@ async function installMultiPlace(input, overrides = {}) {
         if (!path.isAbsolute(options[field] ?? '')) throw new Error(`absolute --${field} required`);
         options[field] = path.resolve(options[field]);
       }
+      options.config = settingsFile(options.config);
     }
     releaseRepo = openReleaseRepo(options);
     options.repo = releaseRepo.repo;
@@ -1926,7 +1928,7 @@ async function installMultiPlace(input, overrides = {}) {
         resumingRollback ? progress.workbench?.previous : undefined) : [];
       const watcherOwners = new Map(bindings.map(binding => [productFolder(products, binding.product), binding]));
       const watcherPaths = new Map(bindings.map(({ product, productRoot }) =>
-        [productFolder(products, product), path.join(productRoot, '.agents/mono-workflow.config.json')]));
+        [productFolder(products, product), configFile(productRoot)]));
       for (const [dir, config] of Object.entries(options.watcherConfigs)) {
         if (watcherPaths.has(dir) && config !== watcherPaths.get(dir))
           throw new Error('Workbench: watcher config does not match product ' + dir);
@@ -2030,7 +2032,7 @@ async function installMultiPlace(input, overrides = {}) {
       // and passed --watcher-config are NOT a reason to start). Snapshot ONLY watchers running right now.
       for (const dir of roots) {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
-        const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => row.config).filter(value => path.isAbsolute(value ?? '')))];
+        const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => settingsFile(row.config)).filter(value => path.isAbsolute(value ?? '')))];
         const registered = watcherPaths.get(dir);
         const config = configured ?? registered ?? (recorded.length === 1 ? recorded[0] : null);
         if (registered && config && (registered !== config || (fs.existsSync(config) && fs.realpathSync(config) !== config)))
