@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { agentRoute, checkOwnerQaSession } from './agent-launch.mjs';
-import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
+import { activeProfile, profilesFile, withProfile, allExhausted, exhaustedEngines, spareRoles } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
 import { qaProfile } from './orchestrator/qa.mjs';
@@ -302,4 +302,38 @@ test('Workbench before and after take the current model without a reinstall', t 
   assert.equal(seen.model, claude(4), seen.modelVerificationError);
   assert.equal(after({ model: recorded.model, effort: 'high' }).modelVerified, false, 'a QA pass keeps its own model');
   assert.throws(() => selectWorkbenchRole(bundle, 'qa'), /qa.*native Claude/);
+});
+
+test('MONO-1246: roles leave exhausted engines, the worker away from review and review away from the worker', () => {
+  const [C, X, A] = ['claude', 'codex', 'antigravity'];
+  // [worker, review, checker, QA now], exhausted, [the same after]; null: QA has no free engine and waits.
+  for (const [now, exhausted, after] of [
+    [[C, X, X, C], 'claude', [A, X, X, X]],
+    [[C, X, X, C], 'codex', [C, A, A, C]],
+    [[C, X, X, C], 'antigravity', [C, X, X, C]],
+    [[C, X, X, C], 'claude,codex', [A, A, A, null]],
+    [[C, X, X, C], 'antigravity,claude', [X, X, X, X]],
+    [[C, X, X, C], 'codex,antigravity', [C, C, C, C]],
+    [[X, C, C, C], 'claude', [X, A, A, X]],
+    [[X, C, C, C], 'codex', [A, C, C, C]],
+    [[X, C, C, C], 'antigravity', [X, C, C, C]],
+    [[X, C, C, C], 'claude,codex', [A, A, A, null]],
+    [[X, C, C, C], 'claude,antigravity', [X, X, X, X]],
+    [[X, C, C, C], 'codex,antigravity', [C, C, C, C]],
+    [[A, X, X, C], 'codex', [A, C, C, C]],
+    [[A, C, X, C], 'antigravity', [C, C, X, C]], // review holds both free engines: the general order
+    [[C, C, X, C], 'claude', [A, X, X, X]],
+    [[C, X, X, X], 'codex', [C, A, A, C]], // QA skips Antigravity
+  ]) for (const workerRole of ['worker-default', 'worker-complex']) {
+    const names = [workerRole, 'code-review', 'code-review-checker', 'qa'];
+    const engines = Object.fromEntries(names.map((name, index) => [name, now[index]]));
+    const { personalRoles, qaWaits } = spareRoles(undefined, { exhausted: exhaustedEngines(exhausted), workerRole, engines });
+    const moved = names.flatMap((name, index) => after[index] && after[index] !== now[index] ? [[name, { engine: after[index] }]] : []);
+    assert.deepEqual([personalRoles, qaWaits], [moved.length ? Object.fromEntries(moved) : undefined, after[3] === null], `${now} without ${exhausted}`);
+  }
+  const own = { 'worker-default': { model: 'opus', effort: 'max' }, qa: { effort: 'low' } };
+  assert.deepEqual(spareRoles(own, { exhausted: [C], workerRole: 'worker-default', engines: { 'worker-default': C, 'code-review': X, 'code-review-checker': X, qa: X } }).personalRoles,
+    { 'worker-default': { engine: A }, qa: { effort: 'low' } }, 'a replaced entry keeps nothing of the old engine, the others stay');
+  assert.throws(() => exhaustedEngines('gpt'), /--exhausted takes claude, codex, antigravity/);
+  assert.deepEqual([allExhausted(exhaustedEngines('antigravity, codex,claude')), allExhausted([C, X])], [true, false]);
 });

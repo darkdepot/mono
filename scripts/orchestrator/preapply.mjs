@@ -128,9 +128,10 @@ export function validateWorktreeDelivery(worktree, base, { root = null, packRoot
   validatePreapplyDelivery({ entries: [{ path: CONFIG_FILE, bytes }] }, { baseConfig: baseConfig ?? {}, root, packRoot });
 }
 
-export function applyPreapply(worktree, issue, manifest, base) {
+export function applyPreapply(worktree, issue, manifest, base, { keepChanges = false } = {}) {
   const git = (...args) => execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd: worktree, encoding: "utf8" });
-  if (git("status", "--porcelain", "--untracked-files=all").trim()) throw new Error("preapply working tree is dirty");
+  const dirty = Boolean(git("status", "--porcelain", "--untracked-files=all").trim());
+  if (dirty && !keepChanges) throw new Error("preapply working tree is dirty");
   const names = new Set(manifest.entries.map(entry => entry.path));
   for (const entry of manifest.entries) {
     const parts = entry.path.split("/");
@@ -166,6 +167,7 @@ export function applyPreapply(worktree, issue, manifest, base) {
     }
     throw new Error("preapply identical bytes have no matching orchestrator commit");
   }
+  if (dirty) throw new Error("preapply working tree is dirty"); // Files already applied by an earlier attempt returned above.
   const originals = manifest.entries.map(entry => ({ ...entry,
     original: fs.existsSync(path.join(worktree, entry.path)) ? fs.readFileSync(path.join(worktree, entry.path)) : null,
     mode: fs.existsSync(path.join(worktree, entry.path)) ? fs.statSync(path.join(worktree, entry.path)).mode & 0o777 : null }));

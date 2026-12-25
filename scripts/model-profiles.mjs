@@ -138,6 +138,32 @@ export function attemptPersonalRoles(role) {
   return used.length ? Object.fromEntries(used.map(name => [name, roles[name]])) : undefined;
 }
 
+// MONO-1246: engines whose subscription limit is spent, as `dispatch.mjs --exhausted` names them, in the order a spare is taken.
+const SPARE_ORDER = ['claude', 'codex', 'antigravity'];
+export function exhaustedEngines(value) {
+  const engines = [...new Set(String(value).split(',').map(name => name.trim()))];
+  if (engines.some(name => !SPARE_ORDER.includes(name))) throw new Error(`--exhausted takes ${SPARE_ORDER.join(', ')}, comma-separated`);
+  return SPARE_ORDER.filter(name => engines.includes(name));
+}
+export const allExhausted = exhausted => SPARE_ORDER.every(name => exhausted.includes(name));
+// Moves this attempt's roles off the exhausted engines; `engines` names the engine every role runs on now. The worker
+// prefers an engine without this task's review, review and QA one without the worker. A replaced role takes the
+// standard model of its new engine. QA has no Antigravity route: with no other engine left it stays (`qaWaits`).
+export function spareRoles(personalRoles, { exhausted, workerRole, engines }) {
+  const roles = { ...personalRoles }, reviewers = ['code-review', 'code-review-checker'];
+  const free = SPARE_ORDER.filter(name => !exhausted.includes(name));
+  const move = (role, avoid, candidates = free) => {
+    if (!exhausted.includes(engines[role])) return engines[role];
+    const engine = candidates.find(name => !avoid.includes(name)) ?? candidates[0];
+    if (engine) roles[role] = { engine };
+    return engine;
+  };
+  const worker = move(workerRole, reviewers.map(role => engines[role]));
+  for (const role of reviewers) move(role, [worker]);
+  const qa = move('qa', [worker], free.filter(name => name !== 'antigravity'));
+  return { personalRoles: Object.keys(roles).length ? roles : undefined, qaWaits: qa === undefined };
+}
+
 // `checkRoles` is off for the commands that only switch or remove: a wrong role must not keep its profile on.
 function change(edit, { checkRoles = true } = {}) {
   const file = profilesFile();

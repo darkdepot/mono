@@ -722,6 +722,48 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     const { verifyModelPins } = await import(pathToFileURL(path.join(pack, "scripts/gate.mjs")));
     const { packDefaults } = await import(pathToFileURL(path.join(pack, "scripts/settings.mjs")));
     const defaults = packDefaults(pack).models.roles;
+    // MONO-1246: a dead or stopped attempt with uncommitted work continues on another engine in the same worktree.
+    const switchEngine = ({ issue, dispatch, flags, exhausted, transport }) => {
+      const worktree = path.join(repo, ".worktrees", issue), before = registry()[issue];
+      const inTree = (...args) => execFileSync("git", args, { cwd: worktree, encoding: "utf8" });
+      write(path.join(worktree, "staged.txt"), "staged\n"); inTree("add", "staged.txt");
+      write(path.join(worktree, "new.bin"), "\u0000new\n");
+      fs.appendFileSync(path.join(worktree, ".gitignore"), "# unstaged\n");
+      const state = () => [inTree("status", "--porcelain", "--untracked-files=all").replace("?? observed.json\n", ""), // the fake Claude's own file
+         inTree("ls-files", "-s"), inTree("rev-parse", "HEAD"), inTree("branch", "--show-current"),
+        ...["staged.txt", "new.bin", ".gitignore"].map(name => fs.readFileSync(path.join(worktree, name), "base64"))];
+      const work = state();
+      git("commit", "--allow-empty", "-m", "main moves on"); git("push", "origin", "HEAD:main");
+      const refused = (pattern, ...args) => {
+        const result = dispatch(...args);
+        assert.equal(result.status, 1, result.stdout); assert.match(result.stderr, pattern); assert.deepEqual(state(), work);
+      };
+      const script = (name, ...args) => {
+        const result = spawnSync(process.execPath, [path.join(pack, "scripts/orchestrator", name), ...args], { encoding: "utf8", timeout: 60_000 });
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+      };
+      refused(/live worker is still running/, ...flags, "--exhausted", exhausted);
+      script("stop.mjs", issue, "--root", root, "--reason", "usage-limit");
+      script("retire.mjs", "--root", root, "--issue", issue, "--attempt", "1", "--mode", "retry");
+      refused(/launch merge refused: working tree is dirty; nothing changed, attempt not spent/, ...flags);
+      write(path.join(root, "dispatch/MONO-1-a1/worker-deaths.json"), [{ cause: "usage-limit", resetsAt: 1797930000000 }]);
+      write(path.join(root, "dispatch/MONO-1-a1/pins.json"), { modelRoutes: { workerTransport: "claude-cli" } });
+      refused(/no engine is free: claude resets 2026-12-22T09:00:00\.000Z, codex reset time unknown, antigravity reset time unknown/, ...flags, "--exhausted", "codex,claude,antigravity");
+      fs.rmSync(path.join(root, "dispatch/MONO-1-a1"), { recursive: true });
+      const result = dispatch(...flags, "--exhausted", exhausted);
+      assert.equal(result.status, 0, result.stderr);
+      const entry = registry()[issue], output = JSON.parse(result.stdout);
+      assert.deepEqual([entry.attempt, entry.transport, entry.worktree, entry.branch], [2, transport, before.worktree, before.branch]);
+      assert.deepEqual(state(), work, "uncommitted work, index, branch and head are the same");
+      const gate = spawnSync(process.execPath, [path.join(pack, "scripts/gate.mjs"), "start", "--request", output.gateFile], { encoding: "utf8" });
+      assert.match(gate.stdout, /gate start: pass: .*uncommitted changes of the previous attempt kept/, gate.stderr);
+      assert.match(fs.readFileSync(output.dispatchFile, "utf8"), /## Слияние main \(отложено\)/);
+      assert.match(fs.readFileSync(path.join(root, "ledger.md"), "utf8"), /merge deferred to worker \(uncommitted changes kept\)/);
+      const saved = JSON.parse(fs.readFileSync(path.join(root, "dispatch", `${issue}-a2`, "spawn.json"), "utf8"));
+      assert.doesNotThrow(() => verifyModelPins(saved, saved.base));
+      if (output.collector?.pid) try { process.kill(output.collector.pid, "SIGTERM"); } catch {}
+      return { entry, output };
+    };
     for (const [index, scenario] of cases.entries()) await t.test(scenario.name, async () => {
       const { transport, ordinary, complex, complexAttempt, expected, choices, legacy, conflict, visible } = scenario;
       const issue = `MONO-${1000 + index}`;
@@ -790,6 +832,13 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
           const twin = dispatch(...flags);
           assert.equal(twin.status, 1); assert.match(twin.stderr, /live worker is still running/);
         }
+        if (scenario.name === "MONO-1215 visible Claude") {
+          fs.rmSync(profiles, { force: true });
+          const { entry: next, output } = switchEngine({ issue, dispatch, flags: ["--visible-session", title], exhausted: "claude", transport: "agy-cli" });
+          assert.deepEqual([output.spawnAgent.target, output.spawnAgent.model], ["antigravity", "gemini-4-neon"]);
+          assert.deepEqual(next.modelRoutes.personalRoles, { "worker-default": { engine: "antigravity" }, "code-review": { engine: "codex" }, qa: { engine: "codex" } });
+          assert.equal(next.modelRoutes.roles["code-review"].engine, "codex");
+        }
         return;
       }
       const launched = dispatch(...(complexAttempt ? ["--role", "worker-complex", "--reason", "Fixture reason"] : []));
@@ -821,6 +870,10 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
       const other = expected === "claude-cli" ? "codex-cli" : "claude-cli";
       assert.throws(() => runtime.resolveWorkerPins({ ...saved, transport: other }), /transport/);
       if (complexAttempt) await assert.rejects(runtime.spawnWorker({ ...saved, modelReason: null }), /requires a recorded reason/);
+      if (scenario.name === "explicit Codex") {
+        const { entry: next } = switchEngine({ issue, dispatch, flags: [], exhausted: "codex,antigravity", transport: "claude-cli" });
+        assert.equal(next.model, defaults["worker-claude"].claude.model);
+      }
     });
 
     const issue = "MONO-1006", entry = registry()[issue], pinBytes = fs.readFileSync(entry.pins.file, "utf8");

@@ -47,7 +47,7 @@ import path from "node:path";
 import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
-import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
+import { DEATH_EXITS, recordWorkerDeath, switchCommands } from "./orchestrator/worker-deaths.mjs";
 import { appendEvent, appendEvents, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import {
@@ -727,7 +727,8 @@ function emitDeath(event, issue, detail, entry, log, nowMs) {
   const reset = cause !== USAGE_LIMIT ? "" : resetsAt ? ` resets ${new Date(resetsAt).toISOString()}` : " reset time unknown";
   const key = `${event}:${entry?.log ?? log}:${recorded?.instance ?? "legacy"}`;
   if (recorded && recorded.retryAt === null) {
-    emitEvent("parked", issue, `reason=needs-decision cause=${cause}${reset || " repeated without progress"}; ${DEATH_EXITS}`, key, nowMs);
+    const commands = switchCommands(args.root, entry, cause);
+    emitEvent("parked", issue, `reason=needs-decision cause=${cause}${reset || " repeated without progress"}; ${commands ? `continue on another model: ${commands}; or ` : ""}${DEATH_EXITS}`, key, nowMs);
     return;
   }
   const next = recorded ? `; resume.mjs on the same attempt at ${new Date(recorded.retryAt).toISOString()}` : "";

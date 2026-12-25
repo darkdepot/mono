@@ -101,7 +101,8 @@ const git = (cwd, ...args) => {
 const requireThat = (truth, reason) => { if (!truth) throw new Error(reason); };
 export class ShipPending extends Error {}
 // Shared by the start gate and the launch merge (MONO-543).
-export const requireCleanTree = cwd => requireThat(git(cwd, "status", "--porcelain", "--untracked-files=all") === "", "working tree is dirty");
+export const cleanTree = cwd => git(cwd, "status", "--porcelain", "--untracked-files=all") === "";
+export const requireCleanTree = cwd => requireThat(cleanTree(cwd), "working tree is dirty");
 
 export function startGate(request, { beforeSpawn = false } = {}) {
   requireThat(identity(request), "missing pack identity");
@@ -135,6 +136,8 @@ export function startGate(request, { beforeSpawn = false } = {}) {
   requireThat(output.trim() === "pack-state: identity verified", "pack identity not verified");
   requireThat(git(request.worktree, "branch", "--show-current") === request.branch && !["main", "master", ""].includes(request.branch), "wrong delivery branch");
   git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
+  // MONO-1246: an attempt launched with --exhausted continues over the uncommitted work of the previous one.
+  if (pins?.exhausted?.length && !cleanTree(request.worktree)) return "pack identity and branch base verified; uncommitted changes of the previous attempt kept";
   requireCleanTree(request.worktree);
   return "pack identity, branch base and clean tree verified";
 }
