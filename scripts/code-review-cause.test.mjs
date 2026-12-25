@@ -190,6 +190,19 @@ test('MONO-1245: a spent subscription limit is its own cause with the reset time
   }
 });
 
+test('MONO-1257: a reset without a date belongs to the day the log ended, not to the day it is read', t => {
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-limit-')), 'worker.jsonl');
+  t.after(() => fs.rmSync(path.dirname(log), { recursive: true, force: true }));
+  const failed = new Date(2026, 11, 20, 20, 0), read = new Date(2026, 11, 21, 8, 0);
+  const death = message => {
+    fs.writeFileSync(log, JSON.stringify({ type: 'turn.failed', error: { message } }) + '\n');
+    fs.utimesSync(log, failed, failed);
+    return workerDeath(log, undefined, {}, read.getTime()).resetsAt;
+  };
+  assert.equal(death("You've hit your usage limit. Try again at 11:50 PM."), new Date(2026, 11, 20, 23, 51).getTime());
+  assert.equal(death('Individual quota reached. Resets in 2h.'), new Date(2026, 11, 20, 22, 0).getTime());
+});
+
 test('MONO-1245: a review role at a spent limit returns at once with the cause and the reset, no round spent', async t => {
   const f = fixture(t), pauses = [];
   const limited = await failure(node(`console.log(${JSON.stringify([rateEvent('rejected'), said, refused, idle].map(event => JSON.stringify(event)).join('\n'))}); process.exit(1)`));

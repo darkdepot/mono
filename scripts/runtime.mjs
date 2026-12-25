@@ -1566,9 +1566,10 @@ function logTail(file, bytes, offset) {
 export const workerDeathCause = (logFile, bytes, offsets) => workerDeath(logFile, bytes, offsets)?.cause ?? null;
 // The same with `resetsAt`: when a spent limit resets (epoch ms), null when the refusal names no such time.
 export function workerDeath(logFile, bytes = 64 * 1024, { logOffset = 0, stderrOffset = 0 } = {}, at = Date.now()) {
-  let text;
-  try { text = logTail(logFile, bytes, logOffset); } catch { return null; }
-  const found = streamFailure(text, at);
+  let text, failedAt;
+  // The refusal counts its reset from the failure, and the log may be read a day later.
+  try { text = logTail(logFile, bytes, logOffset); failedAt = Math.min(at, fs.statSync(logFile).mtimeMs); } catch { return null; }
+  const found = streamFailure(text, Math.floor(failedAt));
   if (found) return found;
   try {
     const event = text.split("\n").filter(line => line.trim()).map(line => { try { return JSON.parse(line); } catch { return null; } }).findLast(item => !isIdleNotice(item));
