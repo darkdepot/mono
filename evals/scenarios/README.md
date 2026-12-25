@@ -70,8 +70,8 @@
   "mcpServers": {"monotest": {"url": "https://mcp.linear.app/mcp"}},
   "paper": {"fileIds": ["<test sandbox file>", "<test main file>"], "command": "paper", "args": ["mcp"]},
   "designMemoryFile": {
-    "claude": "/Users/tester/.mono-agent-workflow/design/test-product/memory.md",
-    "codex": "/scratch/test-home/.mono-agent-workflow/design/test-product/memory.md"
+    "claude": "/Users/tester/.mono/design/test-product/memory.md",
+    "codex": "/scratch/test-home/.mono/design/test-product/memory.md"
   }
 }
 ```

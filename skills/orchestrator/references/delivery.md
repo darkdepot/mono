@@ -10,7 +10,7 @@
 - **Сроки и журнал**: сроки заданы в `wait.mjs` и конфиге, сон Mac не засчитывается. Срок значит «проверить», не «убить»; продлевай через `wait.mjs extend`, закрывай через `wait.mjs close`. Храни `lastSeq` в `ledger.md` и всегда передавай `--since <seq>` в `wait.mjs events` и `wait.mjs until` (без `--since` журнал перечитается с нуля и повторит старые события, включая `late-remark`).
 
 Фоновый сторож:
-`node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product> --config <конфиг>`
+`node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono/orchestrator/<product> --config <конфиг>`
 Формат событий:
 `<ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle> <ISSUE-KEY|-> <detail>`
 

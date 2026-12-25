@@ -8,7 +8,7 @@
 
 ## Реестр исполнителей (workers.json)
 
-Путь: `~/.mono-agent-workflow/orchestrator/<product>/workers.json` (управляют оркестратор и скрипты, исполнители не трогают).
+Путь: `~/.mono/orchestrator/<product>/workers.json` (управляют оркестратор и скрипты, исполнители не трогают).
 
 ```json
 {
@@ -55,7 +55,7 @@
 
 ## Управление продуктом (control.json)
 
-Путь: `~/.mono-agent-workflow/orchestrator/<product>/control.json` (меняй через `scripts/orchestrator/control.mjs`):
+Путь: `~/.mono/orchestrator/<product>/control.json` (меняй через `scripts/orchestrator/control.mjs`):
 
 ```json
 {
@@ -68,7 +68,7 @@
 
 ## Запись журнала (ledger.md)
 
-Путь: `~/.mono-agent-workflow/orchestrator/<product>/ledger.md`
+Путь: `~/.mono/orchestrator/<product>/ledger.md`
 
 ```text
 ## <YYYY-MM-DD>

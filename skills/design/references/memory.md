@@ -8,8 +8,8 @@
 
 ## Где хранить
 
-Общее: `~/.mono-agent-workflow/design/owner-taste.md`.
-Продукт: `~/.mono-agent-workflow/design/<slug>/memory.md`.
+Общее: `~/.mono/design/owner-taste.md`.
+Продукт: `~/.mono/design/<slug>/memory.md`.
 `slug` из `projectName` конфига: нижний регистр, латиница и цифры, каждую группу
 остального замени дефисом, крайние дефисы убери. Пустой slug: стоп, исправление
 конфига у его владельца. Первая строка: `Репозиторий: <абсолютный путь продукта>`.
