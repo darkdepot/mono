@@ -2276,7 +2276,7 @@ an optional workflow string and `qaAuth` an access policy, neither is a recipe.
   "qa": {
     "mode": "terminal",
     "install": [],
-    "start": "node scripts/pack-release.mjs check-record --root \"$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow\"",
+    "start": "node scripts/pack-release.mjs check-record --root \"$(node scripts/mono-home.mjs installer)\"",
     "ready": {
       "command": "pwd && git rev-parse HEAD",
       "identity": "cwd is the detached QA copy and full SHA matches the requested version"

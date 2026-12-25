@@ -26,6 +26,7 @@ import { knownResets, workerDeaths, workerInstance } from './worker-deaths.mjs';
 import { orchestrationTools, pinToolAddress, productId, readBaseConfig, roleRoute, withQaChoices, CHOICES_FILE, TRANSPORT_ENGINES } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange, workbenchClient } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
+import { monoHome } from "../mono-home.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -351,7 +352,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
-  const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
+  const evidenceRoot = settings.evidenceRoot ?? path.join(monoHome(), "evidence", product);
   // Lock ONLY local state writes for this single issue/attempt; zero network calls inside.
   const prepared = await withLock(attemptLockFile(args.root, issue), async () => {
     const cleanup = {};

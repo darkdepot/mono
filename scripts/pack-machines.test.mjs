@@ -134,6 +134,23 @@ test('MONO-1123: a release reaches every listed machine with its verification re
   assert.equal((await f.status(queued.requestId)).installedEverywhere, false);
 });
 
+test('another machine keeps its old folder and gets no second one; a clean machine gets only ~/.mono', async t => {
+  for (const [installer, name, other] of [['.mono-agent-workflow/orchestrator/mono-agent-workflow', '.mono-agent-workflow', '.mono'], ['.mono/orchestrator/mono', '.mono', '.mono-agent-workflow']]) {
+    const f = fixture(t), at = (...names) => path.join(f.remoteHome, ...names);
+    if (name !== '.mono') fs.mkdirSync(at(installer), { recursive: true });
+    f.list([{ ssh: 'second', path: f.nodeBin }]);
+    atomicJson(path.join(f.root, 'landing/release-verification', `${f.tree}.json`), f.record);
+    const queued = await f.enqueue();
+    assert.equal(queued.code, 0, JSON.stringify(queued));
+    assert.deepEqual(fs.readdirSync(at(name, 'release-copies')), [queued.machines[0].copy]);
+    assert.deepEqual(readJson(at(installer, 'landing/release-verification', `${f.tree}.json`)), f.record);
+    f.answer({ code: 0, state: 'active', summary: 'готово' });
+    await f.status(queued.requestId);
+    assert.deepEqual(f.calls().at(-1).args.slice(0, 3), ['status', '--root', at(installer)]);
+    assert.equal(fs.lstatSync(at(other), { throwIfNoEntry: false }), undefined);
+  }
+});
+
 test('MONO-1195: a delivery that fails before the request exists leaves no copy behind', async t => {
   const f = fixture(t);
   f.list([{ ssh: 'second', path: f.nodeBin }]);

@@ -17,6 +17,7 @@ import { canonical, processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile, screenDesignDigest } from './review-rounds.mjs';
 import { productId, readSettings, withQaChoices, choicesBeside } from './settings.mjs';
 import { qaRecipeMode } from './qa-recipe.mjs';
+import { monoHome } from './mono-home.mjs';
 
 // node:sqlite is experimental on older Node releases: only its ExperimentalWarning is silenced, while it loads.
 const { DatabaseSync } = await (async () => {
@@ -49,7 +50,7 @@ const need = (value, message, code = EXIT.usage) => { if (!value) throw new Seat
 
 export function simSeatsDir(env = process.env) {
   if (env.MONO_SIM_SEATS_DIR) return env.MONO_SIM_SEATS_DIR;
-  return path.join(env.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), '.mono-agent-workflow'), 'sim-seats');
+  return path.join(env.MONO_WORKFLOW_STATE_ROOT || monoHome(), 'sim-seats');
 }
 export const databaseFile = dir => path.join(dir, 'seats.db');
 const envMs = (name, fallback) => { const value = Number(process.env[name]); return Number.isSafeInteger(value) && value > 0 ? value : fallback; };

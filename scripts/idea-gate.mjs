@@ -16,6 +16,7 @@ import { digest, isMain } from './runtime.mjs';
 import { CHAT_HOSTS, packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { launchConfig } from './model-profiles.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
+import { monoHome } from './mono-home.mjs';
 
 // MONO-545 (U2): the rule dates live in the pack's defaults file (`rules` in scripts/settings-defaults.json).
 const RULES = packDefaults().rules;
@@ -23,7 +24,7 @@ export const IDEA_GATE_DEFAULT_SINCE = RULES.ideaSince;
 export const RESEARCH_GATE_DEFAULT_SINCE = RULES.researchSince;
 // Entry and all record writers activate together; no product override (U14).
 const DESIGN_ROUTE_ENABLED = true;
-const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');
+const DESIGN_HOME = path.join(monoHome(), 'design');
 const DEFAULT_HEADINGS = {
   ru: { what: 'Что', why: 'Зачем', outcome: 'Образ результата', unknowns: 'Неизвестные' },
   en: { what: 'What', why: 'Why', outcome: 'Target outcome', unknowns: 'Unknowns' },
@@ -1580,7 +1581,7 @@ Dump: project.json and comments-N.json are raw Linear responses (N=1,2,...).
 Each response needs comments-N.request.json: {} for page 1, {"offset":N} thereafter
 (N = comments already read; older dumps with "cursor" are still accepted). Include every page.
 route validates all record fields before selecting requiredRecords in the active Design chain.
-design reads raw prd.json and the immutable PNG and composition files under ~/.mono-agent-workflow/design/;
+design reads raw prd.json and the immutable PNG and composition files under ~/.mono/design/;
 --config supplies projectName and its repository location.
 tech also reads raw prd.json and tech-spec.json: id, content, project.id (or projectId),
 and PRD updatedAt. It hashes the exact spec content and mono-tech-page lines with final LF.

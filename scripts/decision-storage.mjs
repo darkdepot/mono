@@ -15,6 +15,7 @@ import {
   validateEvidenceGrants,
   withLockSync,
 } from './runtime.mjs';
+import { currentName, monoHome } from './mono-home.mjs';
 
 export const mountParent = '/Users/Shared';
 export const mountName = /^\.mv[A-Za-z0-9]{6}$/;
@@ -194,12 +195,12 @@ export function protectedLocation(file, label, grants, { platform = process.plat
   if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0'))
     throw new Error(label + ' requires an absolute path');
   const pathCache = cache ?? grantIndex?.cache ?? createPathCache(platform);
-  const absolute = path.resolve(file);
+  const absolute = path.resolve(currentName(file));
   const name = SYSTEM_TMP_ALIAS && /^\/tmp(?=\/|$)/.test(absolute) ? '/private' + absolute
     : SYSTEM_VAR_ALIAS && /^\/var(?=\/|$)/.test(absolute) ? '/private' + absolute
     : absolute;
-  const real = validateEvidenceGrants(outsideUserTemp(file, label, { platform, cache: pathCache }), grants, label, { platform, cache: pathCache, grantIndex });
-  if (name !== real || pathCache.lstat(file)?.isSymbolicLink())
+  const real = validateEvidenceGrants(outsideUserTemp(absolute, label, { platform, cache: pathCache }), grants, label, { platform, cache: pathCache, grantIndex });
+  if (name !== real || pathCache.lstat(absolute)?.isSymbolicLink())
     throw new Error(label + ' must have a real path without symlinks: ' + file);
   for (let dir = absolute; !pathCache.exists(dir); dir = path.dirname(dir)) {
     if (pathCache.lstat(dir)?.isSymbolicLink())
@@ -227,11 +228,11 @@ export function protectedInput(file, label, grants, directory = false, options =
   const grantIndex = options.grantIndex ?? (directory && grants.length > 0 ? createGrantIndex(grants, { platform, cache }) : undefined);
   const checkOpts = { ...options, platform, cache, grantIndex };
   const real = protectedLocation(file, label, grants, checkOpts);
-  const stat = cache.lstat(file) ?? fs.lstatSync(file);
+  const stat = cache.lstat(real) ?? fs.lstatSync(real);
   if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n)
     throw new Error(label + ' requires a real directory or single-link regular file');
-  if (directory) for (const item of fs.readdirSync(file, { withFileTypes: true }))
-    protectedInput(path.join(file, item.name), label, grants, item.isDirectory(), checkOpts);
+  if (directory) for (const item of fs.readdirSync(real, { withFileTypes: true }))
+    protectedInput(path.join(real, item.name), label, grants, item.isDirectory(), checkOpts);
   return real;
 }
 
@@ -269,7 +270,7 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
       // A linked registry must fail the real-path check, but a link to
       // an unrelated file is not a product directory.
       if (entry.isDirectory() || (entry.isSymbolicLink() && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()))
-        roots.add(dir);
+        roots.add(currentName(dir));
     }
   }
 
@@ -306,7 +307,7 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
           evidence.add(entry.evidenceRoot);
         }
         const implicit = cachedImplicit(recordTransport(entry));
-        const attemptGrants = [reports, ...explicit, ...(entry.worktree ? [entry.worktree] : []), ...implicit];
+        const attemptGrants = [reports, ...explicit, ...(entry.worktree ? [entry.worktree] : []), ...implicit].map(currentName);
         const attemptLabel = `${product}/${entry.issue ?? key}${entry.attempt ? `-a${entry.attempt}` : ''}`;
         attemptRecords.push({ label: attemptLabel, grants: attemptGrants });
         grants.push(...attemptGrants);
@@ -330,7 +331,7 @@ function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env =
             evidence.add(pins.evidenceRoot);
           }
           const pinsImplicit = cachedImplicit(recordTransport(pins));
-          const pinsGrants = [reports, ...pinsExplicit, ...(pins.worktree ? [pins.worktree] : []), ...pinsImplicit];
+          const pinsGrants = [reports, ...pinsExplicit, ...(pins.worktree ? [pins.worktree] : []), ...pinsImplicit].map(currentName);
           attemptRecords.push({ label: attemptLabel, grants: pinsGrants });
           grants.push(...pinsGrants);
         }
@@ -367,7 +368,7 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
     throw new Error('absolute home directory required');
   const file = productCatalogsFile(home, env);
   protectedLocation(file, 'product catalogs', [], { platform });
-  const homeCatalog = path.join(path.resolve(home), '.mono-agent-workflow', 'orchestrator');
+  const homeCatalog = path.join(monoHome(path.resolve(home)), 'orchestrator');
   const candidates = [
     ...(env?.MONO_WORKFLOW_STATE_ROOT ? [path.join(path.resolve(env.MONO_WORKFLOW_STATE_ROOT), 'orchestrator')] : []),
     homeCatalog,
@@ -401,8 +402,9 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
     for (const registry of collected.registries) grantIndex.validateTarget(registry, 'worker registry');
     for (const dispatch of collected.dispatchDirs) grantIndex.validateTarget(dispatch, 'dispatch directory');
     for (const pinsFile of collected.pinsFiles) grantIndex.validateTarget(pinsFile, 'saved pins');
-    const next = { version: 1, catalogs };
-    atomicJson(file, next);
+    // Catalogs saved earlier keep the spelling they were written with.
+    const saved = cache.lstat(file) ? readJson(file).catalogs : [], next = { version: 1, catalogs };
+    atomicJson(file, { version: 1, catalogs: [...saved, ...catalogs.slice(existing.length)] });
     // Fresh cache on read-back because atomicJson replaced file's inode on disk.
     const reread = readProductCatalogs(grants, { home, env, platform });
     if (canonical(reread) !== canonical(next)) throw new Error('product catalogs read-back differs');
@@ -479,7 +481,7 @@ export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], 
 export function decisionRoots(grants = [], { home = os.homedir(), platform = process.platform, cache, grantIndex } = {}) {
   const pathCache = cache ?? grantIndex?.cache ?? createPathCache(platform);
   const resolvedHome = pathCache.resolve(home);
-  const service = path.join(resolvedHome, '.mono-agent-workflow', 'decisions');
+  const service = path.join(monoHome(resolvedHome), 'decisions');
   const trees = path.join(resolvedHome, '.mono-review-trees');
   const index = grantIndex ?? (grants.length > 0 ? createGrantIndex(grants, { platform, cache: pathCache }) : undefined);
   for (const root of [service, trees]) {
@@ -507,7 +509,8 @@ export function decisionScratch(prefix, grants = [], options = {}) {
 // Require a fresh, direct, single-link file. The same boundary applies to the
 // standalone resolver, initial Workbench identity read and saved spawn retry.
 export function commentsPath(file, flag, grants = [], { ownerCopy = false, home = os.homedir(), platform = process.platform } = {}) {
-  const hint = `${flag}: save a fresh RetrieveEntities comments JSON directly in ~/.mono-agent-workflow/decisions outside worker and verification writes`;
+  file = currentName(file);
+  const hint = `${flag}: save a fresh RetrieveEntities comments JSON directly in ${path.join(monoHome(home), 'decisions')} outside worker and verification writes`;
   try {
     const { service } = decisionRoots(grants, { home, platform });
     const parent = path.dirname(file);

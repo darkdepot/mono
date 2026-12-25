@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Stable Codex & ChatGPT entrypoint for side-by-side Mono releases (MONO-1089 PR 2).
-// Decouples Mono bundle releases (switched via ~/.mono-agent-workflow/releases/current.json)
+// Decouples Mono bundle releases (switched via ~/.mono/releases/current.json)
 // from Codex plugin/marketplace cache mutations so ChatGPT never needs a restart and running
 // tasks stay readable on their bound release while new tasks read the active pointer.
 import { execFileSync } from 'node:child_process';
@@ -30,11 +30,12 @@ import {
 } from './host-entry.mjs';
 import { codexRef, isChatGptOrCodexProcess } from './pack-catalog.mjs';
 import { compareSemver } from './pack-release.mjs';
+import { monoHome, monoHomeSource } from './mono-home.mjs';
 
 export { BOUND_PACK_ENV, SKILL_NAME_ALIASES, isChatGptOrCodexProcess, resolvePackSkillPath };
 
 export const CODEX_ENTRY_SCHEMA = 1;
-export const CODEX_ENTRY_VERSION = '1.2.0';
+export const CODEX_ENTRY_VERSION = '1.3.0';
 export const CODEX_ENTRY_NAME = 'mono-entry';
 export const CODEX_ENTRY_SOURCE = 'darkdepot/mono';
 export const CODEX_SURFACES = Object.freeze(['cli', 'desktop', 'linear']);
@@ -42,13 +43,13 @@ export const CODEX_THREAD_ENV = 'CODEX_THREAD_ID';
 export const DEFAULT_BINDING_PRODUCT = 'default';
 const LEGACY_ENTRY_DESCRIPTION = 'Stable Mono entrypoint for Codex and ChatGPT; resolves active release from current.json or task binding without restarting the app.';
 const ENTRY_DESCRIPTION = '"Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, issue, initiative, implementation, delivery, review, ship, qa, deploy and orchestrator."';
-const NO_RELEASE_REASON = 'активный релиз Mono не найден: нет ~/.mono-agent-workflow/releases/current.json. Установите Mono заново из копии репозитория: node scripts/pack-releases.mjs publish --repo "$PWD" --tag "v$(cat VERSION)"';
+const NO_RELEASE_REASON = 'активный релиз Mono не найден: нет <folder>/current.json. Установите Mono заново из копии репозитория: node scripts/pack-releases.mjs publish --repo "$PWD" --tag "v$(cat VERSION)"';
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
 const isSafeRel = rel => typeof rel === 'string' && rel.length > 0 && !path.isAbsolute(rel) && !rel.split(/[\\/]/).includes('..');
 
-export const releasesRootDir = (home = os.homedir()) => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/releases');
+export const releasesRootDir = (home = os.homedir()) => path.join(monoHome(resolvedLocation(path.resolve(home))), 'releases');
 export const currentPointerPath = (home = os.homedir()) => path.join(releasesRootDir(home), 'current.json');
 export const bindingsRootDir = (home = os.homedir()) => path.join(releasesRootDir(home), 'bindings');
 export const codexEntryDir = codexHome => path.join(path.resolve(codexHome), 'skills/mono-entry');
@@ -363,7 +364,7 @@ export function resolveCodexTaskPack({
     }
   }
 
-  // 3. Active side-by-side pointer (~/.mono-agent-workflow/releases/current.json) for new tasks.
+  // 3. Active side-by-side pointer (~/.mono/releases/current.json) for new tasks.
   const current = readCurrentReleasePointer(resolvedHome);
   if (current.found) {
     if (!current.valid) throw new Error(current.reason);
@@ -401,7 +402,7 @@ export function resolveCodexTaskPack({
       surface, inherited: false, codexHome: resolvedCodex, sessionId: resolvedSessionId,
     };
   }
-  throw new Error(NO_RELEASE_REASON);
+  throw new Error(NO_RELEASE_REASON.replace('<folder>', releasesRoot));
 }
 
 export function resolveCodexSkill({ skill, ...rest } = {}) {
@@ -436,6 +437,7 @@ const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
 const isSafeRel = rel => typeof rel === 'string' && rel.length > 0 && !path.isAbsolute(rel) && !rel.split(/[\\\\/]/).includes('..');
 
+${monoHomeSource}
 function resolvedLocation(file) {
   if (fs.existsSync(file)) return fs.realpathSync(file);
   const parent = path.dirname(file);
@@ -572,7 +574,7 @@ function main() {
   if (!SURFACES.has(surface)) throw new Error('неизвестная поверхность Codex: ' + surface);
   const home = o.home ?? os.homedir();
   const resolvedHome = resolvedLocation(path.resolve(home));
-  const releasesRoot = path.join(resolvedHome, '.mono-agent-workflow/releases');
+  const releasesRoot = path.join(monoHome(resolvedHome), 'releases');
   const envCodex = typeof process.env.CODEX_HOME === 'string' && process.env.CODEX_HOME.trim() ? process.env.CODEX_HOME.trim() : null;
   const rawCodex = path.resolve(o['codex-home'] ?? envCodex ?? path.join(path.resolve(home), '.codex'));
   const codexHome = resolvedLocation(rawCodex);
@@ -655,7 +657,7 @@ function main() {
   const ref = readLegacyRef(codexHome);
   const refVer = typeof ref === 'string' && ref.startsWith('v') ? ref.slice(1) : ref;
   const active = (refVer && versions.find(v => v.version === refVer)) ?? versions.at(-1) ?? null;
-  if (!active) throw new Error(${JSON.stringify(NO_RELEASE_REASON)});
+  if (!active) throw new Error(${JSON.stringify(NO_RELEASE_REASON)}.replace('<folder>', releasesRoot));
   if (bind && sessionId) {
     const bound = bindOnce(releasesRoot, { surface, profile, product, sessionId, packRoot: active.packRoot, version: active.version, commit: null, source: 'legacy-cache', legacy: true });
     return finish(fromBound(bound, { defaultSource: 'legacy-cache', surface, inherited: false, codexHome, sessionId }));

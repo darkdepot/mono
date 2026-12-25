@@ -16,6 +16,7 @@ import { registrations, selectProduct, checkProduct, checkTeamTargets } from './
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
+import { currentName, formerName, installerFolder, monoHome } from './mono-home.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -168,7 +169,8 @@ function verifyBundles(bundles) {
 }
 
 export function workbenchLocation({ home, root, config = null, profiles: extra = [], removePlaces = [], env = {} }, installedReady) {
-  const state = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  root = currentName(root);
+  const state = installerFolder(home);
   let productRoot = null;
   if (config) {
     const raw = readJson(config);
@@ -499,7 +501,7 @@ function creations(location, journal) {
     const owned = targets.some(row => Object.entries(row?.profiles ?? {}).some(([profile, id]) => {
       if (!/^[a-f\d]{64}$/.test(id)) return false;
       const prefix = rolePrefix(row.binding?.product ?? 'mono', id);
-      if (file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) return true;
+      if (currentName(file) === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) return true;
       if (!path.basename(file).startsWith(prefix) || !/^[a-z-]+\.md$/.test(path.basename(file).slice(prefix.length))) return false;
       const agents = savedAgents(location, journal, profile, targetProfiles, allowedOwners);
       return Boolean(agents) && path.dirname(file) === agents;
@@ -573,7 +575,7 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
   requireState(realPlugin === expectedDir && stat(realPlugin)?.isDirectory(),
     'неверный путь пакета Antigravity ' + pluginDir);
   if (!releaseSupportsAntigravity(realPlugin, expected)) return null;
-  const expectedRoot = path.join(realHome, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const expectedRoot = installerFolder(realHome);
   requireState(fs.realpathSync(root) === expectedRoot, 'неверная папка состояния Workbench');
   const lockFile = path.join(path.dirname(root), 'pack-install.lock');
   return await withLock(lockFile, () => {
@@ -620,13 +622,13 @@ function workbenchProfileAgents(location, ready) {
 }
 
 // Move unchanged mono-*-wb-*.md role files whose SHA-256 matches workbench/agent-files.json
-// into ~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/. Never deletes files,
+// into ~/.mono/archive/agent-files/<date>/<profile>/. Never deletes files,
 // skips anything modified, foreign, or referenced in any product's workers.json.
 export function archiveLegacyAgentFiles({ location, ready, productRoots = [], now = new Date() }) {
   if (!location?.home || !location?.root || !ready) return { archiveDir: null, archivedCount: 0, keptCount: 0 };
   const { realHome, profiles, allowedOwners } = workbenchProfileAgents(location, ready);
   const parsedDate = now instanceof Date ? now : new Date(now);
-  const archiveRoot = path.join(realHome, '.mono-agent-workflow/archive/agent-files', (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate).toISOString().slice(0, 10));
+  const archiveRoot = path.join(monoHome(realHome), 'archive/agent-files', (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate).toISOString().slice(0, 10));
   let ledgerFiles = null;
   try {
     const parsed = JSON.parse(readRegularFile(agentFilesLedgerPath(location.root)) ?? 'null');
@@ -962,7 +964,7 @@ export function retireWorkbenchPlaces(location, journal, isRemoved, persist) {
       for (const targetRow of targets) {
         for (const [profile, id] of Object.entries(targetRow?.profiles ?? {})) {
           if (!/^[a-f\d]{64}$/.test(id)) continue;
-          if (row.file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) {
+          if (currentName(row.file) === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) {
             matched = { kind: 'hook', profile };
             break;
           }
@@ -1199,7 +1201,7 @@ function readVerifiedBoundPack(explicitBound = null, env = process.env) {
 // The pointer, journal and caches are shared. Settings and roles are local.
 export function verifyWorkPair(cwd, expected, profile, before = Infinity, options = {}) {
   const home = fs.realpathSync(os.homedir());
-  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const root = installerFolder(home);
   const file = path.join(root, 'workbench/ready.json');
   const saved = expected ? undefined : contents(file);
   if (saved === null) throw new Error(NOT_INSTALLED);
@@ -1270,8 +1272,11 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
   for (const { name: profile, dir } of profiles) {
     const connectors = ready.connectors?.[profile];
     requireState(connectors, 'нет подключений профиля ' + profile);
-    const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
-      hookRoot: path.join(root, 'hooks'), connectors });
+    const build = dir => buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
+      hookRoot: path.join(dir, 'hooks'), connectors });
+    let bundle = build(root);
+    // The fingerprint covers the folder path: after the move of the Mono folder it is the one taken before.
+    if (bundle.fingerprint !== ids[profile] && formerName(root) !== root) bundle = build(formerName(root));
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);

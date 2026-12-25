@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { monoHome } from '../mono-home.mjs';
 import { copyPluginFixture } from '../plugin-fixture.mjs';
 import { createHostVerificationTemp, releaseWarmVerificationVolumes } from '../host-verification-sandbox.mjs';
 import { atomicJson, canonical, readJson, samePhysicalPath, withLockSync } from '../runtime.mjs';
@@ -83,4 +84,4 @@ fs.mkdirSync(process.env.HOME);
 delete process.env.MONO_WORKFLOW_STATE_ROOT; // the state of a test lives in its own home
 process.env.TMPDIR = path.join(root, 'tmp');
 fs.mkdirSync(process.env.TMPDIR);
-recordProductCatalog(path.join(process.env.HOME, '.mono-agent-workflow', 'orchestrator'), { home: process.env.HOME, env: {} });
+recordProductCatalog(path.join(monoHome(process.env.HOME), 'orchestrator'), { home: process.env.HOME, env: {} });

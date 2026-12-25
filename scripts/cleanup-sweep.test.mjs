@@ -167,6 +167,14 @@ test("MONO-1180 review folders go only with a retired owner and only when nobody
   assert.equal(fs.readFileSync(log, "utf8"), `delete --force ${id}\n`, "the kept conversation goes with its folder");
 });
 
+test("MONO-1252 review folders saved before the Mono folder moved still find their retired owner", async t => {
+  const f = makeFixture(t), done = f.task("MONO-1", { mode: "retry" }), next = path.join(f.scratch, ".mono");
+  writeJson(path.join(done.evidenceRoot, "review-sessions/done/sessions.json"), { pinsFile: done.pinsFile });
+  fs.renameSync(f.state, next); fs.symlinkSync(".mono", f.state);
+  await sweep(f.root.replace(f.state, next), { askMerged: none });
+  assert.equal(fs.existsSync(path.join(next, "evidence/product/review-sessions/done")), false);
+});
+
 test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositories and open passes stay", async t => {
   const f = makeFixture(t), task = f.task("MONO-1"), running = f.task("MONO-2"), qa = path.join(f.root, "qa/MONO-1"), pass = path.join(qa, task.head);
   const clone = (target, head) => { fs.mkdirSync(path.dirname(target), { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); return target; };

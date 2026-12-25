@@ -1,5 +1,5 @@
 import './decision-home.mjs';
-// MONO-507: tests never take the host's real slots (~/.mono-agent-workflow/host-slots), so they never queue behind
+// MONO-507: tests never take the host's real slots (~/.mono/host-slots), so they never queue behind
 // live reviews. Imported first by suites that run review roles or host verification; spawned children inherit it.
 import fs from 'node:fs';
 import os from 'node:os';

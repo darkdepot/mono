@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { monoHome } from './mono-home.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
@@ -12,7 +13,7 @@ import { productId } from './settings.mjs';
 import { writeHostState, advanceHostState } from './qa-gate.mjs';
 import { progressFile } from './qa-progress.mjs';
 
-// MONO-526: the machine's simulator seats. Tests never touch the real ~/.mono-agent-workflow/sim-seats.
+// MONO-526: the machine's simulator seats. Tests never touch the real ~/.mono/sim-seats.
 const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-'));
 process.env.MONO_SIM_SEATS_DIR = fallbackDir;
 process.on('exit', () => fs.rmSync(fallbackDir, { recursive: true, force: true }));
@@ -251,7 +252,7 @@ test('environment: the first hold creates the directory; one that cannot be crea
   assert.throws(() => ask(path.join(blocked, 'sim-seats'), stand('APP-1'), owner), error => error.exitCode === EXIT.error && /cannot be created or written/.test(error.message));
   assert.throws(() => mark({ ticket: 's-x', stand: 'starting', attempt: 'a' }, { dir: path.join(parent, 'missing') }), /hold creates it/);
   assert.equal(simSeatsDir({ MONO_WORKFLOW_STATE_ROOT: '/state' }), '/state/sim-seats');
-  assert.equal(simSeatsDir({}), path.join(os.homedir(), '.mono-agent-workflow', 'sim-seats'));
+  assert.equal(simSeatsDir({}), path.join(monoHome(), 'sim-seats'));
   const dead = spawnSync(process.execPath, ['-e', '']).pid;
   assert.throws(() => findSession(dead), /not running/);
   assert.throws(() => request({ ...stand('APP-1'), seats: 0 }, { dir: path.join(parent, 'x'), session: owner }), /--seats/);

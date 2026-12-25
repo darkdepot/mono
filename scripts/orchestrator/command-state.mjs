@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { normalizeShipBinding, shipBinding } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
+import { currentName, samePath, sameRecord } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { commentsPath, decisionScratch, protectedInput, workerGrants } from "../decision-storage.mjs";
 import { execFileSync } from "node:child_process";
@@ -268,7 +269,7 @@ function qaConfig(root, entry, provided) {
     const launchFile = path.join(path.dirname(entry.pins.file), 'spawn.json');
     if (fs.existsSync(launchFile)) {
       const launch = readJson(launchFile);
-      if (launch.root !== root || launch.issue !== entry.issue || launch.attempt !== entry.attempt ||
+      if (currentName(launch.root) !== root || launch.issue !== entry.issue || launch.attempt !== entry.attempt ||
           launch.worktree !== entry.worktree || canonical(launch.pins) !== canonical(entry.pins))
         throw new Error('QA: host configuration launch identity mismatch');
       file = launch.config;
@@ -295,7 +296,7 @@ export function attemptDeployContext(root, entry, report, overrides = {}) {
     const launchFile = path.join(path.dirname(entry.pins.file), "spawn.json");
     if (fs.existsSync(launchFile)) {
       const launch = readJson(launchFile);
-      const launchRoot = typeof launch.root === "string" && path.isAbsolute(launch.root) ? path.resolve(launch.root) : launch.root;
+      const launchRoot = typeof launch.root === "string" && path.isAbsolute(launch.root) ? path.resolve(currentName(launch.root)) : launch.root;
       if (launchRoot !== normalizedRoot || launch.issue !== entry.issue || launch.attempt !== entry.attempt ||
           launch.worktree !== entry.worktree || canonical(launch.pins) !== canonical(entry.pins))
         throw new Error("deploy: host configuration launch identity mismatch");
@@ -433,7 +434,7 @@ export function collectionPinsBinding(entry) {
 export function collectionPinMismatch(request, pins) {
   if (Object.hasOwn(request, 'greptileDecision')) return { field: 'greptileDecision', expected: 'collector decide' };
   for (const key of ["product", "root", "worktree", "packRoot", "skillsRoot", "baseRef", "evidenceRoot", "modelRoutes", "verification", "risk", "critical", "workerWritableRoots", "idea"]) {
-    if (canonical(request[key] ?? null) !== canonical(pins[key] ?? null)) return { field: key, expected: pins[key] ?? null };
+    if (!sameRecord(request[key], pins[key])) return { field: key, expected: pins[key] ?? null };
   }
   return null;
 }
@@ -442,7 +443,7 @@ const requestMismatch = (field, expected) => { throw new Error(`collection reque
 // Gate-side admission comparison: reads registry/dispatch/admission/history.
 // No launch lock, admission record or worker phase is created here.
 export function checkCollectionRequest(request, { checkHistory = true } = {}) {
-  const root = request.pins?.file ? path.dirname(path.dirname(path.dirname(request.pins.file))) : request.root;
+  const root = currentName(request.pins?.file ? path.dirname(path.dirname(path.dirname(request.pins.file))) : request.root);
   const registryFile = path.join(root, "workers.json");
   if (!fs.existsSync(registryFile) && !request.pins) {
     if(request.collect===true)requestMismatch('admission','registered orchestrator admission before collection');
@@ -465,10 +466,10 @@ export function checkCollectionRequest(request, { checkHistory = true } = {}) {
   const pins = effectivePins(entry);
   if (admission && admission.requestDigest !== requestDigest(request)) requestMismatch("admission", "the admitted round request for collectionId");
   const expected = collectionPinsBinding(entry);
-  if (expected.file !== path.join(root, "dispatch", `${entry.issue}-a${entry.attempt}`, "pins.json")) requestMismatch("pins.file", "registered dispatch pins file");
+  if (currentName(expected.file) !== path.join(root, "dispatch", `${entry.issue}-a${entry.attempt}`, "pins.json")) requestMismatch("pins.file", "registered dispatch pins file");
   if (!request.pins) requestMismatch("pins", expected);
-  if (request.pins.file !== expected.file) requestMismatch("pins.file", expected.file);
-  if (canonical(request.pins) !== canonical(expected)) requestMismatch("pins.digest", expected.digest);
+  if (!samePath(request.pins.file, expected.file)) requestMismatch("pins.file", expected.file);
+  if (!sameRecord(request.pins, expected)) requestMismatch("pins.digest", expected.digest);
   const mismatch = collectionPinMismatch(request, pins);
   if (mismatch) requestMismatch(mismatch.field, mismatch.expected);
   if (request.collect !== false && request.collect !== true) requestMismatch("collect", false);
@@ -521,7 +522,7 @@ export function admitUnderLock(root, round, reportsDir = path.join(root, "report
     // The code report of this attempt precedes its review round.
     requirePredecessors({ ...Object.fromEntries(IDENTITY_FIELDS.map(key => [key, entry[key]])), issue: entry.issue, attempt: entry.attempt,
       phase: "preflight", capsule: { writable_roots: entry.workerWritableRoots } }, root, reportsDir, "requesting a review round for");
-    if (canonical(request.pins ?? null) !== canonical(collectionPinsBinding(entry))) throw new Error("collection pin mismatch: pins");
+    if (!sameRecord(request.pins, collectionPinsBinding(entry))) throw new Error("collection pin mismatch: pins");
     const mismatch = collectionPinMismatch(request, pins);
     if (mismatch) throw new Error(`collection pin mismatch: ${mismatch.field}`);
   } catch (error) { refusal = error.message; }

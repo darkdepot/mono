@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
 import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { isOwnedCanonicalDir } from './orchestrator/launch.mjs';
+import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 
@@ -81,7 +82,7 @@ function validateRecord(file, { realRoot, issue, head, scope, launchId }) {
   let data;
   try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return { status: 'invalid', reason: 'unreadable workspace record' }; }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { status: 'invalid', reason: 'invalid workspace record' };
-  const target = data.path;
+  const target = currentName(data.path);
   if (typeof target !== 'string' || !path.isAbsolute(target)) return { status: 'invalid', path: typeof target === 'string' ? target : null, reason: 'invalid workspace path' };
   if (data.issue !== issue || data.head !== head || data.launchId !== launchId || !SCOPES.includes(data.scope) || (scope !== undefined && data.scope !== scope))
     return { status: 'invalid', path: target, reason: 'workspace record fields do not match file location' };

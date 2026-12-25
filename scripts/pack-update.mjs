@@ -37,6 +37,7 @@ import {
 } from './workbench-agent.mjs';
 import { closeOperation, isOperationProcessDead, readMonotonicClock, readOperation, readOperationById } from './workbench-operation.mjs';
 import { readRegularFile } from './workbench-publication.mjs';
+import { installerFolder } from './mono-home.mjs';
 
 export const UPDATE_REQUEST_SCHEMA = 1;
 const HOST_RETRY_MS = 30_000;
@@ -51,7 +52,7 @@ const KNOWN_BIN_NAMES = ['node', 'git', 'gh', 'claude', 'codex', 'agy', 'jq'];
 const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
-const defaultStateRoot = home => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+const defaultStateRoot = home => installerFolder(resolvedLocation(path.resolve(home)));
 
 const assertClean = (value, field) => {
   if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/u.test(value)) throw new Error(`неверное поле ${field}`);

@@ -11,7 +11,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CI_EVENT_FAST_POLL_MS, MAC_TESTS, LINUX_ONLY_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS, declaredTests, missingMacTest, requireMacTests, evaluateShip, validatePreflight, verifyPreflight, shipGate, latestChecksForHead, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings, readShipSnapshot } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
-import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
+import { collectionReceiptFiles, hostRunMarker, settleHostRun } from "./review-rounds.mjs";
+import { verifyReceipt } from "./orchestrator/collector.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import { ideaBinding } from './orchestrator/command-state.mjs';
@@ -587,8 +588,9 @@ test('review environment is built from the route', async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-u13-cli-"));
     const catalog = registerFixtureCatalog(scratch);
     try {
-      const repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), evidence = path.join(scratch, "evidence"), skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin");
-      for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+      const old = path.join(scratch, "home/.mono-agent-workflow"), state = fixture.mode === "moved" ? old : scratch;
+      const repo = path.join(scratch, "repo"), root = path.join(state, fixture.mode === "moved" ? "orchestrator/fixture" : "orchestrator"), evidence = path.join(state, "evidence"), skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin");
+      for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir, { recursive: true });
       if (fixture.mode.startsWith("review-host")) {
         const probeTemp = fs.mkdtempSync(path.join(scratch, "mono-host-verify-"));
         if (!usableHostVerificationSandbox(t, repo, probeTemp)) return;
@@ -1256,6 +1258,16 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         request.collectionId = `preflight-collect:${head}:3`;
       }
       if (fixture.mode === "collect") { expectedStatus = 0; request.collect = true; }
+      if (fixture.mode === "moved") {
+        // MONO-1252: the round ended before ~/.mono-agent-workflow became ~/.mono. The worker repeats its saved request.
+        await collect(request); expectedStatus = 0;
+        const next = path.join(path.dirname(old), ".mono"); fs.renameSync(old, next); fs.symlinkSync(".mono", old);
+        const moved = file => file.replace(old, next), a2 = moved(pinsFile).replace("-a1/", "-a2/");
+        atomicJson(a2, pins);
+        assert.equal(sourceReceipts(moved(evidence), a2, { worktree: pins.worktree, branch: pins.branch, risk: pins.risk, critical: null }).length, 1, "the next attempt counts the rounds from before the move");
+        const [saved, ...more] = collectionReceiptFiles(moved(evidence), request.collectionId, { ...request.pins, file: moved(pinsFile) });
+        assert.equal(more.length, 0); assert.ok(verifyReceipt(saved, request), "the collector accepts the receipt written before the move");
+      }
       if (fixture.mode === "legacy") {
         const envelope = await collect(request); delete envelope.receipt.pins; delete envelope.receipt.idea; seal(envelope);
         expectedStatus = 0;

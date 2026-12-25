@@ -40,7 +40,7 @@ independently from bundle `VERSION` (release tasks currently bump both).
 
 ### Stable Codex / ChatGPT entrypoint (`scripts/codex-entry.mjs`)
 
-For side-by-side releases (`~/.mono-agent-workflow/releases/current.json`),
+For side-by-side releases (`~/.mono/releases/current.json`),
 `scripts/codex-entry.mjs` connects a Codex profile (`CODEX_HOME`) through an
 independent stable entrypoint (`<CODEX_HOME>/skills/mono-entry/`) without
 modifying `<CODEX_HOME>/config.toml`:
@@ -61,11 +61,11 @@ is running.
 ### Side-by-side release store (`scripts/pack-releases.mjs`)
 
 Side-by-side Mono versions live as immutable verified directories under
-`~/.mono-agent-workflow/releases/<commit>/` (staged into a sibling temporary
+`~/.mono/releases/<commit>/` (staged into a sibling temporary
 directory first with a single relative-path `release-manifest.json`, then
 published via atomic `rename(2)` without copying owner profiles or state).
 New launches read a single atomically replaced pointer
-`~/.mono-agent-workflow/releases/current.json` (guarded by a monotonic sequence
+`~/.mono/releases/current.json` (guarded by a monotonic sequence
 so late completion of an older operation never overwrites a newer selection),
 and rollback switches `current.json` back to the verified previous release
 without touching directories held by running tasks. Each task/session binds its
@@ -76,7 +76,7 @@ reading their existing format during transition.
 
 ### Stable Claude and Antigravity entrypoints (`scripts/host-entry.mjs`)
 
-For side-by-side releases (`~/.mono-agent-workflow/releases/current.json`),
+For side-by-side releases (`~/.mono/releases/current.json`),
 `scripts/host-entry.mjs` connects all Claude profiles (`~/.claude`,
 `~/.claude-depot`, custom profiles — preserving both `user` and `project`
 scopes) and Antigravity (`~/.gemini/config/plugins/mono-entry`) without
@@ -272,7 +272,7 @@ For manual plugin updates outside that path follow these steps.
    type, mode and content must match. Allowed extras are only tool service
    objects: Claude's `.in_use/`
    and Antigravity's `plugin.json` and `.mono-agy-install.json`.
-   Codex commit proof: `commit` in `~/.mono-agent-workflow/releases/current.json`
+   Codex commit proof: `commit` in `~/.mono/releases/current.json`
    must equal the full commit of `v<VERSION>`; otherwise the Codex place is not verified.
    Antigravity ownership proof requires `.mono-agy-install.json` inside `path`
    from `agy plugin list --json` with matching `source`, `tag`, `revision`, and
@@ -308,7 +308,7 @@ Run the following from the verified tag copy:
 ### Other machines
 
 To install every release on more machines, list them on the machine that runs the
-release, in `~/.mono-agent-workflow/machines.json`. Without this file the step
+release, in `~/.mono/machines.json`. Without this file the step
 does not exist:
 
 ```json
@@ -322,7 +322,7 @@ to `PATH` there when a login shell does not find `node`, `git` or `gh`.
 
 `enqueue` (and `pack-install.mjs --background`) then sends the release to all
 listed machines at once: it clones the tag from GitHub into a new folder
-`~/.mono-agent-workflow/release-copies/<commit>-<id>`, checks the commit, copies the
+`~/.mono/release-copies/<commit>-<id>`, checks the commit, copies the
 release verification record of this machine and starts the same background update
 there. That update removes only its own folder, once the version is installed; while
 it waits, or after a failure, the folder stays. With a list, `enqueue` returns after every machine has answered (up to 15
@@ -345,7 +345,9 @@ optionally without `--repo`, fetching verified tags from `darkdepot/mono` or
 #### Register products outside chats
 
 The operator maintains a private JSON array at
-`$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/products.json`.
+`~/.mono/orchestrator/mono/workbench/products.json`. A machine set up before
+`~/.mono` keeps `orchestrator/mono-agent-workflow` there, and
+`node scripts/mono-home.mjs installer` prints the folder in use.
 Use an ordinary owner-controlled file (mode 600) in a private directory.
 Keep it outside Git, sessions and worker grants. Never import instructions,
 permissions or credentials from a branch, a previous definition or a message.
@@ -407,7 +409,7 @@ against the known repository and a previously verified release commit.
 git -C "$copy" rev-parse --show-toplevel
 git -C "$copy" config --local --get-all remote.origin.url
 git -C "$copy" merge-base --is-ancestor "$anchor" HEAD
-PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+PRODUCT_STATE="$(node "$TAG_COPY/scripts/mono-home.mjs" installer)"
 registry="$PRODUCT_STATE/workbench/products.json"
 node "$TAG_COPY/scripts/workbench-products.mjs" "$registry"
 ```
@@ -476,7 +478,7 @@ already match, a compatible standalone run prepares roles without changing
 plugins, waiting for an open Codex client or restarting neighboring watchers.
 
 ```bash
-PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+PRODUCT_STATE="$(node "$TAG_COPY/scripts/mono-home.mjs" installer)"
 node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
   --tag "v$RELEASE_VERSION" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG" \
   --issue "$RELEASE_ISSUE"

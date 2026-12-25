@@ -489,7 +489,7 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
   assert.equal(fs.existsSync(path.join(restartedB[0].folder, 'scripts/watch-workers.mjs')), true);
 });
 
-test('MONO-1090 Install Finding #2: pack-install publishes to ~/.mono-agent-workflow/releases/current.json so #735/#737 bind old tasks to 1.1.0 and new tasks to 1.2.0', async t => {
+test('MONO-1090 Install Finding #2: pack-install publishes to ~/.mono/releases/current.json so #735/#737 bind old tasks to 1.1.0 and new tasks to 1.2.0', async t => {
   const f = makeFixture(t, 'mono-1090-release-store-');
   const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
   const releasesRoot = defaultReleasesRoot(f.home);
@@ -501,6 +501,7 @@ test('MONO-1090 Install Finding #2: pack-install publishes to ~/.mono-agent-work
   }, overrides);
   assert.equal(r1.code, 0, JSON.stringify(r1));
   assert.equal(r1.releaseStore?.version, '1.1.0');
+  assert.equal(fs.lstatSync(f.products).isDirectory() && fs.readlinkSync(path.join(f.home, '.mono')), '.mono-agent-workflow', 'an old machine keeps its folder and opens it as ~/.mono');
   const ptr1 = readCurrentRelease(releasesRoot);
   assert.equal(ptr1.version, '1.1.0');
   assert.equal(ptr1.commit, f.v11.sha);

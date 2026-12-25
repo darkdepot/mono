@@ -4,6 +4,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { monoHomeSource } from './mono-home.mjs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, digest, readJson, verificationEnvironment } from './runtime.mjs';
@@ -48,7 +49,7 @@ function makeIsolatedHostFixture(t, prefix = 'mono-host-entry-') {
   for (const d of [home, claudeMain, claudeDepot, projectA, projectB]) fs.mkdirSync(d, { recursive: true });
 
   const makeRelease = (version, commit) => {
-    const dir = path.join(home, '.mono-agent-workflow/releases', commit);
+    const dir = path.join(home, '.mono/releases', commit);
     fs.mkdirSync(path.join(dir, 'skills/ship'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'VERSION'), `${version}\n`);
     fs.writeFileSync(path.join(dir, 'skills/ship/SKILL.md'), `# ship v${version}\n`);
@@ -102,7 +103,8 @@ test('MONO-1089 PR3: both Claude profiles preserve user & project scopes, genera
 
   const beforeMainReg = fs.readFileSync(path.join(f.claudeMain, 'plugins/installed_plugins.json'), 'utf8');
   const beforeDepotReg = fs.readFileSync(path.join(f.claudeDepot, 'plugins/installed_plugins.json'), 'utf8');
-  const coreSource = fs.readFileSync(HOST_ENTRY_CORE, 'utf8').trimEnd();
+  const coreSource = fs.readFileSync(HOST_ENTRY_CORE, 'utf8').trimEnd()
+    .replace("import { monoHome } from './mono-home.mjs';", monoHomeSource);
 
   for (const profileDir of discovered) {
     const inst = installClaudeStableEntry({ home: f.home, profileDir });
@@ -119,6 +121,7 @@ test('MONO-1089 PR3: both Claude profiles preserve user & project scopes, genera
     const generatedResolver = fs.readFileSync(claudeEntryResolverPath(profileDir), 'utf8');
     assert.equal(skillMd.includes(REPO_ROOT), false);
     assert.equal(meta.resolverScript.includes(REPO_ROOT), false);
+    assert.doesNotMatch(generatedResolver, /from '\.\.?\//, 'an installed resolver has no neighbours to import');
     assert.equal(generatedResolver.includes(coreSource), true, 'resolve.mjs must be generated from shared host-entry-core.mjs');
   }
 

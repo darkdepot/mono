@@ -1398,7 +1398,7 @@ function workbenchFixture(t) {
     delete f.env[key];
   }
   Object.assign(f.env, { HOME: home, CODEX_HOME: path.join(home, '.codex') });
-  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const root = path.join(home, '.mono/orchestrator/mono');
   const product = path.join(home, 'Mono');
   const config = path.join(product, '.agents/mono-workflow.config.json');
   atomicJson(config, { projectName: 'Mono Agent Workflow', linearTeam: 'Mono', qa: { beforeMerge: false } });
@@ -1433,6 +1433,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.ok(f.profiles.every(dir => !fs.existsSync(path.join(dir, 'agents'))), 'shared plugin roles write zero files into ~/.claude*/agents');
   const journal = read(f.progress('1.2.0')).workbench;
   assert.deepEqual(journal.created, []);
+  assert.deepEqual(fs.readdirSync(f.home, { recursive: true }).filter(name => name.startsWith('.mono-') || /^\.mono\/orchestrator\/[^/]*agent-workflow/.test(name)), [], 'a clean home gets no folder with the old name');
   const outside = path.join(f.home, 'unrelated.md');
   fs.writeFileSync(outside, 'keep');
   const moved = { file: outside, temp: outside + '.tmp', sha256: createHash('sha256').update('keep').digest('hex'), dev: fs.statSync(outside).dev, ino: fs.statSync(outside).ino };
@@ -1840,7 +1841,7 @@ test('MONO-1121: pack-install archives verified mono-*-wb-*.md on install, skips
   const okRes = await f.run({ now: new Date('2026-12-24T05:00:00Z') });
   assert.equal(okRes.outcome, 'installed');
   assert.deepEqual(okRes.agentFilesArchived, {
-    archiveDir: path.join(f.home, '.mono-agent-workflow/archive/agent-files/2026-12-24'), archivedCount: 1, keptCount: 1,
+    archiveDir: path.join(f.home, '.mono/archive/agent-files/2026-12-24'), archivedCount: 1, keptCount: 1,
   });
   assert.equal(okRes.agentRoles.find(r => r.profile === 'claude')?.monoRoleFiles, 0);
   assert.equal(fs.readFileSync(path.join(okRes.agentFilesArchived.archiveDir, 'claude', path.basename(oldFile)), 'utf8'), 'old\n');
@@ -3280,7 +3281,7 @@ test('Antigravity: clean opt-in install, update to newer tag, digest metadata, f
 test('MONO-1123: one install with Antigravity switches the version pointer once, Antigravity alone still publishes', async t => {
   const f = fixture(t);
   addFakeAgy(f);
-  const pointer = () => read(path.join(f.home, '.mono-agent-workflow/releases/current.json'));
+  const pointer = () => read(path.join(f.home, '.mono/releases/current.json'));
 
   for (const [tag, sequence] of [['v1.0.0', 1], ['v1.1.0', 2], ['v1.1.0', 3]]) {
     const installed = await f.run({ tag, antigravity: true });
@@ -5016,13 +5017,13 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks f
   fs.writeFileSync(rootHookFile, releasedCompactionScript);
   fs.chmodSync(rootHookFile, 0o755);
 
-  const unregRoot = path.join(f.home, '.mono-agent-workflow/orchestrator/unregistered-prod');
+  const unregRoot = path.join(f.home, '.mono/orchestrator/unregistered-prod');
   const unregHookFile = path.join(unregRoot, 'hooks/defer-auto-compaction.sh');
   fs.mkdirSync(path.dirname(unregHookFile), { recursive: true });
   fs.writeFileSync(unregHookFile, releasedCompactionScript);
   fs.chmodSync(unregHookFile, 0o755);
 
-  const customOrchRoot = path.join(f.home, '.mono-agent-workflow/orchestrator/custom-prod');
+  const customOrchRoot = path.join(f.home, '.mono/orchestrator/custom-prod');
   const customHookFile = path.join(customOrchRoot, 'hooks/defer-auto-compaction.sh');
   const customHookBody = releasedCompactionScript + '\n# custom edit\n';
   fs.mkdirSync(path.dirname(customHookFile), { recursive: true });
@@ -5258,7 +5259,7 @@ test('MONO-1122: symlinked settings.json never shadows regular target file in ei
   for (const scenario of cases) {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono1122-symlink-settings-')));
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-    const orchRoot = path.join(home, '.mono-agent-workflow/orchestrator/sample');
+    const orchRoot = path.join(home, '.mono/orchestrator/sample');
     const linkDir = path.join(home, scenario.linkName);
     const targetDir = path.join(home, scenario.targetName);
     fs.mkdirSync(linkDir, { recursive: true });

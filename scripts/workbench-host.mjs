@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { registeredCheckout } from './workbench-products.mjs';
 import { resolvedLocation } from './runtime.mjs';
+import { installerFolder, monoHome } from './mono-home.mjs';
 
 export const home = resolvedLocation(path.resolve(os.homedir()));
-export const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+export const root = installerFolder(home);
 export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
@@ -24,7 +25,7 @@ const validSessionId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
 const workerNames = new Set(['linear-local-coding-worker', 'Linear Coding Worker']);
 const isWorkerComm = comm => workerNames.has(path.basename(comm)) ||
   /\/Linear Coding Worker\.app(?:\.[^/]+\.old)?\/Contents\/MacOS\//.test(comm);
-const cacheDir = path.join(home, '.mono-agent-workflow', 'workbench-cache');
+const cacheDir = path.join(monoHome(home), 'workbench-cache');
 
 export class ProcessTimeout extends Error {
   constructor(bin) {

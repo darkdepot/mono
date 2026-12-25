@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { folderProduct, productFolder } from "./mono-home.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
@@ -259,7 +260,7 @@ function formatSafeLinearError(err, ...secrets) {
 export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
   if (!rootDir) return null;
   const absRoot = path.resolve(rootDir);
-  const productName = path.basename(absRoot);
+  const productName = folderProduct(absRoot);
   const repoLower = typeof repo === "string" && repo.trim() ? repo.trim().toLowerCase() : null;
 
   const pickBinding = (items, allowRepoFallback) => {
@@ -310,7 +311,7 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
     if (scope) return scope;
   }
 
-  const siblingWb = path.join(path.dirname(absRoot), "mono-agent-workflow", "workbench");
+  const siblingWb = path.join(productFolder(path.dirname(absRoot), "mono-agent-workflow"), "workbench");
   if (isDirectory(siblingWb)) {
     for (const [name, unwrap] of [
       ["products.json", (d) => d],

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Stable Claude Code (all profiles, user & project scopes) and Antigravity entrypoints
 // for side-by-side Mono releases (MONO-1089 PR 3).
-// Normal Mono updates switch ~/.mono-agent-workflow/releases/current.json and verify locally
+// Normal Mono updates switch ~/.mono/releases/current.json and verify locally
 // with zero plugin overwrites and zero model `fresh` calls (`claude -p`, `agy -p`).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -39,6 +39,7 @@ import {
   resolveHostTaskPack,
   resolvePackSkillPath,
 } from './host-entry-core.mjs';
+import { monoHomeSource } from './mono-home.mjs';
 
 export {
   AGY_CONVERSATION_ENV,
@@ -61,7 +62,7 @@ export {
   resolvePackSkillPath,
 };
 
-export const HOST_ENTRY_VERSION = '1.2.0';
+export const HOST_ENTRY_VERSION = '1.3.0';
 export const HOST_ENTRY_NAME = 'mono-entry';
 export const HOST_ENTRY_SOURCE = 'darkdepot/mono';
 export const LEGACY_ENTRY_RESOLVER_SHA256 = Object.freeze({
@@ -162,7 +163,8 @@ export function discoverClaudeProfiles(home = os.homedir(), extraProfiles = [], 
 // Generate the standalone <entryDir>/resolve.mjs directly from the shared host-entry-core.mjs
 // module (zero duplicated resolver code, zero drift, zero worktree references).
 export function renderStandaloneHostResolver(defaultHost) {
-  const coreSource = fs.readFileSync(CORE_MODULE_URL, 'utf8');
+  const coreSource = fs.readFileSync(CORE_MODULE_URL, 'utf8')
+    .replace("import { monoHome } from './mono-home.mjs';", () => monoHomeSource);
   return [
     '#!/usr/bin/env node',
     `// Generated from scripts/host-entry-core.mjs for ${defaultHost} stable entrypoint.`,

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { monoHome } from "./mono-home.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, spawnSync, execFile, execFileSync } from "node:child_process";
@@ -34,7 +35,7 @@ const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: t
 // MONO-548: an issue-only start re-verifies the owner on a fresh comment read (RetrieveEntities shape).
 const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture", fingerprint = "", start = "сейчас") => ({ id, createdAt: at, author: { id: author },
   body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: ${start}\nOwner principal: ${author}` });
-const protectedComment = name => path.join(os.homedir(), ".mono-agent-workflow", "decisions", name);
+const protectedComment = name => path.join(monoHome(), "decisions", name);
 const ownerComments = (file, comments) => { write(file, { comments }); return file; };
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout.trim(); };
 const issueFor = ids => `# Покрытие PRD/Spec\n${ids}\n`;
@@ -1132,7 +1133,7 @@ test("installed command workflow on scratch: refusals, dispatch, sessions, round
       for (const args of [[spawnScript, "--request", saved], [command, ...laneOptions.slice(0, -2)]]) {
         const refused = run(process.execPath, [...args, ...extra]);
         assert.notEqual(refused.status, 0);
-        assert.ok(refused.stderr.includes(flag) && refused.stderr.includes(".mono-agent-workflow/decisions"), refused.stderr);
+        assert.ok(refused.stderr.includes(flag) && refused.stderr.includes(path.join(monoHome(), "decisions")), refused.stderr);
       }
     }
     assert.match(retrySmall(), /Источник requires absolute --source-comments/u);
@@ -1262,6 +1263,14 @@ test("installed command workflow on scratch: refusals, dispatch, sessions, round
     assert.match(mismatched.refusal, /collection pin mismatch: risk/u, "a request off the launch pins is admitted only to record its refusal");
     recordResult(root, "MONO-999", 1, mismatched.admission, { status: "refused", reason: mismatched.refusal });
     assert.deepEqual(readLedger(root, "MONO-999", 1).map(item => item.result.status), ["refused", "refused"]);
+    // MONO-1252: the registry keeps the old name of the Mono folder, a new request names the same pins by the new one.
+    // The copy differs from its pins only in root, so any other refusal means the pins were not recognized.
+    const [old, next] = [".mono-agent-workflow", ".mono"].map(name => path.join(fs.realpathSync(scratch), name, "control"));
+    fs.cpSync(root, next, { recursive: true }); fs.symlinkSync(".mono", path.dirname(old));
+    const pinsIn = dir => path.join(dir, path.relative(root, entry.pins.file));
+    atomicJson(path.join(next, "workers.json"), { "MONO-999": { ...entry, pins: { ...entry.pins, file: pinsIn(old) } } });
+    const renamed = await admitCollection(next, { ...round, request: { ...request, root: next, pins: { ...entry.pins, file: pinsIn(next) }, collectionId: `preflight-collect:${head}:3` } });
+    assert.equal(renamed.refusal, "collection pin mismatch: root");
     await processes.stop(livePid); livePid = null;
     const oldPath = process.env.PATH; process.env.PATH = env.PATH;
     try {

@@ -16,6 +16,7 @@ import { MissingEvidence } from './skills-boundary.mjs';
 import { permittedStages } from './skills-stage-driver.mjs';
 import { rubricDigest } from './skills-rubric.mjs';
 import { MONOTEST_WORKSPACE_PROOFS, isPinnedMonoTestWorkspaceProof } from './linear-tools.mjs';
+import { isMonoHomeName } from './mono-home.mjs';
 
 const json = file => JSON.parse(fs.readFileSync(file,'utf8'));
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -73,8 +74,9 @@ function seedPrompt({seed,projectName,projectFile,dumpDir,packRoot,brief}){
 
 function testDesignHome({designMemoryFile: file, cwd}) {
   const product=path.dirname(file), root=path.dirname(product), home=path.dirname(path.dirname(root));
-  const invalid=()=>{throw new Error('designMemoryFile must be in the test home under .mono-agent-workflow/design/<product>/memory.md');};
-  if(!path.isAbsolute(file)||file!==path.join(home,'.mono-agent-workflow','design',path.basename(product),'memory.md'))invalid();
+  const invalid=()=>{throw new Error('designMemoryFile must be in the test home under .mono/design/<product>/memory.md');};
+  const mono=path.basename(path.dirname(root));
+  if(!path.isAbsolute(file)||!isMonoHomeName(mono)||file!==path.join(home,mono,'design',path.basename(product),'memory.md'))invalid();
   for(const entry of [home,path.dirname(root),root,product,file,path.join(product,'approved')]) {
     if(fs.lstatSync(entry,{throwIfNoEntry:false})?.isSymbolicLink())invalid();
   }

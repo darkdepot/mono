@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain, withLock } from "./runtime.mjs";
+import { currentName } from "./mono-home.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
 import { attemptLockFile, isOwnedCanonicalDir, TEMP_DIR_RE } from "./orchestrator/launch.mjs";
 import { dropCodexSessions, reviewSessionsDirectory } from "./review-rounds.mjs";
@@ -65,7 +66,7 @@ export function removeReviewSessions(target) {
     let data;
     try { data = JSON.parse(fs.readFileSync(sessionsFile, "utf8")); }
     catch { continue; }
-    if (data?.pinsFile !== pinsFile) continue;
+    if (currentName(data?.pinsFile) !== currentName(pinsFile)) continue;
     try {
       dropCodexSessions(data);
       fs.rmSync(dir, { recursive: true, force: true });

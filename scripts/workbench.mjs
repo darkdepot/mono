@@ -15,6 +15,7 @@ import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { boundPackRoot, digest, inheritedPack, isMain } from './runtime.mjs';
+import { currentName, productFolder } from './mono-home.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';
@@ -310,7 +311,7 @@ function sessionContext(requested, budget) {
     }
     const bundle = verifyWorkPair(cwd, ready, profile, started, bound ? { boundPack: realPack } : {});
     const { binding } = bundle;
-    const state = path.join(path.dirname(root), binding.product);
+    const state = productFolder(path.dirname(root), binding.product);
     need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
     return { client, bundle, state, session, cwd, started, bound: Boolean(bound) };
   }
@@ -343,7 +344,7 @@ function sessionContext(requested, budget) {
   }
   const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, bound ? { boundPack: realPack } : {});
   const { binding } = bundle;
-  const state = path.join(path.dirname(root), binding.product);
+  const state = productFolder(path.dirname(root), binding.product);
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
   return {
     client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted: true, bound: Boolean(bound),
@@ -395,7 +396,7 @@ function checkExpected(ctx, args, expected, target) {
   const current = assignment(ctx), scope = args.scope ?? 'task';
   need(isDeepStrictEqual(expected.workbench, current.workbench) && args.root === current.root &&
     expected.issue === args.issue && expected.head === args.head && expected.scope === scope &&
-    expected.evidenceRoot === qaPassFolder(current.root, args.issue, args.head) &&
+    currentName(expected.evidenceRoot) === qaPassFolder(current.root, args.issue, args.head) &&
     (scope !== 'project' || expected.project && expected.project === expected.projectId),
     'ожидания QA принадлежат другой задаче, сборке или продукту');
   const { issue, issueId, projectId } = expected;
@@ -476,7 +477,7 @@ function dispatchTarget(ctx, args) {
   };
 }
 
-const stateRoot = value => value?.replace(/\/+$/, '');
+const stateRoot = value => currentName(value)?.replace(/\/+$/, '');
 const gitOverride = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|GRAFT_FILE|SHALLOW_FILE|NAMESPACE|REPLACE_REF_BASE|QUARANTINE_PATH|PREFIX|IMPLICIT_WORK_TREE)$/;
 
 export function checkWorkbenchState(args, role = 'QA', command, budget) {
@@ -556,7 +557,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         new URL(args.taskChange).href === args.taskChange, 'другое поручение продолжения');
     }
     if (worker || args.pins) {
-      const file = worker ? worker.pins.file : args.pins;
+      const file = currentName(worker ? worker.pins.file : args.pins);
       need(file === path.resolve(file), 'нет точного пути попытки');
       const dir = path.dirname(file);
       const match = /^([A-Z][A-Z0-9]*-\d+)-a[1-9]\d*$/.exec(path.basename(dir));
@@ -569,21 +570,21 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         need(path.basename(dir) === args.issue + '-a' + worker.attempt && saved.root === current.root &&
           saved.issue === args.issue && saved.attempt === worker.attempt && saved.config === current.config &&
           saved.product_name === current.product && saved.worktree === worker.worktree &&
-          saved.dispatchFile === worker.dispatchFile && saved.dispatchFile === path.join(dir, 'dispatch.md') &&
+          saved.dispatchFile === worker.dispatchFile && currentName(saved.dispatchFile) === path.join(dir, 'dispatch.md') &&
           isDeepStrictEqual(saved.pins, worker.pins), 'другое поручение исполнителя');
         const order = pins.workbench;
         need(isDeepStrictEqual(order?.binding, current.workbench) && order.target.issue === args.issue &&
-          order.target.projectId === (pins.idea?.projectId ?? null) && pins.idea?.path === path.join(dir, 'snapshot'),
+          order.target.projectId === (pins.idea?.projectId ?? null) && currentName(pins.idea?.path) === path.join(dir, 'snapshot'),
           role === 'resume' ? 'старая попытка без поручения Workbench. Сверьте состояние и порядок retire перед новой попыткой'
             : 'повторите dispatch после сверки задачи в Workbench');
-        need(saved.workbenchDispatch === worker.workbenchDispatch && saved.workbenchDispatch === digest(bytes(saved.dispatchFile)),
+        need(saved.workbenchDispatch === worker.workbenchDispatch && saved.workbenchDispatch === digest(bytes(currentName(saved.dispatchFile))),
           'изменился dispatch.md. Сверьте поручение и подготовьте его заново');
         checkLinearTarget(binding, order.target, 'orchestrator');
         if (role === 'spawn') {
           const { ownerComments, sourceComments, ...request } = args;
           need(isDeepStrictEqual(JSON.parse(JSON.stringify(request)), saved) &&
             typeof order.description === 'string' && /^[a-f0-9]{64}$/.test(order.description) &&
-            order.body === digest(bytes(path.join(pins.idea.path, 'issue-' + args.issue + '.md'))),
+            order.body === digest(bytes(path.join(currentName(pins.idea.path), 'issue-' + args.issue + '.md'))),
             'снимок исполнителя не совпадает с поручением');
           if (ctx.client === 'antigravity' && order.target.projectId === null) {
             need(typeof ownerComments === 'string' && path.isAbsolute(ownerComments),

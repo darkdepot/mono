@@ -44,6 +44,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 
 import fs from "node:fs";
 import path from "node:path";
+import { currentName, samePath } from "./mono-home.mjs";
 import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
@@ -112,7 +113,7 @@ function usage(exitCode = 2) {
   console.error("  <ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
-  console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
+  console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono/orchestrator/<product> (required)");
   console.error(`  --stall-sec <n>     Stall threshold (config stallSec, otherwise ${DEFAULT_STALL_SEC}; minimum ${MIN_STALL_SEC})`);
   console.error(`  --hang-sec <n>      Awake no-progress hang threshold (config hangSec, otherwise ${DEFAULT_HANG_SEC})`);
   console.error("  --config <file>     Product delivery config");
@@ -133,9 +134,9 @@ function expandHome(value) {
   if (value === "~" || value.startsWith("~/")) {
     const home = process.env.HOME;
     if (!home) return value;
-    return path.join(home, value.slice(1));
+    return currentName(path.join(home, value.slice(1)));
   }
-  return value;
+  return currentName(value);
 }
 
 function parsePositiveInt(flag, value) {
@@ -739,7 +740,7 @@ function emitLiveRun(entry, waiting, nowMs) {
   if (!entry.pins || effectivePins(entry).liveRun !== true) return;
   const heads = new Set(liveRunRequestHeads(entry.pins));
   if (waiting?.reason === LIVE_RUN_WAIT && waiting.until >= nowMs && waiting.issue === entry.issue &&
-      waiting.pins?.file === entry.pins.file && waiting.pins?.digest === entry.pins.digest &&
+      samePath(waiting.pins?.file, entry.pins.file) && waiting.pins?.digest === entry.pins.digest &&
       /^[a-f0-9]{40}$/u.test(waiting.head ?? "")) heads.add(waiting.head);
   for (const head of heads) if (!readLiveRun(head, entry.pins))
     emitEvent("live-run", entry.issue, `live run needed: ${entry.issue} head ${head} attempt ${entry.attempt}`, `live-run:${entry.issue}:${entry.attempt}:${head}`, nowMs);

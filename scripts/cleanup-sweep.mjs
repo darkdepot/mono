@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { atomicJson, findMonoStateRoot, isMain, runtimePackRoot, withLock } from "./runtime.mjs";
+import { currentName } from "./mono-home.mjs";
 import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFolder, listWorktrees, measureTree, readBusySnapshot,
   readPlainJson, removeTempDir, removeWorktree, runGit, safeTrimTarget } from "./cleanup.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
@@ -36,7 +37,7 @@ function readAttempts(root) {
     const pins = readPlainJson(path.join(root, "dispatch", name, "pins.json")).data;
     const run = receipt?.mode === "closeout" && receipt.deployRun?.merge ? receipt.deployRun : null;
     return { name, issue, attempt, entry, retired: Boolean(receipt && entry), mergedHead: HEX40_RE.test(run?.head ?? "") ? run.head : null,
-      worktree: entry?.worktree ?? pins?.worktree, evidenceRoot: entry?.evidenceRoot ?? pins?.evidenceRoot };
+      worktree: entry?.worktree ?? pins?.worktree, evidenceRoot: currentName(entry?.evidenceRoot ?? pins?.evidenceRoot) };
   });
 }
 
@@ -201,7 +202,7 @@ async function sweepLocked(root, { dryRun, askMerged }) {
     const dir = reviewSessionsDirectory(evidenceRoot);
     for (const name of namesOf(dir)) await step(path.join(dir, name), {}, () => {
       const target = path.join(dir, name), saved = readPlainJson(path.join(target, "sessions.json")).data, pinsFile = saved?.pinsFile;
-      const owner = attempts.find(item => pinsFile === path.join(root, "dispatch", item.name, "pins.json"));
+      const owner = attempts.find(item => currentName(pinsFile) === path.join(currentName(root), "dispatch", item.name, "pins.json"));
       if (typeof pinsFile !== "string") counts.unownedReviews += 1;
       if (!owner?.retired || !isOwnedCanonicalDir(target)) return;
       const busy = checkBusy(target, dryRun ? snapshot : readBusySnapshot(), "review folder");

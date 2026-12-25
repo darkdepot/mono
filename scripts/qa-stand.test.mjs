@@ -75,7 +75,7 @@ test('the stand keeps comments, opens a PR on its own origin and is removed with
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stand, 'out/codex-args.jsonl'), 'utf8')).args, ['exec', 'две строки']);
   assert.match(fs.readFileSync(path.join(stand, 'home/.codex/config.toml'), 'utf8'), /apps = false\nplugins = false/);
 
-  const evidence = path.join(stand, 'home/.mono-agent-workflow/evidence/mono-stand'), role = path.join(evidence, 'codex-home-code-review');
+  const evidence = path.join(stand, 'home/.mono/evidence/mono-stand'), role = path.join(evidence, 'codex-home-code-review');
   for (const folder of [path.join(evidence, 'verification/warm'), role]) fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(path.join(evidence, 'verification/run.log'), 'full verification'); fs.symlinkSync(path.join(codexHome, 'auth.json'), path.join(role, 'auth.json'));
   const stray = spawn('sleep', ['300'], { cwd: path.join(stand, 'mono'), detached: true, stdio: 'ignore' });

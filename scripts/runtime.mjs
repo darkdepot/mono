@@ -7,6 +7,14 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 import { withProfile } from "./model-profiles.mjs";
 import { resolvePackSkillPath } from "./host-entry-core.mjs";
+import { currentName, isMonoHomeName, monoHome } from "./mono-home.mjs";
+
+// Command arguments may spell the Mono folder through its own link (~/.mono or the old name). Every script reads them
+// after this module, so the checks below that require link-free paths see the real folder.
+for (let i = 2; i < process.argv.length; i++) {
+  const [, flag, value] = /^(--[\w-]+=)?(\/.*)$/s.exec(process.argv[i]) ?? [];
+  if (value) process.argv[i] = (flag ?? '') + currentName(value);
+}
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -527,9 +535,9 @@ export function processInfo(pid, { epoch = false } = {}) {
 export const NOINDEX_MARKER = ".metadata_never_index";
 export function findMonoStateRoot(targetPath) {
   if (typeof targetPath !== "string" || !targetPath) return null;
-  let current = path.resolve(targetPath);
+  let current = path.resolve(currentName(targetPath));
   while (true) {
-    if (path.basename(current) === ".mono-agent-workflow") return current;
+    if (isMonoHomeName(path.basename(current))) return current;
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;
@@ -573,7 +581,7 @@ export function durableDirectory(dir) {
   durableDirectory(parent);
   try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
   syncDir(parent);
-  if (path.basename(dir) === ".mono-agent-workflow") ensureNoIndexMarker(dir);
+  if (isMonoHomeName(path.basename(dir))) ensureNoIndexMarker(dir);
 }
 export function syncDir(dir) {
   const fd = fs.openSync(dir, "r");
@@ -1578,9 +1586,9 @@ export function workerDeath(logFile, bytes = 64 * 1024, { logOffset = 0, stderrO
   } catch {}
   return failureOf("other");
 }
-// The orchestrator state root of this host: MONO_WORKFLOW_STATE_ROOT, otherwise ~/.mono-agent-workflow.
+// The orchestrator state root of this host: MONO_WORKFLOW_STATE_ROOT, otherwise the Mono folder of the home.
 export function stateRoot(env = process.env, home = os.homedir()) {
-  return path.resolve(env.MONO_WORKFLOW_STATE_ROOT || path.join(home, '.mono-agent-workflow'));
+  return path.resolve(currentName(env.MONO_WORKFLOW_STATE_ROOT) || monoHome(home));
 }
 // Verification gets its own workspace and temp. Drop live orchestration paths
 // and attempt identity at both the gate and the pack's verification runner.

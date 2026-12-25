@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { currentName, samePath, sameRecord } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -163,11 +164,11 @@ function readReceipts(pins, binding, digests, entry, producer) {
       if (raw === null) continue;
       const { receipt } = JSON.parse(raw);
       if (inHistory) historyReceipts.push({ receipt });
-      if (receipt?.pins?.file !== binding.file) continue;
+      if (!samePath(receipt?.pins?.file, binding.file)) continue;
       // History is authoritative. A mutable copy can corroborate a known collection.
       const previous = receipts.get(receipt.collectionId);
       if (!inHistory && !previous) continue;
-      requireThat(same(receipt.pins, binding), `receipt pins digest mismatch: ${file}`);
+      requireThat(sameRecord(receipt.pins, binding), `receipt pins digest mismatch: ${file}`);
       requireThat(receipt.producer === producer && typeof receipt.runId === "string" &&
         typeof receipt.collectionId === "string", `ambiguous attempt receipt: ${file}`);
       // The gate captures the reviewed contract before running review. Its
@@ -205,7 +206,7 @@ export function acceptedReceipt(receipts, context, restoredDigest, pins, pack, p
 }
 
 export async function markTaskChange(request) {
-  const { root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile } = request;
+  const { issue, attempt, entry, entrySha256, decisionUrl, commentsFile } = request, root = currentName(request.root);
   requireThat(typeof root === "string" && path.isAbsolute(root) && fs.statSync(root).isDirectory() &&
     typeof commentsFile === "string" && path.isAbsolute(commentsFile) && positive(attempt) && positive(entry) && sha(entrySha256),
   "mark requires {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths");
@@ -221,10 +222,10 @@ export async function markTaskChange(request) {
     const directory = path.join(root, "dispatch", `${issue}-a${attempt}`);
     requireControlDirectory(directory);
     const pinsFile = path.join(directory, "pins.json");
-    requireThat(worker.pins?.file === pinsFile, "registered dispatch pins file mismatch");
+    requireThat(currentName(worker.pins?.file) === pinsFile, "registered dispatch pins file mismatch");
     bytes(pinsFile);
     const binding = worker.pins, pins = effectivePins(worker);
-    requireThat(pins.root === root && pins.worktree === worker.worktree && pins.branch === worker.branch &&
+    requireThat(currentName(pins.root) === root && pins.worktree === worker.worktree && pins.branch === worker.branch &&
       pins.packRoot === worker.packRoot && pins.packVersion === worker.packVersion && pins.surfaceRevision === worker.surfaceRevision,
     "registered attempt does not match dispatch pins");
     const running = hostRunsInProgress(root);
@@ -265,7 +266,7 @@ export async function markTaskChange(request) {
       alreadyRemoved = !!mark && activeBefore !== null && sha256(activeBefore) === mark.remainingSha256;
       if (alreadyRemoved) rollback = [...JSON.parse(activeBefore), mark.change];
       const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, [root, pins.worktree, ...(pins.workerWritableRoots ?? [])]);
-      requireThat(evidenceRoot === pins.evidenceRoot, "evidence root changed during resolution");
+      requireThat(evidenceRoot === currentName(pins.evidenceRoot), "evidence root changed during resolution");
       pack = await pinnedPack(pins);
       if (pins.idea) pack.verifyIdeaArtifact(pins.idea, issue);
       const active = pack.taskChanges(directory);

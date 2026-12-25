@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { monoHome } from './mono-home.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { hostRunPool, acquireHostSlot, hostSlotsDir, hostSlotCount, HOST_SLOTS_DEFAULT } from './host-slots.mjs';
@@ -18,7 +19,7 @@ const pending = (promise, ms) => Promise.race([promise.then(() => 'resolved'), n
 
 test('slot directory and count: the state root by default, both overridable', () => {
   assert.equal(hostSlotsDir({ MONO_WORKFLOW_STATE_ROOT: '/state' }), '/state/host-slots');
-  assert.equal(hostSlotsDir({}), path.join(os.homedir(), '.mono-agent-workflow', 'host-slots'));
+  assert.equal(hostSlotsDir({}), path.join(monoHome(), 'host-slots'));
   assert.equal(hostSlotsDir({ MONO_HOST_SLOTS_DIR: '/x', MONO_WORKFLOW_STATE_ROOT: '/state' }), '/x');
   assert.equal(hostSlotCount({}), HOST_SLOTS_DEFAULT);
   assert.equal(HOST_SLOTS_DEFAULT, 2);

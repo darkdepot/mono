@@ -20,6 +20,7 @@ import {
 } from './runtime.mjs';
 import { extractReleaseTree, readReleaseTree, verifyManifestFiles, verifyTree } from './pack-tree.mjs';
 import { HOST_ALIASES, canonicalProfile, findExistingBinding, normalizeHostName } from './host-entry-core.mjs';
+import { monoHome } from './mono-home.mjs';
 
 export { HOST_ALIASES, findExistingBinding, normalizeHostName };
 
@@ -117,7 +118,7 @@ const TREE_RE = /^[a-f0-9]{40,64}$/i;
 const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const realOrResolved = dir => (lstat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
 
-export const defaultReleasesRoot = (home = os.homedir()) => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/releases');
+export const defaultReleasesRoot = (home = os.homedir()) => path.join(monoHome(resolvedLocation(path.resolve(home))), 'releases');
 export const releaseDirFor = (releasesRoot, commit) => {
   if (typeof commit !== 'string' || !COMMIT_RE.test(commit)) throw new Error(`неверный commit SHA: ${commit}`);
   return path.join(realOrResolved(releasesRoot), commit.toLowerCase());

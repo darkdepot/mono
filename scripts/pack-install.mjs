@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
+import { installerFolder, linkShortName, monoHome, productFolder } from './mono-home.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
@@ -56,7 +57,7 @@ const registryFile = place => path.join(place.place, 'plugins/installed_plugins.
 const claudeEntries = place => optional(registryFile(place), { plugins: {} }).plugins?.[plugin] ?? [];
 const inside = (file, dir) => file === dir || file?.startsWith(dir + path.sep);
 const installerRoot = fileURLToPath(new URL('../', import.meta.url));
-const workbenchStateRoot = home => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+const workbenchStateRoot = home => installerFolder(resolvedLocation(path.resolve(home)));
 
 export function buildGitFetchEnv(fetchSource, env = process.env) {
   const fetchEnv = {
@@ -592,7 +593,7 @@ function hasActiveSideBySidePointer(home, releasesRoot = null) {
   try {
     const ptr = releasesRoot
       ? currentPointerPath(path.resolve(releasesRoot))
-      : path.join(resolvedLocation(path.resolve(home ?? os.homedir())), '.mono-agent-workflow/releases/current.json');
+      : currentPointerPath(defaultReleasesRoot(home ?? os.homedir()));
     return Boolean(fs.lstatSync(ptr, { throwIfNoEntry: false })?.isFile());
   } catch { return false; }
 }
@@ -1923,9 +1924,9 @@ async function installMultiPlace(input, overrides = {}) {
       // Recovery uses the saved set even if the new input is unavailable.
       const bindings = wb ? installBindings(wb, !resumingRollback && expected.tree.has('scripts/workbench-products.mjs'),
         resumingRollback ? progress.workbench?.previous : undefined) : [];
-      const watcherOwners = new Map(bindings.map(binding => [path.join(products, binding.product), binding]));
+      const watcherOwners = new Map(bindings.map(binding => [productFolder(products, binding.product), binding]));
       const watcherPaths = new Map(bindings.map(({ product, productRoot }) =>
-        [path.join(products, product), path.join(productRoot, '.agents/mono-workflow.config.json')]));
+        [productFolder(products, product), path.join(productRoot, '.agents/mono-workflow.config.json')]));
       for (const [dir, config] of Object.entries(options.watcherConfigs)) {
         if (watcherPaths.has(dir) && config !== watcherPaths.get(dir))
           throw new Error('Workbench: watcher config does not match product ' + dir);
@@ -2024,6 +2025,7 @@ async function installMultiPlace(input, overrides = {}) {
       const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave, benchOptions);
       if (options.breaking) quiescence();
       recordProductCatalog(products, { home: options.home, env: options.env });
+      linkShortName(options.home);
       // MONO-1090: Never start stopped watchers (registered products, active control.json, dead watcher.json,
       // and passed --watcher-config are NOT a reason to start). Snapshot ONLY watchers running right now.
       for (const dir of roots) {
@@ -2536,7 +2538,7 @@ async function installMultiPlace(input, overrides = {}) {
                 });
               }
             }, inspections, current);
-            // Publish installed release into side-by-side store (~/.mono-agent-workflow/releases/current.json)
+            // Publish installed release into side-by-side store (~/.mono/releases/current.json)
             // so #735/#737 task entries resolve new tasks to the new version while keeping running tasks pinned.
             releaseStorePublished = publishToReleaseStore(options, expected, {
               places: [...places, ...deferredCodexPlaces],
@@ -3354,6 +3356,7 @@ export async function installAntigravity(input, overrides = {}) {
           });
         }
         recordProductCatalog(products, { home: options.home, env: options.env });
+      linkShortName(options.home);
         persistState({
           status: 'completed',
           place: placeDir,
@@ -3388,6 +3391,7 @@ export async function installAntigravity(input, overrides = {}) {
         });
       }
       recordProductCatalog(products, { home: options.home, env: options.env });
+      linkShortName(options.home);
       const previous = ownership.previous;
       let wrote = ownership.kind === 'interrupted' || ownership.kind === 'resuming-fresh';
       let written = ownership.kind === 'resuming-fresh' ? ownership.written : null;
@@ -3554,7 +3558,7 @@ const isRealDirectory = dir => {
 // Removes legacy Mono-generated `# mono-workbench-u3:` PreToolUse and `PreCompact` entries
 // ONLY from direct home Claude profiles (`~/.claude` and `~/.claude-*`, with byte-exact backup
 // and concurrent-write retry), and neutralizes exact released copies of `defer-auto-compaction.sh`
-// under orchestrator roots (`~/.mono-agent-workflow/orchestrator/*/hooks/`) without modifying
+// under orchestrator roots (`~/.mono/orchestrator/*/hooks/`) without modifying
 // product repositories or custom profiles outside `~/.claude*`.
 export function cleanupLegacyClaudeU3Hooks({
   home = os.homedir(),
@@ -3634,7 +3638,7 @@ export function cleanupLegacyClaudeU3Hooks({
   for (const dir of orchestratorRoots) addOrchRoot(dir);
   const orchBase = productsRoot
     ? path.resolve(productsRoot)
-    : (home ? path.join(path.resolve(home), '.mono-agent-workflow/orchestrator') : null);
+    : (home ? path.join(monoHome(path.resolve(home)), 'orchestrator') : null);
   if (orchBase && fs.existsSync(orchBase)) {
     try {
       for (const entry of fs.readdirSync(orchBase, { withFileTypes: true })) {
