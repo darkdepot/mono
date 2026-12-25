@@ -1050,14 +1050,20 @@ for (const ownVolume of [true, false]) for (const outcome of ["success", "early 
       if (!["success", "stuck image", "freed in pause", "other spelling"].includes(outcome)) assert.match(output,
         outcome === "early exit" ? /early failure/ : outcome === "foreign volume" ? /identity changed/
           : outcome === "two listings" ? /Resource busy[^]*still attached as \/dev\/disk97, \/dev\/disk98/ : /mock busy/);
-      const { paths, calls } = JSON.parse(fs.readFileSync(witness, "utf8"));
+      const { paths, rootInode, calls } = JSON.parse(fs.readFileSync(witness, "utf8"));
       // A busy eject is retried only on the device listed for this image after the pause: 30 times, then it is kept.
       // A device freed during the pause is not touched.
       // hdiutil may list the image through another spelling of its folder: it is still this image.
       assert.equal(calls, { "foreign volume": 0, "detach error": 31, "stuck image": 2, "other spelling": 2 }[outcome] ?? 1);
       // An image listed twice is ambiguous: nothing is detached and the image and record are kept.
       const retained = ["foreign volume", "detach error", "two listings"].includes(outcome);
-      for (const file of paths) assert.equal(fs.existsSync(file), retained && !(outcome === "two listings" && file === paths.at(-1)), file);
+      // Inside an outer verification a neighbouring test can take the freed short name of the child's root at once:
+      // a folder with another inode is not the child's.
+      const left = file => {
+        const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+        return !!stat && (file !== paths[0] || String(stat.ino) === rootInode);
+      };
+      for (const file of paths) assert.equal(left(file), retained && !(outcome === "two listings" && file === paths.at(-1)), file);
       if (retained) {
         if (outcome !== "two listings") assert.equal(fs.readFileSync(paths.at(-1), "utf8"), "untouched");
         // No real mount was made. Clean only this child's private fixture.
@@ -1082,10 +1088,11 @@ for (const ownVolume of [true, false]) for (const outcome of ["success", "early 
     fs.writeFileSync(image, "fixture");
     let attached = true, listed = true, calls = 0;
     const paths = [path.dirname(os.tmpdir()), root, checkout, image, marker, mount, sample];
+    const rootInode = String(fs.statSync(paths[0], { bigint: true }).ino);
     const alias = path.join(root, "alias");
     fs.symlinkSync(path.dirname(image), alias);
     const listedImage = outcome === "other spelling" ? path.join(alias, path.basename(image)) : image;
-    process.once("exit", () => fs.writeFileSync(process.env.MONO_VOLUME_WITNESS, JSON.stringify({ paths, calls })));
+    process.once("exit", () => fs.writeFileSync(process.env.MONO_VOLUME_WITNESS, JSON.stringify({ paths, rootInode, calls })));
     // 30 pauses of 2 s would only slow the test: the count of detach calls is what is checked.
     if (outcome === "detach error") t.mock.method(Atomics, "wait", () => "timed-out");
     const stat = fs.statSync;
