@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { normalizeShipBinding, shipBinding } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
-import { currentName, currentNames } from "../mono-home.mjs";
+import { currentName, samePath, sameRecord } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { commentsPath, decisionScratch, protectedInput, workerGrants } from "../decision-storage.mjs";
 import { execFileSync } from "node:child_process";
@@ -434,7 +434,7 @@ export function collectionPinsBinding(entry) {
 export function collectionPinMismatch(request, pins) {
   if (Object.hasOwn(request, 'greptileDecision')) return { field: 'greptileDecision', expected: 'collector decide' };
   for (const key of ["product", "root", "worktree", "packRoot", "skillsRoot", "baseRef", "evidenceRoot", "modelRoutes", "verification", "risk", "critical", "workerWritableRoots", "idea"]) {
-    if (canonical(currentNames(request[key] ?? null)) !== canonical(currentNames(pins[key] ?? null))) return { field: key, expected: pins[key] ?? null };
+    if (!sameRecord(request[key], pins[key])) return { field: key, expected: pins[key] ?? null };
   }
   return null;
 }
@@ -468,8 +468,8 @@ export function checkCollectionRequest(request, { checkHistory = true } = {}) {
   const expected = collectionPinsBinding(entry);
   if (currentName(expected.file) !== path.join(root, "dispatch", `${entry.issue}-a${entry.attempt}`, "pins.json")) requestMismatch("pins.file", "registered dispatch pins file");
   if (!request.pins) requestMismatch("pins", expected);
-  if (currentName(request.pins.file) !== currentName(expected.file)) requestMismatch("pins.file", expected.file);
-  if (canonical(currentNames(request.pins)) !== canonical(currentNames(expected))) requestMismatch("pins.digest", expected.digest);
+  if (!samePath(request.pins.file, expected.file)) requestMismatch("pins.file", expected.file);
+  if (!sameRecord(request.pins, expected)) requestMismatch("pins.digest", expected.digest);
   const mismatch = collectionPinMismatch(request, pins);
   if (mismatch) requestMismatch(mismatch.field, mismatch.expected);
   if (request.collect !== false && request.collect !== true) requestMismatch("collect", false);
@@ -522,7 +522,7 @@ export function admitUnderLock(root, round, reportsDir = path.join(root, "report
     // The code report of this attempt precedes its review round.
     requirePredecessors({ ...Object.fromEntries(IDENTITY_FIELDS.map(key => [key, entry[key]])), issue: entry.issue, attempt: entry.attempt,
       phase: "preflight", capsule: { writable_roots: entry.workerWritableRoots } }, root, reportsDir, "requesting a review round for");
-    if (canonical(request.pins ?? null) !== canonical(collectionPinsBinding(entry))) throw new Error("collection pin mismatch: pins");
+    if (!sameRecord(request.pins, collectionPinsBinding(entry))) throw new Error("collection pin mismatch: pins");
     const mismatch = collectionPinMismatch(request, pins);
     if (mismatch) throw new Error(`collection pin mismatch: ${mismatch.field}`);
   } catch (error) { refusal = error.message; }

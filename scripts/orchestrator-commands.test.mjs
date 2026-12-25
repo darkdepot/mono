@@ -1263,6 +1263,14 @@ test("installed command workflow on scratch: refusals, dispatch, sessions, round
     assert.match(mismatched.refusal, /collection pin mismatch: risk/u, "a request off the launch pins is admitted only to record its refusal");
     recordResult(root, "MONO-999", 1, mismatched.admission, { status: "refused", reason: mismatched.refusal });
     assert.deepEqual(readLedger(root, "MONO-999", 1).map(item => item.result.status), ["refused", "refused"]);
+    // MONO-1252: the registry keeps the old name of the Mono folder, a new request names the same pins by the new one.
+    // The copy differs from its pins only in root, so any other refusal means the pins were not recognized.
+    const [old, next] = [".mono-agent-workflow", ".mono"].map(name => path.join(fs.realpathSync(scratch), name, "control"));
+    fs.cpSync(root, next, { recursive: true }); fs.symlinkSync(".mono", path.dirname(old));
+    const pinsIn = dir => path.join(dir, path.relative(root, entry.pins.file));
+    atomicJson(path.join(next, "workers.json"), { "MONO-999": { ...entry, pins: { ...entry.pins, file: pinsIn(old) } } });
+    const renamed = await admitCollection(next, { ...round, request: { ...request, root: next, pins: { ...entry.pins, file: pinsIn(next) }, collectionId: `preflight-collect:${head}:3` } });
+    assert.equal(renamed.refusal, "collection pin mismatch: root");
     await processes.stop(livePid); livePid = null;
     const oldPath = process.env.PATH; process.env.PATH = env.PATH;
     try {

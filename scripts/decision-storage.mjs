@@ -402,8 +402,9 @@ export function recordProductCatalog(productsRoot, { home = os.homedir(), env = 
     for (const registry of collected.registries) grantIndex.validateTarget(registry, 'worker registry');
     for (const dispatch of collected.dispatchDirs) grantIndex.validateTarget(dispatch, 'dispatch directory');
     for (const pinsFile of collected.pinsFiles) grantIndex.validateTarget(pinsFile, 'saved pins');
-    const next = { version: 1, catalogs };
-    atomicJson(file, next);
+    // Catalogs saved earlier keep the spelling they were written with.
+    const saved = cache.lstat(file) ? readJson(file).catalogs : [], next = { version: 1, catalogs };
+    atomicJson(file, { version: 1, catalogs: [...saved, ...catalogs.slice(existing.length)] });
     // Fresh cache on read-back because atomicJson replaced file's inode on disk.
     const reread = readProductCatalogs(grants, { home, env, platform });
     if (canonical(reread) !== canonical(next)) throw new Error('product catalogs read-back differs');

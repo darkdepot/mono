@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, requireCompatiblePack, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, redactSecrets, REVIEW_PRODUCER } from "../runtime.mjs";
-import { currentNames } from "../mono-home.mjs";
+import { currentNames, samePath } from "../mono-home.mjs";
 import { findShipReportFile } from "../delivery-state.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
 import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, dispatchEvidenceRoots, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
@@ -239,7 +239,7 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   const locks = [lockPath(options), heldLock].filter(Boolean);
   child.stdin.on("error", () => {}); // Child exit may close the release pipe.
   if (observed) child.on("message", ({ markerState }) => {
-    if (markerState?.collectionId === request.collectionId && markerState.pinsFile === request.pins.file) observed.markerState = markerState;
+    if (markerState?.collectionId === request.collectionId && samePath(markerState.pinsFile, request.pins.file)) observed.markerState = markerState;
     if (markerState === null && observed.markerState) observed.markerState = null;
   });
   let gate;
@@ -633,7 +633,7 @@ export async function collectorStart(options) {
     const entry = registryEntry(root, issue, attempt);
     requireCompatiblePack(packLayout().identity(), entry);
     const request = readJson(options.confirmedFix);
-    if (request.collect !== false || request.pins?.file !== entry.pins?.file)
+    if (request.collect !== false || !samePath(request.pins?.file, entry.pins?.file))
       throw new Error("expected this attempt's preflight request with collect:false");
     const { verifyPreflight } = await import('../gate.mjs');
     const { fixScope } = await verifyPreflight(request, null, true, { confirmFix: true });

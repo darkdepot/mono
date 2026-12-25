@@ -396,7 +396,7 @@ function checkExpected(ctx, args, expected, target) {
   const current = assignment(ctx), scope = args.scope ?? 'task';
   need(isDeepStrictEqual(expected.workbench, current.workbench) && args.root === current.root &&
     expected.issue === args.issue && expected.head === args.head && expected.scope === scope &&
-    expected.evidenceRoot === qaPassFolder(current.root, args.issue, args.head) &&
+    currentName(expected.evidenceRoot) === qaPassFolder(current.root, args.issue, args.head) &&
     (scope !== 'project' || expected.project && expected.project === expected.projectId),
     'ожидания QA принадлежат другой задаче, сборке или продукту');
   const { issue, issueId, projectId } = expected;

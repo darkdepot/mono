@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, lockTreeDead, syncDir, processInfo, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
-import { currentName, currentNames } from "./mono-home.mjs";
+import { currentName, currentNames, samePath, sameRecord } from "./mono-home.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
@@ -22,7 +22,7 @@ export const roundsDirectory = (root, issue, attempt) => path.join(root, "consum
 export const collectorLock = (root, issue, attempt) => path.join(root, "reports", `${issue}-collector-a${attempt}.lock`);
 export const requestDigest = request => digest({ ...request, collect: false });
 export function receiptMatchesCollection(receipt, collectionId, pins) {
-  return !!receipt && receipt.collectionId === collectionId && canonical(currentNames(receipt.pins ?? null)) === canonical(currentNames(pins ?? null));
+  return !!receipt && receipt.collectionId === collectionId && sameRecord(receipt.pins, pins);
 }
 export function directoryEntries(directory) {
   try { return fs.readdirSync(directory); }
@@ -140,13 +140,13 @@ function readRunRecord(file) {
 }
 export function ownsHostRun(evidenceRoot, collectionId, pinsFile) {
   const state = readRunRecord(hostRunMarker(evidenceRoot, collectionId));
-  return !!state && state.collectionId === collectionId && state.pinsFile === pinsFile;
+  return !!state && state.collectionId === collectionId && samePath(state.pinsFile, pinsFile);
 }
 export function receiptHasOpenHostRun(evidenceRoot, receipt) {
   const marker = hostRunMarker(evidenceRoot, receipt?.collectionId ?? "");
   try {
     const state = readRunRecord(marker);
-    return !!state && (!state.pinsFile || (state.collectionId === receipt?.collectionId && state.pinsFile === receipt?.pins?.file));
+    return !!state && (!state.pinsFile || (state.collectionId === receipt?.collectionId && samePath(state.pinsFile, receipt?.pins?.file)));
   } catch { return true; }
 }
 // The clean checkout of the request's committed head that the host run executes in (a repository of its own, never
@@ -547,9 +547,13 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirecto
 
 function reconcileEvidence(snapshot, evidenceRoot, pinsFile, { historyDirectories, headDirectories, scopedHead }, afterRestore) {
   if (historyDirectories) evidenceRoot = resolvedLocation(evidenceRoot);
+  // The marker may be older than the move of the Mono folder: the same files must not look replaced.
+  [evidenceRoot, pinsFile] = [evidenceRoot, pinsFile].map(currentName);
+  [historyDirectories, headDirectories] = [historyDirectories, headDirectories].map(list => list?.map(currentName));
   const touched = [];
   const before = new Map(), directoryModes = new Map();
-  for (const [file, record] of snapshot) {
+  for (const [saved, record] of snapshot) {
+    const file = currentName(saved);
     if (record.hash === "directory") directoryModes.set(file, record.mode);
     else before.set(file, record);
   }
@@ -843,7 +847,7 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
   return withLockSync(path.join(root, "launch.lock"), () => {
     const previous = readRunRecord(file);
     if (gate && collectionGates(previous).some(g => g.pid === process.pid && g.procStart === procStart) &&
-        previous.collectionId === collectionId && canonical(previous.pins) === canonical(pins)) return null;
+        previous.collectionId === collectionId && sameRecord(previous.pins, pins)) return null;
     // MONO-659: after GateAlive (owner: null) or a crashed collector (owner dead), the same
     // attempt/collectionId can reclaim its own reservation to recover or stop the surviving gate,
     // keeping previous.gate, priorGates and hostVerification active so peers stay blocked until all settle.
@@ -851,8 +855,8 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
       if (record?.owner === null) return true;
       try { return lockTreeDead(record?.owner); } catch { return false; }
     };
-    const reclaimOwn = !gate && Boolean(previous) && previous.pins?.file === pinsFile &&
-      previous.collectionId === collectionId && canonical(previous.pins) === canonical(pins) &&
+    const reclaimOwn = !gate && Boolean(previous) && samePath(previous.pins?.file, pinsFile) &&
+      previous.collectionId === collectionId && sameRecord(previous.pins, pins) &&
       ownerDead(previous);
     const effectiveHost = Boolean(hostVerification || (reclaimOwn && previous.hostVerification));
     const run = {
@@ -941,7 +945,7 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     });
     if (open.length) throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; ` +
       "nothing ran and no round is spent, request this head again after it ends");
-    const collecting = runningCollection(root, run => run.pins.file !== pinsFile &&
+    const collecting = runningCollection(root, run => !samePath(run.pins.file, pinsFile) &&
       conflictsWith(pinsFile, scopedHead, run.pins.file, run.scopedHead));
     if (collecting) throw new HostRunBusy(`collection ${collecting.collectionId} is running for another attempt; ` +
       "nothing ran and no round is spent, request this head again after it ends");
@@ -1184,7 +1188,7 @@ export async function reapHostTempProcesses(tempRoot, {
 // collection, drop the marker.
 export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { afterStop, binding, markerState } = {}) {
   const state = markerState ?? readRunRecord(hostRunMarker(evidenceRoot, collectionId));
-  if (!state || state.collectionId !== collectionId || (state.pinsFile ?? pinsFile) !== pinsFile) return null;
+  if (!state || state.collectionId !== collectionId || !samePath(state.pinsFile ?? pinsFile, pinsFile)) return null;
   // The gate snapshots the resolved evidence root: a request path through a symlink must compare the same files.
   evidenceRoot = fs.realpathSync(evidenceRoot);
   const marker = hostRunMarker(evidenceRoot, collectionId);
@@ -1201,7 +1205,7 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
   // after another process has already restored it.
   const settle = () => {
     const snapshot = state.snapshot ?? [];
-    const foreignHeads = new Set(snapshot.filter(([, record]) => isForeignHead(record)).map(([file]) => file));
+    const foreignHeads = new Set(snapshot.filter(([, record]) => isForeignHead(record)).map(([file]) => currentName(file)));
     const { touched, incomplete } = reconcileEvidence(snapshot, evidenceRoot, pinsFile, state, () => {
       removeHostCheckout(evidenceRoot, collectionId);
       for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")])
@@ -1215,7 +1219,7 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
             throw error;
           }
           if (binding ? receiptMatchesCollection(receipt, collectionId, binding) :
-            receipt?.collectionId === collectionId && receipt.pins?.file === pinsFile) quarantineEvidence(evidenceRoot, file);
+            receipt?.collectionId === collectionId && samePath(receipt.pins?.file, pinsFile)) quarantineEvidence(evidenceRoot, file);
         }
     });
     if (incomplete) {
@@ -1259,7 +1263,7 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
     }
     const state = markerState ?? current;
     if (!state) return inaccessible ? unavailable(markerError) : { gone: true };
-    if (state.collectionId !== collectionId || state.pinsFile !== pinsFile) return null;
+    if (state.collectionId !== collectionId || !samePath(state.pinsFile, pinsFile)) return null;
     const checkout = hostRunCheckout(evidenceRoot, collectionId);
     const retain = keepMarker || inaccessible;
     const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state,
@@ -1476,7 +1480,7 @@ function latestRawResult(pins) {
   if (!dir) return null;
   const rows = fs.readdirSync(dir).map(name => /^(?:stale-[0-9TZ-]+-)?([a-f0-9]{40})\.json$/.exec(name) && name).filter(Boolean).map(name => {
     let result = null; try { result = readRegular(path.join(dir, name)); } catch {}
-    return result && result.pins?.file === pins.file && result.attempt === attemptNumber(pins.file) && Array.isArray(result.results) ? { name, result } : null;
+    return result && samePath(result.pins?.file, pins.file) && result.attempt === attemptNumber(pins.file) && Array.isArray(result.results) ? { name, result } : null;
   }).filter(Boolean).sort((a, b) => Date.parse(b.result.recordedAt) - Date.parse(a.result.recordedAt));
   if (!rows.length) return null;
   const { name, result } = rows[0];
@@ -1501,7 +1505,7 @@ function setAsideStale(pinsFile, head) {
 export function readScreenItems(head, binding) {
   try {
     const list = readRegular(itemsFile(binding.file, head));
-    return list?.head === head && list.pins?.file === binding.file && list.pins?.digest === binding.digest && list.attempt === attemptNumber(binding.file)
+    return list?.head === head && samePath(list.pins?.file, binding.file) && list.pins?.digest === binding.digest && list.attempt === attemptNumber(binding.file)
       && list.design === screenDesignDigest(binding.file) && Array.isArray(list.items) && list.digest === screenItemsDigest(list.items, list.files) ? list : null;
   } catch { return null; }
 }
@@ -1646,7 +1650,7 @@ function liveRunFile(binding, head, ledger, create = false) {
 export function readLiveRun(head, binding) {
   try {
     const result = readRegular(liveRunFile(binding, head, "live-run"));
-    return result?.head === head && canonical(result.pins) === canonical(binding) && Number.isFinite(Date.parse(result.recordedAt)) &&
+    return result?.head === head && sameRecord(result.pins, binding) && Number.isFinite(Date.parse(result.recordedAt)) &&
       LIVE_RUN_OUTCOMES.includes(result.outcome) && liveRunReport.exec(result.report)?.[1] === issueOf(binding.file) &&
       (result.outcome !== "failed" || nonEmpty(result.reason)) ? result : null;
   } catch { return null; }
@@ -1667,7 +1671,7 @@ export function liveRunRequestHeads(binding) {
     const head = /^([a-f0-9]{40})\.json$/u.exec(name)?.[1];
     if (!head) return [];
     const note = readRegular(path.join(dir, name));
-    return note?.head === head && canonical(note.pins) === canonical(binding) ? [head] : [];
+    return note?.head === head && sameRecord(note.pins, binding) ? [head] : [];
   });
 }
 
@@ -1716,7 +1720,7 @@ export function writeCiFallback(head, reason, binding) {
   const file = ciFallbackFile(binding, head, true);
   noSymlink(file);
   const existing = readRegular(file);
-  if (existing && existing.head === head && canonical(existing.pins) === canonical(binding) &&
+  if (existing && existing.head === head && sameRecord(existing.pins, binding) &&
       nonEmpty(existing.reason) && Number.isFinite(Date.parse(existing.recordedAt))) {
     return file;
   }
@@ -1733,7 +1737,7 @@ export function readCiFallback(head, binding) {
   try {
     if (!binding?.file || !binding?.digest) return null;
     const result = readRegular(ciFallbackFile(binding, head));
-    return result?.head === head && canonical(result.pins) === canonical(binding) &&
+    return result?.head === head && sameRecord(result.pins, binding) &&
       nonEmpty(result.reason) && Number.isFinite(Date.parse(result.recordedAt))
       ? result
       : null;
@@ -1772,7 +1776,7 @@ export function readCiVerified(head, check, binding) {
     const result = readRegular(ciVerifiedFile(binding, head));
     return result?.head === head && result.check === check &&
       Number.isSafeInteger(result.runId) && result.runId > 0 &&
-      canonical(result.pins) === canonical(binding) &&
+      sameRecord(result.pins, binding) &&
       Number.isFinite(Date.parse(result.recordedAt))
       ? result
       : null;
@@ -1798,7 +1802,7 @@ export function spentRounds(evidenceRoot, pinsFile) {
 export function readScreenCheck(head, binding) {
   try {
     const result = readRegular(screenCheckFile(binding.file, head));
-    if (!(result?.head === head && typeof binding?.file === "string" && result.pins?.file === binding.file && result.pins?.digest === binding.digest
+    if (!(result?.head === head && typeof binding?.file === "string" && samePath(result.pins?.file, binding.file) && result.pins?.digest === binding.digest
       && result.attempt === attemptNumber(binding.file) && result.design === screenDesignDigest(binding.file))) return null;
     // MONO-521: with a saved list only a result by items for that very list counts; without one only the old form.
     // Once the attempt is checked by items, a head without its own valid list has no result.

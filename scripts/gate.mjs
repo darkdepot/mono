@@ -30,7 +30,7 @@ import {
 } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, pinsHistoryFloorNs, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
-import { currentName, currentNames, monoHome } from "./mono-home.mjs";
+import { currentName, currentNames, monoHome, samePath, sameRecord } from "./mono-home.mjs";
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -112,7 +112,7 @@ export function startGate(request, { beforeSpawn = false } = {}) {
     requireThat(path.isAbsolute(request.root ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue) &&
       Number.isInteger(request.attempt) && request.attempt > 0, 'invalid startup dispatch binding');
     const file = path.join(request.root, 'dispatch', `${request.issue}-a${request.attempt}`, 'pins.json');
-    requireThat(request.pins?.file === file && sha256File(file) === request.pins.digest, 'stale dispatch pins');
+    requireThat(samePath(request.pins?.file, file) && sha256File(file) === request.pins.digest, 'stale dispatch pins');
     const workersFile = path.join(request.root, 'workers.json');
     const registry = fs.existsSync(workersFile) ? readJson(workersFile) : {}, entry = registry[request.issue];
     const attemptsFile = path.join(request.root, 'attempts.json');
@@ -125,7 +125,7 @@ export function startGate(request, { beforeSpawn = false } = {}) {
       requireThat(used === request.attempt && entry?.attempt === request.attempt && entry.stage === 'mono-deliver' &&
         entry.worktree === request.worktree && entry.branch === request.branch && identity(entry) &&
         ['packVersion', 'sourceCommit', 'surfaceRevision'].every(key => canonical(entry[key] ?? null) === canonical(request[key] ?? null)), 'stale dispatch attempt');
-      requireThat(canonical(collectionPinsBinding(entry)) === canonical(request.pins), 'stale dispatch pins');
+      requireThat(sameRecord(collectionPinsBinding(entry), request.pins), 'stale dispatch pins');
       pins = effectivePins(entry);
     }
     for (const key of ['worktree', 'branch', 'base', 'packRoot', 'packVersion', 'sourceCommit', 'surfaceRevision', 'risk', 'critical'])
@@ -1815,7 +1815,7 @@ function receiptHistory(evidenceRoot, pinsFile) {
 export function releasePass(evidenceRoot, binding, head, base, pins = null) {
   return receiptHistory(evidenceRoot, binding.file).find(receipt =>
     receipt.producer === REVIEW_PRODUCER && receipt.head === head && receipt.base === base &&
-    canonical(receipt.pins) === canonical(binding) && receipt.consistency?.passed === true && receipt.consistency.error === null &&
+    sameRecord(receipt.pins, binding) && receipt.consistency?.passed === true && receipt.consistency.error === null &&
     !receiptHasOpenHostRun(evidenceRoot, receipt) &&
     judgeHeadVerification(receipt, { head, base, pins, binding, requireFullHost: true }).ok);
 }
@@ -1833,7 +1833,7 @@ export function lateFixReceipt(pins, entries, head, options = {}) {
   const transport = resolvedPins.modelRoutes?.workerTransport ?? resolvedPins.workerTransport ?? resolvedPins.transport;
   const evidenceRoot = evidenceStorage(resolvedPins.evidenceRoot, grants, transport);
   const receipts = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
-    candidate.producer === REVIEW_PRODUCER && canonical(candidate.pins) === canonical(entries) &&
+    candidate.producer === REVIEW_PRODUCER && sameRecord(candidate.pins, entries) &&
     (asOf === null ? candidate.head === head : Date.parse(candidate.recordedAt) <= asOf))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
   // With asOf, only the latest collection at or before that timestamp counts, and only if its head is `head`.
@@ -2140,7 +2140,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   if (io.confirmFix || io.fixScope) {
     const source = lastSpent(attemptReceipts);
     requireThat(history?.spent === RECHECK_ROUND && source?.review.round === RECHECK_ROUND &&
-      source.review.record?.round?.scope === 'recheck-only' && canonical(source.pins) === canonical(request.pins),
+      source.review.record?.round?.scope === 'recheck-only' && sameRecord(source.pins, request.pins),
       'confirmed fix needs this attempt’s final recheck');
     validatePreflight(source, source.head, source.base, { pins, binding: request.pins, expectedVerification: request.verification });
     requireThat(source.head !== head && git(repo, 'merge-base', source.head, head) === source.head &&
