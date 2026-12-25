@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { disableGitAutoMaintenance } from '../runtime.mjs';
 
 export const fixtureGitEnv = disableGitAutoMaintenance({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
@@ -101,4 +102,22 @@ child.execFileSync = (bin, ...args) => {
 syncBuiltinESMExports();
 `);
   return stub;
+}
+
+// The process table from the parent of the command upwards; `cut` denies `ps` after these rows.
+export function chainStub(home, comms, cut = false) {
+  const file = path.join(home, `stub-chain-${randomUUID()}.mjs`);
+  fs.writeFileSync(file, `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync, comms = ${JSON.stringify(comms)}, first = 98765001;
+child.execFileSync = (bin, ...args) => {
+  if (bin !== '/bin/ps') return original(bin, ...args);
+  const pid = Number(args[0][1]), i = pid < first ? 0 : pid - first + 1;
+  if (i >= comms.length) throw Object.assign(new Error('spawnSync /bin/ps EPERM'), { code: 'EPERM' });
+  return (i === comms.length - 1 && !${cut} ? 1 : first + i) + ' ' + comms[i];
+};
+syncBuiltinESMExports();
+`);
+  return file;
 }

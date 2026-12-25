@@ -1803,11 +1803,13 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
 }
 // Pairing records do not change the native-subscription requirement.
 export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude', antigravity: 'antigravity' })[engine] ?? null;
-// The engine a review model belongs to; null for a name of no known family.
+// Claude Code's own short model names.
+export const SHORT_CLAUDE_MODEL = /^(opus|sonnet|haiku|fable)$/u;
+// The engine a model name belongs to; null for a name of no known family.
 function reviewEngine(model, claudeModels = {}) {
   if (/^gpt-/.test(model)) return 'codex';
   if (/^gemini-/.test(model)) return 'antigravity';
-  return /^claude-/.test(model) || Object.hasOwn(claudeModels, model) ? 'claude' : null;
+  return /^claude-/.test(model) || SHORT_CLAUDE_MODEL.test(model) || Object.hasOwn(claudeModels, model) ? 'claude' : null;
 }
 // A model's own family whatever engine runs it: Claude inside Antigravity is still Claude.
 const modelEngine = (route, packRoot) => reviewEngine(route.model, modelPolicy(packRoot).claudeModels) ?? route.engine;

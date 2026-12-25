@@ -131,9 +131,9 @@ function detectWorkerChild() {
   return null;
 }
 
-// Whose Codex or Antigravity chat runs this command, and where; null for a Claude chat or none. The topmost client below
-// the worker (below launchd outside Workbench) owns the chat, so a program started from another chat stays with it, also
-// through a shell. An unknown name leaves the variables to tell. What Claude left in the same folder never matters.
+// Whose chat runs this command when Codex or Antigravity left its variables, and where; null when they do not tell. The
+// topmost client below the worker (below launchd outside Workbench) owns the chat, so a program started from another
+// chat stays with it, also through a shell. What Claude left in the same folder never matters to a confirmed owner.
 function ownChat() {
   const codex = process.env.CODEX_THREAD_ID;
   const agy = process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID;
@@ -142,9 +142,14 @@ function ownChat() {
   const worker = rows.findIndex(row => isWorkerComm(row.comm));
   const owner = (worker < 0 ? rows : rows.slice(0, worker))
     .findLast(({ comm }) => isCodexProcess(comm) || isClaudeProcess(comm) || isAgyProcess(comm))?.comm ?? '';
-  // Without the whole chain only the variables of a parent chat and the folder are left to tell.
-  if (isClaudeProcess(owner) || (!owner && worker < 0 && !complete && process.env.CLAUDECODE)) return null;
-  const client = codex && (!agy || isCodexProcess(owner)) ? 'codex' : 'antigravity';
+  // Without the whole chain a Codex thread may belong to a parent chat that only its variables show.
+  const hidden = worker < 0 && !complete && (process.env.CLAUDECODE || process.env.ANTIGRAVITY_AGENT);
+  let client;
+  if (isClaudeProcess(owner)) client = 'claude';
+  else if (agy && isAgyProcess(owner)) client = 'antigravity';
+  else if (codex && !hidden) client = 'codex';
+  else if (agy && !process.env.CLAUDE_SESSION_ID) client = 'antigravity';
+  else return null;
   // A Workbench folder is enough for Antigravity: its commands were never required to run below the worker.
   const byFolder = (!complete || client === 'antigravity') && inside(workerDir, fs.realpathSync('.'));
   return { client, workbench: worker >= 0 || byFolder };
@@ -223,9 +228,6 @@ function detectWorkbenchClient(cwd) {
   const chat = ownChat();
   if (chat) return chat.client;
   if (process.env.CLAUDE_SESSION_ID) return 'claude';
-  if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID) {
-    return detectWorkerChild() === 'claude' ? 'claude' : 'antigravity';
-  }
   if (process.env.CLAUDE_CONFIG_DIR) {
     if (findSessionInDir(process.env.CLAUDE_CONFIG_DIR, cwd)) return 'claude';
     const child = detectWorkerChild();
@@ -277,7 +279,7 @@ export function hostKind(_role, budget = processBudget()) {
   if (budget instanceof CheckedOrigin) return budget.kind;
   const explicit = process.env.MONO_HOST;
   if (explicit && ['workbench', 'desktop', 'cli', 'legacy'].includes(explicit)) return explicit;
-  const chat = ownChat();
+  const owner = ownChat(), chat = owner?.client === 'claude' ? null : owner;
   if (chat?.workbench) return 'workbench';
   const cwd = fs.realpathSync('.');
   const inWorker = inside(workerDir, cwd);

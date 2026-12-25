@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CONFIG_FILE, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { providerFor, stateRoot, withLockSync } from './runtime.mjs';
+import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -76,7 +76,7 @@ function entryEngine({ engine, transport, model } = {}) {
   if (typeof model !== 'string') return undefined;
   if (Object.hasOwn(aliases, model)) return families[aliases[model]];
   if (/^gpt-/u.test(model)) return 'codex';
-  if (/^(claude-.+|opus|sonnet|haiku|fable)$/u.test(model) || Object.hasOwn(claudeModels, model)) return 'claude';
+  if (/^claude-.+$/u.test(model) || SHORT_CLAUDE_MODEL.test(model) || Object.hasOwn(claudeModels, model)) return 'claude';
   if (/^gemini-/u.test(model) || Object.hasOwn(antigravityModels, model)) return 'antigravity';
   return undefined;
 }

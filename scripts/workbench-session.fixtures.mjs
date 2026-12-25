@@ -9,13 +9,13 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from './test-fixtures/shard.mjs';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { awaitSweeps, guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
-import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub, chainStub } from './fixtures/workbench.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
@@ -580,22 +580,6 @@ syncBuiltinESMExports();
   assert.equal(bareProd.root, f.root);
 });
 
-// The process table from the parent of the command upwards; `cut` denies `ps` after these rows.
-function chainStub(home, comms, cut = false) {
-  return write(path.join(home, `stub-chain-${randomUUID()}.mjs`), `
-import child from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const original = child.execFileSync, comms = ${JSON.stringify(comms)}, first = 98765001;
-child.execFileSync = (bin, ...args) => {
-  if (bin !== '/bin/ps') return original(bin, ...args);
-  const pid = Number(args[0][1]), i = pid < first ? 0 : pid - first + 1;
-  if (i >= comms.length) throw Object.assign(new Error('spawnSync /bin/ps EPERM'), { code: 'EPERM' });
-  return (i === comms.length - 1 && !${cut} ? 1 : first + i) + ' ' + comms[i];
-};
-syncBuiltinESMExports();
-`);
-}
-
 test('MONO-1227: the program under the worker decides whose chat it is, not the Claude record of the folder', t => {
   const f = fixture(t, 'claude');
   const home = f.env.HOME, hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
@@ -643,6 +627,12 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
     ['codex exec started by the Antigravity app', chain([cli, agyApp]), { ...thread, ...agy }, ['legacy', 'antigravity'], outside],
     ['Codex in the terminal of the Antigravity app', chain([cli, '/bin/zsh', agyApp]), { ...thread, TERM_PROGRAM: 'vscode' }, ['cli', 'codex'], outside],
     ['agy started by a Codex chat', chain([agyCli, cli, worker]), { ...thread, ...agy }, ['workbench', 'codex']],
+    ['Codex with an inherited Antigravity conversation, ps denied', chain([]), { ...thread, ANTIGRAVITY_CONVERSATION_ID: session }, ['workbench', 'codex']],
+    ['the same outside a worker folder', chain([]), { ...thread, ANTIGRAVITY_CONVERSATION_ID: session }, ['legacy', 'codex'], outside],
+    ['codex exec of an Antigravity agent, ps denied', chain([]), { ...thread, ...agy }, ['workbench', 'antigravity']],
+    ['Claude without a session id that inherited Antigravity', chain(['/bin/zsh', 'claude', worker]), { ...agy, CLAUDECODE: '1' }, ['workbench', 'claude']],
+    ['the same in a terminal', chain(['/bin/zsh', 'claude', '/bin/zsh']), { ...agy, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'claude'], outside],
+    ['the same with a Codex thread', chain([cli, 'claude', worker]), { ...thread, ...agy, CLAUDECODE: '1' }, ['workbench', 'claude']],
     ['agy started by a Claude chat', chain([agyCli, 'claude', worker]), { ...agy, CLAUDE_SESSION_ID: session }, ['workbench', 'claude']],
   ]) assert.deepEqual(read(stub, extra, cwd), expected, name);
 
@@ -755,11 +745,11 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
       if (outside) assert.equal(check('qa').mode, mode);
     }
     // An old config names a model without its program: it still runs where a Claude lead runs it.
-    save({ scout: { model: 'sonnet' }, 'idea-helper': { model: 'claude-fixture' } });
-    for (const role of ['scout', 'idea-helper']) {
+    for (const model of ['opus', 'haiku', 'fable', 'sonnet', 'claude-fixture']) for (const role of ['scout', 'idea-helper']) {
+      save({ [role]: { model } });
       const { mode, role: _role, ...route } = check(role, '--kind', 'code');
-      assert.deepEqual(route, agentRoute({ role, host: 'claude-code', file: f.file }), role);
-      assert.equal(mode, 'claude-cli', role);
+      assert.deepEqual(route, agentRoute({ role, host: 'claude-code', file: f.file }), `${role} ${model}`);
+      assert.equal(mode, 'claude-cli', `${role} ${model}`);
     }
     // Without a choice helpers follow the chat, the second voice takes another family, the rest is the pack's.
     write(f.file, config);

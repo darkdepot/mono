@@ -15,7 +15,7 @@ import { CHAT_HOSTS, CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, role
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
@@ -289,7 +289,7 @@ export async function launchView({ role, host, file, workbench }) {
     if (workbench && role === 'qa') return ['claude', 'codex'].includes(route.engine) ? null : `${route.model}: Workbench запускает эту роль только на Claude или Codex`;
     if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent' || role === 'idea-helper') return null;
     const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
-    return !model || /^(opus|sonnet|haiku|fable)$/u.test(model) ? null
+    return !model || SHORT_CLAUDE_MODEL.test(model) ? null
       : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
   })().catch(error => error.message);
   return { route, problem };
@@ -355,7 +355,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
   // The owner's personal choice is exact; a product's `opus` and any exact Opus are one model.
   const sameModel = openModel === session.model || (!sources.model &&
-    [[openModel, session.model], [session.model, openModel]].some(([full, short]) => /^(opus|sonnet|haiku|fable)$/u.test(short) && full.startsWith(`claude-${short}-`)));
+    [[openModel, session.model], [session.model, openModel]].some(([full, short]) => SHORT_CLAUDE_MODEL.test(short) && full.startsWith(`claude-${short}-`)));
   const answer = { role, engine, model, effort, chosen };
   if (!chosen || (sameProgram && sameModel)) return { ...answer, spawnAgent: null };
   // A resumed session keeps its model and effort.
