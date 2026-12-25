@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, lockTreeDead, syncDir, processInfo, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
-import { currentName, currentNames, samePath, sameRecord } from "./mono-home.mjs";
+import { currentName, samePath, sameRecord } from "./mono-home.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
