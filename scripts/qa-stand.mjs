@@ -114,7 +114,8 @@ export async function up({ copy, base = path.join(os.homedir(), '.mqa') }) {
     run('git', ['checkout', '-q', '-B', 'main', head], s.repo);
     const { config, changed } = standConfig(readJson(s.config), readJson(fileURLToPath(new URL('./settings-defaults.json', import.meta.url))).models.roles['worker-default'].gpt);
     write(s.config, json(config));
-    run('git', ['commit', '-q', '-am', 'QA stand: product config'], s.repo);
+    // Empty when the build is already a stand copy: the worker's full check raises a stand from there.
+    run('git', ['commit', '-q', '--allow-empty', '-am', 'QA stand: product config'], s.repo);
     run('git', ['clone', '-q', '--bare', '--no-local', '--single-branch', '--branch', 'main', s.repo, origin]);
     for (const [name, value] of [['url', 'https://github.com/qa-stand/mono.git'], ['vcs', 'stand']]) run('git', ['config', `remote.origin.${name}`, value], s.repo);
     run('git', ['fetch', '-q', '--prune', 'origin'], s.repo);

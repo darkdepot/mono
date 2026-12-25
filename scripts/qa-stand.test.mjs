@@ -26,8 +26,8 @@ fs.writeFileSync(path.join(codexHome, 'auth.json'), '{"owner":"login"}');
 fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\necho "home=${CODEX_HOME:-$HOME/.codex}"\n', { mode: 0o755 });
 Object.assign(process.env, { PATH: `${bin}:${process.env.PATH}`, CODEX_HOME: codexHome, GH_TOKEN: 'owner' });
 
-async function raise(t) {
-  const result = await up({ copy, base });
+async function raise(t, from = copy) {
+  const result = await up({ copy: from, base });
   t.after(async () => { if (fs.existsSync(result.stand)) await down({ stand: result.stand, settleMs: 0 }); });
   return result;
 }
@@ -76,7 +76,8 @@ test('the stand keeps comments, opens a PR on its own origin and is removed with
 });
 
 test('the build starts its own worker from the ready task and the attempt is retired by down', async t => {
-  const f = await raise(t);
+  // Raised from a stand's own product copy, as in the full check of the stand's worker.
+  const f = await raise(t, path.join((await raise(t)).stand, 'mono'));
   const started = spawnSync('bash', [f.start], { encoding: 'utf8' });
   // The fake codex never starts a thread: dispatch got as far as launching it with the stand's snapshot and config.
   const launched = path.join(f.stand, 'out/codex-args.jsonl');
