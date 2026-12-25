@@ -1477,13 +1477,23 @@ export function infraCause(message) {
   if (MODEL_UNAVAILABLE.some(sign => sign.test(text))) return MODEL_CAUSE;
   return NETWORK_SIGNS.test(text) ? "network" : null;
 }
-// A failure with the time its limit resets (epoch ms): Claude names an absolute time, Antigravity one counted from the failure.
+// A failure with the time its limit resets (epoch ms): Claude names an absolute time, Antigravity one counted from the
+// failure, Codex the local time of this machine.
 const failureOf = (cause, resetsAt = null) => cause ? { cause, resetsAt } : null;
 function messageFailure(message, at) {
   const cause = infraCause(message);
-  const left = cause === USAGE_LIMIT ? /\bresets in ((?:\d+[dhms]\s*)+)/i.exec(message)?.[1] : null;
+  return failureOf(cause, cause === USAGE_LIMIT ? resetIn(message, at) ?? resetOn(message, at) : null);
+}
+function resetIn(message, at) {
+  const left = /\bresets in ((?:\d+[dhms]\s*)+)/i.exec(message)?.[1];
   const seconds = { d: 86_400, h: 3600, m: 60, s: 1 };
-  return failureOf(cause, left ? at + [...left.matchAll(/(\d+)([dhms])/gi)].reduce((sum, [, count, unit]) => sum + count * seconds[unit.toLowerCase()], 0) * 1000 : null);
+  return left ? at + [...left.matchAll(/(\d+)([dhms])/gi)].reduce((sum, [, count, unit]) => sum + count * seconds[unit.toLowerCase()], 0) * 1000 : null;
+}
+// Codex: "try again at 3:42 PM" for today, "try again at Dec 27th, 2026 3:42 PM" for another day. It cuts the seconds,
+// so the limit is surely open a minute later.
+function resetOn(message, at) {
+  const [, month, date, year, time] = /\btry again at (?:([a-z]{3}) (\d{1,2})[a-z]{2}, (\d{4}) )?(\d{1,2}:\d{2} [ap]m)\b/i.exec(message) ?? [];
+  return time ? Date.parse(`${month ? `${month} ${date}, ${year}` : new Date(at).toDateString()} ${time}`) + 60_000 || null : null;
 }
 const statusCause = status => status === 529 ? "capacity" : status === 429 ? "rate-limit" : status === 404 ? MODEL_CAUSE : null;
 const typeCause = type => type === "overloaded_error" ? "capacity" : type === "rate_limit_error" ? "rate-limit" : type === "not_found_error" ? MODEL_CAUSE : null;
@@ -1556,9 +1566,10 @@ function logTail(file, bytes, offset) {
 export const workerDeathCause = (logFile, bytes, offsets) => workerDeath(logFile, bytes, offsets)?.cause ?? null;
 // The same with `resetsAt`: when a spent limit resets (epoch ms), null when the refusal names no such time.
 export function workerDeath(logFile, bytes = 64 * 1024, { logOffset = 0, stderrOffset = 0 } = {}, at = Date.now()) {
-  let text;
-  try { text = logTail(logFile, bytes, logOffset); } catch { return null; }
-  const found = streamFailure(text, at);
+  let text, failedAt;
+  // The refusal counts its reset from the failure, and the log may be read a day later.
+  try { text = logTail(logFile, bytes, logOffset); failedAt = Math.min(at, fs.statSync(logFile).mtimeMs); } catch { return null; }
+  const found = streamFailure(text, Math.floor(failedAt));
   if (found) return found;
   try {
     const event = text.split("\n").filter(line => line.trim()).map(line => { try { return JSON.parse(line); } catch { return null; } }).findLast(item => !isIdleNotice(item));
