@@ -141,7 +141,7 @@ mono-package: recorded project=<uuid проекта> version=<n> previous=<id к
   и дизайн, если есть; формат — `<корень>/references/linear-links.md`.
   UI-задаче строка «Дизайн: запись
   mono-design <id>, canvas <https-ссылка>, tool paper|wonder|figma, images <sha256>» или «Дизайн: нет»; пути
-  к `~/.mono-agent-workflow/design/owner-taste.md`, памяти продукта и папке
+  к `~/.mono/design/owner-taste.md`, памяти продукта и папке
   PNG конкретной версии в «Прочитать сначала». Прочитай оба слоя вкуса и
   скопируй применимые правила целиком (причина, верно/неверно, источник, вес)
   текстом в «Снимок контекста», в том числе без макета. Правило с резким

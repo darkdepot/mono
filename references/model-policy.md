@@ -39,7 +39,7 @@
 
 ## Личный профиль
 
-`~/.mono-agent-workflow/model-profiles.json` хранит профили моделей владельца на этом компьютере: `active`, `previous`, `profiles.<имя>.roles` (роли как в `models.roles`). Активный профиль ложится последним, поверх продукта и его выборов, на новые запуски этапов, помощников, второго голоса, QA, исполнителей и ревью; запуск берёт из него только свою роль.
+`~/.mono/model-profiles.json` хранит профили моделей владельца на этом компьютере: `active`, `previous`, `profiles.<имя>.roles` (роли как в `models.roles`). Активный профиль ложится последним, поверх продукта и его выборов, на новые запуски этапов, помощников, второго голоса, QA, исполнителей и ревью; запуск берёт из него только свою роль.
 
 `node <pack-root>/scripts/model-profiles.mjs show | set --role ROLE,... [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile ИМЯ] | unset --role ROLE,... | on --profile ИМЯ | off | back`
 

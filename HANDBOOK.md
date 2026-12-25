@@ -1583,7 +1583,7 @@ via `orchestration.delivery.hostVerificationDarwinUserTemp: true` on BASE (pinne
 at dispatch and carried on release checks). In that mode, the gate mounts a
 sparse APFS image with `/usr/bin/hdiutil` under a `.mvXXXXXX` mount in the
 root-owned sticky directory `/Users/Shared` (serialized per user by a descriptor
-lock on `~/.mono-agent-workflow/verification-disk-queue` with a 15-minute wait
+lock on `~/.mono/verification-disk-queue` with a 15-minute wait
 after verifying free space `MIN_VOLUME_FREE_BYTES`, and linking `.TemporaryItems`
 to `t/.ti` inside the writable temp subtree), then keeps that per-slot APFS image
 and Git checkout warm under `<evidenceRoot>/verification/warm/` between runs so
@@ -1609,13 +1609,13 @@ trusted to run outside Seatbelt.
 
 Treat the user temporary directory as untrusted even after verification exits.
 Review scratch, owner checks and the Codex second voice use
-`~/.mono-agent-workflow/decisions`; save fresh `--owner-comments` and
+`~/.mono/decisions`; save fresh `--owner-comments` and
 `--source-comments` files there on each start or retry. The pinned source export
 uses `~/.mono-review-trees` so Claude can read it with its existing deny rules.
 Keep both directories and permanent evidence outside every worker grant, including
 implicit Codex `/private/tmp` grants on macOS and `agy-cli` grants (`~/.gemini`
 and `ANTIGRAVITY_CLI_HOME`). `pack-install.mjs` maintains
-`~/.mono-agent-workflow/product-catalogs.json`, or the same file in
+`~/.mono/product-catalogs.json`, or the same file in
 `MONO_WORKFLOW_STATE_ROOT` when it is set (and `pack-release.mjs verify` /
 `runHostVerification` bootstrap a missing catalog with the same validation on
 verification-only hosts); missing or damaged catalogs elsewhere fail
@@ -1733,7 +1733,7 @@ time savings still require comparable completed waves under the cost protocol.
 ### Simulator seats
 
 `scripts/sim-seats.mjs` keeps one queue of simulator seats per machine in
-`~/.mono-agent-workflow/sim-seats/` (`MONO_SIM_SEATS_DIR` overrides it), apart
+`~/.mono/sim-seats/` (`MONO_SIM_SEATS_DIR` overrides it), apart
 from the host slots of review work. A check on a simulator gets a seat when its
 product holds fewer seats than the product limit (the smallest `--seats` among
 the product's live tickets, 1 by default) and the machine fewer than
@@ -1946,7 +1946,7 @@ recovery without adding new locks or waiting on acks, allocates monotonic
 sequences under the shared pointer lock, treats `EOPOPEN` as waiting/retry and
 drains queued requests after any direct or detached install, validates
 `--commit` for both `--repo` and `--source`, publishes installed releases into
-`~/.mono-agent-workflow/releases/current.json` (restoring or removing
+`~/.mono/releases/current.json` (restoring or removing
 `current.json` on rollback), restarts only long-running watchers already running
 before the install with their original argv (ignoring `--once`), cleans up only
 agents recorded by the installer for the current run (never touching
@@ -1954,13 +1954,13 @@ agents recorded by the installer for the current run (never touching
 side-by-side release store (`current.json` + stable `mono-entry`) on both
 background and direct updates, first installs included, then removes the old
 Codex plugin; a plugin still read by a started task stays until the next update. Also accessible via `pack-install.mjs --background`.
-With a user list in `~/.mono-agent-workflow/machines.json`, `scripts/pack-machines.mjs`
+With a user list in `~/.mono/machines.json`, `scripts/pack-machines.mjs`
 sends the same update to those machines over ssh and `status` covers them.
 Verified by `scripts/pack-update.test.mjs`, `scripts/pack-machines.test.mjs` and
 `scripts/mono-1090.test.mjs`.
 
 `scripts/pack-releases.mjs` manages side-by-side immutable Mono releases under
-`~/.mono-agent-workflow/releases/<commit>/` with a single relative-path
+`~/.mono/releases/<commit>/` with a single relative-path
 `release-manifest.json`, one atomically replaced `current.json` pointer
 (guarded by a monotonic sequence under a short exclusive pointer lock so late
 older operations never overwrite a newer release), reversible `rollback` for new
@@ -1973,7 +1973,7 @@ Plugin entrypoint versions (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.
 are decoupled from bundle `VERSION` (`scripts/validate-plugin.mjs`,
 `scripts/pack-release.mjs`, `scripts/release-notes.mjs`). `scripts/codex-entry.mjs`
 connects Codex CLI, Desktop/ChatGPT, and Linear workers to side-by-side releases
-via `~/.mono-agent-workflow/releases/current.json` and `MONO_BOUND_PACK_ROOT`
+via `~/.mono/releases/current.json` and `MONO_BOUND_PACK_ROOT`
 without restarting ChatGPT; ordinary updates refresh an older entrypoint, a forced
 rewrite (`--update-entrypoint`) defers while ChatGPT runs. Verified by
 `scripts/codex-entry.test.mjs`.
@@ -1981,7 +1981,7 @@ rewrite (`--update-entrypoint`) defers while ChatGPT runs. Verified by
 `scripts/host-entry.mjs` connects Claude profiles (`~/.claude`, `~/.claude-depot`,
 custom profiles, preserving user and project scopes) and Antigravity
 (`~/.gemini/config/plugins/mono-entry`) to side-by-side releases via
-`~/.mono-agent-workflow/releases/current.json` and `MONO_BOUND_PACK_ROOT`,
+`~/.mono/releases/current.json` and `MONO_BOUND_PACK_ROOT`,
 replacing plugin rewrites and mandatory model `fresh` calls during normal
 updates with local manifest/entrypoint verification (and refusing real `agy`
 under a temporary `HOME`). `scripts/pack-tree.mjs` also tolerates Claude's
@@ -2755,7 +2755,7 @@ does not write role files in `~/.claude*/agents`: all Mono roles live inside
 the plugin cache under `agents/*.md`. After a successful install (never on
 rollback or file-based downgrades), `archiveLegacyAgentFiles` moves unchanged
 `mono-*-wb-*.md` files whose SHA-256 matches `workbench/agent-files.json` into
-`~/.mono-agent-workflow/archive/agent-files/<date>/<profile>/` without deleting
+`~/.mono/archive/agent-files/<date>/<profile>/` without deleting
 anything, leaves modified, foreign, or `workers.json`-referenced files untouched,
 and reports counts in `agentFilesArchived`. Normal installs strip
 `mono-e2e-*` entries from `workbench/products.json` and report remaining Mono
@@ -2778,7 +2778,7 @@ same answer into the `--host` of settings and launches.
 run identically from Terminal and Workbench chats. Process-ownership checks before signaling foreign processes remain in
 `retire.mjs` and `runtime.mjs`. The parent session journal is optional and
 parsed incrementally when present via a checkpoint
-(`~/.mono-agent-workflow/workbench-cache/journal-*.json`) bound to file path,
+(`~/.mono/workbench-cache/journal-*.json`) bound to file path,
 session, working directory, `dev`/`ino`, byte offset, and full-prefix SHA-256;
 replacing, truncating, or editing any already-parsed bytes falls back to a full
 re-parse from byte 0. Synchronous `PreToolUse` admission guards and blocking
@@ -2863,7 +2863,7 @@ does not count. A pause needs a separate continuation.
 ## Validation
 
 Full verification and scenario runs work the same from a terminal and from Workbench. For Codex Design use a separate test home with memory at
-`<home>/.mono-agent-workflow/design/<product>/memory.md`. Design and subsequent
+`<home>/.mono/design/<product>/memory.md`. Design and subsequent
 record checks in the chain use this home. For a mixed suite set separate
 `designMemoryFile.claude` and `designMemoryFile.codex` paths. Claude keeps its
 existing home. A standalone Codex Design record check requires the same
