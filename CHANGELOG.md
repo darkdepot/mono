@@ -6,6 +6,8 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.92.0] - 2026-12-26
+
 ## [0.91.0] - 2026-12-25
 
 <!-- fragment: MONO-1206 sha256:ad7d25a7cec15da82c543260c0937dc1ecc4577d2437c7446909fbfc79163317 -->
