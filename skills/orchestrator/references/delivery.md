@@ -70,7 +70,7 @@
 
 ## Сверка экранов до ревью
 
-Для задачи с утверждённым макетом и рецептом QA (кроме `qa.screenCheck: false` и `hostVerification: true`) `dispatch.mjs` закрепляет `screenCheck`. По `EVENT:screen-check` запусти `mono:qa` в `given-version` на голове первого сбора (`<корень>/references/qa-claude-launch.md` для Claude; на симуляторе сначала займи место):
+Для задачи с утверждённым макетом и рецептом QA (кроме `qa.screenCheck: false` и `hostVerification: true`) `dispatch.mjs` закрепляет `screenCheck`. По `EVENT:screen-check` запусти `mono:qa` в `given-version` на голове первого сбора ([запуск](#публикация-qa); на симуляторе сначала займи место):
 
 1. Сохрани пункты: `qa.mjs screen-items --pins <pins> --head <SHA> --items <file>`.
 2. Запиши итог в `consumed/KEY-aN/screen-check/<head>.json`: `qa.mjs screen-check --pins <pins> --head <SHA> --findings <file> --report <link>` (без дизайн-снимка: `--outcome passed|mismatches`).
@@ -116,7 +116,7 @@
 ### Публикация QA
 
 Через `scripts/orchestrator/qa.mjs` (`--root <state> --issue <KEY> --head <SHA> [--scope task|project]`):
-1. Запуск: `<корень>/references/qa-claude-launch.md`, `launch-gpt` (`<корень>/references/qa-gpt-launch.md`) или `open` (сессия владельца и [отдельная сессия QA](<корень>/references/workbench.md#отдельная-сессия-qa) в Workbench).
+1. Запуск: в Workbench [отдельная сессия QA](<корень>/references/workbench.md#отдельная-сессия-qa) через `open`; вне его роль на GPT через `launch-gpt` (`<корень>/references/qa-gpt-launch.md`), на Claude по `<корень>/references/qa-claude-launch.md`. Сессия владельца всегда через `open`.
 2. Сохранение: `launch-gpt` сохраняет сам; для Claude, владельца и отдельной сессии сохрани отчёт через `publish --part report` и вызови `progress settle` только для прохода с видео. Короткую проверку (`no-behavior`) закрывает сам отчёт.
 3. Публикация каждого вердикта (включая `failed` и `unverified`): тело из `publication-body --launch-id <id>`, видео в ресурсы задачи. Помощника Claude продолжай через `publication-claude-begin`, отдельная сессия QA публикует и подтверждает сама.
 4. Подтверждение: перечитай комментарий и скачай вложение через свой Linear, затем `confirm-publication --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>]` (при сбое остаётся «не опубликовано»).

@@ -23,7 +23,7 @@ import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { attemptPersonalRoles } from '../model-profiles.mjs';
 import { orchestrationTools, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
-import { home, hostKind, processBudget, beforeStateChange } from '../workbench-host.mjs';
+import { home, hostKind, processBudget, beforeStateChange, workbenchClient } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -238,7 +238,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   // Network calls (fetchMain) and read-only checks run completely outside any lock.
   const branch = `mono/${issue.toLowerCase()}`;
-  const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
+  const client = checkSnapshot && (workbench?.client ?? workbenchClient('dispatch', budget));
+  const origin = beforeStateChange('dispatch', client === 'codex' || client === 'antigravity' ? client : checkSnapshot && sessionDirectory(home), budget);
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
   if (ownerCheck?.standingRelease && ownerCheck.standingRelease.candidate !== base) {

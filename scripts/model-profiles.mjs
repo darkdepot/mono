@@ -195,8 +195,9 @@ async function report(roles, options, active) {
   const { launchView } = await import('./agent-launch.mjs');
   const { ROLE_LABELS } = await import('./settings-show.mjs');
   const { hostKind, workbenchClient } = await import('./workbench-host.mjs');
-  const host = options.host ?? (process.env.CLAUDECODE || workbenchClient() === 'claude' ? 'claude-code' : 'codex');
-  const workbench = host === 'claude-code' && hostKind() === 'workbench';
+  const client = workbenchClient();
+  const host = options.host ?? ((client ? client === 'claude' : process.env.CLAUDECODE) ? 'claude-code' : 'codex');
+  const workbench = hostKind() === 'workbench';
   const local = path.resolve(options.config ?? CONFIG_FILE), file = options.config || fs.existsSync(local) ? local : undefined;
   const label = role => ROLE_LABELS[role] ?? role;
   const lines = [], blocked = [];

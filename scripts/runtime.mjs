@@ -23,6 +23,16 @@ export function boundPackRoot(env = process.env) {
     return null;
   }
 }
+// The same variable for a Codex chat: null only when it is not set, a release that is gone is named.
+export function inheritedPack(env = process.env) {
+  const value = env?.[BOUND_PACK_ENV];
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const packRoot = path.resolve(value.trim()), file = path.join(packRoot, 'VERSION');
+  if (!fs.lstatSync(packRoot, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`привязанный каталог Mono отсутствует: ${packRoot}`);
+  const version = fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() && fs.readFileSync(file, 'utf8').trim();
+  if (!version) throw new Error(`в привязанном каталоге Mono отсутствует VERSION: ${packRoot}`);
+  return { packRoot, version };
+}
 export function runtimePackRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 }
@@ -1568,6 +1578,7 @@ export function verificationEnvironment(env = process.env) {
     "ANTIGRAVITY_CONVERSATION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
   ]) delete isolated[key];
   return isolated;
 }

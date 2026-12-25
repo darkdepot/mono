@@ -12,9 +12,9 @@ import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs }
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { checkLinearTarget, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
-import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { boundPackRoot, digest, isMain } from './runtime.mjs';
+import { boundPackRoot, digest, inheritedPack, isMain } from './runtime.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';
@@ -288,15 +288,16 @@ function sessionContext(requested, budget) {
   const cwd = fs.realpathSync('.');
   const resolved = workbenchSession(cwd, budget, () => sessionDirectory(home), (id, client) => {
     need(validId(id) && (requested === undefined || requested === id) &&
-      (client === 'antigravity' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
+      (client !== 'claude' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
   }, requested);
-  if (resolved.client === 'antigravity') {
+  if (resolved.client !== 'claude') {
     const readyFile = path.join(root, 'workbench/ready.json');
     need(stat(readyFile), NOT_INSTALLED);
-    const { session, started } = resolved;
+    const { client, session, started } = resolved;
     const ready = json(readyFile, Infinity);
-    const profile = antigravityProfile(ready, fs.realpathSync(home));
-    const bound = boundPackRoot(process.env);
+    const codex = client === CODEX_PROFILE;
+    const profile = codex ? client : antigravityProfile(ready, fs.realpathSync(home));
+    const bound = codex ? inheritedPack()?.packRoot ?? pack : boundPackRoot(process.env);
     const realPack = fs.realpathSync(pack);
     if (bound) {
       const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
@@ -309,7 +310,7 @@ function sessionContext(requested, budget) {
     const { binding } = bundle;
     const state = path.join(path.dirname(root), binding.product);
     need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
-    return { client: 'antigravity', bundle, state, session, cwd, started, bound: Boolean(bound) };
+    return { client, bundle, state, session, cwd, started, bound: Boolean(bound) };
   }
   const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
@@ -702,7 +703,7 @@ export function checkLaunch(options, route, budget) {
         'нужны настройки зарегистрированного продукта');
       return { adopted: Boolean(ctx.adopted), publication: null };
     }
-    need(ctx.client !== 'antigravity', 'проверка определения роли Claude требует сессию Claude Workbench');
+    need(ctx.client === 'claude', 'проверка определения роли Claude требует сессию Claude Workbench');
     launch(ctx, { ...options, target: options.target && JSON.parse(options.target) });
     return { adopted: Boolean(ctx.adopted), publication: null };
   } catch (error) { throw diagnostic(options.role, error, ctx?.bundle.product); }
@@ -712,7 +713,7 @@ export function after({ session, agent, name, call, log, launch, target, read, p
   let ctx;
   try {
     ctx = sessionContext(session, budget);
-    need(ctx.client !== 'antigravity', 'команда after требует сессию Claude Workbench');
+    need(ctx.client === 'claude', 'команда after требует сессию Claude Workbench');
     const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), ...(read ? { read } : {}) };
     const result = inspect(ctx, agent, name, null, expected, launch, publication, reconcile);
     if (log && result.path) need(path.resolve(log) === result.path, 'журнал не относится к поручению');
@@ -722,7 +723,7 @@ export function after({ session, agent, name, call, log, launch, target, read, p
 }
 
 function before(ctx, args) {
-  need(ctx.client !== 'antigravity', 'команда before требует сессию Claude Workbench');
+  need(ctx.client === 'claude', 'команда before требует сессию Claude Workbench');
   const target = args.target ? JSON.parse(args.target) : {};
   const { bundle } = ctx;
   if (args.tool) {

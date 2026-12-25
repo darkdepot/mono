@@ -6,7 +6,7 @@
 node "$pack/scripts/workbench.mjs" host
 ```
 
-Для `desktop`, `cli` и `legacy` действуй по обычным правилам хоста. Для `workbench` используй общие плагинные роли Mono (`mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`, `mono:qa`, `mono:{linear,code,web}-scout`) без создания файлов в `~/.claude*/agents`:
+Для `desktop`, `cli` и `legacy` действуй по обычным правилам хоста. Для `workbench` (файлы в `~/.claude*/agents` не создавай):
 
 ```sh
 pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
@@ -15,7 +15,7 @@ node "$pack/scripts/workbench.mjs" product
 
 - Сохрани `product`, `config`, `root` и `teamKey` из вывода `product` на всю сессию (проверки настроек, QA, watcher, исполнители).
 - Работай только со встроенным `mcp__linear__`, не смешивай его с дублями. Запущенные сессии остаются на привязанном релизе (`MONO_BOUND_PACK_ROOT`) без хуков принятия U3/U4 и без синхронных блокировок `PreToolUse`.
-- В Antigravity Workbench (`ANTIGRAVITY_AGENT` / `ANTIGRAVITY_CONVERSATION_ID`) `workbench-install.mjs`, `workbench.mjs host|product` и команды исполнителей работают по `packRoots.antigravity` без `~/.claude`. Команды Claude (`before`, `after`, логи QA Claude) требуют сессии Claude Workbench.
+- Чат Codex остаётся на версии Mono, из которой запущен, чат Antigravity работает по `packRoots.antigravity`; `~/.claude` им не нужен. Помощник этапа, `before`, `after` и помощник QA бывают только в чате Claude: в других чатах этап идёт в сессии проекта, QA в своей.
 
 ## Before every write and delegation
 
@@ -25,7 +25,7 @@ node "$pack/scripts/workbench.mjs" product
 
 Если для этапа выбрана другая программа или модель, его открывает оркестратор отдельной сессией: [этап на другой модели](../skills/orchestrator/references/stages.md#этап-на-другой-модели). Модель Claude в Antigravity требует явного `engine`.
 
-Перед запуском или продолжением помощника этапа в Claude Workbench (`mode: "workbench-session"` в ответе `check` значит, что этап идёт отдельной сессией):
+Общие плагинные роли: `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`, `mono:qa`, `mono:{linear,code,web}-scout`. Перед запуском или продолжением помощника этапа в чате Claude (`mode: "workbench-session"` в ответе `check` значит, что этап идёт отдельной сессией):
 
 ```sh
 target='{"project":"P-Q-23","projectId":"<UUID>"}'
@@ -62,13 +62,13 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 - **Диспатч и исполнители (`orchestrator/dispatch.mjs`):** передавай `target` с `issue` и `issueId` (`--target "$target"`), для самостоятельных задач — `--owner-comments` (`{issueId, issueKey, comments}`) во временный файл в `~/.mono-agent-workflow/decisions` (права `0700`, без симлинков, удалить после использования). Запускай команды с точными `config` и `root` из `product`.
 - **QA (`orchestrator/qa.mjs`):**
   - В `state-write` и в файле ожиданий QA копируй объект `workbench` из `product` и указывай `issue`, `issueId`, `projectId` (или `null`), `head`, `scope` и физический `evidenceRoot` (`<root>/qa/<issue>/<head>`).
-  - QA идёт [отдельной сессией](#отдельная-сессия-qa) через `qa.mjs open`. Запасной путь для Claude: помощник через `qa.mjs launch-claude` с тем же `--session`, `--target` (с `issue` и `issueId`) и при наличии `--read`. Всем последующим `progress` и `publish --part report` передавай `--launch-id <launch.id>`.
+  - QA идёт [отдельной сессией](#отдельная-сессия-qa) через `qa.mjs open`. Запасной путь в чате Claude: помощник через `qa.mjs launch-claude` с тем же `--session`, `--target` (с `issue` и `issueId`) и при наличии `--read`. Всем последующим `progress` и `publish --part report` передавай `--launch-id <launch.id>`.
   - В начале задания помощника QA передавай маркер запуска, затем `mono-qa scope: <launch.scope> <launch.head>`, затем строку `order`.
   - Комментарии Linear читай страницами с `offset: 0` и небольшим `limit` (например `5`); при сохранении ответа в файл начни с `offset: 0` и меньшим `limit`.
 
 ## Отдельная сессия QA
 
-Из Claude Workbench QA на Claude и на GPT идёт обычной сессией, которую владелец видит и куда может писать.
+QA на Claude и на GPT идёт обычной сессией, которую владелец видит и куда может писать.
 
 Открывает оркестратор из главной сессии:
 
@@ -86,22 +86,21 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
    ```
 
    `engine: codex` это программа Codex, `engine: claude` это Claude.
-2. **Если не открылась** (модели нет в списке или `spawn_agent` отказал): скажи владельцу роль, модель и причину. QA на Claude запусти [помощником](qa-claude-launch.md). У QA на GPT запасного пути в Workbench нет: сам на Claude не переключай.
+2. **Если не открылась** (модели нет в списке или `spawn_agent` отказал): скажи владельцу роль, модель и причину. В чате Claude запусти QA на Claude [помощником](qa-claude-launch.md). Другого запасного пути нет: модель сам не меняй.
 3. **Запуск**: `spawn_agent` с `relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target` (программа) и `model` (`id`) из списка, `effort` роли. Свою копию продукта QA создаст сама через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
    - прочитать целиком и выполнить `<корень>/skills/qa/SKILL.md` и этот раздел, скрипты Mono запускать только из этого корня;
-   - корень пака, для Codex папка своего профиля (`$CLAUDE_CONFIG_DIR`, без неё `~/.claude`), `root`, `config`, ссылка на задачу, её `issueId` и `projectId`, `head`, `base`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки, если она идёт, для `mobile` id заявки `sim-seats.mjs hold`;
+   - корень пака, `root`, `config`, ссылка на задачу, её `issueId` и `projectId`, `head`, `base`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки, если она идёт, для `mobile` id заявки `sim-seats.mjs hold`;
    - тестовый адрес, аккаунт и пространство из рецепта и строка «Никаких тестовых записей на боевом»;
    - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
 4. **Архив**: после ответа сессии проверь результат `confirm-publication` и комментарий в Linear, затем вызови `archive_agent` с `stop: true`. Не опубликовано: напиши в ту же сессию через `message_agent`, в архив не убирай. Перепроверка новой сборки идёт новой сессией.
 
 Дальше работает сессия QA.
 
-Все команды Mono запускай из исходной папки сессии Workbench, даже когда проверяешь копию продукта: из копии Mono не узнаёт сессию. Общий вызов (на Claude без двух переменных, `session` там `$CLAUDE_CODE_SESSION_ID`):
+Все команды Mono запускай из исходной папки сессии Workbench, даже когда проверяешь копию продукта: из копии Mono не узнаёт сессию. Общий вызов (`session` это `$CODEX_THREAD_ID` в Codex, `$CLAUDE_CODE_SESSION_ID` в Claude):
 
 ```sh
-cd "<папка Workbench>" && session="$CODEX_THREAD_ID" && \
-CLAUDE_SESSION_ID="$session" CLAUDE_CONFIG_DIR="<папка профиля из задания>" \
+cd "<папка Workbench>" && session="<id своей сессии>" && \
 node "<корень>/scripts/orchestrator/qa.mjs" <команда> \
   --root "<root>" --issue <КЛЮЧ> --head <SHA> --scope <scope> <свои аргументы>
 ```
@@ -119,7 +118,7 @@ publication-body --launch-id <launch.id>
 confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <файл> --attachment-id <id> --downloaded-file <файл>
 ```
 
-1. Назови сессию, войди по началу этого файла с теми же папкой и переменными и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
+1. Назови сессию, войди по началу этого файла из той же папки и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
 2. Подготовь ожидания по [правилам выше](#worker-and-qa-assignments) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани их.
 3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход. Из ответа возьми `launch.id`, `launch.mainVideo` и `progress.pass`. Для `no-behavior` вместо `--main-video` передай `--video-omission-reason <причина>`. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
 4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web` или `mobile`. Запись клади в `evidenceRoot` и переведи: `qa.mjs video --from <запись> --to <launch.mainVideo>` (отдельная команда, без общих `--root`, `--issue`, `--head`, `--scope`).
