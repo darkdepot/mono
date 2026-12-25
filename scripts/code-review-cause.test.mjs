@@ -160,12 +160,18 @@ test('MONO-1245: a spent subscription limit is its own cause with the reset time
   const death = events => { fs.writeFileSync(log, events.map(event => JSON.stringify(event)).join('\n') + '\n'); return workerDeath(log, undefined, {}, at); };
   const turnFailed = message => [{ type: 'error', message }, { type: 'turn.failed', error: { message } }];
   const agyFailed = error => [{ event: 'result', result: { status: 'ERROR', error } }];
+  // Codex prints the reset in the machine's local time, cut to the minute, and names the date only when it is not today.
+  const day = new Date(at), local = (date, hours, minutes) => new Date(2026, 11, date, hours, minutes).getTime();
   const quota = 'Individual quota reached. Contact your administrator to enable overages. Resets in 57h5m16s.';
   for (const [name, events, cause, resetsAt] of [
     ['Claude', [rateEvent('rejected'), said, refused, idle], 'usage-limit', reset],
     ['Claude without a result line', [rateEvent('rejected'), said, idle], 'usage-limit', reset],
     ['Claude by its text alone', [said, refused, idle], 'usage-limit', null],
     ['Codex', turnFailed("You've hit your usage limit. Upgrade to Pro or try again later."), 'usage-limit', null],
+    ['Codex, a reset today', turnFailed("You've hit your usage limit. Try again at 11:42 PM."), 'usage-limit', local(day.getDate(), 23, 43)],
+    ['Codex, a reset just after midnight', turnFailed("You've hit your usage limit. Upgrade to Pro or try again at 12:05 AM."), 'usage-limit', local(day.getDate(), 0, 6)],
+    ['Codex, a reset on another day', turnFailed("You've hit your usage limit. Upgrade to Pro or try again at Dec 27th, 2026 3:42 PM."), 'usage-limit', local(27, 15, 43)],
+    ['Codex, a reset at noon', turnFailed("You've hit your usage limit. Try again at Dec 21st, 2026 12:00 PM."), 'usage-limit', local(21, 12, 1)],
     ['Antigravity', agyFailed(quota), 'usage-limit', at + ((57 * 60 + 5) * 60 + 16) * 1000],
     ['Antigravity with a provider status', agyFailed(`RESOURCE_EXHAUSTED (code 429): ${quota}`), 'usage-limit', at + 205_516_000],
     ['a short Claude 429', [rateEvent('allowed'), { ...refused, result: 'API Error: 429 rate_limit_error' }, idle], 'rate-limit', null],
