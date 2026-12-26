@@ -31,6 +31,7 @@ import {
 import { installPack } from './pack-install.mjs';
 import { packDefaults } from './settings.mjs';
 import { defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease } from './pack-releases.mjs';
+import { extractReleaseTree } from './pack-tree.mjs';
 import { agentLeftoversPath } from './workbench-agent.mjs';
 import { createOperation, readOperation, updateOperation } from './workbench-operation.mjs';
 import { readPublication } from './workbench-publication.mjs';
@@ -85,7 +86,9 @@ function makeWorkspace(t, prefix = 'mono-pack-update-') {
     const sha = git('rev-parse', `v${version}^{commit}`);
     const dir = path.join(releasesDir, version);
     fs.mkdirSync(dir, { recursive: true });
-    execFileSync('tar', ['-xf', '-', '-C', dir], { input: execFileSync('git', ['-C', repo, 'archive', `v${version}`], { env: fixtureGitEnv, maxBuffer: 32 * 1024 * 1024 }) });
+    const archive = path.join(tmp, `${version}.tar`);
+    extractReleaseTree(repo, `v${version}`, dir, archive, fixtureGitEnv);
+    fs.rmSync(archive, { force: true });
     return { tag: `v${version}`, version, sha, dir };
   };
   const [v11, v12, v13] = ['1.1.0', '1.2.0', '1.3.0'].map(writeTag);

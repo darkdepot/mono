@@ -200,7 +200,9 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     fs.writeFileSync(${JSON.stringify(modelCalls)}, JSON.stringify({ args, cwd: process.cwd(), temp: process.env.TMPDIR,
       launch, inputs, prompt, home: process.env.CODEX_HOME, keyReceived: Boolean(process.env.OPENAI_API_KEY) }));
     if (process.env.MONO_TEST_CODEX_HOLD && fs.existsSync(process.env.MONO_TEST_CODEX_HOLD)) {
-      fs.writeFileSync(process.env.MONO_TEST_CODEX_HOLD + '.ready', JSON.stringify({ pid: process.pid, workspace: path.dirname(inputs.copy), launchId: launch.id }));
+      const readyFile = process.env.MONO_TEST_CODEX_HOLD + '.ready';
+      fs.writeFileSync(readyFile + '.new', JSON.stringify({ pid: process.pid, workspace: path.dirname(inputs.copy), launchId: launch.id }));
+      fs.renameSync(readyFile + '.new', readyFile);
       setInterval(() => {}, 1000);
       return;
     }

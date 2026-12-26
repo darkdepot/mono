@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { extractReleaseTree } from './pack-tree.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOSTS = ['claude-code', 'codex'];
@@ -88,10 +89,11 @@ export async function compareFiles({ oldPack, newPack = OWN_ROOT, files }) {
 }
 
 export function extractRef(ref) {
-  const archive = execFileSync('git', ['-C', OWN_ROOT, 'archive', '--format=tar', ref], { maxBuffer: 1 << 30 });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-old-'));
-  try { execFileSync('tar', ['-x', '-C', dir], { input: archive }); }
+  const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-tar-'));
+  try { extractReleaseTree(OWN_ROOT, ref, dir, path.join(archiveDir, 'release.tar')); }
   catch (error) { fs.rmSync(dir, { recursive: true, force: true }); throw error; }
+  finally { fs.rmSync(archiveDir, { recursive: true, force: true }); }
   return dir;
 }
 
