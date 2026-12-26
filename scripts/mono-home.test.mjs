@@ -482,6 +482,26 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   assert.match(parsed.reason, /^Диск с папкой Mono недоступен:/u);
 });
 
+test('MONO-1302: qa.mjs progress step on unmounted disk prints monoHome message without stack and creates nothing', t => {
+  const home = makeHome(t);
+  link(home, NEW, 'missing-disk');
+  link(home, OLD, NEW);
+  const env = { HOME: home, PATH: process.env.PATH, MONO_HOST: 'cli' };
+  const root = path.join(home, NEW, 'orchestrator/demo');
+  const head = 'a'.repeat(40);
+  const evidence = path.join(root, 'qa/MONO-1302', head, 'proof.png');
+  const step = spawnSync(process.execPath, [
+    'scripts/orchestrator/qa.mjs', 'progress', 'step',
+    '--root', root, '--issue', 'MONO-1302', '--head', head,
+    '--pass', '1', '--item', 'I1', '--result', 'passed', '--evidence', evidence,
+  ], { env, encoding: 'utf8' });
+  assert.notEqual(step.status, 0);
+  assert.equal(step.stdout, '');
+  assert.equal(step.stderr, `Диск с папкой Mono недоступен: папка по ссылке ${path.join(home, NEW)} не найдена\n`);
+  assert.equal(fs.lstatSync(path.join(home, NEW)).isSymbolicLink(), true);
+  assert.equal(fs.existsSync(path.join(home, 'missing-disk')), false);
+});
+
 test('MONO-1297: a long comma-separated list with several .mono paths stays unchanged without error', t => {
   const home = makeHome(t);
   folder(home, NEW, 'orchestrator/demo');
