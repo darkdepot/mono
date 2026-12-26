@@ -247,6 +247,33 @@ test("MONO-1234 MONO-1243 an ignored folder with nothing but empty folders does 
   }
 });
 
+test("MONO-1250 the folder of an interrupted verification leaves with a merged copy, anything else in .worktrees holds it", async t => {
+  const busy = { cwds: [], commands: [] };
+  const interrupted = issue => {
+    const f = makeWorktreeFixture(t, { issue });
+    writeFile(path.join(f.repo, ".git/info/exclude"), ".worktrees\n");
+    writeFile(path.join(f.worktree, ".worktrees/vAb3xYz.noindex/pack/VERSION"));
+    return f;
+  };
+  const gone = interrupted("MONO-1");
+  assert.equal((await cleanAttempt(gone.root, gone.issue, 1, { busy })).action, "remove");
+  assert.equal(fs.existsSync(gone.worktree), false);
+
+  for (const [index, hold] of [
+    dir => writeFile(path.join(dir, "note.md")),
+    dir => writeFile(path.join(dir, "vAb3xYz/note.md")),
+    dir => writeFile(path.join(dir, "vAb3xYz1.noindex/note.md")),
+    dir => writeFile(path.join(dir, "vAb3xY1.noindex")),
+    (dir, f) => fs.symlinkSync(f.scratch, path.join(dir, "vAb3xY2.noindex")),
+  ].entries()) {
+    const f = interrupted(`MONO-${index + 2}`);
+    hold(path.join(f.worktree, ".worktrees"), f);
+    const res = await cleanAttempt(f.root, f.issue, 1, { busy });
+    assert.equal(res.action, "keep"); assert.match(res.reason, /unknown ignored: \.worktrees/u);
+    assert.equal(fs.existsSync(path.join(f.worktree, ".worktrees/vAb3xYz.noindex/pack/VERSION")), true);
+  }
+});
+
 test("MONO-1238 the worker's drafts leave with a merged copy, its remaining reports are saved first", async t => {
   const busy = { cwds: [], commands: [] };
   const withDrafts = (issue, dir = ".orchestrator") => {
