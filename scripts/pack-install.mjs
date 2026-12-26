@@ -1174,6 +1174,47 @@ const withCurrentRoots = input => ({
   ...(input.productsRoot ? { productsRoot: currentName(input.productsRoot) } : {}),
 });
 
+const PROCESS_RETRY_DELAYS_MS = [50, 100, 150, 200];
+const sleepSync = ms => {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
+// Re-reads only processes of this user that had no command line on the first snapshot:
+// a newly spawned process may finish execve, turn zombie, or exit within a few hundred ms.
+// A live process that still has no command after the bounded retries fails closed as before.
+function readVerifiedProcesses(processes, { uid = process.getuid(), delays = PROCESS_RETRY_DELAYS_MS, pause = sleepSync } = {}) {
+  const isUnknown = row => Boolean(row) && (row.uid === undefined || row.uid === uid) && !row.state?.startsWith('Z') && !row.command?.trim();
+  const sameProcess = (a, b) => Boolean(b) && b.pid === a.pid && (!a.procStart || !b.procStart || b.procStart === a.procStart);
+  try {
+    const initial = processes();
+    if (!Array.isArray(initial)) throw new Error('process commands unavailable');
+    const rows = [...initial];
+    let pending = rows.filter(isUnknown);
+    for (const delay of delays) {
+      if (!pending.length) break;
+      pause(delay);
+      const current = processes();
+      if (!Array.isArray(current)) throw new Error('process commands unavailable');
+      const stillUnknown = [];
+      for (const row of pending) {
+        const next = current.find(candidate => sameProcess(row, candidate));
+        const idx = rows.indexOf(row);
+        if (!next) {
+          if (idx >= 0) rows.splice(idx, 1);
+          continue;
+        }
+        if (idx >= 0) rows[idx] = next;
+        if (isUnknown(next)) stillUnknown.push(next);
+      }
+      pending = stillUnknown;
+    }
+    if (pending.length) throw new Error('process commands unavailable');
+    return rows;
+  } catch (error) {
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { waiting: true });
+  }
+}
+
 async function installMultiPlace(input, overrides = {}) {
   restoreOldNames(input.home ?? os.homedir());
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...withCurrentRoots(input) };
@@ -1181,21 +1222,7 @@ async function installMultiPlace(input, overrides = {}) {
   const host = { processes: processTable, cwdOf, stopWatcher, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
-  host.processes = () => {
-    try {
-      const rows = processes();
-      if (!Array.isArray(rows)) throw new Error('process commands unavailable');
-      const unknown = rows.filter(row => (row.uid === undefined || row.uid === uid) && !row.state?.startsWith('Z') && !row.command?.trim());
-      if (unknown.length) {
-        const current = processes();
-        if (!Array.isArray(current) || unknown.some(row => current.some(next =>
-          next.pid === row.pid && (!row.procStart || !next.procStart || next.procStart === row.procStart)))) {
-          throw new Error('process commands unavailable');
-        }
-      }
-      return rows;
-    } catch (error) { throw Object.assign(error, { waiting: true }); }
-  };
+  host.processes = () => readVerifiedProcesses(processes, { uid });
   const result = { code: 1, outcome: 'stopped', places: [], holders: [], restart: [], localCopies: [], watchers: [] };
   let saved, snapshot, baseline, places = [], expected, paused = false, root, progressFile, progress, releaseRepo = null;
   let activeOp = null, activeOpRoot = null, keepProductBansOnExit = false;
@@ -2976,29 +3003,39 @@ async function installMultiPlace(input, overrides = {}) {
           };
           // A watcher writes by the path it was started with and would create the old folder again if this process died
           // between the rename and the link. So watchers stop right before the move and come back once after it.
-          let asked = false, stopped = false;
+          let asked = false, stopped = false, moveFailure = 'сторож Mono не остановился';
           const blocked = () => (knowsNewHome() ? monoFolderUser(options, roots) : 'прежняя версия Mono ещё не знает новую папку') ??
-            (stopped ? null : (asked = true, 'сторож Mono не остановился'));
+            (stopped ? null : (asked = true, moveFailure));
           let settled = settleHome(options.home, blocked);
           if (asked) {
             const watchers = [...result.watchers ?? []], restarted = [];
+            let stopping = false;
             try {
               const inside = resolvedLocation(monoHome(options.home)) + path.sep, known = new Set(watchers.map(row => resolvedLocation(row.root)));
               const packRoot = selectWatcherPackRoot(releaseStorePublished?.releaseDir, result.places);
               for (const w of detectRunningWatchers({ roots: recordedProducts(options), products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv })) {
                 if (resolvedLocation(w.root).startsWith(inside) && !known.has(resolvedLocation(w.root))) watchers.push({ root: w.root, config: w.config, argv: w.argv, packRoot, version: expected.version, restarted: true, runningWatcher: w });
               }
+              stopping = true;
               for (const { root, runningWatcher } of watchers) await host.stopWatcher({ root, runningWatcher });
               stopped = true;
-            } catch { /* the folder stays and the note says why */ }
-            settled = settleHome(options.home, blocked);
-            for (const { runningWatcher, ...row } of watchers) {
-              Object.assign(row, { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName), packRoot: currentName(row.packRoot) });
-              restarted.push(row);
-              try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv, runningWatcher }, expected); }
-              catch (error) { if (settled) settled.note += `; сторож ${path.basename(row.root)} не запустился: ${error.message}`; }
+            } catch (error) {
+              moveFailure = stopping
+                ? 'сторож Mono не остановился'
+                : error?.waiting
+                  ? 'не удалось прочитать список процессов'
+                  : `не удалось проверить сторожей: ${error?.message || String(error)}`;
             }
-            result.watchers = restarted;
+            settled = settleHome(options.home, blocked);
+            if (stopping) {
+              for (const { runningWatcher, ...row } of watchers) {
+                Object.assign(row, { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName), packRoot: currentName(row.packRoot) });
+                restarted.push(row);
+                try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv, runningWatcher }, expected); }
+                catch (error) { if (settled) settled.note += `; сторож ${path.basename(row.root)} не запустился: ${error.message}`; }
+              }
+              result.watchers = restarted;
+            }
           }
           if (settled) result.monoHome = settled;
         }
@@ -3188,23 +3225,7 @@ function freshAgy(bin, place, pluginDir, desired, env, home, expectedDigest, { s
 }
 
 function agyProcessHolders(host, pluginDir) {
-  const processes = host.processes;
-  const uid = process.getuid();
-  let rows;
-  try {
-    rows = processes();
-    if (!Array.isArray(rows)) throw new Error('process commands unavailable');
-    const unknown = rows.filter(row => (row.uid === undefined || row.uid === uid) && !row.state?.startsWith('Z') && !row.command?.trim());
-    if (unknown.length) {
-      const current = processes();
-      if (!Array.isArray(current) || unknown.some(row => current.some(next =>
-        next.pid === row.pid && (!row.procStart || !next.procStart || next.procStart === row.procStart)))) {
-        throw new Error('process commands unavailable');
-      }
-    }
-  } catch (error) {
-    throw Object.assign(error, { waiting: true });
-  }
+  const rows = readVerifiedProcesses(host.processes);
   const sessions = [];
   for (const row of rows) {
     const command = /(?:^|[\s/])(agy)(?:\.(?:js|mjs))?(?:\s|$)/.exec(row.command ?? '')?.[1];

@@ -22,7 +22,7 @@ import { processStart, processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest, codexEntries } from './pack-catalog.mjs';
-import { buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, verifyInstallQuiescence } from './pack-install.mjs';
+import { antigravityBusy, buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, verifyInstallQuiescence } from './pack-install.mjs';
 import { agentLogPath } from './workbench-agent.mjs';
 import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
@@ -1593,6 +1593,146 @@ test('MONO-1266: first update with a foreign ~/.mono reports occupied immediatel
   assert.deepEqual(first, { state: 'occupied', note: 'Папка Mono осталась в ~/.mono-agent-workflow: имя ~/.mono занято не Mono' });
   assert.deepEqual(fs.readdirSync(f.next), ['mine.txt']);
   f.inPlace();
+});
+
+test('MONO-1280: normal install tolerates transient empty-command processes, sees newly resolved sessions and watchers, and waits when a process stays unreadable', async t => {
+  const uid = process.getuid();
+  // Two consecutive reads see the same mid-execve process without a command; on read #3 it resolves,
+  // a second transient process exits, and a newer unrelated empty-command process appears.
+  const f1 = fixture(t);
+  let calls1 = 0;
+  const watcherArgs = ['--root', f1.root, '--config', f1.options.config];
+  const restarted = [];
+  Object.assign(f1.host, {
+    processes: () => {
+      calls1++;
+      if (calls1 === 1) return [
+        { pid: 81001, ppid: 1, group: 81001, uid, state: 'R', procStart: 't1', procStartEpoch: 1700000001, command: '' },
+        { pid: 81002, ppid: 1, group: 81002, uid, state: 'R', procStart: 't1', procStartEpoch: 1700000001, command: '' },
+      ];
+      if (calls1 === 2) return [
+        { pid: 81001, ppid: 1, group: 81001, uid, state: 'R', procStart: 't1', procStartEpoch: 1700000001, command: '' },
+        { pid: 81002, ppid: 1, group: 81002, uid, state: 'S', procStart: 't1', procStartEpoch: 1700000001, command: '/opt/homebrew/bin/node' },
+        { pid: 81003, ppid: 1, group: 81003, uid, state: 'R', procStart: 't2', procStartEpoch: 1700000002, command: '' },
+      ];
+      if (calls1 === 3) return [
+        { pid: 81001, ppid: 1, group: 81001, uid, state: 'S', procStart: 't1', procStartEpoch: 1700000001, command: '/usr/bin/git status' },
+        { pid: 81002, ppid: 1, group: 81002, uid, state: 'S', procStart: 't1', procStartEpoch: 1700000001, command: '/opt/homebrew/bin/node' },
+        { pid: 81004, ppid: 1, group: 81004, uid, state: 'R', procStart: 't3', procStartEpoch: 1700000003, command: '' },
+      ];
+      // Second host.processes() call (processPlaces after switch): newly spawned claude session gets command on retry.
+      if (calls1 === 4) return [
+        { pid: 81005, ppid: 1, group: 81005, uid, state: 'R', procStart: 't4', procStartEpoch: 1700000004, command: '' },
+      ];
+      return [
+        { pid: 81005, ppid: 1, group: 81005, uid, state: 'S', procStart: 't4', procStartEpoch: 1700000004, command: 'claude --continue' },
+      ];
+    },
+    readArgv: () => new Map([[81002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...watcherArgs]]]),
+    cwdOf: () => '/product',
+    restartWatcher: async (folder, { root, argv }) => { restarted.push({ root, argv }); },
+  });
+  const ok = await f1.run();
+  assert.equal(ok.outcome, 'installed', ok.reason ?? JSON.stringify(ok));
+  assert.deepEqual(restarted, [{ root: f1.root, argv: watcherArgs }], 'a watcher that resolved on retry must still be detected and restarted');
+  assert.deepEqual(ok.restart.map(r => r.pid), [81005], 'a claude session that resolved on retry must still appear in restart inventory');
+
+  // A process that never gets a command line and never exits still makes normal install wait cautiously.
+  const f2 = fixture(t);
+  f2.host.processes = () => [{ pid: 81099, ppid: 1, group: 81099, uid, state: 'S', procStart: 'stuck', command: '' }];
+  const waiting = await f2.run();
+  assert.equal(waiting.code, 2);
+  assert.equal(waiting.outcome, 'waiting');
+  assert.equal(waiting.reason, 'process commands unavailable');
+});
+
+test('MONO-1280: folder move tolerates transient empty-command processes, stops a real watcher resolved on retry, and names process-list errors honestly', async t => {
+  const uid = process.getuid();
+
+  await t.test('persistently unreadable process keeps folder and names process-list failure', async () => {
+    const f1 = oldHomeFixture(t);
+    await f1.update('1.2.0');
+    let phaseCalls = 0;
+    f1.host.processes = () => {
+      phaseCalls++;
+      // Initial pre-install detectRunningWatchers (call 1) is clean;
+      // the folder-move detectRunningWatchers (call 2+) hits a persistently unreadable process.
+      if (phaseCalls <= 1) return [];
+      return [{ pid: 82099, ppid: 1, group: 82099, uid, state: 'S', procStart: 'stuck', command: '' }];
+    };
+    const blocked = await f1.update('1.3.0');
+    assert.deepEqual(blocked, {
+      state: 'later',
+      note: 'Папка Mono переедет в ~/.mono при следующем обновлении: не удалось прочитать список процессов',
+    });
+    f1.inPlace();
+  });
+
+  await t.test('transient empty-command processes do not block move and a watcher resolved on retry still stops', async () => {
+    const f2 = oldHomeFixture(t);
+    await f2.update('1.2.0');
+    const argv = ['--root', f2.options.root, '--config', f2.options.config];
+    const calls = [];
+    let moveRead = 0;
+    Object.assign(f2.host, {
+      processes: () => {
+        moveRead++;
+        // Pre-install detectRunningWatchers (call 1) sees nothing;
+        // folder-move detectRunningWatchers sees a transient empty-cmd process across 2 reads + a watcher resolving on retry.
+        if (moveRead <= 1) return [];
+        const step = moveRead - 1;
+        if (step === 1) return [
+          { pid: 82001, ppid: 1, group: 82001, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
+          { pid: 82002, ppid: 1, group: 82002, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
+          { pid: 82003, ppid: 1, group: 82003, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
+        ];
+        if (step === 2) return [
+          { pid: 82001, ppid: 1, group: 82001, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
+          { pid: 82002, ppid: 1, group: 82002, uid, state: 'S', procStart: 'm1', procStartEpoch: 1700000010, command: '/opt/homebrew/bin/node' },
+          { pid: 82004, ppid: 1, group: 82004, uid, state: 'R', procStart: 'm2', procStartEpoch: 1700000011, command: '' },
+        ];
+        return [
+          { pid: 82001, ppid: 1, group: 82001, uid, state: 'S', procStart: 'm1', procStartEpoch: 1700000010, command: '/usr/bin/git rev-parse HEAD' },
+          { pid: 82002, ppid: 1, group: 82002, uid, state: 'S', procStart: 'm1', procStartEpoch: 1700000010, command: '/opt/homebrew/bin/node' },
+          { pid: 82005, ppid: 1, group: 82005, uid, state: 'R', procStart: 'm3', procStartEpoch: 1700000012, command: '' },
+        ];
+      },
+      readArgv: () => new Map([[82002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...argv]]]),
+      cwdOf: () => f2.tmp,
+      stopWatcher: async ({ root }) => { f2.inPlace(); calls.push({ stop: root }); },
+      restartWatcher: async (folder, { root, argv: nextArgv }) => { calls.push({ root, argv: nextArgv }); },
+    });
+    assert.deepEqual(await f2.update('1.3.0'), MOVED);
+    f2.moved();
+    assert.deepEqual(calls, [
+      { stop: f2.options.root },
+      { root: f2.movedRoot, argv: ['--root', f2.movedRoot, '--config', f2.options.config] },
+    ]);
+  });
+});
+
+test('MONO-1280: antigravityBusy tolerates transient empty-command processes, detects newly resolved agy, and fails closed when unreadable', t => {
+  const uid = process.getuid();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-busy-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  let c1 = 0;
+  assert.equal(antigravityBusy(home, {
+    processes: () => (++c1 <= 2
+      ? [{ pid: 83001, uid, state: 'R', procStart: 'a1', command: '' }]
+      : [{ pid: 83001, uid, state: 'S', procStart: 'a1', command: '/usr/bin/git status' }]),
+    cwdOf: () => home,
+  }), false);
+  let c2 = 0;
+  assert.equal(antigravityBusy(home, {
+    processes: () => (++c2 === 1
+      ? [{ pid: 83002, uid, state: 'R', procStart: 'a2', command: '' }]
+      : [{ pid: 83002, uid, state: 'S', procStart: 'a2', command: '/usr/local/bin/agy -p work' }]),
+    cwdOf: () => home,
+  }), true);
+  assert.equal(antigravityBusy(home, {
+    processes: () => [{ pid: 83003, uid, state: 'S', procStart: 'stuck', command: '' }],
+    cwdOf: () => home,
+  }), true);
 });
 
 test('Workbench installs ten profiles: any names, ~/.claude-work with agents linked to ~/.claude, own connectors each, repeat changes nothing', async t => {
