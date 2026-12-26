@@ -1125,12 +1125,16 @@ function checkRollbackNeededBeforeOpen({ root, tag = null, opSupported = true, i
   return { status: 'proceed' };
 }
 
+// Product folders of every recorded catalog, not only of the one being updated.
+function recordedProducts({ home, env }) {
+  const catalogs = [path.join(monoHome(home), 'orchestrator'), ...readProductCatalogs([], { home, env }).catalogs].filter(dir => fs.existsSync(dir));
+  return [...new Set(catalogs.flatMap(dir => fs.readdirSync(dir, { withFileTypes: true }).filter(row => row.isDirectory()).map(row => path.join(dir, row.name))))];
+}
+
 // Who writes to the Mono folder right now: a worker of any product in any recorded catalog or a full check on this Mac. A worker started in a
 // sandbox before the move would lose its write permission.
-function monoFolderUser({ home, env }, roots) {
-  const catalogs = [path.join(monoHome(home), 'orchestrator'), ...readProductCatalogs([], { home, env }).catalogs].filter(dir => fs.existsSync(dir));
-  const own = catalogs.flatMap(dir => fs.readdirSync(dir, { withFileTypes: true }).filter(row => row.isDirectory()).map(row => path.join(dir, row.name)));
-  for (const dir of new Set([...own, ...roots])) {
+function monoFolderUser(options, roots) {
+  for (const dir of new Set([...recordedProducts(options), ...roots])) {
     const worker = Object.entries(readRegistrySafe(dir)).find(([, entry]) => isLiveRegisteredWorker(entry));
     if (worker) return `работает исполнитель ${worker[0]}`;
     for (const marker of hostRunsInProgress(dir)) {
@@ -2972,21 +2976,29 @@ async function installMultiPlace(input, overrides = {}) {
           };
           // A watcher writes by the path it was started with and would create the old folder again if this process died
           // between the rename and the link. So watchers stop right before the move and come back once after it.
-          let asked = false, stopped = !result.watchers?.length;
+          let asked = false, stopped = false;
           const blocked = () => (knowsNewHome() ? monoFolderUser(options, roots) : 'прежняя версия Mono ещё не знает новую папку') ??
             (stopped ? null : (asked = true, 'сторож Mono не остановился'));
           let settled = settleHome(options.home, blocked);
           if (asked) {
+            const watchers = [...result.watchers ?? []], restarted = [];
             try {
-              for (const { root } of result.watchers) await host.stopWatcher({ root });
+              const inside = resolvedLocation(monoHome(options.home)) + path.sep, known = new Set(watchers.map(row => resolvedLocation(row.root)));
+              const packRoot = selectWatcherPackRoot(releaseStorePublished?.releaseDir, result.places);
+              for (const w of detectRunningWatchers({ roots: recordedProducts(options), products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv })) {
+                if (resolvedLocation(w.root).startsWith(inside) && !known.has(resolvedLocation(w.root))) watchers.push({ root: w.root, config: w.config, argv: w.argv, packRoot, version: expected.version, restarted: true, runningWatcher: w });
+              }
+              for (const { root, runningWatcher } of watchers) await host.stopWatcher({ root, runningWatcher });
               stopped = true;
             } catch { /* the folder stays and the note says why */ }
             settled = settleHome(options.home, blocked);
-            for (const row of result.watchers) {
+            for (const { runningWatcher, ...row } of watchers) {
               Object.assign(row, { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName), packRoot: currentName(row.packRoot) });
-              try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv }, expected); }
+              restarted.push(row);
+              try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv, runningWatcher }, expected); }
               catch (error) { if (settled) settled.note += `; сторож ${path.basename(row.root)} не запустился: ${error.message}`; }
             }
+            result.watchers = restarted;
           }
           if (settled) result.monoHome = settled;
         }

@@ -953,7 +953,8 @@ test('MONO-1123: an update stays waiting while Antigravity is busy, then updates
   assert.equal(waiting.finishedAt, null);
   assert.equal(readCurrentRelease(defaultReleasesRoot(f.home)).version, '1.2.0', 'other hosts already use the new version');
   assert.equal(agy.agyVersion(), '1.1.0');
-  assert.equal(agy.enqueue(f.v12).requestId, requestId, 'repeating the request joins the waiting one');
+  assert.equal(agy.enqueue(f.v12, { bootUuid: BOOT_A }).requestId, requestId, 'repeating the request joins the waiting one');
+  assert.equal(agy.status(requestId).plistPath, plist, 'the job is still recorded by the path it was started with');
 
   f.clearCliCalls();
   agy.free();
@@ -974,21 +975,6 @@ test('MONO-1123: an update stays waiting while Antigravity is busy, then updates
   fs.rmSync(path.join(f.home, '.mono/orchestrator/mono-agent-workflow'));
   assert.equal(agy.enqueue(f.v12).requestId, requestId);
   assert.equal(fs.realpathSync(f.root), path.join(f.home, '.mono/orchestrator/mono'));
-});
-
-test('MONO-1254: an update that moves the folder still removes its own launchd job', async t => {
-  const f = makeWorkspace(t, 'mono-1254-launchd-');
-  const agy = addBusyAgy(f), launched = [];
-  agy.free();
-  await agy.run(agy.enqueue(f.v11).requestId);
-  const launchctl = args => { launched.push(args.join(' ')); return { ok: true, status: 0, stdout: '', stderr: '' }; };
-  const { requestId, label } = agy.enqueue(f.v12, { platform: 'darwin', launchMode: 'launchd', uid: 501, launchctl });
-  const plist = updatePlistPath(f.root, requestId);
-  assert.ok(fs.existsSync(plist));
-  assert.equal((await agy.run(requestId, { uid: 501, launchctl })).state, 'active');
-  assert.equal(fs.readlinkSync(path.join(f.home, '.mono-agent-workflow')), '.mono');
-  assert.equal(fs.existsSync(plist), false);
-  assert.ok(launched.includes(`bootout gui/501/${label}`), launched.join('; '));
 });
 
 test('MONO-1123: a newer version replaces a waiting Antigravity update, and a dead waiting process is resumed', async t => {

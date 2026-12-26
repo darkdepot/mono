@@ -18,7 +18,7 @@ import { startPackCli } from './test-fixtures/cli-worker.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
-import { processTable } from './runtime.mjs';
+import { processStart, processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest, codexEntries } from './pack-catalog.mjs';
@@ -1518,6 +1518,26 @@ test('MONO-1254: the first new version leaves the folder, the second moves it wi
     f.moved();
     assert.equal(await f.update('1.4.0', { root }), undefined);
   }
+});
+
+test('MONO-1254: a watcher of another recorded catalog really stops before the move and comes back by the new path', async t => {
+  const f = oldHomeFixture(t);
+  await f.update('1.2.0');
+  const catalog = path.join(f.old, 'other-products'), demo = path.join(catalog, 'demo');
+  recordProductCatalog(catalog, { home: f.home, env: f.env });
+  fs.mkdirSync(demo, { recursive: true });
+  const script = path.join(f.tmp, 'watch-workers.mjs');
+  fs.writeFileSync(script, 'setInterval(() => {}, 1000);');
+  const child = childProcess.spawn(process.execPath, [script, '--root', demo], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const row = { pid: child.pid, ppid: 1, group: child.pid, uid: process.getuid(), state: 'S', procStart: processStart(child.pid), procStartEpoch: 1700000000, command: `node ${script} --root ${demo}` };
+  const calls = [];
+  Object.assign(f.host, { processes: () => [row], cwdOf: () => f.tmp, readArgv: () => new Map([[row.pid, [process.execPath, script, '--root', demo]]]),
+    restartWatcher: async (folder, { root, argv }) => { calls.push({ root, argv, stopped: child.signalCode }); } });
+  assert.deepEqual(await f.update('1.3.0'), MOVED);
+  f.moved();
+  const root = path.join(f.next, 'other-products/demo');
+  assert.deepEqual(calls, [{ root, argv: ['--root', root], stopped: 'SIGTERM' }]);
 });
 
 test('MONO-1254: an old home with the short installer name keeps its Workbench roles after the move', async t => {
