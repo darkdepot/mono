@@ -1237,3 +1237,86 @@ test('MONO-1190: recovery after a crash reports Codex as deferred with the reaso
   assert.equal(journal.workbench.codexDeferred, true);
   assert.equal(journal.workbench.codexDeferredReason, recovered.status.codexDeferredReason);
 });
+
+test('MONO-1314: installPack accepts retired product saved under ~/.mono-agent-workflow after move to ~/.mono and rejects foreign symlink', async t => {
+  const f = makeWorkspace(t, 'mono-1314-paths-');
+  // Move home from ~/.mono-agent-workflow to ~/.mono with compat links, matching a moved MacBook.
+  const oldHomeDir = path.join(f.home, '.mono-agent-workflow');
+  const newHomeDir = path.join(f.home, '.mono');
+  fs.renameSync(oldHomeDir, newHomeDir);
+  fs.symlinkSync('.mono', oldHomeDir);
+  fs.renameSync(path.join(newHomeDir, 'orchestrator/mono-agent-workflow'), path.join(newHomeDir, 'orchestrator/mono'));
+  fs.symlinkSync('mono', path.join(newHomeDir, 'orchestrator/mono-agent-workflow'));
+  const movedRoot = path.join(newHomeDir, 'orchestrator/mono');
+
+  // Create retired product repo under ~/.mono/e2e/repos/demo-old, recorded in owners.json by old ~/.mono-agent-workflow path.
+  const oldProductRepo = path.join(oldHomeDir, 'e2e/repos/demo-old');
+  const newProductRepo = path.join(newHomeDir, 'e2e/repos/demo-old');
+  fs.mkdirSync(path.join(newProductRepo, '.agents'), { recursive: true });
+  atomicJson(path.join(newProductRepo, '.agents/mono.config.json'), { projectName: 'demo-old', linearTeam: 'Demo' });
+  const retiredOwner = fixtureProduct(newProductRepo, 'demo-old', 7, 'Demo', 'DM');
+  retiredOwner.productRoot = oldProductRepo;
+  const retiredState = path.join(newHomeDir, 'orchestrator/demo-old');
+  fs.mkdirSync(retiredState, { recursive: true });
+  atomicJson(path.join(retiredState, 'workers.json'), {});
+  atomicJson(path.join(retiredState, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(movedRoot, 'workbench/owners.json'), [retiredOwner]);
+
+  const installOpts = {
+    root: movedRoot, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha,
+    home: f.home, env: f.env, jqBin: f.jqBin, codexOutsideWorkbench: true, skipCollection: true,
+  };
+  const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+
+  const ok = await installPack(installOpts, overrides);
+  assert.equal(ok.code, 0, `old ~/.mono-agent-workflow owner path must pass after move: ${JSON.stringify(ok)}`);
+  assert.equal(ok.outcome, 'installed');
+
+  // Foreign symlink passed as watcherConfig for that product must still be refused.
+  const foreignLink = path.join(f.home, 'foreign-demo-old');
+  fs.symlinkSync(newProductRepo, foreignLink);
+  const bad = await installPack({
+    ...installOpts,
+    tag: f.v12.tag,
+    commit: f.v12.sha,
+    watcherConfigs: { [retiredState]: path.join(foreignLink, '.agents/mono.config.json') },
+  }, overrides);
+  assert.equal(bad.code, 1);
+  assert.match(bad.reason, /watcher config does not match/);
+});
+
+test('MONO-1314: status reports latest failed/rolled-back request after prior success, and repeat enqueue starts a new attempt', async t => {
+  const f = makeWorkspace(t, 'mono-1314-status-');
+  const okReq = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const okRun = await runBackgroundUpdate({ root: f.root, requestId: okReq.requestId, home: f.home, env: f.env }, {
+    installPack: async () => ({ code: 0, outcome: 'installed', sha: f.v11.sha, places: [{ kind: 'claude', place: f.claude, expected: '1.1.0', actual: '1.1.0', verified: true, folders: [] }] }),
+  });
+  assert.equal(okRun.state, 'active');
+
+  // Next version fails after prior active install.
+  const failReq = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const failRun = await runBackgroundUpdate({ root: f.root, requestId: failReq.requestId, home: f.home, env: f.env }, {
+    installPack: async () => ({ code: 1, outcome: 'rolled-back', reason: 'не сошёлся sha256 места ' + f.claude, places: [] }),
+  });
+  assert.equal(failRun.state, 'rolled-back');
+
+  // Status without --request-id must report the latest failed/rolled-back request and reason, not the old active v1.1.0.
+  const latest = readBackgroundUpdateStatus(f.root);
+  assert.equal(latest.found, true);
+  assert.equal(latest.requestId, failReq.requestId);
+  assert.equal(latest.state, 'rolled-back');
+  assert.match(latest.reason ?? latest.status?.reason ?? '', /не сошёлся sha256/);
+  assert.match(latest.summary, /1\.2\.0.*откатилось.*не сошёлся sha256/);
+
+  // Re-enqueueing the same version after rollback starts a brand new attempt and succeeds.
+  const retry = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  assert.equal(retry.started, true);
+  assert.equal(retry.alreadyActive, false);
+  assert.notEqual(retry.requestId, failReq.requestId);
+  const retryRun = await runBackgroundUpdate({ root: f.root, requestId: retry.requestId, home: f.home, env: f.env }, {
+    installPack: async () => ({ code: 0, outcome: 'installed', sha: f.v12.sha, places: [{ kind: 'claude', place: f.claude, expected: '1.2.0', actual: '1.2.0', verified: true, folders: [] }] }),
+  });
+  assert.equal(retryRun.state, 'active');
+  assert.equal(readBackgroundUpdateStatus(f.root).requestId, retry.requestId);
+  assert.equal(readBackgroundUpdateStatus(f.root).state, 'active');
+});

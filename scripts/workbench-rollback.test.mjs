@@ -20,6 +20,7 @@ import {
 } from './workbench-publication.mjs';
 import {
   closeOperation,
+  computePlaceSnapshotSha256,
   createOperation,
   isOperationProcessDead,
   pub0ReservePath,
@@ -486,4 +487,65 @@ syncBuiltinESMExports();
   });
   assert.equal(res.status, 0, `Terminal -> root login chain must succeed: ${res.stderr}`);
   assert.equal(res.stdout.trim(), installedPack);
+});
+
+test('MONO-1314: computePlaceSnapshotSha256 ignores Claude root .in_use dir and .orphaned_at file while catching real changes and nested names', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1314-snap-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const place = path.join(tmp, '.claude');
+  const plugin = path.join(place, 'plugins/cache/mono-marketplace/mono/1.0.0');
+  fs.mkdirSync(path.join(plugin, 'skills/ship'), { recursive: true });
+  fs.writeFileSync(path.join(plugin, 'VERSION'), '1.0.0\n');
+  fs.writeFileSync(path.join(plugin, 'skills/ship/SKILL.md'), '# ship\n');
+  atomicJson(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono' } } });
+  atomicJson(path.join(place, 'plugins/installed_plugins.json'), {
+    version: 2,
+    plugins: { 'mono@mono-marketplace': [{ scope: 'user', installPath: plugin, version: '1.0.0', gitCommitSha: 'a'.repeat(40) }] },
+  });
+
+  const snap = () => computePlaceSnapshotSha256(place, { kind: 'claude' });
+  const base = snap();
+  assert.equal(base.ok, true, base.reason);
+
+  // Root .in_use directory and .orphaned_at regular file do not change the digest.
+  fs.mkdirSync(path.join(plugin, '.in_use'), { recursive: true });
+  fs.writeFileSync(path.join(plugin, '.in_use/12345'), 'pid');
+  assert.equal(snap().sha256, base.sha256, '.in_use/<pid> in plugin root must be ignored');
+  fs.writeFileSync(path.join(plugin, '.orphaned_at'), '1700000000000');
+  assert.equal(snap().sha256, base.sha256, '.orphaned_at file in plugin root must be ignored');
+  fs.rmSync(path.join(plugin, '.in_use'), { recursive: true, force: true });
+  fs.rmSync(path.join(plugin, '.orphaned_at'), { force: true });
+  assert.equal(snap().sha256, base.sha256);
+
+  // Real file modification, addition, and deletion are still caught.
+  fs.writeFileSync(path.join(plugin, 'VERSION'), '1.0.1\n');
+  assert.notEqual(snap().sha256, base.sha256, 'modifying a real file must change sha256');
+  fs.writeFileSync(path.join(plugin, 'VERSION'), '1.0.0\n');
+  fs.writeFileSync(path.join(plugin, 'extra.txt'), 'extra');
+  assert.notEqual(snap().sha256, base.sha256, 'adding a real file must change sha256');
+  fs.rmSync(path.join(plugin, 'extra.txt'));
+  fs.rmSync(path.join(plugin, 'skills/ship/SKILL.md'));
+  assert.notEqual(snap().sha256, base.sha256, 'deleting a real file must change sha256');
+  fs.writeFileSync(path.join(plugin, 'skills/ship/SKILL.md'), '# ship\n');
+  assert.equal(snap().sha256, base.sha256);
+
+  // Same names nested deeper than plugin root are still caught.
+  fs.mkdirSync(path.join(plugin, 'skills/.in_use'), { recursive: true });
+  fs.writeFileSync(path.join(plugin, 'skills/.in_use/12345'), 'pid');
+  assert.notEqual(snap().sha256, base.sha256, 'nested .in_use must not be ignored');
+  fs.rmSync(path.join(plugin, 'skills/.in_use'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(plugin, 'skills/.orphaned_at'), '1');
+  assert.notEqual(snap().sha256, base.sha256, 'nested .orphaned_at must not be ignored');
+  fs.rmSync(path.join(plugin, 'skills/.orphaned_at'));
+
+  // Wrong entry types at root (file .in_use, dir .orphaned_at, symlinks) are still caught.
+  fs.writeFileSync(path.join(plugin, '.in_use'), 'not-a-dir');
+  assert.notEqual(snap().sha256, base.sha256, 'regular file .in_use at root must not be ignored');
+  fs.rmSync(path.join(plugin, '.in_use'));
+  fs.mkdirSync(path.join(plugin, '.orphaned_at'), { recursive: true });
+  fs.writeFileSync(path.join(plugin, '.orphaned_at/x'), 'not-a-file');
+  assert.notEqual(snap().sha256, base.sha256, 'directory .orphaned_at at root must not be ignored');
+  fs.rmSync(path.join(plugin, '.orphaned_at'), { recursive: true, force: true });
+  fs.symlinkSync('VERSION', path.join(plugin, '.orphaned_at'));
+  assert.notEqual(snap().sha256, base.sha256, 'symlink .orphaned_at at root must not be ignored');
 });
