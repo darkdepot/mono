@@ -5,7 +5,8 @@
 
 - `terminal`: живые команды в копии, запись `.cast`;
 - `web`: Playwright CLI без окна на выделенном порту проверенной копии, запись `.webm`;
-- `mobile`: место через `sim-seats.mjs`, свой симулятор, запись `simctl recordVideo`.
+- `mobile`: место через `sim-seats.mjs`, свой симулятор, запись `simctl recordVideo`;
+- `macos`: по одной проверке на разблокированный экран Mac без `$QA_PORT`, XCUITest, видео из `xcresulttool`.
 
 Команды и перевод записи в MP4 описаны в [рецептах QA](qa-recipes.md).
 

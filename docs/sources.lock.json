@@ -10,9 +10,9 @@
     "docs/capy.md": {
       "version": "0.95.1",
       "sources": {
-        "references/capy.md": "70c7c5adb0ad15e270fb3df4454f4cb774fd26de7a5eb0d0e66f8d90993c85ba",
-        "templates/capy/AGENTS.md": "0c56a0b798b3e915e0cdf68ba8f38f1c9ed9987297948f191bd9c89ce4c2ba67",
-        "templates/capy/CREW.md": "e7c93c2f378e8dbaa1cbcdd9b197045ea02aba48d19c000af60a692999142e52"
+        "references/capy.md": "3ea7746a9c4277d8693a61a1e4182a92ef467e6acb18172361d7fcf624e889c2",
+        "templates/capy/AGENTS.md": "1f5880b997f6c427abeccf13a518bd44d50dd0c8a0175a54191f1bfd8744896b",
+        "templates/capy/CREW.md": "d461f16c30e9568a9aaaf518c77ccde7b946353e37241ddf1b14c24b72cfef75"
       }
     },
     "docs/internals/checks.md": {
@@ -123,8 +123,8 @@
     "docs/stages/qa.md": {
       "version": "0.95.1",
       "sources": {
-        "HANDBOOK.md#qa-перед-вливанием": "0d6eca4cd6cb839a0a85042bed20ecd886dfed9231732848b99ebe62f552726b",
-        "skills/qa/SKILL.md": "082886d74cfeacf824895836f7477acaa03a3cbe09b4f6f6e5a3ddda8da45720",
+        "HANDBOOK.md#qa-перед-вливанием": "8955186df6a8915ba1d20d710f68bfc980fcc9086a7305886aa6025c25774bf2",
+        "skills/qa/SKILL.md": "85be30b9d046eb0df67db4983754b0ac743a052f91f4c271d3aa94d774a57bad",
         "skills/qa/templates/qa-output.md": "d2bca0334ef9a10e69363a7e7d8a0a188969064a2b64b34f94e32cae0e6965a6"
       }
     },

@@ -813,6 +813,7 @@ test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.se
   assert.deepEqual(configRequest(composed), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'web' } })), /qa.mode web takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'terminal', start: 'node cli.mjs' } })), /qa.mode terminal takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'macos', start: 'xcodebuild test' } })), /qa.mode macos takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 0 } })), /seats must be a whole number/);
   assert.throws(() => configRequest(productConfig(t, { projectName: '!!!' })), /no product id/);
   assert.throws(() => configRequest(path.join(scratch(t), 'missing.json')), /unreadable: ENOENT/);
