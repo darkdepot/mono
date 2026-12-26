@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import { qaDeliveryState, qaRecipeDigest } from './qa-gate.mjs';
-import { qaRecipeSource, validateQaConfig, qaBeforeMerge, qaEarlyStart } from './qa-recipe.mjs';
+import { qaRecipeMode, qaRecipeSource, validateQaConfig, qaBeforeMerge, qaEarlyStart } from './qa-recipe.mjs';
 import { setupStatus, askOwner, recordAnswer, writeRecipe, recordFailure, SETUP_LOG } from './qa-setup.mjs';
 import { readGateConfig, readSettings, CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
@@ -139,12 +139,19 @@ test('the recipe is written field by field: a switch already chosen stays, the o
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.repo, CHOICES_FILE))).qa, { enabled: true, screenCheck: false, ...recipe });
   const g = product(t, oldShape());
   assert.throws(() => writeRecipe({ ...g, recipe: { ...recipe, beforeMerge: true } }), /switches are the owner's/);
-  assert.throws(() => writeRecipe({ ...g, recipe: { ...recipe, mode: 'desktop' } }), /mode must be web, terminal or mobile/);
+  assert.throws(() => writeRecipe({ ...g, recipe: { ...recipe, mode: 'desktop' } }), /mode must be web, terminal, mobile or macos/);
   assert.equal(fs.existsSync(path.join(g.repo, CHOICES_FILE)), false);
   // A new-shape main file takes the recipe itself.
   const h = product(t, { schemaVersion: 1, projectName: 'Fixture New', qa: { enabled: true } });
   assert.equal(writeRecipe({ ...h, recipe }).written, h.main);
   assert.equal(qaRecipeSource(JSON.parse(fs.readFileSync(h.main))), 'config');
+  // MONO-1291: a macos recipe is accepted without $QA_PORT.
+  const m = agreed(t);
+  const macosRecipe = { ...recipe, mode: 'macos', start: 'xcodebuild test -scheme App' };
+  const writtenMacos = writeRecipe({ ...m, recipe: macosRecipe });
+  assert.equal(writtenMacos.line, `тестировщик настроен: рецепт macos записан в ${CHOICES_FILE}`);
+  assert.equal(qaRecipeSource(readGateConfig(m.main)), 'config');
+  assert.equal(qaRecipeMode(readGateConfig(m.main)), 'macos');
 });
 
 test('a set of skills must carry the skills check; otherwise «не поддерживается» with the reason and the same repeat', t => {

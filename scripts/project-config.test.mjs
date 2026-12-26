@@ -64,7 +64,8 @@ test('MONO-528 qa.seats: mobile with 3 seats passes the project check; 0, a frac
     data: { source: 'synthetic', description: 'Synthetic stand data' }, forbiddenActions: ['No real data writes'] };
   const cases = [[{ ...mobile, seats: 3 }, 0, null], [mobile, 0, null], [{ ...mobile, seats: 0 }, 1, /qa: seats must be a whole number/],
     [{ ...mobile, seats: 2.5 }, 1, /qa: seats must be a whole number/], [{ ...mobile, seats: '3' }, 1, /qa: seats must be a whole number/],
-    [{ ...config.qa, seats: 2 }, 1, /qa: seats applies only to mode mobile/], [{ ...mobile, mode: 'web', seats: 2 }, 1, /qa: seats applies only to mode mobile/]];
+    [{ ...config.qa, seats: 2 }, 1, /qa: seats applies only to mode mobile/], [{ ...mobile, mode: 'web', seats: 2 }, 1, /qa: seats applies only to mode mobile/],
+    [{ ...mobile, mode: 'macos', start: 'xcodebuild test', seats: 2 }, 1, /qa: seats applies only to mode mobile/]];
   for (const [qa, status, message] of cases) {
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...config, qa }));
     const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
@@ -552,11 +553,13 @@ test('qa recipe CLI validates modes, assigned port, copy identity, data and acti
       [{...qa,skills:{indexFile:'evals/scenarios/index.json',hosts:['claude','codex'],perChange:false}},true],
       [{...qa,skills:{indexFile:'evals/scenarios/index.json',hosts:['codex'],perChange:'false'}},false], [{ ...qa, mode: 'web', start: 'serve --port=$QA_PORT' }, true],
       [{ ...qa, mode: 'mobile', start: 'build API_PORT=$QA_PORT' }, true],
+      [{ ...qa, mode: 'macos', start: 'xcodebuild test -scheme App' }, true],
       [{ ...qa, mode: 'web', start: 'serve --port=${QA_PORT}' }, true],
       [{ ...qa, mode: 'mobile', start: 'build API_PORT=${QA_PORT}' }, true],
       [{ ...qa, mode: 'web', start: 'serve --port=$QA_PORT_OTHER' }, false],
       [{ ...qa, mode: 'web', start: 'serve --port=$QA_PORT2' }, false],
       [{ ...qa, mode: 'mobile', start: 'build API_PORT=${QA_PORT_X}' }, false],
+      [{ ...qa, mode: 'mobile', start: 'xcodebuild test' }, false],
       // MONO-532: a block with switches only (or none) is valid and holds no recipe; a bad switch is not.
       [null, false], [[], false], [{}, true], [{ beforeMerge: false }, true], [{ beforeMerge: 'no' }, false], [{ mode: 'web' }, false], [{ ...qa, extra: true }, false],
       [{ ...qa, mode: 'other' }, false], [{ ...qa, mode: 'web' }, false], [{ ...qa, install: '' }, false],

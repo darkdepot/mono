@@ -467,7 +467,7 @@ Handoff новых таких задач не заводит. Поле `polishGa
 По умолчанию (`qa.earlyStart: true`) оркестратор запускает `mono:qa` подключённого продукта
 на хосте сразу после подтверждённого отчёта code для опубликованного head — параллельно ревью
 и CI (выключается через `qa.earlyStart: false`, тогда QA ждёт зелёный Ship).
-В Workbench QA на Claude, GPT и Antigravity идёт [отдельной сессией](references/workbench.md#отдельная-сессия-qa) в режимах `terminal`, `web` и `mobile`.
+В Workbench QA на Claude, GPT и Antigravity идёт [отдельной сессией](references/workbench.md#отдельная-сессия-qa) в режимах `terminal`, `web`, `mobile` и `macos`.
 Вне Workbench для роли на GPT он использует [qa.mjs launch-gpt](references/qa-gpt-launch.md).
 Пак записывает прогон рецепта из main, а Codex оценивает результаты в песочнице.
 Роль на Claude идёт [через помощника](references/qa-claude-launch.md).
@@ -2288,8 +2288,8 @@ an optional workflow string and `qaAuth` an access policy, neither is a recipe.
 }
 ```
 
-`mode` is `web|terminal|mobile`; `install` is an array (empty if unnecessary).
-`start` must use the assigned `$QA_PORT` for web/mobile. `ready.command` plus
+`mode` is `web|terminal|mobile|macos`; `install` is an array (empty if unnecessary).
+`start` must use the assigned `$QA_PORT` for web/mobile (not required for terminal/macos). `ready.command` plus
 `ready.identity` must prove this copy answers (listener PID/cwd/build marker for
 web). `data.source` is `read-only|synthetic|qaAuth|local-fixtures`; describe its
 boundary, and select a valid `qaAuth` policy for that source. `forbiddenActions`
@@ -2302,7 +2302,7 @@ and effort. Mono verifies the model in the helper's session record. Owner QA
 checks the current session before testing. [Claude launch](references/qa-claude-launch.md)
 
 In Linear Workbench, QA on Claude, GPT or Antigravity opens as [its own session](references/workbench.md#отдельная-сессия-qa)
-and runs terminal, web and mobile recipes itself.
+and runs terminal, web, mobile and macos recipes itself.
 
 Outside Workbench, orchestrated GPT QA supports terminal recipes through
 [`qa.mjs launch-gpt`](references/qa-gpt-launch.md). The pack runs the main-branch
