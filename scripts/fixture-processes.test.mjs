@@ -140,3 +140,86 @@ test('ownerWatchdog and guardScratch refuse an owner PID that would address a pr
   }
   assert.match(ownerWatchdog(4242), /process\.kill\(4242,0\)/);
 });
+
+test('MONO-1306: reapScratch tolerates EPERM when the process exits, including a real macOS zombie group', { skip: noPs }, async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fixture-eperm-ok-'));
+  const stopFile = path.join(scratch, 'stop');
+  const script = path.join(scratch, 'short.js');
+  fs.writeFileSync(script, `const fs=require('node:fs');setInterval(()=>{if(fs.existsSync(${JSON.stringify(stopFile)}))process.exit(0);},25);`);
+  const child = spawn(process.execPath, [script], { detached: true, stdio: 'ignore' });
+  child.unref();
+  try {
+    assert.ok(await until(() => scratchProcesses(scratch).some(row => row.pid === child.pid)));
+    let killCalls = 0;
+    const leaked = await reapScratch(scratch, {
+      graceMs: 0,
+      killWaitMs: 5000,
+      kill: () => {
+        killCalls++;
+        fs.writeFileSync(stopFile, 'stop');
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      },
+    });
+    assert.ok(killCalls > 0, 'reapScratch attempted to signal the survivor');
+    assert.deepEqual(leaked.map(row => row.pid), [child.pid]);
+    assert.deepEqual(scratchProcesses(scratch), []);
+  } finally {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* exited */ }
+    await reapScratch(scratch, { graceMs: 0 });
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+
+  if (process.platform === 'darwin') {
+    const zombieScratch = path.join(os.tmpdir(), 'mono-fixture-zombie-group');
+    const parent = spawn('python3', ['-c', [
+      'import subprocess, sys, time',
+      'p = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"], start_new_session=True)',
+      'time.sleep(0.2)',
+      'print(p.pid, flush=True)',
+      'time.sleep(5)',
+    ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'] });
+    try {
+      const zpid = await new Promise((resolve, reject) => {
+        let out = '';
+        parent.stdout.on('data', chunk => { out += chunk; if (out.includes('\n')) resolve(Number(out.trim())); });
+        parent.once('exit', code => reject(new Error(`zombie parent exited early: ${code}`)));
+      });
+      // Confirm macOS itself raises EPERM on kill(-zpid, SIGKILL) for an all-zombie process group.
+      assert.throws(() => process.kill(-zpid, 'SIGKILL'), { code: 'EPERM' });
+      let calls = 0;
+      const zombieRow = { pid: zpid, pgid: zpid, command: path.join(zombieScratch, 'zombie') };
+      const reaped = await reapScratch(zombieScratch, {
+        graceMs: 0,
+        killWaitMs: 500,
+        list: () => (calls++ === 0 ? [zombieRow] : []),
+      });
+      assert.deepEqual(reaped, [zombieRow]);
+    } finally {
+      parent.kill('SIGKILL');
+    }
+  }
+});
+
+test('MONO-1306: reapScratch fails with a clear error when a live process stays visible after EPERM', { skip: noPs }, async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fixture-eperm-live-'));
+  const script = path.join(scratch, 'alive.js');
+  fs.writeFileSync(script, 'setInterval(() => {}, 1000);');
+  const child = spawn(process.execPath, [script], { detached: true, stdio: 'ignore' });
+  child.unref();
+  try {
+    assert.ok(await until(() => scratchProcesses(scratch).some(row => row.pid === child.pid)));
+    await assert.rejects(
+      () => reapScratch(scratch, {
+        graceMs: 0,
+        killWaitMs: 250,
+        kill: () => { throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' }); },
+      }),
+      new RegExp(`could not stop.*EPERM.*${child.pid}`),
+    );
+    assert.ok(alive(child.pid), 'the live process is still running and was not hidden');
+  } finally {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* exited */ }
+    await reapScratch(scratch, { graceMs: 0 });
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});

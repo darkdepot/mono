@@ -1801,6 +1801,76 @@ test("MONO-489: an admitted round stays in flight while the launch lock is occup
   });
 });
 
+async function waitForFixture(predicate, {
+  quietMs = 60_000,
+  maxMs = 180_000,
+  pollMs = 150,
+  progress = () => "",
+  describeFailure = () => "no log",
+  now = Date.now,
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  const startedAt = now();
+  let lastProgress = progress();
+  let lastActivityAt = startedAt;
+  while (!predicate()) {
+    const current = now();
+    const currentProgress = progress();
+    if (currentProgress !== lastProgress) {
+      lastProgress = currentProgress;
+      lastActivityAt = current;
+    }
+    if (current - lastActivityAt > quietMs || current - startedAt > maxMs) {
+      assert.fail(`fixture deadline: ${describeFailure()}`);
+    }
+    await wait(pollMs);
+  }
+}
+
+test("MONO-1306: waitForFixture extends quiet window while progress advances and still catches hangs", async () => {
+  let clock = 0;
+  const tick = ms => { clock += ms; };
+  await waitForFixture(() => clock >= 150_000, {
+    quietMs: 60_000,
+    maxMs: 180_000,
+    pollMs: 10_000,
+    progress: () => String(Math.floor(clock / 30_000)),
+    now: () => clock,
+    wait: tick,
+  });
+  assert.equal(clock, 150_000);
+
+  clock = 0;
+  await assert.rejects(
+    () => waitForFixture(() => false, {
+      quietMs: 60_000,
+      maxMs: 180_000,
+      pollMs: 10_000,
+      describeFailure: () => "hung silently",
+      now: () => clock,
+      wait: tick,
+    }),
+    /fixture deadline: hung silently/,
+  );
+  assert.ok(clock > 60_000 && clock <= 70_000, `silent hang must trip quietMs, tripped at ${clock}ms`);
+
+  clock = 0;
+  let noise = 0;
+  await assert.rejects(
+    () => waitForFixture(() => false, {
+      quietMs: 60_000,
+      maxMs: 180_000,
+      pollMs: 10_000,
+      progress: () => String(++noise),
+      describeFailure: () => "hung noisily",
+      now: () => clock,
+      wait: tick,
+    }),
+    /fixture deadline: hung noisily/,
+  );
+  assert.ok(clock > 180_000 && clock <= 190_000, `noisy hang must trip maxMs, tripped at ${clock}ms`);
+});
+
 test("collector installed scratch: gate crash leaves both locks, admitted recovery, binding checks and commands", async t => {
   const { collectorStart, collectorStop, collectorStatus, collectOnce } = await import("./orchestrator/collector.mjs");
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-collector-recovery-"));
@@ -1811,12 +1881,24 @@ test("collector installed scratch: gate crash leaves both locks, admitted recove
   const oldRows = process.env.MONO_FIXTURE_ROWS;
   const runtimeUrl = new URL("./runtime.mjs", import.meta.url).href;
   const countFile = path.join(scratch, "count.json"), modeFile = path.join(scratch, "mode.json");
-  const waitUntil = async predicate => { const deadline = Date.now() + 12000; while (!predicate()) { if (Date.now() > deadline) assert.fail("fixture deadline: " + (fs.existsSync(path.join(root,"reports",`${issue}-collector-a1.log`)) ? fs.readFileSync(path.join(root,"reports",`${issue}-collector-a1.log`),"utf8") : "no log")); await new Promise(resolve => setTimeout(resolve, 50)); } };
+  const collectorLog = path.join(root, "reports", `${issue}-collector-a1.log`);
   const processes = fixtureProcesses();
   let started, validatorPid;
   const validationFile = path.join(scratch, "validation.json");
   const roundFile = path.join(root, "reports", roundRequestName(issue, 1));
   const result = ordinal => readLedger(root, issue, 1).find(item => item.admission.ordinal === ordinal)?.result ?? null;
+  const collectorProgress = () => {
+    const logSize = fs.existsSync(collectorLog) ? fs.statSync(collectorLog).size : 0;
+    const historyDir = path.join(evidence, "history");
+    const historyCount = fs.existsSync(historyDir) ? fs.readdirSync(historyDir).length : 0;
+    const ledger = readLedger(root, issue, 1);
+    const settled = ledger.filter(item => item.result !== null).length;
+    return `${logSize}:${historyCount}:${ledger.length}:${settled}:${fs.existsSync(validationFile) ? 1 : 0}`;
+  };
+  const waitUntil = predicate => waitForFixture(predicate, {
+    progress: collectorProgress,
+    describeFailure: () => (fs.existsSync(collectorLog) ? fs.readFileSync(collectorLog, "utf8") : "no log"),
+  });
   try {
     for (const dir of [repo, evidence, bin, path.dirname(lock)]) fs.mkdirSync(dir, { recursive: true });
     write(rows, [lock, headLock]);
