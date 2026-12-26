@@ -797,29 +797,36 @@ test('MONO-1127: workerGrants skips grants from 2000 retired pins.json while pro
   }
 
   const env = { ANTIGRAVITY_CLI_HOME: agyHome };
+  const isRetiredPins = file => typeof file === 'string' && /\/HIST-\d+-a1\/pins\.json$/.test(file);
+  const isRetiredPath = file => typeof file === 'string' && /\/HIST-\d+(?:-a1)?(?:\/|$)/.test(file);
   const origRead = fs.readFileSync;
   let retiredReads = 0;
   t.mock.method(fs, 'readFileSync', (file, ...rest) => {
-    if (typeof file === 'string' && /\/HIST-\d+-a1\/pins\.json$/.test(file)) retiredReads++;
+    if (isRetiredPins(file)) retiredReads++;
     return origRead.call(fs, file, ...rest);
   });
+  let retiredPathChecks = 0;
+  for (const method of ['lstatSync', 'statSync', 'realpathSync']) {
+    const orig = fs[method];
+    t.mock.method(fs, method, (file, ...rest) => {
+      if (isRetiredPath(file)) retiredPathChecks++;
+      return orig.call(fs, file, ...rest);
+    });
+  }
 
-  const tRecStart = performance.now();
   const recorded = recordProductCatalog(catalog, { home, env, platform: 'darwin' });
-  const recMs = performance.now() - tRecStart;
   assert.ok(recorded.catalogs.includes(catalog));
   assert.equal(retiredReads, 0, 'recordProductCatalog must not read retired dispatch/*/pins.json');
-  assert.ok(recMs < 2000, `recordProductCatalog with 2000 retired pins took ${recMs.toFixed(1)}ms`);
+  assert.equal(retiredPathChecks, 0, 'recordProductCatalog must not stat or resolve retired dispatch or worktree paths');
 
-  const tWgStart = performance.now();
   const grants = workerGrants(products[0], { home, env, platform: 'darwin' });
-  const wgMs = performance.now() - tWgStart;
-  assert.ok(wgMs < 2000, `workerGrants with 2000 retired pins took ${wgMs.toFixed(1)}ms`);
+  assert.equal(retiredReads, totalRetired, 'workerGrants must read each retired pins.json at most once (for evidenceRoot only)');
+  assert.equal(retiredPathChecks, 0, 'workerGrants must not validate retired pins.json or retired worktree paths');
 
   // Live grants and implicit grants are preserved; retired worktrees are not included.
   const grantSet = new Set(grants);
   for (const wt of liveWorktrees) assert.ok(grantSet.has(wt), `missing live worktree grant ${wt}`);
-  assert.equal(grantSet.has(path.join(wtRoot, 'HIST-1')), false, 'retired worktree must not bloat grant set');
+  assert.deepEqual([...grantSet].filter(isRetiredPath), [], 'retired worktrees must not bloat grant set');
   for (const prod of products) assert.ok(grantSet.has(path.join(prod, 'reports')));
   assert.ok(grantSet.has(gitCommon));
   assert.ok(grantSet.has('/private/tmp'));
