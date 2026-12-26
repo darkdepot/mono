@@ -10,8 +10,8 @@
     "docs/capy.md": {
       "version": "0.95.1",
       "sources": {
-        "references/capy.md": "f8cb8d9385e706e058dafa201577a60a61aa4a7b5a470fd87d400bd2c76ce158",
-        "templates/capy/AGENTS.md": "cbfd297f5c77a2b3d7a2dbfd30043f83e6c19f064a457f3cb64ef5afc4d7a772",
+        "references/capy.md": "4653aacc3104d6426832571e5e02d680b3a5efca4a8402732fe1add22b7dcf24",
+        "templates/capy/AGENTS.md": "4c343c04e2190be642cdb802edde2fcfdf8f9116a8389983e400bcefb074c6b8",
         "templates/capy/CREW.md": "bda94e8c9c23c588735d0eba7406c05a0b175f02a954e6ded0bbf53f777ebdfc"
       }
     },
