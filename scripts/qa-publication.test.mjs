@@ -648,6 +648,18 @@ test('MONO-721: verifyQaCommentPublication accepts both folded and previously co
   assert.throws(() => verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: newBody.replace('Fixture report', 'Tampered report') }), /report digest differs/);
 });
 
+test('MONO-1259: a report Linear stored without the last newline of its code block still matches', t => {
+  const f = fixture(t), opened = f.open();
+  save(f, opened);
+  const evidence = readback(f, opened.launch), body = fs.readFileSync(evidence.bodyFile, 'utf8');
+  const stored = body.replace('}\n\n\n`````\n', '}\n\n`````\n');
+  assert.notEqual(stored, body);
+  fs.writeFileSync(evidence.bodyFile, stored);
+  confirmQaPublication({ ...f, ...evidence });
+  for (const text of [body, stored]) verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: text });
+  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: stored.replace('Fixture report', 'Edited report') }), /report digest differs/);
+});
+
 test('MONO-721: formatQaPublication rejects malformed certificate inputs', t => {
   const f = fixture(t);
   const opened = f.open('claude');

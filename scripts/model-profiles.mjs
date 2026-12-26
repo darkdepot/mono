@@ -139,11 +139,13 @@ export function attemptPersonalRoles(role) {
 }
 
 // MONO-1246: engines whose subscription limit is spent, as `dispatch.mjs --exhausted` names them, in the order a spare is taken.
+// MONO-1259: `codex@<ISO time>` names the reset too, and after it the engine is free again; the ready commands carry it.
 const SPARE_ORDER = ['claude', 'codex', 'antigravity'];
-export function exhaustedEngines(value) {
-  const engines = [...new Set(String(value).split(',').map(name => name.trim()))];
-  if (engines.some(name => !SPARE_ORDER.includes(name))) throw new Error(`--exhausted takes ${SPARE_ORDER.join(', ')}, comma-separated`);
-  return SPARE_ORDER.filter(name => engines.includes(name));
+export function exhaustedEngines(value, now = Date.now()) {
+  const engines = String(value).split(',').map(item => item.trim().split('@'));
+  if (engines.some(([name, reset]) => !SPARE_ORDER.includes(name) || (reset !== undefined && Number.isNaN(Date.parse(reset)))))
+    throw new Error(`--exhausted takes ${SPARE_ORDER.join(', ')}, comma-separated, each with an optional @<ISO reset time>`);
+  return SPARE_ORDER.filter(name => engines.some(([engine, reset]) => engine === name && !(Date.parse(reset) <= now)));
 }
 export const allExhausted = exhausted => SPARE_ORDER.every(name => exhausted.includes(name));
 // Moves this attempt's roles off the exhausted engines; `engines` names the engine every role runs on now. The worker

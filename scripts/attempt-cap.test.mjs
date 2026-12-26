@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { REVIEW_PRODUCER } from './runtime.mjs';
-import { checkSpawnAvailability } from './orchestrator/launch.mjs';
+import { checkSpawnAvailability, resumeWorker } from './orchestrator/launch.mjs';
 import { uncountedFile } from './orchestrator/command-state.mjs';
 import { continuation, modelName, renderDispatch } from './orchestrator/dispatch.mjs';
 import { confirmedLinearWrites, DEATH_EXITS, recordWorkerDeath, RESUME_RECONCILIATION, workerDeaths } from './orchestrator/worker-deaths.mjs';
@@ -293,7 +293,7 @@ test('MONO-1245: overload and a short 429 share one count, and a spent limit par
     };
     const named = scan(quota), row = workerDeaths(f.root, ISSUE, 1).at(-1);
     assert.match(named, new RegExp(`EVENT:parked .*reason=needs-decision cause=usage-limit resets ${new Date(row.resetsAt).toISOString()}; continue on another model: node `));
-    const steps = ["stop.mjs' MONO-900 --root", "retire.mjs' --root", "--attempt '1' --mode 'retry'", "dispatch.mjs' --issue 'MONO-900'", "--snapshot '<snapshot>' --exhausted 'codex'; or resume.mjs"];
+    const steps = ["stop.mjs' MONO-900 --root", "retire.mjs' --root", "--attempt '1' --mode 'retry'", "dispatch.mjs' --issue 'MONO-900'", "--snapshot '<snapshot>' --exhausted 'codex@", "'; or resume.mjs"];
     const places = steps.map(step => named.indexOf(step));
     assert.ok(places[0] > 0 && places.every((place, index) => !index || place > places[index - 1]), named);
     atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a1`, 'spawn.json'), { dispatchArgs: { issue: ISSUE, root: f.root, config: '/c.json', snapshot: '/s', 'owner-comments': '/gone.json', 'live-run': true, exhausted: 'claude', 'approach-changed': 'once' } });
@@ -303,11 +303,21 @@ test('MONO-1245: overload and a short 429 share one count, and a spent limit par
     // The attempt started 5 minutes ago: only a reset since then frees Claude; an older one says nothing about its new limit.
     for (const [minutesAgo, engines] of [[null, 'claude,codex'], [60, 'claude,codex'], [1, 'codex'], [-60, 'claude,codex']]) {
       if (minutesAgo !== null) atomicJson(path.join(other, 'worker-deaths.json'), [{ cause: 'usage-limit', resetsAt: Date.now() - minutesAgo * 60_000 }]);
-      const event = scan(quota);
-      assert.ok(event.includes(`--config '/c.json' --snapshot '/s' --owner-comments '<fresh owner-comments>' --live-run --exhausted '${engines}'; or`), event);
+      const event = scan(quota), reset = new Date(workerDeaths(f.root, ISSUE, 1).at(-1).resetsAt).toISOString();
+      assert.ok(event.includes(`--config '/c.json' --snapshot '/s' --owner-comments '<fresh owner-comments>' --live-run --exhausted '${engines}@${reset}'; or`), event);
     }
+    // MONO-1259: a refusal without a reset time leaves the engine in the command without one.
+    assert.match(scan('You hit your spend cap'), /cause=usage-limit reset time unknown; continue on another model: .* --exhausted 'claude,codex'; or/);
     assert.match(scan("You've hit your usage limit."), /cause=usage-limit reset time unknown; continue on another model/);
   } finally { f.cleanup(); }
+});
+
+test('MONO-1259: a resume with a root that does not exist refuses and creates nothing', async () => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-no-root-'))), root = path.join(scratch, 'root');
+  try {
+    await assert.rejects(resumeWorker({ root, issue: ISSUE, resumeFile: path.join(scratch, 'resume.md') }), /no resumable delivery thread/);
+    assert.deepEqual(fs.readdirSync(scratch), []);
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
 test('MONO-623: a Linear write counts only with a matching read-back', () => {

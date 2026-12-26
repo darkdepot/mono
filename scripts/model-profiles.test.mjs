@@ -334,6 +334,10 @@ test('MONO-1246: roles leave exhausted engines, the worker away from review and 
   const own = { 'worker-default': { model: 'opus', effort: 'max' }, qa: { effort: 'low' } };
   assert.deepEqual(spareRoles(own, { exhausted: [C], workerRole: 'worker-default', engines: { 'worker-default': C, 'code-review': X, 'code-review-checker': X, qa: X } }).personalRoles,
     { 'worker-default': { engine: A }, qa: { effort: 'low' } }, 'a replaced entry keeps nothing of the old engine, the others stay');
+  // MONO-1259: an engine named with its reset is free again after it.
+  assert.deepEqual(exhaustedEngines('codex@2026-12-22T09:00:00.000Z, claude', Date.parse('2026-12-22T08:59:59Z')), [C, X]);
+  assert.deepEqual(exhaustedEngines('codex@2026-12-22T09:00:00.000Z, claude', Date.parse('2026-12-22T09:00:00Z')), [C]);
+  assert.throws(() => exhaustedEngines('codex@soon'), /--exhausted takes/);
   assert.throws(() => exhaustedEngines('gpt'), /--exhausted takes claude, codex, antigravity/);
   assert.deepEqual([allExhausted(exhaustedEngines('antigravity, codex,claude')), allExhausted([C, X])], [true, false]);
 });

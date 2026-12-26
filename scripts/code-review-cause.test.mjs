@@ -168,6 +168,8 @@ test('MONO-1245: a spent subscription limit is its own cause with the reset time
     ['Claude without a result line', [rateEvent('rejected'), said, idle], 'usage-limit', reset],
     ['Claude by its text alone', [said, refused, idle], 'usage-limit', null],
     ['Codex', turnFailed("You've hit your usage limit. Upgrade to Pro or try again later."), 'usage-limit', null],
+    ['Codex, a workspace out of credits', turnFailed('Your workspace is out of credits'), 'usage-limit', null],
+    ['Codex, a workspace spend cap', turnFailed('You hit your spend cap'), 'usage-limit', null],
     ['Codex, a reset today', turnFailed("You've hit your usage limit. Try again at 11:42 PM."), 'usage-limit', local(day.getDate(), 23, 43)],
     ['Codex, a reset just after midnight', turnFailed("You've hit your usage limit. Upgrade to Pro or try again at 12:05 AM."), 'usage-limit', local(day.getDate(), 0, 6)],
     ['Codex, a reset on another day', turnFailed("You've hit your usage limit. Upgrade to Pro or try again at Dec 27th, 2026 3:42 PM."), 'usage-limit', local(27, 15, 43)],
