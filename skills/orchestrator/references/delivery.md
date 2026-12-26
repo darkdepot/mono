@@ -78,7 +78,7 @@
 1. Сохрани пункты: `qa.mjs screen-items --pins <pins> --head <SHA> --items <file>`.
 2. Запиши итог в `consumed/KEY-aN/screen-check/<head>.json`: `qa.mjs screen-check --pins <pins> --head <SHA> --findings <file> --report <link>` (без дизайн-снимка: `--outcome passed|mismatches`).
 3. Расхождения (`holds`/`blocked`) оформи одним комментарием «Изменение задачи» и передай его ссылку в `--report`; при `passed` комментарий не пишется; при `continue`/`transient` круг ждёт.
-4. После двух неудачных кругов по одному экрану выбери исход (правка кода, обновление макета или допустимое отличие; при смене продукта или в проекте владельца спроси владельца). При выборе правки кода верни расхождение исполнителю. Только принятие отличия или обновление макета запиши через `qa.mjs screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <URL>]`; для `update-design` обязательно передай `--link <URL>`.
+4. После двух неудачных кругов по одному экрану выбери исход (правка кода, обновление макета или допустимое отличие; при смене продукта или в проекте владельца спроси владельца). При выборе правки кода верни расхождение исполнителю. Только принятие отличия или обновление макета запиши через `qa.mjs screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <URL>]`; для `update-design` обязательно передай `--link <URL>`.
 
 ## Независимый QA до слияния
 
