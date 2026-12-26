@@ -12,11 +12,11 @@ import os from "node:os";
 import { selectWorkerAttempt, spawnAgentParams, visibleState, workerTransport } from "../worker-transport.mjs";
 import { effectivePins, attemptState, validateTaskChange, recordTaskChange, dropTaskChange, recordPendingTaskChange, confirmPendingTaskChange, dropPendingTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
-import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
+import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, issueSpentRounds } from "../review-rounds.mjs";
 import { isMcpServerName, orchestrationTools } from "../settings.mjs";
 import { validateWorktreeDelivery } from "./preapply.mjs";
 import { deliveryTiming } from "./command-state.mjs";
-import { roundLimit, workerTiming } from "../timing.mjs";
+import { RECHECK_ROUND, roundLimit, workerTiming } from "../timing.mjs";
 import { enqueueIssueStarted } from "../linear-sync.mjs";
 import { modelMismatch } from "../login-preflight.mjs";
 import { attemptPersonalRoles } from "../model-profiles.mjs";
@@ -655,10 +655,24 @@ export async function spawnWorker(request, preparation = {}) {
           open_queue: [], decisions: [], writable_roots: roots } };
       if (tools !== undefined) entry.tools = tools;
       if (pinned?.mcpServers !== undefined) entry.mcpServers = pinned.mcpServers;
+      const limit = roundLimit(entry.risk);
+      const spent = entry.pins?.file && entry.evidenceRoot
+        ? issueSpentRounds({
+            evidenceRoot: entry.evidenceRoot,
+            pinsFile: entry.pins.file,
+            worktree: entry.worktree,
+            branch: entry.branch,
+            base: request.base,
+            head: entry.capsule.head,
+            risk: entry.risk,
+            critical: pinned?.critical ?? request.critical ?? null,
+          })
+        : 0;
+      const reviewRounds = { spent, limit, hardLimit: RECHECK_ROUND };
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
-        cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
+        cap: cap.limit, round: spent + 1, spent, limit });
       let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;
-      try { return { entry, ...await launchTransport(request.root, entry, (entry.visible ? [timing] : [timing, skillNote, dispatch]).filter(Boolean).join("\n\n"), false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
+      try { return { entry, reviewRounds, ...await launchTransport(request.root, entry, (entry.visible ? [timing] : [timing, skillNote, dispatch]).filter(Boolean).join("\n\n"), false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
         let haltedAfterSpawn = null;
         updateRegistryFiles(request.root, () => {
           if (spawned) {
@@ -752,7 +766,7 @@ export async function finishSpawn(request, launched, sameFamily = null) {
   } catch (error) {
     console.error(`linear-sync: warning: issueStarted(${request.issue}) failed: ${error?.message ?? error}`);
   }
-  return { attempt: launched.entry.attempt, ...started, ...(sameFamily ? { sameFamilyReview: sameFamily } : {}), collector };
+  return { attempt: launched.entry.attempt, ...(launched.reviewRounds ? { reviewRounds: launched.reviewRounds } : {}), ...started, ...(sameFamily ? { sameFamilyReview: sameFamily } : {}), collector };
 }
 // The collector starts with the attempt, without an orchestrator turn, and waits for round requests.
 // A failure is reported, not fatal: the worker's wait-round names a stopped collector.

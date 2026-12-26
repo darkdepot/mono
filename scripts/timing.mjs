@@ -7,7 +7,15 @@ export const minutes = milliseconds => Math.floor(Math.max(0, milliseconds) / 60
 export const elapsed = (start, now, milliseconds = now - timestamp(start)) =>
   `начало ${new Date(start).toISOString()}, прошло ${minutes(milliseconds)} мин`;
 
-const reviewRound = ({ round, limit }) => round && limit ? `, круг ${round} из ${limit}` : '';
+const reviewRound = ({ round, limit, spent }) => {
+  if (Number.isInteger(spent) && spent > 0 && limit) {
+    if (spent >= RECHECK_ROUND) return `, круги ревью исчерпаны (потрачено ${spent} из ${ROUND_LIMIT} + 1)`;
+    if (spent < limit) return `, круг ${spent + 1} из ${limit} (потрачено ${spent})`;
+    if (spent === ROUND_LIMIT) return `, круг ${RECHECK_ROUND} (повторная проверка, потрачено ${spent} из ${limit})`;
+    return `, потрачено кругов ревью: ${spent} из ${limit} (потолок ${RECHECK_ROUND})`;
+  }
+  return round && limit ? `, круг ${round} из ${limit}` : '';
+};
 const attempt = ({ counted, cap }) => `попытка ${Math.max(1, counted)} из ${cap}`;
 
 export function workerTiming(delivery, now = Date.now()) {

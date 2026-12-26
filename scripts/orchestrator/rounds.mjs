@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { atomicJson, isMain, readJson, withLockSync } from "../runtime.mjs";
+import { recordVoidedRound } from "../review-rounds.mjs";
 import { ROUND_LIMIT } from "../timing.mjs";
 import { allowedFlags, commandFlags } from "./command-state.mjs";
 
@@ -9,9 +10,11 @@ export const COUNTERCHECK_ROUND_LIMIT = ROUND_LIMIT;
 
 const usage = `Usage: rounds.mjs next --root DIR --subject SUBJECT [--version VERSION]
        rounds.mjs show --root DIR --subject SUBJECT
+       rounds.mjs void --root DIR --issue KEY --attempt N --round R --reason TEXT --evidence URL
 
 Counts cross-check and package review rounds per subject (e.g. <project-uuid>:<stage|package>).
-Hard limit: ${COUNTERCHECK_ROUND_LIMIT} rounds per subject. A new text version does not reset the count; round 3 refuses.`;
+Hard limit: ${COUNTERCHECK_ROUND_LIMIT} rounds per subject. A new text version does not reset the count; round 3 refuses.
+void marks a delivery review round spent on a proven Mono bug so it no longer counts in this or later attempts.`;
 
 const roundsFile = root => path.join(root, "rounds.json");
 const roundsLock = root => path.join(root, "rounds.lock");
@@ -76,6 +79,10 @@ export function nextRound(root, subject, { version = null, now = new Date().toIS
   });
 }
 
+export function voidRound(options) {
+  return recordVoidedRound(options);
+}
+
 if (isMain(import.meta.url)) {
   try {
     const [command, ...argv] = process.argv.slice(2);
@@ -96,6 +103,23 @@ if (isMain(import.meta.url)) {
         allowedFlags(args, ["root", "subject"]);
         for (const key of ["root", "subject"]) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
         console.log(JSON.stringify(showRound(args.root, args.subject)));
+      }
+    } else if (command === "void") {
+      const args = commandFlags(argv);
+      if (args.help) { console.log(usage); }
+      else {
+        allowedFlags(args, ["root", "issue", "attempt", "round", "reason", "evidence"]);
+        for (const key of ["root", "issue", "attempt", "round", "reason", "evidence"]) {
+          if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+        }
+        console.log(JSON.stringify(voidRound({
+          root: args.root,
+          issue: args.issue,
+          attempt: Number(args.attempt),
+          round: Number(args.round),
+          reason: args.reason,
+          evidence: args.evidence,
+        })));
       }
     } else {
       throw new Error(usage);
