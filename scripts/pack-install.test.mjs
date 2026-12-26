@@ -1684,6 +1684,53 @@ test('MONO-1281: update and rollback succeed when ~/.mono is a symlink to anothe
   assert.match(tampered.reason, /without symlinks/);
 });
 
+test('MONO-1284: install, rollback and repeat install work when ~/.mono links to a custom-named folder (moved before or after update)', async t => {
+  for (const [label, moveBeforeUpdate] of [
+    ['moved before update', true],
+    ['moved after update', false],
+  ]) {
+    const f = oldHomeFixture(t);
+    await f.update('1.2.0');
+    assert.deepEqual(await f.update('1.3.0'), MOVED, `${label}: initial move`);
+    f.moved();
+    atomicJson(path.join(f.movedRoot, 'workers.json'), {});
+    const monoData = path.join(f.tmp, 'MonoData-' + (moveBeforeUpdate ? 'before' : 'after'));
+    const relocate = () => {
+      fs.renameSync(f.next, monoData);
+      fs.symlinkSync(monoData, f.next);
+      fs.writeFileSync(path.join(monoData, 'user-data.txt'), label);
+    };
+    if (moveBeforeUpdate) {
+      relocate();
+      assert.equal(await f.update('1.4.0'), undefined, `${label}: upgrade after move`);
+    } else {
+      assert.equal(await f.update('1.4.0'), undefined, `${label}: upgrade on internal disk`);
+      relocate();
+      assert.equal(await f.update('1.4.0'), undefined, `${label}: repeat install after move`);
+    }
+    assert.equal(fs.readlinkSync(f.next), monoData, label);
+    assert.equal(read(path.join(monoData, 'orchestrator/mono/workbench/ready.json')).version, '1.4.0', label);
+    // Rollback (both failed upgrade rollback and explicit rollback to 1.3.0) and repeat install to 1.4.0.
+    addRelease(f, '1.5.0');
+    const failed = await f.run({ tag: 'v1.5.0', onAfterSwitch: () => { throw new Error('stop after switch'); } });
+    assert.equal(failed.outcome, 'rolled-back', `${label}: ${failed.reason ?? JSON.stringify(failed)}`);
+    assert.equal(read(path.join(monoData, 'orchestrator/mono/workbench/ready.json')).version, '1.4.0', label);
+    assert.equal(await f.update('1.3.0', { root: path.join(f.next, 'orchestrator/mono') }), undefined, `${label}: rollback to 1.3.0 via ~/.mono`);
+    assert.equal(read(path.join(monoData, 'orchestrator/mono/workbench/ready.json')).version, '1.3.0', label);
+    assert.equal(await f.update('1.4.0', { root: path.join(monoData, 'orchestrator/mono') }), undefined, `${label}: repeat install 1.4.0 via real MonoData path`);
+    assert.equal(fs.readFileSync(path.join(monoData, 'user-data.txt'), 'utf8'), label);
+
+    // Replacing a file inside the custom-named folder with a symlink is still refused.
+    const workersFile = path.join(monoData, 'orchestrator/mono/workers.json');
+    const workersCopy = path.join(f.tmp, 'workers-copy-' + (moveBeforeUpdate ? 'before' : 'after') + '.json');
+    fs.renameSync(workersFile, workersCopy);
+    fs.symlinkSync(workersCopy, workersFile);
+    const tampered = await f.run({ tag: 'v1.4.0' });
+    assert.equal(tampered.outcome, 'stopped', label);
+    assert.match(tampered.reason, /without symlinks/, label);
+  }
+});
+
 test('MONO-1281: broken symlink to an unmounted disk stops with a clear Russian message and creates no folder', async t => {
   for (const [label, setup] of [
     ['old link broken', (home, target) => fs.symlinkSync(target, path.join(home, '.mono-agent-workflow'))],

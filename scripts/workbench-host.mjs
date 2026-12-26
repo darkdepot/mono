@@ -8,7 +8,7 @@ import { resolvedLocation } from './runtime.mjs';
 import { installerFolder, monoHome } from './mono-home.mjs';
 
 export const home = resolvedLocation(path.resolve(os.homedir()));
-export const root = installerFolder(home);
+export const installerRoot = () => installerFolder(home);
 export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
@@ -25,7 +25,7 @@ const validSessionId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
 const workerNames = new Set(['linear-local-coding-worker', 'Linear Coding Worker']);
 const isWorkerComm = comm => workerNames.has(path.basename(comm)) ||
   /\/Linear Coding Worker\.app(?:\.[^/]+\.old)?\/Contents\/MacOS\//.test(comm);
-const cacheDir = path.join(monoHome(home), 'workbench-cache');
+const cacheDir = () => path.join(monoHome(home), 'workbench-cache');
 
 export class ProcessTimeout extends Error {
   constructor(bin) {
@@ -44,7 +44,7 @@ const validCacheName = name => typeof name === 'string' && name.length > 0 &&
 export function readTrustedCache(name) {
   if (!validCacheName(name)) return null;
   try {
-    const file = path.join(cacheDir, name);
+    const file = path.join(cacheDir(), name);
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return null;
@@ -55,18 +55,19 @@ export function writeTrustedCache(name, payload, { prunePrefix, maxFiles } = {})
   if (!validCacheName(name)) return;
   let temp;
   try {
-    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    const file = path.join(cacheDir, name);
+    const dir = cacheDir();
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, name);
     if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return;
-    temp = path.join(cacheDir, `${name}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    temp = path.join(dir, `${name}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
     fs.writeFileSync(temp, JSON.stringify(payload), { mode: 0o600, flag: 'wx' });
     fs.renameSync(temp, file);
     temp = undefined;
     if (prunePrefix && Number.isInteger(maxFiles) && maxFiles > 0) {
-      const siblings = fs.readdirSync(cacheDir)
+      const siblings = fs.readdirSync(dir)
         .filter(entry => entry.startsWith(prunePrefix) && entry.endsWith('.json') && entry !== name)
         .map(entry => {
-          const full = path.join(cacheDir, entry);
+          const full = path.join(dir, entry);
           const st = fs.lstatSync(full, { throwIfNoEntry: false });
           return st && !st.isSymbolicLink() && st.isFile() ? { full, mtimeMs: st.mtimeMs } : null;
         })
@@ -196,8 +197,8 @@ function findSessionInDir(configDir, cwd, requested) {
 
 function readReadyFiles() {
   const list = [];
-  const file = path.join(root, 'workbench/ready.json');
   try {
+    const file = path.join(installerRoot(), 'workbench/ready.json');
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (stat?.isFile()) list.push(JSON.parse(fs.readFileSync(file, 'utf8')));
   } catch { /* unreadable ready.json does not claim the workspace */ }
