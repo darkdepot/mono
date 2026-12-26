@@ -28,7 +28,7 @@ import {
   recordBootProbeSuccess,
   sandboxProbeCacheFile,
 } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, pinsHistoryFloorNs, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, writeCiVerified, clearCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, reviewSessionStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, earlierAttemptPinsFiles, isVoidedRound, pinsHistoryFloorNs, readVoidedRounds, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 import { currentName, currentNames, monoHome, samePath, sameRecord } from "./mono-home.mjs";
 
@@ -225,11 +225,12 @@ const notReviewedCause = receipt => receipt.review.cause === 'environment' ? 'en
 // their spent rounds count toward the issue's round limit and their record carries over (carriedRecord); a round of an
 // earlier attempt is never reused;
 // ancestor(a, b) says the review may build on commit a at b (the gate injects git ancestry; pure callers get equality).
-export function reviewHistory(receipts, { pins, head, base, contractDigest, retries = [], now = new Date().toISOString(), sources = [], ancestor = (a, b) => a === b }) {
+export function reviewHistory(receipts, { pins, head, base, contractDigest, retries = [], now = new Date().toISOString(), sources = [], ancestor = (a, b) => a === b, voided = [] }) {
   const mine = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && sameAttempt(receipt.pins?.file, pins.file) && receipt.review)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
-  const completed = mine.filter(receipt => receipt.review.spent === true);
-  const earlierSpent = sources.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true &&
+  const completed = mine.filter(receipt => receipt.review.spent === true && !isVoidedRound(receipt, voided));
+  const validSources = sources.filter(receipt => !isVoidedRound(receipt, voided));
+  const earlierSpent = validSources.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true &&
     !sameAttempt(receipt.pins?.file, pins.file) && ancestor(receipt.base, base) && ancestor(receipt.head, head)).length;
   const same = receipt => receipt.base === base && receipt.review.contractDigest === contractDigest;
   // A not-reviewed streak belongs to one contract: a task change after restoring the CLIs may try again.
@@ -258,7 +259,7 @@ export function reviewHistory(receipts, { pins, head, base, contractDigest, retr
     notReviewedWork: [...new Set(streak.flatMap(receipt => receiptWork(receipt.review)))],
     notReviewedReason: streak.length && !receiptWork(streak.at(-1).review).length ? streak.at(-1).review.reason ?? null : null,
     reuse: completed.findLast(receipt => receipt.head === head && same(receipt)) ?? null,
-    record: carriedRecord(completed, sources, head, base, ancestor) };
+    record: carriedRecord(completed, validSources, head, base, ancestor) };
 }
 // The record the next round continues: this attempt's latest on this base, or on an older base main moved forward from
 // (main merged into the branch). Without one, the latest record of an earlier attempt whose reviewed head and base the
@@ -1763,21 +1764,6 @@ const receiptWork = review => review.workCauses ?? [reasonCause(review.reason)].
 // The history folder is outside every worker grant; a receipt whose host verification did not finish is skipped,
 // and a host run that plants or edits one fails consistency (review-rounds.mjs evidenceSnapshot).
 const attemptKey = pinsFile => /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a([1-9][0-9]*)$/.exec(path.basename(path.dirname(pinsFile ?? '')));
-function earlierAttemptPinsFiles(pinsFile) {
-  const own = attemptKey(pinsFile);
-  if (!own || Number(own[2]) <= 1) return [];
-  const dispatchDir = path.dirname(path.dirname(pinsFile));
-  const earlier = [];
-  for (let attempt = 1; attempt < Number(own[2]); attempt++) {
-    const candidate = path.join(dispatchDir, `${own[1]}-a${attempt}`, "pins.json");
-    try {
-      if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isFile()) earlier.push(candidate);
-    } catch (error) {
-      if (["EACCES", "EPERM"].includes(error.code)) throw error;
-    }
-  }
-  return earlier;
-}
 export function sourceReceipts(evidenceRoot, pinsFile, current, scannedEntries = null) {
   const own = attemptKey(pinsFile);
   if (!own || Number(own[2]) <= 1) return [];
@@ -1785,18 +1771,25 @@ export function sourceReceipts(evidenceRoot, pinsFile, current, scannedEntries =
   if (!earlierPins.length) return [];
   const dispatchDir = path.dirname(path.dirname(currentName(pinsFile)));
   const pinsOf = new Map();
+  const voidedOf = new Map();
+  const voidedFor = file => {
+    const dir = path.dirname(currentName(file));
+    if (!voidedOf.has(dir)) voidedOf.set(dir, readVoidedRounds(dir));
+    return voidedOf.get(dir);
+  };
   const sameBranch = file => {
-    if (!pinsOf.has(file)) {
+    const actual = currentName(file);
+    if (!pinsOf.has(actual)) {
       try {
-        regularEvidence(file);
-        const read = readJson(file);
-        pinsOf.set(file, read.worktree === current.worktree && read.branch === current.branch);
+        regularEvidence(actual);
+        const read = readJson(actual);
+        pinsOf.set(actual, samePath(read.worktree, current.worktree) && read.branch === current.branch);
       } catch (error) {
         if (["EACCES", "EPERM"].includes(error.code)) throw error;
-        pinsOf.set(file, false);
+        pinsOf.set(actual, false);
       }
     }
-    return pinsOf.get(file);
+    return pinsOf.get(actual);
   };
   const entries = scannedEntries ?? receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(earlierPins), rejectHardLinks: false });
   return entries.flatMap(({ receipt }) => {
@@ -1804,12 +1797,14 @@ export function sourceReceipts(evidenceRoot, pinsFile, current, scannedEntries =
     const earlier = key && path.dirname(path.dirname(currentName(file))) === dispatchDir && key[1] === own[1] && Number(key[2]) < Number(own[2]);
     return earlier && receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true && receipt.risk === current.risk &&
       (receipt.critical ?? null) === (current.critical ?? null) && !receiptHasOpenHostRun(evidenceRoot, receipt) &&
+      !isVoidedRound(receipt, voidedFor(file)) &&
       sameBranch(file) ? [receipt] : [];
   }).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
 }
 function receiptHistory(evidenceRoot, pinsFile) {
+  const voided = readVoidedRounds(path.dirname(currentName(pinsFile)));
   return receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(pinsFile) }).flatMap(({ receipt }) =>
-    sameAttempt(receipt.pins?.file, pinsFile) ? [receipt] : []);
+    sameAttempt(receipt.pins?.file, pinsFile) && !isVoidedRound(receipt, voided) ? [receipt] : []);
 }
 
 export function releasePass(evidenceRoot, binding, head, base, pins = null) {
@@ -1922,14 +1917,16 @@ function attemptContext(request, pins, head, base) {
   // Review retries live beside the launch pins too, outside every worker grant; they never enter the contract.
   const earlierPins = earlierAttemptPinsFiles(request.pins.file);
   const scanned = receiptHistoryEntries(request.evidenceRoot, { sinceNs: pinsHistoryFloorNs([request.pins.file, ...earlierPins]) });
-  const receipts = scanned.flatMap(({ receipt }) => sameAttempt(receipt.pins?.file, request.pins.file) ? [receipt] : []);
+  const ownVoided = readVoidedRounds(path.dirname(currentName(request.pins.file)));
+  const receipts = scanned.flatMap(({ receipt }) =>
+    sameAttempt(receipt.pins?.file, request.pins.file) && !isVoidedRound(receipt, ownVoided) ? [receipt] : []);
   const now = new Date().toISOString();
   const repo = fs.realpathSync(request.worktree);
   const ancestor = (a, b) => { try { return a === b || git(repo, "merge-base", a, b) === a; } catch { return false; } };
   const sources = earlierPins.length
     ? sourceReceipts(request.evidenceRoot, request.pins.file, { worktree: pins.worktree, branch: pins.branch, risk: request.risk, critical: request.critical }, scanned)
     : [];
-  const history = reviewHistory(receipts, { pins: request.pins, head, base, contractDigest, retries: reviewRetries(path.dirname(request.pins.file)), now, sources, ancestor });
+  const history = reviewHistory(receipts, { pins: request.pins, head, base, contractDigest, retries: reviewRetries(path.dirname(request.pins.file)), now, sources, ancestor, voided: ownVoided });
   return { contract, contractDigest, history, taskChangeRecords, receipts };
 }
 export async function verifyPreflight(request, live = null, allowPending = false, io = {}) {

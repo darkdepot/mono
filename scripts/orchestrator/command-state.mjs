@@ -15,7 +15,7 @@ import { visibleState } from "../worker-transport.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { attemptReportFiles, findShipReportFile, validatePhase, requirePredecessors } from "../delivery-state.mjs";
-import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, issueSpentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
 import { checkIdea, isDirectIdeaApproval, readSnapshotReferences, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices, validateCiVerification } from '../settings.mjs';
 import { roundLimit } from '../timing.mjs';
@@ -670,8 +670,20 @@ export function deliveryTiming(root, issue, { entry, round, next = false } = {})
     const pins = entry.pins && effectivePins(entry);
     const { counted, limit: cap } = attemptCapState(root, issue);
     const evidenceRoot = pins?.evidenceRoot ?? entry.evidenceRoot;
-    const spent = entry.pins && evidenceRoot && round === undefined ? spentRounds(evidenceRoot, entry.pins.file) : 0;
-    return { start: entry.spawned_at, counted, cap, round: round ?? Math.max(1, spent + Number(next)),
+    const spent = entry.pins && evidenceRoot && round === undefined
+      ? issueSpentRounds({
+          evidenceRoot,
+          pinsFile: entry.pins.file,
+          worktree: pins?.worktree ?? entry.worktree,
+          branch: pins?.branch ?? entry.branch,
+          base: pins?.base ?? entry.base,
+          head: null,
+          risk: pins?.risk ?? entry.risk,
+          critical: pins?.critical ?? null,
+        })
+      : undefined;
+    return { start: entry.spawned_at, counted, cap, round: round ?? Math.max(1, (spent ?? 0) + Number(next)),
+      ...(spent !== undefined ? { spent } : {}),
       limit: roundLimit(pins?.risk ?? entry.risk) };
   } catch { return undefined; }
 }

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, lockTreeDead, syncDir, processInfo, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { currentName, samePath, sameRecord } from "./mono-home.mjs";
 import { configFile, deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
@@ -173,7 +173,7 @@ const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string
 // MONO-483: the attempt's host-owned control files beside the launch pins (task-changes.json, review-retries.json)
 // are judged too: the run has host rights, and a planted task change or review retry would steer the review gate.
 const CONTROL_FILES = ["task-changes.json", "task-changes-editorial.json", "review-retries.json",
-  "late-pr-replies.json", "worker-deaths.json", "green-ship.json"];
+  "voided-rounds.json", "late-pr-replies.json", "worker-deaths.json", "green-ship.json"];
 const HEAD_RECEIPT_FILE = /^[a-f0-9]{40}\.json$/i;
 const isForeignHead = record => record?.foreignHead === true || record?.foreignHistoryHashes !== undefined;
 // The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
@@ -1790,11 +1790,170 @@ export function clearCiVerified(head, binding) {
   } catch { /* ignore absent ledger */ }
 }
 
+const ATTEMPT_DIR_RE = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a([1-9][0-9]*)$/;
+const EVIDENCE_URL_RE = /^https:\/\/\S+$/;
+
+export const voidedRoundsFile = pinsDirectory => path.join(currentName(pinsDirectory), "voided-rounds.json");
+export const voidedRoundsLock = pinsDirectory => path.join(currentName(pinsDirectory), "voided-rounds.lock");
+
+function validVoidedRound(entry) {
+  return Boolean(entry) && typeof entry === "object" && !Array.isArray(entry) &&
+    Number.isSafeInteger(entry.round) && entry.round >= 1 &&
+    typeof entry.reason === "string" && entry.reason.trim() !== "" &&
+    typeof entry.evidence === "string" && EVIDENCE_URL_RE.test(entry.evidence) &&
+    typeof entry.recordedAt === "string" && Number.isFinite(Date.parse(entry.recordedAt)) &&
+    (entry.runId === undefined || (typeof entry.runId === "string" && entry.runId.trim() !== "")) &&
+    (entry.issue === undefined || /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(entry.issue)) &&
+    (entry.attempt === undefined || (Number.isSafeInteger(entry.attempt) && entry.attempt >= 1)) &&
+    (entry.head === undefined || /^[a-f0-9]{40}$/i.test(entry.head));
+}
+
+export function readVoidedRounds(pinsDirectory) {
+  if (typeof pinsDirectory !== "string" || !pinsDirectory) return [];
+  const file = voidedRoundsFile(pinsDirectory);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error(`invalid voided-rounds.json: ${file}`);
+  const list = readJson(file);
+  if (!Array.isArray(list) || !list.every(validVoidedRound)) throw new Error(`invalid voided-rounds.json: ${file}`);
+  return list;
+}
+
+export function isVoidedRound(receipt, voided) {
+  if (!receipt || !Array.isArray(voided) || !voided.length) return false;
+  return voided.some(entry => entry && typeof entry === "object" && (
+    typeof entry.runId === "string" && entry.runId
+      ? receipt.runId === entry.runId
+      : receipt.review?.round === entry.round && (!entry.recordedAt || String(receipt.recordedAt ?? "") <= String(entry.recordedAt))
+  ));
+}
+
+export function earlierAttemptPinsFiles(pinsFile) {
+  const own = ATTEMPT_DIR_RE.exec(path.basename(path.dirname(currentName(pinsFile ?? ""))));
+  if (!own || Number(own[2]) <= 1) return [];
+  const dispatchDir = path.dirname(path.dirname(currentName(pinsFile))), earlier = [];
+  for (let attempt = 1; attempt < Number(own[2]); attempt++) {
+    const candidate = path.join(dispatchDir, `${own[1]}-a${attempt}`, "pins.json");
+    try { if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isFile()) earlier.push(candidate); }
+    catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; }
+  }
+  return earlier;
+}
+
+// Records that a specific spent review round was lost to a proven Mono bug.
+// Stored beside pins.json (outside every worker grant, protected by evidenceSnapshot).
+export function recordVoidedRound({ root, issue, attempt, round, reason, evidence, now = new Date().toISOString() }) {
+  if (!path.isAbsolute(root ?? "")) throw new Error("--root must be an absolute directory path");
+  if (!/^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(issue ?? "")) throw new Error("--issue must be a valid Linear issue key");
+  const attemptNum = Number(attempt), roundNum = Number(round);
+  if (!Number.isSafeInteger(attemptNum) || attemptNum < 1) throw new Error("--attempt must be a positive integer");
+  if (!Number.isSafeInteger(roundNum) || roundNum < 1) throw new Error("--round must be a positive integer");
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+  const cleanEvidence = typeof evidence === "string" ? evidence.trim() : "";
+  if (!cleanReason) throw new Error("--reason must be non-empty");
+  if (!EVIDENCE_URL_RE.test(cleanEvidence)) throw new Error("--evidence must be a valid https:// URL");
+  const pinsDir = path.join(currentName(root), "dispatch", `${issue}-a${attemptNum}`);
+  const pinsFile = path.join(pinsDir, "pins.json");
+  if (!fs.lstatSync(pinsFile, { throwIfNoEntry: false })?.isFile()) throw new Error(`attempt pins not found: ${pinsFile}`);
+  const pins = readJson(pinsFile);
+  if (typeof pins?.evidenceRoot !== "string" || !path.isAbsolute(pins.evidenceRoot)) throw new Error(`invalid evidenceRoot in ${pinsFile}`);
+  const evidenceRoot = currentName(pins.evidenceRoot);
+  return withLockSync(voidedRoundsLock(pinsDir), () => {
+    const existing = readVoidedRounds(pinsDir), file = voidedRoundsFile(pinsDir);
+    const spent = scanHistoryEntries(evidenceRoot, { rejectHardLinks: false, sinceNs: pinsHistoryFloorNs(pinsFile) })
+      .map(({ receipt }) => receipt)
+      .filter(r => r?.producer === REVIEW_PRODUCER && attemptOf(r.pins?.file, pinsFile) && r.review?.spent === true)
+      .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
+    const target = spent.find(r => r.review?.round === roundNum && !isVoidedRound(r, existing));
+    if (!target) {
+      const priorVoid = existing.find(e => e.round === roundNum);
+      if (priorVoid) {
+        if (priorVoid.reason === cleanReason && priorVoid.evidence === cleanEvidence)
+          return { ok: true, alreadyVoided: true, file, entry: priorVoid, voidedCount: existing.length };
+        throw new Error(`round ${roundNum} of ${issue} attempt ${attemptNum} is already voided (runId ${priorVoid.runId ?? "unknown"})`);
+      }
+      const available = [...new Set(spent.filter(r => !isVoidedRound(r, existing)).map(r => r.review?.round).filter(Number.isInteger))];
+      throw new Error(`no spent review round ${roundNum} for ${issue} attempt ${attemptNum}${available.length ? ` (available rounds: ${available.join(", ")})` : " (no spent rounds recorded)"}`);
+    }
+    const entry = {
+      issue, attempt: attemptNum, round: roundNum,
+      ...(typeof target.runId === "string" && target.runId ? { runId: target.runId } : {}),
+      ...(typeof target.head === "string" && /^[a-f0-9]{40}$/i.test(target.head) ? { head: target.head } : {}),
+      reason: cleanReason, evidence: cleanEvidence, recordedAt: now,
+    };
+    const next = [...existing, entry];
+    atomicJson(file, next);
+    return { ok: true, file, entry, voidedCount: next.length };
+  });
+}
+
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {
+  const voided = readVoidedRounds(path.dirname(currentName(pinsFile)));
   return scanHistoryEntries(evidenceRoot, { rejectHardLinks: false, sinceNs: pinsHistoryFloorNs(pinsFile) }).filter(({ receipt }) =>
-    receipt?.producer === REVIEW_PRODUCER && attemptOf(receipt.pins?.file, pinsFile) && receipt.review?.spent === true,
+    receipt?.producer === REVIEW_PRODUCER && attemptOf(receipt.pins?.file, pinsFile) && receipt.review?.spent === true &&
+    !isVoidedRound(receipt, voided),
   ).length;
+}
+
+function readGitRef(cwd, ...args) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" });
+  return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args],
+    { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+// Non-voided spent review rounds across this attempt and earlier attempts of the same issue on the same branch ancestry.
+export function issueSpentRounds({ evidenceRoot, pinsFile, worktree, branch, base, head = null, risk, critical = null }) {
+  if (!evidenceRoot || !pinsFile) return 0;
+  const ownFile = currentName(pinsFile), earlierPins = earlierAttemptPinsFiles(ownFile);
+  if (!earlierPins.length) return spentRounds(evidenceRoot, ownFile);
+  const own = ATTEMPT_DIR_RE.exec(path.basename(path.dirname(ownFile))), dispatchDir = path.dirname(path.dirname(ownFile));
+  const entries = scanHistoryEntries(evidenceRoot, { rejectHardLinks: false, sinceNs: pinsHistoryFloorNs([ownFile, ...earlierPins]) });
+  const voidedCache = new Map();
+  const voidedFor = file => {
+    const dir = path.dirname(currentName(file));
+    if (!voidedCache.has(dir)) {
+      try { voidedCache.set(dir, readVoidedRounds(dir)); } catch { voidedCache.set(dir, []); }
+    }
+    return voidedCache.get(dir);
+  };
+  let ownCount = 0;
+  const earlierCandidates = [];
+  for (const { receipt } of entries) {
+    if (receipt?.producer !== REVIEW_PRODUCER || receipt.review?.spent !== true || typeof receipt.pins?.file !== "string") continue;
+    const file = currentName(receipt.pins.file);
+    if (attemptOf(file, ownFile)) { if (!isVoidedRound(receipt, voidedFor(ownFile))) ownCount++; continue; }
+    const key = own && ATTEMPT_DIR_RE.exec(path.basename(path.dirname(file)));
+    if (!key || path.dirname(path.dirname(file)) !== dispatchDir || key[1] !== own[1] || Number(key[2]) >= Number(own[2])) continue;
+    if (receipt.risk !== risk || (receipt.critical ?? null) !== (critical ?? null) || receiptHasOpenHostRun(evidenceRoot, receipt)) continue;
+    if (!isVoidedRound(receipt, voidedFor(file))) earlierCandidates.push({ receipt, file });
+  }
+  if (!earlierCandidates.length || !worktree || !branch) return ownCount;
+  let liveHead = head, effectiveBase = base;
+  try {
+    if (!liveHead) liveHead = readGitRef(worktree, "rev-parse", "HEAD");
+    if (liveHead && base) { try { effectiveBase = readGitRef(worktree, "merge-base", liveHead, base); } catch {} }
+  } catch { return ownCount; }
+  if (!liveHead || !effectiveBase) return ownCount;
+  const pinsCache = new Map();
+  const sameBranch = file => {
+    if (!pinsCache.has(file)) {
+      try {
+        const stat = fs.lstatSync(file);
+        const read = stat.isFile() && stat.nlink === 1 ? readJson(file) : null;
+        pinsCache.set(file, Boolean(read && samePath(read.worktree, worktree) && read.branch === branch));
+      } catch { pinsCache.set(file, false); }
+    }
+    return pinsCache.get(file);
+  };
+  const ancestor = (a, b) => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    try { return readGitRef(worktree, "merge-base", a, b) === a; } catch { return false; }
+  };
+  return ownCount + earlierCandidates.filter(({ receipt, file }) =>
+    sameBranch(file) && ancestor(receipt.base, effectiveBase) && ancestor(receipt.head, liveHead)).length;
 }
 // What holds the attempt's first round: null when it may run, otherwise {state: waiting|mismatches, reason}.
 // A result that is not a regular file, is unreadable, names another head, another attempt or other launch pins, or

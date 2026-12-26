@@ -7,6 +7,17 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { COUNTERCHECK_ROUND_LIMIT, nextRound, showRound } from "./orchestrator/rounds.mjs";
+import { execFileSync } from "node:child_process";
+import { digest, REVIEW_PRODUCER } from "./runtime.mjs";
+import { workerTiming } from "./timing.mjs";
+import { reviewContext, reviewHistory, verifyPreflight } from "./gate.mjs";
+import { evidenceSnapshot, evidenceTouched, spentRounds } from "./review-rounds.mjs";
+import { copyPluginFixture } from "./plugin-fixture.mjs";
+import { fixtureGitEnv } from "./fixtures/workbench.mjs";
+import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
+import { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
+import { guardScratch, reapScratch } from "./test-fixtures/fixture-processes.mjs";
+import { registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptsDir, "..");
@@ -98,4 +109,160 @@ test("MONO-851: no three-round cross-check or package-review rules remain in pac
     const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
     assert.doesNotMatch(content, /до трёх\s+кругов|раунд,\s*до трёх|up to three rounds|capped at 3|--round-limit 3/iu, `${rel} still contains a three-round countercheck/package limit`);
   }
+});
+
+function writeFile(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+}
+
+function deliveryFixture(t, { risk = "risky" } = {}) {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-void-round-")));
+  guardScratch(scratch);
+  const catalog = registerFixtureCatalog(scratch);
+  t.after(async () => { await reapScratch(scratch, { graceMs: 0 }); catalog.unregister(); fs.rmSync(scratch, { recursive: true, force: true }); });
+  const root = path.join(scratch, "root"), pack = path.join(scratch, "pack"), repo = path.join(scratch, "repo");
+  const origin = path.join(scratch, "origin.git"), snapshot = path.join(scratch, "snapshot"), evidence = path.join(scratch, "evidence");
+  const issue = "MONO-1263", config = path.join(repo, ".agents/mono-workflow.config.json");
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  const env = {
+    ...clean, ...fixtureGitEnv, MONO_HOST: "cli",
+    MONO_CODEX_PROBE_BIN: new URL("./test-fixtures/fake-codex-linear.mjs", import.meta.url).pathname,
+    MONO_LOGIN_PROBE_BIN: new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname,
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  for (const dir of [repo, path.join(root, "reports"), path.join(evidence, "history")]) fs.mkdirSync(dir, { recursive: true });
+  copyPluginFixture(pack);
+  const policy = JSON.parse(fs.readFileSync(path.join(repoRoot, ".agents/mono.config.json"), "utf8"));
+  policy.orchestration.transport = "codex-cli";
+  policy.orchestration.delivery = { hostVerification: false };
+  policy.models = { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } };
+  policy.ideaGate = { since: "2026-10-17" };
+  policy.orchestration.dispatch = {
+    product: "void-round-fixture", evidenceRoot: evidence, openDecisions: 0,
+    lifecycle_moves: [], verification: { command: "node", args: ["scripts/verify.mjs"] },
+  };
+  atomicJson(config, policy);
+  writeFile(path.join(repo, ".gitignore"), ".worktrees/\n.orchestrator/\n");
+  git(repo, "init", "-b", "main"); git(repo, "add", "."); git(repo, "commit", "-m", "base");
+  const base = git(repo, "rev-parse", "HEAD");
+  git(repo, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin); git(repo, "push", "origin", "main");
+  atomicJson(path.join(root, "control.json"), { state: "active" }); atomicJson(path.join(root, "workers.json"), {});
+  const issueBody = `# Void round fixture\n# Что сделать\nFix false round.\n# Готовность агента\nAFK\n# Как проверить\nTests pass.\n# Ключевые контракты\nKeep round cap.\nРиск: ${risk}\n`;
+  writeFile(path.join(snapshot, `issue-${issue}.md`), issueBody);
+  for (const name of ["approval", "project-brief", "prd", "tech-spec"]) writeFile(path.join(snapshot, `${name}.md`), "Approved fixture\n");
+  ideaDispatchFixture(snapshot, issue);
+  const writable = path.join(scratch, "writable.json");
+  atomicJson(writable, []);
+  const dispatch = (...extra) => spawnSync(process.execPath, [
+    path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root, "--config", config,
+    "--snapshot", snapshot, "--skills-root", pack, "--worker-writable-roots", writable, "--visible-session", `${issue} · fixture`, ...extra,
+  ], { cwd: repo, env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  const sealSpent = (pins, { head, round, runId, recordedAt, findings = [] }) => {
+    const receipt = {
+      producer: REVIEW_PRODUCER, pins, head, base, risk, critical: null,
+      collectionId: `preflight-collect:${head}:${round}`, runId, recordedAt,
+      review: {
+        spent: true, round, outcome: "not-converged", contractDigest: digest(issueBody),
+        record: { schemaVersion: 1, base, contractDigest: digest(issueBody), rounds: [{ number: round, head, base, reviewedFiles: ["work.txt"] }], findings, failures: [] },
+      },
+    };
+    atomicJson(path.join(evidence, "history", `${runId}.json`), { receipt });
+    return receipt;
+  };
+  return { root, repo, evidence, issue, base, git, dispatch, sealSpent };
+}
+
+test("MONO-1263: workerTiming and reviewHistory report real spent rounds and exclude voided rounds", () => {
+  const start = "2026-12-26T10:00:00.000Z", now = Date.parse(start);
+  assert.match(workerTiming({ start, counted: 1, cap: 3, round: 1, spent: 0, limit: 2 }, now), /попытка 1 из 3, круг 1 из 2/u);
+  assert.match(workerTiming({ start, counted: 2, cap: 3, round: 2, spent: 1, limit: 2 }, now), /круг 2 из 2 \(потрачено 1\)/u);
+  assert.match(workerTiming({ start, counted: 2, cap: 3, round: 3, spent: 2, limit: 2 }, now), /круг 3 \(повторная проверка, потрачено 2 из 2\)/u);
+  assert.match(workerTiming({ start, counted: 3, cap: 3, round: 4, spent: 3, limit: 2 }, now), /круги ревью исчерпаны \(потрачено 3 из 2 \+ 1\)/u);
+  const pins = { file: "/tmp/root/dispatch/MONO-1263-a1/pins.json" }, head = "a".repeat(40), base = "b".repeat(40);
+  const r1 = { producer: REVIEW_PRODUCER, pins, head, base, runId: "r-1", recordedAt: start, review: { spent: true, round: 1, outcome: "not-converged", contractDigest: "c" } };
+  const r2 = { ...r1, runId: "r-2", recordedAt: "2026-12-26T10:05:00.000Z" };
+  assert.equal(reviewHistory([r1, r2], { pins, head, base, contractDigest: "c", voided: [{ runId: "r-1", round: 1 }] }).spent, 1);
+});
+
+test("MONO-1263: dispatch shows real spent rounds without refusing, and rounds.mjs void frees a false Mono-bug round across attempts", async (t) => {
+  const f = deliveryFixture(t, { risk: "risky" });
+  const first = f.dispatch();
+  assert.equal(first.status, 0, first.stderr + first.stdout);
+  const a1 = JSON.parse(first.stdout);
+  assert.match(a1.spawnAgent.task, /попытка 1 из 3, круг 1 из 2/u);
+
+  const wt = path.join(f.repo, ".worktrees", f.issue), heads = [];
+  for (let i = 1; i <= 3; i++) {
+    writeFile(path.join(wt, "work.txt"), `v${i}\n`);
+    f.git(wt, "add", "work.txt"); f.git(wt, "commit", "-m", `round ${i}`);
+    const sha = f.git(wt, "rev-parse", "HEAD");
+    heads.push(sha);
+    f.sealSpent(a1.pins, {
+      head: sha, round: i, runId: `11111111-1111-4111-8111-11111111111${i}`,
+      recordedAt: `2026-12-26T11:00:0${i}Z`,
+      findings: [{ key: `f-${i}`, status: "unresolved", title: i === 3 ? "false missing PNG" : `real ${i}` }],
+    });
+  }
+  // Launch attempt 2: no launch refusal, shows real spent count (3) instead of promising "круг 1 из 2".
+  atomicJson(path.join(f.root, "workers.json"), {});
+  const second = f.dispatch("--approach-changed", "Новый подход после сбоя");
+  assert.equal(second.status, 0, `dispatch must not add a launch refusal: ${second.stderr}`);
+  const a2 = JSON.parse(second.stdout);
+  assert.equal(a2.reviewRounds?.spent, 3);
+  assert.doesNotMatch(a2.spawnAgent.task, /круг 1 из 2/u);
+  assert.match(a2.spawnAgent.task, /круги ревью исчерпаны \(потрачено 3/u);
+
+  const a2Pins = JSON.parse(fs.readFileSync(a2.pins.file, "utf8"));
+  const preflightReq = {
+    ...a2Pins, head: heads[2], collectionId: `preflight-collect:${heads[2]}:1`,
+    pins: a2.pins, workerVerification: { head: heads[2], exitCode: 0 }, collect: false,
+  };
+  delete preflightReq.branch; delete preflightReq.base; delete preflightReq.packVersion;
+  delete preflightReq.sourceCommit; delete preflightReq.surfaceRevision; delete preflightReq.shipRepo;
+  delete preflightReq.release; delete preflightReq.shipBotChecks; delete preflightReq.profile;
+  delete preflightReq.afk; delete preflightReq.openDecisions; delete preflightReq.packageKind; delete preflightReq.tools;
+  // Before voiding: attempt 2 is blocked by closedRefusal (MONO-996 cross-attempt cap preserved).
+  await assert.rejects(verifyPreflight(preflightReq, null, true), /review round limit reached \(2 strict rounds \+ 1 recheck\)/);
+  assert.equal(spentRounds(f.evidence, a1.pins.file), 3);
+
+  // Void round 3 of attempt 1 with reason and evidence link.
+  const voidArgs = ["void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "3",
+    "--reason", "Ложное замечание «нет PNG» из-за бага Mono до 0.92.0", "--evidence", "https://linear.app/darkdepot/issue/MONO-1263"];
+  const voidRes = runCli(...voidArgs);
+  assert.equal(voidRes.status, 0, voidRes.stderr + voidRes.stdout);
+  const voided = JSON.parse(voidRes.stdout);
+  assert.equal(voided.ok, true);
+  assert.equal(voided.entry.runId, "11111111-1111-4111-8111-111111111113");
+  assert.equal(JSON.parse(runCli(...voidArgs).stdout).alreadyVoided, true);
+
+  // Voided round disappears in attempt 1 and attempt 2, real rounds 1 and 2 stay counted.
+  assert.equal(spentRounds(f.evidence, a1.pins.file), 2);
+  assert.equal(reviewContext({ worktree: wt, baseRef: "origin/main", evidenceRoot: f.evidence, pins: a1.pins, risk: "risky", critical: null }, a2Pins).history.reuse, null);
+  const a2Ctx = reviewContext({ worktree: wt, baseRef: "origin/main", evidenceRoot: f.evidence, pins: a2.pins, risk: "risky", critical: null }, a2Pins);
+  assert.equal(a2Ctx.history.spent, 2);
+  assert.equal(a2Ctx.history.record.carried.head, heads[1], "carried record skips voided round 3");
+  assert.ok((await verifyPreflight(preflightReq, null, true)).publishRequest);
+
+  // Attempt 3 launched now sees 2 spent rounds (recheck round 3 left).
+  atomicJson(path.join(f.root, "workers.json"), {});
+  const a3 = JSON.parse(f.dispatch("--approach-changed", "After voiding false round").stdout);
+  assert.equal(a3.reviewRounds?.spent, 2);
+  assert.match(a3.spawnAgent.task, /потрачено 2 из 2/u);
+
+  // Host verification evidenceSnapshot protects voided-rounds.json against tampering.
+  const snap = evidenceSnapshot(f.evidence, a2.pins.file);
+  fs.writeFileSync(path.join(f.root, "dispatch", `${f.issue}-a1`, "voided-rounds.json"), "[]\n");
+  assert.match(evidenceTouched(snap, f.evidence, a2.pins.file), /voided-rounds\.json/);
+
+  // A new round recorded after voiding with the same round number (new runId) still counts.
+  f.sealSpent(a1.pins, { head: heads[2], round: 3, runId: "22222222-2222-4222-8222-222222222223", recordedAt: "2026-12-26T12:00:00Z" });
+  assert.equal(spentRounds(f.evidence, a1.pins.file), 3);
+
+  // CLI rejects bad arguments and unknown round numbers.
+  assert.equal(runCli("void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "9", "--reason", "bug", "--evidence", "https://example.com/1").status, 1);
+  assert.equal(runCli("void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "1", "--reason", "bug", "--evidence", "not-a-url").status, 1);
+  assert.equal(runCli("void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "1", "--reason", "   ", "--evidence", "https://example.com/1").status, 1);
 });
