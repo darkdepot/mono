@@ -292,6 +292,19 @@ test('Paper reports extra or missing texts without comparing a missing text to a
   assert.deepEqual(comparePaper(approved, build).map(row => row.point), ['texts/count']);
 });
 
+test('a Capy page design compares texts and tokens like Paper', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-screen-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const issue = 'EXAMPLE-1', head = 'a'.repeat(40);
+  const fixture = screenDesignFixture(path.join(root, 'approved'), issue, { tool: 'page' });
+  const design = readScreenDesign(fixture.manifest, issue);
+  const input = fixture.capture(root, head, build => {
+    build.children[1] = instance(2, 'Button', { label: 'Save changes' }, [textNode(1, 'Save changes')]);
+  });
+  input.images = design.images;
+  assert.deepEqual(compareScreens(design, input, { head }).holding, []);
+});
+
 test('Paper continues to honor a persisted remark keyed by the original nested design path', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-screen-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

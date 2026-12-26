@@ -125,7 +125,7 @@ FAIL, его PASS для этого входа не требуется. Отде
    ключи без пробелов внутри значений:
 
 ```text
-mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<https-ссылка> tool=paper|wonder|figma images=<sha256> next=tech-evaluation|handoff by=idea|owner|orchestrator idea=<id записи mono-idea>
+mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<https-ссылка> tool=paper|wonder|figma|page images=<sha256> next=tech-evaluation|handoff by=idea|owner|orchestrator idea=<id записи mono-idea>
 ```
 
 Поле `idea=<id>` указывай при `by=idea` (при `by=owner` и `by=orchestrator` оно необязательно; старые записи без него и с `mono-forward: granted` остаются действительными). После подтверждённой записи в сессии проекта переходи к следующему этапу по `next=`.
@@ -139,7 +139,7 @@ mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<
 Отдельной записи «дизайн не требуется» нет.
 
 `canvas` — ссылка на страницу задачи в песочнице, где утверждён макет;
-для Wonder пиши `tool=wonder`, для Paper — `tool=paper`, для Figma — `tool=figma`. Старый вид с
+для Wonder пиши `tool=wonder`, для Paper — `tool=paper`, для Figma — `tool=figma`, для страницы из Capy — `tool=page` (`<корень>/references/capy.md`). Старый вид с
 `paper=<https-ссылка>` без `canvas`/`tool` читается как `canvas` с `tool=paper`.
 Смесь двух видов, неполная пара `canvas`/`tool` и неизвестный `tool` дают
 `bad-record`. Новую запись всегда пиши с `canvas` и `tool`.

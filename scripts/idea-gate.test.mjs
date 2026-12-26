@@ -33,7 +33,7 @@ test('shared design reader normalizes legacy fields and rejects the newest damag
   assert.equal(parsed.fields.canvas, 'https://app.paper.design/file/demo');
   assert.equal(parsed.fields.tool, 'paper');
   assert.equal(Object.hasOwn(parsed.fields, 'paper'), false);
-  for (const tool of ['paper', 'wonder', 'figma']) {
+  for (const tool of ['paper', 'wonder', 'figma', 'page']) {
     // MONO-531: a Figma canvas is a design-file link with the page's node id (synthetic key).
     const canvas = tool === 'figma' ? 'https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=0-1' : 'https://app.paper.design/file/demo';
     const current = { ...legacy, body: legacy.body.replace('paper=https://app.paper.design/file/demo', `canvas=${canvas}`).replace(' images=', ` tool=${tool} images=`) };
