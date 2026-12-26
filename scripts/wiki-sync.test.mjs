@@ -159,9 +159,9 @@ test("a test argument next to the real Framer API stops the program, and an unkn
   }
 });
 
-test("all twenty wiki pages are carried without errors", async () => {
+test("all twenty-one wiki pages are carried without errors", async () => {
   const pages = wikiPages();
-  assert.equal(pages.length, 20);
+  assert.equal(pages.length, 21);
   const results = await convert(wikiTexts());
   assert.deepEqual(Object.values(results).filter((result) => !result.ok).map((result) => result.error), []);
   for (const file of pages) {
@@ -1350,7 +1350,7 @@ test("the first run creates every record and publishes; a repeated call writes n
   assert.deepEqual([...new Set(w.log.map((entry) => entry.call))].sort(), ["fetch", "getNodesOfTypes", "serialize", "status"]);
 });
 
-test("the file text run the way Framer runs it carries all twenty wiki pages and then finds nothing to change", async () => {
+test("the file text run the way Framer runs it carries all twenty-one wiki pages and then finds nothing to change", async () => {
   const pages = wikiTexts();
   const w = world({ pages });
   const session = w.session("as-framer");
@@ -1363,7 +1363,7 @@ test("the file text run the way Framer runs it carries all twenty wiki pages and
   assert.notDeepEqual(reading, Object.keys(pages));
   assert.deepEqual([first.status, first.created, first.failures, first.published], ["updated", reading, [], true]);
   await assertMatchesFiles(w, pages);
-  assert.equal(w.records().length, 20);
+  assert.equal(w.records().length, 21);
   assert.deepEqual(w.records().map((record) => record.slug), reading.map((file) => file.split("/").pop().replace(/[.]md$/, "").toLowerCase()));
   w.forget();
   const second = await run();
@@ -2786,7 +2786,7 @@ test("the function reads no outside name beyond the language, the Framer API, th
   // The transfer alone needs crypto for the fingerprint and asks whether the Framer API is there.
   const alone = build();
   const result = await alone.fn({ mode: "convert", pages });
-  assert.equal(result.pages.filter((entry) => entry.ok).length, 20 + Object.keys(ALLOWED_MARKUP).length);
+  assert.equal(result.pages.filter((entry) => entry.ok).length, 21 + Object.keys(ALLOWED_MARKUP).length);
   assert.equal(result.pages.filter((entry) => !entry.ok).length, Object.keys(FORBIDDEN_MARKUP).length);
   assert.deepEqual([...alone.seen].filter((name) => !LANGUAGE_NAMES.includes(name)).sort(), ["api", "crypto"]);
 
@@ -2796,7 +2796,7 @@ test("the function reads no outside name beyond the language, the Framer API, th
   const session = w.session("names");
   const whole = build({ api: session.api, fetch: session.fetch });
   const first = await whole.fn();
-  assert.equal(first.created.length, 20 + Object.keys(ALLOWED_MARKUP).length);
+  assert.equal(first.created.length, 21 + Object.keys(ALLOWED_MARKUP).length);
   assert.equal(first.failures.length, Object.keys(FORBIDDEN_MARKUP).length);
   delete w.files["docs/glossary.md"];
   w.files["docs/workflow.md"] = `${w.files["docs/workflow.md"]}\nЕщё один абзац.\n`;

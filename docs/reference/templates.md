@@ -2,7 +2,7 @@
 title: Шаблоны
 section: Справка
 order: 19
-summary: В папке templates/ собраны <!-- count:templates -->7<!-- /count --> текстовых шаблонов (<!-- count:template-docs -->7<!-- /count --> документов) для карточек, заданий и отчётов.
+summary: В папке templates/ собраны <!-- count:templates -->9<!-- /count --> текстовых шаблонов (<!-- count:template-docs -->9<!-- /count --> документов) для карточек, заданий и отчётов.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -25,3 +25,10 @@ sources:
 | Файл | Назначение |
 | --- | --- |
 | [`pr-body.md`](../../templates/pr-body.md) | Описание изменений в PR |
+
+## Capy
+
+| Файл | Назначение |
+| --- | --- |
+| [`capy/AGENTS.md`](../../templates/capy/AGENTS.md) | Правила самого Captain в Capy |
+| [`capy/CREW.md`](../../templates/capy/CREW.md) | Правила каждого треда команды Captain |
