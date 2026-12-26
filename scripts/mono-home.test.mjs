@@ -11,7 +11,9 @@ import { commentsPath, decisionRoots, evidenceStorage, readProductCatalogs, reco
 import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
 import { currentName, currentNames, folderProduct, formerName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder, settleMonoHome } from './mono-home.mjs';
 import { liveRunRequestHeads, openHostRun, readCiFallback, readLiveRun, readScreenCheck, readScreenItems, recoverHostRun, writeCiFallback, writeLiveRun, writeLiveRunRequest, writeScreenFindings, writeScreenItems } from './review-rounds.mjs';
-import { workbenchLocation } from './workbench-install.mjs';
+import { installBindings, workbenchLocation } from './workbench-install.mjs';
+import { checkWatcher } from './workbench-products.mjs';
+import { fixtureGitEnv, fixtureProduct } from './fixtures/workbench.mjs';
 import { atomicJson, durableDirectory, findMonoStateRoot, readJson } from './runtime.mjs';
 
 const OLD = '.mono-agent-workflow', NEW = '.mono', PRODUCT = 'mono-agent-workflow';
@@ -588,4 +590,59 @@ test('MONO-1295: watcher refuses symlinked product folder without writing outsid
   } finally {
     if (child.exitCode === null) child.kill('SIGKILL');
   }
+});
+
+test('MONO-1314: moved ~/.mono-agent-workflow link and ~/.mono count as one place in checkWatcher and reservations; foreign symlinks still fail', t => {
+  const home = makeHome(t), at = (...names) => path.join(home, ...names);
+  const oldRoot = at(OLD, 'orchestrator', PRODUCT);
+  const oldRepo = at(OLD, 'e2e/repos/demo');
+  folder(home, OLD, 'orchestrator', PRODUCT, 'workbench');
+  folder(home, OLD, 'e2e/repos/demo/.agents');
+  folder(home, '.claude/plugins/marketplaces/mono-marketplace');
+  for (const f of ['settings.json', 'plugins/known_marketplaces.json', 'plugins/installed_plugins.json']) {
+    atomicJson(at('.claude', f), {});
+  }
+  const cfg = path.join(oldRepo, '.agents/mono.config.json');
+  atomicJson(cfg, { projectName: 'demo', linearTeam: 'Demo' });
+  const savedBinding = fixtureProduct(oldRepo, 'demo', 1, 'Demo', 'DM');
+  move(home);
+  const newRoot = at(NEW, 'orchestrator/mono');
+  const newRepo = at(NEW, 'e2e/repos/demo');
+  const newCfg = path.join(newRepo, '.agents/mono.config.json');
+  const oldCfg = path.join(oldRepo, '.agents/mono.config.json');
+
+  // checkWatcher accepts both old (~/.mono-agent-workflow) and new (~/.mono) paths after the move.
+  checkWatcher(savedBinding, oldCfg);
+  checkWatcher(savedBinding, newCfg);
+  checkWatcher({ ...savedBinding, productRoot: newRepo }, oldCfg);
+
+  // Real foreign symlinks are still refused.
+  const foreignLink = at('foreign-demo');
+  fs.symlinkSync(newRepo, foreignLink);
+  assert.throws(() => checkWatcher(savedBinding, path.join(foreignLink, '.agents/mono.config.json')), /нужен обычный файл|watcher config/);
+  assert.throws(() => checkWatcher({ ...savedBinding, productRoot: foreignLink }, path.join(foreignLink, '.agents/mono.config.json')), /нужен обычный файл|нужен физический путь|watcher config/);
+
+  // reservations accepts a product saved under ~/.mono-agent-workflow and registered under ~/.mono.
+  const loc = workbenchLocation({ home, root: newRoot });
+  atomicJson(path.join(newRoot, 'workbench/owners.json'), [savedBinding]);
+  const updatedBinding = { ...savedBinding, productRoot: newRepo };
+  atomicJson(path.join(newRoot, 'workbench/products.json'), [updatedBinding]);
+  const owners = installBindings(loc, true, 'null');
+  assert.equal(owners.length, 1);
+  assert.equal(owners[0].product, 'demo');
+
+  // Another product cannot claim the same root under the new name while owners.json reserves the old name.
+  const hijacked = {
+    ...updatedBinding,
+    product: 'other',
+    repository: 'sample-2/other',
+    teamName: 'Other',
+    teamId: '00000000-0000-4000-a000-000000000022',
+    teamKey: 'OT',
+    probe: { project: 'P-OT-23', projectId: '00000000-0000-4000-b000-000000000022' },
+  };
+  atomicJson(newCfg, { projectName: 'other', linearTeam: 'Other' });
+  execFileSync('git', ['-C', newRepo, 'remote', 'set-url', 'origin', 'git@github.com:sample-2/other.git'], { env: fixtureGitEnv });
+  atomicJson(path.join(newRoot, 'workbench/products.json'), [hijacked]);
+  assert.throws(() => installBindings(loc, true, 'null'), /постоянный корень занят другим продуктом/);
 });

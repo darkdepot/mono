@@ -300,8 +300,9 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
     const active = readRegularJson(updateActivePath(root));
 
     if (existing && existing.key === normalized.key) {
-      const unfinishedHost = existing.state === 'failed' && existing.deferredHost;
-      const canContinue = !ownCopy || stat(copyOf(existing.requestId) ?? ''); // its copy may have been deleted by hand
+      const isStale = Number.isInteger(active?.sequence) && Number.isInteger(existing.sequence) && active.sequence > existing.sequence;
+      const unfinishedHost = !isStale && existing.state === 'failed' && existing.deferredHost;
+      const canContinue = !isStale && (!ownCopy || stat(copyOf(existing.requestId) ?? '')); // its copy may have been deleted by hand
       if (canContinue && (unfinishedHost || ['queued', 'preparing', 'waiting'].includes(existing.state))) {
         if (!unfinishedHost && isPublisherLive(existing.publisher, { isLockTreeDead, bootUuid })) {
           return {
@@ -424,8 +425,9 @@ export function formatUpdateSummary(status) {
     } else if (status.codexDeferredReason) notes.push(status.codexDeferredReason);
     return `Mono обновлён до ${ver}${notes.length ? ` (${notes.join('; ')})` : ''}${status.monoHomeNote ? `. ${status.monoHomeNote}` : ''}`;
   }
-  if (status.state === 'rolled-back') return `Обновление Mono до ${ver} откатилось${status.reason ? `: ${status.reason}` : ''}`;
-  return `Обновление Mono до ${ver}: ${status.state}${status.reason ? ` (${status.reason})` : ''}`;
+  const reason = status.reason ?? status.launchError;
+  if (status.state === 'rolled-back') return `Обновление Mono до ${ver} откатилось${reason ? `: ${reason}` : ''}`;
+  return `Обновление Mono до ${ver}: ${status.state}${reason ? ` (${reason})` : ''}`;
 }
 
 function cleanupRequestLaunchd(realRoot, { requestId, label, plistPath = null, launchMode, uid, launchctl, maxBootoutAttempts }) {
@@ -879,13 +881,30 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
   }
 }
 
+function latestRequestId(realRoot) {
+  const reqsDir = path.join(updatesRootDir(realRoot), 'requests');
+  let best = null;
+  if (stat(reqsDir)?.isDirectory()) {
+    for (const entry of fs.readdirSync(reqsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const st = readRegularJson(path.join(reqsDir, entry.name, 'status.json'));
+      const seq = Number.isInteger(st?.sequence)
+        ? st.sequence
+        : readRegularJson(path.join(reqsDir, entry.name, 'request.json'))?.sequence;
+      if (st && Number.isInteger(seq) && (!best || seq > best.seq)) best = { id: entry.name, seq };
+    }
+  }
+  return best?.id ?? readRegularJson(updateActivePath(realRoot))?.requestId ?? null;
+}
+
 export function readBackgroundUpdateStatus(root, requestId = null) {
   const realRoot = realOrResolved(root);
-  const targetId = requestId ?? readRegularJson(updateActivePath(realRoot))?.requestId ?? null;
+  const targetId = requestId ?? latestRequestId(realRoot);
   if (!targetId) return { code: 1, found: false, state: null, reason: 'активных запросов обновления не найдено' };
   const status = readRegularJson(updateStatusPath(realRoot, targetId));
   if (!status) return { code: 1, found: false, requestId: targetId, state: null, reason: 'запрос обновления не найден: ' + targetId };
-  return { code: 0, found: true, requestId: status.requestId, state: status.state, summary: formatUpdateSummary(status), status };
+  const reason = status.reason ?? status.launchError ?? null;
+  return { code: 0, found: true, requestId: status.requestId, state: status.state, ...(reason ? { reason } : {}), summary: formatUpdateSummary(status), status };
 }
 
 const updateMachinesPath = (root, id) => path.join(updateRequestDir(root, id), 'machines.json');
@@ -915,7 +934,7 @@ export async function readUpdateStatusEverywhere(root, requestId = null, { home 
   const machines = await machineStatuses(sent, { home: realHome, env });
   const { tag } = local.status;
   const commit = local.status.commit ?? sent.find(row => row.commit)?.commit; // unknown here until this machine is installed
-  const isSelected = row => row.selected?.tag === tag && row.selected.commit === commit;
+  const isSelected = row => Boolean(commit) && row.selected?.tag === tag && row.selected.commit === commit;
   const summaryOf = row => (row.state !== 'active' || isSelected(row) ? row.summary : `сейчас выбрана ${row.selected?.tag ?? 'неизвестная версия'}, а не ${tag}`);
   return {
     ...local, machines,

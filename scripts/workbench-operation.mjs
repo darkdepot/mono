@@ -973,16 +973,21 @@ export function publishRollbackPublication({
   return { publication: verified, u4Bundles: [] };
 }
 
-function hashDirectoryTree(dir, base = dir, acc = {}) {
+function hashDirectoryTree(dir, base = dir, acc = {}, kind = null) {
+  const atRoot = dir === base;
   const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    if (kind === 'claude' && atRoot && (
+      (entry.name === '.in_use' && entry.isDirectory()) ||
+      (entry.name === '.orphaned_at' && entry.isFile())
+    )) continue;
     const full = path.join(dir, entry.name);
     const rel = path.relative(base, full);
     if (entry.isSymbolicLink()) {
       acc[rel] = 'symlink:' + fs.readlinkSync(full);
     } else if (entry.isDirectory()) {
-      hashDirectoryTree(full, base, acc);
+      hashDirectoryTree(full, base, acc, kind);
     } else if (entry.isFile()) {
       acc[rel] = sha(fs.readFileSync(full));
     }
@@ -1011,12 +1016,12 @@ export function computePlaceSnapshotSha256(placeDir, { kind = 'claude', workbenc
       const installPaths = [...new Set(ownedEntries.map(e => e.installPath).filter(p => typeof p === 'string' && path.isAbsolute(p)))].sort();
       for (const ip of installPaths) {
         if (!stat(ip)?.isDirectory()) return { ok: false, sha256: null, reason: 'отсутствует папка плагина ' + ip };
-        files['tree:' + ip] = sha(canonical(hashDirectoryTree(ip)));
+        files['tree:' + ip] = sha(canonical(hashDirectoryTree(ip, ip, {}, 'claude')));
       }
     } else {
       const cacheDir = path.join(realPlace, 'plugins/cache/mono-marketplace/mono');
       if (!stat(cacheDir)?.isDirectory()) return { ok: false, sha256: null, reason: 'отсутствует кэш Codex ' + cacheDir };
-      files['codex:cache'] = sha(canonical(hashDirectoryTree(cacheDir)));
+      files['codex:cache'] = sha(canonical(hashDirectoryTree(cacheDir, cacheDir, {}, kind)));
     }
     return { ok: true, sha256: sha(canonical(files)), place: realPlace, kind };
   } catch (error) {

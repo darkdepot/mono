@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
-import { currentName, installerFolder, linkShortName, monoHome, productFolder, restoreOldNames, settleMonoHome } from './mono-home.mjs';
+import { currentName, installerFolder, linkShortName, monoHome, productFolder, restoreOldNames, samePath, settleMonoHome } from './mono-home.mjs';
 export { verifyTree };
 import { readProductCatalogs, recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
@@ -2018,7 +2018,7 @@ async function installMultiPlace(input, overrides = {}) {
       const watcherPaths = new Map(bindings.map(({ product, productRoot }) =>
         [productFolder(products, product), configFile(productRoot)]));
       for (const [dir, config] of Object.entries(options.watcherConfigs)) {
-        if (watcherPaths.has(dir) && config !== watcherPaths.get(dir))
+        if (watcherPaths.has(dir) && !samePath(config, watcherPaths.get(dir)))
           throw new Error('Workbench: watcher config does not match product ' + dir);
       }
       const releaseVerificationCache = new Set();
@@ -2120,10 +2120,10 @@ async function installMultiPlace(input, overrides = {}) {
       // and passed --watcher-config are NOT a reason to start). Snapshot ONLY watchers running right now.
       for (const dir of roots) {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
-        const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => settingsFile(row.config)).filter(value => path.isAbsolute(value ?? '')))];
+        const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => settingsFile(currentName(row.config))).filter(value => path.isAbsolute(value ?? '')))];
         const registered = watcherPaths.get(dir);
         const config = configured ?? registered ?? (recorded.length === 1 ? recorded[0] : null);
-        if (registered && config && (registered !== config || (fs.existsSync(config) && fs.realpathSync(config) !== config)))
+        if (registered && config && (!samePath(registered, config) || (fs.existsSync(config) && fs.realpathSync(config) !== currentName(config))))
           throw new Error('Workbench: watcher config does not match product ' + dir);
         if (path.isAbsolute(config ?? '') && fs.existsSync(config)) {
           if (watcherOwners.has(dir)) checkWatcher(watcherOwners.get(dir), config);

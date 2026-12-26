@@ -10,7 +10,7 @@ import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { defaultReleasesRoot } from './pack-releases.mjs';
 import { machinesFile } from './pack-machines.mjs';
 import { parsePackCliArgs } from './pack-install.mjs';
-import { enqueueUpdateEverywhere, normalizeUpdateRequest, readUpdateStatusEverywhere } from './pack-update.mjs';
+import { enqueueUpdateEverywhere, normalizeUpdateRequest, readUpdateStatusEverywhere, runBackgroundUpdate, updateStatusPath } from './pack-update.mjs';
 import { atomicJson, readJson } from './runtime.mjs';
 
 const TAG = 'v1.2.0';
@@ -213,4 +213,52 @@ test('MONO-1123: the real updater accepts the command sent to a machine and look
     [request.tag, request.commit, request.issue, request.antigravity, request.breaking, request.wave],
     [TAG, f.commit, 'MONO-1', true, true, true]);
   assert.deepEqual(readJson(path.join(request.root, 'landing/release-verification', `${f.tree}.json`)), f.record);
+});
+
+test('MONO-1314: status without --request-id reports latest failed request and second Mac failure after prior success, with installedEverywhere false', async t => {
+  const f = fixture(t);
+  f.list([{ ssh: 'second', path: f.nodeBin }]);
+  // First release succeeds on both machines.
+  const first = await f.enqueue();
+  assert.equal(first.code, 0, JSON.stringify(first));
+  const firstRun = await runBackgroundUpdate({ root: f.root, requestId: first.requestId, home: path.join(f.root, '../../..'), env: { HOME: path.join(f.root, '../../..') } }, {
+    installPack: async () => ({ code: 0, outcome: 'installed', tag: TAG, version: '1.2.0', sha: f.commit, places: [] }),
+  });
+  assert.equal(firstRun.state, 'active');
+  f.select();
+  f.answer({ code: 0, state: 'active', summary: 'Mono обновлён до 1.2.0', selected: f.selected });
+  const okStatus = await f.status();
+  assert.equal(okStatus.installedEverywhere, true);
+
+  // Next request (different issue so new requestId/sequence) fails locally and rolls back on second Mac.
+  const second = await f.enqueue({ issue: 'MONO-2' });
+  assert.equal(second.code, 0, JSON.stringify(second));
+  assert.notEqual(second.requestId, first.requestId);
+  const failedRun = await runBackgroundUpdate({ root: f.root, requestId: second.requestId, home: path.join(f.root, '../../..'), env: { HOME: path.join(f.root, '../../..') } }, {
+    installPack: async () => ({ code: 1, outcome: 'stopped', reason: 'Workbench: watcher config does not match product demo', places: [] }),
+  });
+  assert.equal(failedRun.state, 'failed');
+  f.answer({
+    code: 0,
+    state: 'rolled-back',
+    reason: 'не сошёлся sha256 места /Users/test/.claude',
+    summary: 'Обновление Mono до 1.2.0 откатилось: не сошёлся sha256 места /Users/test/.claude',
+    selected: f.selected,
+  });
+
+  // Calling status WITHOUT requestId must name the latest request, both failure reasons, and installedEverywhere: false.
+  const afterFail = await f.status();
+  assert.equal(afterFail.requestId, second.requestId);
+  assert.equal(afterFail.state, 'failed');
+  assert.equal(afterFail.installedEverywhere, false);
+  assert.match(afterFail.summary, /watcher config does not match/);
+  assert.match(afterFail.summary, /second:.*откатилось.*не сошёлся sha256/);
+  assert.equal(afterFail.machines[0].state, 'rolled-back');
+
+  // Re-enqueueing the same release after failure starts a new request rather than claiming alreadyActive.
+  const retry = await f.enqueue({ issue: 'MONO-2' });
+  assert.equal(retry.started, true);
+  assert.equal(retry.alreadyActive, false);
+  assert.notEqual(retry.requestId, second.requestId);
+  assert.equal(readJson(updateStatusPath(f.root, retry.requestId)).state, 'queued');
 });

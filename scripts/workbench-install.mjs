@@ -17,7 +17,7 @@ import { registrations, selectProduct, checkProduct, checkTeamTargets } from './
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
-import { currentName, currentProduct, sameProduct, installerFolder, monoHome, pastNames } from './mono-home.mjs';
+import { currentName, currentProduct, samePath, sameProduct, installerFolder, monoHome, pastNames } from './mono-home.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -254,7 +254,7 @@ export function beginWorkbench(location, places) {
     const priorRoot = prior?.productRoot ?? null;
     requireState(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(prior?.version) &&
       (priorRoot === null || typeof priorRoot === 'string' && path.isAbsolute(priorRoot)) &&
-      (!priorRoot || !productRoot || priorRoot === productRoot),
+      (!priorRoot || !productRoot || samePath(priorRoot, productRoot)),
       'неизвестный указатель ' + file);
     checkAntigravityPointer(prior, location.home);
     const progress = readJson(path.join(root, 'landing/install', 'v' + prior.version + '.progress.json'));
@@ -291,7 +291,7 @@ function stateOwners(location, entries, prior) {
   for (const binding of [...(prior?.products ?? []).map(row => row.binding), ...entries]) {
     const { product, repository, workspace, teamId, productRoot } = binding;
     if (location.productRoot !== null) {
-      requireState((currentProduct(product) === 'mono') === (productRoot === location.productRoot),
+      requireState((currentProduct(product) === 'mono') === samePath(productRoot, location.productRoot),
         'нельзя сменить владельца состояния установщика');
     }
     const identity = { repository, workspace, teamId };
@@ -316,15 +316,16 @@ function reservations(location, previous, entries) {
   // The records keep the name each was registered with; one product under two of them is still one (MONO-1253).
   const roots = new Map(), products = new Map();
   for (const { product, productRoot, repository, workspace, teamId, anchor, teamName } of all) {
-    requireState(!products.has(productRoot) || sameProduct(products.get(productRoot), product),
+    const key = currentName(productRoot);
+    requireState(!products.has(key) || sameProduct(products.get(key), product),
       'постоянный корень занят другим продуктом ' + productRoot);
-    products.set(productRoot, product);
-    requireState(!roots.has(currentProduct(product)) || roots.get(currentProduct(product)).productRoot === productRoot,
+    products.set(key, product);
+    requireState(!roots.has(currentProduct(product)) || samePath(roots.get(currentProduct(product)).productRoot, productRoot),
       'изменён постоянный корень ' + product);
     roots.set(currentProduct(product), { product, productRoot, repository, workspace, teamId, anchor, teamName });
   }
   for (const { product, checkouts } of entries) {
-    for (const { dir } of checkouts) requireState(!products.has(dir) || sameProduct(products.get(dir), product),
+    for (const { dir } of checkouts) requireState(!products.has(currentName(dir)) || sameProduct(products.get(currentName(dir)), product),
       'копия занимает постоянный корень другого продукта ' + dir);
   }
   const owners = [...roots.values()];
@@ -1093,7 +1094,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   if (before === null) throw new Error(NOT_INSTALLED);
   const ready = JSON.parse(before);
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
-    (ready.productRoot ?? null) === (productRoot ?? null) && ready.packRoot === firstPack(ready, home), 'не подтверждена полная установка');
+    samePath(ready.productRoot ?? null, productRoot ?? null) && ready.packRoot === firstPack(ready, home), 'не подтверждена полная установка');
   checkAntigravityPointer(ready, home);
   const pub = readPublication(root, { home, mode: 'work', allowLegacyPub0: true });
   requireState(Boolean(pub && pub.ready && pub.readySha256 === claudeReadyDigest(before)), 'публикация рабочего корня ещё не готова или повреждена');

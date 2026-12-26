@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { choicesFileOf, configFile, productId, settingsFile } from './settings.mjs';
-import { sameProduct } from './mono-home.mjs';
+import { currentName, sameProduct } from './mono-home.mjs';
 import { isMain, readJson } from './runtime.mjs';
 import { checkLinear } from './workbench-linear.mjs';
 
@@ -80,12 +80,13 @@ function checkout(dir, { repository, anchor }) {
 export function checkWatcher(binding, config) {
   if (!binding) return;
   const { productRoot, repository, product, anchor, teamName } = binding;
-  const file = settingsFile(config);
+  const root = currentName(productRoot);
+  const file = settingsFile(currentName(config));
   regular(file);
   const settings = readJson(file);
-  requireProduct(file === configFile(productRoot) && sameProduct(productId(settings), product) &&
+  requireProduct(file === configFile(root) && sameProduct(productId(settings), product) &&
     (!teamName || settings.linearTeam === teamName), 'watcher config does not match product ' + product);
-  checkout(productRoot, { repository, anchor: anchor ?? 'HEAD' });
+  checkout(root, { repository, anchor: anchor ?? 'HEAD' });
 }
 
 export function checkSettings(binding, raw, mode) {

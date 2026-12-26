@@ -124,7 +124,8 @@ export async function machineStatuses(sent, { home, env = process.env }) {
 ask() { node "$1/scripts/pack-update.mjs" status --root ${remoteRoot(machine)} --request-id ${quote(row.requestId)}; }
 ask "$mono/release-copies/${row.copy}" ||
   ask "$(node -p 'require(process.argv[1]).packRoot' "$mono/releases/current.json")" || true`, env);
-      return { machine: row.machine, requestId: row.requestId, state: status.state, selected: status.selected ?? null, summary: status.summary ?? status.reason };
+      const reason = status.reason ?? status.status?.reason ?? null;
+      return { machine: row.machine, requestId: row.requestId, state: status.state, selected: status.selected ?? null, ...(reason ? { reason } : {}), summary: status.summary ?? reason };
     } catch (error) {
       return { machine: row.machine, requestId: row.requestId, state: null, summary: `состояние неизвестно: ${error.message}` };
     }
