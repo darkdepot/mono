@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Mono Agent Workflow are documented in this file.
+All notable changes to Mono are documented in this file.
 
 This project follows Semantic Versioning. Breaking workflow or adapter contract changes require a major version bump after `v1.0.0`; before `v1.0.0`, they must be called out explicitly in release notes.
 
