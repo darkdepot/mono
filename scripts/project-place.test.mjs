@@ -43,6 +43,27 @@ test('a line inside any fence is not a place line', () => {
   assert.equal(fenced('~~~\n```\n~~~\nПроект идёт в Capy.'), 'capy');
 });
 
+test('MONO-1333: an indented code block (4 spaces or tab) is not a place line, while paragraph continuation still counts', () => {
+  const from = body => projectPlace([comment('c1', '2026-12-21T10:00:00Z', body)]).place;
+  // Indented code blocks at start, after blank line, heading, quote, rule, or fence.
+  assert.equal(from('    Проект идёт в Capy.'), 'mac');
+  assert.equal(from('\tПроект идёт в Capy.'), 'mac');
+  assert.equal(from('   \tПроект идёт в Capy.'), 'mac');
+  assert.equal(from('Пример:\n\n    Проект идёт в Capy.'), 'mac');
+  assert.equal(from('Пример:\n\n\tПроект идёт в Capy.'), 'mac');
+  assert.equal(from('    код\n    Проект идёт в Capy.'), 'mac');
+  assert.equal(from('# Заголовок\n    Проект идёт в Capy.'), 'mac');
+  assert.equal(from('> Цитата\n    Проект идёт в Capy.'), 'mac');
+  assert.equal(from('---\n    Проект идёт в Capy.'), 'mac');
+  assert.equal(from('```text\nкод\n```\n    Проект идёт в Capy.'), 'mac');
+  // 1-3 spaces, paragraph continuation, tight nested list, and line after indented code still count.
+  assert.equal(from('   Проект идёт в Capy.'), 'capy');
+  assert.equal(from('Слова владельца:\n    Проект идёт в Capy.'), 'capy');
+  assert.equal(from('Слова владельца:\n\tПроект идёт в Capy.'), 'capy');
+  assert.equal(from('- Пункт\n  - Вложенный\n    Проект идёт в Capy.'), 'capy');
+  assert.equal(from('    код\nПроект идёт в Capy.'), 'capy');
+});
+
 test('the command reads a saved Linear answer with replies and pages', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-place-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -55,5 +76,59 @@ test('the command reads a saved Linear answer with replies and pages', (t) => {
   const run = spawnSync(process.execPath, [script, first, second], { encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), { place: 'capy', line: 'Проект идёт в Capy.', commentId: 'c2', createdAt: '2026-12-21T11:00:00Z' });
+  // Pages passed in reverse order still produce the same complete answer.
+  const reversed = spawnSync(process.execPath, [script, second, first], { encoding: 'utf8' });
+  assert.equal(reversed.status, 0, reversed.stderr);
+  assert.deepEqual(JSON.parse(reversed.stdout), { place: 'capy', line: 'Проект идёт в Capy.', commentId: 'c2', createdAt: '2026-12-21T11:00:00Z' });
   assert.equal(spawnSync(process.execPath, [script], { encoding: 'utf8' }).status, 2);
+});
+
+test('MONO-1333: incomplete Linear pages fail with code 1 and Russian reason, complete cursor and window sets pass', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-place-pages-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const save = (name, data) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify(data));
+    return file;
+  };
+  const run = (...files) => spawnSync(process.execPath, [script, ...files], { encoding: 'utf8' });
+
+  // Windowed RetrieveEntities response with hasMore: true alone fails.
+  const win1 = save('win-1.json', { entities: [{ id: 'p1', entityName: 'Project', comments: {
+    page: { offset: 0, count: 1, totalCount: 3, hasMore: true }, items: [idea] } }] });
+  const win2More = save('win-2-more.json', { entities: [{ id: 'p1', entityName: 'Project', comments: {
+    page: { offset: 1, count: 1, totalCount: 3, hasMore: true }, items: [comment('c2', '2026-12-21T10:00:00Z', 'Обсуждение')] } }] });
+  const win3Last = save('win-3-last.json', { entities: [{ id: 'p1', entityName: 'Project', comments: {
+    page: { offset: 2, count: 1, totalCount: 3, hasMore: false }, items: [comment('c3', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] } }] });
+
+  for (const args of [[win1], [win1, win2More], [win3Last], [win1, win3Last]]) {
+    const res = run(...args);
+    assert.equal(res.status, 1, `expected exit 1 for ${args.map(f => path.basename(f)).join(',')}, got ${res.status}: ${res.stdout}`);
+    assert.match(res.stderr, /неполн.*страниц|передай.*страниц/i);
+  }
+  const winAll = run(win1, win2More, win3Last);
+  assert.equal(winAll.status, 0, winAll.stderr);
+  assert.equal(JSON.parse(winAll.stdout).place, 'capy');
+
+  // Cursor-based response with hasNextPage: true fails until the last page has hasNextPage: false.
+  const cur1 = save('cur-1.json', { comments: [idea], hasNextPage: true, cursor: 'abc' });
+  const cur2More = save('cur-2-more.json', { comments: [comment('c4', '2026-12-21T10:00:00Z', 'Текст')], hasNextPage: true, cursor: 'def' });
+  const cur2Last = save('cur-2-last.json', { comments: [comment('c5', '2026-12-22T10:00:00Z', PLACE_LINES.capy)], hasNextPage: false });
+
+  for (const args of [[cur1], [cur1, cur2More]]) {
+    const res = run(...args);
+    assert.equal(res.status, 1, `expected exit 1 for ${args.map(f => path.basename(f)).join(',')}`);
+    assert.match(res.stderr, /неполн.*страниц|передай.*страниц/i);
+  }
+  const curAll = run(cur1, cur2Last);
+  assert.equal(curAll.status, 0, curAll.stderr);
+  assert.equal(JSON.parse(curAll.stdout).place, 'capy');
+
+  // Truncated nested replies (page.hasMore: true) also fails.
+  const truncReplies = save('trunc-replies.json', { entities: [{ id: 'p1', entityName: 'Project', comments: {
+    page: { offset: 0, count: 1, totalCount: 1, hasMore: false },
+    items: [{ ...idea, replies: { page: { offset: 0, count: 0, totalCount: 1, hasMore: true }, items: [] } }] } }] });
+  const resReplies = run(truncReplies);
+  assert.equal(resReplies.status, 1, resReplies.stdout);
+  assert.match(resReplies.stderr, /неполн.*страниц|передай.*страниц/i);
 });
