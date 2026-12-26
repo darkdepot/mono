@@ -13,6 +13,7 @@ description: >-
 - `references/project-update.md`: когда и как публиковать апдейт проекта.
 
 Прочитай, когда:
+- `<корень>/references/places.md`: правила чата назвали место работы; найди и прочитай его справку вместо шагов для Mac, иначе работай как обычно.
 - `references/web.md`: затронута цель `vercel`.
 - `references/local.md`: затронута цель `local`.
 - `references/none.md`: затронута цель `none`.

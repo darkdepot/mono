@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежит <!-- count:references -->33<!-- /count --> файла с правилами для скиллов и требованиями к документам.
+summary: В папке references/ лежит <!-- count:references -->35<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -48,7 +48,9 @@ sources:
 | [`settings-check.md`](../../references/settings-check.md) | Проверка настроек и переход на новую версию |
 | [`project-labels.md`](../../references/project-labels.md) | Как выбрать и поставить лейбл проекта по схеме продукта |
 | [`model-policy.md`](../../references/model-policy.md) | Как выбрать модель для каждой роли |
+| [`places.md`](../../references/places.md) | Список мест работы Mono, вопросы справки и как добавить новое место |
 | [`workbench.md`](../../references/workbench.md) | Проверка помощника и цели записи в Linear Workbench |
+| [`capy.md`](../../references/capy.md) | Чем работа Mono в Capy отличается от Mac и какие скрипты не запускать |
 | [`scout-launch.md`](../../references/scout-launch.md) | Как запустить помощника для поиска фактов |
 | [`second-voice.md`](../../references/second-voice.md) | Как получить независимую оценку решения |
 

@@ -13,6 +13,7 @@ description: >-
 - `templates/ship-output.md`
 
 Прочитай, когда:
+- `<корень>/references/places.md`: правила чата назвали место работы; найди и прочитай его справку вместо шагов для Mac, иначе работай как обычно.
 - `AGENTS.md`: на входе в репозиторий.
 - `<корень>/references/worker-contract.md`: диспатч, отчёт и работа с Linear.
 - `<корень>/references/contracts/prd.md`: дрейф PRD.
