@@ -73,8 +73,8 @@ export function currentName(file) {
       const other = PAIRS[0].find(name => name !== parts[i]);
       if (linksTo(at(parts[i]), at(other))) parts[i] = other;
       const entry = at(parts[i]);
-      if (i > 0 && fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        try {
+      if (i > 0) try {
+        if (fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
           const parent = parts.slice(0, i).join(path.sep) || path.sep;
           const real = fs.realpathSync(entry);
           if (fs.lstatSync(real).isDirectory() && monoHome(parent) === real) {
@@ -82,8 +82,8 @@ export function currentName(file) {
             parts.splice(0, i + 1, ...replacement);
             i = replacement.length - 1;
           }
-        } catch { /* broken link: leave as written, monoHome reports it */ }
-      }
+        }
+      } catch { /* broken link or non-path: leave as written, monoHome reports broken links */ }
       continue;
     }
     if (i > 0 && PAIRS[1].includes(parts[i]) && PRODUCT_PARENTS.includes(parts[i - 1])) {

@@ -482,6 +482,16 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   assert.match(parsed.reason, /^Диск с папкой Mono недоступен:/u);
 });
 
+test('MONO-1297: a long comma-separated list with several .mono paths stays unchanged without error', t => {
+  const home = makeHome(t);
+  folder(home, NEW, 'orchestrator/demo');
+  const list = Array.from({ length: 10 }, (_, i) =>
+    path.join(home, NEW, 'orchestrator/demo/qa/MONO-1297', 'a'.repeat(40), 'x'.repeat(180), 'y'.repeat(180), `evidence-${i}.png`)).join(',');
+  assert.ok(list.length > 4096);
+  assert.equal(currentName(list), list);
+  assert.deepEqual(currentNames({ evidence: list, nested: [list] }), { evidence: list, nested: [list] });
+});
+
 test('MONO-1254: a checkout and its git worktree inside the folder work by both paths', t => {
   const home = makeHome(t), at = (...names) => path.join(home, ...names);
   const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
