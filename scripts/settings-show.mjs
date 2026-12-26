@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
-import { configFile, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel, settingsFile } from './settings.mjs';
+import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel, settingsFile } from './settings.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 import { workerLaunch, workerTransport } from './worker-transport.mjs';
@@ -181,9 +181,11 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   for (const [role, hosts] of Object.entries(roles)) for (const [host, view] of Object.entries(hosts))
     if (view.model?.legacy && !legacyModels.some(entry => entry.role === role && entry.model === view.model.resolved))
       legacyModels.push({ role, host, model: view.model.resolved, packModel: view.model.standard });
+  const duplicateWarning = duplicateConfigWarning(worktree ? path.resolve(worktree) : file ? configRepo(path.resolve(file)) : null);
   return {
     file: file ?? (worktree ? configFile(worktree) : null), pack: { root: packRoot, version: version(packRoot) },
-    ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
+    ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}),
+    ...(duplicateWarning ? { warnings: [duplicateWarning] } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
   };
 }
 
@@ -233,6 +235,7 @@ export function renderText(view) {
   const lines = [`Настройки продукта: ${view.file ?? 'переданный файл'} (пак ${view.pack.version ?? 'без версии'})`];
   if (view.profile?.name) lines.push(`Личный профиль: «${view.profile.name}».`);
   if (view.profile?.problem) lines.push(view.profile.problem);
+  for (const warning of view.warnings ?? []) lines.push(`Предупреждение: ${warning}.`);
   if (view.shape === 'old') lines.push('Файл старого вида: работает, устаревшие поля перечислены ниже.');
   if (view.comparison?.available) lines.push(`Сравнение с паком ${view.comparison.version ?? view.comparison.to}.`);
   lines.push('', 'Роли:');

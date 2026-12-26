@@ -1585,6 +1585,16 @@ test('MONO-1254: an update finishes an interrupted move and never touches a fore
   f.moved();
 });
 
+test('MONO-1266: first update with a foreign ~/.mono reports occupied immediately instead of promising a later move', async t => {
+  const f = oldHomeFixture(t);
+  fs.mkdirSync(f.next);
+  fs.writeFileSync(path.join(f.next, 'mine.txt'), 'keep');
+  const first = await f.update('1.2.0');
+  assert.deepEqual(first, { state: 'occupied', note: 'Папка Mono осталась в ~/.mono-agent-workflow: имя ~/.mono занято не Mono' });
+  assert.deepEqual(fs.readdirSync(f.next), ['mine.txt']);
+  f.inPlace();
+});
+
 test('Workbench installs ten profiles: any names, ~/.claude-work with agents linked to ~/.claude, own connectors each, repeat changes nothing', async t => {
   const f = workbenchFixture(t);
   fs.rmSync(f.profiles[1], { recursive: true });

@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, explicitWorkerRoute, isMain, modelFamily, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
-import { CHOICES_FILE, choicesFileOf, configFile, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
+import { CHOICES_FILE, choicesFileOf, configFile, duplicateConfigWarning, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, modelRolesInChoice, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS, CHAT_HOSTS,
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
@@ -678,6 +678,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host });
   result.errors.push(...models.errors);
   result.warnings = [...(inventory?.warnings ?? []), ...models.warnings];
+  const duplicateWarning = duplicateConfigWarning(repo);
+  if (duplicateWarning) result.warnings.push(duplicateWarning);
   const toolsWarning = toolConfigWarning(merged);
   if (toolsWarning) result.warnings.push(toolsWarning);
   const [ordinary, complex] = workers;

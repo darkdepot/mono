@@ -117,9 +117,15 @@ export function settleMonoHome(home, blocked) {
   const exists = file => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
   const real = dir => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
   const [next, old] = PAIRS[0].map(name => path.join(home, name));
+  const occupied = () => {
+    const info = fs.lstatSync(next, { throwIfNoEntry: false });
+    if (!info || linksTo(next, old)) return false;
+    return !info.isDirectory() || fs.readdirSync(next).length > 0;
+  };
   let reason, moved = false;
   if (monoHome(home) === old) {
     if (!real(old)) return { state: 'custom' };
+    if (occupied()) return { state: 'occupied' };
     reason = blocked();
     if (reason) { linkShortName(home); return { state: 'later', reason }; }
     if (!takeShortName(home, PAIRS[0])) return { state: 'occupied' };

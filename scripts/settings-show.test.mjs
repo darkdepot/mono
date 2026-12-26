@@ -237,3 +237,26 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
     assert.ok(JSON.parse(badScale.stdout).errors.some(err => err.includes('linearEstimates.scale')));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('MONO-1266: settings-show warns once when both config files exist and omits warnings with one file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-dual-'));
+  try {
+    const base = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+    const oldFile = scratchFile(dir, { ...base, projectName: 'Ignored Old' });
+    fs.writeFileSync(path.join(dir, '.agents', 'mono.config.json'), JSON.stringify(base, null, 2));
+
+    const text = show('--repo', dir);
+    assert.equal(text.status, 0, text.stderr);
+    const lines = text.stdout.split('\n').filter(line => line.includes('.agents/mono.config.json') && line.includes('.agents/mono-workflow.config.json'));
+    assert.equal(lines.length, 1, text.stdout);
+    assert.match(lines[0], /не читается/);
+
+    const json = JSON.parse(show('--config', oldFile, '--json').stdout);
+    assert.equal(json.warnings?.length, 1);
+    assert.match(json.warnings[0], /\.agents\/mono\.config\.json.*\.agents\/mono-workflow\.config\.json.*не читается/);
+
+    fs.rmSync(oldFile);
+    assert.equal(JSON.parse(show('--repo', dir, '--json').stdout).warnings, undefined);
+    assert.doesNotMatch(show('--repo', dir).stdout, /оба файла настроек/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

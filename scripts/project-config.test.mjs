@@ -628,3 +628,25 @@ test('MONO-978: project config validates linearEstimates.scale without warning a
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MONO-1266: project-config --check warns once when both config files exist and does not fail', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-dual-config-'));
+  try {
+    const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
+    fs.mkdirSync(path.join(root, '.agents'));
+    const nextFile = path.join(root, '.agents/mono.config.json');
+    const oldFile = path.join(root, '.agents/mono-workflow.config.json');
+    fs.writeFileSync(nextFile, JSON.stringify(base));
+    fs.writeFileSync(oldFile, JSON.stringify({ ...base, projectName: 'Ignored Old' }));
+    const both = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    assert.equal(both.status, 0, both.stderr);
+    const hits = both.stdout.split('\n').filter(line => line.includes('.agents/mono.config.json') && line.includes('.agents/mono-workflow.config.json'));
+    assert.equal(hits.length, 1, both.stdout);
+    assert.match(hits[0], /не читается/);
+
+    fs.rmSync(oldFile);
+    const onlyNew = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    assert.equal(onlyNew.status, 0, onlyNew.stderr);
+    assert.doesNotMatch(onlyNew.stdout, /оба файла настроек/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

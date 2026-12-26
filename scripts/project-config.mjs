@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } from "./runtime.mjs";
-import { choicesFileOf, configFile, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, releasePolicy, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
+import { choicesFileOf, configFile, duplicateConfigWarning, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, releasePolicy, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { activeProfile } from "./model-profiles.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
@@ -419,6 +419,8 @@ function checkProject(repo) {
   if (!fs.existsSync(configPath)) {
     failures.push(`Missing project config: ${configPathIn(repo)}`);
   } else {
+    const duplicateWarning = duplicateConfigWarning(repo);
+    if (duplicateWarning) warnings.push(`Warning: ${duplicateWarning}`);
     const config = readJsonConfig(configPath, failures);
     // The pack's own choices for an old-shape file live next to it (MONO-545, U9); the check covers both together.
     const choicesPath = choicesFileOf(configPath), choicesName = path.relative(repo, choicesPath);

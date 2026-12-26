@@ -1139,3 +1139,30 @@ process.stdout.write(JSON.stringify({ installed: filtered }) + '\\n');
   );
   assert.equal(f.bytes(), beforeBytes);
 });
+
+test('MONO-1266: settings-check warns once without failing when both config files exist', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-dual-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const base = { schemaVersion: 1, projectName: 'Dual Fixture', linearTeam: 'Dual', languages: { linear: 'Russian', repo: 'English' }, orchestration: { ship: { greptile: { mode: 'none' } } } };
+  fs.mkdirSync(path.join(dir, '.agents'));
+  const nextFile = path.join(dir, '.agents/mono.config.json');
+  const oldFile = path.join(dir, '.agents/mono-workflow.config.json');
+  fs.writeFileSync(nextFile, JSON.stringify(base, null, 2));
+  fs.writeFileSync(oldFile, JSON.stringify({ ...base, projectName: 'Ignored Old' }, null, 2));
+  const env = { ...process.env, MONO_WORKFLOW_STATE_ROOT: path.join(dir, 'state') };
+  const host = { delivery: () => ({ ok: true }) };
+
+  const checked = await settingsCheck({ repo: dir, env, host, roles: [] });
+  assert.deepEqual(checked.errors, []);
+  const matching = checked.warnings.filter(line => line.includes('.agents/mono.config.json') && line.includes('.agents/mono-workflow.config.json'));
+  assert.equal(matching.length, 1, checked.warnings.join('\n'));
+  assert.match(matching[0], /не читается/);
+
+  const cli = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), '--repo', dir, '--roles', 'scout'], { encoding: 'utf8', env });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /Проверка настроек:.*\.agents\/mono\.config\.json.*\.agents\/mono-workflow\.config\.json.*не читается/);
+
+  fs.rmSync(oldFile);
+  const single = await settingsCheck({ repo: dir, env, host, roles: [] });
+  assert.equal(single.warnings.some(line => /оба файла настроек/.test(line)), false);
+});
