@@ -320,6 +320,42 @@ test('MONO-1259: a resume with a root that does not exist refuses and creates no
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
+test('MONO-1268: after the Mono folder moved, resume names a new attempt instead of a start that cannot reach the review', async t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-stranded-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const old = path.join(home, '.mono-agent-workflow'), root = path.join(old, 'orchestrator/demo'), moved = path.join(home, '.mono/orchestrator/demo');
+  const pack = path.join(home, 'pack'), rounds = path.join(root, 'consumed', `${ISSUE}-a1`, 'rounds');
+  fs.mkdirSync(path.join(pack, 'scripts'), { recursive: true });
+  atomicJson(path.join(root, 'control.json'), { state: 'active' });
+  atomicJson(path.join(root, 'dispatch', `${ISSUE}-a1`, 'spawn.json'), { dispatchArgs: { issue: ISSUE, root, config: '/c.json',
+    snapshot: path.join(old, 'decisions/s'), 'skills-root': path.join(pack, 'skills'), risk: 'tiny', 'approach-changed': 'once' } });
+  atomicJson(path.join(root, 'workers.json'), { [ISSUE]: { issue: ISSUE, stage: 'mono-deliver', transport: 'claude-cli', attempt: 1, packVersion: '0.92.0',
+    surfaceRevision: 6, packRoot: pack, thread_id: 'thread', pid: spawnSync(process.execPath, ['-e', '']).pid } });
+  const round = (ordinal, gate) => {
+    const id = { ordinal, collectionId: `c${ordinal}`, requestDigest: 'd' };
+    atomicJson(path.join(rounds, `${ordinal}.json`), id);
+    atomicJson(path.join(rounds, `${ordinal}.result.json`), { ...id, status: 'done', gate });
+  };
+  // An attempt that may go on is stopped by the next check: this fixture has no launch pins.
+  const goesOn = /missing launch pins/, stranded = /a1 started on Mono 0\.92\.0, which cannot request a review/;
+  const refuses = (reason, folder = moved, extra = {}) => assert.rejects(resumeWorker({ root: folder, issue: ISSUE, resumeFile: '/r.md', ...extra }), reason);
+  await refuses(goesOn, root);
+  fs.renameSync(old, path.join(home, '.mono')); fs.symlinkSync('.mono', old);
+  for (const folder of [moved, root]) await refuses(error => {
+    assert.match(error.message, stranded);
+    const [retire, dispatch] = error.message.split(': node ')[1].split(' && node ');
+    assert.ok(retire.endsWith(`retire.mjs' --root '${moved}' --issue '${ISSUE}' --attempt '1' --mode 'retry'`), retire);
+    assert.ok(dispatch.endsWith(`dispatch.mjs' --issue '${ISSUE}' --root '${moved}' --config '/c.json' --snapshot '${path.join(home, '.mono/decisions/s')}' ` +
+      `--skills-root '${fileURLToPath(new URL('../skills', import.meta.url))}' --risk 'tiny'`), dispatch);
+    return true;
+  }, folder);
+  round(1, 'gate preflight: fail: open findings'); await refuses(stranded);
+  round(2, 'gate preflight: pass: review clean'); await refuses(goesOn);
+  await refuses(stranded, moved, { reviewRetry: true });
+  round(3, 'gate preflight: fail: open findings'); await refuses(stranded);
+  fs.writeFileSync(path.join(pack, 'scripts/mono-home.mjs'), ''); await refuses(goesOn);
+});
+
 test('MONO-623: a Linear write counts only with a matching read-back', () => {
   const call = (tool, data) => JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', server: 'linear', tool,
     status: 'completed', result: { structured_content: data } } });
