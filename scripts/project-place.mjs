@@ -45,9 +45,19 @@ export function projectPlace(comments = []) {
 
 export function placeFromFiles(files) {
   const seen = new Map(), pages = [];
+  let entityId = null;
   for (const file of files) {
     const extracted = extractCommentsPayload(readJson(file));
     if (!extracted) throw new Error(`${file}: нет комментариев проекта в ответе Linear`);
+    if (extracted.entityType && extracted.entityType !== 'Project') {
+      throw new Error(`${file}: в ответе Linear не проект, а ${extracted.entityType}`);
+    }
+    if (extracted.entityId) {
+      if (entityId && extracted.entityId !== entityId) {
+        throw new Error(`${file}: страницы комментариев относятся к разным проектам (${entityId} и ${extracted.entityId})`);
+      }
+      entityId = extracted.entityId;
+    }
     if (extracted.incompleteReplies) {
       throw new Error(`${file}: неполный ответ Linear (у ответов replies есть ещё страницы), передай остальные страницы комментариев`);
     }

@@ -132,3 +132,88 @@ test('MONO-1333: incomplete Linear pages fail with code 1 and Russian reason, co
   assert.equal(resReplies.status, 1, resReplies.stdout);
   assert.match(resReplies.stderr, /неполн.*страниц|передай.*страниц/i);
 });
+
+test('MONO-1336: rejects non-Project entity with filename and Russian reason', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-place-type-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const save = (name, data) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify(data));
+    return file;
+  };
+  const run = (...files) => spawnSync(process.execPath, [script, ...files], { encoding: 'utf8' });
+
+  // Non-Project entity (real RetrieveEntities shape with type and entityName, and type-only).
+  const issueFile = save('issue.json', { entities: [{ id: 'i1', identifier: 'MONO-1336', type: 'Issue', entityName: 'Issue',
+    comments: [comment('c1', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] }] });
+  const issueRes = run(issueFile);
+  assert.equal(issueRes.status, 1, issueRes.stdout);
+  assert.ok(issueRes.stderr.includes(issueFile), issueRes.stderr);
+  assert.match(issueRes.stderr, /не проект.*Issue/i);
+
+  const docFile = save('doc.json', { entities: [{ id: 'd1', type: 'Document',
+    comments: [comment('c1', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] }] });
+  const docRes = run(docFile);
+  assert.equal(docRes.status, 1, docRes.stdout);
+  assert.ok(docRes.stderr.includes(docFile), docRes.stderr);
+  assert.match(docRes.stderr, /не проект.*Document/i);
+});
+
+test('MONO-1336: rejects pages with different known entityId values', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-place-ids-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const save = (name, data) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify(data));
+    return file;
+  };
+  const run = (...files) => spawnSync(process.execPath, [script, ...files], { encoding: 'utf8' });
+
+  const proj1Page1 = save('p1-page-1.json', { entities: [{ id: 'p1', identifier: 'P-MONO-1', type: 'Project', entityName: 'Project', comments: {
+    page: { offset: 0, count: 1, totalCount: 2, hasMore: true }, items: [idea] } }] });
+  const proj2Page2 = save('p2-page-2.json', { entities: [{ id: 'p2', identifier: 'P-MONO-2', type: 'Project', entityName: 'Project', comments: {
+    page: { offset: 1, count: 1, totalCount: 2, hasMore: false }, items: [comment('c2', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] } }] });
+  const mixedRes = run(proj1Page1, proj2Page2);
+  assert.equal(mixedRes.status, 1, mixedRes.stdout);
+  assert.ok(mixedRes.stderr.includes(proj2Page2), mixedRes.stderr);
+  assert.match(mixedRes.stderr, /разн.*проект/i);
+});
+
+test('MONO-1336: accepts normal Project responses with type/entityName and responses without type or id', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-place-ok-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const save = (name, data) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify(data));
+    return file;
+  };
+  const run = (...files) => spawnSync(process.execPath, [script, ...files], { encoding: 'utf8' });
+
+  // Normal Project RetrieveEntities response with both type and entityName passes.
+  const projReal = save('proj-real.json', { entities: [{ id: 'p1', identifier: 'P-MONO-417', type: 'Project', entityName: 'Project', comments: {
+    page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [comment('c3', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] } }] });
+  const projRealRes = run(projReal);
+  assert.equal(projRealRes.status, 0, projRealRes.stderr);
+  assert.equal(JSON.parse(projRealRes.stdout).place, 'capy');
+
+  // Normal Project with type only (without entityName) also passes.
+  const projTypeOnly = save('proj-type-only.json', { entities: [{ id: 'p1', type: 'Project',
+    comments: [comment('c4', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] }] });
+  const projTypeRes = run(projTypeOnly);
+  assert.equal(projTypeRes.status, 0, projTypeRes.stderr);
+  assert.equal(JSON.parse(projTypeRes.stdout).place, 'capy');
+
+  // Responses without type or id keep previous behavior (single and mixed with a typed/id page).
+  const noMeta = save('no-meta.json', { entities: [{ comments: [comment('c5', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] }] });
+  const noMetaRes = run(noMeta);
+  assert.equal(noMetaRes.status, 0, noMetaRes.stderr);
+  assert.equal(JSON.parse(noMetaRes.stdout).place, 'capy');
+
+  const proj1Page1 = save('p1-page-1.json', { entities: [{ id: 'p1', identifier: 'P-MONO-1', type: 'Project', entityName: 'Project', comments: {
+    page: { offset: 0, count: 1, totalCount: 2, hasMore: true }, items: [idea] } }] });
+  const noIdPage2 = save('no-id-page-2.json', { entities: [{ comments: {
+    page: { offset: 1, count: 1, totalCount: 2, hasMore: false }, items: [comment('c6', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] } }] });
+  const partialIdRes = run(proj1Page1, noIdPage2);
+  assert.equal(partialIdRes.status, 0, partialIdRes.stderr);
+  assert.equal(JSON.parse(partialIdRes.stdout).place, 'capy');
+});
