@@ -6,12 +6,18 @@ import { extractCommentsPayload } from './linear-tools.mjs';
 export const PLACE_LINES = Object.freeze({ capy: 'Проект идёт в Capy.', mac: 'Проект идёт на Mac.' });
 const PLACES = new Map(Object.entries(PLACE_LINES).map(([place, line]) => [line, place]));
 
+// A fence closes only on the same mark at least as long, as in idea-gate.mjs.
 function lastPlaceLine(body) {
-  let fenced = false, found = null;
+  let fence = null, found = null;
   for (const raw of String(body ?? '').split(/\r?\n/u)) {
-    const line = raw.trim();
-    if (line.startsWith('```')) fenced = !fenced;
-    else if (!fenced && PLACES.has(line)) found = line;
+    if (fence) {
+      const close = raw.match(/^ {0,3}(`+|~+)[ \t]*$/u)?.[1];
+      if (close && close[0] === fence[0] && close.length >= fence.length) fence = null;
+      continue;
+    }
+    const open = raw.match(/^ {0,3}(`{3,}|~{3,})(.*)$/u);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) fence = open[1];
+    else if (PLACES.has(raw.trim())) found = raw.trim();
   }
   return found;
 }
