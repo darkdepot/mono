@@ -1281,8 +1281,17 @@ export async function runHostVerification(verification, repo, head, evidenceRoot
   }
   return withHostSlot({ ...hostRunPool(), label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
+function openVerificationLog(marker) {
+  const base = marker.replace(/\.running$/, "");
+  for (let n = 1; ; n++) {
+    const log = n === 1 ? `${base}.log` : `${base}-${n}.log`;
+    try { return { log, fd: fs.openSync(log, "wx", 0o644) }; }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
+  }
+}
+
 async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono, darwinUserTemp, releaseMac, unsandboxed }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
-  const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log");
+  const marker = hostRunMarker(evidenceRoot, collectionId);
   let checkout = null;
   let warmSlot = null;
   let warmMount = null;
@@ -1291,7 +1300,7 @@ async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mo
   let opened;
   try { openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: state => { opened = state; onMarker?.(state); } }); }
   catch (error) { if (error.code === "EHOSTRUN") return { command, args, host: true, head, exitCode: null, busy: error.message }; throw error; }
-  const fd = fs.openSync(log, "w", 0o644);
+  const { log, fd } = openVerificationLog(marker);
   const startedAt = Date.now();
   let tempRoot;
   // The wrapper leads the group and runs the command only after "go": the group is durable in the marker first,

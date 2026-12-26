@@ -10,8 +10,8 @@ import { COUNTERCHECK_ROUND_LIMIT, nextRound, showRound } from "./orchestrator/r
 import { execFileSync } from "node:child_process";
 import { digest, REVIEW_PRODUCER } from "./runtime.mjs";
 import { workerTiming } from "./timing.mjs";
-import { reviewContext, reviewHistory, verifyPreflight } from "./gate.mjs";
-import { evidenceSnapshot, evidenceTouched, spentRounds } from "./review-rounds.mjs";
+import { reviewContext, reviewHistory, runHostVerification, verifyPreflight } from "./gate.mjs";
+import { evidenceSnapshot, evidenceTouched, settleHostRun, spentRounds } from "./review-rounds.mjs";
 import { copyPluginFixture } from "./plugin-fixture.mjs";
 import { fixtureGitEnv } from "./fixtures/workbench.mjs";
 import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
@@ -265,4 +265,54 @@ test("MONO-1263: dispatch shows real spent rounds without refusing, and rounds.m
   assert.equal(runCli("void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "9", "--reason", "bug", "--evidence", "https://example.com/1").status, 1);
   assert.equal(runCli("void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "1", "--reason", "bug", "--evidence", "not-a-url").status, 1);
   assert.equal(runCli("void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "1", "--reason", "   ", "--evidence", "https://example.com/1").status, 1);
+});
+
+test("MONO-1285: repeat round on the same commit keeps the voided round's verification log intact", async (t) => {
+  const f = deliveryFixture(t, { risk: "risky" });
+  const prevCache = process.env.MONO_SANDBOX_PROBE_CACHE;
+  process.env.MONO_SANDBOX_PROBE_CACHE = path.join(f.root, "sandbox-probe.json");
+  t.after(() => {
+    if (prevCache === undefined) delete process.env.MONO_SANDBOX_PROBE_CACHE;
+    else process.env.MONO_SANDBOX_PROBE_CACHE = prevCache;
+  });
+
+  const a1 = JSON.parse(f.dispatch().stdout);
+  const wt = path.join(f.repo, ".worktrees", f.issue);
+  writeFile(path.join(wt, "work.txt"), "same-head\n");
+  f.git(wt, "add", "work.txt");
+  f.git(wt, "commit", "-m", "round 1 commit");
+  const head = f.git(wt, "rev-parse", "HEAD");
+  const collectionId = `preflight-collect:${head}:1`;
+
+  const r1 = await runHostVerification(
+    { command: process.execPath, args: ["-e", "console.log('VOIDED_ROUND_EVIDENCE')"], noSlot: true },
+    wt, head, f.evidence, collectionId, a1.pins.file,
+  );
+  settleHostRun(f.evidence, collectionId, a1.pins.file);
+  assert.equal(r1.exitCode, 0, fs.readFileSync(r1.log, "utf8"));
+  f.sealSpent(a1.pins, {
+    head, round: 1, runId: "11111111-1111-4111-8111-111111111111",
+    recordedAt: "2026-12-26T11:00:01Z",
+    findings: [{ key: "f-1", status: "unresolved", title: "Mono bug" }],
+  });
+
+  const voidRes = runCli("void", "--root", f.root, "--issue", f.issue, "--attempt", "1", "--round", "1",
+    "--reason", "Сбой самого Mono", "--evidence", "https://linear.app/darkdepot/issue/MONO-1285");
+  assert.equal(voidRes.status, 0, voidRes.stderr + voidRes.stdout);
+
+  // Repeat round on the exact same commit and collectionId in a new attempt.
+  atomicJson(path.join(f.root, "workers.json"), {});
+  const a2 = JSON.parse(f.dispatch("--approach-changed", "Повтор после void").stdout);
+  const r2 = await runHostVerification(
+    { command: process.execPath, args: ["-e", "console.log('REPEAT_ROUND_OUTPUT')"], noSlot: true },
+    wt, head, f.evidence, collectionId, a2.pins.file,
+  );
+  settleHostRun(f.evidence, collectionId, a2.pins.file);
+  assert.equal(r2.exitCode, 0, fs.readFileSync(r2.log, "utf8"));
+
+  assert.notEqual(r2.log, r1.log, "repeat round must not reuse the voided round's log path");
+  const voidedLog = fs.readFileSync(r1.log, "utf8");
+  assert.match(voidedLog, /VOIDED_ROUND_EVIDENCE/);
+  assert.doesNotMatch(voidedLog, /REPEAT_ROUND_OUTPUT/);
+  assert.match(fs.readFileSync(r2.log, "utf8"), /REPEAT_ROUND_OUTPUT/);
 });
