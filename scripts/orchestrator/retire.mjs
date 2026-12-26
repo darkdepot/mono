@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { currentName, sameBinding, sameProduct } from "../mono-home.mjs";
-import { configRepo, sameSettingsFile } from "../settings.mjs";
+import { configRepo, settingsFile } from "../settings.mjs";
 import crypto from "node:crypto";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -363,7 +363,7 @@ export function isRepoWorktree(repo, worktree) {
   try {
     repo = path.resolve(repo);
     worktree = path.resolve(worktree);
-    if (!fs.lstatSync(repo).isDirectory() || !fs.lstatSync(worktree).isDirectory()) return false;
+    if (!fs.statSync(repo).isDirectory() || !fs.lstatSync(worktree).isDirectory()) return false;
     const realRepo = fs.realpathSync(repo), realWorktree = fs.realpathSync(worktree);
     const repoInfo = gitRevParse(realRepo, "--show-toplevel", "--absolute-git-dir", "--git-common-dir");
     const wtInfo = gitRevParse(realWorktree, "--show-toplevel", "--absolute-git-dir", "--git-common-dir");
@@ -558,6 +558,19 @@ export function finalize(options, receipt, runtimeOptions = {}) {
   }, runtimeOptions.registryLockOptions);
   return summary(receipt);
 }
+// Resolves the deepest existing prefix of an absolute path via realpathSync; returns null on invalid paths, `..`, or broken links.
+function realPath(target) {
+  if (typeof target !== "string" || !path.isAbsolute(target) || target.includes("\0") || target.split(path.sep).includes("..")) return null;
+  const resolved = path.resolve(target);
+  for (let p = resolved; ; p = path.dirname(p)) {
+    if (present(p)) {
+      let real; try { real = fs.realpathSync(p); } catch { return null; }
+      const tail = path.relative(p, resolved);
+      return tail ? path.join(real, tail) : real;
+    }
+    if (p === path.dirname(p)) return resolved;
+  }
+}
 // Check both the live entry and the crash-recovery plan under the same
 // locks, before signalling a process, moving reports or dropping an entry.
 // 0.73.0 pins already had the product, root and repository.
@@ -569,31 +582,48 @@ function checkRetirement(owner, options, files, entry, plan) {
   const allowed = ok => {
     if (!ok) refuse('Workbench, ' + owner.product + ' / retire: другая попытка. Сверьте продукт, рабочую копию и сохранённый план');
   };
-  const physical = folder => {
-    for (let p = folder; p !== path.dirname(p); p = path.dirname(p)) {
-      if (present(p)) {
-        let real; try { real = fs.realpathSync(p); } catch { allowed(false); }
-        allowed(real === p);
-        break;
-      }
-    }
+  const realRoot = realPath(root);
+  const realProductRoot = realPath(owner.productRoot);
+  const realWorktree = realPath(worktree);
+  const realConfig = realPath(settingsFile(owner.config));
+  allowed(Boolean(realRoot && realProductRoot && realWorktree && realConfig));
+  const expectedUnder = (base, realBase, target) => {
+    const rel = path.relative(base, target);
+    if (!rel) return realBase;
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    return path.join(realBase, rel);
+  };
+  const physical = (folder, base = root, realBase = realRoot) => {
+    const expected = expectedUnder(base, realBase, folder);
+    allowed(Boolean(expected && realPath(folder) === expected));
   };
   function check(row) {
     allowed(row?.stage === "mono-deliver" && row.issue === issue && row.attempt === attempt &&
-      sameProduct(row.product_name, owner.product) && sameSettingsFile(row.config, owner.config) && row.worktree === worktree &&
-      currentName(row.dispatchFile) === path.join(dir, "dispatch.md") && currentName(row.pins?.file) === file);
+      sameProduct(row.product_name, owner.product) &&
+      realPath(settingsFile(row.config)) === realConfig &&
+      realPath(row.worktree) === realWorktree &&
+      realPath(currentName(row.dispatchFile)) === expectedUnder(root, realRoot, path.join(dir, "dispatch.md")) &&
+      realPath(currentName(row.pins?.file)) === expectedUnder(root, realRoot, file));
     physical(file);
     const data = fs.readFileSync(file);
     allowed(crypto.createHash("sha256").update(data).digest("hex") === row.pins.digest);
     const pins = JSON.parse(data);
-    allowed(sameProduct(pins.product, owner.product) && path.resolve(currentName(pins.root)) === root && pins.worktree === worktree &&
+    allowed(sameProduct(pins.product, owner.product) &&
+      realPath(currentName(pins.root)) === realRoot &&
+      realPath(pins.worktree) === realWorktree &&
       pins.shipRepo?.toLowerCase() === owner.workbench.repository &&
       (!pins.workbench || sameBinding(pins.workbench.binding, owner.workbench)));
   }
   const sources = { reports: path.join(root, "reports"), fallback: path.join(worktree, ".orchestrator") };
-  for (const folder of [...Object.values(sources), files.archive]) physical(folder);
+  const realSources = {
+    reports: expectedUnder(root, realRoot, sources.reports),
+    fallback: expectedUnder(worktree, realWorktree, sources.fallback),
+  };
+  physical(sources.reports);
+  physical(sources.fallback, worktree, realWorktree);
+  physical(files.archive);
   if (present(worktree)) {
-    allowed(isRepoWorktree(owner.productRoot, worktree));
+    allowed(isRepoWorktree(realProductRoot, worktree));
     if (present(sources.fallback)) allowed(fs.lstatSync(sources.fallback).isDirectory());
   }
   if (entry?.attempt === attempt) check(entry);
@@ -602,10 +632,12 @@ function checkRetirement(owner, options, files, entry, plan) {
   check(plan.entry);
   if (entry?.attempt === attempt) allowed(canonical(entry) === canonical(plan.entry));
   for (const move of plan.moves) {
-    const name = path.basename(move.from);
-    allowed(name.startsWith(issue + "-") && Object.entries(sources).some(([place, source]) =>
-      move.from === path.join(source, name) && move.to === path.join(files.archive, place, name)));
-    physical(path.dirname(move.to));
+    const name = typeof move?.from === "string" ? path.basename(move.from) : "";
+    allowed(name.startsWith(issue + "-") && typeof move.to === "string" &&
+      path.join(path.dirname(move.from), name) === move.from && path.join(path.dirname(move.to), name) === move.to &&
+      Object.entries(realSources).some(([place, realSource]) =>
+        realPath(path.dirname(move.from)) === realSource &&
+        realPath(path.dirname(move.to)) === expectedUnder(root, realRoot, path.join(files.archive, place))));
   }
 }
 

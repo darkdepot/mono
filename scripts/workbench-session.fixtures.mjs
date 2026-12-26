@@ -1574,6 +1574,151 @@ test('MONO-862 Workbench retirement checks worktree Git ownership before reading
   assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
 });
 
+test('MONO-1264 Workbench retirement follows a symlink to the task own worktree and refuses foreign or other-task targets', t => {
+  const f = fixture(t, 'claude');
+  const worktreesDir = path.join(f.cwd, '.worktrees');
+  const worktree = path.join(worktreesDir, task.id);
+  const registry = path.join(f.root, 'workers.json');
+  f.env.WB_FIXTURE_RETIRE = '1';
+  const git = (cwd, ...args) => {
+    const out = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args], { env: fixtureGitEnv, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr + out.stdout);
+    return out.stdout.trim();
+  };
+  const prepareAttempt = (attempt, { wt = worktree, cfg = f.file } = {}) => {
+    const dir = path.join(f.root, `dispatch/${task.id}-a${attempt}`);
+    const file = write(path.join(dir, 'pins.json'), { worktree: wt, product: 'demo', root: f.root, shipRepo: 'sample-0/app' });
+    const entry = { stage: 'mono-deliver', issue: task.id, attempt, product_name: 'demo', config: cfg,
+      worktree: wt, dispatchFile: path.join(dir, 'dispatch.md'),
+      pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
+    write(registry, { [task.id]: entry });
+    const report = write(path.join(f.root, `reports/${task.id}-a${attempt}.json`), { attempt });
+    const run = () => f.run([path.join(pack, 'scripts/orchestrator/retire.mjs'), '--root', f.root, '--issue', task.id,
+      '--attempt', String(attempt), '--mode', 'retry', '--inner']);
+    return { entry, report, run };
+  };
+
+  // 1. Symlinked .worktrees leading to the task's own linked worktree: retires cleanly (both present and already removed).
+  const extWorktrees = path.join(f.root, 'ext-worktrees');
+  fs.mkdirSync(extWorktrees, { recursive: true });
+  fs.symlinkSync(extWorktrees, worktreesDir);
+  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-1-link', worktree);
+  const ownFallback1 = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { own: 1 });
+  const a1 = prepareAttempt(1);
+  const ok1 = a1.run();
+  assert.equal(ok1.status, 0, ok1.stderr + ok1.stdout);
+  assert.equal(fs.existsSync(ownFallback1), false);
+  assert.equal(fs.existsSync(a1.report), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a1/retired/fallback/${task.id}-a1.json`), 'utf8')), { own: 1 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
+
+  // Absent worktree under symlinked .worktrees also retires cleanly.
+  git(f.cwd, 'worktree', 'remove', '--force', worktree);
+  const a2 = prepareAttempt(2);
+  const ok2 = a2.run();
+  assert.equal(ok2.status, 0, ok2.stderr + ok2.stdout);
+  assert.equal(fs.existsSync(a2.report), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
+
+  // 2. Saved entry/pins referencing the task's own worktree through a symlinked repo path: retires cleanly.
+  fs.rmSync(worktreesDir, { force: true });
+  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-1-real', worktree);
+  const linkRepo = path.join(f.root, 'repo-link');
+  fs.symlinkSync(f.cwd, linkRepo);
+  const linkedWorktree = path.join(linkRepo, '.worktrees', task.id);
+  const linkedOldConfig = path.join(linkRepo, '.agents', 'mono-workflow.config.json');
+  const ownFallback3 = write(path.join(worktree, '.orchestrator', `${task.id}-a3.json`), { own: 3 });
+  const a3 = prepareAttempt(3, { wt: linkedWorktree, cfg: linkedOldConfig });
+  const ok3 = a3.run();
+  assert.equal(ok3.status, 0, ok3.stderr + ok3.stdout);
+  assert.equal(fs.existsSync(ownFallback3), false);
+  assert.equal(fs.existsSync(a3.report), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a3/retired/fallback/${task.id}-a3.json`), 'utf8')), { own: 3 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
+
+  // 2b. Crash-recovery retire-plan.json referencing the same symlinked own worktree also finishes cleanly.
+  const ownFallback3b = write(path.join(worktree, '.orchestrator', `${task.id}-a8.json`), { own: 'replay' });
+  const a8 = prepareAttempt(8, { wt: linkedWorktree, cfg: linkedOldConfig });
+  write(path.join(f.root, `consumed/${task.id}-a8/retire-plan.json`), {
+    issue: task.id, attempt: 8, mode: 'retry', entry: a8.entry, verdict: { head: null, run: null, rolledBack: [] },
+    stopped: [], left: [], moves: [
+      { from: path.join(linkedWorktree, '.orchestrator', `${task.id}-a8.json`),
+        to: path.join(f.root, `consumed/${task.id}-a8/retired/fallback/${task.id}-a8.json`),
+        digest: createHash('sha256').update(fs.readFileSync(ownFallback3b)).digest('hex') },
+    ],
+  });
+  const ok8 = a8.run();
+  assert.equal(ok8.status, 0, ok8.stderr + ok8.stdout);
+  assert.equal(fs.existsSync(ownFallback3b), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a8/retired/fallback/${task.id}-a8.json`), 'utf8')), { own: 'replay' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
+
+  // 3. Symlinked .worktrees pointing to a foreign directory: refused and foreign files remain untouched.
+  git(f.cwd, 'worktree', 'remove', '--force', worktree);
+  fs.rmSync(worktreesDir, { recursive: true, force: true });
+  const foreignParent = path.join(f.root, 'foreign-parent');
+  const foreignTarget = path.join(foreignParent, task.id);
+  const foreignKeep = write(path.join(foreignTarget, 'keep.txt'), 'foreign-data');
+  const foreignFallback = write(path.join(foreignTarget, '.orchestrator', `${task.id}-a4.json`), { foreign: true });
+  fs.symlinkSync(foreignParent, worktreesDir);
+  const a4 = prepareAttempt(4);
+  let res = a4.run();
+  assert.equal(res.status, 2, res.stderr + res.stdout);
+  assert.match(res.stdout, /другая попытка/);
+  assert.equal(fs.readFileSync(foreignKeep, 'utf8'), 'foreign-data');
+  assert.deepEqual(JSON.parse(fs.readFileSync(foreignFallback, 'utf8')), { foreign: true });
+  assert.equal(fs.existsSync(a4.report), true);
+  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 4);
+
+  // 4. Symlink at .worktrees/Q-1 pointing to another task's worktree (Q-2): refused and Q-2 remains untouched.
+  fs.rmSync(worktreesDir, { force: true });
+  const otherTask = path.join(worktreesDir, 'Q-2');
+  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-2-keep', otherTask);
+  const otherKeep = write(path.join(otherTask, 'work.txt'), 'q2-work');
+  const otherFallback = write(path.join(otherTask, '.orchestrator', `${task.id}-a4.json`), { other: 'Q-2' });
+  fs.symlinkSync(otherTask, worktree);
+  res = a4.run();
+  assert.equal(res.status, 2, res.stderr + res.stdout);
+  assert.match(res.stdout, /другая попытка/);
+  assert.equal(fs.readFileSync(otherKeep, 'utf8'), 'q2-work');
+  assert.deepEqual(JSON.parse(fs.readFileSync(otherFallback, 'utf8')), { other: 'Q-2' });
+  assert.equal(fs.existsSync(a4.report), true);
+  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 4);
+
+  // 5. Saved entry/pins pointing via symlink to a foreign folder or another task: refused, target untouched.
+  fs.rmSync(worktree, { force: true });
+  const linkForeign = path.join(f.root, 'foreign-link');
+  fs.symlinkSync(foreignTarget, linkForeign);
+  const a5 = prepareAttempt(5, { wt: linkForeign });
+  res = a5.run();
+  assert.equal(res.status, 2, res.stderr + res.stdout);
+  assert.match(res.stdout, /другая попытка/);
+  assert.equal(fs.readFileSync(foreignKeep, 'utf8'), 'foreign-data');
+  assert.deepEqual(JSON.parse(fs.readFileSync(foreignFallback, 'utf8')), { foreign: true });
+  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 5);
+
+  const a6 = prepareAttempt(6, { wt: path.join(linkRepo, '.worktrees', 'Q-2') });
+  res = a6.run();
+  assert.equal(res.status, 2, res.stderr + res.stdout);
+  assert.match(res.stdout, /другая попытка/);
+  assert.equal(fs.readFileSync(otherKeep, 'utf8'), 'q2-work');
+  assert.deepEqual(JSON.parse(fs.readFileSync(otherFallback, 'utf8')), { other: 'Q-2' });
+  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 6);
+
+  // 6. Symlink inside state root (retired archive pointing outside): refused and target untouched.
+  const outsideArchive = path.join(f.root, 'outside-archive');
+  const archiveKeep = write(path.join(outsideArchive, 'keep.txt'), 'archive-keep');
+  fs.mkdirSync(path.join(f.root, `consumed/${task.id}-a7`), { recursive: true });
+  fs.symlinkSync(outsideArchive, path.join(f.root, `consumed/${task.id}-a7/retired`));
+  const a7 = prepareAttempt(7);
+  res = a7.run();
+  assert.equal(res.status, 2, res.stderr + res.stdout);
+  assert.match(res.stdout, /другая попытка/);
+  assert.equal(fs.readFileSync(archiveKeep, 'utf8'), 'archive-keep');
+  assert.equal(fs.existsSync(a7.report), true);
+  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 7);
+});
+
 function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, includeAgyInReady = true, outside = false, codex: inCodex = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-wb-')));
   if (dispatch) guardScratch(home);
