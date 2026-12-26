@@ -8,12 +8,34 @@ import { isDeepStrictEqual } from 'node:util';
 
 // The installed resolve.mjs files embed this function as text (monoHomeSource), so it relies only on fs, os and path.
 export function monoHome(home = os.homedir()) {
-  const real = dir => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+  const linksTo = (file, target) => {
+    try { return path.resolve(path.dirname(file), fs.readlinkSync(file)) === path.resolve(target); } catch { return false; }
+  };
+  const targetDir = dir => {
+    const info = lstat(dir);
+    if (!info) return null;
+    if (info.isDirectory()) return dir;
+    if (!info.isSymbolicLink()) return null;
+    try {
+      const real = fs.realpathSync(dir);
+      return fs.lstatSync(real).isDirectory() ? real : null;
+    } catch { return null; }
+  };
   const old = path.join(home, '.mono-agent-workflow'), next = path.join(home, '.mono');
-  if (real(next) && real(path.join(next, 'orchestrator'))) return next;
-  const found = fs.lstatSync(old, { throwIfNoEntry: false });
-  if (!found || (found.isSymbolicLink() && path.resolve(home, fs.readlinkSync(old)) === path.resolve(next))) return next;
-  return old;
+  const nextDir = !linksTo(next, old) ? targetDir(next) : null;
+  if (nextDir && lstat(path.join(nextDir, 'orchestrator'))?.isDirectory()) return nextDir;
+  const oldInfo = lstat(old);
+  const chosen = !oldInfo || linksTo(old, next) ? next : old;
+  const info = lstat(chosen);
+  if (info?.isSymbolicLink()) {
+    let real;
+    try { real = fs.realpathSync(chosen); } catch {
+      throw new Error(`Диск с папкой Mono недоступен: папка по ссылке ${chosen} не найдена`);
+    }
+    if (fs.lstatSync(real).isDirectory()) return real;
+  }
+  return chosen;
 }
 export const monoHomeSource = monoHome.toString();
 
@@ -40,16 +62,38 @@ export function productFolder(parent, product) {
 export const folderProduct = folder => currentProduct(path.basename(folder));
 export const installerFolder = home => productFolder(path.join(monoHome(home), 'orchestrator'), PAIRS[1][1]);
 
-// Rewrites a path that goes through Mono's own link to the real folder name. Any other link stays as written.
+// Rewrites a path that goes through Mono's own link or the user's symlinked Mono folder to the real folder path.
+// Any link inside the folder stays as written.
 export function currentName(file) {
   if (typeof file !== 'string' || !file.includes('.mono')) return file;
   const parts = file.split(path.sep);
+  let homeEnd = -1;
   for (let i = 0; i < parts.length; i++) {
-    const pair = isMonoHomeName(parts[i]) ? PAIRS[0]
-      : PAIRS[1].includes(parts[i]) && PRODUCT_PARENTS.includes(parts[i - 1]) && isMonoHomeName(parts[i - 2]) ? PAIRS[1] : null;
-    if (!pair) continue;
-    const at = name => [...parts.slice(0, i), name].join(path.sep), other = pair.find(name => name !== parts[i]);
+    if (!isMonoHomeName(parts[i])) continue;
+    const at = name => [...parts.slice(0, i), name].join(path.sep);
+    const other = PAIRS[0].find(name => name !== parts[i]);
     if (linksTo(at(parts[i]), at(other))) parts[i] = other;
+    const entry = at(parts[i]);
+    if (i > 0 && fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      try {
+        const parent = parts.slice(0, i).join(path.sep) || path.sep;
+        const real = fs.realpathSync(entry);
+        if (fs.lstatSync(real).isDirectory() && monoHome(parent) === real) {
+          const replacement = real.split(path.sep);
+          parts.splice(0, i + 1, ...replacement);
+          homeEnd = replacement.length - 1;
+          break;
+        }
+      } catch { /* broken link: leave as written, monoHome reports it */ }
+    }
+    homeEnd = i;
+    break;
+  }
+  const prodIdx = homeEnd >= 0 ? homeEnd + 2 : -1;
+  if (prodIdx > 0 && prodIdx < parts.length && PRODUCT_PARENTS.includes(parts[homeEnd + 1]) && PAIRS[1].includes(parts[prodIdx])) {
+    const at = name => [...parts.slice(0, prodIdx), name].join(path.sep);
+    const other = PAIRS[1].find(name => name !== parts[prodIdx]);
+    if (linksTo(at(parts[prodIdx]), at(other))) parts[prodIdx] = other;
   }
   return parts.join(path.sep);
 }
@@ -67,9 +111,23 @@ export function formerName(file) {
 
 // Every name a product folder could have when a digest was taken over it: now, before the move, halfway by the update
 // that finished an interrupted move, or the short name inside a home that still had the old one.
-export function pastNames(folder) {
+export function pastNames(folder, home = os.homedir()) {
   const former = formerName(folder);
-  return [...new Set([folder, former, path.join(path.dirname(folder), path.basename(former)), path.join(path.dirname(former), path.basename(folder))])];
+  const names = new Set([folder, former, path.join(path.dirname(folder), path.basename(former)), path.join(path.dirname(former), path.basename(folder))]);
+  if (home) {
+    for (const name of PAIRS[0]) {
+      const link = path.join(home, name);
+      let real;
+      try { if (fs.lstatSync(link).isSymbolicLink()) real = fs.realpathSync(link); } catch { continue; }
+      if (!real || !folder.startsWith(real + path.sep)) continue;
+      const aliased = link + folder.slice(real.length);
+      const aliasedFormer = formerName(aliased);
+      names.add(aliased);
+      names.add(aliasedFormer);
+      names.add(path.join(path.dirname(aliased), path.basename(aliasedFormer)));
+    }
+  }
+  return [...names];
 }
 
 // The same for every path inside a saved record. Records keep the names they were written with, so compare copies.
@@ -122,8 +180,10 @@ export function settleMonoHome(home, blocked) {
     if (!info || linksTo(next, old)) return false;
     return !info.isDirectory() || fs.readdirSync(next).length > 0;
   };
+  const active = monoHome(home);
+  if (active !== next && active !== old) return { state: 'custom' };
   let reason, moved = false;
-  if (monoHome(home) === old) {
+  if (active === old) {
     if (!real(old)) return { state: 'custom' };
     if (occupied()) return { state: 'occupied' };
     reason = blocked();
@@ -157,14 +217,23 @@ export function restoreOldNames(home) {
 
 // The same rule for a shell on another machine: sets $mono and $installer, creates nothing, works under `set -eu`.
 export const monoHomeShell = `mono="$HOME/.mono" old="$HOME/.mono-agent-workflow"
-if [ ! -d "$mono/orchestrator" ] || [ -L "$mono" ] || [ -L "$mono/orchestrator" ]; then
+mono_to_old=0
+case "$(readlink "$mono" 2>/dev/null || :)" in .mono-agent-workflow|"$old") mono_to_old=1 ;; esac
+if [ "$mono_to_old" = 1 ] || [ ! -d "$mono/orchestrator" ] || [ -L "$mono/orchestrator" ]; then
   if [ -e "$old" ] || [ -L "$old" ]; then
-    case "$(readlink "$old" || :)" in .mono|"$mono") ;; *) mono="$old" ;; esac
+    case "$(readlink "$old" 2>/dev/null || :)" in .mono|"$mono") ;; *) mono="$old" ;; esac
+  fi
+fi
+if [ -L "$mono" ]; then
+  if [ -d "$mono" ]; then
+    mono="$(cd -P -- "$mono" && pwd -P)"
+  elif [ ! -e "$mono" ]; then
+    printf '%s\\n' "Диск с папкой Mono недоступен: папка по ссылке $mono не найдена" >&2; exit 1
   fi
 fi
 installer="$mono/orchestrator/mono" old="$mono/orchestrator/mono-agent-workflow"
 if [ -e "$old" ] || [ -L "$old" ]; then
-  case "$(readlink "$old" || :)" in mono|"$installer") ;; *) installer="$old" ;; esac
+  case "$(readlink "$old" 2>/dev/null || :)" in mono|"$installer") ;; *) installer="$old" ;; esac
 fi`;
 
 // `node scripts/mono-home.mjs` prints the Mono folder of this machine, with `installer` the installer folder in it.

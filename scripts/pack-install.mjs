@@ -1216,9 +1216,7 @@ function readVerifiedProcesses(processes, { uid = process.getuid(), delays = PRO
 }
 
 async function installMultiPlace(input, overrides = {}) {
-  restoreOldNames(input.home ?? os.homedir());
-  const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...withCurrentRoots(input) };
-  options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [currentName(dir), settingsFile(file)]));
+  const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
   const host = { processes: processTable, cwdOf, stopWatcher, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
@@ -1274,6 +1272,9 @@ async function installMultiPlace(input, overrides = {}) {
     return releases.get(tag);
   };
   try {
+    restoreOldNames(options.home);
+    Object.assign(options, withCurrentRoots(options));
+    options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [currentName(dir), settingsFile(file)]));
     // Bind pre-opened detached operation BEFORE any tag/repo/config check so early failures
     // record their reason and close the operation instead of leaving it stuck in `waiting`.
     if (options.operationId) {
@@ -3373,6 +3374,7 @@ export async function installAntigravity(input, overrides = {}) {
     })
     : action());
   try {
+    monoHome(options.home);
     if (!options.config) {
       options.home = resolvedLocation(path.resolve(options.home));
       if (options.root) {
@@ -3836,11 +3838,11 @@ export async function installPack(input, overrides = {}) {
     }
   }
   if (!input?.checkAdmission && !input?._fromPackUpdate && !outcomeResult.openOperationId && input?.mode !== 'rollback') {
-    const drainRoot = input?.root
-      ? resolvedLocation(path.resolve(input.root))
-      : workbenchStateRoot(input?.home ?? os.homedir());
-    if (fs.existsSync(path.join(drainRoot, 'workbench/updates/requests'))) {
-      try {
+    try {
+      const drainRoot = input?.root
+        ? resolvedLocation(path.resolve(input.root))
+        : workbenchStateRoot(input?.home ?? os.homedir());
+      if (fs.existsSync(path.join(drainRoot, 'workbench/updates/requests'))) {
         const { drainPendingBackgroundUpdates } = await import('./pack-update.mjs');
         const drained = await drainPendingBackgroundUpdates(drainRoot, {
           home: input?.home ?? os.homedir(),
@@ -3850,8 +3852,8 @@ export async function installPack(input, overrides = {}) {
           ...(input?._drainOverrides ?? {}),
         });
         if (drained.length) outcomeResult.drainedUpdates = drained;
-      } catch { /* best effort: direct install outcome stands */ }
-    }
+      }
+    } catch { /* best effort: direct install outcome stands */ }
   }
   return outcomeResult;
 }
@@ -3956,9 +3958,14 @@ function resolveIsolatedLogTarget(argv, parsedResult, startedAtMs) {
     if (argv[i] === '--root' && argv[i + 1]) { argRoot = argv[++i]; continue; }
     if (argv[i] === '--operation-id' && argv[i + 1]) { argOpId = argv[++i]; continue; }
   }
-  const opRoot = argRoot
-    ? path.resolve(argRoot)
-    : workbenchStateRoot(process.env.HOME || os.homedir());
+  let opRoot;
+  try {
+    opRoot = argRoot
+      ? path.resolve(argRoot)
+      : workbenchStateRoot(process.env.HOME || os.homedir());
+  } catch {
+    return null;
+  }
   let opId = parsedResult?.operationId ?? argOpId ?? null;
   if (!opId) {
     try { opId = readOperation(opRoot)?.id ?? null; } catch { opId = null; }

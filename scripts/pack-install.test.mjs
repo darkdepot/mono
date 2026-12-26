@@ -1595,6 +1595,124 @@ test('MONO-1266: first update with a foreign ~/.mono reports occupied immediatel
   f.inPlace();
 });
 
+test('MONO-1281: update succeeds when ~/.mono-agent-workflow is a symlink to another disk and leaves the link and data in place', async t => {
+  for (const withShortCompat of [false, true]) {
+    const f = oldHomeFixture(t);
+    const externalDisk = path.join(f.tmp, 'ext-disk-' + (withShortCompat ? 'compat' : 'only'));
+    fs.renameSync(f.old, externalDisk);
+    fs.symlinkSync(externalDisk, f.old);
+    if (withShortCompat) fs.symlinkSync('.mono-agent-workflow', f.next);
+    fs.writeFileSync(path.join(externalDisk, 'user-data.txt'), 'keep-on-disk');
+
+    assert.equal(await f.update('1.2.0'), undefined);
+    assert.equal(await f.update('1.3.0'), undefined);
+    assert.equal(fs.lstatSync(f.old).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(f.old), externalDisk);
+    if (withShortCompat) {
+      assert.equal(fs.lstatSync(f.next).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(f.next), '.mono-agent-workflow');
+    } else {
+      assert.equal(fs.lstatSync(f.next, { throwIfNoEntry: false }), undefined);
+    }
+    assert.equal(fs.readFileSync(path.join(externalDisk, 'user-data.txt'), 'utf8'), 'keep-on-disk');
+    assert.equal(read(path.join(externalDisk, 'orchestrator/mono-agent-workflow/workbench/ready.json')).version, '1.3.0');
+    if (withShortCompat) {
+      assert.equal(await f.update('1.4.0', { root: path.join(f.next, 'orchestrator/mono-agent-workflow') }), undefined);
+      assert.equal(fs.readlinkSync(f.old), externalDisk);
+      assert.equal(read(path.join(externalDisk, 'orchestrator/mono-agent-workflow/workbench/ready.json')).version, '1.4.0');
+    }
+  }
+  // Clean Workbench install without --config/--root onto an external disk linked at ~/.mono.
+  const clean = workbenchFixture(t);
+  const externalEmpty = path.join(clean.tmp, 'ext-disk-clean');
+  const demoProduct = path.join(clean.home, 'Demo');
+  atomicJson(path.join(demoProduct, '.agents/mono.config.json'), { projectName: 'Demo', linearTeam: 'Demo', qa: { beforeMerge: false } });
+  atomicJson(registryPath(path.join(externalEmpty, 'orchestrator/mono')), [fixtureProduct(demoProduct, 'demo', 0, 'Demo')]);
+  fs.rmSync(path.join(clean.home, '.mono'), { recursive: true, force: true });
+  fs.symlinkSync(externalEmpty, path.join(clean.home, '.mono'));
+  const installed = await clean.run({ tag: 'v1.2.0', config: null, root: null });
+  assert.equal(installed.outcome, 'installed', installed.reason ?? JSON.stringify(installed));
+  assert.equal(fs.lstatSync(path.join(clean.home, '.mono')).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(path.join(clean.home, '.mono')), externalEmpty);
+  assert.equal(read(path.join(externalEmpty, 'orchestrator/mono/workbench/ready.json')).version, '1.2.0');
+});
+
+test('MONO-1281: update and rollback succeed when ~/.mono is a symlink to another disk, while inner symlink checks stay strict', async t => {
+  const f = workbenchFixture(t);
+  const next = path.join(f.home, '.mono'), old = path.join(f.home, '.mono-agent-workflow');
+  const first = await f.run({ tag: 'v1.2.0' });
+  assert.equal(first.outcome, 'installed', first.reason ?? JSON.stringify(first));
+  // Simulate user moving an already-installed ~/.mono to an external drive and adding a compat link.
+  const externalDisk = path.join(f.tmp, 'ext-disk-mono');
+  fs.renameSync(next, externalDisk);
+  fs.symlinkSync(externalDisk, next);
+  fs.symlinkSync('.mono', old);
+  fs.writeFileSync(path.join(externalDisk, 'user-data.txt'), 'stay-here');
+
+  addRelease(f, '1.3.0');
+  const upgraded = await f.run({ tag: 'v1.3.0', root: path.join(old, 'orchestrator/mono') });
+  assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
+  assert.equal(upgraded.monoHome, undefined);
+  assert.equal(fs.lstatSync(next).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(next), externalDisk);
+  assert.equal(fs.lstatSync(old).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(old), '.mono');
+  assert.equal(fs.readFileSync(path.join(externalDisk, 'user-data.txt'), 'utf8'), 'stay-here');
+  assert.equal(read(path.join(externalDisk, 'orchestrator/mono/workbench/ready.json')).version, '1.3.0');
+  for (const dir of f.profiles) {
+    const pack = path.join(dir, 'plugins/cache/mono-marketplace/mono/1.3.0');
+    const selected = execFileSync(process.execPath, [path.join(pack, 'scripts/workbench-install.mjs')], { cwd: f.product, encoding: 'utf8',
+      env: { ...f.env, CLAUDE_CONFIG_DIR: dir, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href } }).trim();
+    assert.equal(selected, pack);
+  }
+  // Rollback back to the pre-move 1.2.0 release succeeds cleanly.
+  addRelease(f, '1.4.0');
+  const rolledBack = await f.run({ tag: 'v1.4.0', onAfterSwitch: () => { throw new Error('stop after switch'); } });
+  assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
+  assert.equal(read(path.join(externalDisk, 'orchestrator/mono/workbench/ready.json')).version, '1.3.0');
+  const backToPreMove = await f.run({ tag: 'v1.2.0' });
+  assert.equal(backToPreMove.outcome, 'installed', backToPreMove.reason ?? JSON.stringify(backToPreMove));
+  assert.equal(read(path.join(externalDisk, 'orchestrator/mono/workbench/ready.json')).version, '1.2.0');
+
+  // Replacing a file inside the external folder with a symlink is still refused.
+  const catFile = path.join(externalDisk, 'product-catalogs.json');
+  const catCopy = path.join(f.tmp, 'catalogs-copy.json');
+  fs.renameSync(catFile, catCopy);
+  fs.symlinkSync(catCopy, catFile);
+  const tampered = await f.run({ tag: 'v1.3.0' });
+  assert.equal(tampered.outcome, 'stopped');
+  assert.match(tampered.reason, /without symlinks/);
+});
+
+test('MONO-1281: broken symlink to an unmounted disk stops with a clear Russian message and creates no folder', async t => {
+  for (const [label, setup] of [
+    ['old link broken', (home, target) => fs.symlinkSync(target, path.join(home, '.mono-agent-workflow'))],
+    ['old link broken with short compat', (home, target) => {
+      fs.symlinkSync(target, path.join(home, '.mono-agent-workflow'));
+      fs.symlinkSync('.mono-agent-workflow', path.join(home, '.mono'));
+    }],
+    ['~/.mono link broken', (home, target) => fs.symlinkSync(target, path.join(home, '.mono'))],
+    ['~/.mono link broken with old compat', (home, target) => {
+      fs.symlinkSync(target, path.join(home, '.mono'));
+      fs.symlinkSync('.mono', path.join(home, '.mono-agent-workflow'));
+    }],
+  ]) {
+    const f = workbenchFixture(t);
+    const missing = path.join(f.tmp, 'unmounted-disk');
+    fs.rmSync(path.join(f.home, '.mono'), { recursive: true, force: true });
+    setup(f.home, missing);
+    const entriesBefore = fs.readdirSync(f.home).sort();
+    for (const override of [{}, { config: null, root: null }]) {
+      const res = await f.run({ tag: 'v1.2.0', ...override });
+      assert.equal(res.code, 1, label);
+      assert.equal(res.outcome, 'stopped', label);
+      assert.match(res.reason, /^Диск с папкой Mono недоступен:/u, label);
+      assert.equal(fs.existsSync(missing), false, `${label}: target was not created`);
+      assert.deepEqual(fs.readdirSync(f.home).sort(), entriesBefore, `${label}: home entries unchanged`);
+    }
+  }
+});
+
 test('MONO-1280: normal install tolerates transient empty-command processes, sees newly resolved sessions and watchers, and waits when a process stays unreadable', async t => {
   const uid = process.getuid();
   // Two consecutive reads see the same mid-execve process without a command; on read #3 it resolves,

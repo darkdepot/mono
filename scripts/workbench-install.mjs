@@ -382,7 +382,7 @@ function build(location, places, version, expected, restoring, previous, initial
       // What is restored may have been registered before the Mono folder moved. A command turns an earlier name of the
       // folder into the current one, so the renderer of that release is called without its command line.
       const saved = restoring && (multi ? restoring.products[index] : restoring).profiles?.[profile];
-      for (const name of saved ? pastNames(root).slice(1) : []) {
+      for (const name of saved ? pastNames(root, home).slice(1) : []) {
         if (bundle.fingerprint === saved) break;
         hookRoot = path.join(name, 'hooks');
         bundle = run(['--input-type=module', '-e', `import fs from 'node:fs'; import { buildWorkbenchRoles } from ${JSON.stringify(pathToFileURL(script).href)};
@@ -1290,7 +1290,7 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
       hookRoot: path.join(dir, 'hooks'), connectors });
     // The fingerprint covers the folder path, so after the move of the Mono folder an earlier name may match.
     let bundle;
-    for (const name of pastNames(root)) if (bundle?.fingerprint !== ids[profile]) bundle = build(name);
+    for (const name of pastNames(root, home)) if (bundle?.fingerprint !== ids[profile]) bundle = build(name);
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);

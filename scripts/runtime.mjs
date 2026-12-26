@@ -535,9 +535,11 @@ export function processInfo(pid, { epoch = false } = {}) {
 export const NOINDEX_MARKER = ".metadata_never_index";
 export function findMonoStateRoot(targetPath) {
   if (typeof targetPath !== "string" || !targetPath) return null;
+  let active = null;
+  try { active = monoHome(); } catch { /* ignore unavailable home */ }
   let current = path.resolve(currentName(targetPath));
   while (true) {
-    if (isMonoHomeName(path.basename(current))) return current;
+    if (isMonoHomeName(path.basename(current)) || (active && current === active)) return current;
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;

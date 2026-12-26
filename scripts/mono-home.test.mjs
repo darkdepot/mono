@@ -43,8 +43,11 @@ const LAYOUTS = [
   ['a foreign ~/.mono with a registry', home => { folder(home, NEW, 'registry'); folder(home, OLD, 'orchestrator', PRODUCT); }, OLD, PRODUCT],
   ['an empty old folder beside our ~/.mono', home => { folder(home, OLD); folder(home, NEW, 'orchestrator'); }, NEW, 'mono'],
   ['two full folders', home => { folder(home, OLD, 'orchestrator', PRODUCT); folder(home, NEW, 'orchestrator', PRODUCT); }, NEW, PRODUCT],
-  ['the old folder is a link to another disk', home => { folder(home, 'disk/orchestrator', PRODUCT); link(home, OLD, 'disk'); }, OLD, PRODUCT],
-  ['that disk is not connected', home => link(home, OLD, 'disk'), OLD, 'mono'],
+  ['the old folder is a link to another disk', home => { folder(home, 'disk/orchestrator', PRODUCT); link(home, OLD, 'disk'); }, 'disk', PRODUCT],
+  ['the old folder is a link to another disk with the short link', home => { folder(home, 'disk/orchestrator', PRODUCT); link(home, OLD, 'disk'); link(home, NEW, OLD); }, 'disk', PRODUCT],
+  ['~/.mono is a link to another disk', home => { folder(home, 'disk/orchestrator/mono'); link(home, NEW, 'disk'); }, 'disk', 'mono'],
+  ['~/.mono is a link to an empty folder on another disk', home => { folder(home, 'disk'); link(home, NEW, 'disk'); }, 'disk', 'mono'],
+  ['~/.mono is a link to another disk with the old compat link', home => { folder(home, 'disk/orchestrator/mono'); link(home, NEW, 'disk'); link(home, OLD, NEW); }, 'disk', 'mono'],
 ];
 for (const [name, prepare, expected, installer] of LAYOUTS) {
   test(`the Mono folder: ${name}`, t => {
@@ -57,6 +60,30 @@ for (const [name, prepare, expected, installer] of LAYOUTS) {
     const shell = execFileSync('/bin/sh', ['-s'], { input: `set -eu\n${monoHomeShell}\nprintf '%s\\n' "$mono" "$installer"\n`, env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
     assert.deepEqual(shell.trim().split('\n'), [monoHome(home), installerFolder(home)], 'the shell of another machine follows the same rule');
     assert.deepEqual(fs.readdirSync(home).sort(), before, 'the rule creates nothing');
+  });
+}
+
+const BROKEN_LINKS = [
+  ['old link to missing disk', home => link(home, OLD, 'disk')],
+  ['old link to missing disk with short compat link', home => { link(home, OLD, 'disk'); link(home, NEW, OLD); }],
+  ['~/.mono link to missing disk', home => link(home, NEW, 'disk')],
+  ['~/.mono link to missing disk with old compat link', home => { link(home, NEW, 'disk'); link(home, OLD, NEW); }],
+];
+for (const [name, prepare] of BROKEN_LINKS) {
+  test(`MONO-1281: broken link stops clearly and creates nothing: ${name}`, t => {
+    const home = makeHome(t);
+    prepare(home);
+    const before = snapshot(home);
+    assert.throws(() => monoHome(home), /^Error: Диск с папкой Mono недоступен:/u);
+    assert.throws(() => installerFolder(home), /^Error: Диск с папкой Mono недоступен:/u);
+    assert.throws(() => settleMonoHome(home, free), /^Error: Диск с папкой Mono недоступен:/u);
+    let shellErr = null;
+    try {
+      execFileSync('/bin/sh', ['-s'], { input: `set -eu\n${monoHomeShell}\nprintf '%s\\n' "$mono" "$installer"\n`, env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (error) { shellErr = error; }
+    assert.ok(shellErr && shellErr.status !== 0, 'shell stops on broken link');
+    assert.match(shellErr.stderr, /Диск с папкой Mono недоступен:/u);
+    assert.deepEqual(snapshot(home), before, 'broken link creates no folder and stays untouched');
   });
 }
 
@@ -184,7 +211,7 @@ test('command arguments reach a script with the real folder name', t => {
 });
 
 test('installed resolve.mjs files find the release on a clean, an old and a moved home', t => {
-  for (const [name, prepare, expected] of [LAYOUTS[0], LAYOUTS[1], LAYOUTS[3], LAYOUTS[4]]) {
+  for (const [name, prepare, expected] of [LAYOUTS[0], LAYOUTS[1], LAYOUTS[3], LAYOUTS[4], LAYOUTS[9], LAYOUTS[11]]) {
     const home = makeHome(t);
     prepare(home);
     const pack = path.join(home, expected, 'releases', 'a'.repeat(40)), claude = path.join(home, '.claude'), codex = path.join(home, '.codex');
@@ -296,6 +323,9 @@ const SETTLED = [
   ['~/.mono is a foreign link', home => { oldHome(home); fs.unlinkSync(path.join(home, NEW)); folder(home, 'elsewhere'); link(home, NEW, 'elsewhere'); }, 'occupied'],
   ['two full folders', home => { write(home, `${NEW}/orchestrator/mono/data`); write(home, `${OLD}/orchestrator/${PRODUCT}/data`); }, 'stray'],
   ['the old folder is a link to another disk', home => { write(home, `disk/orchestrator/${PRODUCT}/data`); link(home, OLD, 'disk'); }, 'custom'],
+  ['the old folder is a link to another disk with short compat link', home => { write(home, `disk/orchestrator/${PRODUCT}/data`); link(home, OLD, 'disk'); link(home, NEW, OLD); }, 'custom'],
+  ['~/.mono is a link to another disk', home => { write(home, 'disk/orchestrator/mono/data'); link(home, NEW, 'disk'); }, 'custom'],
+  ['~/.mono is a link to another disk with old compat link', home => { write(home, 'disk/orchestrator/mono/data'); link(home, NEW, 'disk'); link(home, OLD, NEW); }, 'custom'],
 ];
 for (const [name, prepare, state] of SETTLED) test(`MONO-1254: nothing changes: ${name}`, t => {
   const home = makeHome(t);
@@ -347,6 +377,31 @@ test('MONO-1254: empty folders give way, a taken inner name stays, a third name 
   assert.equal(fs.readFileSync(path.join(taken, NEW, 'evidence', PRODUCT, 'data'), 'utf8'), 'evidence');
   assert.deepEqual(fs.readdirSync(path.join(taken, NEW, 'evidence/mono')), ['other']);
   assert.throws(() => settleMonoHome(undefined, free), /absolute home/);
+});
+
+test('MONO-1281: symlinked Mono folder works in decision-storage without weakening inner or worktree symlink checks', t => {
+  for (const [label, setup, inner] of [
+    ['old link', home => { folder(home, 'disk/orchestrator', PRODUCT); link(home, OLD, 'disk'); }, PRODUCT],
+    ['new link with compat', home => { folder(home, 'disk/orchestrator/mono'); link(home, NEW, 'disk'); link(home, OLD, NEW); }, 'mono'],
+  ]) {
+    const home = makeHome(t), at = (...names) => path.join(home, ...names), env = {};
+    setup(home);
+    const realRoot = at('disk/orchestrator', inner);
+    const evidence = at('disk/evidence', inner);
+    const worktree = at('worktree');
+    for (const dir of [path.join(realRoot, 'reports'), evidence, worktree, at('disk/decisions')]) fs.mkdirSync(dir, { recursive: true });
+    atomicJson(path.join(realRoot, 'workers.json'), {});
+    recordProductCatalog(at(OLD, 'orchestrator'), { home, env });
+    assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [at('disk/orchestrator')], label);
+    assert.equal(decisionRoots([], { home }).service, at('disk/decisions'), label);
+    assert.equal(evidenceStorage(at(OLD, 'evidence', inner), [worktree], 'codex-cli', { home, env }), evidence, label);
+    // A symlink inside the external Mono folder is still refused.
+    fs.symlinkSync(at('disk/evidence'), at('disk/linked'));
+    assert.throws(() => evidenceStorage(at('disk/linked', inner), [], 'codex-cli', { home, env }), /without symlinks/, `${label}: inner symlink`);
+    // A forged .mono symlink inside a worker-writable worktree is still refused.
+    fs.symlinkSync(at('disk'), path.join(worktree, NEW));
+    assert.throws(() => evidenceStorage(path.join(worktree, NEW, 'evidence', inner), [worktree], 'codex-cli', { home, env }), /without symlinks/, `${label}: worktree .mono symlink`);
+  }
 });
 
 test('MONO-1254: a checkout and its git worktree inside the folder work by both paths', t => {
