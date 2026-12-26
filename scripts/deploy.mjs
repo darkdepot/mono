@@ -942,14 +942,17 @@ export async function runDeploy(command, request, clock = {}) {
       delete run.closedAt; delete run.outcome; delete run.autoClosed; run.release = true; persist();
     }
     if (run.closedAt && !upgradingNone) {
+      // A none target closed on merge stays open to its check: an early outcome only says so.
+      const awaitingNone = command === 'outcome' && isAutoClosed && hasNoneTarget;
+      const hint = awaitingNone ? { hint: 'цель none: сначала check (surface none, observed), потом outcome; итог пока «выкатили, не проверено»' } : {};
       if (command === 'outcome') {
-        if (run.autoClosed) { delete run.autoClosed; persist(); }
+        if (run.autoClosed && !awaitingNone) { delete run.autoClosed; persist(); }
         refreshUngated();
       }
-      if (run.outcome?.qa && run.outcome.qa.state !== 'not-connected') return { state: 'closed', ...run.outcome };
+      if (run.outcome?.qa && run.outcome.qa.state !== 'not-connected') return { state: 'closed', ...run.outcome, ...hint };
       // An ungated outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
       const { qa: _cached, ...rest } = run.outcome ?? {};
-      return { state: 'closed', ...rest, ...qaOutcome(request.root, run) };
+      return { state: 'closed', ...rest, ...qaOutcome(request.root, run), ...hint };
     }
     const directLandingGreen = !config.landing?.validation || (run.landing?.code === 0 && run.landing.sha === run.merge);
     const corrected = config.landing?.validation ? verifiedCorrectiveLanding(run) : null;

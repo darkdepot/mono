@@ -723,6 +723,10 @@ const noneCheck=(f,extra,result='green',id=M)=>f.call('check',{kind:'scenario',r
 test('none target with green scenario observing the merge commit is verified',async t=>{
  const f=fixture(t,[none]);await f.call('merge');assert.equal((await noneCheck(f,{observed:M})).state,'recorded');const out=await f.call('outcome');assert.equal(out.outcome,'выкатили и проверили');assert.equal(out.targets[0].versionProven,true);assert.equal(out.targets[0].proof,M);assert.equal(out.projectUpdateAllowed,true);
 });
+test('none outcome before check answers with a hint and a later check still verifies',async t=>{
+ const f=fixture(t,[none]);await f.call('merge');const early=await f.call('outcome');assert.equal(early.outcome,'выкатили, не проверено');assert.match(early.hint,/check/);
+ assert.equal((await noneCheck(f,{observed:M})).state,'recorded');const out=await f.call('outcome');assert.equal(out.outcome,'выкатили и проверили');assert.equal(out.hint,undefined);assert.equal(out.targets[0].versionProven,true);
+});
 test('none target with stated release verifies only when its tag contains the merge',async t=>{
  const f=fixture(t,[none]);await f.call('merge');f.mutate(s=>s.tags={'v1.2.0':M});await noneCheck(f,{observed:'1.2.0',release:'1.2.0'});assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
  const g=fixture(t,[none]);await g.call('merge');g.mutate(s=>s.tags={'v1.2.0':OLD});await noneCheck(g,{observed:'1.2.0',release:'1.2.0'});const out=await g.call('outcome');assert.equal(out.outcome,'выкатили, не проверено');assert.equal(out.targets[0].versionProven,false);
