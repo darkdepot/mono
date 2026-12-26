@@ -22,7 +22,7 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { commentsPath, evidenceStorage, productCatalogsFile, protectedInput, workerGrants } from "./decision-storage.mjs";
+import { commentsPath, evidenceStorage, packInstalled, protectedInput, workerGrants } from "./decision-storage.mjs";
 import path from "node:path";
 import { currentName } from "./mono-home.mjs";
 import process from "node:process";
@@ -162,7 +162,8 @@ function parseArgs(argv) {
   if (args.issue) args.issue = path.resolve(args.issue);
   if (args.verifyOwner) args.verifyOwner = path.resolve(args.verifyOwner);
   if (args.marker) args.marker = path.resolve(args.marker);
-  if (args.config) args.config = noSettingsFile(path.resolve(args.config)) ? "" : settingsFile(path.resolve(args.config));
+  // Without an installed pack and without settings under either name the product runs on defaults (no pinned owner).
+  if (args.config) args.config = noSettingsFile(path.resolve(args.config)) && !packInstalled() ? "" : settingsFile(path.resolve(args.config));
   return args;
 }
 
@@ -1146,7 +1147,7 @@ function verifySmallFix(args, lines) {
 function verifyOwner(args) {
   let comment;
   // Without an installed pack (no product catalogs) no Mono worker shares this host, so the comment is read where it was saved.
-  const installed = Boolean(args.root) || fs.existsSync(productCatalogsFile());
+  const installed = Boolean(args.root) || packInstalled();
   const grants = installed ? workerGrants(args.root || undefined) : [];
   try {
     const file = installed ? commentsPath(args.verifyOwner, "--verify-owner", grants, { ownerCopy: true }) : args.verifyOwner;

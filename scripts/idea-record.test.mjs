@@ -361,7 +361,7 @@ for (const host of ['claude-code', 'codex']) {
 }
 
 
-test('check --dump accepts one complete page and a product without a settings file, refuses non-fresh modes', () => sandbox(root => {
+test('check --dump accepts one complete page and refuses non-fresh modes or missing config', () => sandbox(root => {
   const s = setup(root, 'codex');
   const single = { comments: s.pages.flatMap(page => page.comments), hasNextPage: false };
   write(root, 'dump/comments-1.json', single);
@@ -374,8 +374,8 @@ test('check --dump accepts one complete page and a product without a settings fi
     assert.equal(result.stdout.trim(), `idea-gate: fail: read-failed project=${projectId}`);
   }
   const missingConfig = cli(['check', '--mode', 'fresh', '--dump', path.join(root, 'dump')]);
-  assert.equal(missingConfig.status, 0, missingConfig.stdout + missingConfig.stderr);
-  assert.match(missingConfig.stdout, new RegExp(`^idea-gate: pass: pass project=${projectId}`));
+  assert.equal(missingConfig.status, 1);
+  assert.equal(missingConfig.stdout.trim(), `idea-gate: fail: read-failed project=${projectId}`);
 }));
 
 const script = path.join(import.meta.dirname, 'idea-gate.mjs');
@@ -959,15 +959,30 @@ test('MONO-958: a Capy thread records and checks consent and start without produ
   assert.deepEqual(fs.readdirSync(home), ['.keep']);
 }));
 
-test('MONO-958: --config .agents/mono.config.json reads the old settings name and falls back to defaults only without either file', () => sandbox(root => {
+test('MONO-958: product settings come from either name; pack defaults apply only without an installed pack and without both files', () => sandbox(root => {
   const repo = path.join(root, 'product'), settings = path.join(repo, '.agents/mono.config.json');
+  const bare = path.join(root, 'bare-home'), installed = path.join(root, 'mac-home');
+  fs.mkdirSync(bare);
+  write(installed, '.mono/product-catalogs.json', { version: 1, catalogs: [path.join(root, 'products')] });
   const english = ideaDraft.replace('## Что', '## What').replace('## Зачем', '## Why').replace('## Образ результата', '## Target outcome').replace('## Неизвестные', '## Unknowns');
-  const record = draft => cli(['record', '--draft', write(root, 'draft.md', draft), '--config', settings, '--out', path.join(root, 'out')]);
-  assert.equal(record(ideaDraft).status, 0);
-  assert.equal(record(english).status, 1);
-  write(repo, '.agents/mono-workflow.config.json', { languages: { linear: 'English' } });
-  const old = record(english);
-  assert.equal(old.status, 0, old.stdout + old.stderr);
-  assert.match(fs.readFileSync(path.join(root, 'out/body.md'), 'utf8'), /^## What/m);
-  assert.equal(record(ideaDraft).status, 1);
+  const record = (draft, home) => {
+    const env = { ...process.env, HOME: home }; delete env.MONO_HOME;
+    return spawnSync(process.execPath, [script, 'record', '--draft', write(root, 'draft.md', draft), '--config', settings, '--out', path.join(root, 'out')], { cwd: root, env, encoding: 'utf8' });
+  };
+  assert.equal(record(ideaDraft, bare).status, 0);
+  assert.equal(record(english, bare).status, 1);
+  const mac = record(ideaDraft, installed);
+  assert.equal(mac.status, 1);
+  assert.match(mac.stdout, /"code":"read-failed"/);
+  for (const name of ['mono-workflow.config.json', 'mono.config.json']) {
+    write(repo, `.agents/${name}`, { languages: { linear: 'English' } });
+    for (const home of [bare, installed]) {
+      const result = record(english, home);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.match(fs.readFileSync(path.join(root, 'out/body.md'), 'utf8'), /^## What/m);
+      assert.equal(record(ideaDraft, home).status, 1);
+    }
+    fs.rmSync(path.join(repo, `.agents/${name}`));
+  }
+  assert.equal(cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', path.join(root, 'out')]).status, 1);
 }));

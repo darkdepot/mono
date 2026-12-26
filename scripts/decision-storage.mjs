@@ -181,6 +181,9 @@ export function productCatalogsFile(home = os.homedir(), env = process.env) {
   return path.join(stateRoot(env, home), PRODUCT_CATALOGS_FILENAME);
 }
 
+// An installed pack registers its product catalogs; a host without them (a cloud thread) has no Mono workers or install state.
+export const packInstalled = (home = os.homedir(), env = process.env) => fs.existsSync(productCatalogsFile(home, env));
+
 export function outsideUserTemp(file, label, { platform = process.platform, cache } = {}) {
   const pathCache = cache ?? createPathCache(platform);
   const real = pathCache.resolve(file);

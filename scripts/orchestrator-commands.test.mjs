@@ -139,6 +139,14 @@ test("MONO-958: without an installed pack --verify-owner reads the approval wher
   assert.equal(resolver(["--owner-principal", "--session-user", "owner-capy", "--config", pinned]).stdout.trim(), "pinned-owner");
   assert.match(resolver(["--verify-owner", owner, "--config", pinned]).stderr, /not issueOnlyLane.ownerPrincipal pinned-owner/);
   assert.deepEqual(fs.readdirSync(home), []);
+  const installed = path.join(root, "mac-home");
+  write(path.join(installed, ".mono/product-catalogs.json"), { version: 1, catalogs: [path.join(root, "products")] });
+  const mac = args => spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"), ...args], { encoding: "utf8", env: { ...env, HOME: installed } });
+  const wrongPath = mac(["--owner-principal", "--session-user", "owner-capy", "--config", absent]);
+  assert.equal(wrongPath.status, 1);
+  assert.match(wrongPath.stderr, /cannot read config/);
+  assert.equal(mac(["--verify-owner", owner, "--config", absent]).status, 1);
+  assert.equal(mac(["--owner-principal", "--session-user", "owner-capy", "--config", pinned]).stdout.trim(), "pinned-owner");
 });
 
 test("small fix start binds the latest approval to permission, risk and the confirmed QA comment", t => {

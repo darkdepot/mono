@@ -767,8 +767,8 @@ the document identified by its project-bound `mono-brief` block, including on re
 
 ### Artifacts and truth
 
-`idea-gate.mjs record --draft APPROVED [--config CONFIG] --out DIR` готовит
-`body.md` (если настроек продукта нет ни под новым, ни под старым именем, у всех команд `idea-gate.mjs` действуют значения по умолчанию, а `--config` у `record`, `verify` и `check --dump` можно опустить): три раздела Idea с заголовками второго уровня. С `--project UUID`
+`idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR` готовит
+`body.md` (без установленного пака и без настроек продукта под новым и старым именем `idea-gate.mjs` берёт значения по умолчанию): три раздела Idea с заголовками второго уровня. С `--project UUID`
 обязательны `--brief URL`, исходный `--brief-draft FILE` и ответы Linear
 `--brief-read FILE` (`RetrieveEntities` по документу после записи брифа) и `--project-read FILE`
 (`RetrieveEntities` по проекту). До записи файлов команда сверяет UUID и статус проекта, привязку,
@@ -826,7 +826,7 @@ Ship и реализация бриф не ведут.
 где запущена команда; чужие репозитории и коммиты не проверяются. Вне checkout
 черновик с путями даёт `"paths":"unchecked"`. Предупреждения не блокируют запись.
 
-`idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT [--config CONFIG] [--reference-read FILE ...]`
+`idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG [--reference-read FILE ...]`
 читает ответы Linear как есть: `project.json`, `comments-1.json`, `comments-2.json`…
 Рядом с каждым ответом сохраните `comments-N.request.json` с фактическим запросом
 страницы (`{}` для первой, дальше `offset`; старые записи с `cursor` тоже читаются).
@@ -962,7 +962,7 @@ When the section is absent, the orchestrator offers a scheme once: it reads the 
 `mono:review issue` и `mono:implementation`, проверяет его `--verify-owner`: автор равен
 строке и заданному `ownerPrincipal`, прежнее одобрение без строки проходит только
 от заданного `ownerPrincipal`. Без установленного пака (нет `~/.mono`) `--verify-owner` читает
-комментарий там, где его сохранили; без файла настроек продукта заданного владельца нет. Оркестратор утверждает только
+комментарий там, где его сохранили, а без настроек продукта под обоими именами заданного владельца нет. Оркестратор утверждает только
 [мелкую починку](references/issue-only-lane.md#делегированная-мелкая-починка) по
 `orchestration.smallFixes.permission` или [выпуск по постоянному разрешению](references/issue-only-lane.md#делегированный-выпуск)
 по `orchestration.releases.permission`. Мелкая починка восстанавливает утверждённый критерий
