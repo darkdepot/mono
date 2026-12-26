@@ -727,6 +727,46 @@ test('none outcome before check answers with a hint and a later check still veri
  const f=fixture(t,[none]);await f.call('merge');const early=await f.call('outcome');assert.equal(early.outcome,'выкатили, не проверено');assert.match(early.hint,/check/);
  assert.equal((await noneCheck(f,{observed:M})).state,'recorded');const out=await f.call('outcome');assert.equal(out.outcome,'выкатили и проверили');assert.equal(out.hint,undefined);assert.equal(out.targets[0].versionProven,true);
 });
+test('MONO-1334: two none targets keep hinting until every none target is checked and late check refuses',async t=>{
+ const none2={kind:'none',paths:['src/**'],reason:'второе мобильное Deploy пока не смотрит'};
+ const f=fixture(t,[none,none2]);await f.call('merge');
+ const early0=await f.call('outcome');assert.equal(early0.outcome,'выкатили, не проверено');assert.match(early0.hint,/check/);assert.equal(f.savedRun().autoClosed,true);
+ assert.equal((await noneCheck(f,{target:0,observed:M})).state,'recorded');
+ const early1=await f.call('outcome');assert.equal(early1.outcome,'выкатили, не проверено');assert.match(early1.hint,/check/);assert.match(early1.hint,/1/);assert.equal(f.savedRun().autoClosed,true);
+ assert.equal((await noneCheck(f,{target:1,observed:M})).state,'recorded');
+ const out=await f.call('outcome');assert.equal(out.outcome,'выкатили и проверили');assert.equal(out.hint,undefined);assert.equal(f.savedRun().autoClosed,undefined);
+ assert.deepEqual(out.targets.map(r=>[r.target,r.outcome,r.versionProven]),[[0,'выкатили и проверили',true],[1,'выкатили и проверили',true]]);
+ await assert.rejects(noneCheck(f,{target:1,attempt:2,observed:M}),/итог зафиксирован.*не записана/);
+ assert.equal(f.savedRun().targets[1].checks.length,1);
+});
+test('MONO-1334: mixed targets with none preserve behavior and refuse late check after closeout',async t=>{
+ // pack + none (ordinary auto-closed PR): hints until none check, then finalizes pack waiting + none verified.
+ {
+  const f=fixture(t,[{kind:'pack'},none]);await f.call('merge');
+  const early=await f.call('outcome');assert.equal(early.outcome,'выкатили, не проверено');assert.match(early.hint,/check/);
+  assert.equal((await noneCheck(f,{target:1,observed:M})).state,'recorded');
+  const out=await f.call('outcome');assert.equal(out.outcome,'влито, ждёт выпуска');assert.equal(out.hint,undefined);
+  assert.equal(out.targets.find(r=>r.target===0).outcome,'влито, ждёт выпуска');
+  assert.equal(out.targets.find(r=>r.target===1).outcome,'выкатили и проверили');
+  await assert.rejects(noneCheck(f,{target:1,attempt:2,observed:M}),/итог зафиксирован.*не записана/);
+ }
+ // vercel + none (not auto-closed): outcome closes without none check, and late none check refuses clearly.
+ {
+  const f=fixture(t,[web,none]);await f.prove();await f.check('quick');await f.check('scenario');
+  const out=await f.call('outcome');assert.equal(out.outcome,'выкатили, не проверено');assert.equal(out.hint,undefined);
+  assert.equal(out.targets.find(r=>r.target===0).outcome,'выкатили и проверили');
+  assert.equal(out.targets.find(r=>r.target===1).outcome,'выкатили, не проверено');
+  await assert.rejects(noneCheck(f,{target:1,observed:M}),/итог зафиксирован.*не записана/);
+  assert.equal(f.savedRun().targets[1].checks.length,0);
+ }
+ // vercel + none with none check before outcome: both targets verified.
+ {
+  const f=fixture(t,[web,none]);await f.prove();await f.check('quick');await f.check('scenario');
+  assert.equal((await noneCheck(f,{target:1,observed:M})).state,'recorded');
+  const out=await f.call('outcome');assert.equal(out.outcome,'выкатили и проверили');assert.equal(out.hint,undefined);
+  assert.deepEqual(out.targets.map(r=>r.versionProven),[true,true]);
+ }
+});
 test('none target with stated release verifies only when its tag contains the merge',async t=>{
  const f=fixture(t,[none]);await f.call('merge');f.mutate(s=>s.tags={'v1.2.0':M});await noneCheck(f,{observed:'1.2.0',release:'1.2.0'});assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
  const g=fixture(t,[none]);await g.call('merge');g.mutate(s=>s.tags={'v1.2.0':OLD});await noneCheck(g,{observed:'1.2.0',release:'1.2.0'});const out=await g.call('outcome');assert.equal(out.outcome,'выкатили, не проверено');assert.equal(out.targets[0].versionProven,false);

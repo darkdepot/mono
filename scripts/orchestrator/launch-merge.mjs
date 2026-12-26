@@ -43,7 +43,13 @@ export function fetchTaskBranch(repo, branch) {
   const holder = raw(repo, "worktree", "list", "--porcelain").split("\n\n").find(block => block.split("\n").includes(`branch ${local}`));
   if (!holder) return void git(repo, "update-ref", local, remote, old);
   const tree = holder.split("\n")[0].replace(/^worktree /u, "");
-  if (!raw(tree, "status", "--porcelain").trim()) git(tree, "merge", "--ff-only", "--no-overwrite-ignore", "-q", remote);
+  if (!raw(tree, "status", "--porcelain").trim()) {
+    const ff = run(tree, ["merge", "--ff-only", "--no-overwrite-ignore", "-q", remote]);
+    if (ff.status !== 0) {
+      const detail = (ff.stderr || ff.stdout || `exit ${ff.status}`).trim().replace(/\s+/g, " ");
+      throw new Error(`dispatch refused: cannot fast-forward ${branch} to origin/${branch} (${detail}); ${UNCHANGED}`);
+    }
+  }
 }
 
 // Author and committer come from git settings (or Git's own GIT_AUTHOR_*/GIT_COMMITTER_* variables), never from

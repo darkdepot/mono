@@ -1059,20 +1059,28 @@ export async function runDeploy(command, request, clock = {}) {
     }
     // MONO-529: a gate.json recorded again after the closeout (a repaired backfill) still reaches the closed outcome.
     // An ungated outcome is read again: an on-request pass finished after the closeout still brings its lists.
-    const hasNoneTarget = run.targets.some(t => t.recipe.kind === 'none');
+    const noneTargets = run.targets.filter(t => t.recipe.kind === 'none');
+    const hasNoneTarget = noneTargets.length > 0;
     const hasPackTarget = run.targets.some(t => t.recipe.kind === 'pack');
     const isAutoClosed = Boolean(run.autoClosed);
+    const uncheckedNone = noneTargets.filter(t => !t.checks.some(c => c.surface === 'none'));
+    const allNoneChecked = hasNoneTarget && uncheckedNone.length === 0;
     const upgradingNone = isAutoClosed && hasNoneTarget
-      && ((command === 'check' && request.surface === 'none') || (command === 'outcome' && run.noneCheckRecorded));
+      && ((command === 'check' && request.surface === 'none') || (command === 'outcome' && allNoneChecked));
     const upgradingPack = isAutoClosed && hasPackTarget
       && command === 'outcome' && (Boolean(request.packResult) || request.packRelease === true);
     if (upgradingPack) {
       delete run.closedAt; delete run.outcome; delete run.autoClosed; run.release = true; persist();
     }
     if (run.closedAt && !upgradingNone) {
+      if (command === 'check') need(false, 'выкладка уже закрыта: итог зафиксирован, проверка не записана');
       // A none target closed on merge stays open to its check: an early outcome only says so.
       const awaitingNone = command === 'outcome' && isAutoClosed && hasNoneTarget;
-      const hint = awaitingNone ? { hint: 'цель none: сначала check (surface none, observed), потом outcome; итог пока «выкатили, не проверено»' } : {};
+      const hint = awaitingNone ? {
+        hint: noneTargets.length > 1
+          ? `цели none: сначала check (surface none, observed) для каждой цели (остались: ${uncheckedNone.map(t => t.index).join(', ')}), потом outcome; итог пока «выкатили, не проверено»`
+          : 'цель none: сначала check (surface none, observed), потом outcome; итог пока «выкатили, не проверено»',
+      } : {};
       if (command === 'outcome') {
         if (run.autoClosed && !awaitingNone) { delete run.autoClosed; persist(); }
         refreshUngated();
@@ -1271,7 +1279,6 @@ export async function runDeploy(command, request, clock = {}) {
       if (request.result === 'unavailable') need(request.reason && request.who, 'unavailable check needs reason and who');
       need(!currentChecks(target).some(check => check.id === request.id && check.kind === request.kind && check.surface === surface && check.attempt === request.attempt && check.result !== 'unavailable'), 'check attempt already recorded');
       target.checks.push({ id: request.id, url: request.url, kind: request.kind, result: request.result, reason: request.reason, who: request.who, browserAvailable: available || undefined, blockedBy: request.blockedBy, observed: request.observed, release: request.release, attempt: request.attempt, surface, at: now() });
-      if (surface === 'none' && run.autoClosed) run.noneCheckRecorded = true;
       if ((request.result !== 'unavailable' || available) && run.stop?.browser && !browserMissing(target)) delete run.stop;
       persist();
       if (surface === 'browser' && request.result === 'unavailable' && !available) return stopped(request.reason, target, true);

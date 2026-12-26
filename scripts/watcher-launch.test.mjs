@@ -365,7 +365,8 @@ test('MONO-1275: taking a branch back never overwrites an ignored file in the op
     pass(f.run('git', ['add', '.'], other)); pass(f.run('git', ['commit', '-q', '-m', 'other side'], other)); pass(f.run('git', ['push', '-q'], other));
     await f.retire();
     const again = f.dispatch('--branch', branch);
-    if (again.status === 0) await stopped(JSON.parse(again.stdout).pid);
+    assert.notEqual(again.status, 0);
+    assert.match(again.stderr, /dispatch refused:.*cannot fast-forward.*would be overwritten.*\.orchestrator\/options\.txt.*nothing changed, attempt not spent/i);
     assert.equal(fs.readFileSync(kept, 'utf8'), 'LOCAL fixture\n');
     assert.equal(pass(f.run('git', ['rev-parse', 'HEAD'], worktree)), head);
   } finally { await f.cleanup(); }
