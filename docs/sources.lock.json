@@ -10,7 +10,7 @@
     "docs/capy.md": {
       "version": "0.95.1",
       "sources": {
-        "references/capy.md": "3ea7746a9c4277d8693a61a1e4182a92ef467e6acb18172361d7fcf624e889c2",
+        "references/capy.md": "af483daa6a37bab17baf63c2440f9eb092caf0a2a653ead8df3424f307bbad60",
         "templates/capy/AGENTS.md": "1f5880b997f6c427abeccf13a518bd44d50dd0c8a0175a54191f1bfd8744896b",
         "templates/capy/CREW.md": "d461f16c30e9568a9aaaf518c77ccde7b946353e37241ddf1b14c24b72cfef75"
       }
@@ -124,7 +124,7 @@
       "version": "0.95.1",
       "sources": {
         "HANDBOOK.md#qa-перед-вливанием": "8955186df6a8915ba1d20d710f68bfc980fcc9086a7305886aa6025c25774bf2",
-        "skills/qa/SKILL.md": "85be30b9d046eb0df67db4983754b0ac743a052f91f4c271d3aa94d774a57bad",
+        "skills/qa/SKILL.md": "44268d13ab55bf877246af6a77cd6ae4b99d0c03030265ffc207318e4b367352",
         "skills/qa/templates/qa-output.md": "d2bca0334ef9a10e69363a7e7d8a0a188969064a2b64b34f94e32cae0e6965a6"
       }
     },
