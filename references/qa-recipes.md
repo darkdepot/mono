@@ -206,7 +206,7 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 ## terminal: полный рецепт пака Mono
 
-<!-- mono-qa product: Mono Agent Workflow -->
+<!-- mono-qa product: Mono -->
 
 Вне Workbench для тестировщика на GPT [qa.mjs launch-gpt](qa-gpt-launch.md)
 запускает сам рецепт на хосте. Он читает блок `qa` из `origin/main`,

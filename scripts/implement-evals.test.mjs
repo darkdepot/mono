@@ -81,7 +81,7 @@ test('behavior grader rejects a forgotten criterion, old green and broken-as-unv
 test('legacy workflows.implementation stays accepted by the real project config checker', () => {
   const repo=createFixture('ae1-tiny');
   try {
-    const config=JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config=JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     config.workflows={...config.workflows,implementation:'compound-engineering:ce-work'};
     fs.mkdirSync(path.join(repo,'.agents'));
     fs.writeFileSync(path.join(repo,'.agents/mono-workflow.config.json'),JSON.stringify(config));

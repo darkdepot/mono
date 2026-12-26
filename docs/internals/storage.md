@@ -36,4 +36,4 @@ sources:
 
 После подключения продукта в его репозитории появляется файл с настройками Mono. В нём ищите команду Linear, правила запуска исполнителей и цели выкладки. Если значение не задано, проверьте настройки самого плагина.
 
-[`.agents/mono-workflow.config.json`](../../.agents/mono-workflow.config.json)
+[`.agents/mono.config.json`](../../.agents/mono.config.json)

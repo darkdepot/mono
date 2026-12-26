@@ -11,7 +11,7 @@ test('shared MCP settings validate both keys and warn when the newer key wins', 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-mcp-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, '.agents'));
-  const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
   for (const [mcpServers, reason] of [
     [undefined, null],
     [{ allow: ['Docs_2-search'] }, null],
@@ -39,7 +39,7 @@ test('deploy config is opt-in, strict per target, and legacy approval is ignored
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, '.agents'));
-  const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
   delete config.orchestration?.delivery?.ciVerification;
   delete config.workflows?.deploy;
   config.deployApproval = 'obsolete and ignored';
@@ -59,7 +59,7 @@ test('MONO-528 qa.seats: mobile with 3 seats passes the project check; 0, a frac
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-seats-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, '.agents'));
-  const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
   const mobile = { mode: 'mobile', install: [], start: 'stand up --port $QA_PORT', ready: { command: 'stand ready', identity: 'run id and udid' },
     data: { source: 'synthetic', description: 'Synthetic stand data' }, forbiddenActions: ['No real data writes'] };
   const cases = [[{ ...mobile, seats: 3 }, 0, null], [mobile, 0, null], [{ ...mobile, seats: 0 }, 1, /qa: seats must be a whole number/],
@@ -75,7 +75,7 @@ test('MONO-528 qa.seats: mobile with 3 seats passes the project check; 0, a frac
 test('design config accepts paper/wonder/figma or omitted tool and rejects unsupported values clearly', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const [design, valid] of [
       [undefined, true], [{}, true], [{ tool: 'paper' }, true], [{ tool: 'wonder' }, true],
@@ -131,7 +131,7 @@ test('design parts are checked in both the merged config and the settings view',
 test('ship and review feedback are deprecated: any value warns once and passes', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-workflow-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const [field, value] of [['ship', null], ['ship', 'gstack ship'], ['ship', 'custom ship'], ['reviewFeedback', 'my-resolver']]) {
       const workflows = { ...config.workflows, [field]: value };
@@ -187,7 +187,7 @@ test('unknown top-level sections warn with a suggestion, per file, and pass', ()
 test('old review helper prerequisite is optional and an existing value is accepted with a warning', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-helper-flag-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const prerequisites of [undefined, { autoreviewHelper: true }, { autoreviewHelper: false }, {}]) {
       if (prerequisites === undefined) delete config.prerequisites; else config.prerequisites = prerequisites;
@@ -202,7 +202,7 @@ test('old review helper prerequisite is optional and an existing value is accept
 test('ideaGate validates optional cutoff and four custom heading names', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const [ideaGate, valid] of [
       [undefined, true], [{}, true], [{ since: '2026-10-17' }, true],
@@ -226,7 +226,7 @@ test('ideaGate validates optional cutoff and four custom heading names', () => {
 test('researchGate validates an optional UTC date without accepting null or unknown fields', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-research-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const [researchGate, valid] of [
       [undefined, true], [{}, true], [{ since: '2026-10-17' }, true], [{ since: '2028-02-29' }, true],
@@ -244,7 +244,7 @@ test('researchGate validates an optional UTC date without accepting null or unkn
 test('discoveryGate validates an optional UTC date without accepting null or unknown fields', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-discovery-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const [discoveryGate, valid] of [
       [undefined, true], [{}, true], [{ since: '2026-10-17' }, true], [{ since: '2028-02-29' }, true],
@@ -263,7 +263,7 @@ test('discoveryGate validates an optional UTC date without accepting null or unk
 test('managed worker config accepts Claude CLI and rejects unknown transports', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-claude-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const transport of ['claude-cli', 'unknown-cli']) {
       config.orchestration.transport = transport;
@@ -277,7 +277,7 @@ test('managed worker config accepts Claude CLI and rejects unknown transports', 
 test('landing U1 config: optional blocks, unknown keys, paths and install enumeration', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-landing-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
     const check = landing => {
@@ -352,7 +352,7 @@ test('MONO-1207: a review model without an engine runs on its own family; an exp
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-engine-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, '.agents'));
-  const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
   const check = roles => {
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...base, models: { roles } }));
     return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
@@ -385,7 +385,7 @@ test('provider endpoints reject credential-shaped path segments before route per
 test('CLI check: pair records change nothing and an all-Claude review pair is valid', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-role-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     config.models = { roles: { autoreview: reviewer() } };
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
@@ -403,7 +403,7 @@ test('CLI check: pair records change nothing and an all-Claude review pair is va
 test('Mono config carries no collection windows and CLI still accepts an older config with them', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-delivery-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     for (const key of ['confirmationTimeoutSec', 'collectionTimeoutSec']) assert.equal(Object.hasOwn(config.orchestration.delivery, key), false);
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
@@ -419,7 +419,7 @@ test('Mono config carries no collection windows and CLI still accepts an older c
 test('CLI check rejects a non-object orchestration delivery config', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-delivery-shape-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
     const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
@@ -445,7 +445,7 @@ test('non-model token settings remain valid through CLI and BASE role resolution
     git('init', '-b', 'main');
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     config.orchestration.maxTokens = 512000;
     config.deliverySecrets = { tokenEnv: 'DEPLOY_TOKEN' };
     const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
@@ -472,7 +472,7 @@ test('non-model token settings remain valid through CLI and BASE role resolution
 test('preapply mandate CLI accepts absent/empty/comment URL and rejects malformed policy', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-preapply-policy-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
     for (const [preapply, valid] of [[undefined, true], [{}, true], [{mandate: ''}, true], [{mandate: 'https://linear.app/example/project/ae12#comment-owner'}, true],
@@ -489,7 +489,7 @@ test('preapply mandate CLI accepts absent/empty/comment URL and rejects malforme
 test('MONO-690: project-config validates orchestration.releases permission and includeSmallFixes', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-releases-policy-'));
   try {
-    const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
     const url = 'https://linear.app/example/initiative/I-30#comment-fef16e23-af8f-4e53-9f29-9c9a7a8bee4f';
@@ -519,7 +519,7 @@ test('MONO-564 placeholder check: free text with <own id> passes; a whole genera
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-placeholder-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, '.agents'));
-  const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
   const qa = { mode: 'mobile', install: [], start: 'stand up --port $QA_PORT', ready: { command: 'stand ready', identity: 'run id and udid' },
     data: { source: 'synthetic', description: 'Synthetic stand data' },
     forbiddenActions: ['No real data writes', 'Stop only your own stand: pnpm mobile:stand down --run-id <own id>'] };
@@ -543,7 +543,7 @@ test('MONO-564 placeholder check: free text with <own id> passes; a whole genera
 test('qa recipe CLI validates modes, assigned port, copy identity, data and action restrictions', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     const qa = { mode: 'terminal', install: [], start: 'node scripts/verify.mjs',
       ready: { command: 'pwd && git rev-parse HEAD', identity: 'Detached copy and expected full SHA' },
@@ -586,7 +586,7 @@ test('qa role inherits pack policy and permits compatible product override', () 
 
 test('project config validates the Greptile choice and its mode-specific fields', async () => {
   const { validateConfig } = await import('./project-config.mjs');
-  const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
   const check = greptile => {
     const failures = [];
     validateConfig({ ...base, orchestration: { ...base.orchestration, ship: { greptile } } }, failures);
@@ -608,7 +608,7 @@ test('project config validates the Greptile choice and its mode-specific fields'
 test('MONO-978: project config validates linearEstimates.scale without warning as unknown section', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-estimates-config-'));
   try {
-    const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const [linearEstimates, valid] of [
       [undefined, true], [{}, true],

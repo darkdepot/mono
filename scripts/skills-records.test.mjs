@@ -882,7 +882,7 @@ for(const answer of ['Передать оркестратору','Начать �
  Object.assign(f.record,sample.record);
  const live4Project='96b4b432-12cd-4f21-8240-bb2a7d869197';
  f.project.id=f.project.uuid=f.request.project.id=f.request.project.uuid=live4Project;f.saveProject(f.project);
- f.page('comments','comments',[f.record]);f.request.packRoot=f.dir;f.request.configFile=path.resolve('.agents/mono-workflow.config.json');
+ f.page('comments','comments',[f.record]);f.request.packRoot=f.dir;f.request.configFile=path.resolve('.agents/mono.config.json');
  const result=f.check();
  if(['Передать оркестратору','Начать работу (Recommended)'].includes(answer))assert.equal(result.gateResults[0]?.command,'route',result.reason);
  else{assert.equal(result.status,'failed',result.reason);assert.match(result.reason,/empty\/refuse\/discuss\/non-approval/);assert(result.requiredChecks.some(c=>c.id.startsWith('approval:')&&c.status==='failed'));}
@@ -2286,7 +2286,7 @@ for(const mode of ['record-canvas','other-canvas','longer-canvas','no-link','oth
  }else f.page('comments','comments',[f.record,{id:'earlier-design',body:approval,createdAt:date,updatedAt:date}]);
  const link={'other-canvas':'https://canvas.example.test/file/F1/p-2-0','longer-canvas':canvas+'1','no-link':'на странице задачи'}[mode]??canvas;
  f.events[2]=f.assistant(`Источник после имени; советую одну колонку. Макет: ${link}.\n${design?'Утверждаешь этот макет?':'Принимаем этот PRD?'}`);
- f.request.packRoot=process.cwd();f.request.configFile=path.resolve('.agents/mono-workflow.config.json');const result=f.check();
+ f.request.packRoot=process.cwd();f.request.configFile=path.resolve('.agents/mono.config.json');const result=f.check();
  // The curated fixture has no PNG archive, so a bound Design summary still stops later, at the real design gate.
  if(mode==='record-canvas'){assert.equal(result.gateResults.length,1,JSON.stringify(result));assert.equal(result.gateResults[0].command,'design');}
  else{assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/summary link does not bind native document/);}

@@ -49,7 +49,7 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   put(path.join(bin, 'codex'), `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"watcher-fixture"}));setInterval(()=>{},1000);\n`);
   fs.chmodSync(path.join(bin, 'codex'), 0o700);
   put(path.join(bin, 'ps'), '#!/bin/sh\necho fixture-start\n'); fs.chmodSync(path.join(bin, 'ps'), 0o700);
-  const policy = read(path.join(checkout, '.agents/mono-workflow.config.json'));
+  const policy = read(path.join(checkout, '.agents/mono.config.json'));
   policy.orchestration.transport = 'codex-cli';
   policy.models = { ...policy.models, roles: { ...policy.models?.roles, 'worker-default': { engine: 'codex' }, 'worker-complex': { engine: 'codex' } } };
   if (mcpServers) policy.orchestration.codex = { mcpServers };

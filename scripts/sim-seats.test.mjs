@@ -801,7 +801,7 @@ test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.se
   assert.deepEqual(configRequest(productConfig(t)), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
   assert.deepEqual(configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 3 }, dispatch: { product: 'ledger' } })), { product: 'ledger', productName: 'Example Ledger', seats: 3 });
   // A registry record counts by the mode of its section: the pack's own record is terminal; no recipe takes no seat.
-  assert.throws(() => configRequest(productConfig(t, { projectName: 'Mono Agent Workflow', qa: null })), /qa.mode terminal takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { projectName: 'Mono', qa: null })), /qa.mode terminal takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: null })), /no QA recipe with a mode/);
   // MONO-532 (U9): the recipe is read as the QA host reads it, with a recipe the pack wrote into the choices file;
   // the declared seats stay the main file's (a choices file never changes them).
