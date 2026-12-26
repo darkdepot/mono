@@ -26,7 +26,7 @@ import { commentsPath, evidenceStorage, productCatalogsFile, protectedInput, wor
 import path from "node:path";
 import { currentName } from "./mono-home.mjs";
 import process from "node:process";
-import { configRepo, readConfigFile, settingsFile, releasePolicy, smallFixPermission } from "./settings.mjs";
+import { configRepo, noSettingsFile, readConfigFile, settingsFile, releasePolicy, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
 import { extractCommentsPayload } from "./linear-tools.mjs";
 import { readJson, REVIEW_PRODUCER, validateLanding } from "./runtime.mjs";
@@ -162,7 +162,7 @@ function parseArgs(argv) {
   if (args.issue) args.issue = path.resolve(args.issue);
   if (args.verifyOwner) args.verifyOwner = path.resolve(args.verifyOwner);
   if (args.marker) args.marker = path.resolve(args.marker);
-  if (args.config) args.config = settingsFile(path.resolve(args.config));
+  if (args.config) args.config = noSettingsFile(path.resolve(args.config)) ? "" : settingsFile(path.resolve(args.config));
   return args;
 }
 

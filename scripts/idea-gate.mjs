@@ -13,12 +13,13 @@ import {
   normalizeProjectEntity,
 } from './linear-tools.mjs';
 import { digest, isMain } from './runtime.mjs';
-import { CHAT_HOSTS, packDefaults, readConfigFile, readSettings, roleRoute } from './settings.mjs';
+import { CHAT_HOSTS, noSettingsFile, packDefaults, readConfigFile as readSettingsFile, readSettings, roleRoute } from './settings.mjs';
 import { launchConfig } from './model-profiles.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
 import { currentProduct, monoHome, productFolder } from './mono-home.mjs';
 
 // MONO-545 (U2): the rule dates live in the pack's defaults file (`rules` in scripts/settings-defaults.json).
+const readConfigFile = file => noSettingsFile(file) ? {} : readSettingsFile(file);
 const RULES = packDefaults().rules;
 export const IDEA_GATE_DEFAULT_SINCE = RULES.ideaSince;
 export const RESEARCH_GATE_DEFAULT_SINCE = RULES.researchSince;
@@ -1386,7 +1387,7 @@ function authoringMain(argv) {
       if (!allowed.includes(key) || key in options || !argv.length || argv[0].startsWith('--')) fail('read-failed');
       options[key] = argv.shift();
     }
-    const config = options['--config'] ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
+    const config = options['--config'] && !noSettingsFile(options['--config']) ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
     validateIdeaGate(config.ideaGate);
     if (command === 'record') return recordIdea(options, config);
     if (command === 'helper') {

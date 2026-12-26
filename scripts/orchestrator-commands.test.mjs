@@ -128,6 +128,16 @@ test("MONO-958: without an installed pack --verify-owner reads the approval wher
   write(forged, { ...ownerApprovalComment("owner-capy"), author: { id: "someone-else" } });
   assert.match(check(forged).stderr, /owner mismatch: author someone-else/);
   assert.match(check(owner, ["--root", path.join(root, "product")]).stderr, /product catalog file missing/);
+  const resolver = args => spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"), ...args], { encoding: "utf8", env });
+  const absent = path.join(root, "bare/.agents/mono.config.json");
+  const principal = resolver(["--owner-principal", "--session-user", "owner-capy", "--config", absent]);
+  assert.equal(principal.status, 0, principal.stderr);
+  assert.equal(principal.stdout.trim(), "owner-capy");
+  assert.equal(resolver(["--verify-owner", owner, "--config", absent]).status, 0);
+  write(path.join(root, "old/.agents/mono-workflow.config.json"), { issueOnlyLane: { ownerPrincipal: "pinned-owner" } });
+  const pinned = path.join(root, "old/.agents/mono.config.json");
+  assert.equal(resolver(["--owner-principal", "--session-user", "owner-capy", "--config", pinned]).stdout.trim(), "pinned-owner");
+  assert.match(resolver(["--verify-owner", owner, "--config", pinned]).stderr, /not issueOnlyLane.ownerPrincipal pinned-owner/);
   assert.deepEqual(fs.readdirSync(home), []);
 });
 

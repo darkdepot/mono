@@ -919,12 +919,13 @@ test('MONO-983: verify and check --mode fresh --dump accept --reference-read for
   assert.match(snapBad.stdout.trim(), /^idea-gate: fail: reference-read-failed project=/);
 }));
 
-test('MONO-958: a Capy thread records and checks consent and start without settings, ~/.mono or the default temp folder', () => sandbox(root => {
+test('MONO-958: a Capy thread records and checks consent and start without product settings, ~/.mono or the default temp folder', () => sandbox(root => {
   const home = path.dirname(write(root, 'home/.keep', ''));
   const work = path.join(root, 'capy work', 'mono-idea', 'idea');
   const env = { ...process.env, HOME: home, TMPDIR: path.join(root, 'capy work') };
   delete env.MONO_HOME;
-  const run = args => spawnSync(process.execPath, [script, ...args], { cwd: root, env, encoding: 'utf8' });
+  const settings = ['--config', path.join(root, 'product/.agents/mono.config.json')];
+  const run = args => spawnSync(process.execPath, [script, ...args, ...settings], { cwd: root, env, encoding: 'utf8' });
   const passed = result => { assert.equal(result.status, 0, result.stdout + result.stderr); return result; };
   passed(run(['record', '--draft', write(work, 'shown.md', ideaDraft), '--brief-draft', write(work, 'brief.md', 'Текст брифа'), '--out', work]));
   passed(run(['record', '--project', projectId, '--draft', write(work, 'approved.md', ideaDraft), '--brief', briefUrl,
@@ -956,4 +957,17 @@ test('MONO-958: a Capy thread records and checks consent and start without setti
   const approved = passed(run(['check', '--mode', 'approved', '--snapshot', snapshot]));
   assert.equal(JSON.parse(approved.stdout.trim().split('\n')[1]).recordId, consent.id);
   assert.deepEqual(fs.readdirSync(home), ['.keep']);
+}));
+
+test('MONO-958: --config .agents/mono.config.json reads the old settings name and falls back to defaults only without either file', () => sandbox(root => {
+  const repo = path.join(root, 'product'), settings = path.join(repo, '.agents/mono.config.json');
+  const english = ideaDraft.replace('## Что', '## What').replace('## Зачем', '## Why').replace('## Образ результата', '## Target outcome').replace('## Неизвестные', '## Unknowns');
+  const record = draft => cli(['record', '--draft', write(root, 'draft.md', draft), '--config', settings, '--out', path.join(root, 'out')]);
+  assert.equal(record(ideaDraft).status, 0);
+  assert.equal(record(english).status, 1);
+  write(repo, '.agents/mono-workflow.config.json', { languages: { linear: 'English' } });
+  const old = record(english);
+  assert.equal(old.status, 0, old.stdout + old.stderr);
+  assert.match(fs.readFileSync(path.join(root, 'out/body.md'), 'utf8'), /^## What/m);
+  assert.equal(record(ideaDraft).status, 1);
 }));

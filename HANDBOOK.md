@@ -768,7 +768,7 @@ the document identified by its project-bound `mono-brief` block, including on re
 ### Artifacts and truth
 
 `idea-gate.mjs record --draft APPROVED [--config CONFIG] --out DIR` готовит
-`body.md` (без файла настроек продукта `--config` опускают, как и у `verify` и `check --dump`): три раздела Idea с заголовками второго уровня. С `--project UUID`
+`body.md` (если настроек продукта нет ни под новым, ни под старым именем, у всех команд `idea-gate.mjs` действуют значения по умолчанию, а `--config` у `record`, `verify` и `check --dump` можно опустить): три раздела Idea с заголовками второго уровня. С `--project UUID`
 обязательны `--brief URL`, исходный `--brief-draft FILE` и ответы Linear
 `--brief-read FILE` (`RetrieveEntities` по документу после записи брифа) и `--project-read FILE`
 (`RetrieveEntities` по проекту). До записи файлов команда сверяет UUID и статус проекта, привязку,
@@ -962,7 +962,7 @@ When the section is absent, the orchestrator offers a scheme once: it reads the 
 `mono:review issue` и `mono:implementation`, проверяет его `--verify-owner`: автор равен
 строке и заданному `ownerPrincipal`, прежнее одобрение без строки проходит только
 от заданного `ownerPrincipal`. Без установленного пака (нет `~/.mono`) `--verify-owner` читает
-комментарий там, где его сохранили. Оркестратор утверждает только
+комментарий там, где его сохранили; без файла настроек продукта заданного владельца нет. Оркестратор утверждает только
 [мелкую починку](references/issue-only-lane.md#делегированная-мелкая-починка) по
 `orchestration.smallFixes.permission` или [выпуск по постоянному разрешению](references/issue-only-lane.md#делегированный-выпуск)
 по `orchestration.releases.permission`. Мелкая починка восстанавливает утверждённый критерий
