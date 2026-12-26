@@ -95,7 +95,7 @@ function createDispatchFixture(issueKey = 'MONO-901') {
   fs.chmodSync(path.join(bin, 'codex'), 0o700);
   write(path.join(bin, 'ps'), '#!/bin/sh\necho fixture-start\n');
   fs.chmodSync(path.join(bin, 'ps'), 0o700);
-  const policy = JSON.parse(fs.readFileSync(path.join(checkout, '.agents/mono-workflow.config.json'), 'utf8'));
+  const policy = JSON.parse(fs.readFileSync(path.join(checkout, '.agents/mono.config.json'), 'utf8'));
   policy.orchestration.transport = 'codex-cli';
   policy.models = { ...policy.models, roles: { ...policy.models?.roles, 'worker-default': { engine: 'codex' }, 'worker-complex': { engine: 'codex' } } };
   policy.ideaGate = { since: '2026-10-17' };

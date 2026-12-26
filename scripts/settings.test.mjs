@@ -501,7 +501,7 @@ test('skills selection reads the product settings with the choices file over the
     };
     assert.deepEqual(select().hosts, []);
     // The tester's skills set chosen in the choices file (the main file is old-shape and stays as it is).
-    const qa = JSON.parse(fs.readFileSync(path.join(own, '.agents/mono-workflow.config.json'), 'utf8')).qa;
+    const qa = JSON.parse(fs.readFileSync(path.join(own, '.agents/mono.config.json'), 'utf8')).qa;
     fs.writeFileSync(path.join(scratch, CHOICES_FILE), JSON.stringify({ qa: { ...qa, skills: { ...qa.skills, perChange: false } } }));
     assert.deepEqual(select().hosts, qa.skills.hosts);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }

@@ -1414,7 +1414,7 @@ function validateIssueOwnerFixtures() {
 }
 
 function validateIssueOnlyLaneBehavior() {
-  const activeProjectConfig = JSON.parse(read(".agents/mono-workflow.config.json"));
+  const activeProjectConfig = JSON.parse(read(".agents/mono.config.json"));
   const activeProjectConfigError = issueOnlyLaneActivationError(activeProjectConfig);
   if (activeProjectConfigError) {
     fail(`Upstream project config is invalid: ${activeProjectConfigError}`);
@@ -1552,7 +1552,7 @@ function validateIssueOnlyLaneBehavior() {
     // MONO-547: the real repository config with an old `enabled: false` keeps the
     // lane open; the switch is accepted silently.
     const laneOffConfigPath = path.join(dir, "config-lane-off.json");
-    const laneOffConfig = JSON.parse(read(".agents/mono-workflow.config.json"));
+    const laneOffConfig = JSON.parse(read(".agents/mono.config.json"));
     laneOffConfig.issueOnlyLane = { enabled: false };
     fs.writeFileSync(laneOffConfigPath, `${JSON.stringify(laneOffConfig, null, 2)}\n`);
     const upstreamDisabled = JSON.parse(
@@ -4225,7 +4225,7 @@ async function validateModelPolicyFixtures() {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });
     }
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
-    fs.copyFileSync(path.join(root, '.agents/mono-workflow.config.json'), path.join(scratch, '.agents/mono-workflow.config.json'));
+    fs.copyFileSync(path.join(root, '.agents/mono.config.json'), path.join(scratch, '.agents/mono.config.json'));
     const check = () => {
       const errors = checkModelPolicy(scratch);
       if (errors.length) {
@@ -4311,7 +4311,7 @@ async function validateModelPolicyFixtures() {
       config.models.roles["idea-helper"] = { engine: "codex", model: fabricated("gpt", "explicit"), effort: "high" };
       if (resolveRole("idea-helper", config, options).engine !== "codex") throw new Error("idea-helper explicit engine override ignored");
     }
-    const productConfig = JSON.parse(fs.readFileSync(file('.agents/mono-workflow.config.json'), 'utf8'));
+    const productConfig = JSON.parse(fs.readFileSync(file('.agents/mono.config.json'), 'utf8'));
     const baselineRoutes = Object.fromEntries(MODEL_ROLES.filter(role => !["idea-helper", "scout"].includes(role)).map(role => [role, resolveRole(role, productConfig, { packRoot: scratch })]));
     productConfig.models.roles["idea-helper"] = { model: fabricated("gpt", "configured"), effort: "high" };
     for (const [role, baseline] of Object.entries(baselineRoutes)) {
@@ -4469,7 +4469,7 @@ const STRING_PINS = [
   ["skills/orchestrator/references/delivery.md", "qa/state.json"],
   ["skills/orchestrator/references/delivery.md", "heldIssues"],
   ["skills/orchestrator/references/delivery.md", "finalIssue"],
-  ["references/qa-recipes.md", "<!-- mono-qa product: Mono Agent Workflow -->"],
+  ["references/qa-recipes.md", "<!-- mono-qa product: Mono -->"],
   ["skills/qa/SKILL.md", "mono:qa"],
   ["skills/qa/SKILL.md", "mono-qa certificate"],
   ["skills/qa/SKILL.md", "given-version"],
@@ -5005,7 +5005,7 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/references/orchestration.md","Политика оркестрации"],
   ["references/contracts/issue.md","Issue artifact contract"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Шаблоны оркестратора: бриф и статус"],
-  ["HANDBOOK.md","Mono Agent Workflow"],
+  ["HANDBOOK.md","Mono handbook"],
   ["references/install.md","Plugin Installation and Compatibility"],
   ["skills/orchestrator/templates/orchestrator-report.md","Шаблоны отчётов, реестра и журнала"],
   ["references/readiness-gates.md","Ворота готовности"],
@@ -5096,7 +5096,7 @@ const MACHINE_TOKENS = new Set([
   // QA routing, certificate fields and modes; behavior is tested in QA fixtures.
   "mono:qa", "mono-qa certificate", "given-version", "expectedItems", "taskCriteria",
   "qa/state.json", "heldIssues", "finalIssue",
-  "<!-- mono-qa product: Mono Agent Workflow -->",
+  "<!-- mono-qa product: Mono -->",
   // MONO-481: recipe switch and host result path of the screen check before review; behavior lives in gate/collector fixtures.
   "screenCheck", "screen-check/<head>.json",
   "head", "phase_result",

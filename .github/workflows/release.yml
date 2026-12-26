@@ -85,5 +85,5 @@ jobs:
             exit 0
           fi
           gh release create "$RELEASE_TAG" --verify-tag \
-            --title "Mono Agent Workflow $RELEASE_TAG" \
+            --title "Mono $RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"

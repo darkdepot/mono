@@ -80,7 +80,7 @@ function fixture(t) {
 }
 
 test('only config or an explicit product registry record enables QA', () => {
-  assert.equal(qaRecipeSource({ projectName: 'Mono Agent Workflow' }), 'registry');
+  assert.equal(qaRecipeSource({ projectName: 'Mono' }), 'registry');
   for (const config of [{}, { projectName: 'Example Ledger' }, { workflows: { qa: 'mono:qa' }, qaAuth: 'owner-session' }]) {
     assert.equal(qaRecipeSource(config), null);
     assert.equal(qaDeliveryState({ config }).state, 'not-connected');
@@ -793,7 +793,7 @@ test('MONO-484 review: switching the product recipe refuses the saved pass', t =
   assert.equal(result.state, 'failed'); assert.match(result.reason, /recipe changed/);
   assert.notEqual(qaRecipeDigest(mobile), qaRecipeDigest(f.config));
   assert.equal(qaRecipeDigest({ ...f.config, qa: { ...f.config.qa, earlyStart: true, beforeMerge: true } }), qaRecipeDigest(f.config));
-  assert.match(qaRecipeDigest({ projectName: 'Mono Agent Workflow' }), /^[a-f0-9]{64}$/);
+  assert.match(qaRecipeDigest({ projectName: 'Mono' }), /^[a-f0-9]{64}$/);
 });
 
 test('MONO-484 review 2: the saved current fingerprint must match the live recipe, not be replaced by it', t => {

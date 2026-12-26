@@ -941,7 +941,7 @@ test('MONO-581 ship: a scoped startup check still reports an invalid models sect
 });
 
 test('MONO-711: a local terminal recipe allows GPT selection before origin/main allows QA launch', async t => {
-  const f = fixture(t, { projectName: 'Mono Agent Workflow' });
+  const f = fixture(t, { projectName: 'Mono' });
   const main = path.join(f.repo, CONFIG_FILE), choices = path.join(f.repo, CHOICES_FILE);
   const git = (...args) => {
     const result = spawnSync('git', ['-C', f.repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',

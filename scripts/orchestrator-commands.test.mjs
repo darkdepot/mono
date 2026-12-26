@@ -1991,7 +1991,7 @@ async function runPreapplyAE12(t, { refusalsOnly }) {
     write(path.join(bin, "codex"), codexFixtureStub("ae12")); fs.chmodSync(path.join(bin, "codex"), 0o700);
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
-    const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
+    const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono.config.json"));
     policy.orchestration.transport = "codex-cli";
     policy.models = { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } };
     policy.ideaGate = { since: '2026-10-17' };
@@ -2005,7 +2005,7 @@ async function runPreapplyAE12(t, { refusalsOnly }) {
     const base = git(worktree, "rev-parse", "HEAD"), snapshot = path.join(scratch, "snapshot");
     const body = "# AE12\n# Что сделать\nPreapply.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nU7\n# Как проверить\n1. AE12\n# Ключевые контракты\nMandate.\nРиск: standard\n";
     const rawConfig = fs.readFileSync(config, "utf8");
-    const bytes = rawConfig.replace('"projectName": "Mono Agent Workflow"', '"projectName": "AE12 applied"');
+    const bytes = rawConfig.replace('"projectName": "Mono"', '"projectName": "AE12 applied"');
     const hash = value => createHash("sha256").update(value).digest("hex");
     const manifest = (filename, content, sha = hash(content)) => `    - \`${filename}\` sha256 \`${sha}\`\n\`\`\`text\n${content}\`\`\`\n`;
     const target = ".agents/mono-workflow.config.json", opaquePath = ".agents/opaque.txt", opaqueBytes = JSON.parse(fixture("preapply-opaque-bytes.json")).bytes;
@@ -2320,7 +2320,7 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
     write(path.join(bin, "codex"), codexFixtureStub("ae543")); fs.chmodSync(path.join(bin, "codex"), 0o700);
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
-    const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
+    const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono.config.json"));
     const mandate = JSON.parse(fixture("preapply-ae12.json")).mandate;
     Object.assign(policy, { ideaGate: { since: "2026-10-17" },
       models: { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } } });

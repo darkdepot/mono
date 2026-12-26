@@ -130,7 +130,7 @@ test("landing U2 installed dispatch validates release and reserves a single rele
     atomicJson(path.join(root, "control.json"), { state: "active" }); atomicJson(path.join(root, "workers.json"), {});
     writeWatcherFixture(root, env);
     git("init", "-b", "main"); const origin = path.join(scratch, "origin.git"); pass(run("git", ["init", "--bare", origin])); git("remote", "add", "origin", origin);
-    const config = JSON.parse(fs.readFileSync(".agents/mono-workflow.config.json"));
+    const config = JSON.parse(fs.readFileSync(".agents/mono.config.json"));
     config.orchestration.transport = "codex-cli";
     config.models = { ...config.models, roles: { ...config.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } };
     config.ideaGate = { since: '2026-10-17' };
