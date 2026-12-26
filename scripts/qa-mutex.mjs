@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { monoHome } from "./mono-home.mjs";
 
 // node:sqlite loads on the first mutex use, so a gate that never takes the mutex (an unconnected product, a kind-less
 // build) never needs it. It is experimental on older Node releases: only its ExperimentalWarning is silenced.
@@ -32,7 +33,11 @@ const held = new Set();
 
 // The real folders under root (created when missing); a symlink is refused.
 function realFolder(root, parts) {
-  let dir = fs.realpathSync(root);
+  let dir;
+  try { dir = fs.realpathSync(root); } catch (error) {
+    if (error.code === "ENOENT") monoHome();
+    throw error;
+  }
   for (const part of parts) {
     dir = path.join(dir, part);
     let stat = fs.lstatSync(dir, { throwIfNoEntry: false });
