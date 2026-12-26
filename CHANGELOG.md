@@ -6,6 +6,26 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.97.0] - 2026-12-27
+
+<!-- fragment: MONO-1275 sha256:394b7241ed974a47e215319f2f2b4155810835245672847a0325b3ccd88f8b19 -->
+- У проекта один ведущий: строка «Проект идёт в Capy.» или «Проект идёт на Mac.» в комментарии проекта (действует последняя, без строки проект идёт на Mac), Mac не берёт проекты Capy, Captain берёт только их, передача по слову владельца в обе стороны (MONO-1275)
+
+<!-- fragment: MONO-1276 sha256:b6f10dd0e1a75123a9fd788748de2fe76eb8c0a94190d2889d0095b2b320afc5 -->
+- Captain в Capy выкладывает веб-продукт и продукт без выкладки сам: отметка `Vercel` на коммите слияния, проверка прода только чтением и откат PR с `git revert`; для целей `local` и `pack` заранее говорит, что нужен Mac, а путь PR из Capy на Mac (описание Ship из Capy, запрос `--request`, `--already-merged`) описан; ранний `outcome` цели `none` больше не фиксирует итог до `check`; при `tool=page` поле `canvas` пакета ссылается на комментарий записи `mono-design` (MONO-1276)
+
+<!-- fragment: MONO-1326 sha256:fad289b4122da4042d82705977b746fe4be77cfafc4fe9d8f13842ef37c6c5b1 -->
+- Справка цели `none` говорит, что подсказка `hint` есть только до первого `check`, а при нескольких целях `none` сначала идёт `check` каждой цели, потом общий `outcome`; в `references/capy.md` у пути «С Mac для PR из Capy» записано, что именно проверено на Mac и что ещё не запускали (MONO-1326)
+
+<!-- fragment: MONO-1327 sha256:288b635b8c02859e22aebc30ec34f00f5c2b3dc92b438474d82d6c30874c0103 -->
+- Полная проверка Mono на Mac не падает на тесте повторного круга ревью: внутри чужой песочницы он пропускается, как соседние тесты (MONO-1327)
+
+<!-- fragment: MONO-1328 sha256:d539750d6d08bc3325f9a049d185623cab4beebcaaf6f1d76700ed6fafa709fe -->
+- В `UPGRADING.md` добавлен шаг 0 для снятия закреплённого `ref` при обновлении Claude Code без Workbench и полная команда `pack-update.mjs enqueue` с аргументами для машин с Workbench, а `pack-update.mjs status` теперь сообщает о погибшем процессе на стадии `preparing` и подсказывает повторить команду (MONO-1328)
+
+<!-- fragment: MONO-1329 sha256:5c767fb853b5686e323c2b252d1d2fb6990edd30cff389589d899a3a72e90db6 -->
+- Уже слитый PR с коммитом-потомком после Ship (например, после подтягивания `main`) теперь записывается через `deploy.mjs merge --already-merged` и штатно доходит до `check`, `outcome` и `retire --mode closeout` с отражением обоих коммитов и честным статусом QA (MONO-1329)
+
 ## [0.96.0] - 2026-12-27
 
 <!-- fragment: MONO-956 sha256:79672a1fbce167afc3dcb4c8a8d267b4de09a32ba535271dfa95174b7c4f471f -->
