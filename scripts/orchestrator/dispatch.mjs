@@ -13,7 +13,7 @@ import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot, formatChainContext } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDelivery } from "./preapply.mjs";
 import { githubRepo } from '../pr-publications.mjs';
-import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
+import { fetchMain, fetchTaskBranch, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
 import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
 import { spawnWorktreeCleanup } from "../cleanup.mjs";
@@ -167,7 +167,7 @@ export async function dispatch(args) {
     checkSnapshot = checkWorkbenchState(args, 'dispatch', undefined, budget);
   }
   allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "role", "reason", "full-snapshot", "preapply",
-    "skills-root", "moves", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast", "visible-session", "exhausted"]);
+    "skills-root", "moves", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast", "visible-session", "exhausted", "branch"]);
   if (args["visible-session"] !== undefined && !String(args["visible-session"]).trim()) throw new Error("--visible-session requires the Issue title");
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
@@ -317,10 +317,11 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   if (!issueOnly && (args["owner-comments"] !== undefined || args["source-comments"] !== undefined))
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   // Network calls (fetchMain) and read-only checks run completely outside any lock.
-  const branch = `mono/${issue.toLowerCase()}`;
+  const branch = args.branch ?? `mono/${issue.toLowerCase()}`;
   const client = checkSnapshot && (workbench?.client ?? workbenchClient('dispatch', budget));
   const origin = beforeStateChange('dispatch', client === 'codex' || client === 'antigravity' ? client : checkSnapshot && sessionDirectory(home), budget);
   fetchMain(repo);
+  if (args.branch !== undefined) fetchTaskBranch(repo, branch);
   const base = git(repo, "rev-parse", "origin/main");
   if (ownerCheck?.standingRelease && ownerCheck.standingRelease.candidate !== base) {
     throw new Error(`owner approval: standing release candidate changed after verification (approved ${ownerCheck.standingRelease.candidate}, current origin/main ${base}); the task does not start`);
@@ -571,7 +572,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
 if (isMain(import.meta.url)) {
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--visible-session TITLE] [--exhausted claude,codex,antigravity] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--skills-root DIR] [--worker-writable-roots JSON]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse or control.state admission; explicit owner control.halt still stops launch. --visible-session registers the attempt without a process and returns spawnAgent, the ready parameters of the Workbench spawn_agent tool. --exhausted names engines with a spent limit: this attempt's worker, review and QA leave them, and uncommitted changes in the worktree stay for the new worker. Only per-attempt local writes are locked (no network calls under lock).");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--visible-session TITLE] [--exhausted claude,codex,antigravity] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL] [--open-decisions N] [--verification JSON] [--moves JSON] [--skills-root DIR] [--worker-writable-roots JSON] [--branch NAME]\nOptional overrides default from orchestration.dispatch (openDecisions defaults to 0 without PRD or counts PRD open questions; verification defaults to config or origin/main scripts/verify.mjs / npm test). Starts directly without watcher pulse or control.state admission; explicit owner control.halt still stops launch. --visible-session registers the attempt without a process and returns spawnAgent, the ready parameters of the Workbench spawn_agent tool. --exhausted names engines with a spent limit: this attempt's worker, review and QA leave them, and uncommitted changes in the worktree stay for the new worker. --branch continues the open PR of another branch (fetched from origin when it is not local) instead of mono/<key>. Only per-attempt local writes are locked (no network calls under lock).");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }
