@@ -8,9 +8,9 @@
       }
     },
     "docs/capy.md": {
-      "version": "0.95.1",
+      "version": "0.96.0",
       "sources": {
-        "references/capy.md": "4653aacc3104d6426832571e5e02d680b3a5efca4a8402732fe1add22b7dcf24",
+        "references/capy.md": "d67d7e81215782944235cc8d01a4e8f4759c045dce8c1a4e497dee5a0af12252",
         "templates/capy/AGENTS.md": "4c343c04e2190be642cdb802edde2fcfdf8f9116a8389983e400bcefb074c6b8",
         "templates/capy/CREW.md": "bda94e8c9c23c588735d0eba7406c05a0b175f02a954e6ded0bbf53f777ebdfc"
       }
