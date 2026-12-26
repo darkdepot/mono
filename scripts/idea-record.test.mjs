@@ -918,3 +918,71 @@ test('MONO-983: verify and check --mode fresh --dump accept --reference-read for
   assert.equal(snapBad.status, 1);
   assert.match(snapBad.stdout.trim(), /^idea-gate: fail: reference-read-failed project=/);
 }));
+
+test('MONO-958: a Capy thread records and checks consent and start without product settings, ~/.mono or the default temp folder', () => sandbox(root => {
+  const home = path.dirname(write(root, 'home/.keep', ''));
+  const work = path.join(root, 'capy work', 'mono-idea', 'idea');
+  const env = { ...process.env, HOME: home, TMPDIR: path.join(root, 'capy work') };
+  delete env.MONO_HOME;
+  const settings = ['--config', path.join(root, 'product/.agents/mono.config.json')];
+  const run = args => spawnSync(process.execPath, [script, ...args, ...settings], { cwd: root, env, encoding: 'utf8' });
+  const passed = result => { assert.equal(result.status, 0, result.stdout + result.stderr); return result; };
+  passed(run(['record', '--draft', write(work, 'shown.md', ideaDraft), '--brief-draft', write(work, 'brief.md', 'Текст брифа'), '--out', work]));
+  passed(run(['record', '--project', projectId, '--draft', write(work, 'approved.md', ideaDraft), '--brief', briefUrl,
+    '--brief-read', write(work, 'brief-read.json', { project: { id: projectId }, url: briefUrl, content: 'Текст брифа\n\n' + briefMarker }),
+    '--project-read', write(work, 'project-read.json', target), '--brief-draft', path.join(work, 'brief.md'),
+    '--decision', write(work, 'decision.md', 'Решение владельца: утверждаю.\nВедёт оркестратор.\n'), '--out', work]));
+  const comment = fs.readFileSync(path.join(work, 'comment.md'), 'utf8');
+  assert.match(comment, new RegExp(`mono-idea: approved project=${projectId} sha256=[a-f0-9]{64} consent=start`));
+  const project = { ...json(new URL('./fixtures/idea-gate/probe/codex/project.json', import.meta.url)),
+    createdAt: '2026-12-26T01:00:00.000Z', description: fs.readFileSync(path.join(work, 'body.md'), 'utf8') };
+  const consent = { id: 'idea-consent', createdAt: '2026-12-26T01:05:00.000Z', updatedAt: '2026-12-26T01:05:00.000Z', body: comment };
+  write(work, 'linear/project.json', project);
+  write(work, 'linear/comments-1.json', { comments: [consent], hasNextPage: false });
+  write(work, 'linear/comments-1.request.json', {});
+  const verified = passed(run(['verify', '--project', projectId, '--dump', path.join(work, 'linear'), '--expect', path.join(work, 'comment.md')]));
+  assert.equal(JSON.parse(verified.stdout.trim().split('\n')[1]).recordId, consent.id);
+  assert.match(passed(run(['check', '--mode', 'fresh', '--dump', path.join(work, 'linear')])).stdout, /^idea-gate: pass: pass /);
+  const start = ['Старт работ записан: можно начинать по порядку MONO-901, MONO-902. От владельца ничего не нужно.', '',
+    `По согласию на идею: ${consent.id}.`, '', '>>> **Для агента**', '```text',
+    `mono-package: start project=${projectId} mode=short issues=T1:MONO-901,T2:MONO-902 by=idea idea=${consent.id}`,
+    'approval_status=approved', '```', '>>>'].join('\n');
+  const startComment = { id: 'package-start', createdAt: '2026-12-26T01:20:00.000Z', body: start };
+  const snapshot = path.join(work, 'snapshot');
+  write(snapshot, 'idea/project.json', { id: projectId, createdAt: project.createdAt, status: 'Ready', body: project.description, language: 'ru' });
+  write(snapshot, 'idea/idea-records.json', { complete: true, comments: [consent, startComment] });
+  write(snapshot, 'approval.json', { commentId: startComment.id, createdAt: startComment.createdAt, bodySha256: crypto.createHash('sha256').update(start).digest('hex') });
+  write(snapshot, 'approval.md', start);
+  write(snapshot, 'issue-context.json', { issueKey: 'MONO-902', projectId });
+  const approved = passed(run(['check', '--mode', 'approved', '--snapshot', snapshot]));
+  assert.equal(JSON.parse(approved.stdout.trim().split('\n')[1]).recordId, consent.id);
+  assert.deepEqual(fs.readdirSync(home), ['.keep']);
+}));
+
+test('MONO-958: product settings come from either name; pack defaults apply only without an installed pack and without both files', () => sandbox(root => {
+  const repo = path.join(root, 'product'), settings = path.join(repo, '.agents/mono.config.json');
+  const bare = path.join(root, 'bare-home'), installed = path.join(root, 'mac-home');
+  fs.mkdirSync(bare);
+  write(installed, '.mono/product-catalogs.json', { version: 1, catalogs: [path.join(root, 'products')] });
+  const english = ideaDraft.replace('## Что', '## What').replace('## Зачем', '## Why').replace('## Образ результата', '## Target outcome').replace('## Неизвестные', '## Unknowns');
+  const record = (draft, home) => {
+    const env = { ...process.env, HOME: home }; delete env.MONO_HOME;
+    return spawnSync(process.execPath, [script, 'record', '--draft', write(root, 'draft.md', draft), '--config', settings, '--out', path.join(root, 'out')], { cwd: root, env, encoding: 'utf8' });
+  };
+  assert.equal(record(ideaDraft, bare).status, 0);
+  assert.equal(record(english, bare).status, 1);
+  const mac = record(ideaDraft, installed);
+  assert.equal(mac.status, 1);
+  assert.match(mac.stdout, /"code":"read-failed"/);
+  for (const name of ['mono-workflow.config.json', 'mono.config.json']) {
+    write(repo, `.agents/${name}`, { languages: { linear: 'English' } });
+    for (const home of [bare, installed]) {
+      const result = record(english, home);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.match(fs.readFileSync(path.join(root, 'out/body.md'), 'utf8'), /^## What/m);
+      assert.equal(record(ideaDraft, home).status, 1);
+    }
+    fs.rmSync(path.join(repo, `.agents/${name}`));
+  }
+  assert.equal(cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', path.join(root, 'out')]).status, 1);
+}));

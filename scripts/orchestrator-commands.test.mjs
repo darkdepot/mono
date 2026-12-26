@@ -108,6 +108,47 @@ test("owner and QA source reads reject worker grants, symlinks, shared inodes an
   }
 });
 
+test("MONO-958: without an installed pack --verify-owner reads the approval where it was saved", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-capy-owner-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home"), work = path.join(root, "capy work");
+  fs.mkdirSync(home);
+  const config = path.join(root, "product/.agents/mono.config.json");
+  write(config, { schemaVersion: 1 });
+  const env = { ...process.env, HOME: home, TMPDIR: work };
+  delete env.MONO_HOME;
+  const check = (comment, extra = []) => spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
+    "--verify-owner", comment, "--config", config, ...extra], { encoding: "utf8", env });
+  const owner = path.join(work, "approval.json");
+  write(owner, ownerApprovalComment("owner-capy"));
+  const verified = check(owner);
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.deepEqual(JSON.parse(verified.stdout), { owner: "owner-capy", source: "line" });
+  const forged = path.join(work, "forged.json");
+  write(forged, { ...ownerApprovalComment("owner-capy"), author: { id: "someone-else" } });
+  assert.match(check(forged).stderr, /owner mismatch: author someone-else/);
+  assert.match(check(owner, ["--root", path.join(root, "product")]).stderr, /product catalog file missing/);
+  const resolver = args => spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"), ...args], { encoding: "utf8", env });
+  const absent = path.join(root, "bare/.agents/mono.config.json");
+  const principal = resolver(["--owner-principal", "--session-user", "owner-capy", "--config", absent]);
+  assert.equal(principal.status, 0, principal.stderr);
+  assert.equal(principal.stdout.trim(), "owner-capy");
+  assert.equal(resolver(["--verify-owner", owner, "--config", absent]).status, 0);
+  write(path.join(root, "old/.agents/mono-workflow.config.json"), { issueOnlyLane: { ownerPrincipal: "pinned-owner" } });
+  const pinned = path.join(root, "old/.agents/mono.config.json");
+  assert.equal(resolver(["--owner-principal", "--session-user", "owner-capy", "--config", pinned]).stdout.trim(), "pinned-owner");
+  assert.match(resolver(["--verify-owner", owner, "--config", pinned]).stderr, /not issueOnlyLane.ownerPrincipal pinned-owner/);
+  assert.deepEqual(fs.readdirSync(home), []);
+  const installed = path.join(root, "mac-home");
+  write(path.join(installed, ".mono/product-catalogs.json"), { version: 1, catalogs: [path.join(root, "products")] });
+  const mac = args => spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"), ...args], { encoding: "utf8", env: { ...env, HOME: installed } });
+  const wrongPath = mac(["--owner-principal", "--session-user", "owner-capy", "--config", absent]);
+  assert.equal(wrongPath.status, 1);
+  assert.match(wrongPath.stderr, /cannot read config/);
+  assert.equal(mac(["--verify-owner", owner, "--config", absent]).status, 1);
+  assert.equal(mac(["--owner-principal", "--session-user", "owner-capy", "--config", pinned]).stdout.trim(), "pinned-owner");
+});
+
 test("small fix start binds the latest approval to permission, risk and the confirmed QA comment", t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-small-fix-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));

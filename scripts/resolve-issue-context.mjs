@@ -22,11 +22,11 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { commentsPath, evidenceStorage, protectedInput, workerGrants } from "./decision-storage.mjs";
+import { commentsPath, evidenceStorage, packInstalled, protectedInput, workerGrants } from "./decision-storage.mjs";
 import path from "node:path";
 import { currentName } from "./mono-home.mjs";
 import process from "node:process";
-import { configRepo, readConfigFile, settingsFile, releasePolicy, smallFixPermission } from "./settings.mjs";
+import { configRepo, noSettingsFile, readConfigFile, settingsFile, releasePolicy, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
 import { extractCommentsPayload } from "./linear-tools.mjs";
 import { readJson, REVIEW_PRODUCER, validateLanding } from "./runtime.mjs";
@@ -162,7 +162,8 @@ function parseArgs(argv) {
   if (args.issue) args.issue = path.resolve(args.issue);
   if (args.verifyOwner) args.verifyOwner = path.resolve(args.verifyOwner);
   if (args.marker) args.marker = path.resolve(args.marker);
-  if (args.config) args.config = settingsFile(path.resolve(args.config));
+  // Without an installed pack and without settings under either name the product runs on defaults (no pinned owner).
+  if (args.config) args.config = noSettingsFile(path.resolve(args.config)) && !packInstalled() ? "" : settingsFile(path.resolve(args.config));
   return args;
 }
 
@@ -1145,9 +1146,12 @@ function verifySmallFix(args, lines) {
 // configured owner. Delegated decisions also require current small-fix proof.
 function verifyOwner(args) {
   let comment;
-  const grants = workerGrants(args.root || undefined);
+  // Without an installed pack (no product catalogs) no Mono worker shares this host, so the comment is read where it was saved.
+  const installed = Boolean(args.root) || packInstalled();
+  const grants = installed ? workerGrants(args.root || undefined) : [];
   try {
-    comment = JSON.parse(readFileOrFail(commentsPath(args.verifyOwner, "--verify-owner", grants, { ownerCopy: true }), "approval comment"));
+    const file = installed ? commentsPath(args.verifyOwner, "--verify-owner", grants, { ownerCopy: true }) : args.verifyOwner;
+    comment = JSON.parse(readFileOrFail(file, "approval comment"));
   } catch (error) {
     violation(`owner mismatch: approval comment is not JSON (${error.message})`);
   }
