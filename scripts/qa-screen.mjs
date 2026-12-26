@@ -262,7 +262,7 @@ export function compareScreens(design, input, { head, accepted = [], evidenceRoo
       const buildFile = evidence(entry.composition, evidenceRoot);
       need(fs.realpathSync(buildFile) !== fs.realpathSync(path.join(design.directory, name.replace(/\.png$/, '.json'))),
         'build composition must be extracted separately');
-      const paper = design.tool === 'paper' || approved.source?.paper_file !== undefined || approved.tool === 'paper';
+      const paper = ['paper', 'page'].includes(design.tool) || approved.source?.paper_file !== undefined || approved.tool === 'paper';
       automated.push(...compareScreenComposition(approved, readJson(buildFile), { paper }));
       comparison.evidence.push(path.join(design.directory, name.replace(/\.png$/, '.json')), buildFile);
     } else result.notes.push({ ...comparison, description: 'Старая папка без состава: сверка только по картинкам.' });

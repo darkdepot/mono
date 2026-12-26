@@ -71,7 +71,7 @@ test('design rejects paired files whose names omit the state', () => fixture(({ 
 }));
 
 // MONO-531: the Figma canvas is the probe's link shape (design URL, file name, `node-id` with a dash); synthetic key.
-for (const [tool, canvas] of [['paper', 'https://example.test/design'], ['wonder', 'https://example.test/design'],
+for (const [tool, canvas] of [['paper', 'https://example.test/design'], ['wonder', 'https://example.test/design'], ['page', 'https://uploads.linear.app/fixture/page.html'],
   ['figma', 'https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=0-1']])
   test(`canvas approval with tool=${tool} keeps design and route valid`, () => fixture(({ change, check }) => {
   change('comments-1.json', p => { p.comments[1].body = p.comments[1].body.replace('paper=https://app.paper.design/file/demo', `canvas=${canvas} tool=${tool}`); });

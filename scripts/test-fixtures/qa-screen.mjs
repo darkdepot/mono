@@ -20,7 +20,7 @@ export function screenDesignFixture(snapshot, issue, { legacy = false, tool = 'w
     ],
     tokens: { 'space/4': '16px' },
   };
-  if (tool === 'paper') approved.children[1] = { order: 2, kind: 'text', text: 'Save changes' };
+  if (['paper', 'page'].includes(tool)) approved.children[1] = { order: 2, kind: 'text', text: 'Save changes' };
   if (!legacy) write(path.join(dir, json), approved);
   write(path.join(dir, image), 'approved screenshot fixture');
   const files = fs.readdirSync(dir).sort();
@@ -33,7 +33,7 @@ export function screenDesignFixture(snapshot, issue, { legacy = false, tool = 'w
       fs.mkdirSync(evidence, { recursive: true });
       const screenshot = path.join(evidence, 'build.png'), composition = path.join(evidence, 'build.json');
       const actual = structuredClone(approved);
-      if (tool !== 'paper') actual.children[1].props.tone = 'primary';
+      if (!['paper', 'page'].includes(tool)) actual.children[1].props.tone = 'primary';
       change(actual);
       write(screenshot, 'build screenshot fixture');
       if (!legacy) write(composition, actual);
