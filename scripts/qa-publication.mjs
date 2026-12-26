@@ -435,7 +435,8 @@ export function readFences(body) {
     } else if (!line[2].trim() && line[1][0] === open[1][0] && line[1].length >= open[1].length) {
       const start = open.index + open[0].length + 1;
       const value = body.slice(start, line.index - 1);
-      if (open[1][0] === '`' && value && !open[3] && !line[3] && !value.includes('\r') && longestBackticks(value) < open[1].length)
+      // Linear rewrites four-backtick fences to three; inline backticks inside JSON strings do not close a CommonMark fence.
+      if (open[1][0] === '`' && value && !open[3] && !line[3] && !value.includes('\r'))
         blocks.push(value);
       open = undefined;
     }

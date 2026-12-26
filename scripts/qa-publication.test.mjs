@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
-import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
+import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, readFences, verifyQaCommentPublication } from './qa-publication.mjs';
 import { checkQaVideo, convertQaVideo, recordingBeside, RECORDINGS, requireVideoTools } from './qa-video.mjs';
 import { fixtureReport, HOST_PATH, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
@@ -682,6 +682,64 @@ test('MONO-1259: a report Linear stored without the last newline of its code blo
   confirmQaPublication({ ...f, ...evidence });
   for (const text of [body, stored]) verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: text });
   assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: stored.replace('Fixture report', 'Edited report') }), /report digest differs/);
+});
+
+test('MONO-1335: a report and certificate with inline triple backticks still confirm when Linear shortens four-backtick fences to three', t => {
+  const expectation = 'Строка в блоке кода (``` и ~~~) не считается.';
+  const f = fixture(t);
+  const item = { ...f.item, expectation };
+  publishPassFile({ ...f, part: 'expected', value: { ...f.expected, expectedItems: [item], taskCriteria: [item.id] } });
+  const opened = f.open();
+  writeFixtureVideo(f.mainVideo);
+  const cert = {
+    issue: f.issue, head: f.head, base: f.expected.base, scope: 'task', kind: 'behavior',
+    mode: f.expected.mode, recipeSource: 'config', verdict: 'passed', gateEligible: true,
+    pass: opened.progress.pass,
+    items: [{ ...item, outcome: 'passed', evidence: [f.mainVideo] }],
+  };
+  const report = {
+    launchId: opened.launch.id, family: opened.launch.family, mainVideo: opened.launch.mainVideo,
+    summary: 'Отчёт с инлайновыми ``` и ~~~ в описании.',
+    certificate: `${QA_MARKER}\n${JSON.stringify(cert, null, 2)}`,
+  };
+  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(report, null, 2) + '\n') });
+  assert.equal(settlePass(f).action, 'closed');
+
+  const evidence = readback(f, opened.launch);
+  const sent = fs.readFileSync(evidence.bodyFile, 'utf8');
+  assert.equal([...sent.matchAll(/^````$/gm)].length, 4);
+  // Mirror Linear's readback normalization from 0.97.0 (publication-diff.txt):
+  // four-backtick fences become three, trailing blank line in the report block drops, blank line appears before >>>.
+  const stored = sent
+    .replaceAll('\n````\n', '\n```\n')
+    .replace('}\n\n```\n', '}\n```\n')
+    .replace('\n```\n>>>', '\n```\n\n>>>');
+  assert.notEqual(stored, sent);
+  assert.equal([...stored.matchAll(/^```$/gm)].length, 4);
+
+  const blocks = readFences(stored);
+  assert.equal(blocks.length, 2);
+  const parsed = reportCertificate({ certificate: blocks[1] });
+  assert.equal(parsed.issue, f.issue);
+  assert.equal(parsed.head, f.head);
+  assert.equal(parsed.verdict, 'passed');
+  assert.equal(parsed.items[0].expectation, expectation);
+
+  fs.writeFileSync(evidence.bodyFile, stored);
+  assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
+  assert.equal(f.gate().state, 'passed');
+  for (const text of [sent, stored]) verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: text });
+
+  const tamperedReport = stored.replace('в описании.', 'изменено.');
+  const certOffset = stored.lastIndexOf(QA_MARKER);
+  const tamperedCert = stored.slice(0, certOffset) + stored.slice(certOffset).replace('не считается.', 'подменена.');
+  const tamperedCases = [[tamperedReport, /report digest differs/], [tamperedCert, /certificate digest differs/]];
+  for (const [tampered, reason] of tamperedCases)
+    assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: tampered }), reason);
+  for (const [tampered, reason] of tamperedCases) {
+    fs.writeFileSync(evidence.bodyFile, tampered);
+    assert.throws(() => confirmQaPublication({ ...f, ...evidence }), reason);
+  }
 });
 
 test('MONO-721: formatQaPublication rejects malformed certificate inputs', t => {
