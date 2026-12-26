@@ -5,6 +5,27 @@
 установки в [инструкции](references/install.md), действующие правила в
 [справочнике](HANDBOOK.md). Версии CLI покажут команды `codex --version` и `agy --version`.
 
+Команда `node scripts/pack-update.mjs enqueue --tag v<VERSION>` в разделах ниже обновляет машину,
+где Mono зарегистрирован в Linear Workbench (`~/.mono/orchestrator/mono/workbench/products.json`).
+Если на машине только CLI без Workbench, обновляйтесь так:
+
+- **Claude Code** (для другого профиля добавьте `CLAUDE_CONFIG_DIR=/путь/к/профилю`):
+
+  ```bash
+  claude plugin marketplace update mono-marketplace
+  claude plugin update mono@mono-marketplace
+  ```
+
+- **Codex** (из копии нужного тега `v<VERSION>`; та же команда подходит и для отката):
+
+  ```bash
+  node scripts/pack-releases.mjs publish --repo "$PWD" --tag v<VERSION>
+  node scripts/codex-entry.mjs install
+  ```
+
+Для отката в Claude Code и отдельного шага Antigravity см.
+[инструкцию](references/install.md#plugin-updates).
+
 ## Обновление до 0.95.1
 
 Обновляйтесь с 0.95.0 в фоне: `node scripts/pack-update.mjs enqueue --tag v0.95.1` из копии тега (с
@@ -37,7 +58,9 @@
   остановится с ошибкой `worker registry must have a real path without symlinks`, не тронув данные.
   Поэтому до отката завершите исполнителей и сделайте так, чтобы папка на диске называлась `.mono`:
   это имя на диске должно быть свободным, а ссылка `~/.mono` должна быть абсолютной и указывать на
-  переименованную папку.
+  переименованную папку. Если `v0.94.0` уже ставилась при старом имени папки, копия `v0.95.0`
+  остановится с `ENOENT` на старом пути снимка из `landing/install/v0.94.0.json`: запустите откат из
+  более новой копии Mono или поправьте поле `snapshot` в этом файле на новый путь в папке состояния.
 
 ## Обновление до 0.94.0
 
