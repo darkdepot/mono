@@ -176,6 +176,11 @@ export function toolConfigWarning(config) {
     return 'orchestration.codex.mcpServers is ignored because orchestration.tools is set';
 }
 
+export function duplicateConfigWarning(repo) {
+  if (typeof repo !== 'string' || !repo || !CONFIG_FILES.every(name => fs.existsSync(path.join(repo, name)))) return null;
+  return `в продукте лежат оба файла настроек: действует ${CONFIG_FILE}, а ${CONFIG_FILES[1]} не читается`;
+}
+
 export const toolUrlDigest = url => crypto.createHash('sha256').update(url).digest('hex');
 export function pinToolAddress({ url, ...tool }) {
   return typeof url === 'string' ? { ...tool, urlDigest: toolUrlDigest(url) } : tool;

@@ -305,6 +305,27 @@ for (const [name, prepare, state] of SETTLED) test(`MONO-1254: nothing changes: 
   assert.deepEqual(snapshot(home), before);
 });
 
+test('MONO-1266: a foreign ~/.mono reports occupied at once even when the move is blocked', t => {
+  for (const [name, prepare] of [
+    ['directory with files', home => write(home, `${NEW}/registry`)],
+    ['regular file', home => write(home, NEW)],
+    ['foreign link', home => { folder(home, 'elsewhere'); link(home, NEW, 'elsewhere'); }],
+  ]) {
+    const home = makeHome(t);
+    oldHome(home);
+    fs.unlinkSync(path.join(home, NEW));
+    prepare(home);
+    const before = snapshot(home);
+    assert.deepEqual(settleMonoHome(home, () => assert.fail(`occupied check must run before blocked (${name})`)), { state: 'occupied' });
+    assert.deepEqual(snapshot(home), before);
+  }
+  const emptyNew = makeHome(t);
+  oldHome(emptyNew);
+  fs.unlinkSync(path.join(emptyNew, NEW));
+  folder(emptyNew, NEW);
+  assert.deepEqual(settleMonoHome(emptyNew, () => 'busy'), { state: 'later', reason: 'busy' });
+});
+
 test('MONO-1254: empty folders give way, a taken inner name stays, a third name keeps working', t => {
   const emptyNew = makeHome(t);
   oldHome(emptyNew);

@@ -44,9 +44,10 @@
   for d in orchestrator evidence design; do
     (cd ~/.mono-agent-workflow/$d && rm mono-agent-workflow && mv mono mono-agent-workflow)
   done
-  cd ~/.mono-agent-workflow && perl -pi -e \
-    's#/\.mono/#/.mono-agent-workflow/#g; s#/orchestrator/mono(?=["/])#/orchestrator/mono-agent-workflow#g' \
-    releases/current.json orchestrator/mono-agent-workflow/workbench/publication.json
+  cd ~/.mono-agent-workflow && for f in releases/current.json orchestrator/mono-agent-workflow/workbench/publication.json; do
+    [ -f "$f" ] || continue
+    perl -pi -e 's#/\.mono/#/.mono-agent-workflow/#g; s#/orchestrator/mono(?=["/])#/orchestrator/mono-agent-workflow#g' "$f"
+  done
   ```
 
 ## Обновление до 0.92.0
