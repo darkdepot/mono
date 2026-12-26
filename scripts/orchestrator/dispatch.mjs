@@ -23,7 +23,7 @@ import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { allExhausted, attemptPersonalRoles, exhaustedEngines, spareRoles, withProfile } from '../model-profiles.mjs';
 import { knownResets, workerDeaths, workerInstance } from './worker-deaths.mjs';
-import { orchestrationTools, pinToolAddress, productId, readBaseConfig, roleRoute, settingsFile, withQaChoices, CHOICES_FILE, TRANSPORT_ENGINES } from '../settings.mjs';
+import { configName, orchestrationTools, pinToolAddress, productId, readBaseConfig, roleRoute, settingsFile, withQaChoices, CHOICES_FILE, TRANSPORT_ENGINES } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange, workbenchClient } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
 import { monoHome, productFolder } from "../mono-home.mjs";
@@ -457,6 +457,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         wait_round: `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-round --request ${q(path.join(args.root, "reports", `${issue}-round-a${attempt}.json`))}`,
         worktree, branch, pack_version: installed.packVersion, source_commit: installed.sourceCommit ?? "not provided (plugin)", pack_root: packRoot, surface_revision: installed.surfaceRevision,
         transport: transport.transport, delivery_skill: layout.skill("delivery"), identity_command: identityCommand,
+        product_config: configName(name => hasGitFile(repo, base, name)),
         mailbox: path.join(args.root, "reports"), fallback: path.join(worktree, ".orchestrator"),
         ...(includeBrief ? { project_brief: briefFile } : {}), prd: extracts.prd, spec: extracts.spec, issue_body: body, approval,
         ...(issueOnly ? {

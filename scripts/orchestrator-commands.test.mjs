@@ -1222,6 +1222,7 @@ test("installed command workflow on scratch: refusals, dispatch, sessions, round
     assert.equal(launchedPins.shipBotMode, "none");
     assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes("Keep {{field_name}} literal.")); assert.match(fs.readFileSync(path.join(root, "ledger.md"), "utf8"), /\d{4}-\d\d-\d\dT.*Z DISPATCHED MONO-999/u);
     const rendered = fs.readFileSync(launched.dispatchFile, "utf8");
+    assert.ok(rendered.includes("- Конфиг продукта: `.agents/mono-workflow.config.json`"), "MONO-1265: the older settings name");
     await t.test("dispatch-project-seam: project approval is separate from the five-field lane contract", () => {
       const seam = JSON.parse(/^- Context seam: (.+)$/mu.exec(rendered)[1]);
       assert.deepEqual(seam, { package_kind: "project-first", lifecycle_state_entity: "project",
@@ -2360,7 +2361,7 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
       assert.deepEqual(state(), before, "branch, index, files, new files, the server branch and the attempt counter as they were");
       return result.stderr;
     };
-    const m1 = mainCommit({ "b.txt": "b from main\n" }, "main moves on");
+    const m1 = mainCommit({ "b.txt": "b from main\n", ".agents/mono.config.json": fs.readFileSync(config, "utf8") }, "main moves on");
 
     await t.test("AE2 author not configured: refused before any change, even when no commit would follow", () => {
       const bare = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
@@ -2489,6 +2490,7 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\
       const pins = readJson(path.join(root, `dispatch/${issue}-a2/pins.json`)); assert.equal(pins.base, m1);
       assert.equal(Object.hasOwn(pins, "liveRun"), false);
       assert.doesNotMatch(fs.readFileSync(launched.dispatchFile, "utf8"), /закреплён `liveRun`/u);
+      assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes("- Конфиг продукта: `.agents/mono.config.json`"), "MONO-1265: the name main brings into the branch");
       assert.throws(() => validatePreflight({ producer: REVIEW_PRODUCER, review: { outcome: "clean" }, head: a1Head, base: base0 }, head, m1), /stale/u, "a1's verdicts do not admit the new head");
       assert.ok(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`DISPATCHED ${issue} a2:`) && fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`merged main ${m1} as ${head}`));
       assert.match(fs.readFileSync(launched.dispatchFile, "utf8"), new RegExp(`## Влитый main[\\s\\S]*${head}`, "u"));
