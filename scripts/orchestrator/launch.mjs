@@ -1,4 +1,4 @@
-import { RESUME_RECONCILIATION, workerDeaths, workerInstance } from "./worker-deaths.mjs";
+import { RESUME_RECONCILIATION, strandedByMove, workerDeaths, workerInstance } from "./worker-deaths.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
@@ -824,6 +824,8 @@ export async function resumeWorker(request, options = {}) {
     const retiring = retireState(request.root, entry.issue, entry.attempt);
     if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);
     if (!visible && isLiveRegisteredWorker(entry)) throw new Error("worker process is still live; resume refused");
+    const stranded = strandedByMove(request.root, entry, { newRound: request.reviewRetry === true || request.taskChange !== undefined });
+    if (stranded) throw new Error(stranded);
     const pins = entry.pins ? effectivePins(entry) : null;
     if (pins?.release === true)
       checkReleaseAvailability(request.root, readRegistrySafe(request.root), entry.issue);

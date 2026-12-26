@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { dispatchEvidenceRoots, hostRunsInProgress } from '../review-rounds.mjs';
+import { currentName, currentNames, formerName } from '../mono-home.mjs';
+import { cleanRounds, dispatchEvidenceRoots, hostRunsInProgress, readLedger } from '../review-rounds.mjs';
 import {
   entityTypeOf,
   extractCommentsPayload,
@@ -33,24 +34,44 @@ export function workerDeaths(root, issue, attempt) {
 // not blame the model's subscription. The launch repeats the flags its dispatch saved in spawn.json, except the comment
 // files, which are read anew for every launch, and the engines whose limit was reset during this attempt.
 export function switchCommands(root, entry, cause, resetsAt) {
-  const engine = TRANSPORT_ENGINES[entry.transport], { issue, attempt } = entry;
+  const engine = TRANSPORT_ENGINES[entry.transport], { issue } = entry;
   if (!engine || ![USAGE_LIMIT, ...TRANSIENT].includes(cause)) return null;
-  let saved = {};
-  try { saved = readJson(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'spawn.json')).dispatchArgs ?? {}; } catch {}
-  const { 'approach-changed': _approach, exhausted, ...flags } = saved;
-  for (const name of ['owner-comments', 'source-comments']) if (flags[name]) flags[name] = `<fresh ${name}>`;
+  const { exhausted, ...flags } = savedFlags(root, entry);
   const resets = knownResets(root), started = Date.parse(entry.spawned_at);
   const spent = (exhausted?.split(',') ?? []).map(item => item.trim()).filter(item => {
     const [name, reset] = item.split('@');
     return name !== engine && !(Date.parse(reset) <= Date.now()) && !(resets[name] > started && resets[name] <= Date.now());
   });
-  const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
-  const command = (script, options, ...words) => ['node', quote(path.join(import.meta.dirname, script)), ...words,
-    ...Object.entries(options).flatMap(([name, value]) => value === true ? [`--${name}`] : [`--${name}`, quote(value)])].join(' ');
-  return [command('stop.mjs', { root, reason: cause }, issue),
-    command('retire.mjs', { root, issue, attempt, mode: 'retry' }),
-    command('dispatch.mjs', { issue, root, config: entry.config ?? '<config>', snapshot: '<snapshot>', ...flags,
-      exhausted: [...spent, resetsAt ? `${engine}@${new Date(resetsAt).toISOString()}` : engine].join(',') })].join(' && ');
+  return [command('stop.mjs', { root, reason: cause }, issue), ...restart(root, entry, { ...flags,
+    exhausted: [...spent, resetsAt ? `${engine}@${new Date(resetsAt).toISOString()}` : engine].join(',') })].join(' && ');
+}
+
+function savedFlags(root, { issue, attempt }) {
+  let saved = {};
+  try { saved = readJson(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'spawn.json')).dispatchArgs ?? {}; } catch {}
+  const { 'approach-changed': _approach, ...flags } = saved;
+  for (const name of ['owner-comments', 'source-comments']) if (flags[name]) flags[name] = `<fresh ${name}>`;
+  return flags;
+}
+const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+const command = (script, options, ...words) => ['node', quote(path.join(import.meta.dirname, script)), ...words,
+  ...Object.entries(options).flatMap(([name, value]) => value === true ? [`--${name}`] : [`--${name}`, quote(value)])].join(' ');
+const restart = (root, entry, flags) => [command('retire.mjs', { root, issue: entry.issue, attempt: entry.attempt, mode: 'retry' }),
+  command('dispatch.mjs', { issue: entry.issue, root, config: entry.config ?? '<config>', snapshot: '<snapshot>', ...flags })];
+
+// MONO-1268: an attempt works with the scripts of its own version. Before 0.93.0 they refuse Mono's folder once it has
+// moved to ~/.mono, so the attempt cannot ask for a review. Returns why and the commands of a new attempt on the same
+// branch; null when the attempt can go on: nothing moved, its version knows the new folder, or its last round passed.
+export function strandedByMove(root, entry, { newRound = false } = {}) {
+  const current = currentName(path.resolve(root));
+  if (formerName(current) === current || fs.existsSync(path.join(entry.packRoot, 'scripts/mono-home.mjs'))) return null;
+  const rounds = readLedger(current, entry.issue, entry.attempt);
+  if (!newRound && rounds.length && cleanRounds(rounds).at(-1) === rounds.at(-1)) return null;
+  const flags = currentNames({ ...savedFlags(current, entry), root: current });
+  // The saved skills folder belongs to the old version; the new attempt starts on the version that runs this command.
+  if (flags['skills-root']) flags['skills-root'] = path.resolve(import.meta.dirname, '../../skills');
+  return `${entry.issue} a${entry.attempt} started on Mono ${entry.packVersion}, which cannot request a review after the Mono folder moved to ~/.mono; ` +
+    `the branch, commits and PR stay, start a new attempt on them: ${restart(current, entry, flags).join(' && ')}`;
 }
 
 // The latest known reset of each engine's spent limit, from the death journals of every attempt.
