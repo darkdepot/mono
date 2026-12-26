@@ -361,7 +361,7 @@ for (const host of ['claude-code', 'codex']) {
 }
 
 
-test('check --dump accepts one complete page and refuses non-fresh modes or missing config', () => sandbox(root => {
+test('check --dump accepts one complete page and a product without a settings file, refuses non-fresh modes', () => sandbox(root => {
   const s = setup(root, 'codex');
   const single = { comments: s.pages.flatMap(page => page.comments), hasNextPage: false };
   write(root, 'dump/comments-1.json', single);
@@ -374,8 +374,8 @@ test('check --dump accepts one complete page and refuses non-fresh modes or miss
     assert.equal(result.stdout.trim(), `idea-gate: fail: read-failed project=${projectId}`);
   }
   const missingConfig = cli(['check', '--mode', 'fresh', '--dump', path.join(root, 'dump')]);
-  assert.equal(missingConfig.status, 1);
-  assert.equal(missingConfig.stdout.trim(), `idea-gate: fail: read-failed project=${projectId}`);
+  assert.equal(missingConfig.status, 0, missingConfig.stdout + missingConfig.stderr);
+  assert.match(missingConfig.stdout, new RegExp(`^idea-gate: pass: pass project=${projectId}`));
 }));
 
 const script = path.join(import.meta.dirname, 'idea-gate.mjs');
@@ -917,4 +917,43 @@ test('MONO-983: verify and check --mode fresh --dump accept --reference-read for
     '--config', path.join(import.meta.dirname, 'fixtures/idea-gate/project/config.json'), '--reference-read', badFiles[0]]);
   assert.equal(snapBad.status, 1);
   assert.match(snapBad.stdout.trim(), /^idea-gate: fail: reference-read-failed project=/);
+}));
+
+test('MONO-958: a Capy thread records and checks consent and start without settings, ~/.mono or the default temp folder', () => sandbox(root => {
+  const home = path.dirname(write(root, 'home/.keep', ''));
+  const work = path.join(root, 'capy work', 'mono-idea', 'idea');
+  const env = { ...process.env, HOME: home, TMPDIR: path.join(root, 'capy work') };
+  delete env.MONO_HOME;
+  const run = args => spawnSync(process.execPath, [script, ...args], { cwd: root, env, encoding: 'utf8' });
+  const passed = result => { assert.equal(result.status, 0, result.stdout + result.stderr); return result; };
+  passed(run(['record', '--draft', write(work, 'shown.md', ideaDraft), '--brief-draft', write(work, 'brief.md', 'Текст брифа'), '--out', work]));
+  passed(run(['record', '--project', projectId, '--draft', write(work, 'approved.md', ideaDraft), '--brief', briefUrl,
+    '--brief-read', write(work, 'brief-read.json', { project: { id: projectId }, url: briefUrl, content: 'Текст брифа\n\n' + briefMarker }),
+    '--project-read', write(work, 'project-read.json', target), '--brief-draft', path.join(work, 'brief.md'),
+    '--decision', write(work, 'decision.md', 'Решение владельца: утверждаю.\nВедёт оркестратор.\n'), '--out', work]));
+  const comment = fs.readFileSync(path.join(work, 'comment.md'), 'utf8');
+  assert.match(comment, new RegExp(`mono-idea: approved project=${projectId} sha256=[a-f0-9]{64} consent=start`));
+  const project = { ...json(new URL('./fixtures/idea-gate/probe/codex/project.json', import.meta.url)),
+    createdAt: '2026-12-26T01:00:00.000Z', description: fs.readFileSync(path.join(work, 'body.md'), 'utf8') };
+  const consent = { id: 'idea-consent', createdAt: '2026-12-26T01:05:00.000Z', updatedAt: '2026-12-26T01:05:00.000Z', body: comment };
+  write(work, 'linear/project.json', project);
+  write(work, 'linear/comments-1.json', { comments: [consent], hasNextPage: false });
+  write(work, 'linear/comments-1.request.json', {});
+  const verified = passed(run(['verify', '--project', projectId, '--dump', path.join(work, 'linear'), '--expect', path.join(work, 'comment.md')]));
+  assert.equal(JSON.parse(verified.stdout.trim().split('\n')[1]).recordId, consent.id);
+  assert.match(passed(run(['check', '--mode', 'fresh', '--dump', path.join(work, 'linear')])).stdout, /^idea-gate: pass: pass /);
+  const start = ['Старт работ записан: можно начинать по порядку MONO-901, MONO-902. От владельца ничего не нужно.', '',
+    `По согласию на идею: ${consent.id}.`, '', '>>> **Для агента**', '```text',
+    `mono-package: start project=${projectId} mode=short issues=T1:MONO-901,T2:MONO-902 by=idea idea=${consent.id}`,
+    'approval_status=approved', '```', '>>>'].join('\n');
+  const startComment = { id: 'package-start', createdAt: '2026-12-26T01:20:00.000Z', body: start };
+  const snapshot = path.join(work, 'snapshot');
+  write(snapshot, 'idea/project.json', { id: projectId, createdAt: project.createdAt, status: 'Ready', body: project.description, language: 'ru' });
+  write(snapshot, 'idea/idea-records.json', { complete: true, comments: [consent, startComment] });
+  write(snapshot, 'approval.json', { commentId: startComment.id, createdAt: startComment.createdAt, bodySha256: crypto.createHash('sha256').update(start).digest('hex') });
+  write(snapshot, 'approval.md', start);
+  write(snapshot, 'issue-context.json', { issueKey: 'MONO-902', projectId });
+  const approved = passed(run(['check', '--mode', 'approved', '--snapshot', snapshot]));
+  assert.equal(JSON.parse(approved.stdout.trim().split('\n')[1]).recordId, consent.id);
+  assert.deepEqual(fs.readdirSync(home), ['.keep']);
 }));

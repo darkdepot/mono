@@ -861,7 +861,7 @@ function checkedBrief(options) {
 }
 
 function recordIdea(options, config) {
-  if (!options['--draft'] || !options['--out'] || !options['--config']) fail('read-failed');
+  if (!options['--draft'] || !options['--out']) fail('read-failed');
   const draft = fs.readFileSync(options['--draft'], 'utf8'), headings = configuredHeadings(config);
   let briefDraft;
   if (!('--project' in options) && options['--brief-draft']) briefDraft = fs.readFileSync(options['--brief-draft'], 'utf8');
@@ -1000,7 +1000,7 @@ function briefUrlOf(body) {
 
 function verifyDump(options, config) {
   const projectId = options['--project'];
-  if (!uuid(projectId) || !options['--dump'] || !options['--expect'] || !options['--config']) fail('read-failed');
+  if (!uuid(projectId) || !options['--dump'] || !options['--expect']) fail('read-failed');
   const raw = readJson(path.join(options['--dump'], 'project.json'));
   const proj = normalizeProjectEntity(unwrapEntity(raw, 'read-failed', 'Project'));
   if (!proj || proj.trashed || !uuid(proj.uuid)) fail('read-failed');
@@ -1567,11 +1567,11 @@ function researchDraftMain(argv) {
 
 function main(argv) {
   if (argv.length === 1 && argv[0] === '--help') {
-    console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
-       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--decision FILE]
-       idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG [--reference-read FILE ...]
+    console.log(`Usage: idea-gate.mjs record --draft APPROVED [--config CONFIG] --out DIR [--brief-draft FILE]
+       idea-gate.mjs record --draft APPROVED [--config CONFIG] --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--decision FILE]
+       idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT [--config CONFIG] [--reference-read FILE ...]
        idea-gate.mjs helper --host claude-code|codex|antigravity [--config CONFIG]
-       idea-gate.mjs check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]
+       idea-gate.mjs check --mode fresh --dump DIR [--config CONFIG] [--reference-read FILE ...]
        idea-gate.mjs check --mode fresh|approved --snapshot DIR [--config CONFIG]
        idea-gate.mjs research --snapshot DIR [--config CONFIG]
        idea-gate.mjs route|design|tech|initiative --mode fresh --dump DIR [--config CONFIG]
@@ -1635,7 +1635,7 @@ only a missing, misplaced, invalid or foreign mono-research block (or read-faile
     const project = command === 'check' && snapshot ? optionalJson(path.join(snapshot, 'idea/project.json')) : undefined;
     const rawProj = raw ? normalizeProjectEntity(Array.isArray(raw.entities) && raw.entities.length === 1 ? raw.entities[0] : raw) : null;
     projectId = rawProj?.uuid ?? project?.id ?? null;
-    if (options['--dump'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--config'])) fail('read-failed');
+    if (options['--dump'] && (command !== 'check' || options['--mode'] !== 'fresh')) fail('read-failed');
     const config = options['--config'] ? readConfigFile(options['--config']) : {};
     try { validateIdeaGate(config.ideaGate); } catch (error) {
       fail(error.code === 'bad-since' ? 'bad-since' : 'read-failed');

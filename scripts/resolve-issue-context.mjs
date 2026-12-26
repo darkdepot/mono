@@ -22,7 +22,7 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { commentsPath, evidenceStorage, protectedInput, workerGrants } from "./decision-storage.mjs";
+import { commentsPath, evidenceStorage, productCatalogsFile, protectedInput, workerGrants } from "./decision-storage.mjs";
 import path from "node:path";
 import { currentName } from "./mono-home.mjs";
 import process from "node:process";
@@ -1145,9 +1145,12 @@ function verifySmallFix(args, lines) {
 // configured owner. Delegated decisions also require current small-fix proof.
 function verifyOwner(args) {
   let comment;
-  const grants = workerGrants(args.root || undefined);
+  // Without an installed pack (no product catalogs) no Mono worker shares this host, so the comment is read where it was saved.
+  const installed = Boolean(args.root) || fs.existsSync(productCatalogsFile());
+  const grants = installed ? workerGrants(args.root || undefined) : [];
   try {
-    comment = JSON.parse(readFileOrFail(commentsPath(args.verifyOwner, "--verify-owner", grants, { ownerCopy: true }), "approval comment"));
+    const file = installed ? commentsPath(args.verifyOwner, "--verify-owner", grants, { ownerCopy: true }) : args.verifyOwner;
+    comment = JSON.parse(readFileOrFail(file, "approval comment"));
   } catch (error) {
     violation(`owner mismatch: approval comment is not JSON (${error.message})`);
   }
