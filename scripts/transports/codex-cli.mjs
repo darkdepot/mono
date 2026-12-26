@@ -1,4 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { currentName } from "../mono-home.mjs";
 import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
@@ -73,10 +76,29 @@ function workerFlags(entry) {
   ];
 }
 
+// The file where Codex keeps a chat; null when there is not exactly one.
+export function codexRollout(session) {
+  const dir = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry =>
+    entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith(`-${session}.jsonl`)) : [];
+  return files.length === 1 ? path.join(files[0].parentPath, files[0].name) : null;
+}
+
+// MONO-1265: a resumed chat keeps the write folders it started with, and Codex runs no command when one of them goes
+// through a link, as after the move to ~/.mono. The setting replaces the whole saved list, so the list is passed
+// complete, the user's own folders included; nothing is passed when no name changed.
+function movedFolders(threadId) {
+  const file = codexRollout(threadId);
+  const saved = file && readJsonLines(file).events.findLast(({ value }) => value?.type === "turn_context")?.value.payload?.sandbox_policy?.writable_roots;
+  const roots = saved?.map(currentName);
+  return roots?.some((root, index) => root !== saved[index]) ? ["-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`] : [];
+}
+
 function invocation(entry, { reportsDir, prompt, resume, flags = workerFlags(entry) }) {
   const threadId = resume && entry.thread_id;
   const args = threadId ? ["exec", "resume", threadId, "--json"] : ["exec", "--json", "--cd", entry.worktree];
-  if (!threadId && reportsDir) args.push("--add-dir", reportsDir);
+  if (threadId) args.push(...movedFolders(threadId));
+  else if (reportsDir) args.push("--add-dir", reportsDir);
   args.push(...flags, prompt);
   return { command: "codex", args };
 }
