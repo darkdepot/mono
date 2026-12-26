@@ -976,6 +976,21 @@ test('MONO-1123: an update stays waiting while Antigravity is busy, then updates
   assert.equal(fs.realpathSync(f.root), path.join(f.home, '.mono/orchestrator/mono'));
 });
 
+test('MONO-1254: an update that moves the folder still removes its own launchd job', async t => {
+  const f = makeWorkspace(t, 'mono-1254-launchd-');
+  const agy = addBusyAgy(f), launched = [];
+  agy.free();
+  await agy.run(agy.enqueue(f.v11).requestId);
+  const launchctl = args => { launched.push(args.join(' ')); return { ok: true, status: 0, stdout: '', stderr: '' }; };
+  const { requestId, label } = agy.enqueue(f.v12, { platform: 'darwin', launchMode: 'launchd', uid: 501, launchctl });
+  const plist = updatePlistPath(f.root, requestId);
+  assert.ok(fs.existsSync(plist));
+  assert.equal((await agy.run(requestId, { uid: 501, launchctl })).state, 'active');
+  assert.equal(fs.readlinkSync(path.join(f.home, '.mono-agent-workflow')), '.mono');
+  assert.equal(fs.existsSync(plist), false);
+  assert.ok(launched.includes(`bootout gui/501/${label}`), launched.join('; '));
+});
+
 test('MONO-1123: a newer version replaces a waiting Antigravity update, and a dead waiting process is resumed', async t => {
   const f = makeWorkspace(t, 'mono-1123-replace-');
   const agy = addBusyAgy(f);

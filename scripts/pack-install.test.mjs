@@ -17,6 +17,7 @@ import {
 import { startPackCli } from './test-fixtures/cli-worker.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
@@ -1448,11 +1449,11 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
 });
 
 // A computer that was set up before the short name: the installation root is still in the old folder.
-function oldHomeFixture(t) {
+function oldHomeFixture(t, inner = 'mono-agent-workflow') {
   const f = workbenchFixture(t), old = path.join(f.home, '.mono-agent-workflow'), next = path.join(f.home, '.mono');
-  fs.renameSync(path.join(next, 'orchestrator/mono'), path.join(next, 'orchestrator/mono-agent-workflow'));
+  fs.renameSync(path.join(next, 'orchestrator/mono'), path.join(next, 'orchestrator', inner));
   fs.renameSync(next, old);
-  f.options.root = path.join(old, 'orchestrator/mono-agent-workflow');
+  f.options.root = path.join(old, 'orchestrator', inner);
   f.ready = path.join(f.options.root, 'workbench/ready.json');
   const root = path.join(next, 'orchestrator/mono');
   // Installs, then starts a role check in both profiles the way a new session does.
@@ -1491,32 +1492,46 @@ test('MONO-1254: the first new version leaves the folder, the second moves it wi
   f.inPlace();
   const watcher = { pid: 70101, ppid: 1, group: 70101, uid: process.getuid(), state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' };
   const argv = ['--root', f.options.root, '--config', f.options.config];
-  const restarted = [];
+  const calls = [];
+  let refuse = true;
   Object.assign(f.host, { processes: () => [watcher], cwdOf: () => f.tmp,
     readArgv: () => new Map([[watcher.pid, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...argv]]]),
-    restartWatcher: async (folder, { root, argv }) => { restarted.push({ root, argv }); if (root === f.movedRoot) throw new Error('no pulse'); } });
-  assert.deepEqual(await f.update('1.3.0'), MOVED);
+    stopWatcher: async ({ root }) => { f.inPlace(); calls.push({ stop: root }); if (refuse) throw new Error('still running'); },
+    restartWatcher: async (folder, { root, argv }) => { calls.push({ root, argv }); } });
+  assert.match((await f.update('1.3.0')).note, /при следующем обновлении: сторож Mono не остановился$/);
+  f.inPlace();
+  assert.deepEqual(calls.splice(0), [{ root: f.options.root, argv }, { stop: f.options.root }, { root: f.options.root, argv }]);
+  refuse = false;
+  assert.deepEqual(await f.update('1.4.0'), MOVED);
   f.moved();
-  assert.deepEqual(restarted, [{ root: f.options.root, argv }, { root: f.movedRoot, argv: ['--root', f.movedRoot, '--config', f.options.config] },
-    { root: f.options.root, argv }], 'a watcher that does not come back by the new path is started by the old one');
+  assert.deepEqual(calls, [{ root: f.options.root, argv }, { stop: f.options.root },
+    { root: f.movedRoot, argv: ['--root', f.movedRoot, '--config', f.options.config] }], 'no watcher runs while the folder moves');
   Object.assign(f.host, { processes: () => [], readArgv: () => new Map() });
-  addRelease(f, '1.4.0');
-  const broken = await f.run({ tag: 'v1.4.0', onAfterSwitch: () => { throw new Error('stop after switch'); } });
-  assert.deepEqual([broken.outcome, read(f.ready).version], ['rolled-back', '1.3.0'], 'a failed update right after the move is undone');
+  addRelease(f, '1.5.0');
+  const broken = await f.run({ tag: 'v1.5.0', onAfterSwitch: () => { throw new Error('stop after switch'); } });
+  assert.deepEqual([broken.outcome, read(f.ready).version], ['rolled-back', '1.4.0'], 'a failed update right after the move is undone');
   f.moved();
-  assert.equal(await f.update('1.3.0'), undefined, 'nothing is left to do or to say');
+  assert.equal(await f.update('1.4.0'), undefined, 'nothing is left to do or to say');
   // Back to the previous version by either path: the folder stays and the commands work.
   for (const root of [f.options.root, f.movedRoot]) {
     assert.equal(await f.update('1.2.0', { root }), undefined);
     f.moved();
-    assert.equal(await f.update('1.3.0', { root }), undefined);
+    assert.equal(await f.update('1.4.0', { root }), undefined);
   }
+});
+
+test('MONO-1254: an old home with the short installer name keeps its Workbench roles after the move', async t => {
+  const f = oldHomeFixture(t, 'mono');
+  await f.update('1.2.0');
+  assert.deepEqual(await f.update('1.3.0'), MOVED); // `update` also opens a new session in both profiles
+  f.moved();
 });
 
 test('MONO-1254: a live worker of any product keeps the folder in place, dead records do not', async t => {
   const f = oldHomeFixture(t);
   await f.update('1.2.0');
-  const other = path.join(f.old, 'orchestrator/demo');
+  const catalog = path.join(f.old, 'other-products'), other = path.join(catalog, 'demo'); // recorded by --products-root earlier
+  recordProductCatalog(catalog, { home: f.home, env: f.env });
   const child = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   t.after(() => child.kill('SIGKILL'));
   atomicJson(path.join(other, 'control.json'), { state: 'active' });
@@ -1533,7 +1548,7 @@ test('MONO-1254: a live worker of any product keeps the folder in place, dead re
   atomicJson(marker, { group: null, startedAt: '2026-01-01T00:00:00.000Z' }); // left by a check that never started
   assert.deepEqual(await f.update('1.4.0'), MOVED);
   f.moved();
-  assert.deepEqual(read(path.join(f.next, 'orchestrator/demo/workers.json')), { 'DEMO-7': { pid: child.pid } });
+  assert.deepEqual(read(path.join(f.next, 'other-products/demo/workers.json')), { 'DEMO-7': { pid: child.pid } });
 });
 
 test('MONO-1254: an update finishes an interrupted move and never touches a foreign ~/.mono', async t => {

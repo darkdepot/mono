@@ -6,7 +6,7 @@ import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyC
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 import { currentName, installerFolder, linkShortName, monoHome, productFolder, restoreOldNames, settleMonoHome } from './mono-home.mjs';
 export { verifyTree };
-import { recordProductCatalog } from './decision-storage.mjs';
+import { readProductCatalogs, recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
@@ -995,8 +995,8 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
   return running;
 }
 
-async function restartWatcher(folder, options, expected) {
-  const pulseFile = path.join(options.root, 'watcher.json'), old = optional(pulseFile, null);
+async function stopWatcher(options) {
+  const old = optional(path.join(options.root, 'watcher.json'), null);
   const targets = [];
   if (old) {
     if (!Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim()) {
@@ -1015,6 +1015,11 @@ async function restartWatcher(folder, options, expected) {
       if (processStart(targetProc.pid) === targetProc.procStart) throw new Error('previous watcher did not stop');
     }
   }
+}
+
+async function restartWatcher(folder, options, expected) {
+  const pulseFile = path.join(options.root, 'watcher.json');
+  await stopWatcher(options);
   const watcherArgs = Array.isArray(options.argv) && options.argv.length
     ? options.argv
     : (Array.isArray(options.runningWatcher?.argv) && options.runningWatcher.argv.length
@@ -1120,11 +1125,11 @@ function checkRollbackNeededBeforeOpen({ root, tag = null, opSupported = true, i
   return { status: 'proceed' };
 }
 
-// Who writes to the Mono folder right now: a worker of any product or a full check on this Mac. A worker started in a
+// Who writes to the Mono folder right now: a worker of any product in any recorded catalog or a full check on this Mac. A worker started in a
 // sandbox before the move would lose its write permission.
-function monoFolderUser(home, roots) {
-  const products = path.join(monoHome(home), 'orchestrator');
-  const own = fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }).filter(row => row.isDirectory()).map(row => path.join(products, row.name)) : [];
+function monoFolderUser({ home, env }, roots) {
+  const catalogs = [path.join(monoHome(home), 'orchestrator'), ...readProductCatalogs([], { home, env }).catalogs].filter(dir => fs.existsSync(dir));
+  const own = catalogs.flatMap(dir => fs.readdirSync(dir, { withFileTypes: true }).filter(row => row.isDirectory()).map(row => path.join(dir, row.name)));
   for (const dir of new Set([...own, ...roots])) {
     const worker = Object.entries(readRegistrySafe(dir)).find(([, entry]) => isLiveRegisteredWorker(entry));
     if (worker) return `работает исполнитель ${worker[0]}`;
@@ -1169,7 +1174,7 @@ async function installMultiPlace(input, overrides = {}) {
   restoreOldNames(input.home ?? os.homedir());
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...withCurrentRoots(input) };
   options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [currentName(dir), settingsFile(file)]));
-  const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
+  const host = { processes: processTable, cwdOf, stopWatcher, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
   host.processes = () => {
@@ -2965,19 +2970,25 @@ async function installMultiPlace(input, overrides = {}) {
             return prevReleaseCommit && (prevReleaseCommit !== expected.sha || before.length > 0) && fs.existsSync(path.join(releasesRoot, prevReleaseCommit, 'scripts/mono-home.mjs')) &&
               [expected, ...before.map(target)].every(({ tree }) => tree.has('scripts/mono-home.mjs'));
           };
-          const settled = settleHome(options.home, () => knowsNewHome() ? monoFolderUser(options.home, roots) : 'прежняя версия Mono ещё не знает новую папку');
-          if (settled) result.monoHome = settled;
-          // The old path works through the link: a watcher that does not come back by the new one is started by the old one.
-          if (settled?.state === 'moved') for (const row of result.watchers) {
-            const moved = { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName) };
+          // A watcher writes by the path it was started with and would create the old folder again if this process died
+          // between the rename and the link. So watchers stop right before the move and come back once after it.
+          let asked = false, stopped = !result.watchers?.length;
+          const blocked = () => (knowsNewHome() ? monoFolderUser(options, roots) : 'прежняя версия Mono ещё не знает новую папку') ??
+            (stopped ? null : (asked = true, 'сторож Mono не остановился'));
+          let settled = settleHome(options.home, blocked);
+          if (asked) {
             try {
-              await host.restartWatcher(currentName(row.packRoot), { ...options, ...moved }, expected);
-              Object.assign(row, moved);
-            } catch {
+              for (const { root } of result.watchers) await host.stopWatcher({ root });
+              stopped = true;
+            } catch { /* the folder stays and the note says why */ }
+            settled = settleHome(options.home, blocked);
+            for (const row of result.watchers) {
+              Object.assign(row, { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName), packRoot: currentName(row.packRoot) });
               try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv }, expected); }
-              catch (error) { settled.note += `; сторож ${path.basename(moved.root)} не запустился: ${error.message}`; }
+              catch (error) { if (settled) settled.note += `; сторож ${path.basename(row.root)} не запустился: ${error.message}`; }
             }
           }
+          if (settled) result.monoHome = settled;
         }
         return result;
       } finally {

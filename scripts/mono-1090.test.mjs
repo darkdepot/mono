@@ -480,7 +480,7 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
     checkLogin: false,
   });
   assert.equal(resB.code, 0, JSON.stringify(resB));
-  // This second install also moves the Mono folder, so the same watcher comes back once more by the new path (MONO-1254).
+  // This second install also moves the Mono folder, so the same watcher stops and comes back by the new path (MONO-1254).
   const movedRoot = fs.realpathSync(f.root);
   assert.deepEqual(restartedB.map(row => row.root), [f.root, movedRoot], 'ONLY the 1 long-running watcher must be restarted (never --once): ' + JSON.stringify(restartedB));
   assert.deepEqual(restartedB[1].argv, restartedB[0].argv.map(arg => arg === f.root ? movedRoot : arg));

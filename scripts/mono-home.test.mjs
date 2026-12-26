@@ -273,6 +273,20 @@ test('MONO-1254: the move renames both levels once, waits for running work and f
   }
 });
 
+test('MONO-1254: a folder whose old name cannot become a link goes back at once', t => {
+  for (const failing of [`${OLD}`, `${NEW}/evidence/${PRODUCT}`]) {
+    const home = makeHome(t), symlink = fs.symlinkSync;
+    oldHome(home);
+    const before = snapshot(home), from = path.join(home, failing);
+    fs.symlinkSync = (target, file) => { if (file === from) throw new Error('no link'); return symlink(target, file); };
+    try { assert.throws(() => settleMonoHome(home, free), /no link/); } finally { fs.symlinkSync = symlink; }
+    if (failing === OLD) assert.deepEqual(snapshot(home), before);
+    assert.ok(fs.lstatSync(from).isDirectory());
+    assert.deepEqual(settleMonoHome(home, free), { state: 'moved' });
+    assert.deepEqual(snapshot(home), MOVED);
+  }
+});
+
 const SETTLED = [
   ['a clean home', () => {}, 'done'],
   ['a new home without old names', home => write(home, `${NEW}/orchestrator/mono/data`), 'done'],

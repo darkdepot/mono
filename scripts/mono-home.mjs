@@ -65,11 +65,11 @@ export function formerName(file) {
   return parts.join(path.sep);
 }
 
-// Every name a product folder could have when a digest was taken over it: now, before the move, or halfway, by the
-// update that finished an interrupted move.
+// Every name a product folder could have when a digest was taken over it: now, before the move, halfway by the update
+// that finished an interrupted move, or the short name inside a home that still had the old one.
 export function pastNames(folder) {
   const former = formerName(folder);
-  return [...new Set([folder, former, path.join(path.dirname(folder), path.basename(former))])];
+  return [...new Set([folder, former, path.join(path.dirname(folder), path.basename(former)), path.join(path.dirname(former), path.basename(folder))])];
 }
 
 // The same for every path inside a saved record. Records keep the names they were written with, so compare copies.
@@ -91,7 +91,8 @@ export function linkShortName(home) {
   } catch { /* the old name keeps working */ }
 }
 
-// Renames the old folder to the short name in one step, never a copy, and leaves a link under the old name.
+// Renames the old folder to the short name in one step, never a copy, and leaves a link under the old name. Without
+// that link running programs would create the old folder again, so the rename is undone when the link cannot be made.
 function takeShortName(dir, [name, old]) {
   const next = path.join(dir, name), from = path.join(dir, old), linked = linksTo(next, from);
   if (linked) fs.unlinkSync(next);
@@ -100,7 +101,11 @@ function takeShortName(dir, [name, old]) {
     if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes(error.code)) return false;
     throw error;
   }
-  fs.symlinkSync(name, from);
+  try { fs.symlinkSync(name, from); } catch (error) {
+    fs.renameSync(next, from);
+    if (linked) fs.symlinkSync(old, next);
+    throw error;
+  }
   return true;
 }
 

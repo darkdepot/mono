@@ -337,8 +337,9 @@ function readRecordedInstallerAgent({ root = null, requestId = null, operationId
     if (stat(stFile)?.isFile()) {
       try {
         const st = readJson(stFile);
-        if (st?.label && st?.plistPath && path.resolve(st.plistPath).startsWith(path.resolve(reqDir) + path.sep)) {
-          return { label: String(st.label).trim(), plistPath: path.resolve(st.plistPath) };
+        const plistPath = st?.plistPath && currentName(path.resolve(st.plistPath)); // recorded before the folder moved
+        if (st?.label && plistPath?.startsWith(currentName(path.resolve(reqDir)) + path.sep)) {
+          return { label: String(st.label).trim(), plistPath };
         }
       } catch { /* ignore unreadable status */ }
     }
@@ -349,8 +350,8 @@ function readRecordedInstallerAgent({ root = null, requestId = null, operationId
       catch { return null; }
     })();
     if (op?.id === operationId && op.agent?.label && op.agent?.plistPath) {
-      const wbDir = path.resolve(path.join(realRoot, 'workbench'));
-      const resolvedPlist = path.resolve(op.agent.plistPath);
+      const wbDir = currentName(path.resolve(path.join(realRoot, 'workbench')));
+      const resolvedPlist = currentName(path.resolve(op.agent.plistPath));
       if (resolvedPlist.startsWith(wbDir + path.sep)) {
         return { label: String(op.agent.label).trim(), plistPath: resolvedPlist };
       }

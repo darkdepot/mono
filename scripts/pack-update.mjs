@@ -429,8 +429,8 @@ export function formatUpdateSummary(status) {
 }
 
 function cleanupRequestLaunchd(realRoot, { requestId, label, plistPath = null, launchMode, uid, launchctl, maxBootoutAttempts }) {
-  const expectedPlist = path.resolve(updatePlistPath(realRoot, requestId));
-  const recordedPlist = plistPath ? path.resolve(plistPath) : expectedPlist;
+  const expectedPlist = currentName(path.resolve(updatePlistPath(realRoot, requestId)));
+  const recordedPlist = plistPath ? currentName(path.resolve(plistPath)) : expectedPlist;
   if (recordedPlist !== expectedPlist || recordedPlist.includes(`${path.sep}Library${path.sep}LaunchAgents`)) return;
   if (launchMode === 'launchd' || stat(expectedPlist)) {
     try { if (stat(expectedPlist)) fs.unlinkSync(expectedPlist); } catch { /* ignore */ }
