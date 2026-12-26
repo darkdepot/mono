@@ -528,6 +528,30 @@ test('MONO-1224: the body takes model and effort from the launch and refuses a r
     assert.throws(() => body({ ...report, certificate: report.certificate.replace(from, to) }), /another task or commit/);
 });
 
+test('MONO-1226: antigravity launch publishes and confirms with video, marking unconfirmed models without breaking the pass', t => {
+  for (const [modelConfirmed, line] of [
+    [undefined, /^Проверка шла на gemini-fixture, усилие high\.$/m],
+    [false, /^Проверка: выбрано gemini-fixture, усилие high, не подтверждено\.$/m],
+  ]) {
+    const f = fixture(t);
+    const opened = f.open('antigravity', { model: 'gemini-fixture', effort: 'high', ...(modelConfirmed === false ? { modelConfirmed: false } : {}) });
+    assert.equal(opened.launch.family, 'antigravity');
+    assert.equal(opened.launch.modelConfirmed, modelConfirmed);
+    save(f, opened);
+    const body = formatQaPublication({ ...f, launchId: opened.launch.id });
+    assert.match(body, line);
+    const evidence = readback(f, opened.launch);
+    const confirmed = confirmQaPublication({ ...f, ...evidence });
+    assert.equal(confirmed.attachment.id, evidence.attachmentId);
+    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
+    assert.equal(f.gate().state, 'passed');
+  }
+  const missing = fixture(t, { kind: 'no-behavior' });
+  const orphan = { ...fixtureReport(missing, { launch: { id: undefined, family: 'antigravity', mainVideo: null } }), family: 'antigravity' };
+  delete orphan.launchId;
+  assert.throws(() => publishPassFile({ ...missing, part: 'report', bytes: Buffer.from(JSON.stringify(orphan)) }), /requires a launch record/);
+});
+
 test('MONO-721: formatQaPublication leads with summary line above folded verbatim blocks and ignores excluded items', t => {
   const cases = [
     {

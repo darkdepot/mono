@@ -245,6 +245,38 @@ test('owner QA refuses a different or unreadable session model and effort before
   assert.deepEqual(JSON.parse(fs.readFileSync(launchFile)), launch);
 });
 
+test('MONO-1226: Antigravity QA opens with init model or unconfirmed, resumes on its launch record and reads init logs', t => {
+  const f = qaCommands(t);
+  const expected = f.expected('task');
+  const video = path.join(path.dirname(expected), 'main.mp4');
+  const agyModel = defaults.roles.qa.antigravity.model;
+  f.choices({ engine: 'antigravity', model: agyModel, effort: 'high' });
+  const open = (...extra) => f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'antigravity', ...extra, '--main-video', video);
+  // Confirmed from `agy -p` init event (fused model-effort string, no separate --effort required).
+  refusal(open('--model', 'gemini-other-high'), /модель сессии не совпадает/);
+  refusal(open('--model', `${agyModel}-low`), /усилие сессии не совпадает/);
+  refusal(f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'claude', '--model', other, '--effort', 'high', '--main-video', video),
+    /семья сессии не совпадает/);
+  const confirmed = success(open('--model', `${agyModel}-high`));
+  assert.deepEqual([confirmed.launch.family, confirmed.launch.model, confirmed.launch.effort, confirmed.launch.modelConfirmed],
+    ['antigravity', agyModel, 'high', undefined]);
+  // Unconfirmed (Workbench): no --model/--effort does not reject and marks modelConfirmed: false.
+  const unconfirmed = success(open());
+  assert.deepEqual([unconfirmed.launch.family, unconfirmed.launch.model, unconfirmed.launch.effort, unconfirmed.launch.modelConfirmed],
+    ['antigravity', agyModel, 'high', false]);
+  // Resuming answers to its own launch record even after settings move QA back to Claude.
+  f.choices({ ...qaChoice, model: exact, effort: 'medium' });
+  const check = (...extra) => f.run(qa, 'check-owner', ...f.common, '--launch-id', unconfirmed.launch.id,
+    '--config', f.file, '--family', 'antigravity', ...extra);
+  assert.equal(success(check()).launch.id, unconfirmed.launch.id);
+  assert.equal(success(check('--model', `${agyModel}-high`)).launch.id, unconfirmed.launch.id);
+  refusal(check('--model', 'gemini-other-high'), /исходный запуск записан/);
+  refusal(check('--effort', 'low'), /исходный запуск записан/);
+  // `agent-launch.mjs recorded` reads conversation_id and model/effort from agy's init event.
+  const agyLog = f.write('agy-qa.jsonl', JSON.stringify({ event: 'init', conversation_id: 'conv-qa-1', init: { model: `${agyModel}-high` } }) + '\n');
+  assert.deepEqual(success(f.run(launcher, 'recorded', '--log', agyLog)), { model: agyModel, effort: 'high', session: 'conv-qa-1' });
+});
+
 test('QA attests the native Claude helper and rejects a wrong model, fallback or another launch', t => {
   const f = qaCommands(t);
   f.expected('task', 'no-behavior');

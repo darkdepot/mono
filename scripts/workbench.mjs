@@ -507,10 +507,8 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         'в Workbench используйте open или launch-claude с проверенным поручением');
       // MONO-1216: `open` and `check-owner` belong to a QA session of its own, under the target check of `launch-claude`.
       const opening = ['open', 'check-owner', 'launch-claude'].includes(command);
-      if (ctx.client === 'antigravity' && (opening || command?.startsWith('progress ') ||
-          (command === 'publish' && args.part === 'report') ||
-          ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
-            'publication-claude-end', 'confirm-publication'].includes(command))) {
+      if (ctx.client === 'antigravity' && ['launch-claude', 'verify-claude', 'publication-claude-begin',
+          'publication-claude-active', 'publication-claude-end'].includes(command)) {
         need(false, 'в Antigravity Workbench недоступны проверки помощника QA Claude');
       }
       if (opening || (command === 'publish' && args.part === 'expected')) {

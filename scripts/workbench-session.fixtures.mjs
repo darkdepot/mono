@@ -732,8 +732,6 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
       }
       const { engine: opened, model: named, spawnAgent } = stage();
       assert.deepEqual([opened, named, Boolean(spawnAgent)], [engine, model, true]);
-      // QA on Antigravity is MONO-1226. QA, workers and review run where they do from a Claude chat.
-      if (engine === 'antigravity') continue;
       const roles = ['qa', 'code-review', 'code-review-checker', 'worker-default', 'worker-complex'];
       save(Object.fromEntries(roles.map(role => [role, choice])));
       for (const role of roles) {
@@ -1357,6 +1355,67 @@ test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to 
   assert.deepEqual([gate.state, gate.lists.passed.map(item => item.item), gate.lists.holding], ['passed', [qa.item.id], []]);
 });
 
+test('MONO-1226: an Antigravity QA session in Workbench runs its pass from open to a confirmed publication', t => {
+  const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] } });
+  assert.equal(fs.existsSync(path.join(f.home, '.claude')), false);
+  const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
+  const agyQa = path.join(f.agyPack, 'scripts/orchestrator/qa.mjs');
+  const head = '1'.repeat(40);
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
+  const agyModel = packDefaults().models.roles.qa.antigravity.model;
+  const attempt = roles => write(path.join(f.root, 'workers.json'), { [task.id]: { risk: 'risky', modelRoutes: { personalRoles: { qa: roles } } } });
+  write(f.file, { ...JSON.parse(fs.readFileSync(f.file)), models: { roles: { qa: { engine: 'antigravity', model: agyModel, effort: 'high' } } } });
+  attempt({ engine: 'antigravity', model: 'gemini-fixture', effort: 'high' });
+  const { workbench } = ok(f.run([agyWb, 'product']));
+  const expected = { ...qa.expected, workbench, issueId: issue, projectId: project };
+  const cmd = (name, ...args) => f.run([agyQa, ...name.split(' '), '--root', f.root, '--issue', task.id, '--head', head, ...args]);
+  const target = (issueId = issue, key = task.id) => ['--session', session, '--target', JSON.stringify({ issue: key, issueId, projectId: project })];
+  const open = (extra = [], to = target()) => cmd('open', '--config', f.file, '--family', 'antigravity', ...extra, ...to, '--main-video', qa.mainVideo);
+  const launchFile = path.join(qa.dir, 'task-launch.json');
+  const publish = value => cmd('publish', '--session', session, '--part', 'expected', '--file', write(path.join(f.root, 'input.json'), value));
+
+  // Foreign issue / target / model / effort refuse before writing a launch.
+  refused(publish({ ...expected, issueId: other, projectId: other }), /QA/, 1);
+  ok(publish(expected));
+  refused(open([], target(other)), /другая цель/, 1);
+  refused(open([], target(issue, 'Q-2')), /другая цель/, 1);
+  for (const [extra, reason] of [[['--model', agyModel], /модель сессии не совпадает/], [['--effort', 'low'], /усилие сессии не совпадает/]]) {
+    const wrong = open(extra);
+    assert.equal(wrong.status, 1);
+    assert.match(wrong.stderr, reason);
+  }
+  assert.equal(fs.existsSync(launchFile), false);
+
+  // Unconfirmed Workbench open succeeds and records modelConfirmed: false.
+  const { launch, progress } = ok(open());
+  assert.deepEqual([launch.family, launch.model, launch.effort, launch.modelConfirmed, launch.session, launch.agent],
+    ['antigravity', 'gemini-fixture', 'high', false, session, undefined]);
+  const id = ['--launch-id', launch.id];
+  writeFixtureVideo(launch.mainVideo);
+  ok(cmd('progress step', ...id, '--pass', String(progress.pass), '--item', qa.item.id, '--result', 'passed', '--evidence', launch.mainVideo));
+  ok(cmd('progress pause', ...id, '--pass', String(progress.pass), '--reason', 'limit'));
+  // Even after the attempt record moves QA away, resuming answers to the launch record.
+  attempt({ engine: 'claude', model: packDefaults().models.roles.qa.claude.model, effort: 'high' });
+  assert.equal(ok(cmd('check-owner', ...id, '--config', f.file, '--family', 'antigravity', ...target())).launch.id, launch.id);
+  refused(cmd('check-owner', ...id, '--config', f.file, '--family', 'antigravity', ...target(other)), /другая цель/, 1);
+  const resumed = ok(cmd('progress start', ...id, '--config', f.file));
+  assert.deepEqual([resumed.action, resumed.pass], ['resume', progress.pass]);
+
+  const report = fixtureReport({ ...qa, mainVideo: launch.mainVideo }, { launch, progress });
+  ok(cmd('publish', ...id, '--part', 'report', '--file', write(path.join(f.root, 'report.json'), report)));
+  assert.equal(ok(cmd('progress settle', ...id, '--config', f.file, '--ship-report', qa.shipReport)).action, 'closed');
+  const body = cmd('publication-body', ...id);
+  assert.equal(body.status, 0, body.stderr);
+  assert.match(body.stdout, /^Проверка: выбрано gemini-fixture, усилие high, не подтверждено\.$/m);
+  const attachment = path.join(f.root, 'downloaded.mp4');
+  fs.copyFileSync(launch.mainVideo, attachment);
+  assert.equal(ok(cmd('confirm-publication', ...id, '--comment-id', 'c1',
+    '--body-file', write(path.join(f.root, 'body.md'), body.stdout),
+    '--attachment-id', 'v1', '--downloaded-file', attachment)).commentId, 'c1');
+  const gate = ok(cmd('prepare', '--config', f.file, '--ship-report', qa.shipReport));
+  assert.deepEqual([gate.state, gate.lists.passed.map(item => item.item), gate.lists.holding], ['passed', [qa.item.id], []]);
+});
+
 test('MONO-860 Workbench rejects stale held member commit before state-write, publish and launch-claude', t => {
   const f = fixture(t, 'claude', 'qa', 'work', false, 'demo',
     { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
@@ -1854,8 +1913,8 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
   refused(f.run([agyWb, 'before', '--role', 'handoff', '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
   refused(f.run([agyWb, 'after', '--agent', 'a1', '--name', 'x', '--session', session, '--read', 'r',
     '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
-  for (const opening of ['launch-claude', 'open', 'check-owner'])
-    refused(f.run([agyQa, opening, '--root', f.root, '--config', f.file, '--issue', task.id, '--head', '1'.repeat(40)]), /помощника QA Claude/, 1);
+  for (const helper of ['launch-claude', 'verify-claude', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end'])
+    refused(f.run([agyQa, helper, '--root', f.root, '--config', f.file, '--issue', task.id, '--head', '1'.repeat(40)]), /помощника QA Claude/, 1);
 
   // Running workbench.mjs from a non-Antigravity pack fails closed.
   refused(f.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);

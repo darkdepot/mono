@@ -211,8 +211,8 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome> --evidence <file,file> --reason <text> (step)] [--stand ok|failed] [--reason limit|stand|refused|sleep|invalid (pause)]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--session <id> (Workbench)] [--launch-id <id> (Workbench report)]' +
-      ' | check-owner [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
-      ' | open [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
+      ' | check-owner [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude|antigravity [--model <session model> --effort <session effort>]' +
+      ' | open [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude|antigravity [--model <session model> --effort <session effort>] (--main-video <path> | --video-omission-reason <text>)' +
       ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
       ' | video --from <recording.cast|webm> --to <main video.mp4>' +
@@ -315,11 +315,11 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         const launch = command === 'check-owner' ? readQaLaunch({ ...identity, launchId: args['launch-id'] }) : undefined;
         const session = { family: args.family, model: args.model, effort: args.effort };
-        checkOwnerQaSession({ ...session, file: args.config, launch, profile: launch ? undefined : qaProfile(identity) });
+        const verified = checkOwnerQaSession({ ...session, file: args.config, launch, profile: launch ? undefined : qaProfile(identity) });
         const config = readGateConfig(args.config);
         if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
         if (launch) checkedState?.(readJson(path.join(qaPassFolder(identity.root, identity.issue, identity.head), `${identity.scope}-expected.json`)));
-        const open = () => openQaPass({ ...identity, ...session, session: args.session, checkExpected: checkedState, config,
+        const open = () => openQaPass({ ...identity, ...session, ...verified, session: args.session, checkExpected: checkedState, config,
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] });
         console.log(JSON.stringify(launch ? { launch } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open()));
       } else if (command === 'launch-claude') {

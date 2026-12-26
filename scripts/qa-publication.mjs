@@ -81,8 +81,9 @@ const isWorkbenchQa = launch => Boolean(launch?.workbench || wbName(launch?.agen
 
 function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
   need(typeof launch?.id === 'string' && RUN_ID.test(launch.id) && launch.issue === issue && launch.head === head
-    && launch.scope === scope && launch.role === 'qa' && ['gpt', 'claude'].includes(launch.family)
-    && text(launch.model) && text(launch.effort), 'invalid QA launch record');
+    && launch.scope === scope && launch.role === 'qa' && ['gpt', 'claude', 'antigravity'].includes(launch.family)
+    && text(launch.model) && text(launch.effort)
+    && (launch.modelConfirmed === undefined || typeof launch.modelConfirmed === 'boolean'), 'invalid QA launch record');
   need(launch.agent === undefined || (launch.family === 'claude' && text(launch.agent)), 'invalid Claude QA agent');
   if (launch.mode !== undefined) {
     need(['ship', 'given-version', 'main-final'].includes(launch.mode), 'invalid QA launch mode');
@@ -101,7 +102,7 @@ function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
 }
 
 // Called by the host opener under the same task mutex as progress and report writes.
-export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mode, mainVideo = null, videoOmissionReason = null, agent, session, workbench }) {
+export function recordQaLaunch({ root, issue, head, scope, family, model, effort, modelConfirmed, kind, mode, mainVideo = null, videoOmissionReason = null, agent, session, workbench }) {
   const paths = files(root, issue, head, scope);
   // The root can be given through a system alias (/tmp or /var on macOS).
   // Bind the path returned to the tester to the same physical root as the launch file.
@@ -113,7 +114,9 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
   const id = crypto.randomUUID();
   // A video already there belongs to an earlier pass and stays its evidence; this pass gets a free name beside it.
   if (text(mainVideo) && fs.existsSync(mainVideo)) mainVideo = mainVideo.replace(/(\.[^./]+)?$/, `-${id}$1`);
-  const launch = { id, issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
+  const launch = { id, issue, head, scope, kind, role: 'qa', family, model, effort,
+    ...(modelConfirmed === false ? { modelConfirmed: false } : {}),
+    mainVideo, videoOmissionReason,
     ...(mode !== undefined ? { mode } : {}),
     ...(session && { session }),
     ...(workbench && { workbench }),
@@ -165,7 +168,7 @@ export function checkReportForLaunch({ root, issue, head, scope, report }) {
   else need(!requiresLaunch(report), 'the report requires a launch record');
 }
 
-export const requiresLaunch = report => report.launchId !== undefined || report.family === 'gpt';
+export const requiresLaunch = report => report.launchId !== undefined || ['gpt', 'antigravity'].includes(report.family);
 
 export function reportPublicationDigests(report, bytes) {
   need(typeof report.certificate === 'string', 'saved report lacks its certificate string');
@@ -227,7 +230,10 @@ export function formatQaPublication({ root, issue, head, scope, launchId }) {
   const summary = qaPublicationSummary(report.certificate);
   const cert = reportCertificate(report);
   need(cert.head === head && (scope === 'project' || cert.issue === issue), 'saved report certificate names another task or commit');
-  return `${summary}\n\n${AGENT_FOLD}\n\nПроверка шла на ${launch.model}, усилие ${launch.effort}.\n\n${fence(reportText)}\n\n${fence(report.certificate)}\n>>>`;
+  const modelLine = launch.modelConfirmed === false
+    ? `Проверка: выбрано ${launch.model}, усилие ${launch.effort}, не подтверждено.`
+    : `Проверка шла на ${launch.model}, усилие ${launch.effort}.`;
+  return `${summary}\n\n${AGENT_FOLD}\n\n${modelLine}\n\n${fence(reportText)}\n\n${fence(report.certificate)}\n>>>`;
 }
 
 function publicationTurnFile({ root, issue, head, launchId }) {

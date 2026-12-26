@@ -41,7 +41,7 @@
 
 ## Машинная форма
 
-`report.json` содержит `launchId` из записи запуска, `family` (`claude` или `gpt`), `mainVideo` с абсолютным путём (или `null` для `no-behavior`) и строку `certificate`: точный маркер `mono-qa certificate`, перевод строки, затем JSON **без Markdown-забора**:
+`report.json` содержит `launchId` из записи запуска, `family` (`claude`, `gpt` или `antigravity`), `mainVideo` с абсолютным путём (или `null` для `no-behavior`) и строку `certificate`: точный маркер `mono-qa certificate`, перевод строки, затем JSON **без Markdown-забора**:
 
 ```json
 {

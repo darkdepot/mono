@@ -218,7 +218,7 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
   const [engine, agent] = NATIVE[host];
   if (role === 'second-voice') return PROCESSES[route.engine];
   if (role === 'qa') {
-    if (route.engine === 'codex') return 'codex-cli';
+    if (route.engine !== 'claude') return PROCESSES[route.engine];
     return host === 'claude-code' ? 'claude-agent' : 'claude-cli';
   }
   if (isHelper(role)) {
@@ -286,7 +286,7 @@ export async function launchView({ role, host, file, workbench }) {
     if (isStage(role)) return !workbench || isNativeRoute(route) ? null : `${route.model}: Workbench открывает этап только по подписке`;
     if (workbench && !isNativeRoute(route)) return `${route.model}: Workbench запускает эту роль только по подписке`;
     // QA has its own session there: only its helper outside is bound to short names.
-    if (workbench && role === 'qa') return ['claude', 'codex'].includes(route.engine) ? null : `${route.model}: Workbench запускает эту роль только на Claude или Codex`;
+    if (workbench && role === 'qa') return null;
     if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent' || role === 'idea-helper') return null;
     const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
     return !model || SHORT_CLAUDE_MODEL.test(model) ? null
@@ -388,27 +388,47 @@ function observedClaudeModel(observed, requested) {
 }
 
 export function checkOwnerQaSession({ file, family, model, effort, launch, profile }) {
+  const antigravity = family === 'antigravity';
   if (launch) {
     // An open pass answers to its own record: the settings and the personal profile may have changed since.
     if (launch.agent) reject('qa', launch, 'возобновите помощника исходного запуска через оркестратора');
-    if (launch.family !== family || launch.model !== model || launch.effort !== effort)
-      reject('qa', launch, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
-        'Начните новый проход или вернитесь в сессию на этой модели и усилии');
-    return;
+    const bad = () => reject('qa', launch, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
+      'Начните новый проход или вернитесь в сессию на этой модели и усилии');
+    if (launch.family !== family) bad();
+    if (antigravity) {
+      const saved = sessionModel('antigravity', launch.model, launch.effort);
+      const seen = model ? sessionModel('antigravity', model, effort) : { model: null, effort: effort ?? null };
+      if ((seen.model && seen.model !== saved.model) || (seen.effort && seen.effort !== saved.effort)) bad();
+      return { model: launch.model, effort: launch.effort, ...(launch.modelConfirmed === false ? { modelConfirmed: false } : {}) };
+    }
+    if (launch.model !== model || launch.effort !== effort) bad();
+    return { model: launch.model, effort: launch.effort };
   }
-  const host = family === 'gpt' ? 'codex' : 'claude-code';
+  const host = family === 'gpt' ? 'codex' : antigravity ? 'antigravity' : 'claude-code';
   const route = agentRoute({ role: 'qa', host, file, profile });
   const routeFamily = engineFamily(route.engine);
-  const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
   const stop = reason => {
     throw new Error(`qa (${route.model}, ${route.effort}): ${reason}. ` +
       'Откройте сессию на выбранной модели и усилии или измените роль qa в настройках продукта или личном профиле');
   };
   if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
+  if (antigravity) {
+    const expected = sessionModel('antigravity', route.model, route.effort);
+    if (!model) {
+      if (effort && effort !== expected.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
+      return { model: expected.model, effort: expected.effort, modelConfirmed: false };
+    }
+    const seen = sessionModel('antigravity', model, effort);
+    if (seen.model !== expected.model) stop(`модель сессии не совпадает (прочитано ${model})`);
+    if (seen.effort && seen.effort !== expected.effort) stop(`усилие сессии не совпадает (прочитано ${seen.effort})`);
+    return { model: seen.model, effort: expected.effort };
+  }
+  const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
   if (!model) stop('модель текущей сессии прочитать не удалось');
   if (!matches) stop(`модель сессии не совпадает (прочитано ${model})`);
   if (!effort) stop('усилие текущей сессии прочитать не удалось');
   if (effort !== route.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
+  return { model, effort };
 }
 
 const sessionId = event => event?.session_id ?? event?.sessionId;
@@ -461,6 +481,11 @@ function liveLog(text) {
 
 // What a session's journal records for its current reply, for the «работало» line; null is unknown. Compares nothing.
 export function recordedModel(events) {
+  const agy = events.findLast(event => event?.event === 'init' && typeof event.conversation_id === 'string' && event.conversation_id);
+  if (agy) {
+    const seen = agy.init?.model ? sessionModel('antigravity', agy.init.model) : {};
+    return { model: seen.model ?? null, effort: seen.effort ?? null, session: agy.conversation_id };
+  }
   const codex = events.findLastIndex(codexTaskStart);
   if (codex !== -1) {
     const { model = null, effort = null } = events.slice(codex).findLast(event => event.type === 'turn_context')?.payload ?? {};
