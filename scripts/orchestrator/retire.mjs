@@ -80,13 +80,13 @@ function missingDeployRunMessage(options, entry, report, run, context) {
   const releaseCloseHint = "для релизного PR закройте выкладку через mono:deploy (`deploy.mjs outcome --request <file>` с подтверждённым `packResult` после установки/проверки Workbench или отката)";
   if (!run) {
     return isRelease
-      ? `closeout: the deploy run of the Ship head ${head} is ${state} — нет записи выкладки для коммита Ship (например, PR влит напрямую мимо mono:deploy). Если PR уже влит с этой же головой, допишите факт вливания через mono:deploy: выполните \`${mergeCmd}\`, затем ${releaseCloseHint}, и повторите снятие`
-      : `closeout: the deploy run of the Ship head ${head} is ${state} — нет записи выкладки для коммита Ship (например, PR влит напрямую мимо mono:deploy). Если PR уже влит с этой же головой, допишите выкладку через mono:deploy: выполните \`${mergeCmd}\`, затем (при необходимости после проверки затронутых целей) \`${outcomeCmd}\`, и повторите снятие`;
+      ? `closeout: the deploy run of the Ship head ${head} is ${state} — нет записи выкладки для коммита Ship (например, PR влит напрямую мимо mono:deploy). Если PR уже влит (с этой же головой или с коммитом-потомком Ship), допишите факт вливания через mono:deploy: выполните \`${mergeCmd}\`, затем ${releaseCloseHint}, и повторите снятие`
+      : `closeout: the deploy run of the Ship head ${head} is ${state} — нет записи выкладки для коммита Ship (например, PR влит напрямую мимо mono:deploy). Если PR уже влит (с этой же головой или с коммитом-потомком Ship), допишите выкладку через mono:deploy: выполните \`${mergeCmd}\`, затем (при необходимости после проверки затронутых целей) \`${outcomeCmd}\`, и повторите снятие`;
   }
   if (!run.merge) {
     return isRelease
-      ? `closeout: the deploy run of the Ship head ${head} is ${state} — вливание PR для коммита Ship не записано в выкладке (например, PR влили напрямую мимо mono:deploy). Если PR уже влит с этой же головой, допишите факт вливания через mono:deploy: выполните \`${mergeCmd}\`, затем ${releaseCloseHint}, и повторите снятие`
-      : `closeout: the deploy run of the Ship head ${head} is ${state} — вливание PR для коммита Ship не записано в выкладке (например, PR влили напрямую мимо mono:deploy). Если PR уже влит с этой же головой, допишите выкладку через mono:deploy: выполните \`${mergeCmd}\`, затем (при необходимости после проверки затронутых целей) \`${outcomeCmd}\`, и повторите снятие`;
+      ? `closeout: the deploy run of the Ship head ${head} is ${state} — вливание PR для коммита Ship не записано в выкладке (например, PR влили напрямую мимо mono:deploy). Если PR уже влит (с этой же головой или с коммитом-потомком Ship), допишите факт вливания через mono:deploy: выполните \`${mergeCmd}\`, затем ${releaseCloseHint}, и повторите снятие`
+      : `closeout: the deploy run of the Ship head ${head} is ${state} — вливание PR для коммита Ship не записано в выкладке (например, PR влили напрямую мимо mono:deploy). Если PR уже влит (с этой же головой или с коммитом-потомком Ship), допишите выкладку через mono:deploy: выполните \`${mergeCmd}\`, затем (при необходимости после проверки затронутых целей) \`${outcomeCmd}\`, и повторите снятие`;
   }
   if (isRelease) {
     const stopNote = run.stop?.reason ? ` (стоп: ${run.stop.reason})` : "";
@@ -110,22 +110,29 @@ export function checkMode(options, entry) {
   let context;
   try { context = attemptDeployContext(root, entry, report); }
   catch (error) { refuse(`closeout: ${error.message.replace(/^deploy:\s*/u, "")}`); }
-  const headRun = runs.find(row => row.head === head);
-  if (headRun && (headRun.pr !== context.pr || (context.repo && headRun.repo !== context.repo))) {
-    refuse(`closeout: the deploy run of the Ship head ${head} belongs to ${headRun.repo ?? "unknown repo"} PR #${headRun.pr ?? "unknown"}, not Ship certificate ${context.repo ?? headRun.repo ?? "unknown repo"} PR #${context.pr}`);
+  const matchingRuns = runs.filter(row => row.head === head || row.shipHead === head);
+  const exactRun = matchingRuns.find(row => row.head === head);
+  const candidateRuns = exactRun ? [exactRun] : matchingRuns;
+  const matchingPrRuns = candidateRuns.filter(row => row.pr === context.pr && (!context.repo || row.repo === context.repo));
+  if (!matchingPrRuns.length && candidateRuns.length) {
+    const wrong = candidateRuns[0];
+    refuse(`closeout: the deploy run of the Ship head ${head} belongs to ${wrong.repo ?? "unknown repo"} PR #${wrong.pr ?? "unknown"}, not Ship certificate ${context.repo ?? wrong.repo ?? "unknown repo"} PR #${context.pr}`);
   }
-  const run = headRun;
+  if (matchingPrRuns.length > 1) {
+    refuse(`closeout: multiple deploy runs exist for Ship head ${head} (${matchingPrRuns.map(row => row.head).join(", ")})`);
+  }
+  const run = matchingPrRuns[0] ?? null;
   if (!run?.merge || !run.closedAt || !run.outcome) refuse(missingDeployRunMessage(options, entry, report, run, context));
   if (context.release || run.release) {
     for (const target of run.targets ?? []) {
       if (target.recipe?.kind !== "pack") continue;
       const row = (run.outcome.targets ?? []).find(item => item.target === target.index);
       if (!row || !["выкатили и проверили", ROLLED_BACK].includes(row.outcome)) {
-        refuse(`closeout: pack release target ${target.index} of ${head} cannot close out with «${row?.outcome ?? "none"}»; verified installation or rollback outcome required`);
+        refuse(`closeout: pack release target ${target.index} of ${run.head} cannot close out with «${row?.outcome ?? "none"}»; verified installation or rollback outcome required`);
       }
     }
     if (run.outcome.outcome === "влито, ждёт выпуска") {
-      refuse(`closeout: pack release run of ${head} cannot close out with «влито, ждёт выпуска»; verified installation or rollback outcome required`);
+      refuse(`closeout: pack release run of ${run.head} cannot close out with «влито, ждёт выпуска»; verified installation or rollback outcome required`);
     }
   }
   const rolledBack = [];
@@ -142,7 +149,7 @@ export function checkMode(options, entry) {
     rolledBack.push({ target: row.target, key: target.key, kind: target.recipe?.kind ?? null });
   }
   if (run.outcome.outcome === ROLLED_BACK && !rolledBack.length) refuse("closeout: run rolled back without a target row");
-  return { mode, head, run: { head: run.head, pr: run.pr, merge: run.merge, closedAt: run.closedAt, outcome: run.outcome.outcome ?? null }, rolledBack };
+  return { mode, head: run.head, run: { head: run.head, ...(run.shipHead ? { shipHead: run.shipHead } : {}), pr: run.pr, merge: run.merge, closedAt: run.closedAt, outcome: run.outcome.outcome ?? null }, rolledBack };
 }
 
 // ---- processes (U3) --------------------------------------------------------------------------------------

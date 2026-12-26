@@ -35,10 +35,21 @@ function github(endpoint) {
   return JSON.parse(execFileSync("gh", ["api", endpoint], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
     maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
 }
-function mergedPull(ship, pr) {
+function backfilledDescendantRun(root, ship, pr, data) {
+  if (!root || !SHA.test(data.head?.sha ?? "")) return false;
+  const file = path.join(root, "landing/deploy", `${data.head.sha}.json`);
+  if (!fs.existsSync(file)) return false;
+  try {
+    const run = readJson(file);
+    return run?.alreadyMerged === true && run.head === data.head.sha && run.shipHead === ship.head &&
+      run.pr === pr && run.repo === ship.repo && run.merge === data.merge_commit_sha;
+  } catch { return false; }
+}
+function mergedPull(ship, pr, root = null) {
   const data = github(`repos/${ship.repo}/pulls/${pr}`);
+  const headMatches = data.head?.sha === ship.head || backfilledDescendantRun(root, ship, pr, data);
   if (data.number !== pr || data.merged !== true || data.state !== "closed" || data.base?.ref !== ship.branch ||
-      data.base?.repo?.full_name !== ship.repo || data.head?.sha !== ship.head || !SHA.test(data.merge_commit_sha ?? "") ||
+      data.base?.repo?.full_name !== ship.repo || !headMatches || !SHA.test(data.merge_commit_sha ?? "") ||
       !Number.isFinite(Date.parse(data.merged_at))) throw new Error("GitHub merged PR repository/number/branch/head mismatch");
   return data;
 }
@@ -79,7 +90,7 @@ async function record(args) {
     }
     const ship = landedShip(args.root, entry, repo, readConfigFile(args.config));
     if (pr !== ship.pr) throw new Error("PR does not match confirmed ship certificate");
-    const data = mergedPull(ship, pr);
+    const data = mergedPull(ship, pr, args.root);
     const value = { repo: ship.repo, issue: args.issue, attempt, pr, head: ship.head, mergeSha: data.merge_commit_sha, mergedAt: data.merged_at };
     const records = pending(args.root), prior = records.find(row => row.issue === args.issue && row.attempt === attempt);
     if (prior && !sameLanding(prior, value)) throw new Error("conflicting landing record for this issue/attempt");
@@ -136,7 +147,7 @@ export async function verify(args, { underInstallLocks = false } = {}) {
       if (repo && (repo !== ship.repo || branch !== ship.branch)) throw new Error("batch contains different repositories/landing branches");
       repo = ship.repo; branch = ship.branch;
       if (ship.pr !== record.pr || ship.head !== record.head || ship.repo !== record.repo) throw new Error("pending record differs from confirmed certificate");
-      const data = mergedPull(ship, record.pr);
+      const data = mergedPull(ship, record.pr, args.root);
       if (data.merge_commit_sha !== record.mergeSha || data.merged_at !== record.mergedAt) throw new Error("pending merge provenance differs from GitHub");
     }
     const tip = () => {

@@ -52,7 +52,7 @@ const stamp = value => typeof value === 'number' ? value : Date.parse(value);
 const url = value => `https://${String(value).replace(/^https:\/\//, '').replace(/\/$/, '')}`;
 const commit = deployment => deployment?.meta?.githubCommitSha ?? deployment?.gitSource?.sha;
 const ready = deployment => deployment?.target === 'production' && deployment.readyState === 'READY';
-const cli = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }).trim();
+const cli = (command, args, options = {}) => String(execFileSync(command, args, { encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }) ?? '').trim();
 const vercel = args => { try { return cli('vercel', args); } catch (error) { // Logout and timeouts get an actionable reason; the Stop stays.
   throw /ETIMEDOUT|not logged in|No existing credentials|\b40[13]\b/i.test(`${error.code} ${error.stderr}`) ? new Error('Vercel CLI не вошёл в аккаунт или не отвечает: войди (`vercel login`) и повтори') : error; } };
 const gh = (...args) => JSON.parse(cli('gh', ['api', ...args]));
@@ -71,11 +71,32 @@ function qaOutcome(root, run) {
   let gate = null; try { gate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.head), 'utf8')); } catch {}
   const scopes = gate?.tester?.scopes, finished = scopes ? Object.values(scopes).some(scope => scope?.finished === true && scope.state !== 'none') : false;
   const ungated = gate?.state === 'not-connected' && (['passed', 'failed', 'none'].includes(gate.tester?.state) || finished);
-  return (gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
-    ...(ungated ? { tester: gate.tester.state, ...(scopes ? { scopes: Object.fromEntries(Object.entries(scopes).map(([name, scope]) => [name, scope.state])) } : {}) } : {}),
-    ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
-    // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
-    ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
+  const descendantAfterShip = Boolean(run.shipHead && run.shipHead !== run.head);
+  let shipQaRecorded = false;
+  if (descendantAfterShip && gate?.state !== 'passed') {
+    let shipGate = null;
+    try { shipGate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.shipHead), 'utf8')); } catch {}
+    shipQaRecorded = Boolean(
+      (shipGate?.issue === run.issue && shipGate.head === run.shipHead && (shipGate.state === 'passed' || shipGate.tester?.state === 'passed')) ||
+      fs.existsSync(path.join(root, 'qa', run.issue, run.shipHead, 'task-report.json'))
+    );
+  }
+  const qaMismatchReason = shipQaRecorded
+    ? `QA проверял коммит Ship ${run.shipHead}; влитый коммит ${run.head} не проверен QA`
+    : `влитый коммит ${run.head} (после Ship ${run.shipHead}) не проверен QA`;
+  if ((gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists) {
+    const unverifiedMerged = descendantAfterShip && gate.state !== 'passed' && gate.tester?.state !== 'passed';
+    return { qa: { state: gate.state, lists: gate.lists,
+      ...(ungated ? { tester: gate.tester.state, ...(scopes ? { scopes: Object.fromEntries(Object.entries(scopes).map(([name, scope]) => [name, scope.state])) } : {}) } : {}),
+      ...(unverifiedMerged ? { unverifiedHead: run.head, shipHead: run.shipHead, ...(shipQaRecorded ? { shipQaRecorded: true } : {}), note: qaMismatchReason } : {}),
+      ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
+      // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
+      ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } };
+  }
+  if (descendantAfterShip && (shipQaRecorded || gate)) {
+    return { qa: { state: 'unverified', head: run.head, shipHead: run.shipHead, ...(shipQaRecorded ? { shipQaRecorded: true } : {}), reason: qaMismatchReason } };
+  }
+  return {};
 }
 function readGithubGitattributes(repo, ref, paths) {
   const result = new Map();
@@ -94,7 +115,7 @@ function readGithubGitattributes(repo, ref, paths) {
   }
   return result;
 }
-function resolveMergeSize(request, entry, pr, files) {
+function resolveMergeSize(request, entry, pr, files, head = request.head) {
   let worker = entry;
   if (!worker) {
     try {
@@ -108,10 +129,10 @@ function resolveMergeSize(request, entry, pr, files) {
   }
   if (typeof pins?.evidenceRoot === 'string' && path.isAbsolute(pins.evidenceRoot)) {
     try {
-      const file = path.join(pins.evidenceRoot, `${request.head}.json`);
+      const file = path.join(pins.evidenceRoot, `${head}.json`);
       if (fs.existsSync(file)) {
         const receipt = readJson(file)?.receipt;
-        if (receipt?.head === request.head && receipt.size && Number.isFinite(receipt.size.lines)) return receipt.size;
+        if (receipt?.head === head && receipt.size && Number.isFinite(receipt.size.lines)) return receipt.size;
       }
     } catch {}
   }
@@ -119,25 +140,79 @@ function resolveMergeSize(request, entry, pr, files) {
   const base = pins?.base ?? pr?.base?.sha;
   if (typeof worktree === 'string' && fs.existsSync(worktree) && SHA.test(base ?? '')) {
     try {
-      return measureChangeSize(worktree, base, request.head, { forecast: pins?.sizeForecast ?? null });
+      return measureChangeSize(worktree, base, head, { forecast: pins?.sizeForecast ?? null });
     } catch {}
   }
   if (Array.isArray(files) && files.length > 0 && files.every(file => Number.isFinite(file?.additions) && Number.isFinite(file?.deletions))) {
     const presentPaths = files.filter(file => file.status !== 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
     const removedPaths = files.filter(file => file.status === 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
     const baseRef = SHA.test(pr?.base?.sha ?? '') ? pr.base.sha : (pr?.base?.ref ?? null);
-    let removedRef = baseRef ?? request.head;
+    let removedRef = baseRef ?? head;
     if (removedPaths.length && baseRef) {
       try {
-        const compared = gh(`repos/${request.repo}/compare/${encodeURIComponent(baseRef)}...${request.head}`);
+        const compared = gh(`repos/${request.repo}/compare/${encodeURIComponent(baseRef)}...${head}`);
         if (SHA.test(compared?.merge_base_commit?.sha ?? '')) removedRef = compared.merge_base_commit.sha;
       } catch {}
     }
-    const gitattributes = readGithubGitattributes(request.repo, request.head, presentPaths);
+    const gitattributes = readGithubGitattributes(request.repo, head, presentPaths);
     const baseGitattributes = removedPaths.length ? readGithubGitattributes(request.repo, removedRef, removedPaths) : null;
     return measureChangeSizeFromPrFiles(files, { forecast: pins?.sizeForecast ?? null, gitattributes, baseGitattributes });
   }
   return null;
+}
+
+function verifyAlreadyMergedAttemptPr(request, binding, headChanged) {
+  const attemptsFile = path.join(request.root, 'attempts.json');
+  if (!fs.existsSync(attemptsFile) || !Object.hasOwn(readJson(attemptsFile), request.issue)) return;
+  const registryFile = path.join(request.root, 'workers.json');
+  const registry = fs.existsSync(registryFile) ? readJson(registryFile) : null;
+  if (request.workerAttempt !== undefined) {
+    const number = request.workerAttempt;
+    need(Number.isSafeInteger(number) && number > 0, 'managed Issue: workerAttempt (registered attempt number) required');
+    const retired = retireState(request.root, request.issue, number);
+    need(!retired.unfinished, `attempt ${number} has an unfinished retire plan`);
+    need(!retired.retired, `attempt ${number} is retired`);
+    const entry = registry?.[request.issue] ?? null;
+    need(entry?.attempt === number, `workerAttempt ${number} is not the registered attempt ${entry?.attempt ?? 'none'}`);
+    let report;
+    try { ({ report } = confirmedShip(request.root, entry)); }
+    catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}`); }
+    const shipPr = shipBinding(report, request.repo).pr;
+    need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not ${request.head}; укажите коммит Ship задачи и повторите`);
+    need(shipPr === binding.pr, `PR #${binding.pr} does not belong to ${request.issue} (confirmed Ship of attempt ${number} is PR #${shipPr}); проверьте номер PR задачи и повторите с PR #${shipPr}`);
+    return;
+  }
+  if (!headChanged) return;
+  const entry = registry?.[request.issue] ?? null;
+  if (!entry) return;
+  let report = null;
+  try { ({ report } = confirmedShip(request.root, entry)); } catch {}
+  if (!report) return;
+  const shipPr = shipBinding(report, request.repo).pr;
+  need(shipPr === binding.pr, `PR #${binding.pr} does not belong to ${request.issue} (confirmed Ship of attempt ${entry.attempt} is PR #${shipPr}); проверьте номер PR задачи и повторите с PR #${shipPr}`);
+}
+
+function findDeployRunFile(deployDir, request) {
+  const direct = path.join(deployDir, `${request.head}.json`);
+  if (fs.existsSync(direct)) {
+    const row = readJson(direct);
+    if (!(row?.supersededBy && !row.merge)) return direct;
+  }
+  const matches = filesIn(deployDir)
+    .map(file => ({ file, row: readJson(file) }))
+    .filter(({ row }) => row?.issue === request.issue && row.repo === request.repo
+      && row.shipHead === request.head && Boolean(row.merge) && !(row.supersededBy && !row.merge));
+  if (matches.length === 1) return matches[0].file;
+  if (matches.length > 1) {
+    let certPr = null;
+    if (request.certificate !== undefined || request.pr !== undefined || request.prReport !== undefined) {
+      try { certPr = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo).pr; } catch {}
+    }
+    const byPr = certPr ? matches.filter(({ row }) => row.pr === certPr) : [];
+    if (byPr.length === 1) return byPr[0].file;
+    need(false, `multiple deploy runs found for Ship head ${request.head}; pass the merged head SHA in the request`);
+  }
+  return direct;
 }
 
 const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.endsWith('.json')).map(name => path.join(directory, name)) : [];
@@ -306,7 +381,8 @@ export async function runDeploy(command, request, clock = {}) {
   const underSettings = action => settingsLock ? withLockSync(settingsLock, () => { refreshQa(); return action(); }, SETTINGS_LOCK_OPTIONS) : (refreshQa(), action());
   const recipeDigest = () => { try { return qaRecipeSource(config) ? qaRecipeDigest(config) : null; } catch { return 'invalid'; } };
   const deploy = Object.hasOwn(config, 'deploy') ? validateDeployConfig(config.deploy) : null;
-  const lock = path.join(request.root, 'deploy.lock'), runFile = path.join(request.root, 'landing/deploy', `${request.head}.json`);
+  const lock = path.join(request.root, 'deploy.lock'), deployDir = path.join(request.root, 'landing/deploy');
+  let runHead = request.head, shipHead = null, runFile = path.join(deployDir, `${request.head}.json`);
   // The ledger gets a line only when the run state changes, not on every repeated call.
   const phase = r => JSON.stringify([r.merge, r.landing?.code, r.stop?.reason, r.closedAt, r.targets.map(t => [t.proof?.id, !!t.unread, t.rolledBack, t.returned, t.failed])]);
   const write = (r, logged) => {
@@ -316,14 +392,84 @@ export async function runDeploy(command, request, clock = {}) {
   };
   const result = await withLock(lock, async () => {
     refreshQa();
-    let run = fs.existsSync(runFile) ? readJson(runFile) : null, logged = run && phase(run);
+    const isGitRepo = () => {
+      try {
+        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+        cli('git', ['rev-parse', '--git-dir'], { cwd: request.worktree, env });
+        return true;
+      } catch { return false; }
+    };
+    let run = null;
+    const follows = (base, actual) => SHA.test(actual ?? '') && (actual === base || ['identical', 'ahead'].includes(gh(`repos/${run?.repo ?? request.repo}/compare/${base}...${actual}`).status));
+    const isAncestorCommit = (base, tip) => {
+      if (!SHA.test(base ?? '') || !SHA.test(tip ?? '')) return false;
+      if (base === tip) return true;
+      if (isGitRepo()) {
+        try {
+          const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+          cli('git', ['merge-base', '--is-ancestor', base, tip], { cwd: request.worktree, env, stdio: ['ignore', 'ignore', 'ignore'] });
+          return true;
+        } catch (error) {
+          if (error?.status === 1) return false;
+        }
+      }
+      try {
+        return ['identical', 'ahead'].includes(gh(`repos/${run?.repo ?? request.repo}/compare/${base}...${tip}`).status);
+      } catch (error) {
+        const detail = `${error?.stderr ?? ''} ${error?.message ?? ''}`;
+        if (/\b404\b|Not Found|No common ancestor/i.test(detail)) return false;
+        throw error;
+      }
+    };
+    const isDescendantCommit = (base, tip) => SHA.test(base ?? '') && SHA.test(tip ?? '') && base !== tip && isAncestorCommit(base, tip);
+    let mergeBinding = null, mergePr = null;
+    if (command === 'merge') {
+      mergeBinding = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
+      mergePr = gh(`repos/${request.repo}/pulls/${mergeBinding.pr}`);
+      if (request.alreadyMerged) {
+        need(mergePr.merged === true, `PR #${mergeBinding.pr} is not merged yet; --already-merged only records an already-merged PR`);
+        if (mergePr.number !== undefined) need(mergePr.number === mergeBinding.pr, `GitHub returned PR #${mergePr.number}, expected PR #${mergeBinding.pr}; проверьте номер PR задачи`);
+        if (mergePr.base?.repo?.full_name) need(mergePr.base.repo.full_name.toLowerCase() === request.repo.toLowerCase(), `PR #${mergeBinding.pr} belongs to repository ${mergePr.base.repo.full_name}, not ${request.repo}; проверьте репозиторий и номер PR задачи`);
+        verifyAlreadyMergedAttemptPr(request, mergeBinding, mergePr.head?.sha !== request.head);
+      }
+      if (mergePr.head?.sha === request.head) {
+        runHead = request.head;
+        shipHead = null;
+      } else if (mergePr.merged === true && request.alreadyMerged) {
+        need(SHA.test(mergePr.head?.sha ?? ''), `head changed: merged PR #${mergeBinding.pr} has head ${mergePr.head?.sha ?? 'unknown'}, Ship certificate has ${request.head}; проверьте PR задачи в GitHub`);
+        need(isAncestorCommit(request.head, mergePr.head.sha),
+          `head changed: merged PR #${mergeBinding.pr} has head ${mergePr.head.sha}, Ship certificate has ${request.head}; коммит Ship не является предком влитого коммита — проверьте, что это PR этой задачи и ветку не переписывали после Ship (иначе разберите и закройте задачу вручную)`);
+        runHead = mergePr.head.sha;
+        shipHead = request.head;
+      } else {
+        need(false, mergePr.merged
+          ? `head changed: merged PR #${mergeBinding.pr} has head ${mergePr.head?.sha ?? 'unknown'}, Ship certificate has ${request.head}; back to Ship`
+          : 'head changed; back to Ship');
+      }
+      need(mergePr.state === 'open' || mergePr.merged === true, 'PR is not open');
+      runFile = path.join(deployDir, `${runHead}.json`);
+    } else {
+      runFile = findDeployRunFile(deployDir, request);
+    }
+    run = fs.existsSync(runFile) ? readJson(runFile) : null;
+    if (command !== 'merge' && run) {
+      runHead = run.head;
+      shipHead = run.shipHead ?? null;
+    }
+    let logged = run && phase(run);
     const persist = () => { logged = write(run, logged); };
     // MONO-529 (review 4): repaying an owed state advance accepts the recorded merge after a later change of the deploy block.
     const repaying = command === 'merge' && run?.merge && run.qaRevision === null;
-    if (run) need(run.repo === request.repo && run.issue === request.issue && run.head === request.head && (repaying || canonical(run.config) === canonical(deploy)), 'run/config identity changed');
+    const headMatchesRun = run && (command === 'merge'
+      ? (run.head === runHead && (!shipHead || !run.shipHead || run.shipHead === shipHead))
+      : (run.head === request.head || (run.shipHead === request.head && Boolean(run.merge))));
+    if (run) need(run.repo === request.repo && run.issue === request.issue && headMatchesRun && (repaying || canonical(run.config) === canonical(deploy)), 'run/config identity changed');
     if (run && !(command === 'merge' && run.supersededBy && !run.merge) &&
         (request.certificate !== undefined || request.pr !== undefined || request.prReport !== undefined)) {
-      const certBinding = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
+      const bindingHead = run.shipHead && request.head === run.head &&
+        (request.prReport?.head === run.shipHead || (typeof request.certificate === 'string' && request.certificate.includes(run.shipHead)))
+        ? run.shipHead : request.head;
+      const certBinding = shipBinding({ issue: request.issue, head: bindingHead, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
       need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, ${request.certificate !== undefined ? 'Ship certificate' : 'Ship report'} is PR #${certBinding.pr})`);
     }
     const isPackRelease = () => {
@@ -353,16 +499,18 @@ export async function runDeploy(command, request, clock = {}) {
       catch (error) { if (entered || error.code === 'QA_MUTEX_BUSY') throw error; return underSettings(() => gate(undefined) ?? action()); }
     };
     // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
-    const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, request.head)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
+    const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, runHead)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
     // MONO-529 (review 4): an ungated record is read again at outcome, so a pass finished after the merge reaches it.
     const resolveDeployShip = ({ preferAdmission = true, expectedPr } = {}) => {
       const targetRun = run;
       const admission = preferAdmission ? targetRun?.qaAdmission : null;
       const source = hasShipEvidence(admission) ? admission : hasShipEvidence(request) ? request : null;
       if (!source) return undefined;
+      const targetHead = targetRun?.head ?? runHead;
+      if (shipHead && targetHead !== shipHead && source === request) return undefined;
       return normalizeShipBinding(source, {
         issue: targetRun?.issue ?? request.issue,
-        head: targetRun?.head ?? request.head,
+        head: targetHead,
         repo: targetRun?.repo ?? request.repo,
         ...(expectedPr !== undefined ? { pr: expectedPr } : targetRun?.pr !== undefined ? { pr: targetRun.pr } : {}),
       });
@@ -372,10 +520,10 @@ export async function runDeploy(command, request, clock = {}) {
       if (prev?.state !== 'not-connected' || !qaSource()) return;
       const ship = resolveDeployShip();
       if (!ship) return;
-      const seen = ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ship, state: prev.tester?.basis });
+      const seen = ungatedTester({ root: request.root, config, issue: request.issue, head: runHead, ship, state: prev.tester?.basis });
       // Only a report read to a verdict is new; a host state that names no task here adds nothing.
       if (Object.values(seen.tester.scopes ?? {}).some(scope => scope?.finished === true && scope.state !== 'none'))
-        save(gateFile(request.root, request.issue, request.head), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason, ...seen, at: now() }));
+        save(gateFile(request.root, request.issue, runHead), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason, ...seen, at: now() }));
     } catch { /* an unwritable qa/ never stops the closeout */ } };
     const rollbackFile = target => path.join(request.root, 'landing/rollback', `${target.key}.json`);
     const rollback = target => fs.existsSync(rollbackFile(target)) ? readJson(rollbackFile(target)) : null;
@@ -384,13 +532,6 @@ export async function runDeploy(command, request, clock = {}) {
     const api = (target, endpoint) => JSON.parse(vercel(['api', endpoint, '--scope', target.recipe.team]));
     const domain = target => api(target, `/v13/deployments/${target.recipe.domain}?teamId=${encodeURIComponent(target.recipe.team)}`);
     const project = target => api(target, `/v9/projects/${target.projectId}`);
-    const isGitRepo = () => {
-      try {
-        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-        cli('git', ['rev-parse', '--git-dir'], { cwd: request.worktree, env });
-        return true;
-      } catch { return false; }
-    };
     const readCommitTree = sha => {
       if (!SHA.test(sha ?? '')) return null;
       if (isGitRepo()) {
@@ -417,6 +558,7 @@ export async function runDeploy(command, request, clock = {}) {
         followups: targetRun.followups ?? [],
         noTargets: false,
         projectUpdateAllowed: false,
+        ...(targetRun.shipHead ? { head: targetRun.head, shipHead: targetRun.shipHead } : {}),
         ...(correctedRef ? { correctedBy: { issue: correctedRef.issue, head: correctedRef.head, pr: correctedRef.pr, merge: correctedRef.merge } } : {}),
         ...(targetRun.size ? { size: targetRun.size, sizeLine: targetRun.sizeLine ?? formatSizeLine(targetRun.size) } : {}),
         ...qaOutcome(request.root, targetRun),
@@ -429,20 +571,6 @@ export async function runDeploy(command, request, clock = {}) {
       && !request.packResult
       && targetRun.targets.length > 0
       && targetRun.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack');
-    const follows = (base, actual) => SHA.test(actual ?? '') && (actual === base || ['identical', 'ahead'].includes(gh(`repos/${run?.repo ?? request.repo}/compare/${base}...${actual}`).status));
-    const isDescendantCommit = (base, tip) => {
-      if (!SHA.test(base ?? '') || !SHA.test(tip ?? '') || base === tip) return false;
-      if (isGitRepo()) {
-        try {
-          const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-          cli('git', ['merge-base', '--is-ancestor', base, tip], { cwd: request.worktree, env, stdio: ['ignore', 'ignore', 'ignore'] });
-          return true;
-        } catch (error) {
-          if (error?.status === 1) return false;
-        }
-      }
-      return follows(base, tip);
-    };
     const provenDescendantOnTarget = (targetKey, kind, baseSha) => {
       for (const file of filesIn(path.dirname(runFile))) {
         if (file === runFile) continue;
@@ -523,13 +651,8 @@ export async function runDeploy(command, request, clock = {}) {
       while (project(target).autoAssignCustomDomains !== expected) { need(now() < deadline, 'rollback file and Vercel disagree'); await sleep(Math.min(1_000, deadline - now())); }
     };
     if (command === 'merge') {
-      const binding = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
-      const pr = gh(`repos/${request.repo}/pulls/${binding.pr}`);
-      if (request.alreadyMerged) need(pr.merged === true, `PR #${binding.pr} is not merged yet; --already-merged only records an already-merged PR`);
-      need(pr.head?.sha === request.head, pr.merged
-        ? `head changed: merged PR #${binding.pr} has head ${pr.head?.sha ?? 'unknown'}, Ship certificate has ${request.head}; back to Ship`
-        : 'head changed; back to Ship');
-      need(pr.state === 'open' || pr.merged === true, 'PR is not open');
+      const binding = mergeBinding;
+      const pr = mergePr;
       const entry = !pr.merged ? requireCurrentAttempt(request) : null;
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
@@ -540,7 +663,7 @@ export async function runDeploy(command, request, clock = {}) {
       const recordQaMerge = merged => {
         if (run.qaRevision === undefined && gated()) run.qaRevision = null;
         persist(); // Without the gate the advance is tried on every call and never owed.
-        if (run.qaRevision === null || (run.qaRevision === undefined && (qaSource() || fs.existsSync(path.join(request.root, 'qa/state.json'))))) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: request.head, at: merged.merged_at }); persist(); }
+        if (run.qaRevision === null || (run.qaRevision === undefined && (qaSource() || fs.existsSync(path.join(request.root, 'qa/state.json'))))) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: runHead, at: merged.merged_at }); persist(); }
         catch (error) { if (gated()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
       };
       // GitHub's merge fact, then the state advance; right after `gh pr merge` this runs under the same state mutex.
@@ -548,7 +671,7 @@ export async function runDeploy(command, request, clock = {}) {
       const confirmMerge = () => {
         if (mergeConfirmed) return;
         const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
-        need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
+        need(merged.merged && merged.head.sha === runHead && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
         run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
         recordQaMerge(merged);
         mergeConfirmed = true;
@@ -572,7 +695,7 @@ export async function runDeploy(command, request, clock = {}) {
           }
         }
         if (!run.size) {
-          const size = resolveMergeSize(request, entry, pr, files);
+          const size = resolveMergeSize(request, entry, pr, files, runHead);
           if (size) { run.size = size; run.sizeLine = formatSizeLine(size); persist(); }
         }
         if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
@@ -585,7 +708,7 @@ export async function runDeploy(command, request, clock = {}) {
           const validationCheck = config.landing.validation.check;
           let verifiedByPrCi = false;
           if (prValidationGreen && !readGuardRecord(run.merge)?.lastResult) {
-            const headTree = readCommitTree(request.head);
+            const headTree = readCommitTree(runHead);
             const mergeTree = headTree ? readCommitTree(run.merge) : null;
             if (headTree && mergeTree && headTree === mergeTree) {
               run.landing = {
@@ -617,11 +740,14 @@ export async function runDeploy(command, request, clock = {}) {
           run.autoClosed = true;
           persist();
         }
-        return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing,
+        return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head,
+          ...(run.shipHead ? { shipHead: run.shipHead } : {}),
+          merge: run.merge, landing: run.landing,
           ...(run.closedAt ? { closed: true, closedAt: run.closedAt, outcome: run.outcome?.outcome ?? null } : {}),
           ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
           targets: run.targets.map(target => target.index),
           ...(testerLine ? { tester: testerLine } : {}),
+          ...(run.shipHead ? qaOutcome(request.root, run) : {}),
           ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}) };
       };
       // Repaying that debt skips the QA read, rollback and repair checks, never the landing work.
@@ -642,20 +768,20 @@ export async function runDeploy(command, request, clock = {}) {
       const qaRefusal = (snapshot, merged = false) => {
         // A merge whose qa/state.json advance is still owed (open or closed run) leaves every snapshot stale.
         const owed = !pr.merged && gated()
-          && filesIn(path.dirname(runFile)).map(file => readJson(file)).find(row => row.head !== request.head && row.merge && row.qaRevision === null);
+          && filesIn(path.dirname(runFile)).map(file => readJson(file)).find(row => row.head !== runHead && row.merge && row.qaRevision === null);
         if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
           lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
         const mergeShip = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
         let qa;
-        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, ...(mergeShip ? { ship: mergeShip } : {}),
+        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: runHead, ...(mergeShip ? { ship: mergeShip } : {}),
           ...(snapshot ? { state: snapshot } : {}) }); }
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         testerLine = qa.state === 'not-connected' ? qa.reason : null;
         // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
-        const file = gateFile(request.root, request.issue, request.head);
+        const file = gateFile(request.root, request.issue, runHead);
         // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
         // polish input can tell «merged without the tester» from a missing record.
-        const value = () => ({ issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+        const value = () => ({ issue: request.issue, head: runHead, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
           ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
           ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
@@ -671,7 +797,7 @@ export async function runDeploy(command, request, clock = {}) {
         };
         let seen = null;
         if (qa.state === 'not-connected' && qaRecipeSource(config)) {
-          try { seen = ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, ...(mergeShip ? { ship: mergeShip } : {}), state: snapshot }); }
+          try { seen = ungatedTester({ root: request.root, config, issue: request.issue, head: runHead, ...(mergeShip ? { ship: mergeShip } : {}), state: snapshot }); }
           catch { /* the polish input then asks for it */ }
         }
         // MONO-1135: unattended, a failure recorded on this head holds any task, and stays recorded, until a pass on it is
@@ -698,7 +824,7 @@ export async function runDeploy(command, request, clock = {}) {
       // that build for the polish task); nothing is refused, the merge already happened.
       // A gate.json left unfinished by such a backfill (waiting, failed: no host state or report yet) is read again.
       else {
-        let recorded = null; try { recorded = readJson(gateFile(request.root, request.issue, request.head)); } catch {}
+        let recorded = null; try { recorded = readJson(gateFile(request.root, request.issue, runHead)); } catch {}
         // A record Deploy wrote before a merge it never confirmed (gh refused, the PR merged elsewhere) is provisional.
         // An ungated record (not-connected) is read again on every call: a tester pass run on request later on this head
         // still brings its lists (Greptile, MONO-529).
@@ -707,12 +833,12 @@ export async function runDeploy(command, request, clock = {}) {
       // MONO-529 (finding 6): a run of an earlier head of this PR that never merged (gh refused it, or the host stopped
       // before) is superseded by the current head of the same PR instead of blocking it.
       const runs = filesIn(path.dirname(runFile)).map(file => ({ file, row: readJson(file) }));
-      for (const { file, row } of runs) if (row.head !== request.head && !row.closedAt && !row.merge
+      for (const { file, row } of runs) if (row.head !== runHead && !row.closedAt && !row.merge
         && row.pr === binding.pr && row.issue === request.issue && row.repo === request.repo) {
-        row.closedAt = now(); row.supersededBy = request.head; save(file, row);
+        row.closedAt = now(); row.supersededBy = runHead; save(file, row);
       }
       if (!run) {
-        run = { head: request.head, repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
+        run = { head: runHead, ...(shipHead ? { shipHead } : {}), ...(request.alreadyMerged ? { alreadyMerged: true } : {}), repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
         if (productId(config) === 'mono') run.workbenchRequired = true;
         if (isPackRelease()) run.release = true;
         for (const target of run.targets) if (target.recipe.kind === 'vercel') {
@@ -738,6 +864,8 @@ export async function runDeploy(command, request, clock = {}) {
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
         }
       }
+      if (shipHead && !run.shipHead) run.shipHead = shipHead;
+      if (request.alreadyMerged && !run.alreadyMerged) run.alreadyMerged = true;
       if (!run.release && isPackRelease()) run.release = true;
       delete run.prValidationCheck;
       const keepQaAdmission = snapshot => {
@@ -761,7 +889,7 @@ export async function runDeploy(command, request, clock = {}) {
         }
         if (rb) {
           need(request.fix === rb.issue && request.issue === rb.issue, 'product on rollback; only recorded repair Issue allowed');
-          const attempt = { issue: request.issue, pr: binding.pr, head: request.head };
+          const attempt = { issue: request.issue, pr: binding.pr, head: runHead };
           const boundRun = rb.fix && path.join(path.dirname(runFile), `${rb.fix.head}.json`);
           const unmergedBinding = rb.fix && rb.fix.issue === attempt.issue && rb.fix.pr === attempt.pr
             && SHA.test(rb.fix.head ?? '') && !(fs.existsSync(boundRun) && readJson(boundRun).merge);
@@ -949,10 +1077,10 @@ export async function runDeploy(command, request, clock = {}) {
         if (run.autoClosed && !awaitingNone) { delete run.autoClosed; persist(); }
         refreshUngated();
       }
-      if (run.outcome?.qa && run.outcome.qa.state !== 'not-connected') return { state: 'closed', ...run.outcome, ...hint };
-      // An ungated outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
+      if (run.outcome?.qa && run.outcome.qa.state === 'passed') return { state: 'closed', ...run.outcome, ...hint };
+      // An ungated or unverified outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
       const { qa: _cached, ...rest } = run.outcome ?? {};
-      return { state: 'closed', ...rest, ...qaOutcome(request.root, run), ...hint };
+      return { state: 'closed', ...rest, ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}), ...qaOutcome(request.root, run), ...hint };
     }
     const directLandingGreen = !config.landing?.validation || (run.landing?.code === 0 && run.landing.sha === run.merge);
     const corrected = config.landing?.validation ? verifiedCorrectiveLanding(run) : null;
@@ -1518,7 +1646,8 @@ export async function runDeploy(command, request, clock = {}) {
         ? readOperationById(request.root, request.packResult.operationId)
         : null;
       const packOpClosedRollback = Boolean(packOpForAdmit && packOpForAdmit.open === false && packOpForAdmit.outcome === 'rolled-back');
-      if (!run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && (request.packResult?.outcome === 'rolled-back' || packOpClosedRollback)))) {
+      const backfilledDescendant = Boolean(run.alreadyMerged && run.shipHead && run.shipHead !== run.head);
+      if (!backfilledDescendant && !run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && (request.packResult?.outcome === 'rolled-back' || packOpClosedRollback)))) {
         try { underSettings(() => admitRelease(run.qaAdmission?.state)); }
         catch (error) { if (error.qa) return qaBlocked(error); throw error; }
       }
@@ -1671,6 +1800,7 @@ export async function runDeploy(command, request, clock = {}) {
       rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
       const bare = !run.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
       const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)),
+        ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}),
         ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
         ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}),
         ...qaOutcome(request.root, run) };
@@ -1702,6 +1832,7 @@ export async function runDeploy(command, request, clock = {}) {
         rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
         run.outcome = {
           outcome: rows[0]?.outcome ?? null, targets: rows, followups: run.followups ?? [], noTargets: false, projectUpdateAllowed: false,
+          ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}),
           ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}),
           ...qaOutcome(request.root, run),
         };
