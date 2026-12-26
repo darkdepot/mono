@@ -19,6 +19,7 @@ import {
   lockTreeDead,
   processGroupOf,
   processStart,
+  processStartEpoch,
   resolvedLocation,
   syncDir,
 } from './runtime.mjs';
@@ -41,6 +42,7 @@ import { currentName, formerNames, installerFolder, restoreOldNames } from './mo
 
 export const UPDATE_REQUEST_SCHEMA = 1;
 const HOST_RETRY_MS = 30_000;
+const INTERRUPTED_REASON = 'процесс обновления уже не работает; повторите ту же команду';
 
 const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const COMMIT_RE = /^[a-f0-9]{40}$/i;
@@ -427,6 +429,7 @@ export function formatUpdateSummary(status) {
   }
   const reason = status.reason ?? status.launchError;
   if (status.state === 'rolled-back') return `Обновление Mono до ${ver} откатилось${reason ? `: ${reason}` : ''}`;
+  if (status.state === 'interrupted') return `Обновление Mono до ${ver} прервано${reason ? `: ${reason}` : ''}`;
   return `Обновление Mono до ${ver}: ${status.state}${reason ? ` (${reason})` : ''}`;
 }
 
@@ -693,7 +696,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
         home: resolvedHome, env: installEnv, skipCollection: true, _fromPackUpdate: true,
         ...extra,
       };
-      const publisher = { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid), bootUuid, mode: status.launchMode ?? 'inline', label };
+      const publisher = { pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid), processGroup: processGroupOf(process.pid), bootUuid, mode: status.launchMode ?? 'inline', label };
       const resultOf = state => ({ code: state === 'failed' ? 1 : state === 'waiting' ? 2 : 0, ok: state !== 'failed' && state !== 'waiting' });
       const waitForAntigravity = async () => {
         if (overrides.waitForHosts === false) {
@@ -897,14 +900,22 @@ function latestRequestId(realRoot) {
   return best?.id ?? readRegularJson(updateActivePath(realRoot))?.requestId ?? null;
 }
 
-export function readBackgroundUpdateStatus(root, requestId = null) {
+export function readBackgroundUpdateStatus(root, requestId = null, overrides = {}) {
   const realRoot = realOrResolved(root);
   const targetId = requestId ?? latestRequestId(realRoot);
   if (!targetId) return { code: 1, found: false, state: null, reason: 'активных запросов обновления не найдено' };
   const status = readRegularJson(updateStatusPath(realRoot, targetId));
   if (!status) return { code: 1, found: false, requestId: targetId, state: null, reason: 'запрос обновления не найден: ' + targetId };
-  const reason = status.reason ?? status.launchError ?? null;
-  return { code: 0, found: true, requestId: status.requestId, state: status.state, ...(reason ? { reason } : {}), summary: formatUpdateSummary(status), status };
+  const interrupted = status.state === 'preparing' && !isPublisherLive(status.publisher, {
+    isLockTreeDead: overrides.isLockTreeDead ?? lockTreeDead,
+    bootUuid: overrides.bootUuid ?? currentBootUuid(),
+  });
+  const effectiveStatus = interrupted ? { ...status, state: 'interrupted', reason: INTERRUPTED_REASON } : status;
+  const reason = effectiveStatus.reason ?? effectiveStatus.launchError ?? null;
+  return {
+    code: 0, found: true, requestId: effectiveStatus.requestId, state: effectiveStatus.state,
+    ...(reason ? { reason } : {}), summary: formatUpdateSummary(effectiveStatus), status: effectiveStatus,
+  };
 }
 
 const updateMachinesPath = (root, id) => path.join(updateRequestDir(root, id), 'machines.json');
@@ -921,14 +932,14 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
 }
 
 // `selected` is the version this machine uses now: a request stays `active` after a rollback, the pointer does not.
-export async function readUpdateStatusEverywhere(root, requestId = null, { home = os.homedir(), env = process.env } = {}) {
+export async function readUpdateStatusEverywhere(root, requestId = null, { home = os.homedir(), env = process.env, isLockTreeDead, bootUuid } = {}) {
   const realHome = resolvedLocation(path.resolve(home));
   let selected = null;
   try {
     const current = releases.readCurrentRelease(releases.defaultReleasesRoot(realHome), { verify: false });
     if (current) selected = { tag: current.tag, commit: current.commit };
   } catch { /* a damaged pointer confirms no version */ }
-  const local = { ...readBackgroundUpdateStatus(root, requestId), selected };
+  const local = { ...readBackgroundUpdateStatus(root, requestId, { isLockTreeDead, bootUuid }), selected };
   const sent = local.found ? readRegularJson(updateMachinesPath(root, local.requestId)) : null;
   if (!sent) return local;
   const machines = await machineStatuses(sent, { home: realHome, env });

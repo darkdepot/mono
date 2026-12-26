@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, processStart, readJson } from './runtime.mjs';
+import { atomicJson, currentBootUuid, processStart, readJson } from './runtime.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 import {
   buildUpdateEnv,
@@ -1319,4 +1319,86 @@ test('MONO-1314: status reports latest failed/rolled-back request after prior su
   assert.equal(retryRun.state, 'active');
   assert.equal(readBackgroundUpdateStatus(f.root).requestId, retry.requestId);
   assert.equal(readBackgroundUpdateStatus(f.root).state, 'active');
+});
+
+test('MONO-1328: status detects dead preparing publisher by full process identity, advises retry, and repeat enqueue finishes', async t => {
+  const f = makeWorkspace(t, 'mono-1328-dead-preparing-');
+  const enq = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const statusFile = updateStatusPath(f.root, enq.requestId);
+  const boot = currentBootUuid();
+
+  // Spawn a real detached process group, record it as the preparing publisher, then kill the group with SIGKILL.
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} });
+  const childStart = processStart(child.pid);
+  assert.ok(childStart, 'detached child must have a readable procStart');
+  const savedPreparing = {
+    ...readJson(statusFile),
+    state: 'preparing',
+    startedAt: new Date().toISOString(),
+    publisher: { pid: child.pid, procStart: childStart, processGroup: child.pid, bootUuid: boot, mode: 'detached', label: enq.label },
+  };
+  atomicJson(statusFile, savedPreparing);
+
+  // While the process is alive with matching identity, status stays `preparing`.
+  const live = readBackgroundUpdateStatus(f.root, enq.requestId);
+  assert.equal(live.code, 0);
+  assert.equal(live.state, 'preparing');
+  assert.equal(live.summary, 'Обновление Mono до 1.2.0: preparing');
+
+  // Kill the detached process group with SIGKILL and wait for exit.
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  process.kill(-child.pid, 'SIGKILL');
+  await exited;
+
+  // Status must report interrupted, advise repeating the same command, and leave status.json untouched for retry.
+  const dead = readBackgroundUpdateStatus(f.root, enq.requestId);
+  assert.equal(dead.code, 0);
+  assert.equal(dead.found, true);
+  assert.equal(dead.state, 'interrupted');
+  assert.match(dead.reason, /не работает.*повторите ту же команду/i);
+  assert.match(dead.summary, /Обновление Mono до 1\.2\.0 прервано:.*повторите ту же команду/i);
+  assert.equal(dead.status.state, 'interrupted');
+  assert.equal(readJson(statusFile).state, 'preparing', 'status check stays read-only');
+
+  // CLI `pack-update.mjs status` reports the same interrupted state.
+  const cliStatus = spawnSync(process.execPath, [PACK_UPDATE_SCRIPT, 'status', '--root', f.root, '--request-id', enq.requestId], { env: f.env, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(cliStatus.status, 0, cliStatus.stderr);
+  const parsedCli = JSON.parse(cliStatus.stdout);
+  assert.equal(parsedCli.state, 'interrupted');
+  assert.match(parsedCli.summary, /прервано.*повторите ту же команду/i);
+
+  // Identity checks: PID reuse (live PID with different procStart) -> interrupted; reboot (different bootUuid) -> interrupted;
+  // incomplete record (PID only, no procStart/processGroup) -> stays preparing (never judge by PID alone).
+  atomicJson(statusFile, {
+    ...savedPreparing,
+    publisher: { pid: process.pid, procStart: 'Mon Jan  1 00:00:00 2020', processGroup: process.pid, bootUuid: boot, mode: 'detached', label: enq.label },
+  });
+  assert.equal(readBackgroundUpdateStatus(f.root, enq.requestId).state, 'interrupted', 'PID reuse with different procStart must be detected as interrupted');
+
+  atomicJson(statusFile, {
+    ...savedPreparing,
+    publisher: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid, bootUuid: '00000000-0000-0000-0000-000000000000', mode: 'detached', label: enq.label },
+  });
+  assert.equal(readBackgroundUpdateStatus(f.root, enq.requestId).state, 'interrupted', 'different bootUuid must be detected as interrupted');
+
+  atomicJson(statusFile, {
+    ...savedPreparing,
+    publisher: { pid: 999999 },
+  });
+  assert.equal(readBackgroundUpdateStatus(f.root, enq.requestId).state, 'preparing', 'must not judge liveness by pid alone without procStart/processGroup');
+
+  // Restore dead detached record and verify repeating the same enqueue continues the request and completes it.
+  atomicJson(statusFile, savedPreparing);
+  const retry = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  assert.equal(retry.code, 0);
+  assert.equal(retry.requestId, enq.requestId);
+  assert.equal(retry.continued, true);
+  assert.equal(retry.started, true);
+  const done = await runBackgroundUpdate({ root: f.root, requestId: retry.requestId, home: f.home, env: f.env }, {
+    installPack: async () => ({ code: 0, outcome: 'installed', sha: f.v12.sha, places: [{ kind: 'claude', place: f.claude, expected: '1.2.0', actual: '1.2.0', verified: true, folders: [] }] }),
+  });
+  assert.equal(done.code, 0, JSON.stringify(done));
+  assert.equal(done.state, 'active');
+  assert.equal(readBackgroundUpdateStatus(f.root, enq.requestId).state, 'active');
 });
