@@ -205,7 +205,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
-      ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma]' +
+      ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma|page]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome> --evidence <file,file> --reason <text> (step)] [--stand ok|failed] [--reason limit|stand|refused|sleep|invalid (pause)]' +
@@ -260,9 +260,9 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       console.log(JSON.stringify({ file: recordScreenItems(args) }));
     } else if (command === 'screen-compare') {
       allowedFlags(args, ['approved', 'build', 'tool']);
-      if (!args.approved || !args.build || ![undefined, 'paper', 'wonder', 'figma'].includes(args.tool))
+      if (!args.approved || !args.build || ![undefined, 'paper', 'wonder', 'figma', 'page'].includes(args.tool))
         throw new Error(usage);
-      console.log(JSON.stringify({ differences: compareScreenComposition(readJson(args.approved), readJson(args.build), { paper: args.tool === 'paper' }) }));
+      console.log(JSON.stringify({ differences: compareScreenComposition(readJson(args.approved), readJson(args.build), { paper: ['paper', 'page'].includes(args.tool) }) }));
     } else if (command === 'screen-accept') {
       allowedFlags(args, ['root', 'issue', 'screen', 'point', 'description', 'decision', 'reason', 'link']);
       if (!args.root || !args.issue) throw new Error(usage);
