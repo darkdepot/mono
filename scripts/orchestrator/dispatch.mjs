@@ -185,8 +185,9 @@ export async function dispatch(args) {
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
   args.config = settingsFile(args.config);
   // MONO-1246: engines with a spent subscription limit; this attempt's roles leave them.
-  const exhausted = args.exhausted === undefined ? [] : exhaustedEngines(args.exhausted);
-  if (allExhausted(exhausted)) {
+  // An empty list still marks a continuation: every named limit was reset, the uncommitted work stays.
+  const exhausted = args.exhausted === undefined ? null : exhaustedEngines(args.exhausted);
+  if (exhausted && allExhausted(exhausted)) {
     const resets = knownResets(args.root);
     throw new Error(`no engine is free: ${exhausted.map(name => `${name} ${resets[name] ? `resets ${new Date(resets[name]).toISOString()}` : "reset time unknown"}`).join(", ")}; nothing changed, attempt not spent`);
   }
@@ -338,7 +339,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
   // MONO-822: the only read of the personal profile; the attempt records the entries it uses.
   const ownRoles = attemptPersonalRoles(args.role);
-  const { personalRoles, ownModels } = exhausted.length ? withoutExhausted(repo, base, ownRoles, { exhausted, requestedRole: args.role, packRoot }) : { personalRoles: ownRoles };
+  const { personalRoles, ownModels } = exhausted ? withoutExhausted(repo, base, ownRoles, { exhausted, requestedRole: args.role, packRoot }) : { personalRoles: ownRoles };
   const { config: attemptConfig, transport: pinnedTransport, personalWorker } = attemptModelConfig(repo, base, { personalRoles, packRoot });
   const { transport, role } = selectWorkerAttempt(attemptConfig, args.role, { transport: pinnedTransport, personalWorker, packRoot });
   const reason = args.reason ?? null;
@@ -394,7 +395,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         ...(sizeForecast ? { sizeForecast } : {}),
         tools,
         ...(args["live-run"] === true ? { liveRun: true } : {}),
-        ...(exhausted.length ? { exhausted } : {}),
+        ...(exhausted ? { exhausted } : {}),
         // From BASE, immutable for the attempt: hostVerification and ciVerification pins.
         ...deliveryPins };
       atomicJson(gateFile, gate);
@@ -500,7 +501,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const beforeStart = () => {
         // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
         // MONO-738: on conflict with main, defer the merge to the worker instead of refusing launch.
-        launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt, keepChanges: exhausted.length > 0 });
+        launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt, keepChanges: exhausted !== null });
         if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
         else if (launchMerge.dirty) appendDispatch(`\n## Слияние main (отложено)\n\nВ рабочей копии остались незакоммиченные правки прошлой попытки, поэтому запуск не вливал базу ${base}. Сначала проверь и закоммить эти правки, затем влей \`git merge ${base}\` сам и продолжай работу.\n`);
         else if (launchMerge.deferred) {
@@ -509,7 +510,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         }
         originalHead = git(worktree, "rev-parse", "HEAD");
         if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
-        preapplied = manifest ? applyPreapply(worktree, issue, manifest, base, { keepChanges: exhausted.length > 0 }) : null;
+        preapplied = manifest ? applyPreapply(worktree, issue, manifest, base, { keepChanges: exhausted !== null }) : null;
         preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
         if (preapplied && !hasActivePreapplyLedger(ledgerFile, preapplyLine)) {
           appendLedgerLine(ledgerFile, preapplyLine);
@@ -561,7 +562,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   spawnWorktreeCleanup({ root: args.root });
   appendLedgerLine(
     path.join(args.root, "ledger.md"),
-    `DISPATCHED ${issue} a${launched.attempt}: ${prepared.dispatchFile}; pins ${prepared.pinsDigest}; profile ${profile}${prepared.launchMerge?.commit ? `; merged main ${base} as ${prepared.launchMerge.commit}` : prepared.launchMerge?.deferred ? `; main ${base} merge deferred to worker (${prepared.launchMerge.dirty ? "uncommitted changes kept" : `conflict in ${prepared.launchMerge.conflicts.join(", ") || "git merge"}`})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}${exhausted.length ? `; exhausted ${exhausted.join(",")}: ${prepared.request.transport}, review ${prepared.request.modelRoutes.roles["code-review"].engine}` : ""}`,
+    `DISPATCHED ${issue} a${launched.attempt}: ${prepared.dispatchFile}; pins ${prepared.pinsDigest}; profile ${profile}${prepared.launchMerge?.commit ? `; merged main ${base} as ${prepared.launchMerge.commit}` : prepared.launchMerge?.deferred ? `; main ${base} merge deferred to worker (${prepared.launchMerge.dirty ? "uncommitted changes kept" : `conflict in ${prepared.launchMerge.conflicts.join(", ") || "git merge"}`})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}${exhausted?.length ? `; exhausted ${exhausted.join(",")}: ${prepared.request.transport}, review ${prepared.request.modelRoutes.roles["code-review"].engine}` : ""}`,
   );
   return { ...launched, pins: prepared.request.pins, gateFile: prepared.gateFile, dispatchFile: prepared.dispatchFile, spawnFile: prepared.spawnFile, snapshot: prepared.snapshot };
 }

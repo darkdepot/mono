@@ -139,7 +139,7 @@ export function startGate(request, { beforeSpawn = false } = {}) {
   git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
   // MONO-1246: an attempt launched with --exhausted continues over the uncommitted work of the previous one.
   const clean = cleanTree(request.worktree);
-  if (!clean && pins?.exhausted?.length) return "pack identity and branch base verified; uncommitted changes of the previous attempt kept";
+  if (!clean && pins?.exhausted) return "pack identity and branch base verified; uncommitted changes of the previous attempt kept";
   requireThat(clean, "working tree is dirty");
   return "pack identity, branch base and clean tree verified";
 }

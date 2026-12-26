@@ -433,6 +433,9 @@ export function readFences(body) {
   return blocks;
 }
 
+// Linear stores a code block without its last newline, so a read-back report may lack the one its file ends with.
+const isPublishedReport = (block, sha256) => [block, block + '\n'].some(text => publicationDigest(text) === sha256);
+
 export function verifyQaCommentPublication({ root, issue, commentId, body }) {
   const blocks = readFences(body);
   let mismatch = 'expected a QA certificate block with a matching publication confirmation';
@@ -450,7 +453,7 @@ export function verifyQaCommentPublication({ root, issue, commentId, body }) {
       mismatch = 'Linear certificate digest differs from the confirmation';
       continue;
     }
-    const reportText = blocks.slice(0, index).find(block => publicationDigest(block) === confirmation.report);
+    const reportText = blocks.slice(0, index).find(block => isPublishedReport(block, confirmation.report));
     if (!reportText) {
       mismatch = 'Linear report digest differs from the confirmation';
       continue;
@@ -513,7 +516,7 @@ export function confirmQaPublication(input, budget) {
       }
       const blocks = readFences(readUtf8(bodyFile));
       need(blocks.length >= 2, 'Linear comment must contain two fences with LF, report then certificate');
-      const reportIndex = blocks.findIndex(block => publicationDigest(block) === hashes.report);
+      const reportIndex = blocks.findIndex(block => isPublishedReport(block, hashes.report));
       need(reportIndex >= 0, 'Linear report digest differs from the saved report');
       need(blocks.slice(reportIndex + 1).some(block => publicationDigest(block) === hashes.certificate),
         'Linear certificate digest differs from the saved certificate');

@@ -728,7 +728,7 @@ function emitDeath(event, issue, detail, entry, log, nowMs) {
   const reset = cause !== USAGE_LIMIT ? "" : resetsAt ? ` resets ${new Date(resetsAt).toISOString()}` : " reset time unknown";
   const key = `${event}:${entry?.log ?? log}:${recorded?.instance ?? "legacy"}`;
   if (recorded && recorded.retryAt === null) {
-    const commands = switchCommands(args.root, entry, cause);
+    const commands = switchCommands(args.root, entry, cause, resetsAt);
     emitEvent("parked", issue, `reason=needs-decision cause=${cause}${reset || " repeated without progress"}; ${commands ? `continue on another model: ${commands}; or ` : ""}${DEATH_EXITS}`, key, nowMs);
     return;
   }

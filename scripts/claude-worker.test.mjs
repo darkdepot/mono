@@ -880,6 +880,18 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
       if (scenario.name === "explicit Codex") {
         const { entry: next } = switchEngine({ issue, dispatch, flags: [], exhausted: "codex,antigravity", transport: "claude-cli" });
         assert.equal(next.model, defaults["worker-claude"].claude.model);
+        // MONO-1259: after the reset in the ready command Codex takes the task back, uncommitted work included.
+        for (const args of [["stop.mjs", issue, "--root", root, "--reason", "usage-limit"], ["retire.mjs", "--root", root, "--issue", issue, "--attempt", "2", "--mode", "retry"]])
+          execFileSync(process.execPath, [path.join(pack, "scripts/orchestrator", args[0]), ...args.slice(1)], { timeout: 60_000 });
+        const back = dispatch("--exhausted", "codex@2026-12-22T09:00:00.000Z");
+        assert.equal(back.status, 0, back.stderr);
+        const output = JSON.parse(back.stdout);
+        assert.deepEqual([registry()[issue].attempt, registry()[issue].transport], [3, "codex-cli"]);
+        assert.match(execFileSync("git", ["status", "--porcelain"], { cwd: next.worktree, encoding: "utf8" }), /staged\.txt/);
+        assert.match(fs.readFileSync(output.dispatchFile, "utf8"), /## Продолжение/);
+        const gate = spawnSync(process.execPath, [path.join(pack, "scripts/gate.mjs"), "start", "--request", output.gateFile], { encoding: "utf8" });
+        assert.match(gate.stdout, /uncommitted changes of the previous attempt kept/, gate.stderr);
+        if (output.collector?.pid) try { process.kill(output.collector.pid, "SIGTERM"); } catch {}
       }
     });
 

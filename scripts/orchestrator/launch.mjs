@@ -810,6 +810,7 @@ export async function resumeWorker(request, options = {}) {
     const roots = effectiveGrants(pinned, request.root);
     precheckedGrants = { stamp, roots, key: grantKeyOf(pinned), resolvedRoot: resolvedLocation(request.root) };
   }
+  if (!pinned) throw new Error("no resumable delivery thread"); // before the lock creates its folder in a wrong root
   const launched = await withLock(attemptLockFile(request.root, request.issue), async () => {
     guard(request.root, true);
     const entry = readRegistrySafe(request.root)[request.issue];

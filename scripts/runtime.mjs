@@ -1471,7 +1471,7 @@ const httpStatus = code => new RegExp(`(?:\\bstatus(?: code)?[:=]?\\s*|"status"\
 const CAPACITY = [httpStatus(529), /\bmodel is (?:currently )?at capacity\b|\boverloaded_error\b|\b529 overloaded\b/i,
   /\bMODEL_CAPACITY_EXHAUSTED\b|\bservers are (?:overloaded|experiencing high traffic)\b|\bmodel API is currently overloaded\b/i];
 const RATE_LIMIT = [httpStatus(429), /\brate_limit_error\b|\b429 too many requests\b|\brate limit reached for \S+ in organization\b|\bRESOURCE_EXHAUSTED\b/i];
-const USAGE_SPENT = /\byou['’]ve hit your (?!rate )(?:[\w-]+ ){0,3}limit\b|\bclaude ai usage limit reached\b|\b(?:individual|third-party|model) quota reached\b/i;
+const USAGE_SPENT = /\byou['’]ve hit your (?!rate )(?:[\w-]+ ){0,3}limit\b|\bclaude ai usage limit reached\b|\b(?:individual|third-party|model) quota reached\b|\byour workspace is out of credits\b|\byou hit your spend cap\b/i;
 // MONO-548 (U5): the installed CLI did not run the pinned model (Claude Code does not know it, or the provider has no such
 // model). An environmental cause too, but not an outage: resuming repeats it. The attempt after it does not count; the
 // owner updates the CLI or pins an earlier model. `[claude-code:unrecognized_model]` is Claude Code's own stderr line.
