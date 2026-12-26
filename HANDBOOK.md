@@ -1197,8 +1197,7 @@ refuses.
   «влито, ждёт выпуска». When that run is absent, unmerged or not closed (for example, the PR was merged directly
   outside `mono:deploy`), `retire.mjs` names the reason and prints ready `deploy.mjs merge --already-merged` and
   `deploy.mjs outcome` commands for the registered attempt so the missing deploy run can be backfilled before retrying
-  `closeout`; if the merged PR's head differs from the Ship certificate, `deploy.mjs merge` refuses with both heads and
-  writes no deploy run. Pack release runs (`release=true`) require `deploy.mjs outcome --request FILE` with verified
+  `closeout`; if the merged PR's head is a descendant of the Ship commit (for example after pulling `main`), `deploy.mjs merge --already-merged` records one run on the merged head with `shipHead` preserved so `check`, `outcome` and `closeout` match it while keeping QA honest about which commit was checked, whereas a foreign PR or a non-descendant head refuses with both heads and writes no deploy run. Pack release runs (`release=true`) require `deploy.mjs outcome --request FILE` with verified
   `packResult` (installation or rollback) and never close out via bare `outcome` as «влито, ждёт выпуска». An outcome «откатили» needs `--repair`: a site or local target must have its rollback
   record (`landing/rollback/` or its `archive/`) naming that repair for that head; a pack release rollback has no
   record. The caller checks in Linear that the original Issue is closed and linked to the repair; the receipt keeps
@@ -2064,8 +2063,7 @@ from `scripts/settings-defaults.json` (`reviewBots`), none are listed in
 `--request FILE`. To backfill a PR that was already merged directly outside `mono:deploy`,
 `deploy.mjs merge --root DIR --issue KEY --attempt N --already-merged` and
 `deploy.mjs outcome --root DIR --issue KEY --attempt N` (plus `--config`/`--repo` when absent from the attempt record)
-build the request from the registered attempt's confirmed Ship report, never invoke `gh pr merge`, and refuse without
-writing a run if the PR is still open or its merged head differs from the Ship certificate. Merges are not globally serialized across unrelated open deploy runs (`--match-head-commit` and branch protection serialize ref updates); each run records its
+build the request from the registered attempt's confirmed Ship report, never invoke `gh pr merge`, accept a merged descendant head of the Ship commit (recording both `head` and `shipHead` in `landing/deploy/<merged-head>.json` without claiming QA verified the newer commit), and refuse without writing a run if the PR is still open, belongs to another PR, or its merged head does not descend from the Ship commit. Merges are not globally serialized across unrelated open deploy runs (`--match-head-commit` and branch protection serialize ref updates); each run records its
 pre-merge rollback target and action intentions with read-backs, and checks raw PR
 publications once after the latest Ship marker on the same head; a `Бот:` certificate
 waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge (started in parallel with review by default via `qa.earlyStart`) and

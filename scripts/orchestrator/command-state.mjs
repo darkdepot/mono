@@ -711,7 +711,8 @@ export function retiredShip(root, issue, attempt, repo) {
   const report = validatePhase(readJson(reports[0]));
   if (report.issue !== issue || report.attempt !== attempt || report.phase !== "ship" || report.status !== "green")
     throw new Error(`archived ship report of ${issue} a${attempt} is not green for this attempt`);
-  if (receipt.deployHead && receipt.deployHead !== report.head) throw new Error(`retire receipt head differs from the archived Ship of ${issue} a${attempt}`);
+  const receiptShipHead = receipt.deployRun?.shipHead ?? receipt.deployHead;
+  if (receiptShipHead && receiptShipHead !== report.head) throw new Error(`retire receipt head differs from the archived Ship of ${issue} a${attempt}`);
   const { repo: certificateRepo, pr } = shipBinding(report, repo);
   if (!certificateRepo) throw new Error("numeric ship certificate requires the record repository");
   const branch = effectivePins(entry).baseRef?.replace(/^refs\/remotes\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
