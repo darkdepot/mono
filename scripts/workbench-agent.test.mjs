@@ -23,6 +23,7 @@ import {
 import { probeLoginStatus } from './login-preflight.mjs';
 import { guard } from './orchestrator/launch.mjs';
 import { installPack, startDetachedInstall } from './pack-install.mjs';
+import { extractReleaseTree } from './pack-tree.mjs';
 import {
   closeOperation,
   createOperation,
@@ -112,9 +113,9 @@ function makeFakeInstallEnv(t, prefix = 'mono-t5-') {
     git('tag', `v${version}`);
     const folder = path.join(tmp, 'rel-' + version);
     fs.mkdirSync(folder);
-    execFileSync('tar', ['-xf', '-', '-C', folder], {
-      input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env, maxBuffer: 32 * 1024 * 1024 }),
-    });
+    const archive = path.join(tmp, `${version}.tar`);
+    extractReleaseTree(repo, `v${version}`, folder, archive, env);
+    fs.rmSync(archive, { force: true });
     releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
   }
   atomicJson(path.join(tmp, 'releases.json'), releases);
@@ -442,9 +443,9 @@ test('Owner halt enforcement, reboot closeout, detached cross-tag rollback recov
   git7('tag', 'v1.3.0');
   const folder13 = path.join(f7.tmp, 'rel-1.3.0');
   fs.mkdirSync(folder13);
-  execFileSync('tar', ['-xf', '-', '-C', folder13], {
-    input: execFileSync('git', ['archive', 'v1.3.0'], { cwd: f7.repo, env: f7.env, maxBuffer: 32 * 1024 * 1024 }),
-  });
+  const archive13 = path.join(f7.tmp, '1.3.0.tar');
+  extractReleaseTree(f7.repo, 'v1.3.0', folder13, archive13, f7.env);
+  fs.rmSync(archive13, { force: true });
   const rels7 = readJson(path.join(f7.tmp, 'releases.json'));
   rels7['v1.3.0'] = { folder: folder13, version: '1.3.0', sha: git7('rev-parse', 'HEAD') };
   atomicJson(path.join(f7.tmp, 'releases.json'), rels7);
@@ -525,9 +526,9 @@ test('MONO-1121: dead operation releases pack-install.lock across all three cras
   const sha13 = git('rev-parse', 'HEAD');
   const dir13 = path.join(f.tmp, 'releases/1.3.0');
   fs.mkdirSync(dir13, { recursive: true });
-  execFileSync('tar', ['-xf', '-', '-C', dir13], {
-    input: execFileSync('git', ['archive', 'v1.3.0'], { cwd: f.repo, env: f.env, maxBuffer: 32 * 1024 * 1024 }),
-  });
+  const archive13 = path.join(f.tmp, '1.3.0.tar');
+  extractReleaseTree(f.repo, 'v1.3.0', dir13, archive13, f.env);
+  fs.rmSync(archive13, { force: true });
   const rels = readJson(path.join(f.tmp, 'releases.json'));
   rels['v1.3.0'] = { tag: 'v1.3.0', version: '1.3.0', sha: sha13, folder: dir13 };
   atomicJson(path.join(f.tmp, 'releases.json'), rels);

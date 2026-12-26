@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, BOUND_PACK_ENV, processStart, readJson } from './runtime.mjs';
 import { installPack, removeOldCodexPlugin } from './pack-install.mjs';
 import { currentPointerPath, defaultReleasesRoot, readCurrentRelease, resolveOrBindPackRoot } from './pack-releases.mjs';
+import { extractReleaseTree } from './pack-tree.mjs';
 import { CODEX_ENTRY_VERSION, resolveCodexTaskPack } from './codex-entry.mjs';
 import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, entryFileDigests, installClaudeStableEntry, resolveHostTaskPack } from './host-entry.mjs';
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
@@ -85,7 +86,9 @@ function makeFixture(t, prefix = 'mono-1090-') {
     const sha = git('rev-parse', `v${version}^{commit}`);
     const dir = path.join(releasesDir, version);
     fs.mkdirSync(dir, { recursive: true });
-    execFileSync('tar', ['-xf', '-', '-C', dir], { input: execFileSync('git', ['-C', repo, 'archive', `v${version}`], { env: fixtureGitEnv, maxBuffer: 32 * 1024 * 1024 }) });
+    const archive = path.join(tmp, `${version}.tar`);
+    extractReleaseTree(repo, `v${version}`, dir, archive, fixtureGitEnv);
+    fs.rmSync(archive, { force: true });
     return { tag: `v${version}`, version, sha, dir };
   };
   const [v11, v12] = ['1.1.0', '1.2.0'].map(writeTag);

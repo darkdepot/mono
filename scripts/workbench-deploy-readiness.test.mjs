@@ -14,6 +14,7 @@ import {
   readJson,
 } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
+import { extractReleaseTree } from './pack-tree.mjs';
 import { runDeploy } from './deploy.mjs';
 import { startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
@@ -185,9 +186,9 @@ function makeFakeWorkbenchEnv(t, prefix = 'mono-t7-wb-') {
     const sha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: gitEnv, encoding: 'utf8' }).trim();
     const folder = path.join(cacheReleases, version);
     fs.mkdirSync(folder, { recursive: true });
-    execFileSync('tar', ['-xf', '-', '-C', folder], {
-      input: execFileSync('git', ['archive', 'v' + version], { cwd: repo, env: gitEnv, maxBuffer: 32 * 1024 * 1024 }),
-    });
+    const archive = path.join(tmp, `${version}.tar`);
+    extractReleaseTree(repo, 'v' + version, folder, archive, gitEnv);
+    fs.rmSync(archive, { force: true });
     releases['v' + version] = { tag: 'v' + version, version, sha, folder };
   };
   addTag('1.1.0');

@@ -10,6 +10,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installPack, startDetachedInstall } from './pack-install.mjs';
+import { extractReleaseTree } from './pack-tree.mjs';
 import { processStart } from './runtime.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 import {
@@ -122,9 +123,9 @@ function makeFakeEnv(t, prefix = 'mono-t4-') {
     git('tag', `v${version}`);
     const folder = path.join(tmp, 'rel-' + version);
     fs.mkdirSync(folder);
-    execFileSync('tar', ['-xf', '-', '-C', folder], {
-      input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env, maxBuffer: 32 * 1024 * 1024 }),
-    });
+    const archive = path.join(tmp, `${version}.tar`);
+    extractReleaseTree(repo, `v${version}`, folder, archive, env);
+    fs.rmSync(archive, { force: true });
     releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
   }
   atomicJson(path.join(tmp, 'releases.json'), releases);
