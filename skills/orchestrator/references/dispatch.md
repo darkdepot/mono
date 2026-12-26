@@ -12,6 +12,8 @@
 
 Передавай только [задачи исполнения](<корень>/references/lifecycle.md#задачи-этапов), никогда задачи с меткой `Этап`.
 
+Задачу проекта, который идёт в Capy (последняя строка места «Проект идёт в Capy.», `references/stages.md#место-проекта-mac-или-capy`), не запускай: её ведёт Captain.
+
 Команда: `node <корень>/scripts/orchestrator/dispatch.mjs --issue <KEY> --root <DIR> --config <FILE> --snapshot <DIR>`
 
 Снимок и управляющие JSON-файлы держи вне прав записи исполнителя и `TMPDIR` macOS (например, `~/.mono/decisions`, права `0700`); `--root` должен быть зарегистрирован в `~/.mono/product-catalogs.json`. Необязательные флаги (`--risk`, `--critical`, `--profile short|full`, `--role`, `--reason`, `--preapply`, `--full-snapshot`, `--live-run`, `--visible-session "<название задачи>"`, `--exhausted <движки>`, `--release true|false`, `--approach-changed`, `--size-forecast XS|S|M|L|XL`, `--open-decisions`, `--verification`, `--moves`, `--worker-writable-roots`) переопределяют значения по умолчанию из `orchestration.dispatch` (`--open-decisions` по умолчанию `0` без PRD и число пунктов в «Открытые вопросы» при наличии PRD; `--verification` по умолчанию из `orchestration.dispatch.verification`, иначе `node scripts/verify.mjs` или `npm test` с `origin/main`, без них запуск отклоняется).
