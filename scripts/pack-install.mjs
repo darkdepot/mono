@@ -10,7 +10,7 @@ import { readProductCatalogs, recordProductCatalog } from './decision-storage.mj
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
-import { isBenchRoot, inspectBenchRoot, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
+import { isBenchRoot, inspectBenchRoot, isProcessStillLive, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { isLiveRegisteredWorker, readRegistrySafe } from './orchestrator/launch.mjs';
@@ -670,7 +670,10 @@ export function processPlaces(host) {
     try {
       cwd = host.cwdOf(row.pid);
       if (!path.isAbsolute(cwd ?? '')) throw new Error('absolute process cwd unavailable');
-    } catch (error) { throw Object.assign(new Error(`process cwd unavailable: ${row.pid}: ${error.message}`), { waiting: true, pid: row.pid }); }
+    } catch (error) {
+      if (!(host.isLive ? host.isLive(row) : isProcessStillLive(row))) return [];
+      throw Object.assign(new Error(`process cwd unavailable: ${row.pid}: ${error.message}`), { waiting: true, pid: row.pid });
+    }
     return [{ pid: row.pid, command, cwd, startedAt: row.procStartEpoch, argv: row.command }];
   });
 }
@@ -3002,23 +3005,47 @@ async function installMultiPlace(input, overrides = {}) {
             return prevReleaseCommit && (prevReleaseCommit !== expected.sha || before.length > 0) && fs.existsSync(path.join(releasesRoot, prevReleaseCommit, 'scripts/mono-home.mjs')) &&
               [expected, ...before.map(target)].every(({ tree }) => tree.has('scripts/mono-home.mjs'));
           };
+          const moveWatchersPath = () => path.join(currentName(root), 'landing/install/move-watchers.json');
+          const readPendingMoveWatchers = () => {
+            const file = moveWatchersPath();
+            if (!fs.existsSync(file)) return [];
+            try {
+              const data = readJson(file);
+              return Array.isArray(data) ? data.filter(row => row && typeof row.root === 'string' && Array.isArray(row.argv)) : [];
+            } catch { return []; }
+          };
+          const pendingMoveWatchers = readPendingMoveWatchers();
           // A watcher writes by the path it was started with and would create the old folder again if this process died
           // between the rename and the link. So watchers stop right before the move and come back once after it.
           let asked = false, stopped = false, moveFailure = 'сторож Mono не остановился';
           const blocked = () => (knowsNewHome() ? monoFolderUser(options, roots) : 'прежняя версия Mono ещё не знает новую папку') ??
             (stopped ? null : (asked = true, moveFailure));
           let settled = settleHome(options.home, blocked);
+          const packRootForMove = selectWatcherPackRoot(releaseStorePublished?.releaseDir, result.places);
+          let toRestart = [];
+          let replaceWatchers = false;
           if (asked) {
-            const watchers = [...result.watchers ?? []], restarted = [];
+            const watchers = [...result.watchers ?? []];
+            let merged = watchers;
             let stopping = false;
             try {
               const inside = resolvedLocation(monoHome(options.home)) + path.sep, known = new Set(watchers.map(row => resolvedLocation(row.root)));
-              const packRoot = selectWatcherPackRoot(releaseStorePublished?.releaseDir, result.places);
               for (const w of detectRunningWatchers({ roots: recordedProducts(options), products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv })) {
-                if (resolvedLocation(w.root).startsWith(inside) && !known.has(resolvedLocation(w.root))) watchers.push({ root: w.root, config: w.config, argv: w.argv, packRoot, version: expected.version, restarted: true, runningWatcher: w });
+                if (resolvedLocation(w.root).startsWith(inside) && !known.has(resolvedLocation(w.root))) watchers.push({ root: w.root, config: w.config, argv: w.argv, packRoot: packRootForMove, version: expected.version, restarted: true, runningWatcher: w });
+              }
+              merged = [...watchers];
+              const seen = new Set(merged.map(row => resolvedLocation(currentName(row.root))));
+              for (const savedRow of pendingMoveWatchers) {
+                const key = resolvedLocation(currentName(savedRow.root));
+                if (seen.has(key)) continue;
+                seen.add(key);
+                merged.push({ root: savedRow.root, config: savedRow.config ?? null, argv: savedRow.argv, packRoot: packRootForMove, version: expected.version, restarted: true });
+              }
+              if (merged.length) {
+                atomicJson(moveWatchersPath(), merged.map(({ root: wRoot, config: wConfig, argv: wArgv }) => ({ root: wRoot, config: wConfig ?? null, argv: wArgv })));
               }
               stopping = true;
-              for (const { root, runningWatcher } of watchers) await host.stopWatcher({ root, runningWatcher });
+              for (const { root: wRoot, runningWatcher } of watchers) await host.stopWatcher({ root: wRoot, runningWatcher });
               stopped = true;
             } catch (error) {
               moveFailure = stopping
@@ -3029,14 +3056,34 @@ async function installMultiPlace(input, overrides = {}) {
             }
             settled = settleHome(options.home, blocked);
             if (stopping) {
-              for (const { runningWatcher, ...row } of watchers) {
-                Object.assign(row, { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName), packRoot: currentName(row.packRoot) });
-                restarted.push(row);
-                try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv, runningWatcher }, expected); }
-                catch (error) { if (settled) settled.note += `; сторож ${path.basename(row.root)} не запустился: ${error.message}`; }
-              }
-              result.watchers = restarted;
+              toRestart = merged;
+              replaceWatchers = true;
             }
+          } else if (pendingMoveWatchers.length) {
+            const seen = new Set((result.watchers ?? []).map(row => resolvedLocation(currentName(row.root))));
+            for (const savedRow of pendingMoveWatchers) {
+              const key = resolvedLocation(currentName(savedRow.root));
+              if (seen.has(key)) continue;
+              seen.add(key);
+              toRestart.push({ root: savedRow.root, config: savedRow.config ?? null, argv: savedRow.argv, packRoot: packRootForMove, version: expected.version, restarted: true });
+            }
+          }
+          if (replaceWatchers || toRestart.length) {
+            const restarted = [];
+            for (const { runningWatcher, ...row } of toRestart) {
+              Object.assign(row, { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName), packRoot: currentName(row.packRoot) });
+              restarted.push(row);
+              try {
+                if (!row.packRoot) throw new Error('нет проверенного каталога пакета для перезапуска наблюдателя');
+                await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv, runningWatcher }, expected);
+              } catch (error) {
+                if (settled) settled.note += `; сторож ${path.basename(row.root)} не запустился: ${error.message}`;
+              }
+            }
+            result.watchers = replaceWatchers ? restarted : [...(result.watchers ?? []), ...restarted];
+            fs.rmSync(moveWatchersPath(), { force: true });
+          } else if (!asked && pendingMoveWatchers.length) {
+            fs.rmSync(moveWatchersPath(), { force: true });
           }
           if (settled) result.monoHome = settled;
         }
@@ -3236,6 +3283,7 @@ function agyProcessHolders(host, pluginDir) {
       cwd = host.cwdOf(row.pid);
       if (!path.isAbsolute(cwd ?? '')) throw new Error('absolute process cwd unavailable');
     } catch (error) {
+      if (!(host.isLive ? host.isLive(row) : isProcessStillLive(row))) continue;
       throw Object.assign(new Error(`process cwd unavailable: ${row.pid}: ${error.message}`), { waiting: true, pid: row.pid });
     }
     sessions.push({ pid: row.pid, command, cwd, startedAt: row.procStartEpoch, argv: row.command });
