@@ -2,6 +2,8 @@
 
 Отличия от Mac: заменяет шаги скиллов, рассчитанные на Mac. Порядок этапов, записи в Linear и правила качества остаются прежними.
 
+Шаблоны правил Captain: [templates/capy/AGENTS.md](../templates/capy/AGENTS.md) и [templates/capy/CREW.md](../templates/capy/CREW.md); инструкция подключения продукта: [docs/capy.md](../docs/capy.md).
+
 ## Кто есть кто
 
 - **Captain:** оркестратор в приложении Capy (`AGENTS.md`, `CREW.md`, заметки `NOTES.md` на Drive). Обычный тред из Linear Workbench роль оркестратора не получает.

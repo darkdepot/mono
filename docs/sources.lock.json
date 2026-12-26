@@ -7,6 +7,14 @@
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
       }
     },
+    "docs/capy.md": {
+      "version": "0.94.0",
+      "sources": {
+        "references/capy.md": "78aa57d61438e03b70d43f29c9b98c953b25dd815af6a68a13227144fb1490fd",
+        "templates/capy/AGENTS.md": "5843aeedc7f7e98fd17d8e2fe8ea99b7bd51bf603648fb2b9ff3ae7cbdc6cf63",
+        "templates/capy/CREW.md": "b6d6410be60188231046e3876a6c41f72b16371ee303c60817501e019b7fe4f4"
+      }
+    },
     "docs/internals/checks.md": {
       "version": "0.81.0",
       "sources": {
