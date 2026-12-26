@@ -68,7 +68,7 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 
 ## Отдельная сессия QA
 
-QA на Claude и на GPT идёт обычной сессией, которую владелец видит и куда может писать.
+QA на Claude, GPT и Antigravity идёт обычной сессией, которую владелец видит и куда может писать.
 
 Открывает оркестратор из главной сессии:
 
@@ -85,7 +85,7 @@ QA на Claude и на GPT идёт обычной сессией, котору�
    JS
    ```
 
-   `engine: codex` это программа Codex, `engine: claude` это Claude.
+   `engine: codex` это программа Codex, `engine: claude` это Claude, `engine: antigravity` это Antigravity (`sessionModel` отделяет суффикс усилия).
 2. **Если не открылась** (модели нет в списке или `spawn_agent` отказал): скажи владельцу роль, модель и причину. В чате Claude запусти QA на Claude [помощником](qa-claude-launch.md). Другого запасного пути нет: модель сам не меняй.
 3. **Запуск**: `spawn_agent` с `relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target` (программа) и `model` (`id`) из списка, `effort` роли. Свою копию продукта QA создаст сама через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
@@ -97,7 +97,7 @@ QA на Claude и на GPT идёт обычной сессией, котору�
 
 Дальше работает сессия QA.
 
-Все команды Mono запускай из исходной папки сессии Workbench, даже когда проверяешь копию продукта: из копии Mono не узнаёт сессию. Общий вызов (`session` это `$CODEX_THREAD_ID` в Codex, `$CLAUDE_CODE_SESSION_ID` в Claude):
+Все команды Mono запускай из исходной папки сессии Workbench, даже когда проверяешь копию продукта: из копии Mono не узнаёт сессию. Общий вызов (`session` это `$CODEX_THREAD_ID` в Codex, `$CLAUDE_CODE_SESSION_ID` в Claude, `$ANTIGRAVITY_CONVERSATION_ID` в Antigravity):
 
 ```sh
 cd "<папка Workbench>" && session="<id своей сессии>" && \
@@ -109,7 +109,7 @@ node "<корень>/scripts/orchestrator/qa.mjs" <команда> \
 
 ```text
 publish --session "$session" --part expected --file <ожидания.json>
-open --session "$session" --target "$target" --config <config> --family <claude|gpt> --model <модель> --effort <усилие> --main-video <evidenceRoot>/<scope>-main.mp4
+open --session "$session" --target "$target" --config <config> --family <claude|gpt|antigravity> [--model <модель> --effort <усилие>] --main-video <evidenceRoot>/<scope>-main.mp4
 copy --launch-id <launch.id> --source <checkout продукта>
 progress step --launch-id <launch.id> --pass <progress.pass> --item <id> --result <исход> --evidence <файл,файл>
 publish --launch-id <launch.id> --part report --file <отчёт.json>
@@ -120,7 +120,7 @@ confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <фа�
 
 1. Назови сессию, войди по началу этого файла из той же папки и сверь `root` и `config` с заданием. Прочитай задачу через `RetrieveEntities`.
 2. Подготовь ожидания по [правилам выше](#worker-and-qa-assignments) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани их.
-3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход. Из ответа возьми `launch.id`, `launch.mainVideo` и `progress.pass`. Для `no-behavior` вместо `--main-video` передай `--video-omission-reason <причина>`. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
+3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход. В Antigravity Workbench журнала с моделью нет: передавай `--family antigravity` без `--model` и `--effort` — проход откроется на выбранной модели с пометкой «выбрано, не подтверждено». Вне Workbench (`agy -p --output-format stream-json`) id разговора и модель берутся из события `init` (`agent-launch.mjs recorded --log <файл>`), продолжение ключом `--conversation`. Из ответа возьми `launch.id`, `launch.mainVideo` и `progress.pass`. Для `no-behavior` вместо `--main-video` передай `--video-omission-reason <причина>`. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
 4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web` или `mobile`. Запись клади в `evidenceRoot` и переведи: `qa.mjs video --from <запись> --to <launch.mainVideo>` (отдельная команда, без общих `--root`, `--issue`, `--head`, `--scope`).
 5. Сохрани отчёт и закрой проход. Дальше иди только при `action: closed`; при `waiting` исправь названную причину и повтори `settle`. Опубликуй комментарий с телом из `publication-body` и главное видео в ресурсах задачи, прочитай их обратно, скачай видео и подтверди.
 6. Для `no-behavior` команд `progress` нет, проход закрывает сам отчёт. Комментарий идёт без вложения, `confirm-publication` без `--attachment-id` и `--downloaded-file`, с `--ship-report <файл>`, если отчёт Ship есть.

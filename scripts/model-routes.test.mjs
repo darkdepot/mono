@@ -265,6 +265,14 @@ test('MONO-1224: Workbench opens QA and a scout on GPT', async t => {
   assert.equal((await view('scout')).problem, null);
   liveProfile(t, root)({ a: { roles: { qa: { engine: 'claude', model: REVIEWER } } } });
   assert.equal((await view('qa')).problem, null, 'the QA session takes a full model name');
+  // MONO-1226: role qa accepts Antigravity (default model, fused effort, and Claude inside Antigravity).
+  const agyDefault = defaults.models.roles.qa.antigravity;
+  liveProfile(t, root)({ a: { roles: { qa: { engine: 'antigravity' } } } });
+  const agy = await view('qa');
+  assert.deepEqual([agy.problem, agy.route.engine, agy.route.model, agy.route.effort], [null, 'antigravity', agyDefault.model, agyDefault.effort]);
+  liveProfile(t, root)({ a: { roles: { qa: { engine: 'antigravity', model: `${agyDefault.model}-xhigh` } } } });
+  const fused = await view('qa');
+  assert.deepEqual([fused.problem, fused.route.engine, fused.route.effort], [null, 'antigravity', 'xhigh']);
 });
 
 test('MONO-822: a profile model of another family stops the new attempt by role, as the command says', async t => {
