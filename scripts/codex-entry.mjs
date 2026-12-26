@@ -736,8 +736,9 @@ export function installCodexStableEntry({
     }
   }
 
-  // Already installed, owned by Mono, up-to-date, and target resolver exists: normal updates never rewrite the entrypoint or Codex cache.
-  if (!updateEntrypoint && ownExisting && existingMeta.entryVersion === CODEX_ENTRY_VERSION && entryTargetOk(entryDir, existingMeta)) {
+  // Already installed, owned by Mono, up-to-date, and target resolver + pointer path match: normal updates never rewrite the entrypoint or Codex cache.
+  const pointerPath = currentPointerPath(resolvedHome);
+  if (!updateEntrypoint && ownExisting && existingMeta.entryVersion === CODEX_ENTRY_VERSION && entryTargetOk(entryDir, existingMeta) && existingMeta.pointerPath === pointerPath) {
     return {
       code: 0, ok: true, outcome: 'unchanged', entryDir, entryVersion: existingMeta.entryVersion,
       resolverScript: existingMeta.resolverScript,
@@ -747,7 +748,6 @@ export function installCodexStableEntry({
 
   // Stage into sibling temp dir and swap atomically; NEVER touch <codexHome>/plugins/cache or config.toml!
   // Copy a self-contained resolver into the entry dir by default so installed skills never depend on a worktree path.
-  const pointerPath = currentPointerPath(resolvedHome);
   const installedResolver = resolverScript ? path.resolve(resolverScript) : codexEntryResolverPath(resolvedCodex);
   const writtenFiles = {
     ...(!resolverScript ? { 'resolve.mjs': renderStandaloneResolverScript() } : {}),

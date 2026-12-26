@@ -584,3 +584,53 @@ test('MONO-1133: Codex entrypoint resolves renamed skills bidirectionally across
     assert.equal(cli.skillPath, expectedPath);
   }
 });
+
+test('MONO-1295: Codex entrypoint refreshes pointerPath when ~/.mono moves without legacy ~/.mono-agent-workflow link', t => {
+  const f = makeIsolatedCodexHome(t, 'mono-codex-1295-');
+  // Start on a legacy ~/.mono-agent-workflow layout (as in 0.93.1 before move).
+  const legacyMono = path.join(f.home, '.mono-agent-workflow');
+  const nextMono = path.join(f.home, '.mono');
+  fs.renameSync(nextMono, legacyMono);
+  const legacyPackRoot = path.join(legacyMono, 'releases', f.r11.commit);
+  atomicJson(path.join(legacyMono, 'releases/current.json'), {
+    schema: 1, sequence: 1, version: f.r11.version, tag: f.r11.tag, commit: f.r11.commit, packRoot: legacyPackRoot,
+  });
+
+  const first = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
+  assert.equal(first.outcome, 'installed');
+  assert.equal(first.pointerPath, path.join(legacyMono, 'releases/current.json'));
+
+  // Move folder onto an external volume with ONLY ~/.mono symlink (no ~/.mono-agent-workflow link)
+  // and publish current.json pointing to the release inside the moved folder.
+  const externalData = path.join(f.tmp, 'external-disk/MonoData');
+  fs.mkdirSync(path.dirname(externalData), { recursive: true });
+  fs.renameSync(legacyMono, externalData);
+  fs.symlinkSync(externalData, nextMono);
+  atomicJson(path.join(externalData, 'releases/current.json'), {
+    schema: 1, sequence: 2, version: f.r11.version, tag: f.r11.tag, commit: f.r11.commit,
+    packRoot: path.join(externalData, 'releases', f.r11.commit),
+  });
+  assert.equal(fs.existsSync(path.join(legacyMono, 'releases/current.json')), false);
+
+  const refreshed = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
+  const expectedPointer = path.join(externalData, 'releases/current.json');
+  assert.equal(refreshed.outcome, 'updated');
+  assert.equal(refreshed.pointerPath, expectedPointer);
+  assert.equal(fs.existsSync(refreshed.pointerPath), true);
+
+  const entryMeta = readJson(path.join(codexEntryDir(f.codexHome), 'entry.json'));
+  const skillMd = fs.readFileSync(path.join(codexEntryDir(f.codexHome), 'SKILL.md'), 'utf8');
+  assert.equal(entryMeta.pointerPath, expectedPointer);
+  assert.equal(skillMd.includes(expectedPointer), true);
+  assert.equal(skillMd.includes('.mono-agent-workflow/releases/current.json'), false);
+
+  // Repeat install with no further path change stays unchanged.
+  assert.equal(installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] }).outcome, 'unchanged');
+
+  // Standalone resolver continues resolving the active release through ~/.mono.
+  const out = spawnSync(process.execPath, [
+    codexEntryResolverPath(f.codexHome), 'resolve', '--home', f.home, '--codex-home', f.codexHome, '--no-bind',
+  ], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr + out.stdout);
+  assert.equal(JSON.parse(out.stdout).version, f.r11.version);
+});
