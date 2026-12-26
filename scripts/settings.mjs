@@ -36,6 +36,8 @@ export function settingsFile(file) {
   return fs.existsSync(acting) ? acting : file;
 }
 export const sameSettingsFile = (a, b) => settingsFile(a) === settingsFile(b);
+// A product settings path with no file under either name.
+export const noSettingsFile = file => isConfigName(file) && !fs.existsSync(settingsFile(file));
 // The product checkout a settings path belongs to; null for a copy elsewhere.
 export const configRepo = file => isConfigName(file) && path.basename(path.dirname(file)) === '.agents' ? path.dirname(path.dirname(file)) : null;
 // The choices file beside a main settings file; null for a copy under another name.
