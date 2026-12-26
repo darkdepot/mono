@@ -594,7 +594,6 @@ test('MONO-1295: watcher refuses symlinked product folder without writing outsid
 
 test('MONO-1314: moved ~/.mono-agent-workflow link and ~/.mono count as one place in checkWatcher and reservations; foreign symlinks still fail', t => {
   const home = makeHome(t), at = (...names) => path.join(home, ...names);
-  const oldRoot = at(OLD, 'orchestrator', PRODUCT);
   const oldRepo = at(OLD, 'e2e/repos/demo');
   folder(home, OLD, 'orchestrator', PRODUCT, 'workbench');
   folder(home, OLD, 'e2e/repos/demo/.agents');
