@@ -382,6 +382,64 @@ test("MONO-956 QA CLI compares a Capy page design like Paper", t => {
   assert.deepEqual(compare("page"), compare("paper"));
 });
 
+test("MONO-1309 QA CLI help shows <state>/<point>, screen-accept warns without refusing, and screen-check mentions unmatched accept remarks only", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-1309-cli-")), issue = "MONO-999";
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cli = (...args) => spawnSync(process.execPath, [path.join(checkout, "scripts/orchestrator/qa.mjs"), ...args], {
+    encoding: "utf8",
+    env: { ...process.env, MONO_HOST: "cli" },
+  });
+
+  // Usage/help names <state>/<point> for screen-accept.
+  const help = cli("unknown-command");
+  assert.match(help.stderr, /screen-accept[^\n]*--point <state>\/<point>/);
+
+  // Without any snapshot under root, screen-accept succeeds with a warning on stderr and in JSON.
+  const noSnap = cli("screen-accept", "--root", root, "--issue", "MONO-998", "--screen", "Settings", "--point", "card/padding",
+    "--description", "Padding differs.", "--decision", "accept", "--reason", "Before snapshot.");
+  assert.equal(noSnap.status, 0, noSnap.stderr);
+  assert.match(noSnap.stderr, /нет.*снимк/iu);
+  assert.match(JSON.parse(noSnap.stdout).warning ?? "", /<state>\/<point>/);
+
+  // With an approved snapshot, missing state still saves the record and warns with the matching <state>/<point>.
+  const attemptDir = path.join(root, "dispatch", `${issue}-a1`), pinsFile = path.join(attemptDir, "pins.json");
+  fs.mkdirSync(attemptDir, { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ screenCheck: true }));
+  const design = screenDesignFixture(path.join(attemptDir, "snapshot"), issue);
+  const bad = cli("screen-accept", "--root", root, "--issue", issue, "--screen", "Settings", "--point", "children/2/props/label",
+    "--description", 'Ожидалось "Save changes". Получено "Save".', "--decision", "accept", "--reason", "Forgot state.");
+  assert.equal(bad.status, 0, bad.stderr);
+  assert.match(bad.stderr, /<state>\/<point>/);
+  assert.match(bad.stderr, /default\/children\/2\/props\/label/);
+  assert.equal(JSON.parse(bad.stdout).status, "принято");
+  assert.match(JSON.parse(bad.stdout).warning ?? "", /default\/children\/2\/props\/label/);
+
+  // update-design entry does not appear in unmatchedAccepted.
+  const upd = cli("screen-accept", "--root", root, "--issue", issue, "--screen", "Settings", "--point", "default/screen/layout/padding",
+    "--description", "Updated mockup.", "--decision", "update-design", "--reason", "Mockup updated.", "--link", "https://example.test/design");
+  assert.equal(upd.status, 0, upd.stderr);
+  assert.equal(JSON.parse(upd.stdout).warning, undefined);
+
+  // Unmatched decision:"accept" remark is reported by screen-check in stdout JSON and stderr, while update-design is silent.
+  const head = "a".repeat(40);
+  const itemsFile = path.join(root, "items.json"), findingsFile = path.join(root, "findings.json"), shot = path.join(root, "shot.png");
+  fs.writeFileSync(shot, "png");
+  fs.writeFileSync(itemsFile, JSON.stringify([{ id: "L", source: "design", kind: "look", artboard: "settings", mode: "default", expectation: "Settings matches." }]));
+  pass(cli("screen-items", "--pins", pinsFile, "--head", head, "--items", itemsFile));
+  const comparison = design.capture(root, head, actual => { actual.children[1].props.label = "Save"; });
+  fs.writeFileSync(findingsFile, JSON.stringify({
+    items: [{ id: "L", outcome: "holds", actual: 'Ожидалось "Save changes". Получено "Save".', evidence: [shot] }],
+    comparison,
+  }));
+  const checked = cli("screen-check", "--pins", pinsFile, "--head", head, "--findings", findingsFile, "--report", "https://linear.app/x#comment-1");
+  assert.equal(checked.status, 0, checked.stderr);
+  const payload = JSON.parse(checked.stdout);
+  assert.equal(payload.outcome, "mismatches");
+  assert.deepEqual(payload.unmatchedAccepted.map(row => `${row.screen}/${row.point}`), ["Settings/children/2/props/label"]);
+  assert.match(checked.stderr, /Settings\/children\/2\/props\/label/);
+  assert.doesNotMatch(checked.stderr, /screen\/layout\/padding/);
+});
+
 const fixtureProcessExists = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; }
 };
@@ -1813,6 +1871,76 @@ test("MONO-489: an admitted round stays in flight while the launch lock is occup
   });
 });
 
+async function waitForFixture(predicate, {
+  quietMs = 60_000,
+  maxMs = 180_000,
+  pollMs = 150,
+  progress = () => "",
+  describeFailure = () => "no log",
+  now = Date.now,
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  const startedAt = now();
+  let lastProgress = progress();
+  let lastActivityAt = startedAt;
+  while (!predicate()) {
+    const current = now();
+    const currentProgress = progress();
+    if (currentProgress !== lastProgress) {
+      lastProgress = currentProgress;
+      lastActivityAt = current;
+    }
+    if (current - lastActivityAt > quietMs || current - startedAt > maxMs) {
+      assert.fail(`fixture deadline: ${describeFailure()}`);
+    }
+    await wait(pollMs);
+  }
+}
+
+test("MONO-1306: waitForFixture extends quiet window while progress advances and still catches hangs", async () => {
+  let clock = 0;
+  const tick = ms => { clock += ms; };
+  await waitForFixture(() => clock >= 150_000, {
+    quietMs: 60_000,
+    maxMs: 180_000,
+    pollMs: 10_000,
+    progress: () => String(Math.floor(clock / 30_000)),
+    now: () => clock,
+    wait: tick,
+  });
+  assert.equal(clock, 150_000);
+
+  clock = 0;
+  await assert.rejects(
+    () => waitForFixture(() => false, {
+      quietMs: 60_000,
+      maxMs: 180_000,
+      pollMs: 10_000,
+      describeFailure: () => "hung silently",
+      now: () => clock,
+      wait: tick,
+    }),
+    /fixture deadline: hung silently/,
+  );
+  assert.ok(clock > 60_000 && clock <= 70_000, `silent hang must trip quietMs, tripped at ${clock}ms`);
+
+  clock = 0;
+  let noise = 0;
+  await assert.rejects(
+    () => waitForFixture(() => false, {
+      quietMs: 60_000,
+      maxMs: 180_000,
+      pollMs: 10_000,
+      progress: () => String(++noise),
+      describeFailure: () => "hung noisily",
+      now: () => clock,
+      wait: tick,
+    }),
+    /fixture deadline: hung noisily/,
+  );
+  assert.ok(clock > 180_000 && clock <= 190_000, `noisy hang must trip maxMs, tripped at ${clock}ms`);
+});
+
 test("collector installed scratch: gate crash leaves both locks, admitted recovery, binding checks and commands", async t => {
   const { collectorStart, collectorStop, collectorStatus, collectOnce } = await import("./orchestrator/collector.mjs");
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-collector-recovery-"));
@@ -1823,12 +1951,24 @@ test("collector installed scratch: gate crash leaves both locks, admitted recove
   const oldRows = process.env.MONO_FIXTURE_ROWS;
   const runtimeUrl = new URL("./runtime.mjs", import.meta.url).href;
   const countFile = path.join(scratch, "count.json"), modeFile = path.join(scratch, "mode.json");
-  const waitUntil = async predicate => { const deadline = Date.now() + 12000; while (!predicate()) { if (Date.now() > deadline) assert.fail("fixture deadline: " + (fs.existsSync(path.join(root,"reports",`${issue}-collector-a1.log`)) ? fs.readFileSync(path.join(root,"reports",`${issue}-collector-a1.log`),"utf8") : "no log")); await new Promise(resolve => setTimeout(resolve, 50)); } };
+  const collectorLog = path.join(root, "reports", `${issue}-collector-a1.log`);
   const processes = fixtureProcesses();
   let started, validatorPid;
   const validationFile = path.join(scratch, "validation.json");
   const roundFile = path.join(root, "reports", roundRequestName(issue, 1));
   const result = ordinal => readLedger(root, issue, 1).find(item => item.admission.ordinal === ordinal)?.result ?? null;
+  const collectorProgress = () => {
+    const logSize = fs.existsSync(collectorLog) ? fs.statSync(collectorLog).size : 0;
+    const historyDir = path.join(evidence, "history");
+    const historyCount = fs.existsSync(historyDir) ? fs.readdirSync(historyDir).length : 0;
+    const ledger = readLedger(root, issue, 1);
+    const settled = ledger.filter(item => item.result !== null).length;
+    return `${logSize}:${historyCount}:${ledger.length}:${settled}:${fs.existsSync(validationFile) ? 1 : 0}`;
+  };
+  const waitUntil = predicate => waitForFixture(predicate, {
+    progress: collectorProgress,
+    describeFailure: () => (fs.existsSync(collectorLog) ? fs.readFileSync(collectorLog, "utf8") : "no log"),
+  });
   try {
     for (const dir of [repo, evidence, bin, path.dirname(lock)]) fs.mkdirSync(dir, { recursive: true });
     write(rows, [lock, headLock]);

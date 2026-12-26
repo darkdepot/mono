@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { currentName, samePath } from './mono-home.mjs';
+import { currentName, monoHome, samePath } from './mono-home.mjs';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
@@ -34,7 +34,11 @@ export const publicationDigest = bytes => crypto.createHash('sha256').update(byt
 
 export function qaPassFolder(root, issue, head) {
   need(QA_KEY.test(issue ?? '') && QA_HEAD.test(head ?? ''), 'issue key and full head SHA required');
-  let dir = fs.realpathSync(root);
+  let dir;
+  try { dir = fs.realpathSync(root); } catch (error) {
+    if (error.code === 'ENOENT') monoHome();
+    throw error;
+  }
   for (const part of ['qa', issue, head]) {
     dir = path.join(dir, part);
     const stat = fs.lstatSync(dir, { throwIfNoEntry: false });

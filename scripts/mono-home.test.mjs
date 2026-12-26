@@ -1,7 +1,7 @@
 import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs'; // moves HOME and TMPDIR outside /tmp and the user temp, both writable for Codex
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -482,6 +482,26 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   assert.match(parsed.reason, /^Диск с папкой Mono недоступен:/u);
 });
 
+test('MONO-1302: qa.mjs progress step on unmounted disk prints monoHome message without stack and creates nothing', t => {
+  const home = makeHome(t);
+  link(home, NEW, 'missing-disk');
+  link(home, OLD, NEW);
+  const env = { HOME: home, PATH: process.env.PATH, MONO_HOST: 'cli' };
+  const root = path.join(home, NEW, 'orchestrator/demo');
+  const head = 'a'.repeat(40);
+  const evidence = path.join(root, 'qa/MONO-1302', head, 'proof.png');
+  const step = spawnSync(process.execPath, [
+    'scripts/orchestrator/qa.mjs', 'progress', 'step',
+    '--root', root, '--issue', 'MONO-1302', '--head', head,
+    '--pass', '1', '--item', 'I1', '--result', 'passed', '--evidence', evidence,
+  ], { env, encoding: 'utf8' });
+  assert.notEqual(step.status, 0);
+  assert.equal(step.stdout, '');
+  assert.equal(step.stderr, `Диск с папкой Mono недоступен: папка по ссылке ${path.join(home, NEW)} не найдена\n`);
+  assert.equal(fs.lstatSync(path.join(home, NEW)).isSymbolicLink(), true);
+  assert.equal(fs.existsSync(path.join(home, 'missing-disk')), false);
+});
+
 test('MONO-1297: a long comma-separated list with several .mono paths stays unchanged without error', t => {
   const home = makeHome(t);
   folder(home, NEW, 'orchestrator/demo');
@@ -506,4 +526,66 @@ test('MONO-1254: a checkout and its git worktree inside the folder work by both 
     assert.match(git(at(name, 'copy'), 'worktree', 'list'), /tree/);
   }
   assert.equal(git(at(NEW, 'copy'), 'rev-list', '--count', 'side'), '3');
+});
+
+test('MONO-1295: watcher refuses symlinked product folder without writing outside, while symlinked ~/.mono still works', async t => {
+  const home = makeHome(t), at = (...names) => path.join(home, ...names);
+  const external = at('disk/MonoData'), outside = at('outside');
+  folder(home, 'disk/MonoData/orchestrator/demo');
+  folder(home, 'outside');
+  link(home, NEW, external);
+  const env = { HOME: home, PATH: process.env.PATH };
+
+  // 1. Legitimate case: ~/.mono is a symlink to another disk, real orchestrator/demo inside it works.
+  atomicJson(path.join(external, 'orchestrator/demo/control.json'), { state: 'active', halt: true });
+  atomicJson(path.join(external, 'orchestrator/demo/workers.json'), {});
+  const okOnce = spawnSync(process.execPath, ['scripts/watch-workers.mjs', '--root', at(NEW, 'orchestrator/demo'), '--once'], { env, encoding: 'utf8' });
+  assert.equal(okOnce.status, 0, okOnce.stderr);
+  assert.equal(fs.existsSync(path.join(external, 'orchestrator/demo/events.jsonl')), true);
+
+  // 2. Product folder replaced by a symlink pointing outside: watcher refuses and writes nothing outside.
+  const swapped = path.join(external, 'orchestrator/swapped');
+  fs.symlinkSync(outside, swapped);
+  atomicJson(path.join(outside, 'control.json'), { state: 'active', halt: true });
+  atomicJson(path.join(outside, 'workers.json'), {});
+  const badOnce = spawnSync(process.execPath, ['scripts/watch-workers.mjs', '--root', at(NEW, 'orchestrator/swapped'), '--once'], { env, encoding: 'utf8' });
+  assert.notEqual(badOnce.status, 0, 'watcher must refuse symlinked product folder');
+  assert.equal(fs.existsSync(path.join(outside, 'events.jsonl')), false, 'must not write events.jsonl outside');
+  assert.equal(fs.existsSync(path.join(outside, 'watcher.json')), false, 'must not write watcher.json outside');
+
+  // 3. Running watcher whose product folder is swapped mid-run stops without writing into the symlink target.
+  const liveDir = path.join(external, 'orchestrator/live');
+  const liveOutside = at('outside-live');
+  folder(home, 'disk/MonoData/orchestrator/live');
+  folder(home, 'outside-live');
+  atomicJson(path.join(liveDir, 'control.json'), { state: 'active', halt: true });
+  atomicJson(path.join(liveDir, 'workers.json'), {});
+  atomicJson(path.join(liveOutside, 'control.json'), { state: 'active', halt: true });
+  atomicJson(path.join(liveOutside, 'workers.json'), {});
+
+  const child = spawn(process.execPath, ['scripts/watch-workers.mjs', '--root', at(NEW, 'orchestrator/live'), '--interval-sec', '1'], {
+    env, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    // Wait until the first legitimate pulse is written.
+    const deadline = Date.now() + 10_000;
+    while (!fs.existsSync(path.join(liveDir, 'watcher.json')) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(fs.existsSync(path.join(liveDir, 'watcher.json')), true, 'legitimate watcher writes watcher.json on symlinked ~/.mono');
+
+    // Swap product folder with a symlink pointing outside while watcher is alive.
+    fs.renameSync(liveDir, path.join(external, 'orchestrator/live-backup'));
+    fs.symlinkSync(liveOutside, liveDir);
+
+    const exitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('watcher did not exit after product folder was swapped with symlink')), 5_000);
+      child.once('exit', code => { clearTimeout(timer); resolve(code); });
+    });
+    assert.notEqual(exitCode, 0);
+    assert.equal(fs.existsSync(path.join(liveOutside, 'watcher.json')), false, 'must not write watcher.json into swapped target');
+    assert.equal(fs.existsSync(path.join(liveOutside, 'events.jsonl')), false, 'must not write events.jsonl into swapped target');
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+  }
 });

@@ -206,7 +206,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma|page]' +
-      ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
+      ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome> --evidence <file,file> --reason <text> (step)] [--stand ok|failed] [--reason limit|stand|refused|sleep|invalid (pause)]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
@@ -243,6 +243,10 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       for (const key of ['pins', 'head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if ((args.outcome === undefined) === (args.findings === undefined)) throw new Error(`${usage}\nexactly one of --outcome and --findings`);
       const recorded = recordScreenCheck(args);
+      if (recorded?.unmatchedAccepted?.length) {
+        const list = recorded.unmatchedAccepted.map(row => `${row.screen}/${row.point}`).join(', ');
+        console.error(`screen-check: принятые записи не совпали с расхождениями снимка: ${list}`);
+      }
       console.log(JSON.stringify(typeof recorded === 'string' ? { file: recorded } : recorded));
     } else if (command === 'live-run') {
       allowedFlags(args, ['pins', 'head', 'outcome', 'report', 'reason', 'replace']);
@@ -262,7 +266,9 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     } else if (command === 'screen-accept') {
       allowedFlags(args, ['root', 'issue', 'screen', 'point', 'description', 'decision', 'reason', 'link']);
       if (!args.root || !args.issue) throw new Error(usage);
-      console.log(JSON.stringify(acceptScreenRemark(path.resolve(args.root), args.issue, args)));
+      const saved = acceptScreenRemark(path.resolve(args.root), args.issue, args);
+      if (saved.warning) console.error(saved.warning);
+      console.log(JSON.stringify(saved));
     } else if (command === 'progress') {
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'evidence', 'stand', 'reason', 'ship-report', 'pass', ...(checkedState ? ['launch-id'] : [])]);
       const missing = ['root', 'issue', 'head', ...(['start', 'settle'].includes(argv[0]) ? ['config'] : [])].filter(key => !args[key]);

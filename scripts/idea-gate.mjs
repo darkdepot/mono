@@ -40,7 +40,9 @@ const PROJECT_CARD = /<project((?:[ \t]+[\w-]+="[^"<>\r\n]*")+)[ \t]*(?:\/[ \t]*
 const sha256 = text => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-function fail(code) { throw Object.assign(new Error(code), { code }); }
+function fail(code, detail = null) {
+  throw Object.assign(new Error(detail ? `${code}: ${detail}` : code), { code, ...(detail ? { detail } : {}) });
+}
 
 function date(value, cutoff = false) {
   if (typeof value !== 'string' || !(cutoff ? /^\d{4}-\d{2}-\d{2}$/ : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/).test(value)) return NaN;
@@ -909,13 +911,58 @@ function recordIdea(options, config) {
 function readDump(root, raw, config, { elidedBodies = false } = {}) {
   const unwrapped = unwrapEntity(raw, 'read-failed', 'Project');
   const proj = normalizeProjectEntity(unwrapped);
-  if (!proj || proj.trashed || !uuid(proj.uuid)) fail('read-failed');
+  if (!proj || proj.trashed) fail('read-failed');
+  if (!uuid(proj.uuid)) fail('read-failed', fieldError('id', proj.uuid, 'в project.json'));
   const headings = configuredHeadings(config);
   const project = { id: proj.uuid, createdAt: proj.createdAt, status: proj.statusName,
     body: proj.body, language: 'custom',
     ...(typeof proj.key === 'string' ? { key: proj.key } : {}),
     ...(typeof proj.url === 'string' ? { url: proj.url } : {}) };
   return { project, records: { complete: true, comments: readCommentDump(root, { elidedBodies, entityType: 'Project', entityId: proj.uuid }) }, headings };
+}
+
+function fieldError(field, value, where) {
+  const missing = value === undefined || value === null || value === '';
+  return `${missing ? 'нет поля' : 'некорректное поле'} ${field} ${where}`;
+}
+
+function commentLabel(item, index, pageFile) {
+  const id = typeof item?.id === 'string' && item.id ? item.id : `#${index + 1}`;
+  const parent = typeof item?.parentId === 'string' && item.parentId
+    ? item.parentId
+    : (typeof item?.parent?.id === 'string' && item.parent.id ? item.parent.id : null);
+  return parent
+    ? `ответа ${id} на комментарий ${parent} (${pageFile})`
+    : `комментария ${id} (${pageFile})`;
+}
+
+function validateCommentItem(item, index, pageFile, { elidedBodies, requireUpdatedAt, ids }) {
+  if (!object(item)) fail('read-failed', `повреждённый комментарий #${index + 1} (${pageFile})`);
+  const label = commentLabel(item, index, pageFile);
+  if (typeof item.id !== 'string' || !item.id) fail('read-failed', fieldError('id', item.id, `у ${label}`));
+  if (ids.has(item.id)) fail('read-failed', `повторяющийся id у ${label}`);
+  if (item.trashed === true) fail('read-failed');
+  if (typeof item.body !== 'string' && !(elidedBodies && !Object.hasOwn(item, 'body'))) {
+    fail('read-failed', fieldError('body', item.body, `у ${label}`));
+  }
+  if (!Number.isFinite(date(item.createdAt))) {
+    fail('read-failed', fieldError('createdAt', item.createdAt, `у ${label}`));
+  }
+  if (requireUpdatedAt || item.updatedAt !== undefined) {
+    if (!Number.isFinite(date(item.updatedAt))) {
+      fail('read-failed', fieldError('updatedAt', item.updatedAt, `у ${label}`));
+    }
+  }
+}
+
+function validateDocumentDump(doc, file, projectId, { requireUpdatedAt = false } = {}) {
+  if (!doc || doc.trashed || doc.workspaceLevel) fail('bad-record');
+  if (!uuid(doc.id)) fail('bad-record', fieldError('id', doc.id, `в ${file}`));
+  if (typeof doc.body !== 'string') fail('bad-record', fieldError('body', doc.body, `в ${file}`));
+  if (doc.projectId !== projectId) fail('bad-record', doc.projectId ? null : fieldError('projectId', doc.projectId, `в ${file}`));
+  if (requireUpdatedAt && !Number.isFinite(date(doc.updatedAt))) {
+    fail('bad-record', fieldError('updatedAt', doc.updatedAt, `в ${file}`));
+  }
 }
 
 export function readCommentDump(root, { elidedBodies = false, entityType = null, entityId = null } = {}) {
@@ -927,9 +974,10 @@ export function readCommentDump(root, { elidedBodies = false, entityType = null,
   let previousUpdatedAt = Infinity, previousCursor, expectedOffset = 0, mode = null;
   let pinnedType = entityType, pinnedId = entityId;
   for (let n = 1; n <= pages.length; n++) {
+    const pageFile = `comments-${n}.json`;
     const request = readJson(path.join(root, `comments-${n}.request.json`));
     if (!object(request)) fail('read-failed');
-    const page = readJson(path.join(root, `comments-${n}.json`));
+    const page = readJson(path.join(root, pageFile));
     if (!object(page) && !Array.isArray(page)) fail('read-failed');
     const isOldCursor = object(page) && Array.isArray(page.comments) && typeof page.hasNextPage === 'boolean';
     if (isOldCursor) {
@@ -940,10 +988,9 @@ export function readCommentDump(root, { elidedBodies = false, entityType = null,
       if (page.hasNextPage !== (n < pages.length) ||
           (page.hasNextPage ? !page.comments.length || page.cursor !== page.comments.at(-1)?.id : Object.hasOwn(page, 'cursor'))) fail('read-failed');
       previousCursor = page.cursor;
-      for (const item of page.comments) {
-        if (!object(item) || typeof item.id !== 'string' || !item.id || ids.has(item.id) || item.trashed === true ||
-            (typeof item.body !== 'string' && !(elidedBodies && !Object.hasOwn(item, 'body'))) || !Number.isFinite(date(item.createdAt)) ||
-            !Number.isFinite(date(item.updatedAt)) || date(item.updatedAt) > previousUpdatedAt) fail('read-failed');
+      for (const [index, item] of page.comments.entries()) {
+        validateCommentItem(item, index, pageFile, { elidedBodies, requireUpdatedAt: true, ids });
+        if (date(item.updatedAt) > previousUpdatedAt) fail('read-failed');
         previousUpdatedAt = date(item.updatedAt);
         ids.add(item.id);
         if (typeof item.body === 'string') comments.push({ id: item.id, createdAt: item.createdAt, body: item.body });
@@ -951,7 +998,8 @@ export function readCommentDump(root, { elidedBodies = false, entityType = null,
       continue;
     }
     const extracted = extractCommentsPayload(page);
-    if (!extracted || extracted.incompleteReplies || !Array.isArray(extracted.comments)) fail('read-failed');
+    if (!extracted || !Array.isArray(extracted.comments)) fail('read-failed');
+    if (extracted.incompleteReplies) fail('read-failed', `неполный список ответов replies (${pageFile})`);
     if (entityType || entityId) {
       if (!extracted.entity || extracted.entity.trashed === true) fail('read-failed');
       if (entityType && extracted.entityType !== entityType) fail('read-failed');
@@ -981,11 +1029,8 @@ export function readCommentDump(root, { elidedBodies = false, entityType = null,
     } else {
       fail('read-failed');
     }
-    for (const item of extracted.comments) {
-      if (!object(item) || typeof item.id !== 'string' || !item.id || ids.has(item.id) || item.trashed === true ||
-          (typeof item.body !== 'string' && !(elidedBodies && !Object.hasOwn(item, 'body'))) ||
-          !Number.isFinite(date(item.createdAt)) ||
-          (item.updatedAt !== undefined && !Number.isFinite(date(item.updatedAt)))) fail('read-failed');
+    for (const [index, item] of extracted.comments.entries()) {
+      validateCommentItem(item, index, pageFile, { elidedBodies, requireUpdatedAt: false, ids });
       ids.add(item.id);
       if (typeof item.body === 'string') comments.push({ id: item.id, createdAt: item.createdAt, body: item.body });
     }
@@ -1154,7 +1199,7 @@ function approvalChain(root, config, referenceFiles) {
     return { projectId, prd, design, tech };
   } catch (error) {
     const code = ['stale', 'idea-status-blocked', 'reference-read-failed'].includes(error.code) ? error.code : 'bad-record';
-    return { ok: false, code, projectId, stage };
+    return { ok: false, code, ...(error.detail ? { detail: error.detail } : {}), projectId, stage };
   }
 }
 
@@ -1184,11 +1229,8 @@ function checkTechDump(root, config, _repo, _designDir, referenceFiles) {
     const t = tech.fields, p = approval.fields;
     const prd = normalizeDocumentEntity(unwrapEntity(readJson(path.join(root, 'prd.json')), 'bad-record', 'Document'));
     const spec = normalizeDocumentEntity(unwrapEntity(readJson(path.join(root, 'tech-spec.json')), 'bad-record', 'Document'));
-    for (const doc of [prd, spec]) {
-      if (!doc || doc.trashed || !uuid(doc.id) || typeof doc.body !== 'string' || doc.workspaceLevel ||
-          doc.projectId !== projectId) fail('bad-record');
-    }
-    if (!Number.isFinite(date(prd.updatedAt))) fail('bad-record');
+    validateDocumentDump(prd, 'prd.json', projectId, { requireUpdatedAt: true });
+    validateDocumentDump(spec, 'tech-spec.json', projectId);
     let code = 'pass';
     if (t.prd !== p.document || prd.id !== p.document || t['prd-updatedAt'] !== p.updatedAt || prd.updatedAt !== p.updatedAt ||
         (p.design !== undefined && date(tech.comment.createdAt) <= date(approval.comment.createdAt)))
@@ -1196,7 +1238,7 @@ function checkTechDump(root, config, _repo, _designDir, referenceFiles) {
     else if ((t.design ?? 'none') !== (p.design === 'not-needed' ? 'none' : (design?.comment.id ?? 'none'))) code = 'stale-design';
     else if (spec.id !== t.spec || sha256(spec.body) !== t['spec-sha256']) code = 'stale-spec';
     return { ok: code === 'pass', code, projectId, recordId: tech.comment.id, documentId: spec.id };
-  } catch { return { ok: false, code: 'bad-record', projectId, stage: 'mono:tech-evaluation' }; }
+  } catch (error) { return { ok: false, code: 'bad-record', ...(error.detail ? { detail: error.detail } : {}), projectId, stage: 'mono:tech-evaluation' }; }
 }
 
 export function initiativeBody(raw) {
@@ -1271,7 +1313,7 @@ function checkInitiativeDump(root) {
       decision.id !== a.decision || decisionSha256 !== a['decision-sha256'] ? 'stale-decision' : 'pass';
     return { ok: code === 'pass', code, initiativeId, recordId: approval.comment.id,
       documentId: decision.id, briefSha256, decisionSha256 };
-  } catch { return { ok: false, code: 'bad-record', initiativeId }; }
+  } catch (error) { return { ok: false, code: 'bad-record', ...(error.detail ? { detail: error.detail } : {}), initiativeId }; }
 }
 
 export function designProductDirectory(config, repository, designRoot = designHome()) {
@@ -1296,8 +1338,7 @@ function checkDesignDump(root, config, repository, designDir = null, referenceFi
     if (!approval) fail('bad-record');
     if (designDir !== null && (typeof designDir !== 'string' || !path.isAbsolute(designDir))) fail('bad-record');
     const d = design.fields, p = approval.fields, prd = normalizeDocumentEntity(unwrapEntity(readJson(path.join(root, 'prd.json')), 'bad-record', 'Document'));
-    if (!prd || prd.trashed || !uuid(prd.id) || typeof prd.body !== 'string' || prd.workspaceLevel ||
-        prd.projectId !== projectId || !Number.isFinite(date(prd.updatedAt))) fail('bad-record');
+    validateDocumentDump(prd, 'prd.json', projectId, { requireUpdatedAt: true });
     if (d.prd !== p.document || prd.id !== p.document || d['prd-updatedAt'] !== p.updatedAt || prd.updatedAt !== p.updatedAt ||
         date(design.comment.createdAt) <= date(approval.comment.createdAt))
       return { ok: false, code: 'stale-prd', projectId, recordId: design.comment.id };
@@ -1319,7 +1360,7 @@ function checkDesignDump(root, config, repository, designDir = null, referenceFi
     }
     const code = images === d.images ? 'pass' : 'stale-images';
     return { ok: code === 'pass', code, ...(code === 'pass' ? {} : { detail: 'архив изменился' }), projectId, recordId: design.comment.id, directory, tool: d.tool };
-  } catch { return { ok: false, code: 'bad-record', projectId, stage: 'mono:design' }; }
+  } catch (error) { return { ok: false, code: 'bad-record', ...(error.detail ? { detail: error.detail } : {}), projectId, stage: 'mono:design' }; }
 }
 
 function approvalMain(command, argv) {
@@ -1347,6 +1388,7 @@ function approvalMain(command, argv) {
       options['--reference-read']);
   } catch (error) {
     result = { ok: false, code: error.code === 'reference-read-failed' ? 'reference-read-failed' : 'bad-record',
+      ...(error.detail ? { detail: error.detail } : {}),
       [command === 'initiative' ? 'initiativeId' : 'projectId']: null };
   }
   const reasons = { 'no-record': `нет записи mono-${command}; нужен этап ${command === 'initiative' ? 'Инициатива' : command === 'design' ? 'Design' : 'Tech Evaluation'}`,
@@ -1357,7 +1399,7 @@ function approvalMain(command, argv) {
     'stale': 'описание идеи изменилось; нужно новое утверждение в Idea',
     'idea-status-blocked': 'проект в статусе Idea или отменён; нужен переход этапа до старта',
     'reference-read-failed': BRIEF_ERRORS['reference-read-failed'],
-    'bad-record': 'запись или ответы Linear неполны либо повреждены' };
+    'bad-record': result.detail ? `запись или ответы Linear неполны либо повреждены: ${result.detail}` : 'запись или ответы Linear неполны либо повреждены' };
   console.log(result.ok ? 'Готово' : `Стоп: ${reasons[result.code]}${result.stage ? '; ' + result.stage : ''}`);
   console.log(JSON.stringify(result));
   process.exitCode = result.ok ? 0 : 1;
@@ -1376,7 +1418,7 @@ const VERIFY_REASONS = {
 };
 function authoringMain(argv) {
   const command = argv.shift(), options = {};
-  let result;
+  let result, detail = null;
   try {
     const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--brief-read', '--project-read', '--decision', '--consent', '--config', '--out'],
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
@@ -1407,12 +1449,13 @@ function authoringMain(argv) {
     const briefError = command === 'record' && Object.hasOwn(BRIEF_ERRORS, error.code);
     result = verdict(briefError || ['bad-since', 'other-project', 'bad-record', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed'].includes(error.code)
       ? error.code : 'read-failed', options['--project'] ?? null);
+    detail = error.detail ?? null;
   }
   const pass = result.code === 'pass';
   if (['record', 'verify'].includes(command)) {
     console.log(pass ? 'Готово' : result.code === 'stale' ? 'Нужно новое утверждение: тело проекта изменилось; покажите владельцу текущую версию'
       : command === 'record' && BRIEF_ERRORS[result.code] ? `Стоп: ${BRIEF_ERRORS[result.code]}. Прочитайте бриф и проект из Linear заново после записи и повторите команду.`
-      : `Стоп: ${VERIFY_REASONS[result.code] ?? VERIFY_REASONS['read-failed']}`);
+      : `Стоп: ${VERIFY_REASONS[result.code] ?? VERIFY_REASONS['read-failed']}${detail ? ': ' + detail : ''}`);
     console.log(JSON.stringify(result));
   } else console.log(`idea-gate: fail: ${result.code} project=${result.projectId}`);
   process.exitCode = pass ? 0 : 1;

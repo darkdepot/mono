@@ -62,17 +62,41 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // Waits up to graceMs for the scratch processes to exit on their own, then kills
 // the survivors (a group leader with its whole group) and returns what survived
 // the grace period. An empty array means the test cleaned up after itself.
-export async function reapScratch(dir, { graceMs = 5000 } = {}) {
+// On macOS, kill(-pgid, SIGKILL) returns EPERM when every member of the group is
+// already a zombie; tolerate EPERM during signaling, fall back to the leader PID,
+// and fail clearly if any scratch process is still visible after the kill pause.
+export async function reapScratch(dir, { graceMs = 5000, killWaitMs = 5000, kill = process.kill, list = scratchProcesses } = {}) {
   const deadline = Date.now() + graceMs;
-  let survivors = scratchProcesses(dir);
+  let survivors = list(dir);
   if (survivors === null) return []; // unobservable: the stub watchdog is the guard here
-  while (survivors.length && Date.now() < deadline) { await sleep(100); survivors = scratchProcesses(dir) ?? []; }
+  while (survivors.length && Date.now() < deadline) { await sleep(100); survivors = list(dir) ?? []; }
+  const epermPids = new Set();
+  const signal = target => {
+    try { kill(target, 'SIGKILL'); return null; }
+    catch (error) {
+      if (error.code === 'ESRCH' || error.code === 'EPERM') return error.code;
+      throw error;
+    }
+  };
   for (const { pid, pgid } of survivors) {
     if (!Number.isInteger(pid) || pid <= 1) continue;
-    try { process.kill(pgid === pid ? -pid : pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    const code = signal(pgid === pid ? -pid : pid);
+    if (code === 'EPERM') {
+      epermPids.add(pid);
+      if (pgid === pid) signal(pid);
+    }
   }
-  const killDeadline = Date.now() + 5000;
-  while ((scratchProcesses(dir) ?? []).length && Date.now() < killDeadline) await sleep(50);
+  let remaining = list(dir) ?? [];
+  const killDeadline = Date.now() + killWaitMs;
+  while (remaining.length && Date.now() < killDeadline) {
+    await sleep(50);
+    remaining = list(dir) ?? [];
+  }
+  if (remaining.length) {
+    const details = remaining.map(({ pid, pgid, command }) => `${pid} (pgid ${pgid}): ${command}`).join('; ');
+    const suffix = epermPids.size ? ` after kill EPERM on pid ${[...epermPids].join(', ')}` : '';
+    throw new Error(`reapScratch could not stop scratch process(es)${suffix}: ${details}`);
+  }
   return survivors;
 }
 

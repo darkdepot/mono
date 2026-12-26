@@ -22,7 +22,7 @@ import { processStart, processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest, codexEntries } from './pack-catalog.mjs';
-import { antigravityBusy, buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, verifyInstallQuiescence } from './pack-install.mjs';
+import { antigravityBusy, buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, processPlaces, verifyInstallQuiescence } from './pack-install.mjs';
 import { agentLogPath } from './workbench-agent.mjs';
 import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
@@ -471,16 +471,18 @@ test('MONO-717: bench root inspection fails closed on active or unreadable state
   const procBench = path.join(probe, 'mono-bench-live-cmd');
   atomicJson(path.join(procBench, 'control.json'), { state: 'idle' });
   atomicJson(path.join(procBench, 'workers.json'), {});
+  // MONO-1300: synthetic PIDs stay above Linux PID_MAX_LIMIT (4194304) and macOS PID_MAX (99999)
+  // so they can never collide with process.pid of the test runner.
   assert.equal(
     inspectBenchRoot(procBench, {
-      processes: () => [{ pid: 5555, ppid: 1, group: 5555, state: 'S', procStart: 's', command: `node runner.mjs --root ${procBench}` }],
+      processes: () => [{ pid: 5_005_555, ppid: 1, group: 5_005_555, state: 'S', procStart: 's', command: `node runner.mjs --root ${procBench}` }],
     }).active,
     true,
   );
   // A process referencing another bench with a longer prefix (mono-bench-live-cmd-2) must NOT keep mono-bench-live-cmd active.
   assert.equal(
     inspectBenchRoot(procBench, {
-      processes: () => [{ pid: 5555, ppid: 1, group: 5555, state: 'S', procStart: 's', command: `node runner.mjs --root ${procBench}-2` }],
+      processes: () => [{ pid: 5_005_555, ppid: 1, group: 5_005_555, state: 'S', procStart: 's', command: `node runner.mjs --root ${procBench}-2` }],
     }).active,
     false,
   );
@@ -509,7 +511,7 @@ test('MONO-717: bench root inspection fails closed on active or unreadable state
   atomicJson(path.join(spoofBench, 'control.json'), { state: 'active' });
   atomicJson(path.join(spoofBench, 'workers.json'), {});
   const runnerRows = () => [{
-    pid: 8888, ppid: 1, group: 8888, state: 'S', procStart: 'runner-start',
+    pid: 5_008_888, ppid: 1, group: 5_008_888, state: 'S', procStart: 'runner-start',
     argv: [process.execPath, 'runner.mjs', '--root', spoofBench, '--watcher', '/pack/scripts/watch-workers.mjs'],
     command: `${process.execPath} runner.mjs --root ${spoofBench} --watcher /pack/scripts/watch-workers.mjs`,
   }];
@@ -558,24 +560,24 @@ test('MONO-717: bench root inspection fails closed on active or unreadable state
   atomicJson(path.join(execRaceBench, 'workers.json'), {});
   let argvCalls = 0;
   const execRaceRes = inspectBenchRoot(execRaceBench, {
-    processes: () => [{ pid: 9995, ppid: 1, group: 9995, state: 'R', uid: process.getuid(), procStart: 'exec-start', command: '' }],
-    readArgv: () => (++argvCalls === 1 ? new Map() : new Map([[9995, ['/usr/bin/git', 'status']]])),
+    processes: () => [{ pid: 5_009_995, ppid: 1, group: 5_009_995, state: 'R', uid: process.getuid(), procStart: 'exec-start', command: '' }],
+    readArgv: () => (++argvCalls === 1 ? new Map() : new Map([[5_009_995, ['/usr/bin/git', 'status']]])),
     isLive: () => true,
   });
   assert.equal(execRaceRes.active, false, `mid-execve unrelated pid must resolve on retry: ${JSON.stringify(execRaceRes)}`);
   assert.equal(argvCalls, 2);
   const unreadableLive = inspectBenchRoot(execRaceBench, {
-    processes: () => [{ pid: 9996, ppid: 1, group: 9996, state: 'S', uid: process.getuid(), procStart: 'opaque-start', command: '' }],
+    processes: () => [{ pid: 5_009_996, ppid: 1, group: 5_009_996, state: 'S', uid: process.getuid(), procStart: 'opaque-start', command: '' }],
     readArgv: () => new Map(),
     isLive: () => true,
   });
   assert.equal(unreadableLive.active, true);
-  assert.match(unreadableLive.reason, /process argv unavailable for live pid 9996/);
+  assert.match(unreadableLive.reason, /process argv unavailable for live pid 5009996/);
 
   // (g) Process-exit / zombie / PID-reuse race between ps and argv read: dead/zombie/reused processes do not fail-block,
   //     while genuinely live processes and unreadable stat/ps still fail closed.
   const { isProcessStillLive } = await import('./verify-pack-state.mjs');
-  const row = { pid: 4702, procStart: 'Mon Dec 21 02:27:00 2026' };
+  const row = { pid: 5_004_702, procStart: 'Mon Dec 21 02:27:00 2026' };
   const enoent = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
   const eacces = Object.assign(new Error('EACCES'), { code: 'EACCES' });
   const esrch = Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
@@ -583,14 +585,14 @@ test('MONO-717: bench root inspection fails closed on active or unreadable state
 
   // Linux: ENOENT, zombie (Z), dead (X), or reused PID -> false; live same PID or EACCES -> true.
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => { throw enoent; } }), false);
-  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node (v22)) Z 1 4702 4702' }), false);
-  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) X 1 4702 4702' }), false);
-  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => 'Mon Dec 21 02:28:00 2026' }), false);
-  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => 'Mon Dec 21 02:27:00 2026' }), true);
-  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => '-' }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '5004702 (node (v22)) Z 1 5004702 5004702' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '5004702 (node) X 1 5004702 5004702' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '5004702 (node) S 1 5004702 5004702', readStart: () => 'Mon Dec 21 02:28:00 2026' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '5004702 (node) S 1 5004702 5004702', readStart: () => 'Mon Dec 21 02:27:00 2026' }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '5004702 (node) S 1 5004702 5004702', readStart: () => '-' }), true);
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => { throw eacces; } }), true);
-  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => null, kill: () => { throw esrch; } }), false);
-  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => null, kill: () => { throw eperm; } }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '5004702 (node) S 1 5004702 5004702', readStart: () => null, kill: () => { throw esrch; } }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '5004702 (node) S 1 5004702 5004702', readStart: () => null, kill: () => { throw eperm; } }), true);
 
   // macOS: exited (ps status 1 + ESRCH, or empty output + ESRCH), zombie (Z+), or reused PID -> false;
   //        live same PID, empty output with live kill(0), unparseable lstart ("S -"), or ps error -> true.
@@ -1897,6 +1899,119 @@ test('MONO-1280: antigravityBusy tolerates transient empty-command processes, de
   assert.equal(antigravityBusy(home, {
     processes: () => [{ pid: 83003, uid, state: 'S', procStart: 'stuck', command: '' }],
     cwdOf: () => home,
+  }), true);
+});
+
+test('MONO-1286: repeat install restarts product watchers left stopped by an interrupted folder move', async t => {
+  const uid = process.getuid();
+  const packInstallUrl = pathToFileURL(path.resolve('scripts/pack-install.mjs')).href;
+
+  for (const crashPoint of ['after-rename', 'before-restart']) {
+    await t.test(crashPoint, async t => {
+      const f = oldHomeFixture(t);
+      await f.update('1.2.0');
+      addRelease(f, '1.3.0');
+      const catalog = path.join(f.old, 'other-products'), demo = path.join(catalog, 'demo');
+      recordProductCatalog(catalog, { home: f.home, env: f.env });
+      fs.mkdirSync(demo, { recursive: true });
+
+      const mainArgv = ['--root', f.options.root, '--config', f.options.config];
+      const demoArgv = ['--root', demo];
+      const watcherRows = [
+        { pid: 5_086_001, ppid: 1, group: 5_086_001, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' },
+        { pid: 5_086_002, ppid: 1, group: 5_086_002, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' },
+      ];
+      const watcherArgvEntries = [
+        [5_086_001, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...mainArgv]],
+        [5_086_002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...demoArgv]],
+      ];
+
+      const { env: _dropEnv, ...serializableOptions } = { ...f.options, tag: 'v1.3.0' };
+      const crashScript = path.join(f.tmp, `mono-1286-${crashPoint}.mjs`);
+      const renameHook = crashPoint === 'after-rename'
+        ? `const rename = fs.renameSync;\nfs.renameSync = (from, to) => { rename(from, to); if (from === ${JSON.stringify(f.old)} && to === ${JSON.stringify(f.next)}) process.kill(process.pid, 'SIGKILL'); };`
+        : '';
+      const restartHook = crashPoint === 'before-restart'
+        ? `if (root === ${JSON.stringify(f.movedRoot)}) process.kill(process.pid, 'SIGKILL');`
+        : '';
+      fs.writeFileSync(crashScript, `import fs from 'node:fs';
+import { installPack } from ${JSON.stringify(packInstallUrl)};
+${renameHook}
+await installPack({ ...${JSON.stringify(serializableOptions)}, env: process.env }, {
+  processes: () => ${JSON.stringify(watcherRows)},
+  readArgv: () => new Map(${JSON.stringify(watcherArgvEntries)}),
+  cwdOf: () => ${JSON.stringify(f.tmp)},
+  stopWatcher: async () => {},
+  restartWatcher: async (_folder, { root }) => { ${restartHook} },
+  checkLogin: false,
+});
+`);
+
+      const killed = spawnSync(process.execPath, [crashScript], { env: f.env, encoding: 'utf8' });
+      assert.equal(killed.signal, 'SIGKILL', killed.stdout + killed.stderr);
+
+      // Watchers were stopped before the crash; on retry no watcher is running anymore.
+      const restarted = [];
+      Object.assign(f.host, {
+        processes: () => [],
+        readArgv: () => new Map(),
+        cwdOf: () => f.tmp,
+        restartWatcher: async (_folder, { root, argv }) => { restarted.push({ root, argv }); },
+      });
+      const retryRoot = crashPoint === 'after-rename' ? path.join(f.next, 'orchestrator/mono-agent-workflow') : f.movedRoot;
+      const resumed = await f.run({ tag: 'v1.3.0', root: retryRoot });
+      assert.equal(resumed.outcome, 'installed', resumed.reason ?? JSON.stringify(resumed));
+      f.moved();
+      const movedDemo = path.join(f.next, 'other-products/demo');
+      const expectedWatchers = [
+        { root: f.movedRoot, argv: ['--root', f.movedRoot, '--config', f.options.config] },
+        { root: movedDemo, argv: ['--root', movedDemo] },
+      ];
+      assert.deepEqual(restarted, expectedWatchers, `${crashPoint}: stopped watchers must come back at moved paths`);
+      assert.deepEqual(resumed.watchers.map(w => ({ root: w.root, argv: w.argv })), expectedWatchers);
+
+      // A further repeat does not re-start recovered watchers once recovery state is cleared.
+      restarted.length = 0;
+      const clean = await f.run({ tag: 'v1.3.0', root: f.movedRoot });
+      assert.equal(clean.outcome, 'installed', clean.reason ?? JSON.stringify(clean));
+      assert.deepEqual(restarted, []);
+    });
+  }
+});
+
+test('MONO-1286: vanished short-lived process whose lsof fails does not block install or folder move, while live unreadable process still waits', async t => {
+  const uid = process.getuid();
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = exited.pid;
+  const lsofFail = pid => { throw new Error(`Command failed: lsof -a -p ${pid} -d cwd -Fn`); };
+
+  // 1. Direct processPlaces check: vanished process skipped, live process still fails closed.
+  const vanishedRow = { pid: deadPid, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: 'claude --version' };
+  assert.deepEqual(processPlaces({ processes: () => [vanishedRow], cwdOf: lsofFail }), []);
+
+  const liveRow = { pid: process.pid, uid, state: 'S', procStart: processStart(process.pid), procStartEpoch: 1700000000, command: 'claude --continue' };
+  assert.throws(() => processPlaces({ processes: () => [liveRow], cwdOf: lsofFail }), err => err.waiting === true && /process cwd unavailable/.test(err.message));
+
+  // 2. Folder move completes cleanly even when a short-lived claude process vanishes before lsof runs.
+  const f = oldHomeFixture(t);
+  await f.update('1.2.0');
+  Object.assign(f.host, {
+    processes: () => [vanishedRow],
+    cwdOf: lsofFail,
+  });
+  assert.deepEqual(await f.update('1.3.0'), MOVED);
+  f.moved();
+
+  // 3. antigravityBusy: vanished agy process whose lsof fails is not busy; live agy process whose lsof fails stays busy (fail-closed).
+  const agyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1286-agy-'));
+  t.after(() => fs.rmSync(agyHome, { recursive: true, force: true }));
+  assert.equal(antigravityBusy(agyHome, {
+    processes: () => [{ pid: deadPid, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', command: '/usr/local/bin/agy --version' }],
+    cwdOf: lsofFail,
+  }), false);
+  assert.equal(antigravityBusy(agyHome, {
+    processes: () => [{ pid: process.pid, uid, state: 'S', procStart: processStart(process.pid), command: '/usr/local/bin/agy -p work' }],
+    cwdOf: lsofFail,
   }), true);
 });
 

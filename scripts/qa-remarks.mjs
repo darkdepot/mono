@@ -8,7 +8,7 @@ import path from "node:path";
 import { atomicJson } from "./runtime.mjs";
 import { withTaskMutex } from "./qa-mutex.mjs";
 import { findingOf } from "./qa-certificate.mjs";
-import { readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues } from "./qa-screen.mjs";
+import { designScreenPoints, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues } from "./qa-screen.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -89,6 +89,56 @@ function writeLedger(root, issue, ledger) {
   atomicJson(file, ledger);
 }
 
+function latestScreenDesign(root, issue) {
+  const manifests = [];
+  try {
+    const pattern = new RegExp(`^${issue}-a([1-9]\\d*)$`);
+    for (const entry of fs.readdirSync(path.join(root, "dispatch"), { withFileTypes: true })) {
+      const match = pattern.exec(entry.name);
+      if (match && entry.isDirectory()) manifests.push([Number(match[1]), path.join(root, "dispatch", entry.name, "snapshot", "design.json")]);
+    }
+  } catch (error) { if (error.code !== "ENOENT") throw error; }
+  manifests.sort((a, b) => b[0] - a[0]);
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(root, "qa", "state.json"), "utf8"));
+    for (const entry of state?.tasks?.[issue]?.screenDesigns ?? []) if (typeof entry?.manifest === "string") manifests.push([0, entry.manifest]);
+  } catch {}
+  for (const [, manifest] of manifests) {
+    try { return readScreenDesign(manifest, issue); } catch {}
+  }
+  return null;
+}
+
+function screenPointWarning(root, issue, ledger, screen, point) {
+  if (ledger.remarks.some(entry => entry.status === "принято" && entry.screen === screen && entry.point === point)) return null;
+  const roundPoints = new Map();
+  for (const entry of ledger.screenRounds ?? []) {
+    if (!text(entry?.screen) || !Array.isArray(entry.holding)) continue;
+    const pts = new Set();
+    for (const raw of entry.holding) {
+      try { const parsed = JSON.parse(raw); if (Array.isArray(parsed) && text(parsed[1])) pts.add(parsed[1]); } catch {}
+    }
+    if (pts.size) roundPoints.set(entry.screen, [...pts]);
+  }
+  const design = latestScreenDesign(root, issue);
+  const designByScreen = design ? designScreenPoints(design) : new Map();
+  const holding = roundPoints.get(screen) ?? [];
+  const designPts = designByScreen.get(screen) ? [...designByScreen.get(screen).points] : [];
+  if (holding.includes(point) || designPts.includes(point)) return null;
+  const candidates = holding.length ? holding : designPts;
+  if (candidates.length) {
+    const clean = point.trim(), suffix = `/${clean}`;
+    const ranked = [...candidates].sort((a, b) => Number(!a.endsWith(suffix)) - Number(!b.endsWith(suffix)) || Number(!a.includes(clean)) - Number(!b.includes(clean)));
+    const shown = ranked.slice(0, 8).join(", ") + (ranked.length > 8 ? ` … (всего ${ranked.length})` : "");
+    return `Предупреждение: точка "${point}" не найдена в последнем снимке экрана "${screen}" (ожидается вид <state>/<point>); подходящие точки: ${shown}`;
+  }
+  const knownScreens = [...new Set([...roundPoints.keys(), ...designByScreen.keys()])];
+  if (knownScreens.length) {
+    return `Предупреждение: экран "${screen}" не найден в последнем снимке задачи ${issue} (ожидается точка вида <state>/<point>); доступные экраны: ${knownScreens.slice(0, 8).join(", ")}`;
+  }
+  return `Предупреждение: для задачи ${issue} нет последнего снимка экрана — точка "${point}" для экрана "${screen}" записана без сверки (используйте вид <state>/<point>).`;
+}
+
 export function acceptScreenRemark(root, issue, { screen, point, description, decision, reason, link }) {
   need([screen, point, description, reason].every(text) && ["accept", "update-design"].includes(decision),
     "screen, point, description, decision and reason are required");
@@ -99,9 +149,10 @@ export function acceptScreenRemark(root, issue, { screen, point, description, de
     const key = screenFindingKey(row);
     const known = ledger.remarks.find(entry => entry.status === row.status && screenFindingKey(entry) === key);
     if (known) return known;
+    const warning = screenPointWarning(root, issue, ledger, screen, point);
     ledger.remarks.push(row);
     writeLedger(root, issue, ledger);
-    return row;
+    return warning ? { ...row, warning } : row;
   });
 }
 

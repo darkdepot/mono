@@ -230,11 +230,49 @@ const startedAt = new Date().toISOString();
 const procStart = processStart(process.pid);
 const packVersion = packLayout(runtimePackRoot()).identity().packVersion;
 
-if (!fs.existsSync(args.root) || !fs.statSync(args.root).isDirectory()) {
-  try { monoHome(); } catch (error) { console.error(error.message); process.exit(2); }
-  console.error(`Orchestrator root is not a directory: ${args.root}`);
-  process.exit(2);
+function assertRealRoot(dir) {
+  const info = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!info) {
+    try { monoHome(); } catch (error) { console.error(error.message); process.exit(2); }
+    console.error(`Orchestrator root is not a directory: ${dir}`);
+    process.exit(2);
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    console.error(`Orchestrator root must be a real directory without symlinks: ${dir}`);
+    process.exit(2);
+  }
+  let mono = null;
+  try { mono = monoHome(); } catch {}
+  let checkedInsideMono = false;
+  if (mono) {
+    const resolvedMono = path.resolve(mono);
+    const prefixes = [resolvedMono];
+    try { const realMono = fs.realpathSync(resolvedMono); if (realMono !== resolvedMono) prefixes.push(realMono); } catch {}
+    for (const prefix of prefixes) {
+      if (!dir.startsWith(prefix + path.sep)) continue;
+      checkedInsideMono = true;
+      let cursor = prefix;
+      for (const part of dir.slice(prefix.length + 1).split(path.sep)) {
+        cursor = path.join(cursor, part);
+        const step = fs.lstatSync(cursor, { throwIfNoEntry: false });
+        if (!step || step.isSymbolicLink() || !step.isDirectory()) {
+          console.error(`Orchestrator root must be a real directory without symlinks: ${dir}`);
+          process.exit(2);
+        }
+      }
+      break;
+    }
+  }
+  if (!checkedInsideMono && path.basename(path.dirname(dir)) === "orchestrator") {
+    const parentInfo = fs.lstatSync(path.dirname(dir), { throwIfNoEntry: false });
+    if (parentInfo?.isSymbolicLink()) {
+      console.error(`Orchestrator root must be a real directory without symlinks: ${dir}`);
+      process.exit(2);
+    }
+  }
 }
+
+assertRealRoot(args.root);
 
 const hangLimitMs = (args.hangSec ?? args.configHangSec ?? DEFAULT_HANG_SEC) * 1000;
 const commandLimitMs = args.hangSec !== null
@@ -1406,6 +1444,7 @@ function checkStop(log, entry, report, latestPhase, nowMs) {
 }
 
 function scan() {
+  assertRealRoot(args.root);
   oneShotNeedsRescan = false;
   const nowMs = Date.now();
   const nowMono = monoNowMs();
