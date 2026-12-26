@@ -5,13 +5,39 @@
 установки в [инструкции](references/install.md), действующие правила в
 [справочнике](HANDBOOK.md). Версии CLI покажут команды `codex --version` и `agy --version`.
 
-Команда `node scripts/pack-update.mjs enqueue --tag v<VERSION>` в разделах ниже обновляет машину,
-где Mono зарегистрирован в Linear Workbench (`~/.mono/orchestrator/mono/workbench/products.json`).
+На машине, где Mono зарегистрирован в Linear Workbench
+(`~/.mono/orchestrator/mono/workbench/products.json`), обновляйтесь из копии тега `v<VERSION>`
+полной командой (`PRODUCT_CONFIG` — путь к `.agents/mono.config.json` постоянной копии Mono на этой
+машине; если её нет, опустите `--config`; добавьте `--antigravity`, если пользуетесь Antigravity,
+и `--commit <SHA>` при необходимости):
+
+```bash
+PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
+node scripts/pack-update.mjs enqueue --tag v<VERSION> \
+  --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"
+```
+
+Проверить ход обновления: `node scripts/pack-update.mjs status --root "$PRODUCT_STATE"`. Короткая
+запись `pack-update.mjs enqueue` в разделах ниже означает эту полную команду.
+
 Если на машине только CLI без Workbench, обновляйтесь так:
 
-- **Claude Code** (для другого профиля добавьте `CLAUDE_CONFIG_DIR=/путь/к/профилю`):
+- **Claude Code** (для другого профиля сначала задайте `export CLAUDE_CONFIG_DIR=/путь/к/профилю`).
+  Шаг 0 снимает `ref`, который прошлый установщик закрепил в `settings.json` и
+  `plugins/known_marketplaces.json` — без него `claude plugin update` оставляет прежнюю версию:
 
   ```bash
+  node -e '
+    const fs = require("fs"), dir = process.env.CLAUDE_CONFIG_DIR || `${process.env.HOME}/.claude`;
+    for (const [rel, pick] of [
+      ["settings.json", d => d.extraKnownMarketplaces?.["mono-marketplace"]],
+      ["plugins/known_marketplaces.json", d => d["mono-marketplace"]],
+    ]) {
+      const f = `${dir}/${rel}`; if (!fs.existsSync(f)) continue;
+      const d = JSON.parse(fs.readFileSync(f, "utf8"));
+      if (pick(d)?.source && "ref" in pick(d).source) { delete pick(d).source.ref; fs.writeFileSync(f, JSON.stringify(d, null, 2) + "\n"); }
+    }
+  '
   claude plugin marketplace update mono-marketplace
   claude plugin update mono@mono-marketplace
   ```
@@ -28,8 +54,8 @@
 
 ## Обновление до 0.96.0
 
-Обновляйтесь с 0.95.1 или 0.95.0 в фоне: `node scripts/pack-update.mjs enqueue --tag v0.96.0` из
-копии тега (с `--antigravity`, если пользуетесь Antigravity). Настройки продукта менять не нужно.
+Обновляйтесь с 0.95.1 или 0.95.0 в фоне полной командой из начала файла с `--tag v0.96.0` из копии
+тега (с `--antigravity`, если пользуетесь Antigravity). Настройки продукта менять не нужно.
 Начатые задачи продолжаются на своей версии.
 
 - **Обновление после переезда на `~/.mono` (MONO-1314, MONO-1286).** Если 0.95.1 отказывала с
@@ -41,8 +67,7 @@
   `templates/capy/`, как описано в [инструкции подключения](docs/capy.md).
 - **Проверка приложений iPhone и Mac из Capy (MONO-1290, MONO-1291)** включается по желанию: нужен
   свой Mac с Capy Dock, шаги в той же инструкции.
-- **Откат:** установкой `v0.95.1`: `node scripts/pack-update.mjs enqueue --tag v0.95.1` из копии тега
-  `v0.96.0`.
+- **Откат:** установкой `v0.95.1` — та же команда с `--tag v0.95.1` из копии тега `v0.96.0`.
 
 ## Обновление до 0.95.1
 
