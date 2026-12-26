@@ -387,7 +387,7 @@ Design рисует в песочнице на одной странице за�
 перенесла другая задача, Design сохраняет рабочий файл и сообщает, что мешает возврату.
 [Перенос и запись](skills/design/references/approval.md#перенос-в-рабочий-файл)
 
-Утверждение связывает `canvas` (HTTPS-ссылку на страницу задачи в песочнице), `tool=paper|wonder|figma`,
+Утверждение связывает `canvas` (HTTPS-ссылку на страницу задачи в песочнице), `tool=paper|wonder|figma|page`,
 неизменяемую папку PNG и JSON и версию PRD. `images` связывает оба вида файлов.
 Если в папке есть JSON, каждой картинке `NN-<экран>-<состояние>.png` нужен состав
 с той же основой имени. Старые папки с одними PNG дают прежний отпечаток.
@@ -2266,7 +2266,7 @@ file. Read the field back with `settings-show.mjs`.
 Optional `design.tool` is the default tool for a new part. If the tool is
 unknown, Design asks once with advice and saves the product default with
 `settings.mjs choose --repo <product> --set design.tool=<tool> --if-unset`.
-Approval records use `canvas=<https>` and `tool=paper|wonder|figma`.
+Approval records use `canvas=<https>` and `tool=paper|wonder|figma|page`.
 A Design stage of a release before MONO-531 says Figma needs a newer pack.
 
 Optional `qa` defines the independent tester's copy recipe and enables the

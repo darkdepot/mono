@@ -5993,3 +5993,42 @@ test('MONO-1121: verifyInstallQuiescence checks multiple roots and skips inactiv
     /not quiescent: control\.state=active/,
   );
 });
+
+test('MONO-1312: repeated rollback finds moved control snapshot after renaming external Mono folder to .mono', async t => {
+  const f = fixture(t);
+  const disk = path.join(f.tmp, 'disk');
+  const oldMono = path.join(disk, 'MonoData');
+  const newMono = path.join(disk, '.mono');
+  const oldRoot = path.join(oldMono, 'orchestrator/acme');
+  const newRoot = path.join(newMono, 'orchestrator/acme');
+  fs.mkdirSync(oldRoot, { recursive: true });
+  atomicJson(path.join(oldRoot, 'control.json'), { state: 'idle', custom: 'preserve' });
+  atomicJson(path.join(oldRoot, 'workers.json'), {});
+  fs.symlinkSync(oldMono, path.join(f.home, '.mono'));
+
+  // 1. Upgrade to v1.1.0, roll back to v1.0.0 (records snapshot under MonoData), then return to v1.1.0.
+  assert.equal((await f.run({ root: oldRoot, tag: 'v1.1.0' })).outcome, 'installed');
+  assert.equal((await f.run({ root: oldRoot, tag: 'v1.0.0' })).outcome, 'installed');
+  const baselineBefore = read(path.join(oldRoot, 'landing/install/v1.0.0.json'));
+  assert.equal(baselineBefore.snapshot, path.join(oldRoot, 'control.json.pre-update-1.0.0'));
+  assert.equal((await f.run({ root: oldRoot, tag: 'v1.1.0' })).outcome, 'installed');
+
+  // 2. Rename the external folder to .mono and update ~/.mono to point to it.
+  fs.renameSync(oldMono, newMono);
+  fs.unlinkSync(path.join(f.home, '.mono'));
+  fs.symlinkSync(newMono, path.join(f.home, '.mono'));
+  const baselineFile = path.join(newRoot, 'landing/install/v1.0.0.json');
+  const baselineBytes = fs.readFileSync(baselineFile);
+
+  // 3. Repeat rollback to v1.0.0: finds the moved snapshot in the renamed root without modifying the immutable baseline.
+  const retry = await f.run({ root: newRoot, tag: 'v1.0.0' });
+  assert.equal(retry.outcome, 'installed', JSON.stringify(retry));
+  assert.ok(retry.places.every(place => place.actual === '1.0.0' && place.verified));
+  assert.deepEqual(fs.readFileSync(baselineFile), baselineBytes);
+
+  // 4. If the moved snapshot itself is gone, installation still stops with ENOENT.
+  fs.unlinkSync(path.join(newRoot, 'control.json.pre-update-1.0.0'));
+  const missing = await f.run({ root: newRoot, tag: 'v1.0.0' });
+  assert.equal(missing.outcome, 'stopped', JSON.stringify(missing));
+  assert.match(missing.reason, /ENOENT/);
+});

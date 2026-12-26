@@ -1089,6 +1089,18 @@ export function installRecord(file) {
   return { ...record, places };
 }
 
+// If the Mono folder on another disk was renamed (for example, to `.mono`), an earlier
+// baseline still holds the old absolute path while the snapshot file moved with `root`.
+function baselineSnapshot(root, baseline, version) {
+  const saved = currentName(baseline.snapshot);
+  const expectedName = `control.json.pre-update-${version}`;
+  if (typeof saved === 'string' && path.isAbsolute(saved) && !fs.existsSync(saved) && path.basename(saved) === expectedName) {
+    const local = path.join(root, expectedName);
+    if (fs.existsSync(local)) return local;
+  }
+  return saved;
+}
+
 const NOTHING_TO_ROLLBACK_REASON = 'откатывать нечего: нет открытой операции с откатом или незавершённого отката';
 
 function hasUnfinishedTagRollbackAt(root, tag) {
@@ -1804,7 +1816,7 @@ async function installMultiPlace(input, overrides = {}) {
       progress = optional(progressFile, { phase: 'install', intents: [] });
       const persist = () => { atomicJson(progressFile, progress); if (canonical(readJson(progressFile)) !== canonical(progress)) throw new Error('intent read-back differs'); };
       if (baseline) {
-        snapshot = baseline.snapshot;
+        snapshot = baselineSnapshot(root, baseline, expected.version);
         if (progress.pauseActive && !options.checkAdmission) {
           progress.pauseActive = false;
           persist();
