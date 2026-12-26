@@ -6,6 +6,14 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.95.1] - 2026-12-26
+
+<!-- fragment: MONO-1294 sha256:3e5eda5614220130bd1a60ba34864b3db2793381ea6b01687779df9a809e60c1 -->
+- Инструкция подключения к Capy говорит, из какой папки создавать настройки, зачем Captain два подключения к Linear и что ждать смены версии после Sync, а UPGRADING разрешает прямое обновление 0.93.1 → 0.95.0 и объясняет откат папки на другом диске (MONO-1294)
+
+<!-- fragment: MONO-1297 sha256:b0a45f9f2849ffae6cc4ba6240e440c63918676a0ef29043fa526a0494fd59a3 -->
+- Команды Mono больше не падают с `ENAMETOOLONG`, когда в аргументе передан длинный список путей внутри папки Mono через запятую, например в `qa.mjs progress step --evidence` (MONO-1297)
+
 ## [0.95.0] - 2026-12-26
 
 <!-- fragment: MONO-1271 sha256:90eb153bc25ce9c770c9ab0ba507b1670befd85c196ba685b89df527cc3f651f -->
