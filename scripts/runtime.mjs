@@ -1633,6 +1633,9 @@ export function verificationEnvironment(env = process.env) {
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
+    "TMUX",
+    "TERM_PROGRAM",
+    "SSH_TTY",
   ]) delete isolated[key];
   return isolated;
 }

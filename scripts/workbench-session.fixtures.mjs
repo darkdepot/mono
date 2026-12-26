@@ -481,6 +481,7 @@ test('MONO-1079: host selection uses passed context without ps/lsof/codesign and
   assert.equal(runHost({ CLAUDE_DESKTOP: '1' }).stdout.trim(), 'desktop');
   assert.equal(runHost({ TERM_PROGRAM: 'Apple_Terminal' }).stdout.trim(), 'cli');
   assert.equal(runHost({ TMUX: '/tmp/tmux-1/default,1,0' }).stdout.trim(), 'cli');
+  assert.equal(runHost({ SSH_TTY: '/dev/ttys999' }).stdout.trim(), 'cli');
   assert.equal(runHost({ CLAUDE_SESSION_ID: session }).stdout.trim(), 'workbench');
   assert.equal(runHost({ ANTIGRAVITY_CONVERSATION_ID: session }).stdout.trim(), 'workbench');
   // Outside a registered/worker directory, session env does not force workbench.

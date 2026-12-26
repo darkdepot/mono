@@ -739,3 +739,18 @@ test('MONO-1170 #4: Claude entrypoint reads CLAUDE_CODE_SESSION_ID after CLAUDE_
   assert.equal('CLAUDE_SESSION_ID' in scrubbed, false);
   assert.equal('CLAUDE_CODE_SESSION_ID' in scrubbed, false);
 });
+
+test('MONO-1332: verificationEnvironment strips TMUX, TERM_PROGRAM, and SSH_TTY', () => {
+  const scrubbed = verificationEnvironment({
+    PATH: '/usr/bin',
+    HOME: '/tmp/mono-home',
+    TMUX: '1',
+    TERM_PROGRAM: 'ghostty',
+    SSH_TTY: '/dev/ttys999',
+  });
+  assert.equal('TMUX' in scrubbed, false);
+  assert.equal('TERM_PROGRAM' in scrubbed, false);
+  assert.equal('SSH_TTY' in scrubbed, false);
+  assert.equal(scrubbed.PATH, '/usr/bin');
+  assert.equal(scrubbed.HOME, '/tmp/mono-home');
+});
