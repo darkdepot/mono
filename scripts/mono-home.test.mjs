@@ -569,9 +569,9 @@ test('MONO-1295: watcher refuses symlinked product folder without writing outsid
     env, stdio: ['ignore', 'pipe', 'pipe'],
   });
   try {
-    // Wait until the first legitimate pulse is written.
+    // The pulse opens a scan and the halt event follows it: swapping between them would test a scan already running.
     const deadline = Date.now() + 10_000;
-    while (!fs.existsSync(path.join(liveDir, 'watcher.json')) && Date.now() < deadline) {
+    while (!fs.existsSync(path.join(liveDir, 'events.jsonl')) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     assert.equal(fs.existsSync(path.join(liveDir, 'watcher.json')), true, 'legitimate watcher writes watcher.json on symlinked ~/.mono');
