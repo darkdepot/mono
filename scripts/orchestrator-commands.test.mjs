@@ -370,6 +370,18 @@ test("MONO-612 QA CLI automatically detects the Save difference and records an a
   assert.equal(row.head, undefined);
 });
 
+test("MONO-956 QA CLI compares a Capy page design like Paper", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-screen-cli-")), issue = "MONO-999";
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const design = screenDesignFixture(path.join(root, "snapshot"), issue, { tool: "page" });
+  const build = design.capture(root, "a".repeat(40), actual => { actual.children[1].text = "Save"; });
+  const cli = (...args) => spawnSync(process.execPath, [path.join(checkout, "scripts/orchestrator/qa.mjs"), ...args], { encoding: "utf8" });
+  const compare = tool => JSON.parse(pass(cli("screen-compare", "--approved", path.join(root, "snapshot/design/01-settings-default.json"),
+    "--build", build.screens[0].composition, "--tool", tool))).differences;
+  assert.ok(compare("page").length);
+  assert.deepEqual(compare("page"), compare("paper"));
+});
+
 const fixtureProcessExists = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; }
 };
