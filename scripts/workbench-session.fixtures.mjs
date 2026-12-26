@@ -1357,6 +1357,9 @@ test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to 
 
 test('MONO-1226: an Antigravity QA session in Workbench runs its pass from open to a confirmed publication', t => {
   const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] } });
+  const tools = path.join(f.home, 'tools');
+  writeVideoTools(tools);
+  f.env.PATH = tools + path.delimiter + (f.env.PATH ?? '');
   assert.equal(fs.existsSync(path.join(f.home, '.claude')), false);
   const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
   const agyQa = path.join(f.agyPack, 'scripts/orchestrator/qa.mjs');
