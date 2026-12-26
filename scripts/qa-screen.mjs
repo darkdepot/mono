@@ -220,6 +220,60 @@ function readComposition(design, name) {
   return approved;
 }
 
+function collectObjectPaths(value, prefix, points, { skipTokenAliases = false } = {}) {
+  points.add(prefix);
+  if (!object(value)) return;
+  for (const [key, nested] of Object.entries(value)) {
+    if (skipTokenAliases && key.endsWith('_token') && owns(value, key.slice(0, -6))) continue;
+    collectObjectPaths(nested, `${prefix}/${key}`, points, { skipTokenAliases });
+  }
+}
+
+function compositionPoints(approved, { paper = false } = {}) {
+  assertComposition(approved, 'approved composition', { paper });
+  const points = new Set(['screen', 'state']);
+  if (approved.layout !== undefined) collectObjectPaths(approved.layout, 'screen/layout', points, { skipTokenAliases: true });
+  for (const state of Object.keys(approved.unavailable_states ?? {})) points.add(`unavailable_states/${state}`);
+  for (const [token, value] of Object.entries(approved.tokens)) collectObjectPaths(value, `tokens/${token}`, points);
+  if (paper) {
+    const texts = visibleText(approved.children, 'children', () => {});
+    points.add('texts/count');
+    texts.forEach((entry, index) => {
+      points.add(`texts/${index + 1}`);
+      if (entry.node.layout !== undefined) collectObjectPaths(entry.node.layout, `${entry.point}/layout`, points, { skipTokenAliases: true });
+    });
+  } else {
+    const visit = (children, prefix) => {
+      points.add(`${prefix}/count`);
+      children.forEach((node, index) => {
+        const child = `${prefix}/${index + 1}`;
+        points.add(`${child}/kind`);
+        if (node.text !== undefined) points.add(`${child}/text`);
+        if (node.component !== undefined) points.add(`${child}/component`);
+        if (node.props !== undefined) collectObjectPaths(node.props, `${child}/props`, points);
+        if (node.layout !== undefined) collectObjectPaths(node.layout, `${child}/layout`, points, { skipTokenAliases: true });
+        visit(node.children ?? [], child);
+      });
+    };
+    visit(approved.children, 'children');
+  }
+  return [...points];
+}
+
+export function designScreenPoints(design) {
+  const byScreen = new Map();
+  if (!design?.composition) return byScreen;
+  for (const name of design.imagesList) {
+    const approved = readComposition(design, name);
+    const paper = design.tool === 'paper' || approved.source?.paper_file !== undefined || approved.tool === 'paper';
+    const entry = byScreen.get(approved.screen) ?? { states: new Set(), points: new Set() };
+    entry.states.add(approved.state);
+    for (const point of compositionPoints(approved, { paper })) entry.points.add(`${approved.state}/${point}`);
+    byScreen.set(approved.screen, entry);
+  }
+  return byScreen;
+}
+
 export function selectedScreenFiles(design, files, { explicit = false } = {}) {
   if (files === undefined && (!explicit || design.imagesList.length === 1)) return design.imagesList;
   need(Array.isArray(files) && files.length > 0 && new Set(files).size === files.length
@@ -233,7 +287,7 @@ export function compareScreens(design, input, { head, accepted = [], evidenceRoo
     'result must name the current head and approved image fingerprint');
   need(Array.isArray(input.screens) && input.screens.length === selected.length, 'each selected PNG needs a comparison');
   const approvedKeys = new Set(accepted.map(screenFindingKey)), byImage = new Map(input.screens.map(entry => [entry?.image, entry]));
-  const result = { screens: [], holding: [], noise: [], accepted: [], notes: [] };
+  const result = { screens: [], holding: [], noise: [], accepted: [], unmatchedAccepted: [], notes: [] };
   for (const name of selected) {
     const entry = byImage.get(name);
     need(entry && text(entry.screen) && text(entry.state), `comparison needs screen and state for ${name}`);
@@ -290,6 +344,18 @@ export function compareScreens(design, input, { head, accepted = [], evidenceRoo
       (approvedKeys.has(screenFindingKey(row)) ? result.accepted : result.holding).push(row);
     }
     result.screens.push(comparison);
+  }
+  if (result.holding.length) {
+    const matchedKeys = new Set(result.accepted.map(screenFindingKey));
+    const checkedScreens = new Set(result.screens.map(entry => entry.screen));
+    const seenUnmatched = new Set();
+    for (const entry of accepted) {
+      if (entry.decision !== 'accept' || (entry.issue !== undefined && entry.issue !== design.issue) || !checkedScreens.has(entry.screen)) continue;
+      const key = screenFindingKey(entry);
+      if (matchedKeys.has(key) || seenUnmatched.has(key)) continue;
+      seenUnmatched.add(key);
+      result.unmatchedAccepted.push({ screen: entry.screen, point: entry.point, description: entry.description });
+    }
   }
   return result;
 }

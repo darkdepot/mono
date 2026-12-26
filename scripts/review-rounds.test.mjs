@@ -538,6 +538,134 @@ test("MONO-612 approved screens require a comparison; accepted findings and nois
   assert.equal(holdOf(f, "c").state, "waiting", "the gate refuses a changed build artifact");
 });
 
+test("MONO-1309: acceptScreenRemark warns on unknown points without blocking, stays silent on accepted repeats, and screen-check filters unmatchedAccepted", t => {
+  const f = screenAttempt("mono-1309-screen-point-"), issue = "MONO-999";
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  fs.unlinkSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"));
+  const design = screenDesignFixture(path.join(path.dirname(f.pins.file), "snapshot"), issue);
+  const item = { id: "L", source: "design", kind: "look", artboard: "settings", mode: "default", expectation: "Settings matches." };
+  const padding = { point: "card/padding", description: "Card padding is 24px instead of 16px.", kind: "visible" };
+  const labelDesc = 'Ожидалось "Save changes". Получено "Save".';
+
+  // 1. Original bug without <state>/: saves the record and warns with <state>/<point> and the matching point.
+  const withoutState = acceptScreenRemark(f.root, issue, {
+    screen: "Settings",
+    point: "children/2/props/label",
+    description: labelDesc,
+    decision: "accept",
+    reason: "Forgot state prefix.",
+  });
+  assert.equal(withoutState.status, "принято");
+  assert.match(withoutState.warning ?? "", /<state>\/<point>.*default\/children\/2\/props\/label/u);
+  assert.equal(readRemarks(f.root, issue).length, 1);
+  assert.equal(readRemarks(f.root, issue)[0].warning, undefined, "warning is not persisted to remarks.json");
+
+  // 2. A point that exists only in the build (not in the approved snapshot) is still saved with a warning.
+  const buildOnly = acceptScreenRemark(f.root, issue, {
+    screen: "Settings",
+    point: "default/children/2/props/extraBuildProp",
+    description: "Extra prop in build.",
+    decision: "accept",
+    reason: "Build-only field.",
+  });
+  assert.equal(buildOnly.status, "принято");
+  assert.match(buildOnly.warning ?? "", /<state>\/<point>/u);
+
+  // 3. update-design and another-screen remarks must not produce noise in screen-check.
+  acceptScreenRemark(f.root, issue, {
+    screen: "Settings",
+    point: "default/screen/layout/padding",
+    description: "Updated mockup padding.",
+    decision: "update-design",
+    reason: "Mockup updated.",
+    link: "https://example.test/design/settings",
+  });
+  acceptScreenRemark(f.root, issue, {
+    screen: "OtherScreen",
+    point: "default/title",
+    description: "Other screen.",
+    decision: "accept",
+    reason: "Another screen.",
+  });
+
+  // 4. Holding screen-check reports only THIS task's unmatched decision:"accept" remarks on checked screens.
+  writeScreenItems(sha("a"), [item], f.pins);
+  const held = writeScreenFindings(sha("a"), {
+    items: f.findings([{ id: "L", outcome: "holds", actual: padding.description, evidence: ["settings.png"] }]),
+    comparison: design.capture(f.root, sha("a"), actual => { actual.children[1].props.label = "Save"; }, [padding]),
+  }, "host report", f.pins);
+  assert.equal(held.outcome, "mismatches");
+  assert.deepEqual(
+    held.unmatchedAccepted.map(({ screen, point }) => `${screen}/${point}`),
+    ["Settings/children/2/props/label", "Settings/default/children/2/props/extraBuildProp"],
+  );
+  assert.match(holdOf(f, "a").reason, /unmatched accepted: Settings\/children\/2\/props\/label/);
+  assert.doesNotMatch(holdOf(f, "a").reason, /screen\/layout\/padding|OtherScreen/);
+
+  // Missing state prefix against holding visual finding also saves and warns with default/card/padding.
+  const visualWithoutState = acceptScreenRemark(f.root, issue, {
+    screen: "Settings",
+    point: "card/padding",
+    description: padding.description,
+    decision: "accept",
+    reason: "Visual finding without state.",
+  });
+  assert.equal(visualWithoutState.status, "принято");
+  assert.match(visualWithoutState.warning ?? "", /<state>\/<point>.*default\/card\/padding/u);
+
+  // 5. Accept the real holding points -> next screen-check passes with NO holding mismatches and NO unmatchedAccepted noise.
+  const realVisual = acceptScreenRemark(f.root, issue, {
+    screen: "Settings",
+    point: "default/card/padding",
+    description: padding.description,
+    decision: "accept",
+    reason: "Accepted visual difference.",
+  });
+  assert.equal(realVisual.warning, undefined);
+  const realLabel = acceptScreenRemark(f.root, issue, {
+    screen: "Settings",
+    point: "default/children/2/props/label",
+    description: labelDesc,
+    decision: "accept",
+    reason: "Accepted wording.",
+  });
+  assert.equal(realLabel.warning, undefined);
+
+  writeScreenItems(sha("b"), [item], f.pins, { recheck: ["L"] });
+  const passed = writeScreenFindings(sha("b"), {
+    items: f.findings([{ id: "L", outcome: "passed", evidence: ["settings.png"] }]),
+    comparison: design.capture(f.root, sha("b"), actual => { actual.children[1].props.label = "Save"; }, [padding]),
+  }, "host report b", f.pins);
+  assert.equal(passed.outcome, "passed");
+  assert.equal(passed.unmatchedAccepted, undefined, "no unmatchedAccepted noise when nothing is holding");
+  assert.deepEqual(passed.screenComparison.unmatchedAccepted, []);
+
+  // 6. Repeating an already-accepted point (even after it left screenRounds.holding) emits no warning.
+  const repeat = acceptScreenRemark(f.root, issue, {
+    screen: "Settings",
+    point: "default/card/padding",
+    description: padding.description,
+    decision: "accept",
+    reason: "Repeated acceptance.",
+  });
+  assert.equal(repeat.status, "принято");
+  assert.equal(repeat.warning, undefined);
+
+  // 7. Without any snapshot yet, acceptScreenRemark saves with a warning and keeps remarks.json clean.
+  const noSnapshotRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-1309-no-snap-"));
+  t.after(() => fs.rmSync(noSnapshotRoot, { recursive: true, force: true }));
+  const warned = acceptScreenRemark(noSnapshotRoot, "MONO-998", {
+    screen: "Settings",
+    point: "card/padding",
+    description: padding.description,
+    decision: "accept",
+    reason: "Recorded before snapshot exists.",
+  });
+  assert.equal(warned.status, "принято");
+  assert.match(warned.warning ?? "", /нет.*снимк.*<state>\/<point>/iu);
+  assert.equal(readRemarks(noSnapshotRoot, "MONO-998")[0].warning, undefined);
+});
+
 test("MONO-612 early polish reads the source task acceptance from its bound design", t => {
   const f = screenAttempt("mono-screen-polish-"), issue = "MONO-999", original = "MONO-998";
   t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));

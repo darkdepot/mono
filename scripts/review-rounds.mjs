@@ -1595,7 +1595,7 @@ function writeFindings(head, findings, report, pins, now, design) {
     throw new Error("screen check: the comparison is already recorded on this head");
   const comparisonInput = same?.comparison ?? findings.comparison;
   const issue = issueOf(pins.file), root = screenRoot(pins);
-  const accepted = design && comparisonInput ? screenRemarkIssues(design).flatMap(key => acceptedScreenRemarks(root, key)) : [];
+  const accepted = design && comparisonInput ? screenRemarkIssues(design).flatMap(key => acceptedScreenRemarks(root, key).map(row => key !== issue ? { ...row, issue: key } : row)) : [];
   const comparison = design ? comparisonInput ? assessScreens(pins, design, comparisonInput, head, list, ordered, accepted) : null : undefined;
   const captureDigest = comparison ? screenCaptureDigest(comparison) : null;
   if (same?.comparison && same.captureDigest !== captureDigest) throw new Error("screen check: the recorded screen evidence changed");
@@ -1620,7 +1620,11 @@ function writeFindings(head, findings, report, pins, now, design) {
     ...(comparisonInput ? { comparison: comparisonInput, captureDigest } : {}),
     request: same?.request ?? request, checks: [...(same?.checks ?? []), { recordedAt: now, report, findings: entries.length }], recordedAt: now });
   return { file, outcome, unfinished, holding, missingModes, remarks: added,
-    ...(comparison ? { screenComparison: comparison, screenDecisions: decisions } : {}) };
+    ...(comparison ? {
+      screenComparison: comparison,
+      screenDecisions: decisions,
+      ...(comparison.unmatchedAccepted?.length ? { unmatchedAccepted: comparison.unmatchedAccepted } : {}),
+    } : {}) };
 }
 // The collector's note that a round waits for the host's screen check, in the host-owned ledger (outside worker
 // grants); the watcher reports it as EVENT:screen-check until the collector removes it.
@@ -1972,7 +1976,7 @@ export function readScreenCheck(head, binding) {
       if (!result.results.every(entry => ids.has(entry?.id) && SCREEN_ITEM_OUTCOMES.includes(entry.outcome))) return null;
       const design = approvedScreenDesign(binding);
       const root = screenRoot(binding), issue = issueOf(binding.file);
-      const accepted = design && result.comparison ? screenRemarkIssues(design).flatMap(key => acceptedScreenRemarks(root, key)) : [];
+      const accepted = design && result.comparison ? screenRemarkIssues(design).flatMap(key => acceptedScreenRemarks(root, key).map(row => key !== issue ? { ...row, issue: key } : row)) : [];
       const comparison = design ? result.comparison ? assessScreens(binding, design, result.comparison, head, list, result.results, accepted) : null : undefined;
       if (comparison && result.captureDigest !== screenCaptureDigest(comparison)) return null;
       const verdict = screenVerdict(list, result.results, comparison);
@@ -2004,7 +2008,10 @@ export function screenCheckHold({ pins, binding, spent, head }) {
 }
 function holdingSummary(result) {
   const rows = [...(result.holding ?? []), ...screenHoldingDetails(result.screenComparison?.holding ?? [])];
-  return rows.length ? `; holding: ${rows.slice(0, 20).join(", ")}` : "";
+  const unmatched = (result.screenComparison?.unmatchedAccepted ?? []).slice(0, 10)
+    .map(row => `${row.screen}/${row.point}`);
+  return (rows.length ? `; holding: ${rows.slice(0, 20).join(", ")}` : "")
+    + (unmatched.length ? `; unmatched accepted: ${unmatched.join(", ")}` : "");
 }
 
 export function validRoundRequest(round) {
