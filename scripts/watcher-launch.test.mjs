@@ -349,6 +349,28 @@ test('MONO-1275: a taken-back branch behind origin fast-forwards before the laun
   } finally { await f.cleanup(); }
 });
 
+test('MONO-1275: taking a branch back never overwrites an ignored file in the open worktree', async () => {
+  const f = fixture();
+  try {
+    pulse(f.root);
+    const branch = 'sasha/mono-999-taken-over', other = path.join(f.scratch, 'other');
+    pass(f.run('git', ['branch', branch])); pass(f.run('git', ['push', '-q', 'origin', branch]));
+    const first = JSON.parse(pass(f.dispatch('--branch', branch)));
+    await stopped(first.pid);
+    const worktree = read(first.pins.file).worktree, kept = path.join(worktree, '.orchestrator', 'options.txt');
+    put(kept, 'LOCAL fixture\n');
+    const head = pass(f.run('git', ['rev-parse', 'HEAD'], worktree));
+    pass(f.run('git', ['clone', '-q', '-b', branch, path.join(f.scratch, 'origin.git'), other]));
+    put(path.join(other, '.gitignore'), '.worktrees/\n'); put(path.join(other, '.orchestrator', 'options.txt'), 'REMOTE fixture\n');
+    pass(f.run('git', ['add', '.'], other)); pass(f.run('git', ['commit', '-q', '-m', 'other side'], other)); pass(f.run('git', ['push', '-q'], other));
+    await f.retire();
+    const again = f.dispatch('--branch', branch);
+    if (again.status === 0) await stopped(JSON.parse(again.stdout).pid);
+    assert.equal(fs.readFileSync(kept, 'utf8'), 'LOCAL fixture\n');
+    assert.equal(pass(f.run('git', ['rev-parse', 'HEAD'], worktree)), head);
+  } finally { await f.cleanup(); }
+});
+
 test('explicit owner halt after launch preparation and before resume still stops launch', async t => {
   for (const mode of ['spawn', 'resume']) await t.test(mode, async () => {
     const f = fixture();
