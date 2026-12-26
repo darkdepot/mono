@@ -90,7 +90,7 @@ QA на Claude, GPT и Antigravity идёт обычной сессией, ко�
 3. **Запуск**: `spawn_agent` с `relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target` (программа) и `model` (`id`) из списка, `effort` роли. Свою копию продукта QA создаст сама через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
    - прочитать целиком и выполнить `<корень>/skills/qa/SKILL.md` и этот раздел, скрипты Mono запускать только из этого корня;
-   - корень пака, `root`, `config`, ссылка на задачу, её `issueId` и `projectId`, `head`, `base`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки, если она идёт, для `mobile` id заявки `sim-seats.mjs hold`;
+   - корень пака (для Antigravity это `packRoots.antigravity` из `$(node <корень>/scripts/mono-home.mjs installer)/workbench/ready.json`; его же печатает `node <корень>/scripts/workbench-install.mjs` в самой сессии, папка `~/.mono/releases/<sha>` там не подходит), `root`, `config`, ссылка на задачу, её `issueId` и `projectId`, `head`, `base`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки, если она идёт, для `mobile` id заявки `sim-seats.mjs hold`;
    - тестовый адрес, аккаунт и пространство из рецепта и строка «Никаких тестовых записей на боевом»;
    - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
 4. **Архив**: после ответа сессии проверь результат `confirm-publication` и комментарий в Linear, затем вызови `archive_agent` с `stop: true`. Не опубликовано: напиши в ту же сессию через `message_agent`, в архив не убирай. Перепроверка новой сборки идёт новой сессией.
@@ -114,7 +114,7 @@ copy --launch-id <launch.id> --source <checkout продукта>
 progress step --launch-id <launch.id> --pass <progress.pass> --item <id> --result <исход> --evidence <файл,файл>
 publish --launch-id <launch.id> --part report --file <отчёт.json>
 progress settle --launch-id <launch.id> --config <config> [--ship-report <файл>]
-publication-body --launch-id <launch.id>
+publication-body --launch-id <launch.id> > <тело.md>
 confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <файл> --attachment-id <id> --downloaded-file <файл>
 ```
 
@@ -122,7 +122,11 @@ confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <фа�
 2. Подготовь ожидания по [правилам выше](#worker-and-qa-assignments) (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани их.
 3. Возьми свои модель и усилие из `agent-launch.mjs recorded` ([как найти журнал](#модель-этапа)) и открой проход. В Antigravity Workbench журнала с моделью нет: передавай `--family antigravity` без `--model` и `--effort` — проход откроется на выбранной модели с пометкой «выбрано, не подтверждено». Вне Workbench (`agy -p --output-format stream-json`) id разговора и модель берутся из события `init` (`agent-launch.mjs recorded --log <файл>`), продолжение ключом `--conversation`. Из ответа возьми `launch.id`, `launch.mainVideo` и `progress.pass`. Для `no-behavior` вместо `--main-video` передай `--video-omission-reason <причина>`. Если `open` отказал из-за модели или усилия, рецепт не запускай и верни текст отказа: оркестратор откроет новую сессию на названной модели и усилии, а эту уберёт в архив.
 4. Проведи рецепт сам по [QA recipes](qa-recipes.md): `terminal`, `web`, `mobile` или `macos`. Запись клади в `evidenceRoot` и переведи: `qa.mjs video --from <запись> --to <launch.mainVideo>` (отдельная команда, без общих `--root`, `--issue`, `--head`, `--scope`).
-5. Сохрани отчёт и закрой проход. Дальше иди только при `action: closed`; при `waiting` исправь названную причину и повтори `settle`. Опубликуй комментарий с телом из `publication-body` и главное видео в ресурсах задачи, прочитай их обратно, скачай видео и подтверди.
+5. Сохрани отчёт и закрой проход. Дальше иди только при `action: closed`; при `waiting` исправь названную причину и повтори `settle`. Вывод `publication-body` перенаправь в файл: длинный вывод на экране обрезается. Опубликуй комментарий с телом из этого файла и главное видео в ресурсах задачи, прочитай их обратно, скачай видео и подтверди. Если большой ответ `RetrieveEntities` сохранился в файл, достань из него полное тело комментария в файл для `--body-file`:
+
+   ```sh
+   ruby -EUTF-8 -ryaml -rdate -e 'p=->s{YAML.safe_load(s,permitted_classes:[Time,Date])};d=p.(File.read(ARGV[0]));d=p.(d[0]["text"]) if d.is_a?(Array)&&d[0].is_a?(Hash)&&d[0]["text"];c=d.dig("entities",0,"comments");print (c.is_a?(Hash)?c["items"]:c).find{|x|x["id"]==ARGV[1]}["body"]' "<файл ответа>" "<comment-id>" > "<тело-из-linear.md>"
+   ```
 6. Для `no-behavior` команд `progress` нет, проход закрывает сам отчёт. Комментарий идёт без вложения, `confirm-publication` без `--attachment-id` и `--downloaded-file`, с `--ship-report <файл>`, если отчёт Ship есть.
 
 После остановки сначала выполни `check-owner --launch-id <launch.id>` с аргументами `open` без видео. Затем:
