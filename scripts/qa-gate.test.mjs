@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { validateQaConfig } from './qa-recipe.mjs';
+import { qaRecipeMode, validateQaConfig } from './qa-recipe.mjs';
 import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate, testerMode, ungatedTester, TESTER_LINES } from './qa-gate.mjs';
 import { openQaPass, startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
@@ -777,10 +777,18 @@ test('MONO-528 qa.seats: a whole number of seats only for mobile, not part of th
   assert.equal(qaRecipeDigest({ ...seats, qa: { ...seats.qa, seats: 1 } }), qaRecipeDigest(mobile));
   for (const bad of [0, -1, 1.5, '3', null, true])
     assert.throws(() => qaRecipeSource({ ...mobile, qa: { ...mobile.qa, seats: bad } }), /qa: seats must be a whole number of simulator seats, 1 or more/, `seats ${JSON.stringify(bad)}`);
-  for (const mode of ['web', 'terminal']) {
-    const qa = { ...f.config.qa, mode, ...(mode === 'terminal' ? { start: 'node cli.mjs' } : {}), seats: 2 };
+  for (const mode of ['web', 'terminal', 'macos']) {
+    const start = mode === 'web' ? f.config.qa.start : mode === 'terminal' ? 'node cli.mjs' : 'xcodebuild test';
+    const qa = { ...f.config.qa, mode, start, seats: 2 };
     assert.throws(() => qaRecipeSource({ ...f.config, qa }), new RegExp(`seats applies only to mode mobile.*mode ${mode}`));
   }
+  const macos = { ...f.config, qa: { ...f.config.qa, mode: 'macos', start: 'xcodebuild test -scheme App' } };
+  assert.equal(qaRecipeSource(macos), 'config', 'mode macos is valid without $QA_PORT');
+  assert.equal(qaRecipeMode(macos), 'macos');
+  assert.notEqual(qaRecipeDigest(macos), qaRecipeDigest(mobile));
+  assert.throws(() => qaRecipeSource({ ...f.config, qa: { ...f.config.qa, mode: 'mobile', start: 'xcodebuild test' } }), /start must use the assigned \$QA_PORT/);
+  assert.throws(() => qaRecipeSource({ ...f.config, qa: { ...f.config.qa, mode: 'web', start: 'serve' } }), /start must use the assigned \$QA_PORT/);
+  assert.throws(() => qaRecipeSource({ ...f.config, qa: { ...f.config.qa, mode: 'desktop', start: 'run' } }), /mode must be web, terminal, mobile or macos/);
   // forbiddenActions is the stand's contract: changing it changes the fingerprint (the next pass is full).
   assert.notEqual(qaRecipeDigest({ ...seats, qa: { ...seats.qa, forbiddenActions: [...seats.qa.forbiddenActions, 'Do not stop a neighbour run'] } }), qaRecipeDigest(seats));
 });

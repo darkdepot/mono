@@ -41,7 +41,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   };
   const recipe = { mode, install: ["printf '%s\\n' 'install exact ; $literal'"],
     ready: { command: "printf 'ready: '; git rev-parse HEAD", identity: 'copy SHA' },
-    start: recipeStart?.(root) ?? (mode === 'terminal' ? "printf '%s\\n' \"start exact with a ' and a \\\$literal\"" : 'fixture $QA_PORT'),
+    start: recipeStart?.(root) ?? (['terminal', 'macos'].includes(mode) ? "printf '%s\\n' \"start exact with a ' and a \\\$literal\"" : 'fixture $QA_PORT'),
     data: { source: 'synthetic', description: 'local fixture' }, forbiddenActions: ['external writes'],
     skills: { indexFile: 'evals/index.json', hosts: ['claude', 'codex'], perChange: false } };
   const config = { projectName: 'QA Fixture', qa: { ...recipe, beforeMerge: true },
@@ -597,13 +597,29 @@ test('MONO-585: mismatched effort and invalid certificates leave no accepted rep
   }
 });
 
-test('MONO-1081: web and mobile QA configs in origin/main are accepted by launch-gpt without a terminal-only gate', t => {
-  for (const mode of ['web', 'mobile']) {
+test('MONO-1081: web, mobile and macos QA configs in origin/main are accepted by launch-gpt without a terminal-only gate', t => {
+  for (const mode of ['web', 'mobile', 'macos']) {
     const f = fixture(t, { mode, kind: 'no-behavior' });
     const result = success(f.launch({}, ['--video-omission-reason', 'No visual change']));
     assert.equal(result.verdict, 'passed');
     assert.equal(result.publication.commentId, 'comment-from-publisher');
   }
+});
+
+test('MONO-1291: full macos QA runs without assigning QA_PORT and finishes passed', t => {
+  const f = fixture(t, {
+    mode: 'macos',
+    kind: 'behavior',
+    recipeStart: () => 'node -e \'if (process.env.QA_PORT !== undefined) process.exit(2); console.log("macos-no-port=ok");\'',
+  });
+  const outcome = success(f.launch());
+  assert.equal(outcome.verdict, 'passed');
+  const call = f.read(f.modelCalls);
+  assert.equal(call.inputs.recipe.qaPort, undefined);
+  assert.equal(call.inputs.recipe.record, 0);
+  assert.match(fs.readFileSync(call.inputs.recipe.transcript, 'utf8'), /macos-no-port=ok/);
+  assert.equal(f.confirm(outcome).launchId, outcome.launch.id);
+  assert.equal(f.gate().state, 'passed');
 });
 
 test('MONO-1081 regression (Astra #758 round 2 item 3): full web and mobile QA assign a loopback QA_PORT and finish passed', t => {

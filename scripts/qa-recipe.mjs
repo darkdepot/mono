@@ -40,15 +40,15 @@ export function validateQaConfig(qa, config = {}) {
   if (Object.hasOwn(qa, 'screenCheck')) need(typeof qa.screenCheck === 'boolean', 'screenCheck must be boolean');
   if (screenHostConflict({ ...config, qa })) throw new Error(SCREEN_HOST_CONFLICT);
   if (!hasQaRecipe(qa)) return qa;
-  need(['web', 'terminal', 'mobile'].includes(qa.mode), 'mode must be web, terminal or mobile');
+  need(['web', 'terminal', 'mobile', 'macos'].includes(qa.mode), 'mode must be web, terminal, mobile or macos');
   // MONO-528 (U1): the simulator seats the product's stand offers; absent is one seat. Only a mobile stand takes seats.
   if (Object.hasOwn(qa, 'seats')) {
-    need(qa.mode === 'mobile', `seats applies only to mode mobile (web and terminal checks take no simulator seat); remove it for mode ${qa.mode}`);
+    need(qa.mode === 'mobile', `seats applies only to mode mobile (web, terminal and macos checks take no simulator seat); remove it for mode ${qa.mode}`);
     need(Number.isSafeInteger(qa.seats) && qa.seats >= 1, 'seats must be a whole number of simulator seats, 1 or more');
   }
   need(Array.isArray(qa.install) && qa.install.every(text), 'install must be an array of commands (empty when no installation is needed)');
   need(text(qa.start), 'start is required');
-  if (qa.mode !== 'terminal') need(/\$(?:QA_PORT(?![A-Za-z0-9_])|\{QA_PORT\})/.test(qa.start), 'start must use the assigned $QA_PORT');
+  if (qa.mode === 'web' || qa.mode === 'mobile') need(/\$(?:QA_PORT(?![A-Za-z0-9_])|\{QA_PORT\})/.test(qa.start), 'start must use the assigned $QA_PORT');
   need(object(qa.ready) && Object.keys(qa.ready).every(key => ['command', 'identity'].includes(key))
     && text(qa.ready.command) && text(qa.ready.identity), 'ready requires command and copy identity proof');
   need(object(qa.data) && Object.keys(qa.data).every(key => ['source', 'description'].includes(key))
@@ -96,5 +96,5 @@ export function qaRecipeMode(config) {
 function registryRecipeMode(product) {
   const lines = fs.readFileSync(QA_REGISTRY, 'utf8').split('\n');
   const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${product} -->`)).reverse().find(line => /^## /.test(line));
-  return /^## (web|terminal|mobile):/.exec(heading ?? '')?.[1] ?? null;
+  return /^## (web|terminal|mobile|macos):/.exec(heading ?? '')?.[1] ?? null;
 }
