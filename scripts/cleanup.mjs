@@ -29,6 +29,9 @@ const DRAFTS_DIR = ".orchestrator";
 
 // Nothing but folders at any depth; a folder that cannot be read counts as holding something.
 const isEmptyDir = target => { try { return fs.readdirSync(target, { withFileTypes: true }).every(entry => entry.isDirectory() && isEmptyDir(path.join(target, entry.name))); } catch { return false; } };
+// Only what an interrupted verification or its tests leave (scripts/test-fixtures/decision-home.mjs), by exact name.
+const VERIFICATION_DIR = ".worktrees";
+const isVerificationRest = target => { try { return fs.readdirSync(target, { withFileTypes: true }).every(entry => entry.isDirectory() && /^v[A-Za-z0-9]{6}\.noindex$/u.test(entry.name)); } catch { return false; } };
 const isKnownFile = base => base === "next-env.d.ts" || base === ".DS_Store" || base.endsWith(".tsbuildinfo");
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
 const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
@@ -263,7 +266,7 @@ export function classifyIgnored(worktree) {
       continue;
     }
     if (!isDir && isKnownFile(base) && !st.isDirectory()) continue;
-    if (st.isDirectory() && (rel === DRAFTS_DIR || isEmptyDir(full))) continue;
+    if (st.isDirectory() && (rel === DRAFTS_DIR || isEmptyDir(full) || (rel === VERIFICATION_DIR && isVerificationRest(full)))) continue;
     unknown.push(rel);
   }
   return { ok: true, knownDirs, unknown };
