@@ -18,6 +18,7 @@ import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
 import { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { guardScratch, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 import { registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
+import { usableHostVerificationSandbox } from "./test-fixtures/host-verification-sandbox.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptsDir, "..");
@@ -269,6 +270,8 @@ test("MONO-1263: dispatch shows real spent rounds without refusing, and rounds.m
 
 test("MONO-1285: repeat round on the same commit keeps the voided round's verification log intact", async (t) => {
   const f = deliveryFixture(t, { risk: "risky" });
+  // macOS refuses a sandbox inside a sandbox, and the full suite on a Mac host already runs in one.
+  if (!usableHostVerificationSandbox(t, f.repo, fs.mkdtempSync(path.join(f.root, "probe-")))) return;
   const prevCache = process.env.MONO_SANDBOX_PROBE_CACHE;
   process.env.MONO_SANDBOX_PROBE_CACHE = path.join(f.root, "sandbox-probe.json");
   t.after(() => {
