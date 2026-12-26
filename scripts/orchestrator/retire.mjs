@@ -558,9 +558,7 @@ export function finalize(options, receipt, runtimeOptions = {}) {
   }, runtimeOptions.registryLockOptions);
   return summary(receipt);
 }
-// Check both the live entry and the crash-recovery plan under the same
-// locks, before signalling a process, moving reports or dropping an entry.
-// 0.73.0 pins already had the product, root and repository.
+// Resolves the deepest existing prefix of an absolute path via realpathSync; returns null on invalid paths, `..`, or broken links.
 function realPath(target) {
   if (typeof target !== "string" || !path.isAbsolute(target) || target.includes("\0") || target.split(path.sep).includes("..")) return null;
   const resolved = path.resolve(target);
@@ -573,6 +571,9 @@ function realPath(target) {
     if (p === path.dirname(p)) return resolved;
   }
 }
+// Check both the live entry and the crash-recovery plan under the same
+// locks, before signalling a process, moving reports or dropping an entry.
+// 0.73.0 pins already had the product, root and repository.
 function checkRetirement(owner, options, files, entry, plan) {
   const { root, issue, attempt } = options;
   const worktree = path.join(owner.productRoot, ".worktrees", issue);
@@ -632,16 +633,11 @@ function checkRetirement(owner, options, files, entry, plan) {
   if (entry?.attempt === attempt) allowed(canonical(entry) === canonical(plan.entry));
   for (const move of plan.moves) {
     const name = typeof move?.from === "string" ? path.basename(move.from) : "";
-    allowed(name.startsWith(issue + "-") && Object.entries(realSources).some(([place, realSource]) => {
-      const toDir = path.join(files.archive, place);
-      const expectedToDir = expectedUnder(root, realRoot, toDir);
-      return Boolean(expectedToDir) &&
-        path.join(path.dirname(move.from), name) === move.from &&
+    allowed(name.startsWith(issue + "-") && typeof move.to === "string" &&
+      path.join(path.dirname(move.from), name) === move.from && path.join(path.dirname(move.to), name) === move.to &&
+      Object.entries(realSources).some(([place, realSource]) =>
         realPath(path.dirname(move.from)) === realSource &&
-        typeof move.to === "string" &&
-        path.join(path.dirname(move.to), name) === move.to &&
-        realPath(path.dirname(move.to)) === expectedToDir;
-    }));
+        realPath(path.dirname(move.to)) === expectedUnder(root, realRoot, path.join(files.archive, place))));
   }
 }
 
