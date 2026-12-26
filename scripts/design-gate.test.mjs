@@ -289,3 +289,70 @@ for (const [previousNext, code] of [[undefined,'bad-record'],['tech-evaluation',
       assert.equal(check('tech','bad-record').stage,'mono:discovery');
     }
   }));
+
+test('MONO-1296: bad-record names missing field and comment/reply in incomplete Linear response', () => fixture(({ root, dump, home, config, change }) => {
+  const run = (command = 'design') => {
+    const args = [IDEA_GATE, command, '--mode', 'fresh', '--dump', dump, '--config', config,
+      ...(command === 'design' ? ['--design-dir', home] : [])];
+    const r = spawnSync(process.execPath, args, { encoding: 'utf8' });
+    const lines = r.stdout.trim().split('\n');
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.equal(lines.length, 2, r.stdout + r.stderr);
+    const parsed = JSON.parse(lines[1]);
+    assert.equal(parsed.code, 'bad-record', r.stdout);
+    return { line: lines[0], result: parsed };
+  };
+
+  // 1. RetrieveEntities reply without createdAt (default Comment ref shape in Linear).
+  const rawComments = JSON.parse(fs.readFileSync(path.join(dump, 'comments-1.json'), 'utf8')).comments;
+  const parentId = rawComments[1].id;
+  const replyId = 'reply-missing-date';
+  fs.writeFileSync(path.join(dump, 'comments-1.json'), JSON.stringify({
+    entities: [{
+      id: project,
+      entityName: 'Project',
+      trashed: false,
+      comments: {
+        page: { offset: 0, hasMore: false, totalCount: rawComments.length },
+        items: rawComments.map((c, idx) => idx === 1
+          ? { ...c, replies: [{ id: replyId, body: 'Ответ без даты' }] }
+          : c),
+      },
+    }],
+  }));
+  const replyFail = run('design');
+  assert.match(replyFail.line, /createdAt/);
+  assert.match(replyFail.line, new RegExp(replyId));
+  assert.match(replyFail.line, new RegExp(parentId));
+  assert.match(replyFail.result.detail ?? '', /createdAt/);
+  assert.match(replyFail.result.detail ?? '', new RegExp(replyId));
+
+  // 2. Top-level comment missing body in route/design check.
+  fs.writeFileSync(path.join(dump, 'comments-1.json'), JSON.stringify({
+    entities: [{
+      id: project,
+      entityName: 'Project',
+      trashed: false,
+      comments: rawComments.map((c, idx) => {
+        if (idx !== 0) return c;
+        const { body: _body, ...rest } = c;
+        return rest;
+      }),
+    }],
+  }));
+  const bodyFail = run('route');
+  assert.match(bodyFail.line, /body/);
+  assert.match(bodyFail.line, new RegExp(rawComments[0].id));
+  assert.match(bodyFail.result.detail ?? '', /body/);
+
+  // 3. Document missing updatedAt in prd.json.
+  fs.writeFileSync(path.join(dump, 'comments-1.json'), JSON.stringify({
+    entities: [{ id: project, entityName: 'Project', trashed: false, comments: rawComments }],
+  }));
+  change('prd.json', doc => { delete doc.updatedAt; });
+  const prdFail = run('design');
+  assert.match(prdFail.line, /updatedAt/);
+  assert.match(prdFail.line, /prd\.json/);
+  assert.match(prdFail.result.detail ?? '', /updatedAt/);
+  assert.ok(root);
+}));
