@@ -15,7 +15,7 @@ import {
   validateEvidenceGrants,
   withLockSync,
 } from './runtime.mjs';
-import { currentName, monoHome } from './mono-home.mjs';
+import { currentName, isMonoHomeName, monoHome } from './mono-home.mjs';
 
 export const mountParent = '/Users/Shared';
 export const mountName = /^\.mv[A-Za-z0-9]{6}$/;
@@ -195,7 +195,18 @@ export function protectedLocation(file, label, grants, { platform = process.plat
   if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0'))
     throw new Error(label + ' requires an absolute path');
   const pathCache = cache ?? grantIndex?.cache ?? createPathCache(platform);
+  const raw = path.resolve(file);
   const absolute = path.resolve(currentName(file));
+  if (absolute !== raw && (grantIndex || grants.length > 0)) {
+    const parts = raw.split(path.sep);
+    const idx = parts.findIndex(isMonoHomeName);
+    if (idx > 0) {
+      const linkParent = parts.slice(0, idx).join(path.sep) || path.sep;
+      const index = grantIndex ?? createGrantIndex(grants, { platform, cache: pathCache });
+      if (index.hasAncestorGrant(linkParent))
+        throw new Error(label + ' must have a real path without symlinks: ' + file);
+    }
+  }
   const name = SYSTEM_TMP_ALIAS && /^\/tmp(?=\/|$)/.test(absolute) ? '/private' + absolute
     : SYSTEM_VAR_ALIAS && /^\/var(?=\/|$)/.test(absolute) ? '/private' + absolute
     : absolute;
