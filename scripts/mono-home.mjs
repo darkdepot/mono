@@ -65,12 +65,21 @@ export function formerName(file) {
   return parts.join(path.sep);
 }
 
-// The same for every path inside a saved record. Records keep the names they were written with, so compare copies.
-export function currentNames(value) {
-  if (Array.isArray(value)) return value.map(currentNames);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, currentNames(item)]));
-  return currentName(value);
+// Every name a product folder could have when a digest was taken over it: now, before the move, or halfway, by the
+// update that finished an interrupted move.
+export function pastNames(folder) {
+  const former = formerName(folder);
+  return [...new Set([folder, former, path.join(path.dirname(folder), path.basename(former))])];
 }
+
+// The same for every path inside a saved record. Records keep the names they were written with, so compare copies.
+const renamed = (value, rename) => {
+  if (Array.isArray(value)) return value.map(item => renamed(item, rename));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, renamed(item, rename)]));
+  return typeof value === 'string' ? rename(value) : value;
+};
+export const currentNames = value => renamed(value, currentName);
+export const formerNames = value => renamed(value, formerName);
 export const samePath = (a, b) => currentName(a) === currentName(b);
 export const sameRecord = (a, b) => isDeepStrictEqual(currentNames(a ?? null), currentNames(b ?? null));
 
@@ -80,6 +89,59 @@ export function linkShortName(home) {
   try {
     if (fs.lstatSync(old).isDirectory() && !fs.lstatSync(name, { throwIfNoEntry: false })) fs.symlinkSync(PAIRS[0][1], name);
   } catch { /* the old name keeps working */ }
+}
+
+// Renames the old folder to the short name in one step, never a copy, and leaves a link under the old name.
+function takeShortName(dir, [name, old]) {
+  const next = path.join(dir, name), from = path.join(dir, old), linked = linksTo(next, from);
+  if (linked) fs.unlinkSync(next);
+  try { fs.renameSync(from, next); } catch (error) {
+    if (linked) fs.symlinkSync(old, next);
+    if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes(error.code)) return false;
+    throw error;
+  }
+  fs.symlinkSync(name, from);
+  return true;
+}
+
+// Brings the data folder to its short name and finishes a move that was interrupted at any point. `blocked` is asked
+// right before the first rename and returns the reason to leave the folder where it is this time, or null.
+// Returns { state }: moved, done, later (with `reason`), occupied, stray, or custom for the user's own link.
+export function settleMonoHome(home, blocked) {
+  if (!path.isAbsolute(home ?? '')) throw new Error('absolute home required');
+  const exists = file => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
+  const real = dir => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const [next, old] = PAIRS[0].map(name => path.join(home, name));
+  let reason, moved = false;
+  if (monoHome(home) === old) {
+    if (!real(old)) return { state: 'custom' };
+    reason = blocked();
+    if (reason) { linkShortName(home); return { state: 'later', reason }; }
+    if (!takeShortName(home, PAIRS[0])) return { state: 'occupied' };
+    moved = true;
+  }
+  const products = PRODUCT_PARENTS.map(parent => path.join(next, parent));
+  if (real(old)) {
+    try { fs.rmdirSync(old); } catch { return { state: 'stray' }; }
+    fs.symlinkSync(PAIRS[0][0], old);
+  } else if (!exists(old) && real(next) && products.some(dir => exists(path.join(dir, PAIRS[1][1])))) {
+    fs.symlinkSync(PAIRS[0][0], old); // interrupted after the rename; a clean home has no old names inside and gets no link
+  }
+  if (!linksTo(old, next)) return { state: 'done' };
+  for (const dir of products) {
+    const [name, from] = PAIRS[1].map(item => path.join(dir, item));
+    if (real(from) && (!exists(name) || linksTo(name, from))) {
+      if (!moved && (reason = blocked())) return { state: 'later', reason };
+      moved = takeShortName(dir, PAIRS[1]) || moved;
+    } else if (!exists(from) && real(name)) fs.symlinkSync(PAIRS[1][0], from);
+  }
+  return { state: moved ? 'moved' : 'done' };
+}
+
+// After an interrupted move saved records still name the old folder, so an update restores the links before reading them.
+export function restoreOldNames(home) {
+  if (monoHome(home) !== path.join(home, PAIRS[0][0])) return;
+  try { settleMonoHome(home, () => 'later'); } catch { /* the update itself reports what it cannot read */ }
 }
 
 // The same rule for a shell on another machine: sets $mono and $installer, creates nothing, works under `set -eu`.

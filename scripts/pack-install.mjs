@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
-import { installerFolder, linkShortName, monoHome, productFolder } from './mono-home.mjs';
+import { currentName, installerFolder, linkShortName, monoHome, productFolder, restoreOldNames, settleMonoHome } from './mono-home.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
@@ -13,6 +13,8 @@ import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanit
 import { isBenchRoot, inspectBenchRoot, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
+import { isLiveRegisteredWorker, readRegistrySafe } from './orchestrator/launch.mjs';
+import { hostGroupState, hostRunsInProgress } from './review-rounds.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
@@ -1118,9 +1120,55 @@ function checkRollbackNeededBeforeOpen({ root, tag = null, opSupported = true, i
   return { status: 'proceed' };
 }
 
+// Who writes to the Mono folder right now: a worker of any product or a full check on this Mac. A worker started in a
+// sandbox before the move would lose its write permission.
+function monoFolderUser(home, roots) {
+  const products = path.join(monoHome(home), 'orchestrator');
+  const own = fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }).filter(row => row.isDirectory()).map(row => path.join(products, row.name)) : [];
+  for (const dir of new Set([...own, ...roots])) {
+    const worker = Object.entries(readRegistrySafe(dir)).find(([, entry]) => isLiveRegisteredWorker(entry));
+    if (worker) return `работает исполнитель ${worker[0]}`;
+    for (const marker of hostRunsInProgress(dir)) {
+      const run = readJson(marker);
+      // The group is recorded moments after the marker; a marker left without one belongs to a check that never started.
+      const live = run.group === null ? Date.now() - Date.parse(run.startedAt) < 3600_000
+        : hostGroupState(processTable({ commands: false }), run.group, { procStart: run.procStart ?? null, procStartEpoch: run.procStartEpoch ?? null }) !== 'stopped';
+      if (live) return 'идёт полная проверка на этом компьютере';
+    }
+  }
+  return null;
+}
+
+// The last step of a successful installation. Never fails it: the next one tries again.
+function settleHome(home, blocked) {
+  let state, note;
+  try {
+    const settled = settleMonoHome(home, blocked);
+    state = settled.state;
+    note = {
+      moved: 'Папка Mono теперь ~/.mono, старый путь тоже работает',
+      later: `Папка Mono переедет в ~/.mono при следующем обновлении: ${settled.reason}`,
+      occupied: 'Папка Mono осталась в ~/.mono-agent-workflow: имя ~/.mono занято не Mono',
+      stray: 'Папка Mono в ~/.mono, а в ~/.mono-agent-workflow лежат другие файлы: Mono их не трогает',
+    }[state];
+  } catch (error) {
+    state = 'later';
+    note = `Переезд папки Mono в ~/.mono не закончен, повторит следующее обновление: ${error.message}`;
+  }
+  return note ? { state, note } : null;
+}
+
+// A saved request may name the installer folder as it was called before the move.
+const withCurrentRoots = input => ({
+  ...input,
+  ...(input.root ? { root: currentName(input.root) } : {}),
+  ...(input.productsRoot ? { productsRoot: currentName(input.productsRoot) } : {}),
+});
+
 async function installMultiPlace(input, overrides = {}) {
-  const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
-  options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [dir, settingsFile(file)]));
+  restoreOldNames(input.home ?? os.homedir());
+  const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...withCurrentRoots(input) };
+  options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [currentName(dir), settingsFile(file)]));
   const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
@@ -2910,6 +2958,27 @@ async function installMultiPlace(input, overrides = {}) {
           });
         }
         completed = true;
+        if (result.outcome === 'installed') {
+          const knowsNewHome = () => {
+            const before = baseline.places.map(place => place.previous?.tag).filter(Boolean);
+            // On a repeat of the same tag only the installation record tells what was here before it.
+            return prevReleaseCommit && (prevReleaseCommit !== expected.sha || before.length > 0) && fs.existsSync(path.join(releasesRoot, prevReleaseCommit, 'scripts/mono-home.mjs')) &&
+              [expected, ...before.map(target)].every(({ tree }) => tree.has('scripts/mono-home.mjs'));
+          };
+          const settled = settleHome(options.home, () => knowsNewHome() ? monoFolderUser(options.home, roots) : 'прежняя версия Mono ещё не знает новую папку');
+          if (settled) result.monoHome = settled;
+          // The old path works through the link: a watcher that does not come back by the new one is started by the old one.
+          if (settled?.state === 'moved') for (const row of result.watchers) {
+            const moved = { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName) };
+            try {
+              await host.restartWatcher(currentName(row.packRoot), { ...options, ...moved }, expected);
+              Object.assign(row, moved);
+            } catch {
+              try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv }, expected); }
+              catch (error) { settled.note += `; сторож ${path.basename(moved.root)} не запустился: ${error.message}`; }
+            }
+          }
+        }
         return result;
       } finally {
         if (!completed && activeOp && progress.phase === 'rollback' && hasWorkbenchPrevious && activeOp.open !== false) {
@@ -3234,7 +3303,7 @@ function inspectAgyOwnership(placeDir, pluginDir, dirStat, entries, expected, ta
 // Separate opt-in Antigravity step outside the Claude/Codex multi-place
 // transaction, rollback journals and Workbench launch check.
 export async function installAntigravity(input, overrides = {}) {
-  const options = { home: os.homedir(), env: process.env, removePlaces: [], ...input };
+  const options = { home: os.homedir(), env: process.env, removePlaces: [], ...withCurrentRoots(input) };
   const host = { processes: processTable, cwdOf, ...overrides };
   const placeDir = agyPlaceDir(options.home);
   const place = { kind: 'agy', place: placeDir };

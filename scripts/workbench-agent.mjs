@@ -13,6 +13,7 @@ import {
   syncDir,
 } from './runtime.mjs';
 import { readOperation, readOperationById } from './workbench-operation.mjs';
+import { currentName } from './mono-home.mjs';
 import { readRegularFile } from './workbench-publication.mjs';
 
 export const AGENT_THROTTLE_INTERVAL_S = 1;
@@ -34,13 +35,13 @@ const FORBIDDEN_ENV_KEYS = new Set([
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 
 export function agentLogPath(root, opId) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   if (typeof opId !== 'string' || !/^[\w.-]+$/u.test(opId)) throw new Error('неверный номер операции: ' + opId);
   return path.join(realRoot, 'workbench/agent-logs', `${opId}.log`);
 }
 
 export function agentLeftoversPath(root) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   return path.join(realRoot, 'workbench/agent-leftovers.json');
 }
 
@@ -264,7 +265,7 @@ export function bootoutLaunchdLabel(root, {
   launchctl = defaultLaunchctl,
   maxAttempts = AGENT_MAX_BOOTOUT_ATTEMPTS,
 } = {}) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   if (!label) return { cleaned: true, bootoutFailed: false, attempts: 0 };
   let bootoutOk = false;
   let attempts = 0;
@@ -294,7 +295,7 @@ export function bootoutLaunchdLabel(root, {
 
 // Clean any leftover agent registrations from prior failed bootout before next installer prep.
 export function cleanupLeftoverAgents(root, { uid = process.getuid?.() ?? 0, launchctl = defaultLaunchctl } = {}) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   const leftoversFile = agentLeftoversPath(realRoot);
   const raw = readRegularFile(leftoversFile);
   if (raw === null) return { cleaned: [], remaining: [] };
@@ -329,7 +330,7 @@ function readRecordedInstallerAgent({ root = null, requestId = null, operationId
     return { label: String(recorded.label).trim(), plistPath: path.resolve(String(recorded.plistPath).trim()) };
   }
   if (!root) return null;
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   if (requestId) {
     const reqDir = path.join(realRoot, 'workbench/updates/requests', requestId);
     const stFile = path.join(reqDir, 'status.json');

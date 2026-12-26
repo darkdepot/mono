@@ -75,6 +75,7 @@ export function writeReadOnlyFile(file, content) {
 }
 
 export function readRegularFile(file, { allowMultiLink = false } = {}) {
+  file = currentName(file); // the Mono folder may move while an update that started by its old name is finishing
   const info = stat(file);
   if (!info) return null;
   if (!info.isFile() || (!allowMultiLink && info.nlink !== 1) || fs.realpathSync(file) !== file) {
@@ -180,7 +181,7 @@ function verifyLegacyPub0(root, home) {
 }
 
 export function readPublication(root, { home = os.homedir(), mode = null, allowLegacyPub0 = true, expectedReadyBytes = undefined } = {}) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   const file = publicationPath(realRoot);
   const raw = readRegularFile(file);
   if (raw === null) {

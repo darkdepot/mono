@@ -276,7 +276,7 @@ test('MONO-1221: a background update serves the Codex home chosen by CODEX_HOME 
   assert.equal(run.state, 'active', JSON.stringify(run));
   assert.equal(fs.existsSync(path.join(chosen, 'skills/mono-entry/SKILL.md')), true);
   assert.equal(fs.existsSync(path.join(f.codex, 'skills')), false, 'the default profile is not touched');
-  assert.match(run.summary, /^Mono обновлён до 1\.2\.0 \(старый плагин Mono в Codex не удалён.*codex is broken\)$/);
+  assert.match(run.summary, /^Mono обновлён до 1\.2\.0 \(старый плагин Mono в Codex не удалён.*codex is broken\)\. Папка Mono переедет в ~\/\.mono при следующем обновлении: прежняя версия/);
 });
 
 test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT defers Codex with 0 CLI calls, no new locks/sleeps', async t => {
@@ -312,7 +312,7 @@ test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT def
   assert.equal(run12.status.codexStatus, 'updated');
   assert.equal(run12.status.codexActualVersion, '1.2.0');
   assert.equal(run12.status.codexCacheIntact, true);
-  assert.equal(run12.summary, 'Mono обновлён до 1.2.0');
+  assert.match(run12.summary, /^Mono обновлён до 1\.2\.0\. Папка Mono переедет/);
   assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true, 'stable mono-entry installed');
   assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex').map(c => c.args.slice(0, 3).join(' ')),
     ['plugin remove mono@mono-marketplace', 'plugin marketplace remove'], 'only the old plugin removal (MONO-1221)');
@@ -943,8 +943,11 @@ test('MONO-1123: an update stays waiting while Antigravity is busy, then updates
   assert.equal(agy.agyVersion(), '1.1.0');
 
   agy.busy();
-  const { requestId } = agy.enqueue(f.v12);
-  const running = agy.run(requestId);
+  const launched = [], launchctl = args => { launched.push(args.join(' ')); return { ok: true, status: 0, stdout: '', stderr: '' }; };
+  const { requestId, label } = agy.enqueue(f.v12, { platform: 'darwin', launchMode: 'launchd', uid: 501, launchctl });
+  const plist = updatePlistPath(f.root, requestId);
+  assert.ok(fs.existsSync(plist));
+  const running = agy.run(requestId, { uid: 501, launchctl });
   const waiting = await agy.held(requestId);
   assert.match(waiting.reason, /Antigravity занят живой работой, остаётся на 1\.1\.0/);
   assert.equal(waiting.finishedAt, null);
@@ -956,11 +959,21 @@ test('MONO-1123: an update stays waiting while Antigravity is busy, then updates
   agy.free();
   const done = await running;
   assert.equal(done.state, 'active', JSON.stringify(done));
-  assert.equal(done.summary, 'Mono обновлён до 1.2.0');
+  assert.equal(done.summary, 'Mono обновлён до 1.2.0. Папка Mono теперь ~/.mono, старый путь тоже работает');
+  // MONO-1254: the folder moved under the running update, which started by the old path and still finished everything.
+  assert.equal(fs.readlinkSync(path.join(f.home, '.mono-agent-workflow')), '.mono');
+  assert.equal(fs.realpathSync(f.root), path.join(f.home, '.mono/orchestrator/mono'));
+  assert.equal(fs.existsSync(plist), false);
+  assert.ok(launched.includes(`bootout gui/501/${label}`), launched.join('; '));
+  assert.equal(readBackgroundUpdateStatus(f.root).summary, done.summary);
   assert.equal(agy.agyVersion(), '1.2.0');
   assert.equal(done.status.hosts.antigravity.verified, true);
   assert.equal(readJson(updateActivePath(f.root)).hosts.antigravity.version, '1.2.0');
   assert.deepEqual(f.readCliCalls(), [], 'Claude and Codex are not installed again');
+  // Power lost before the last link was made: the next request restores it and still knows the finished update.
+  fs.rmSync(path.join(f.home, '.mono/orchestrator/mono-agent-workflow'));
+  assert.equal(agy.enqueue(f.v12).requestId, requestId);
+  assert.equal(fs.realpathSync(f.root), path.join(f.home, '.mono/orchestrator/mono'));
 });
 
 test('MONO-1123: a newer version replaces a waiting Antigravity update, and a dead waiting process is resumed', async t => {

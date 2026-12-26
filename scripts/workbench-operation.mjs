@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { currentName } from './mono-home.mjs';
 import {
   atomicJson,
   canonical,
@@ -98,7 +99,7 @@ export function readMonotonicClock({ readClock = null, retries = 0 } = {}) {
 // --- Single Machine Operation Record (linkSync atomic create, single writer) ---
 
 export function readOperation(root) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   const file = operationPath(realRoot);
   const raw = readRegularFile(file);
   if (raw === null) return null;
@@ -204,7 +205,7 @@ export function archiveClosedOperation(root, op) {
 
 export function readOperationById(root, opId) {
   if (typeof opId !== 'string' || !/^[\w.-]+$/u.test(opId)) return null;
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   try {
     const active = readOperation(realRoot);
     if (active?.id === opId) return active;
@@ -224,7 +225,7 @@ export function readOperationById(root, opId) {
 // If a dead operation died during U5 `waiting` before any replacement or lock,
 // closes it cleanly as `not-installed` and creates the new operation.
 export function nextRollbackPublicationNumber(root, op = null, { home = os.homedir() } = {}) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   let onDiskNum = 0;
   try {
     const pub = readPublication(realRoot, { home, mode: 'work', allowLegacyPub0: true });
@@ -307,9 +308,9 @@ export function createOperation(root, {
   tempRepo = null,
   packSource = null,
 } = {}) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   const resolvedProductsRoot = productsRoot
-    ? (stat(productsRoot)?.isDirectory() ? fs.realpathSync(productsRoot) : path.resolve(productsRoot))
+    ? (stat(productsRoot)?.isDirectory() ? fs.realpathSync(productsRoot) : currentName(path.resolve(productsRoot)))
     : path.dirname(realRoot);
   let resolvedPrevPubNum = previousPublicationNumber;
   if (resolvedPrevPubNum === null) {
@@ -533,7 +534,7 @@ export function createOperation(root, {
 // Single-writer mutation: checks operation ID (and optional lock verifier) before writing
 // and verifies read-back after atomic replace.
 export function updateOperation(root, opId, mutator, { verifyWriter = null } = {}) {
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   if (typeof verifyWriter === 'function') verifyWriter();
   const current = readOperation(realRoot);
   if (!current) throw new Error('отсутствует запись операции ' + opId);
@@ -569,7 +570,7 @@ export function closeOperation(root, opId, { outcome, exitKind = null, reason = 
     if (reason !== null) op.reason = reason;
     if (collected !== undefined) op.collected = Boolean(collected);
   }, options);
-  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : currentName(path.resolve(root));
   archiveClosedOperation(realRoot, updated);
   if (removeActiveFile) {
     const file = operationPath(realRoot);
