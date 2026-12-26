@@ -1013,6 +1013,36 @@ test('MONO-1199: progress step names evidence outside the pass folder at once', 
   assert.equal(f.progress().results.A1.result, 'passed');
 });
 
+test('MONO-1297: progress step records ten evidence files inside a .mono folder passed as a comma-separated list', t => {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-long-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const root = path.join(temp, '.mono', 'orchestrator', 'demo');
+  const issue = 'EXAMPLE-1', head = 'a'.repeat(40), base = 'b'.repeat(40);
+  const config = { projectName: 'Example', qa: { mode: 'terminal', install: [], start: 'node --version',
+    ready: { command: 'git rev-parse HEAD', identity: 'copy SHA' },
+    data: { source: 'local-fixtures', description: 'scratch' }, forbiddenActions: ['external writes'] } };
+  const dir = path.join(root, 'qa', issue, head);
+  const nested = path.join(dir, 'a'.repeat(180), 'b'.repeat(180));
+  fs.mkdirSync(nested, { recursive: true });
+  const files = Array.from({ length: 10 }, (_, i) => {
+    const file = path.join(nested, `screen-${i}.png`);
+    fs.writeFileSync(file, `proof-${i}`);
+    return file;
+  });
+  const evidence = files.join(',');
+  assert.ok(evidence.length > 4096, 'list exceeds both macOS and Linux PATH_MAX');
+  const expected = { scope: 'task', issue, head, base, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+    evidenceRoot: dir, expectedItems: [{ id: 'L5', source: 'design', kind: 'look', artboard: '05', mode: 'light', expectation: 'Looks right.' }], taskCriteria: [] };
+  fs.writeFileSync(path.join(dir, 'task-expected.json'), JSON.stringify(expected));
+  startPass({ root, issue, head, scope: 'task', config, now: at(0) });
+  const step = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'progress', 'step', '--root', root,
+    '--issue', issue, '--head', head, '--pass', '1', '--item', 'L5', '--result', 'passed', '--evidence', evidence], { encoding: 'utf8' });
+  assert.equal(step.status, 0, step.stderr);
+  const recorded = JSON.parse(fs.readFileSync(progressFile(root, issue, head, 'task'), 'utf8'));
+  assert.equal(recorded.results.L5.result, 'passed');
+  assert.deepEqual(recorded.results.L5.evidence, files);
+});
+
 test('MONO-1135: a continued pass keeps only passed items with their evidence in place; the rest is checked again', t => {
   const f = passGate(t), gone = path.join(path.dirname(f.proof), 'gone.txt');
   const launch = now => openQaPass({ ...f.base, config: f.config, family: 'claude', model: 'fixture-model', effort: 'high',
