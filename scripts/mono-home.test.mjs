@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { installCodexStableEntry } from './codex-entry.mjs';
 import { commentsPath, decisionRoots, evidenceStorage, readProductCatalogs, recordProductCatalog, workerGrants } from './decision-storage.mjs';
 import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
-import { currentName, currentNames, folderProduct, formerName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder } from './mono-home.mjs';
+import { currentName, currentNames, folderProduct, formerName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder, settleMonoHome } from './mono-home.mjs';
 import { liveRunRequestHeads, openHostRun, readCiFallback, readLiveRun, readScreenCheck, readScreenItems, recoverHostRun, writeCiFallback, writeLiveRun, writeLiveRunRequest, writeScreenFindings, writeScreenItems } from './review-rounds.mjs';
 import { workbenchLocation } from './workbench-install.mjs';
 import { atomicJson, durableDirectory, findMonoStateRoot, readJson } from './runtime.mjs';
@@ -22,7 +22,7 @@ function makeHome(t) {
 }
 const folder = (home, ...names) => fs.mkdirSync(path.join(home, ...names), { recursive: true });
 const link = (home, name, target) => fs.symlinkSync(target, path.join(home, name));
-// The move of the next task: both levels renamed, the old names stay as links.
+// A moved home built by hand, independent of settleMonoHome: both levels renamed, the old names stay as links.
 function move(home) {
   fs.rmSync(path.join(home, NEW), { force: true });
   fs.renameSync(path.join(home, OLD), path.join(home, NEW));
@@ -220,4 +220,126 @@ test('MONO-1253: evidence, design and orchestrator folders of Mono: the real old
     link(root, PRODUCT, 'mono');
     expect('mono');
   }
+});
+
+// Every entry of a folder with its type, link target or content; links are not followed.
+const snapshot = (dir, at = '') => Object.assign({}, ...fs.readdirSync(path.join(dir, at), { withFileTypes: true }).map(entry => {
+  const name = path.join(at, entry.name), file = path.join(dir, name);
+  if (entry.isDirectory()) return { [name]: 'folder', ...snapshot(dir, name) };
+  return { [name]: entry.isSymbolicLink() ? `-> ${fs.readlinkSync(file)}` : fs.readFileSync(file, 'utf8') };
+}));
+const write = (home, name, text = name) => { folder(home, path.dirname(name)); fs.writeFileSync(path.join(home, name), text); };
+const oldHome = home => {
+  for (const parent of ['orchestrator', 'evidence', 'design']) write(home, `${OLD}/${parent}/${PRODUCT}/data`, parent);
+  write(home, `${OLD}/orchestrator/demo/data`, 'demo');
+  link(home, NEW, OLD);
+};
+const MOVED = (() => {
+  const layout = { [OLD]: `-> ${NEW}`, [NEW]: 'folder', [`${NEW}/orchestrator/demo`]: 'folder', [`${NEW}/orchestrator/demo/data`]: 'demo' };
+  for (const parent of ['orchestrator', 'evidence', 'design']) Object.assign(layout, {
+    [`${NEW}/${parent}`]: 'folder', [`${NEW}/${parent}/mono`]: 'folder', [`${NEW}/${parent}/mono/data`]: parent, [`${NEW}/${parent}/${PRODUCT}`]: '-> mono',
+  });
+  return layout;
+})();
+const free = () => null;
+
+test('MONO-1254: the move renames both levels once, waits for running work and finishes after a stop at any point', t => {
+  const home = makeHome(t);
+  oldHome(home);
+  const before = snapshot(home);
+  assert.deepEqual(settleMonoHome(home, () => 'busy'), { state: 'later', reason: 'busy' });
+  assert.deepEqual(snapshot(home), before);
+  assert.deepEqual(settleMonoHome(home, free), { state: 'moved' });
+  assert.deepEqual(snapshot(home), MOVED);
+  assert.deepEqual(settleMonoHome(home, () => assert.fail('nothing to move')), { state: 'done' });
+  assert.deepEqual(snapshot(home), MOVED);
+
+  // Stop before every single change of the file system in turn, then run once more.
+  for (let stop = 1; ; stop++) {
+    const home = makeHome(t), saved = {};
+    oldHome(home);
+    let step = 0, finished = false;
+    for (const name of ['unlinkSync', 'renameSync', 'symlinkSync']) {
+      saved[name] = fs[name];
+      fs[name] = (...args) => { if (++step >= stop) throw new Error('stopped'); return saved[name](...args); };
+    }
+    try { settleMonoHome(home, free); finished = true; } catch (error) { assert.equal(error.message, 'stopped'); }
+    finally { Object.assign(fs, saved); }
+    if (finished) { assert.equal(stop, 10, 'one unlink, four renames and four links'); break; }
+    assert.equal(fs.readFileSync(path.join(monoHome(home), 'orchestrator/demo/data'), 'utf8'), 'demo', `the data is found after a stop at ${stop}`);
+    assert.equal(fs.readFileSync(path.join(installerFolder(home), 'data'), 'utf8'), 'orchestrator');
+    settleMonoHome(home, free);
+    assert.deepEqual(snapshot(home), MOVED, `stopped at ${stop}`);
+  }
+});
+
+test('MONO-1254: a folder whose old name cannot become a link goes back at once', t => {
+  for (const failing of [`${OLD}`, `${NEW}/evidence/${PRODUCT}`]) {
+    const home = makeHome(t), symlink = fs.symlinkSync;
+    oldHome(home);
+    const before = snapshot(home), from = path.join(home, failing);
+    fs.symlinkSync = (target, file) => { if (file === from) throw new Error('no link'); return symlink(target, file); };
+    try { assert.throws(() => settleMonoHome(home, free), /no link/); } finally { fs.symlinkSync = symlink; }
+    if (failing === OLD) assert.deepEqual(snapshot(home), before);
+    assert.ok(fs.lstatSync(from).isDirectory());
+    assert.deepEqual(settleMonoHome(home, free), { state: 'moved' });
+    assert.deepEqual(snapshot(home), MOVED);
+  }
+});
+
+const SETTLED = [
+  ['a clean home', () => {}, 'done'],
+  ['a new home without old names', home => write(home, `${NEW}/orchestrator/mono/data`), 'done'],
+  ['a foreign ~/.mono', home => { oldHome(home); fs.unlinkSync(path.join(home, NEW)); write(home, `${NEW}/registry`); }, 'occupied'],
+  ['only a foreign ~/.mono', home => write(home, `${NEW}/registry`), 'done'],
+  ['~/.mono is a file', home => { oldHome(home); fs.unlinkSync(path.join(home, NEW)); write(home, NEW); }, 'occupied'],
+  ['~/.mono is a foreign link', home => { oldHome(home); fs.unlinkSync(path.join(home, NEW)); folder(home, 'elsewhere'); link(home, NEW, 'elsewhere'); }, 'occupied'],
+  ['two full folders', home => { write(home, `${NEW}/orchestrator/mono/data`); write(home, `${OLD}/orchestrator/${PRODUCT}/data`); }, 'stray'],
+  ['the old folder is a link to another disk', home => { write(home, `disk/orchestrator/${PRODUCT}/data`); link(home, OLD, 'disk'); }, 'custom'],
+];
+for (const [name, prepare, state] of SETTLED) test(`MONO-1254: nothing changes: ${name}`, t => {
+  const home = makeHome(t);
+  prepare(home);
+  const before = snapshot(home);
+  assert.deepEqual(settleMonoHome(home, free), { state });
+  assert.deepEqual(snapshot(home), before);
+});
+
+test('MONO-1254: empty folders give way, a taken inner name stays, a third name keeps working', t => {
+  const emptyNew = makeHome(t);
+  oldHome(emptyNew);
+  fs.unlinkSync(path.join(emptyNew, NEW)); folder(emptyNew, NEW);
+  link(emptyNew, '.linear-agent-workflow', OLD);
+  assert.deepEqual(settleMonoHome(emptyNew, free), { state: 'moved' });
+  assert.deepEqual(snapshot(emptyNew), { ...MOVED, '.linear-agent-workflow': `-> ${OLD}` });
+  assert.equal(fs.readFileSync(path.join(emptyNew, '.linear-agent-workflow/orchestrator', PRODUCT, 'data'), 'utf8'), 'orchestrator');
+
+  const emptyOld = makeHome(t);
+  oldHome(emptyOld); settleMonoHome(emptyOld, free);
+  fs.unlinkSync(path.join(emptyOld, OLD)); folder(emptyOld, OLD);
+  assert.deepEqual(settleMonoHome(emptyOld, free), { state: 'done' });
+  assert.deepEqual(snapshot(emptyOld), MOVED);
+
+  const taken = makeHome(t);
+  oldHome(taken); write(taken, `${OLD}/evidence/mono/other`);
+  assert.deepEqual(settleMonoHome(taken, free), { state: 'moved' });
+  assert.equal(fs.readFileSync(path.join(taken, NEW, 'evidence', PRODUCT, 'data'), 'utf8'), 'evidence');
+  assert.deepEqual(fs.readdirSync(path.join(taken, NEW, 'evidence/mono')), ['other']);
+  assert.throws(() => settleMonoHome(undefined, free), /absolute home/);
+});
+
+test('MONO-1254: a checkout and its git worktree inside the folder work by both paths', t => {
+  const home = makeHome(t), at = (...names) => path.join(home, ...names);
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  oldHome(home); folder(home, OLD, 'copy');
+  git(at(OLD, 'copy'), 'init', '-q'); git(at(OLD, 'copy'), 'commit', '-q', '--allow-empty', '-m', 'one');
+  git(at(OLD, 'copy'), 'worktree', 'add', '-q', at(OLD, 'tree'), '-b', 'side');
+  settleMonoHome(home, free);
+  for (const name of [OLD, NEW]) {
+    assert.equal(git(at(name, 'copy'), 'status', '--porcelain'), '');
+    git(at(name, 'tree'), 'commit', '-q', '--allow-empty', '-m', name);
+    git(at(name, 'copy'), 'worktree', 'prune');
+    assert.match(git(at(name, 'copy'), 'worktree', 'list'), /tree/);
+  }
+  assert.equal(git(at(NEW, 'copy'), 'rev-list', '--count', 'side'), '3');
 });

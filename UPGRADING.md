@@ -5,6 +5,25 @@
 установки в [инструкции](references/install.md), действующие правила в
 [справочнике](HANDBOOK.md). Версии CLI покажут команды `codex --version` и `agy --version`.
 
+## Обновление до 0.93.0
+
+- **Папка данных Mono переезжает в `~/.mono` (MONO-1254).** Это сделает само обновление, которое
+  вы поставите следующим после 0.93.0, если в этот момент не работают исполнители и нет полной
+  проверки; `~/.mono-agent-workflow` останется ссылкой. Открытый чат Codex после переезда лучше
+  открыть заново: его разрешения на запись выданы на прежний путь.
+- **Откат:** установкой `v0.92.0`. После переезда версии 0.92.0 и старше с папкой не работают,
+  сначала завершите исполнителей и верните старые имена:
+
+  ```bash
+  cd ~ && rm .mono-agent-workflow && mv .mono .mono-agent-workflow
+  for d in orchestrator evidence design; do
+    (cd ~/.mono-agent-workflow/$d && rm mono-agent-workflow && mv mono mono-agent-workflow)
+  done
+  cd ~/.mono-agent-workflow && perl -pi -e \
+    's#/\.mono/#/.mono-agent-workflow/#g; s#/orchestrator/mono(?=["/])#/orchestrator/mono-agent-workflow#g' \
+    releases/current.json orchestrator/mono-agent-workflow/workbench/publication.json
+  ```
+
 ## Обновление до 0.92.0
 
 Обновляйтесь с 0.91.0 в фоне: `scripts/pack-update.mjs enqueue` из копии тега (с

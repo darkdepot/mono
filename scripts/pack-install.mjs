@@ -4,15 +4,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
-import { installerFolder, linkShortName, monoHome, productFolder } from './mono-home.mjs';
+import { currentName, installerFolder, linkShortName, monoHome, productFolder, restoreOldNames, settleMonoHome } from './mono-home.mjs';
 export { verifyTree };
-import { recordProductCatalog } from './decision-storage.mjs';
+import { readProductCatalogs, recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
 import { isBenchRoot, inspectBenchRoot, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
+import { isLiveRegisteredWorker, readRegistrySafe } from './orchestrator/launch.mjs';
+import { hostGroupState, hostRunsInProgress } from './review-rounds.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
@@ -993,8 +995,8 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
   return running;
 }
 
-async function restartWatcher(folder, options, expected) {
-  const pulseFile = path.join(options.root, 'watcher.json'), old = optional(pulseFile, null);
+async function stopWatcher(options) {
+  const old = optional(path.join(options.root, 'watcher.json'), null);
   const targets = [];
   if (old) {
     if (!Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim()) {
@@ -1013,6 +1015,11 @@ async function restartWatcher(folder, options, expected) {
       if (processStart(targetProc.pid) === targetProc.procStart) throw new Error('previous watcher did not stop');
     }
   }
+}
+
+async function restartWatcher(folder, options, expected) {
+  const pulseFile = path.join(options.root, 'watcher.json');
+  await stopWatcher(options);
   const watcherArgs = Array.isArray(options.argv) && options.argv.length
     ? options.argv
     : (Array.isArray(options.runningWatcher?.argv) && options.runningWatcher.argv.length
@@ -1118,10 +1125,60 @@ function checkRollbackNeededBeforeOpen({ root, tag = null, opSupported = true, i
   return { status: 'proceed' };
 }
 
+// Product folders of every recorded catalog, not only of the one being updated.
+function recordedProducts({ home, env }) {
+  const catalogs = [path.join(monoHome(home), 'orchestrator'), ...readProductCatalogs([], { home, env }).catalogs].filter(dir => fs.existsSync(dir));
+  return [...new Set(catalogs.flatMap(dir => fs.readdirSync(dir, { withFileTypes: true }).filter(row => row.isDirectory()).map(row => path.join(dir, row.name))))];
+}
+
+// Who writes to the Mono folder right now: a worker of any product in any recorded catalog or a full check on this Mac. A worker started in a
+// sandbox before the move would lose its write permission.
+function monoFolderUser(options, roots) {
+  for (const dir of new Set([...recordedProducts(options), ...roots])) {
+    const worker = Object.entries(readRegistrySafe(dir)).find(([, entry]) => isLiveRegisteredWorker(entry));
+    if (worker) return `работает исполнитель ${worker[0]}`;
+    for (const marker of hostRunsInProgress(dir)) {
+      const run = readJson(marker);
+      // The group is recorded moments after the marker; a marker left without one belongs to a check that never started.
+      const live = run.group === null ? Date.now() - Date.parse(run.startedAt) < 3600_000
+        : hostGroupState(processTable({ commands: false }), run.group, { procStart: run.procStart ?? null, procStartEpoch: run.procStartEpoch ?? null }) !== 'stopped';
+      if (live) return 'идёт полная проверка на этом компьютере';
+    }
+  }
+  return null;
+}
+
+// The last step of a successful installation. Never fails it: the next one tries again.
+function settleHome(home, blocked) {
+  let state, note;
+  try {
+    const settled = settleMonoHome(home, blocked);
+    state = settled.state;
+    note = {
+      moved: 'Папка Mono теперь ~/.mono, старый путь тоже работает',
+      later: `Папка Mono переедет в ~/.mono при следующем обновлении: ${settled.reason}`,
+      occupied: 'Папка Mono осталась в ~/.mono-agent-workflow: имя ~/.mono занято не Mono',
+      stray: 'Папка Mono в ~/.mono, а в ~/.mono-agent-workflow лежат другие файлы: Mono их не трогает',
+    }[state];
+  } catch (error) {
+    state = 'later';
+    note = `Переезд папки Mono в ~/.mono не закончен, повторит следующее обновление: ${error.message}`;
+  }
+  return note ? { state, note } : null;
+}
+
+// A saved request may name the installer folder as it was called before the move.
+const withCurrentRoots = input => ({
+  ...input,
+  ...(input.root ? { root: currentName(input.root) } : {}),
+  ...(input.productsRoot ? { productsRoot: currentName(input.productsRoot) } : {}),
+});
+
 async function installMultiPlace(input, overrides = {}) {
-  const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
-  options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [dir, settingsFile(file)]));
-  const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
+  restoreOldNames(input.home ?? os.homedir());
+  const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...withCurrentRoots(input) };
+  options.watcherConfigs = Object.fromEntries(Object.entries(options.watcherConfigs).map(([dir, file]) => [currentName(dir), settingsFile(file)]));
+  const host = { processes: processTable, cwdOf, stopWatcher, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
   host.processes = () => {
@@ -2910,6 +2967,41 @@ async function installMultiPlace(input, overrides = {}) {
           });
         }
         completed = true;
+        if (result.outcome === 'installed') {
+          const knowsNewHome = () => {
+            const before = baseline.places.map(place => place.previous?.tag).filter(Boolean);
+            // On a repeat of the same tag only the installation record tells what was here before it.
+            return prevReleaseCommit && (prevReleaseCommit !== expected.sha || before.length > 0) && fs.existsSync(path.join(releasesRoot, prevReleaseCommit, 'scripts/mono-home.mjs')) &&
+              [expected, ...before.map(target)].every(({ tree }) => tree.has('scripts/mono-home.mjs'));
+          };
+          // A watcher writes by the path it was started with and would create the old folder again if this process died
+          // between the rename and the link. So watchers stop right before the move and come back once after it.
+          let asked = false, stopped = false;
+          const blocked = () => (knowsNewHome() ? monoFolderUser(options, roots) : 'прежняя версия Mono ещё не знает новую папку') ??
+            (stopped ? null : (asked = true, 'сторож Mono не остановился'));
+          let settled = settleHome(options.home, blocked);
+          if (asked) {
+            const watchers = [...result.watchers ?? []], restarted = [];
+            try {
+              const inside = resolvedLocation(monoHome(options.home)) + path.sep, known = new Set(watchers.map(row => resolvedLocation(row.root)));
+              const packRoot = selectWatcherPackRoot(releaseStorePublished?.releaseDir, result.places);
+              for (const w of detectRunningWatchers({ roots: recordedProducts(options), products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv })) {
+                if (resolvedLocation(w.root).startsWith(inside) && !known.has(resolvedLocation(w.root))) watchers.push({ root: w.root, config: w.config, argv: w.argv, packRoot, version: expected.version, restarted: true, runningWatcher: w });
+              }
+              for (const { root, runningWatcher } of watchers) await host.stopWatcher({ root, runningWatcher });
+              stopped = true;
+            } catch { /* the folder stays and the note says why */ }
+            settled = settleHome(options.home, blocked);
+            for (const { runningWatcher, ...row } of watchers) {
+              Object.assign(row, { root: currentName(row.root), config: currentName(row.config), argv: row.argv.map(currentName), packRoot: currentName(row.packRoot) });
+              restarted.push(row);
+              try { await host.restartWatcher(row.packRoot, { ...options, root: row.root, config: row.config, argv: row.argv, runningWatcher }, expected); }
+              catch (error) { if (settled) settled.note += `; сторож ${path.basename(row.root)} не запустился: ${error.message}`; }
+            }
+            result.watchers = restarted;
+          }
+          if (settled) result.monoHome = settled;
+        }
         return result;
       } finally {
         if (!completed && activeOp && progress.phase === 'rollback' && hasWorkbenchPrevious && activeOp.open !== false) {
@@ -3234,7 +3326,7 @@ function inspectAgyOwnership(placeDir, pluginDir, dirStat, entries, expected, ta
 // Separate opt-in Antigravity step outside the Claude/Codex multi-place
 // transaction, rollback journals and Workbench launch check.
 export async function installAntigravity(input, overrides = {}) {
-  const options = { home: os.homedir(), env: process.env, removePlaces: [], ...input };
+  const options = { home: os.homedir(), env: process.env, removePlaces: [], ...withCurrentRoots(input) };
   const host = { processes: processTable, cwdOf, ...overrides };
   const placeDir = agyPlaceDir(options.home);
   const place = { kind: 'agy', place: placeDir };

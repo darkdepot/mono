@@ -20,7 +20,7 @@ import {
 } from './runtime.mjs';
 import { extractReleaseTree, readReleaseTree, verifyManifestFiles, verifyTree } from './pack-tree.mjs';
 import { HOST_ALIASES, canonicalProfile, findExistingBinding, normalizeHostName } from './host-entry-core.mjs';
-import { monoHome } from './mono-home.mjs';
+import { currentName, monoHome } from './mono-home.mjs';
 
 export { HOST_ALIASES, findExistingBinding, normalizeHostName };
 
@@ -116,7 +116,7 @@ const COMMIT_RE = /^[a-f0-9]{40}$/i;
 const TREE_RE = /^[a-f0-9]{40,64}$/i;
 
 const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
-const realOrResolved = dir => (lstat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
+const realOrResolved = dir => (lstat(dir)?.isDirectory() ? fs.realpathSync(dir) : currentName(path.resolve(dir)));
 
 export const defaultReleasesRoot = (home = os.homedir()) => path.join(monoHome(resolvedLocation(path.resolve(home))), 'releases');
 export const releaseDirFor = (releasesRoot, commit) => {

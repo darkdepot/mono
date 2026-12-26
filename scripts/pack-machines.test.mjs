@@ -186,10 +186,10 @@ test('MONO-1123: an unreachable machine or a broken list is named and does not s
   assert.equal(queued.code, 1);
   assert.deepEqual(queued.machines.map(row => row.ok), [false, true]);
   assert.match(queued.machines[0].reason, /host is down/);
-  f.answer({ code: 0, state: 'active', summary: 'готово', selected: f.selected });
+  f.answer({ code: 0, state: 'active', summary: 'Mono обновлён до 1.2.0. Папка Mono теперь ~/.mono, старый путь тоже работает', selected: f.selected });
   const status = await f.status(queued.requestId);
   assert.equal(status.installedEverywhere, false);
-  assert.match(status.summary, /offline: не обновлена: connect: host is down; second: готово/);
+  assert.match(status.summary, /offline: не обновлена: connect: host is down; second: Mono обновлён до 1\.2\.0\. Папка Mono теперь ~\/\.mono, старый путь тоже работает/);
 
   f.list({ ssh: 'second' });
   const broken = await f.enqueue({ issue: 'MONO-2' });

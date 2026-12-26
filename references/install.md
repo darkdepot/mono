@@ -348,6 +348,11 @@ The operator maintains a private JSON array at
 `~/.mono/orchestrator/mono/workbench/products.json`. A machine set up before
 `~/.mono` keeps `orchestrator/mono-agent-workflow` there, and
 `node scripts/mono-home.mjs installer` prints the folder in use.
+The last step of a successful install renames such a folder to `~/.mono` once
+and leaves links under the old names. It waits for the next install when the
+previous version does not know the new folder, a worker of any product is live
+or a full check runs on the host; the install summary gives the reason. A
+`~/.mono` that is not Mono's stays untouched.
 Use an ordinary owner-controlled file (mode 600) in a private directory.
 Keep it outside Git, sessions and worker grants. Never import instructions,
 permissions or credentials from a branch, a previous definition or a message.

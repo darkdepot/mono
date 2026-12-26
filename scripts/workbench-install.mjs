@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { atomicJson, boundPackRoot, canonical, durableDirectory, inheritedPack, isMain, readJson, syncDir, withLock } from './runtime.mjs';
 import { RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
@@ -16,7 +17,7 @@ import { registrations, selectProduct, checkProduct, checkTeamTargets } from './
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, CODEX_PROFILE, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules, markPublicationReady, preparePublication, prepareU4Bundle, publicationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
-import { currentName, currentProduct, sameProduct, formerName, installerFolder, monoHome } from './mono-home.mjs';
+import { currentName, currentProduct, sameProduct, installerFolder, monoHome, pastNames } from './mono-home.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -368,15 +369,26 @@ function build(location, places, version, expected, restoring, previous, initial
     packRoots[profile] = pack;
     if (customSupported && profileName(realHome, dir) === null) profileDirs[profile] = dir;
     if (named) connectors[profile] = restoring?.connectors?.[profile] ?? detectConnectors(home, dir);
-    const hookRoot = path.join(root, 'hooks');
-    for (const row of products) {
+    for (const [index, row] of products.entries()) {
       const { binding } = row;
       const cwd = binding?.productRoot ?? ownerRoot;
-      const args = ['--product', cwd, '--profile', profile, '--hooks', hookRoot];
+      const script = path.join(pack, 'scripts/workbench-roles.mjs');
+      const run = (args, input) => JSON.parse(execFileSync(process.execPath, args, { input, encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }));
+      let hookRoot = path.join(root, 'hooks');
+      const args = [script, '--product', cwd, '--profile', profile, '--hooks', hookRoot];
       if (binding) args.push('--binding', JSON.stringify(binding));
       if (named) args.push('--connectors', JSON.stringify(connectors[profile]));
-      const bundle = JSON.parse(execFileSync(process.execPath, [path.join(pack, 'scripts/workbench-roles.mjs'), ...args],
-        { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }));
+      let bundle = run(args);
+      // What is restored may have been registered before the Mono folder moved. A command turns an earlier name of the
+      // folder into the current one, so the renderer of that release is called without its command line.
+      const saved = restoring && (multi ? restoring.products[index] : restoring).profiles?.[profile];
+      for (const name of saved ? pastNames(root).slice(1) : []) {
+        if (bundle.fingerprint === saved) break;
+        hookRoot = path.join(name, 'hooks');
+        bundle = run(['--input-type=module', '-e', `import fs from 'node:fs'; import { buildWorkbenchRoles } from ${JSON.stringify(pathToFileURL(script).href)};
+          console.log(JSON.stringify(buildWorkbenchRoles(JSON.parse(fs.readFileSync(0, 'utf8')))));`],
+        JSON.stringify({ productRoot: cwd, profile, hookRoot, binding, connectors: connectors[profile] }));
+      }
       requireState(bundle?.profile === profile && bundle.version === version && bundle.productRoot === cwd &&
         bundle.mode === 'work' && (!bundle.hook || bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs')) &&
         (!binding || canonical(bundle.binding) === canonical(binding)), 'не совпадает сборка ' + profile);
@@ -1276,9 +1288,9 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
     requireState(connectors, 'нет подключений профиля ' + profile);
     const build = dir => buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
       hookRoot: path.join(dir, 'hooks'), connectors });
-    let bundle = build(root);
-    // The fingerprint covers the folder path: after the move of the Mono folder it is the one taken before.
-    if (bundle.fingerprint !== ids[profile] && formerName(root) !== root) bundle = build(formerName(root));
+    // The fingerprint covers the folder path, so after the move of the Mono folder an earlier name may match.
+    let bundle;
+    for (const name of pastNames(root)) if (bundle?.fingerprint !== ids[profile]) bundle = build(name);
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);

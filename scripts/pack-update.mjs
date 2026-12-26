@@ -37,7 +37,7 @@ import {
 } from './workbench-agent.mjs';
 import { closeOperation, isOperationProcessDead, readMonotonicClock, readOperation, readOperationById } from './workbench-operation.mjs';
 import { readRegularFile } from './workbench-publication.mjs';
-import { installerFolder } from './mono-home.mjs';
+import { currentName, formerNames, installerFolder, restoreOldNames } from './mono-home.mjs';
 
 export const UPDATE_REQUEST_SCHEMA = 1;
 const HOST_RETRY_MS = 30_000;
@@ -51,7 +51,7 @@ const KNOWN_BIN_NAMES = ['node', 'git', 'gh', 'claude', 'codex', 'agy', 'jq'];
 
 const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
-const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
+const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : currentName(path.resolve(dir)));
 const defaultStateRoot = home => installerFolder(resolvedLocation(path.resolve(home)));
 
 const assertClean = (value, field) => {
@@ -210,7 +210,8 @@ export function normalizeUpdateRequest(input = {}, { home = os.homedir() } = {})
     ...(input.ownCopy ? { ownCopy: true } : {}),
   };
   // Every delivery brings a new copy, so its path does not tell one request from another.
-  return { ...normalized, key: sha(canonical(input.ownCopy ? { ...normalized, repo: null } : normalized)) };
+  // The Mono folder may move while a request waits, so the key is taken over the names it had before.
+  return { ...normalized, key: sha(canonical(formerNames(input.ownCopy ? { ...normalized, repo: null } : normalized))) };
 }
 
 function isPublisherLive(publisher, { isLockTreeDead = lockTreeDead, bootUuid = currentBootUuid() } = {}) {
@@ -268,6 +269,7 @@ function launchUpdatePublisher({
 
 export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
   const home = resolvedLocation(path.resolve(input.home ?? overrides.home ?? os.homedir()));
+  restoreOldNames(home);
   const env = input.env ?? overrides.env ?? process.env;
   const now = overrides.now ?? (() => new Date().toISOString());
   const isLockTreeDead = overrides.isLockTreeDead ?? lockTreeDead;
@@ -420,15 +422,15 @@ export function formatUpdateSummary(status) {
       const codexVer = status.codexActualVersion ?? status.hosts?.codex?.version;
       notes.push(`Codex отложен${codexVer ? `, остаётся на ${codexVer}` : ''}`);
     } else if (status.codexDeferredReason) notes.push(status.codexDeferredReason);
-    return `Mono обновлён до ${ver}${notes.length ? ` (${notes.join('; ')})` : ''}`;
+    return `Mono обновлён до ${ver}${notes.length ? ` (${notes.join('; ')})` : ''}${status.monoHomeNote ? `. ${status.monoHomeNote}` : ''}`;
   }
   if (status.state === 'rolled-back') return `Обновление Mono до ${ver} откатилось${status.reason ? `: ${status.reason}` : ''}`;
   return `Обновление Mono до ${ver}: ${status.state}${status.reason ? ` (${status.reason})` : ''}`;
 }
 
 function cleanupRequestLaunchd(realRoot, { requestId, label, plistPath = null, launchMode, uid, launchctl, maxBootoutAttempts }) {
-  const expectedPlist = path.resolve(updatePlistPath(realRoot, requestId));
-  const recordedPlist = plistPath ? path.resolve(plistPath) : expectedPlist;
+  const expectedPlist = currentName(path.resolve(updatePlistPath(realRoot, requestId)));
+  const recordedPlist = plistPath ? currentName(path.resolve(plistPath)) : expectedPlist;
   if (recordedPlist !== expectedPlist || recordedPlist.includes(`${path.sep}Library${path.sep}LaunchAgents`)) return;
   if (launchMode === 'launchd' || stat(expectedPlist)) {
     try { if (stat(expectedPlist)) fs.unlinkSync(expectedPlist); } catch { /* ignore */ }
@@ -587,6 +589,7 @@ async function finishHeldAntigravity({ realRoot, request, installInput, home, st
 }
 
 export async function runBackgroundUpdate({ root, requestId, home = os.homedir(), env = process.env }, overrides = {}) {
+  restoreOldNames(home);
   const realRoot = realOrResolved(root);
   const statusFile = updateStatusPath(realRoot, requestId);
   const logFile = updateLogPath(realRoot, requestId);
@@ -808,6 +811,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
           codexDeferredReason: installResult.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
           codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, releaseStore,
           ...(installResult.workbenchWarnings?.length ? { workbenchWarnings: installResult.workbenchWarnings } : {}),
+          monoHomeNote: installResult.monoHome?.note ?? null,
           reason: held ? heldReason(hosts.antigravity) : state === 'failed' ? antigravityFailure(hosts.antigravity) : null, finishedAt: held ? null : doneAt, updatedAt: doneAt,
         });
         for (const w of installResult.workbenchWarnings ?? []) {
