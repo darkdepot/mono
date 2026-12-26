@@ -311,6 +311,44 @@ test('dispatch creates only active launch pins', async () => {
   } finally { await f.cleanup(); }
 });
 
+test('MONO-1275: --branch continues the open PR branch from origin instead of a new mono/<key>', async () => {
+  const f = fixture();
+  try {
+    pulse(f.root);
+    const branch = 'sasha/mono-999-taken-over';
+    pass(f.run('git', ['switch', '-q', '-c', branch]));
+    put(path.join(f.repo, 'work.txt'), 'started elsewhere\n');
+    pass(f.run('git', ['add', 'work.txt'])); pass(f.run('git', ['commit', '-q', '-m', 'started elsewhere']));
+    const head = pass(f.run('git', ['rev-parse', 'HEAD']));
+    pass(f.run('git', ['push', '-q', 'origin', branch])); pass(f.run('git', ['switch', '-q', 'main'])); pass(f.run('git', ['branch', '-D', branch]));
+    assert.match(f.dispatch('--branch', 'main').stderr, /not a task branch/);
+    assert.match(f.dispatch('--branch', 'sasha/missing').stderr, /no branch sasha\/missing on origin/);
+    const launched = JSON.parse(pass(f.dispatch('--branch', branch)));
+    const pins = read(launched.pins.file);
+    assert.equal(pins.branch, branch);
+    assert.equal(pass(f.run('git', ['symbolic-ref', '--short', 'HEAD'], pins.worktree)), branch);
+    assert.equal(pass(f.run('git', ['merge-base', '--is-ancestor', head, 'HEAD'], pins.worktree)), '');
+    assert.equal(f.run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/mono/${f.issue.toLowerCase()}`]).status, 1);
+    await stopped(launched.pid);
+  } finally { await f.cleanup(); }
+});
+
+test('MONO-1275: a taken-back branch behind origin fast-forwards before the launch', async () => {
+  const f = fixture();
+  try {
+    pulse(f.root);
+    const branch = `mono/${f.issue.toLowerCase()}`, other = path.join(f.scratch, 'other');
+    pass(f.run('git', ['branch', branch])); pass(f.run('git', ['push', '-q', 'origin', branch]));
+    pass(f.run('git', ['clone', '-q', '-b', branch, path.join(f.scratch, 'origin.git'), other]));
+    put(path.join(other, 'work.txt'), 'pushed by the other side\n');
+    pass(f.run('git', ['add', 'work.txt'], other)); pass(f.run('git', ['commit', '-q', '-m', 'other side'], other)); pass(f.run('git', ['push', '-q'], other));
+    const head = pass(f.run('git', ['rev-parse', 'HEAD'], other));
+    const launched = JSON.parse(pass(f.dispatch('--branch', branch)));
+    assert.equal(pass(f.run('git', ['merge-base', '--is-ancestor', head, 'HEAD'], read(launched.pins.file).worktree)), '');
+    await stopped(launched.pid);
+  } finally { await f.cleanup(); }
+});
+
 test('explicit owner halt after launch preparation and before resume still stops launch', async t => {
   for (const mode of ['spawn', 'resume']) await t.test(mode, async () => {
     const f = fixture();

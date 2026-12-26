@@ -30,6 +30,22 @@ export function fetchMain(repo) {
   if (result.status !== 0 || result.error) throw new Error(`dispatch refused: remote unreachable on git fetch origin main (${failure(result)}); ${UNCHANGED}`);
 }
 
+// MONO-1275: a takeover continues the open PR on its own branch. A missing local branch starts at origin's, one
+// that is only behind fast-forwards to it; local commits or uncommitted changes stay for the worker.
+export function fetchTaskBranch(repo, branch) {
+  if (branch === "main" || run(repo, ["check-ref-format", "--branch", branch]).status !== 0) throw new Error(`dispatch refused: --branch ${branch} is not a task branch; ${UNCHANGED}`);
+  const remote = `refs/remotes/origin/${branch}`, local = `refs/heads/${branch}`;
+  const result = run(repo, ["fetch", "origin", `+${local}:${remote}`], NETWORK());
+  if (result.status !== 0 || result.error) throw new Error(`dispatch refused: no branch ${branch} on origin (${failure(result)}); ${UNCHANGED}`);
+  const old = run(repo, ["rev-parse", "--verify", "--quiet", local]).stdout?.trim();
+  if (!old) return void git(repo, "branch", branch, remote);
+  if (run(repo, ["merge-base", "--is-ancestor", local, remote]).status !== 0) return;
+  const holder = raw(repo, "worktree", "list", "--porcelain").split("\n\n").find(block => block.split("\n").includes(`branch ${local}`));
+  if (!holder) return void git(repo, "update-ref", local, remote, old);
+  const tree = holder.split("\n")[0].replace(/^worktree /u, "");
+  if (!raw(tree, "status", "--porcelain").trim()) git(tree, "merge", "--ff-only", "-q", remote);
+}
+
 // Author and committer come from git settings (or Git's own GIT_AUTHOR_*/GIT_COMMITTER_* variables), never from
 // auto-detection (user.useConfigOnly); checked even when no commit follows.
 export function requireAuthor(cwd) {
