@@ -11,8 +11,8 @@
       "version": "0.94.0",
       "sources": {
         "references/capy.md": "78aa57d61438e03b70d43f29c9b98c953b25dd815af6a68a13227144fb1490fd",
-        "templates/capy/AGENTS.md": "5843aeedc7f7e98fd17d8e2fe8ea99b7bd51bf603648fb2b9ff3ae7cbdc6cf63",
-        "templates/capy/CREW.md": "b6d6410be60188231046e3876a6c41f72b16371ee303c60817501e019b7fe4f4"
+        "templates/capy/AGENTS.md": "ddee4b027f96a43c947ff5c568197e3ce43403fe05d96e40f418d1d9e4101f45",
+        "templates/capy/CREW.md": "c8e24d0bce31a6d1624cdacdb62acaf162a85708cd3751e4d62cc83af568d726"
       }
     },
     "docs/internals/checks.md": {
