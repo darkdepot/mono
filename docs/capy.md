@@ -74,7 +74,7 @@ sources:
 ### Что должно стоять на Mac
 
 - Учётная запись пользователя, от имени которой пойдут проверки: один пользователь на Mac запускает одно устройство Capy. Если на этом Mac открыто настольное приложение Capy под тем же пользователем, закрой его перед запуском Dock.
-- Установленный Mono не ниже версии 0.95.0 с файлом `~/.mono/releases/current.json` ([инструкция установки](../references/install.md)): плагин Capy на своём Mac не загружается, поэтому тред читает правила Mono с диска.
+- Установленный Mono с файлом `~/.mono/releases/current.json` в версии, где в `references/capy.md` есть раздел «Проверка iPhone на своём Mac» (первый выпуск после 0.95.0; [инструкция установки](../references/install.md)): плагин Capy на своём Mac не загружается, поэтому тред читает правила Mono с диска.
 - Xcode и симулятор iOS нужной версии, `git`, `gh` с выполненным входом, Node.js, `ffmpeg` (для просмотра кадров видео) и инструменты из рецепта продукта. Файлы из `.gitignore` вместе с тредом не переезжают: ключи и программы должны уже стоять на Mac.
 - Треды на подключённом Mac работают от имени этого пользователя и видят его файлы, git и связку ключей; связанная папка не изолирует систему. Для симулятора iPhone экран Mac может оставаться заблокированным, а **Computer use** на странице устройства включать не нужно.
 
@@ -122,6 +122,15 @@ cat <<EOF > ~/Library/LaunchAgents/local.user.capy-dock.plist
 <dict>
   <key>Label</key>
   <string>local.user.capy-dock</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>$HOME/.local/bin:$HOME/.capy/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
     <string>$HOME/.capy/bin/capy</string>
@@ -141,15 +150,18 @@ EOF
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.user.capy-dock.plist
 ```
 
+В `PATH` должны быть папки, которые печатает `command -v node gh ffmpeg`; строка в `~/.zshrc` на треды не действует.
+
 ### Проверка
 
 1. Выполни на Mac `capy dock status` и `capy dock doctor`: первая команда покажет работу Dock и организацию, вторая проверит установку, привязку, `git`, `gh` и связь с Capy.
 2. Открой **Settings → Devices** и убедись, что Mac показан в сети и появляется в выборе **Machine**.
-3. Попроси Captain в чате проверить приложение продукта для iPhone: Captain откроет отдельный тред на этом Mac, соберёт сборку, пройдёт сценарий и приложит видео к задаче Linear.
+3. Попроси Captain отдельным тредом на этом Mac выполнить `command -v node gh ffmpeg xcrun`: должны напечататься четыре пути (это проверяет `PATH` автозапуска, а не терминала).
+4. Попроси Captain в чате проверить приложение продукта для iPhone: Captain откроет отдельный тред на этом Mac, соберёт сборку, пройдёт сценарий и приложит видео к задаче Linear.
 
 ### Отключение
 
-- Временно увести Mac в офлайн: останови процесс `capy dock` или выгрузи LaunchAgent командой `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.user.capy-dock.plist`.
+- Временно увести Mac в офлайн: при автозапуске выгрузи LaunchAgent командой `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.user.capy-dock.plist` (вернуть обратно: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.user.capy-dock.plist`); без автозапуска останови процесс `capy dock`.
 - Полностью отвязать Mac от Capy: открой устройство в **Settings → Devices** и выбери **Revoke device**. Следующий запуск `capy dock` снова попросит привязку.
 
 ## 8. Как обновить Mono
