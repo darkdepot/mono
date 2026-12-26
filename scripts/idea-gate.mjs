@@ -24,7 +24,7 @@ export const IDEA_GATE_DEFAULT_SINCE = RULES.ideaSince;
 export const RESEARCH_GATE_DEFAULT_SINCE = RULES.researchSince;
 // Entry and all record writers activate together; no product override (U14).
 const DESIGN_ROUTE_ENABLED = true;
-const DESIGN_HOME = path.join(monoHome(), 'design');
+const designHome = () => path.join(monoHome(), 'design');
 const DEFAULT_HEADINGS = {
   ru: { what: 'Что', why: 'Зачем', outcome: 'Образ результата', unknowns: 'Неизвестные' },
   en: { what: 'What', why: 'Why', outcome: 'Target outcome', unknowns: 'Unknowns' },
@@ -1270,7 +1270,7 @@ function checkInitiativeDump(root) {
   } catch { return { ok: false, code: 'bad-record', initiativeId }; }
 }
 
-export function designProductDirectory(config, repository, designRoot = DESIGN_HOME) {
+export function designProductDirectory(config, repository, designRoot = designHome()) {
   if (typeof config.projectName !== 'string' || !config.projectName.trim() || !repository) fail('bad-record');
   const slug = config.projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   if (!slug) fail('bad-record');
@@ -1297,8 +1297,8 @@ function checkDesignDump(root, config, repository, designDir = null, referenceFi
     if (d.prd !== p.document || prd.id !== p.document || d['prd-updatedAt'] !== p.updatedAt || prd.updatedAt !== p.updatedAt ||
         date(design.comment.createdAt) <= date(approval.comment.createdAt))
       return { ok: false, code: 'stale-prd', projectId, recordId: design.comment.id };
-    const designRoot = designDir !== null ? path.resolve(designDir) : DESIGN_HOME;
-    const stopAt = designDir !== null ? path.dirname(designRoot) : path.dirname(path.dirname(DESIGN_HOME));
+    const designRoot = designDir !== null ? path.resolve(designDir) : designHome();
+    const stopAt = designDir !== null ? path.dirname(designRoot) : path.dirname(path.dirname(designRoot));
     const directory = path.join(designProductDirectory(config, repository, designRoot), 'approved', projectId, d.images.slice(0, 12));
     let images;
     try {

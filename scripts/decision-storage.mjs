@@ -199,10 +199,11 @@ export function protectedLocation(file, label, grants, { platform = process.plat
   const absolute = path.resolve(currentName(file));
   if (absolute !== raw && (grantIndex || grants.length > 0)) {
     const parts = raw.split(path.sep);
-    const idx = parts.findIndex(isMonoHomeName);
-    if (idx > 0) {
+    let index = grantIndex;
+    for (let idx = 1; idx < parts.length; idx++) {
+      if (!isMonoHomeName(parts[idx])) continue;
       const linkParent = parts.slice(0, idx).join(path.sep) || path.sep;
-      const index = grantIndex ?? createGrantIndex(grants, { platform, cache: pathCache });
+      index ??= createGrantIndex(grants, { platform, cache: pathCache });
       if (index.hasAncestorGrant(linkParent))
         throw new Error(label + ' must have a real path without symlinks: ' + file);
     }

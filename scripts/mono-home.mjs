@@ -65,35 +65,32 @@ export const installerFolder = home => productFolder(path.join(monoHome(home), '
 // Rewrites a path that goes through Mono's own link or the user's symlinked Mono folder to the real folder path.
 // Any link inside the folder stays as written.
 export function currentName(file) {
-  if (typeof file !== 'string' || !file.includes('.mono')) return file;
+  if (typeof file !== 'string' || !file.includes('mono')) return file;
   const parts = file.split(path.sep);
-  let homeEnd = -1;
   for (let i = 0; i < parts.length; i++) {
-    if (!isMonoHomeName(parts[i])) continue;
-    const at = name => [...parts.slice(0, i), name].join(path.sep);
-    const other = PAIRS[0].find(name => name !== parts[i]);
-    if (linksTo(at(parts[i]), at(other))) parts[i] = other;
-    const entry = at(parts[i]);
-    if (i > 0 && fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      try {
-        const parent = parts.slice(0, i).join(path.sep) || path.sep;
-        const real = fs.realpathSync(entry);
-        if (fs.lstatSync(real).isDirectory() && monoHome(parent) === real) {
-          const replacement = real.split(path.sep);
-          parts.splice(0, i + 1, ...replacement);
-          homeEnd = replacement.length - 1;
-          break;
-        }
-      } catch { /* broken link: leave as written, monoHome reports it */ }
+    if (isMonoHomeName(parts[i])) {
+      const at = name => [...parts.slice(0, i), name].join(path.sep);
+      const other = PAIRS[0].find(name => name !== parts[i]);
+      if (linksTo(at(parts[i]), at(other))) parts[i] = other;
+      const entry = at(parts[i]);
+      if (i > 0 && fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        try {
+          const parent = parts.slice(0, i).join(path.sep) || path.sep;
+          const real = fs.realpathSync(entry);
+          if (fs.lstatSync(real).isDirectory() && monoHome(parent) === real) {
+            const replacement = real.split(path.sep);
+            parts.splice(0, i + 1, ...replacement);
+            i = replacement.length - 1;
+          }
+        } catch { /* broken link: leave as written, monoHome reports it */ }
+      }
+      continue;
     }
-    homeEnd = i;
-    break;
-  }
-  const prodIdx = homeEnd >= 0 ? homeEnd + 2 : -1;
-  if (prodIdx > 0 && prodIdx < parts.length && PRODUCT_PARENTS.includes(parts[homeEnd + 1]) && PAIRS[1].includes(parts[prodIdx])) {
-    const at = name => [...parts.slice(0, prodIdx), name].join(path.sep);
-    const other = PAIRS[1].find(name => name !== parts[prodIdx]);
-    if (linksTo(at(parts[prodIdx]), at(other))) parts[prodIdx] = other;
+    if (i > 0 && PAIRS[1].includes(parts[i]) && PRODUCT_PARENTS.includes(parts[i - 1])) {
+      const at = name => [...parts.slice(0, i), name].join(path.sep);
+      const other = PAIRS[1].find(name => name !== parts[i]);
+      if (linksTo(at(parts[i]), at(other))) parts[i] = other;
+    }
   }
   return parts.join(path.sep);
 }
@@ -238,5 +235,10 @@ fi`;
 
 // `node scripts/mono-home.mjs` prints the Mono folder of this machine, with `installer` the installer folder in it.
 if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename) {
-  console.log((process.argv[2] === 'installer' ? installerFolder : monoHome)(fs.realpathSync(os.homedir())));
+  try {
+    console.log((process.argv[2] === 'installer' ? installerFolder : monoHome)(fs.realpathSync(os.homedir())));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole, currentRoute, isPluginRole, PLUGIN_ROLES, selectWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
+import { home, installerRoot, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { checkLinearTarget, uuid } from './workbench-linear.mjs';
@@ -289,6 +289,7 @@ function resolveProfileWithFallback(ready, realHome, configDir) {
 
 function sessionContext(requested, budget) {
   const cwd = fs.realpathSync('.');
+  const root = installerRoot();
   const resolved = workbenchSession(cwd, budget, () => sessionDirectory(home), (id, client) => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (client !== 'claude' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');

@@ -1,7 +1,7 @@
 import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs'; // moves HOME and TMPDIR outside /tmp and the user temp, both writable for Codex
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -402,6 +402,84 @@ test('MONO-1281: symlinked Mono folder works in decision-storage without weakeni
     fs.symlinkSync(at('disk'), path.join(worktree, NEW));
     assert.throws(() => evidenceStorage(path.join(worktree, NEW, 'evidence', inner), [worktree], 'codex-cli', { home, env }), /without symlinks/, `${label}: worktree .mono symlink`);
   }
+});
+
+test('MONO-1284: custom-named Mono folder resolves inner compat links without weakening symlink checks', t => {
+  const home = makeHome(t), at = (...names) => path.join(home, ...names), env = {};
+  const data = at('MonoData');
+  for (const parent of ['orchestrator', 'evidence', 'design']) {
+    folder(home, 'MonoData', parent, 'mono');
+    link(path.join(data, parent), PRODUCT, 'mono');
+  }
+  folder(home, 'MonoData/orchestrator/mono/reports');
+  folder(home, 'MonoData/decisions');
+  link(home, NEW, 'MonoData');
+  link(home, OLD, NEW);
+  atomicJson(path.join(data, 'orchestrator/mono/workers.json'), {});
+  recordProductCatalog(path.join(data, 'orchestrator'), { home, env });
+
+  assert.equal(currentName(path.join(data, 'orchestrator', PRODUCT, 'workers.json')), path.join(data, 'orchestrator/mono/workers.json'));
+  assert.equal(currentName(path.join(data, 'evidence', PRODUCT)), path.join(data, 'evidence/mono'));
+  assert.equal(currentName(path.join(data, 'design', PRODUCT, 'memory.md')), path.join(data, 'design/mono/memory.md'));
+  assert.equal(currentName(at(OLD, 'orchestrator', PRODUCT, 'workers.json')), path.join(data, 'orchestrator/mono/workers.json'));
+  assert.equal(currentName(at(NEW, 'orchestrator', PRODUCT, 'workers.json')), path.join(data, 'orchestrator/mono/workers.json'));
+  const grants = workerGrants(path.join(data, 'orchestrator/mono'), { home, env });
+  assert.ok(grants.includes(path.join(data, 'orchestrator/mono/reports')));
+
+  // Inner symlink protection stays strict.
+  const outside = at('outside');
+  folder(home, 'outside');
+  fs.symlinkSync(path.join(data, 'evidence'), path.join(data, 'linked'));
+  assert.throws(() => evidenceStorage(path.join(data, 'linked/mono'), [], 'codex-cli', { home, env }), /without symlinks/);
+  fs.symlinkSync(outside, path.join(data, 'orchestrator/demo'));
+  atomicJson(path.join(outside, 'workers.json'), {});
+  assert.throws(() => workerGrants(path.join(data, 'orchestrator/mono'), { home, env }), /without symlinks/);
+  fs.unlinkSync(path.join(data, 'orchestrator/demo'));
+  // A compat-named link pointing outside sibling `mono` is still refused.
+  fs.unlinkSync(path.join(data, 'orchestrator', PRODUCT));
+  fs.symlinkSync(outside, path.join(data, 'orchestrator', PRODUCT));
+  assert.throws(() => workerGrants(path.join(data, 'orchestrator/mono'), { home, env }), /without symlinks/);
+  // Nested ancestor named `.mono-agent-workflow` (both symlinked and plain directory) does not hide an inner `.mono` link rewrite or worktree forgery.
+  const nestedLinked = at(OLD, 'qa-copies/copy/tmp/inner');
+  folder(nestedLinked, NEW, 'orchestrator/demo');
+  link(nestedLinked, OLD, NEW);
+  assert.equal(currentName(path.join(nestedLinked, OLD, 'orchestrator/demo')), path.join(data, 'qa-copies/copy/tmp/inner', NEW, 'orchestrator/demo'));
+  const nestedPlain = at('plain', OLD, 'qa-copies/copy/tmp/inner');
+  folder(nestedPlain, NEW, 'orchestrator/demo');
+  link(nestedPlain, OLD, NEW);
+  assert.equal(currentName(path.join(nestedPlain, OLD, 'orchestrator/demo')), path.join(nestedPlain, NEW, 'orchestrator/demo'));
+  const nestedWt = path.join(nestedPlain, 'worktree');
+  fs.mkdirSync(nestedWt, { recursive: true });
+  link(nestedWt, NEW, data);
+  assert.throws(() => evidenceStorage(path.join(nestedWt, NEW, 'evidence/mono'), [nestedWt], 'codex-cli', { home, env }), /without symlinks/);
+});
+
+test('MONO-1284: unmounted disk prints one clear message without stack trace and exits non-zero', t => {
+  const home = makeHome(t);
+  link(home, NEW, 'missing-disk');
+  link(home, OLD, NEW);
+  const env = { HOME: home, PATH: process.env.PATH };
+  const singleLine = /^Диск с папкой Mono недоступен: [^\n]+\n$/u;
+  for (const args of [['scripts/mono-home.mjs'], ['scripts/mono-home.mjs', 'installer']]) {
+    const res = spawnSync(process.execPath, args, { env, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, args.join(' '));
+    assert.equal(res.stdout, '', args.join(' '));
+    assert.match(res.stderr, singleLine, args.join(' '));
+  }
+  const cfg = path.join(home, 'repo/.agents/mono.config.json');
+  atomicJson(cfg, { projectName: 'Demo', linearTeam: 'Demo' });
+  const show = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--config', cfg], { env, encoding: 'utf8' });
+  assert.notEqual(show.status, 0);
+  assert.match(show.stderr, singleLine);
+  const watch = spawnSync(process.execPath, ['scripts/watch-workers.mjs', '--root', path.join(home, NEW, 'orchestrator/demo'), '--once'], { env, encoding: 'utf8' });
+  assert.notEqual(watch.status, 0);
+  assert.match(watch.stderr, singleLine);
+  const pack = spawnSync(process.execPath, ['scripts/pack-install.mjs', '--tag', 'v1.0.0'], { env, encoding: 'utf8' });
+  assert.equal(pack.status, 1);
+  assert.equal(pack.stderr, '');
+  const parsed = JSON.parse(pack.stdout);
+  assert.equal(parsed.outcome, 'stopped');
+  assert.match(parsed.reason, /^Диск с папкой Mono недоступен:/u);
 });
 
 test('MONO-1254: a checkout and its git worktree inside the folder work by both paths', t => {

@@ -44,7 +44,7 @@ import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus, detectClockJump
 
 import fs from "node:fs";
 import path from "node:path";
-import { currentName, samePath } from "./mono-home.mjs";
+import { currentName, monoHome, samePath } from "./mono-home.mjs";
 import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
@@ -231,6 +231,7 @@ const procStart = processStart(process.pid);
 const packVersion = packLayout(runtimePackRoot()).identity().packVersion;
 
 if (!fs.existsSync(args.root) || !fs.statSync(args.root).isDirectory()) {
+  try { monoHome(); } catch (error) { console.error(error.message); process.exit(2); }
   console.error(`Orchestrator root is not a directory: ${args.root}`);
   process.exit(2);
 }

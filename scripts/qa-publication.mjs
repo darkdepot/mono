@@ -7,7 +7,7 @@ import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certif
 import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
 import { after } from './workbench.mjs';
 import { sessionDirectory } from './workbench-profiles.mjs';
-import { root as installerState, wbName, beforeStateChange, home } from './workbench-host.mjs';
+import { installerRoot as installerState, wbName, beforeStateChange, home } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
@@ -93,7 +93,7 @@ function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
     // 0.73.0 only installed Workbench QA in the installer's own state.
     // This exception is for reading completed evidence, never for opening,
     // continuing or confirming a publication.
-    const legacy = historical && state === installerState && launch.workbench &&
+    const legacy = historical && state === installerState() && launch.workbench &&
       !Object.hasOwn(launch.workbench, 'root') && /^mono-mono-wb-[a-f0-9]{20}-qa$/.test(launch.agent);
     need((launch.agent === 'mono:qa' || wbName(launch.agent)) && (legacy || currentName(launch.workbench?.root) === state) &&
       launch.workbench.order?.target?.issue === issue, 'Workbench: другое состояние или поручение QA');
