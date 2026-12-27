@@ -18,6 +18,7 @@ description: >-
 - `references/local.md`: затронута цель `local` или `command`.
 - `references/none.md`: затронута цель `none`.
 - `references/pack.md`: цель `pack` или выпуск пака.
+- `references/database.md`: слияние или выкладка меняет схему или данные боевой базы; в остальных случаях не открывай.
 
 ## Вход и границы
 
