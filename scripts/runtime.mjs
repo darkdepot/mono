@@ -909,6 +909,7 @@ export function createLockFileAtomically(file, payload) {
 
 const normalizeHostname = value => typeof value === "string" && value.trim() ? value.trim() : null;
 const safeHostname = () => { try { return normalizeHostname(os.hostname()); } catch { return null; } };
+const validBootUuid = value => typeof value === "string" && BOOT_UUID_RE.test(value) ? value : null;
 const lockedError = message => { const error = new Error(message); error.code = "ELOCKED"; return error; };
 function describeLockHolder(holder) {
   if (!holder || typeof holder !== "object" || Array.isArray(holder)) return "unknown holder";
@@ -919,6 +920,21 @@ function describeLockHolder(holder) {
   if (typeof holder.createdAt === "string" && holder.createdAt.trim()) parts.push(`since ${holder.createdAt.trim()}`);
   return parts.length ? parts.join(", ") : "unknown holder";
 }
+function lockMachineRelation(record, { hostname, currentBootUuid: bootUuid } = {}) {
+  const localHost = normalizeHostname(hostname !== undefined ? hostname : safeHostname());
+  const holderHost = normalizeHostname(record?.hostname);
+  const localBoot = validBootUuid(bootUuid !== undefined ? bootUuid : currentBootUuid());
+  const holderBoot = validBootUuid(record?.bootUuid);
+  if (holderBoot && localBoot && holderBoot === localBoot) return { kind: "same-boot", localHost, holderHost };
+  if (holderHost) {
+    if (!localHost || holderHost !== localHost) return { kind: "foreign", localHost, holderHost };
+    if (holderBoot && localBoot) return { kind: "prior-boot", localHost, holderHost };
+    return { kind: "same-host", localHost, holderHost };
+  }
+  return { kind: "unknown", localHost, holderHost };
+}
+const foreignMachineDetail = (holder, machine) =>
+  `held by ${describeLockHolder(holder)}; on another machine (local host: ${machine.localHost ?? "unknown"}); check process ${holder?.pid ?? "unknown"} on ${machine.holderHost} before removing the lock`;
 const normalizeLockProcStart = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 const sameLockProcStart = (row, record) => {
   if (Number.isFinite(record?.procStartEpoch) && Number.isFinite(row?.procStartEpoch)) {
@@ -929,126 +945,66 @@ const sameLockProcStart = (row, record) => {
 };
 
 function checkLockHolderDead(holder, options = {}) {
-  const localHost = normalizeHostname(options.hostname !== undefined ? options.hostname : safeHostname());
-  const holderHost = normalizeHostname(holder.hostname);
-  const localBoot = options.currentBootUuid !== undefined ? options.currentBootUuid : currentBootUuid();
-  const holderBoot = typeof holder.bootUuid === "string" && BOOT_UUID_RE.test(holder.bootUuid) ? holder.bootUuid : null;
-  const validLocalBoot = typeof localBoot === "string" && BOOT_UUID_RE.test(localBoot) ? localBoot : null;
+  const machine = options.machine ?? lockMachineRelation(holder, options);
   const who = describeLockHolder(holder);
+  const pid = holder.pid;
+  const hold = (reason, check = `check process ${pid} before removing the lock`) => ({
+    dead: false,
+    detail: `held by ${who}; ${reason}; ${check}`,
+  });
 
-  if (holderHost) {
-    if (!localHost || holderHost !== localHost) {
-      return {
-        dead: false,
-        detail: `held by ${who} on another machine (local host: ${localHost ?? "unknown"}); check process ${holder.pid ?? "unknown"} on ${holderHost} before removing the lock`,
-      };
-    }
-    if (holderBoot && validLocalBoot && holderBoot !== validLocalBoot) {
-      return { dead: true, reason: "holder-prior-boot" };
-    }
-  } else if (!(holderBoot && validLocalBoot && holderBoot === validLocalBoot)) {
-    return {
-      dead: false,
-      detail: `held by ${who}; cannot confirm lock belongs to this machine (${localHost ?? "unknown"}); check whether the holder is still running before removing the lock`,
-    };
+  if (machine.kind === "foreign") return { dead: false, detail: foreignMachineDetail(holder, machine) };
+  if (machine.kind === "unknown") {
+    return hold(`cannot confirm lock belongs to this machine (${machine.localHost ?? "unknown"})`, "check whether the holder is still running before removing the lock");
   }
+  if (machine.kind === "prior-boot") return { dead: true, reason: "holder-prior-boot" };
+  if (!Number.isInteger(pid) || pid <= 0) return hold("invalid lock record", "check running processes before removing the lock");
 
-  if (!Number.isInteger(holder.pid) || holder.pid <= 0) {
-    return {
-      dead: false,
-      detail: `invalid lock record (${who}); check running processes before removing the lock`,
-    };
-  }
-
-  const killFn = options.kill ?? ((pid, sig) => process.kill(pid, sig));
-  try {
-    killFn(holder.pid, 0);
-  } catch (error) {
-    if (error?.code === "ESRCH") return { dead: true, reason: "holder-pid-absent" };
-    if (error?.code === "EPERM") {
-      return {
-        dead: false,
-        detail: `held by ${who}; no permission (EPERM) to verify process state; check process ${holder.pid} with sufficient permissions before removing the lock`,
-      };
-    }
-    return {
-      dead: false,
-      detail: `held by ${who}; could not verify process (${error?.code || error?.message || "unknown error"}); check process ${holder.pid} before removing the lock`,
-    };
+  const killFn = options.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+  const probePid = () => {
+    try { killFn(pid, 0); return null; }
+    catch (error) { return error; }
+  };
+  const firstErr = probePid();
+  if (firstErr?.code === "ESRCH") return { dead: true, reason: "holder-pid-absent" };
+  if (firstErr) {
+    return hold(
+      firstErr.code === "EPERM" ? "no permission (EPERM) to verify process state" : `could not verify process (${firstErr.code || firstErr.message || "unknown error"})`,
+      firstErr.code === "EPERM" ? `check process ${pid} with sufficient permissions before removing the lock` : undefined,
+    );
   }
 
   const wantEpoch = Number.isFinite(holder.procStartEpoch);
-  const hasProcStart = typeof holder.procStart === "string" && holder.procStart.trim().length > 0;
-  if (!wantEpoch && !hasProcStart) {
-    return {
-      dead: false,
-      detail: `live holder (${who}); lock lacks process start time, check process ${holder.pid} before removing the lock`,
-    };
+  const recordedStart = normalizeLockProcStart(holder.procStart);
+  if (!wantEpoch && !recordedStart) {
+    return { dead: false, detail: `live holder (${who}); lock lacks process start time; check process ${pid} before removing the lock` };
   }
 
   let info;
   try {
     info = typeof options.readProcessInfo === "function"
-      ? options.readProcessInfo(holder.pid, { epoch: wantEpoch })
-      : processInfo(holder.pid, { epoch: wantEpoch });
+      ? options.readProcessInfo(pid, { epoch: wantEpoch })
+      : processInfo(pid, { epoch: wantEpoch });
   } catch (error) {
-    return {
-      dead: false,
-      detail: `held by ${who}; could not read process state (${error?.message || "ps failed"}); check process ${holder.pid} before removing the lock`,
-    };
+    return hold(`could not read process state (${error?.message || "ps failed"})`);
   }
 
   if (!info) {
-    try {
-      killFn(holder.pid, 0);
-      return {
-        dead: false,
-        detail: `held by ${who}; process exists but start time could not be read; check process ${holder.pid} before removing the lock`,
-      };
-    } catch (error) {
-      if (error?.code === "ESRCH") return { dead: true, reason: "holder-pid-absent" };
-      return {
-        dead: false,
-        detail: `held by ${who}; could not confirm process exit (${error?.code || error?.message || "unknown error"}); check process ${holder.pid} before removing the lock`,
-      };
-    }
+    const secondErr = probePid();
+    if (secondErr?.code === "ESRCH") return { dead: true, reason: "holder-pid-absent" };
+    return hold(secondErr ? `could not confirm process exit (${secondErr.code || secondErr.message || "unknown error"})` : "process exists but start time could not be read");
   }
-
-  if (typeof info.state === "string" && info.state.startsWith("Z")) {
-    return { dead: true, reason: "holder-zombie" };
-  }
+  if (typeof info.state === "string" && info.state.startsWith("Z")) return { dead: true, reason: "holder-zombie" };
 
   if (wantEpoch) {
-    if (!Number.isFinite(info.procStartEpoch)) {
-      return {
-        dead: false,
-        detail: `held by ${who}; could not read process start time; check process ${holder.pid} before removing the lock`,
-      };
-    }
-    if (info.procStartEpoch !== holder.procStartEpoch) {
-      return { dead: true, reason: "holder-pid-reused" };
-    }
-    return {
-      dead: false,
-      detail: `live holder (${who}); retry after completion or check process ${holder.pid} before removing the lock`,
-    };
+    if (!Number.isFinite(info.procStartEpoch)) return hold("could not read process start time");
+    if (info.procStartEpoch !== holder.procStartEpoch) return { dead: true, reason: "holder-pid-reused" };
+  } else {
+    const actualStart = normalizeLockProcStart(info.procStart);
+    if (!/\d{2}:\d{2}:\d{2}\s+\d{4}$/u.test(actualStart)) return hold("could not read process start time");
+    if (actualStart !== recordedStart) return { dead: true, reason: "holder-pid-reused" };
   }
-
-  const actualStart = normalizeLockProcStart(info.procStart);
-  const recordedStart = normalizeLockProcStart(holder.procStart);
-  if (!/\d{2}:\d{2}:\d{2}\s+\d{4}$/u.test(actualStart)) {
-    return {
-      dead: false,
-      detail: `held by ${who}; could not read process start time; check process ${holder.pid} before removing the lock`,
-    };
-  }
-  if (actualStart !== recordedStart) {
-    return { dead: true, reason: "holder-pid-reused" };
-  }
-  return {
-    dead: false,
-    detail: `live holder (${who}); retry after completion or check process ${holder.pid} before removing the lock`,
-  };
+  return { dead: false, detail: `live holder (${who}); retry after completion or check process ${pid} before removing the lock` };
 }
 
 export function lockTreeDead(holder, { processes = null } = {}) {
@@ -1166,17 +1122,18 @@ function recoverStaleReclaimMarker(marker, options = {}) {
 
   let rec;
   try { rec = JSON.parse(raw1); } catch { return false; }
-  const localHost = normalizeHostname(options.hostname !== undefined ? options.hostname : safeHostname());
-  const recHost = normalizeHostname(rec?.hostname);
-  if (recHost && (!localHost || recHost !== localHost)) return false;
-  if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || typeof rec.procStart !== "string" || !rec.procStart.trim()) {
-    return false;
+  const machine = lockMachineRelation(rec, options);
+  if (machine.kind === "foreign") return false;
+  if (machine.kind !== "prior-boot") {
+    if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || typeof rec.procStart !== "string" || !rec.procStart.trim()) {
+      return false;
+    }
+    let procs;
+    try { procs = options.processes ? options.processes() : processTable({ commands: false, epochs: false }); }
+    catch { return false; }
+    const alive = procs.some(row => !row.state?.startsWith("Z") && row.pid === rec.pid && sameLockProcStart(row, rec));
+    if (alive) return false;
   }
-  let procs;
-  try { procs = options.processes ? options.processes() : processTable({ commands: false, epochs: false }); }
-  catch { return false; }
-  const alive = procs.some(row => !row.state?.startsWith("Z") && row.pid === rec.pid && sameLockProcStart(row, rec));
-  if (alive) return false;
   const st2 = fs.lstatSync(marker, { throwIfNoEntry: false });
   if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
   let raw2;
@@ -1210,7 +1167,7 @@ export function reclaimLock(file, options = {}) {
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      if (attempt === 0 && recoverStaleReclaimMarker(marker, { ...options, hostname: localHost })) continue;
+      if (attempt === 0 && recoverStaleReclaimMarker(marker, { ...options, hostname: localHost, currentBootUuid: bootUuid })) continue;
       let markerWho = null;
       try { markerWho = describeLockHolder(readJson(marker)); } catch {}
       throw lockedError(`operation locked: ${marker}${markerWho ? `; held by ${markerWho}; another recovery is in progress, retry after completion` : ""}`);
@@ -1292,16 +1249,16 @@ export function reclaimLock(file, options = {}) {
       throw lockedError(`operation locked: ${file}; belongs to operation ${holder.operationId}`);
     }
 
-    const holderHost = normalizeHostname(holder.hostname);
-    if (holderHost && (!localHost || holderHost !== localHost)) {
-      throw lockedError(`operation locked: ${file}; held by ${describeLockHolder(holder)} on another machine (local host: ${localHost ?? "unknown"}); check process ${holder.pid ?? "unknown"} on ${holderHost} before removing the lock`);
+    const machine = lockMachineRelation(holder, { hostname: localHost, currentBootUuid: bootUuid });
+    if (machine.kind === "foreign") {
+      throw lockedError(`operation locked: ${file}; ${foreignMachineDetail(holder, machine)}`);
     }
 
     if (options.holderProcessOnly) {
       if (holder.retire === true) {
         throw lockedError(`operation locked: ${file}; held by retire (${describeLockHolder(holder)}); wait for retire to finish or re-run retire`);
       }
-      const verdict = checkLockHolderDead(holder, { ...options, hostname: localHost, currentBootUuid: bootUuid });
+      const verdict = checkLockHolderDead(holder, { ...options, machine });
       if (!verdict.dead) throw lockedError(`operation locked: ${file}; ${verdict.detail}`);
       return { reclaimed: true, reason: verdict.reason, ...(finishReclaim() ?? {}) };
     }

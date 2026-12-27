@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
-import { currentBootUuid, digest, processStart, processStartEpoch, readJson } from './runtime.mjs';
+import { currentBootUuid, digest, processStart, processStartEpoch, readJson, reclaimLock } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { prepareQa } from './orchestrator/qa.mjs';
@@ -6003,4 +6003,88 @@ test('MONO-1373: two simultaneous retries racing on a dead deploy.lock let exact
     assert.equal(installs.length, 1, `round ${round}: install must execute exactly once, got ${installs.length}`);
     assert.equal(fs.existsSync(lock), false, `round ${round}: deploy.lock must be cleaned up after winner finishes`);
   }
+});
+
+test('MONO-1373: matching bootUuid proves same machine across hostname changes for deploy.lock, .reclaim, and general reclaimLock', async t => {
+  const realBoot = currentBootUuid();
+  assert.ok(realBoot, 'test host must expose a valid bootUuid');
+  const foreignBoot = realBoot === '00000000-0000-4000-8000-000000000001'
+    ? '00000000-0000-4000-8000-000000000002'
+    : '00000000-0000-4000-8000-000000000001';
+  const localHost = os.hostname();
+  const changedHost = `${localHost}-dhcp-changed`;
+  const realStart = processStart(process.pid);
+  const realEpoch = processStartEpoch(process.pid);
+
+  // 1. Same bootUuid + different hostname + live PID on deploy.lock -> refused (live holder).
+  const f = fixture(t, [commandTarget]);
+  await f.call('merge');
+  const lock = path.join(f.root, 'deploy.lock');
+  const marker = `${lock}.reclaim`;
+  const liveChangedHost = {
+    pid: process.pid, hostname: changedHost, procStart: realStart, procStartEpoch: realEpoch,
+    processGroup: process.pid, lockId: 'live-changed-host', bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
+  };
+  atomicJson(lock, liveChangedHost);
+  await assert.rejects(f.call('local'), /operation locked:.*live holder/);
+  assert.deepEqual(readJson(lock), liveChangedHost);
+
+  // 2. Same bootUuid + different hostname + live .reclaim marker -> refused.
+  const deadChangedHost = {
+    pid: 999999999, hostname: changedHost, procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
+    processGroup: 999999999, lockId: 'dead-changed-host', bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
+  };
+  const liveMarker = {
+    pid: process.pid, hostname: changedHost, procStart: realStart, procStartEpoch: realEpoch,
+    processGroup: process.pid, bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
+  };
+  atomicJson(lock, deadChangedHost);
+  atomicJson(marker, liveMarker);
+  await assert.rejects(f.call('local'), /operation locked:.*deploy\.lock\.reclaim/);
+  assert.deepEqual(readJson(marker), liveMarker);
+  assert.deepEqual(readJson(lock), deadChangedHost);
+
+  // 3. Different bootUuid + different hostname on .reclaim marker -> foreign machine, refused.
+  const foreignMarker = {
+    pid: 999999998, hostname: 'other-host.local', procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
+    processGroup: 999999998, bootUuid: foreignBoot, createdAt: '2026-12-27T10:00:00.000Z',
+  };
+  atomicJson(marker, foreignMarker);
+  await assert.rejects(f.call('local'), /operation locked:.*deploy\.lock\.reclaim/);
+  assert.deepEqual(readJson(marker), foreignMarker);
+
+  // 4. Same bootUuid + different hostname + dead .reclaim marker + dead deploy.lock -> both recovered and deploy succeeds.
+  const deadMarker = {
+    pid: 999999998, hostname: changedHost, procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
+    processGroup: 999999998, bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
+  };
+  atomicJson(marker, deadMarker);
+  assert.equal((await f.call('local')).state, 'proven');
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(fs.existsSync(lock), false);
+
+  // 5. Same bootUuid + different hostname + dead PID on deploy.lock (no marker) -> reclaimed.
+  const f2 = fixture(t, [commandTarget]);
+  await f2.call('merge');
+  const lock2 = path.join(f2.root, 'deploy.lock');
+  atomicJson(lock2, deadChangedHost);
+  assert.equal((await f2.call('local')).state, 'proven');
+  assert.equal(fs.existsSync(lock2), false);
+
+  // 6. Same hostname + different bootUuid (prior boot on this machine) -> reclaimed even if PID is currently live.
+  const f3 = fixture(t, [commandTarget]);
+  await f3.call('merge');
+  const lock3 = path.join(f3.root, 'deploy.lock');
+  atomicJson(lock3, {
+    pid: process.pid, hostname: localHost, procStart: realStart, procStartEpoch: realEpoch,
+    processGroup: process.pid, lockId: 'prior-boot-same-host', bootUuid: foreignBoot, createdAt: '2026-12-27T08:00:00.000Z',
+  });
+  assert.equal((await f3.call('local')).state, 'proven');
+  assert.equal(fs.existsSync(lock3), false);
+
+  // 7. General reclaimLock (non-deploy caller) also honours matching bootUuid across hostname changes.
+  const otherLock = path.join(f3.root, 'other.lock');
+  atomicJson(otherLock, deadChangedHost);
+  assert.equal(reclaimLock(otherLock).reclaimed, true);
+  assert.equal(fs.existsSync(otherLock), false);
 });
