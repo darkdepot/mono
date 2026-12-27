@@ -111,15 +111,15 @@ node scripts/project-config.mjs --repo /path/to/product --check
     claude plugin uninstall mono@mono-marketplace
     claude plugin marketplace remove mono-marketplace
     ```
-  - Codex (если задавали свой `CODEX_HOME`, замените `~/.codex` на него):
+    После `claude plugin uninstall` кэш плагина может остаться в `~/.claude/plugins/cache`, и это безвредно.
+  - Codex (если задавали свой `CODEX_HOME`, замените `~/.codex` на него): переместите папку `mono-entry` за пределы `~/.codex/skills`, например:
     ```bash
-    rm -rf ~/.codex/skills/mono-entry
+    mv ~/.codex/skills/mono-entry ~/mono-entry.backup
     ```
-  - Состояние и выпуски Mono: вместе с `~/.mono` пропадут журналы, отчёты ревью и память дизайна всех продуктов (в старых установках те же данные лежат в `~/.mono-agent-workflow`). Когда все сессии остановлены, сначала переименуйте папку и удалите её позже, когда убедитесь, что эти файлы больше не нужны:
+  - Состояние и выпуски Mono: в `~/.mono` лежат журналы, отчёты ревью и память дизайна всех продуктов (в старых установках те же данные лежат в `~/.mono-agent-workflow`). Когда все сессии остановлены, оставьте папку на месте или переименуйте её:
     ```bash
     mv ~/.mono ~/.mono.backup
     ```
-    Когда резервная копия станет не нужна, удалите `~/.mono.backup` (и `~/.mono-agent-workflow`, если она оставалась от старой установки).
   - В репозитории продукта: удалите `.agents/mono.config.json` (и `.agents/mono.choices.json`, если есть) и закоммитьте удаление; активные копии из `.worktrees/` удалите через `git worktree remove`.
 - **Что не проверено вживую.** Основная работа идёт на **macOS**. На **Linux** в GitHub Actions проходят автоматические тесты репозитория, но изоляция проверок (`bwrap`) в живой доставке не проверялась. Работа на **Windows**, установка с нуля на новом компьютере и первый проект в пустом пространстве Linear вживую ещё не проверялись.
 
