@@ -237,9 +237,9 @@ function problemFromProfile(entry, problem) {
   return entry.model !== undefined || entry.engine !== undefined || entry.transport !== undefined;
 }
 
-function problemRole(role, problem) {
+function problemRole(problem) {
   const match = /(?:^|:\s)models:\s(?:role\s+)?([a-z0-9-]+)(?::|\.| )/u.exec(problem) ?? /^([a-z0-9-]+)\s\(/u.exec(problem);
-  return match && Object.hasOwn(packDefaults().models.roles, match[1]) ? match[1] : role;
+  return match && Object.hasOwn(packDefaults().models.roles, match[1]) ? match[1] : null;
 }
 
 function problemHint(role, route, problem, entry) {
@@ -317,14 +317,21 @@ async function report(roles, options, active, { show = false } = {}) {
     }
   }
   const label = role => ROLE_LABELS[role] ?? role;
+  const unknownRoles = (view?.errors ?? []).map(error => /^models: unknown role (.+)$/u.exec(error)?.[1]).filter(Boolean);
+  const productBroken = role => (view?.errors ?? []).some(error =>
+    error.startsWith(`models: ${host} ${role}: `) ||
+    (/^models: /u.test(error) && !/^models: (?:claude-code|codex|antigravity) /u.test(error) && !/^models: unknown role /u.test(error)));
   const lines = [], blocked = [];
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) {
-      const target = problemRole(role, problem);
-      const entry = wholeConfigRole(role)
-        ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
-        : (target === role ? active.roles[target] : undefined);
+      const named = problemRole(problem);
+      const unknown = !named && /roles has unsupported fields/u.test(problem) && unknownRoles.length;
+      const target = named ?? (unknown ? unknownRoles.join(', ') : role);
+      const entry = !named && productBroken(role) ? undefined
+        : wholeConfigRole(role)
+          ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
+          : (target === role ? active.roles[target] : undefined);
       const hint = problemHint(target, route, problem, entry);
       blocked.push(`- ${label(role)}: ${problem.replace(/\.+$/u, '')}. Что исправить: ${hint}`);
     } else {

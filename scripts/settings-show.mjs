@@ -77,9 +77,9 @@ function profileSettings(settings, role, host, packRoot, active) {
 
 // A worker or review role as a new attempt runs it: the whole product config counts, then the profile.
 function workerSettings(settings, role, host, packRoot, active) {
-  const isWorker = WORKER_ROLES.includes(role);
-  const transport = isWorker ? settings.raw.orchestration?.transport : undefined;
+  const transport = settings.raw.orchestration?.transport;
   if (transport != null && !workerTransport(transport)) return profileSettings(settings, role, host, packRoot, active);
+  const isWorker = WORKER_ROLES.includes(role);
   const defaults = packDefaults(packRoot);
   const own = settings.merged.models?.roles?.[role] ?? {};
   const product = isWorker ? productWorker(settings.merged, role, { packRoot, transport }) : own;
@@ -92,7 +92,7 @@ function workerSettings(settings, role, host, packRoot, active) {
   const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
   let aliases = [];
   try { ({ aliases } = resolveAliases(merged, packRoot)); } catch { /* the route names the reason */ }
-  const named = { ...(transport != null && { engine: 'product' }), ...(inherited && Object.fromEntries(['model', 'effort', 'provider']
+  const named = { ...(isWorker && transport != null && { engine: 'product' }), ...(inherited && Object.fromEntries(['model', 'effort', 'provider']
     .map(field => [field, product[field] !== undefined && !(field === 'model' && Object.hasOwn(defaults.models.aliases, product.model)) ? 'product' : 'pack']))) };
   const recovered = !launch.route.error && settings.effective.models?.[host]?.[role]?.error
     ? Object.fromEntries(['engine', 'model', 'effort'].map(field => {

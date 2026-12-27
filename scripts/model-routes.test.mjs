@@ -327,7 +327,7 @@ test('the review round runs the reviewer the attempt pinned, not the one a later
   assert.deepEqual(await seenWith(null), ['claude-fixture-later']);
 });
 
-test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and settings-show (text and --json)', t => {
+test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and settings-show (text and --json)', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
   const host = 'claude-code', roles = Object.keys(defaults.models.roles).filter(takesProfile);
   assert.equal(roles.length, 14);
@@ -359,42 +359,51 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
   };
   const showLine = (stdout, label) => stdout.split('\n').find(line => line.startsWith(`${label}: `) || line.startsWith(`${label} (Claude Code): `));
   const cases = [
-    ['broken stage-research, no profile', { 'stage-research': { engine: 'gpt' } }, null, 'stage-research', 'product'],
-    ['broken stage-research, profile overrides stage-research', { 'stage-research': { engine: 'gpt' } }, { 'stage-research': { engine: 'codex' }, 'worker-default': { model: 'opus' } }, 'stage-research', 'product'],
-    ['broken worker-complex, no profile', { 'worker-complex': { engine: 'gpt' } }, null, 'worker-complex', 'product'],
-    ['broken worker-complex, profile fixes worker-complex', { 'worker-complex': { engine: 'gpt' } }, { 'worker-complex': { engine: 'codex' } }, 'worker-complex', 'product'],
-    ['broken code-review, no profile', { 'code-review': { engine: 'claude', model: 'gpt-fixture' } }, null, 'code-review', 'product'],
-    ['broken code-review, profile fixes code-review', { 'code-review': { engine: 'claude', model: 'gpt-fixture' } }, { 'code-review': { engine: 'claude', model: OPUS } }, null, null],
-    ['clean settings, no profile', { qa: { effort: 'low' } }, null, null, null],
-    ['clean settings, healthy profile', { qa: { effort: 'low' } }, { 'worker-default': { model: 'opus' }, 'code-review': { engine: 'codex' }, 'stage-idea': { effort: 'low' } }, null, null],
-    ['clean settings, profile breaks code-review', { qa: { effort: 'low' } }, { 'code-review': { engine: 'claude', model: 'gpt-fixture' }, 'stage-idea': { effort: 'low' } }, 'code-review', 'profile'],
+    ['broken stage-research, no profile', { models: { roles: { 'stage-research': { engine: 'gpt' } } } }, null, 'stage-research', 'product'],
+    ['broken stage-research, profile overrides stage-research', { models: { roles: { 'stage-research': { engine: 'gpt' } } } }, { 'stage-research': { engine: 'codex' }, 'worker-default': { model: 'opus' } }, 'stage-research', 'product'],
+    ['broken worker-complex, no profile', { models: { roles: { 'worker-complex': { engine: 'gpt' } } } }, null, 'worker-complex', 'product'],
+    ['broken worker-complex, profile fixes worker-complex', { models: { roles: { 'worker-complex': { engine: 'gpt' } } } }, { 'worker-complex': { engine: 'codex' } }, 'worker-complex', 'product'],
+    ['broken code-review, no profile', { models: { roles: { 'code-review': { engine: 'claude', model: 'gpt-fixture' } } } }, null, 'code-review', 'product'],
+    ['broken code-review, profile fixes code-review', { models: { roles: { 'code-review': { engine: 'claude', model: 'gpt-fixture' } } } }, { 'code-review': { engine: 'claude', model: OPUS } }, null, null],
+    ['clean settings, no profile', { models: { roles: { qa: { effort: 'low' } } } }, null, null, null],
+    ['clean settings, healthy profile', { models: { roles: { qa: { effort: 'low' } } } }, { 'worker-default': { model: 'opus' }, 'code-review': { engine: 'codex' }, 'stage-idea': { effort: 'low' } }, null, null],
+    ['clean settings, profile breaks code-review', { models: { roles: { qa: { effort: 'low' } } } }, { 'code-review': { engine: 'claude', model: 'gpt-fixture' }, 'stage-idea': { effort: 'low' } }, 'code-review', 'profile'],
+    ['clean settings, profile has incompatible worker-default', { models: { roles: { qa: { effort: 'low' } } } }, { 'worker-default': { engine: 'codex', model: 'sonnet' } }, 'worker-default', 'profile'],
+    ['clean settings, profile has incompatible worker-complex', { models: { roles: { qa: { effort: 'low' } } } }, { 'worker-complex': { engine: 'codex', model: 'sonnet' } }, 'worker-complex', 'profile'],
+    ['orchestration.transport conflict with worker-default', { orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null, 'worker-default', 'product'],
+    ['typo in product role name with healthy worker profile', { models: { roles: { 'stage-reseach': { engine: 'codex' } } } }, { 'worker-default': { model: 'opus' } }, 'stage-reseach', 'product', 'roles has unsupported fields'],
   ];
-  for (const [name, configRoles, profileRoles, culprit, blame] of cases) {
-    const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', models: { roles: configRoles } } });
-    live(profileRoles ? { a: { roles: profileRoles } } : null);
-    const profShow = runCli('model-profiles.mjs', 'show', '--host', host, '--config', file);
-    assert.equal(profShow.status, 0, `${name}: ${profShow.stderr}`);
-    const shown = parseShow(profShow.stdout);
-    const settingsJson = JSON.parse(runCli('settings-show.mjs', '--config', file, '--json').stdout);
-    const settingsText = runCli('settings-show.mjs', '--config', file).stdout;
-    for (const role of roles) {
-      const tag = `${name} / ${role}`, label = ROLE_LABELS[role];
-      const real = realLaunch(base, role), row = shown.get(label), view = settingsJson.roles[role][host], textRow = showLine(settingsText, label);
-      assert.ok(row && textRow, `${tag}: missing output row`);
-      assert.equal(row.ok, real.ok, `${tag}: show=${row.ok} vs real=${real.ok} (${real.error ?? row.detail})`);
-      assert.equal(!view.error, real.ok, `${tag}: settings-show --json=${!view.error} vs real=${real.ok}`);
-      assert.equal(!textRow.includes(': ошибка: '), real.ok, `${tag}: settings-show text vs real=${real.ok} (${textRow})`);
-      if (real.ok) {
-        assert.equal(view.model.resolved, real.route.model, `${tag}: settings-show model`);
-        assert.ok(row.detail.includes(real.route.model), `${tag}: show model (${row.detail})`);
-      } else {
-        assert.ok(row.detail.includes(culprit), `${tag}: show reason names ${culprit} (${row.detail})`);
-        assert.ok(view.error.includes(culprit), `${tag}: json error names ${culprit} (${view.error})`);
-        assert.ok(textRow.includes(culprit), `${tag}: text error names ${culprit} (${textRow})`);
-        const hint = row.detail.split('Что исправить: ')[1] ?? '';
-        assert.ok(hint.includes(culprit), `${tag}: hint names ${culprit}, not ${role} (${hint})`);
-        assert.match(hint, blame === 'profile' ? new RegExp(`--role ${culprit}`) : /в настройках продукта/, `${tag}: hint blames ${blame} (${hint})`);
+  for (const [name, extra, profileRoles, culprit, blame, reasonText = culprit] of cases) {
+    await t.test(name, () => {
+      const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', ...extra } });
+      live(profileRoles ? { a: { roles: profileRoles } } : null);
+      const profShow = runCli('model-profiles.mjs', 'show', '--host', host, '--config', file);
+      assert.equal(profShow.status, 0, `${name}: ${profShow.stderr}`);
+      const shown = parseShow(profShow.stdout);
+      const settingsJson = JSON.parse(runCli('settings-show.mjs', '--config', file, '--json').stdout);
+      const settingsText = runCli('settings-show.mjs', '--config', file).stdout;
+      for (const role of roles) {
+        const tag = `${name} / ${role}`, label = ROLE_LABELS[role];
+        const real = realLaunch(base, role), row = shown.get(label), view = settingsJson.roles[role][host], textRow = showLine(settingsText, label);
+        assert.ok(row && textRow, `${tag}: missing output row`);
+        assert.equal(row.ok, real.ok, `${tag}: show=${row.ok} vs real=${real.ok} (${real.error ?? row.detail})`);
+        assert.equal(!view.error, real.ok, `${tag}: settings-show --json=${!view.error} vs real=${real.ok}`);
+        assert.equal(!textRow.includes(': ошибка: '), real.ok, `${tag}: settings-show text vs real=${real.ok} (${textRow})`);
+        if (real.ok) {
+          assert.equal(view.model.resolved, real.route.model, `${tag}: settings-show model`);
+          assert.ok(row.detail.includes(real.route.model), `${tag}: show model (${row.detail})`);
+        } else {
+          assert.ok(row.detail.includes(reasonText), `${tag}: show reason names ${reasonText} (${row.detail})`);
+          assert.ok(view.error.includes(reasonText), `${tag}: json error names ${reasonText} (${view.error})`);
+          assert.ok(textRow.includes(reasonText), `${tag}: text error names ${reasonText} (${textRow})`);
+          const hint = row.detail.split('Что исправить: ')[1] ?? '';
+          assert.ok(hint.includes(culprit), `${tag}: hint names ${culprit}, not ${role} (${hint})`);
+          assert.match(hint, blame === 'profile' ? new RegExp(`--role ${culprit}`) : /в настройках продукта/, `${tag}: hint blames ${blame} (${hint})`);
+        }
       }
-    }
+      if (name.includes('incompatible worker-complex')) {
+        for (const role of ['worker-default', 'code-review', 'code-review-checker']) assert.equal(shown.get(ROLE_LABELS[role]).ok, true, `${name}: ${role} stays working`);
+      }
+    });
   }
 });

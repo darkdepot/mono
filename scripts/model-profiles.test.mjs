@@ -440,10 +440,10 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
   });
   const prodCli = run('cli', 'codex', brokenProduct);
   assert.match(prodCli, /- Этап Idea: .*unsupported engine\/transport.*engine: "codex".*Что исправить: замените в настройках продукта `"engine": "gpt"` на `"engine": "codex"` для роли `stage-idea`/);
-  assert.match(prodCli, /- Основной исполнитель: .*противоречит orchestration\.transport=codex-cli.*Что исправить: в настройках продукта согласуйте `orchestration\.transport`/);
+  for (const label of ['Основной исполнитель', 'Ревьюер кода', 'Проверяющий находок ревью'])
+    assert.match(prodCli, new RegExp(`- ${label}: .*противоречит orchestration\\.transport=codex-cli.*Что исправить: в настройках продукта согласуйте \`orchestration\\.transport\``));
   assert.match(prodCli, /- Этап Design: stage-design \(opus\): модель другой семьи, выбран Antigravity\. Что исправить: Antigravity не принимает короткие имена Claude; в настройках продукта/);
-  for (const label of ['Сложный исполнитель', 'Ревьюер кода', 'Проверяющий находок ревью'])
-    assert.match(prodCli, new RegExp(`- ${label}: .*stage-idea: unsupported engine/transport.*Что исправить: замените в настройках продукта \`"engine": "gpt"\` на \`"engine": "codex"\` для роли \`stage-idea\``));
+  assert.match(prodCli, /- Сложный исполнитель: .*stage-idea: unsupported engine\/transport.*Что исправить: замените в настройках продукта `"engine": "gpt"` на `"engine": "codex"` для роли `stage-idea`/);
   // Healthy sliced roles (including qa and stage-handoff) stay intact.
   assert.match(prodCli, /^- Тестировщик \(модель\): .*, глубина low, закреплено продуктом$/m);
   assert.match(prodCli, /^- Этап Handoff: .*, следует за паком$/m);
