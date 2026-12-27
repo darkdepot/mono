@@ -6248,3 +6248,200 @@ test('MONO-1394: ownershipUnproven keeps MONO-1017 protection for foreign commit
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
   }
 });
+
+test('MONO-1395: timed-out status reports command, elapsed time, limit, and read-only next step before install, after install, on retry, rollback, and outcome', async t => {
+  const shortLimit = 400;
+  const longLimit = 8_000;
+  const statusMsgRe = /команда status прервана по времени \(шла \d+(?:\.\d+)? (?:с|мс), предел 400 мс\); status только читает — проверь, почему команда не отвечает, и повтори ту же команду/;
+  const assertStatusTimeoutText = (text, label) => {
+    assert.match(text, statusMsgRe, `${label}: unexpected message: ${text}`);
+    assert.doesNotMatch(text, /команда установки|команда отката|дочерн/, `${label}: status advice must not mention install/restore child processes`);
+  };
+  const writeConfigurableLocal = root => fs.writeFileSync(
+    path.join(root, 'local.mjs'),
+    `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){s.statusCount=(s.statusCount??0)+1;const hang=s.hangStatus===true||(Array.isArray(s.hangStatusAt)&&s.hangStatusAt.includes(s.statusCount));fs.writeFileSync(p,JSON.stringify(s));if(hang){setTimeout(()=>{},10_000);}else{console.log(JSON.stringify(s.local));}}else{if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`,
+  );
+  const fastClock = (f, extra = {}) => ({
+    now: () => f.read().clock,
+    sleep: async ms => f.mutate(s => { s.clock += ms; }),
+    cliTimeoutMs: shortLimit,
+    localActionTimeoutMs: longLimit,
+    ...extra,
+  });
+
+  // 1. Before install (no baseline yet) on both command and local: rejects with ETIMEDOUT and clear text, keeps short limit, never runs install.
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    f.mutate(s => { s.hangStatus = true; });
+    const started = Date.now();
+    await assert.rejects(
+      runDeploy('local', { ...f.request, target: 0 }, fastClock(f)),
+      err => {
+        assert.equal(err.code, 'ETIMEDOUT', `${kind}: must preserve ETIMEDOUT code`);
+        assertStatusTimeoutText(err.message, `${kind} before install`);
+        return true;
+      },
+    );
+    assert.ok(Date.now() - started < 4_500, `${kind}: status must keep cliTimeoutMs`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.savedRun().targets[0].baseline, undefined);
+  }
+
+  // 2. Before install when baseline already exists (liveBeforeInstall): stops with clear text, never runs install.
+  {
+    const target = { kind: 'local', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    f.editRun(run => { run.targets[0].baseline = { ...f.read().local, id: OLD }; });
+    f.mutate(s => { s.hangStatus = true; });
+    const res = await runDeploy('local', { ...f.request, target: 0 }, fastClock(f));
+    assert.equal(res.state, 'stopped');
+    assertStatusTimeoutText(res.reason, 'liveBeforeInstall');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  }
+
+  // 3. After install: both inside observe loop and at post-install current() check, stops with clear text and retry proves without second install.
+  for (const [label, hangAt] of [['after install in observe', [3, 4]], ['after install post-action current()', [4]]]) {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    f.mutate(s => { s.hangStatusAt = hangAt; });
+    const res = await runDeploy('local', { ...f.request, target: 0 }, fastClock(f, { localActionTimeoutMs: 600 }));
+    assert.equal(res.state, 'stopped', `${label}: must stop`);
+    assertStatusTimeoutText(res.reason, label);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, `${label}: install once`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0, `${label}: no rollback`);
+
+    f.mutate(s => { s.hangStatusAt = []; });
+    const retry = await runDeploy('local', { ...f.request, target: 0 }, fastClock(f));
+    assert.equal(retry.state, 'proven', `${label}: retry after status recovers must prove release`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, `${label}: retry must not repeat install`);
+  }
+
+  // 4. On retry after failed install: status timeout inside observe puts clear text into status недоступен (...) and keeps ownershipUnproven.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    const key = digest(target).slice(0, 16);
+    f.editRun(run => {
+      run.targets[0].baseline = { ...f.read().local, id: OLD };
+      run.intents[`${key}:install`] = { action: 'install', target: M, at: T, error: 'install failed earlier' };
+    });
+    // statusCount 1 = liveBeforeInstall (ok), statusCount 2 = observe inside action('install') (hangs)
+    f.mutate(s => { s.hangStatusAt = [2]; });
+    const res = await runDeploy('local', { ...f.request, target: 0 }, fastClock(f));
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /status недоступен \(/);
+    assertStatusTimeoutText(res.reason, 'retry after failed install');
+    assert.equal(f.savedRun().intents[`${key}:install`]?.ownershipUnproven, true);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  }
+
+  // 5. During rollback: before restore, after restore, on pending restore retry, and during rollback repairIssue binding.
+  for (const [label, hangAt, expectedRestores] of [
+    ['before restore', [5], 0],
+    ['after restore in observe', [6, 7], 1],
+    ['after restore post-action current()', [7], 1],
+  ]) {
+    const target = { kind: 'local', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    // status calls before restore: 1=baseline, 2=liveBeforeInstall, 3=observe(install), 4=post-install current, 5=before restore, 6=observe(restore), 7=post-restore current
+    f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 0 }; s.hangStatusAt = hangAt; });
+    const res = await runDeploy('local', { ...f.request, target: 0, repairIssue: 'MONO-424' }, fastClock(f, { localActionTimeoutMs: 600 }));
+    assert.equal(res.state, 'stopped', `${label}: must stop`);
+    assertStatusTimeoutText(res.reason, label);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, expectedRestores, `${label}: restore count`);
+  }
+  {
+    // Pending restore retry with hanging status in observe.
+    const target = { kind: 'local', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    const key = digest(target).slice(0, 16);
+    const before = { copyCommit: M, processCommit: M, startedAt: T, installing: false, restoring: false };
+    f.editRun(run => {
+      run.targets[0].baseline = { ...f.read().local, id: OLD };
+      run.targets[0].proof = { ...before, id: M };
+      run.targets[0].restoreFrom = before;
+      run.intents[`${key}:restore`] = { action: 'restore', target: OLD, at: T };
+    });
+    f.mutate(s => { s.local = before; s.hangStatus = true; });
+    const res = await runDeploy('local', { ...f.request, target: 0, repairIssue: 'MONO-424' }, fastClock(f, { localActionTimeoutMs: 600 }));
+    assert.equal(res.state, 'stopped');
+    assertStatusTimeoutText(res.reason, 'retry pending restore');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+  {
+    // rollback repairIssue binding with restoreStopReason.
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    const oldState = { ...f.read().local, id: OLD };
+    f.editRun(run => {
+      run.targets[0].baseline = oldState;
+      run.targets[0].proof = oldState;
+      run.targets[0].rolledBack = true;
+      run.targets[0].restoreStopReason = 'выкатка command остановлена';
+    });
+    atomicJson(f.rbFile(), { head: H, issue: null, rollback: oldState, before: { copyCommit: M, processCommit: M, startedAt: T }, fix: null, phase: 'rolled-back' });
+    f.mutate(s => { s.hangStatus = true; });
+    await assert.rejects(
+      runDeploy('rollback', { ...f.request, target: 0, repairIssue: 'MONO-424' }, fastClock(f)),
+      err => {
+        assert.equal(err.code, 'ETIMEDOUT');
+        assertStatusTimeoutText(err.message, 'rollback repairIssue');
+        return true;
+      },
+    );
+  }
+
+  // 6. During outcome: rejects with ETIMEDOUT and clear text, keeps run open, then succeeds once status recovers.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    writeConfigurableLocal(f.root);
+    assert.equal((await runDeploy('local', { ...f.request, target: 0 }, fastClock(f))).state, 'proven');
+    await f.check('scenario', 'green', M, 'local');
+    f.mutate(s => { s.hangStatus = true; });
+    await assert.rejects(
+      runDeploy('outcome', { ...f.request, target: 0 }, fastClock(f)),
+      err => {
+        assert.equal(err.code, 'ETIMEDOUT');
+        assertStatusTimeoutText(err.message, 'outcome status');
+        return true;
+      },
+    );
+    assert.equal(f.savedRun().closedAt, undefined, 'outcome must keep run open when status times out');
+    f.mutate(s => { s.hangStatus = false; });
+    assert.equal((await runDeploy('outcome', { ...f.request, target: 0 }, fastClock(f))).outcome, 'выкатили и проверили');
+  }
+
+  // 7. check timeout text stays raw ETIMEDOUT (unchanged), while install/restore keep their exact MONO-1389 texts.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    f.mutate(s => { s.local = { copyCommit: M, processCommit: M, startedAt: T - 1000, installing: false, restoring: false }; });
+    fs.writeFileSync(path.join(f.root, 'health.mjs'), `setTimeout(()=>{},10_000);`);
+    const res = await runDeploy('local', { ...f.request, target: 0 }, fastClock(f));
+    assert.equal(res.state, 'stopped');
+    const checks = f.savedRun().targets[0].checks.filter(c => c.kind === 'quick' && c.result === 'red');
+    assert.equal(checks.length, 2);
+    for (const c of checks) {
+      assert.equal(c.reason, '');
+      assert.doesNotMatch(c.reason, /прервана по времени/);
+    }
+  }
+});
