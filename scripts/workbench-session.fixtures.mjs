@@ -197,16 +197,14 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const registration = { pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: session };
   const sessionFile = write(path.join(configDir, 'sessions/98765001.json'), registration);
   const stub = workerProcessStub(home);
-  // The collector inherits NODE_OPTIONS. Cover hosts where guardScratch cannot
-  // read ps, including an interrupted test that never reaches its finally.
-  const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
-    "if (process.argv.includes('--foreground')) " + ownerWatchdog());
+  // Every Node child inherits NODE_OPTIONS (collector, background sweeps, CLI calls).
+  // Cover hosts where guardScratch cannot read ps or a test dies mid-spawnSync.
+  const watchdog = write(path.join(home, 'collector-watch.cjs'), ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT' && key !== 'CLAUDE_CODE_SESSION_ID' && key !== 'CODEX_THREAD_ID'));
   writeVideoTools(binDir);
   const env = { ...clean, MONO_HOUSEKEEP_BACKGROUND: '0', HOME: home, PATH: binDir + path.delimiter + (clean.PATH ?? ''), CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
-    NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
-  if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
+    NODE_OPTIONS: '--import=' + pathToFileURL(stub).href + ' --require=' + JSON.stringify(watchdog), MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
   const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 120_000 });
   const initialEnv = JSON.stringify(env);
   const initialCwdStat = fs.lstatSync(cwd, { bigint: true });
@@ -1841,14 +1839,12 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   write(pointer, JSON.stringify(ready, null, 2) + '\n');
   fs.utimesSync(pointer, 1, 1);
   const stub = agyWorkerProcessStub(home, { comm, parentComm, unsigned });
-  const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
-    "if (process.argv.includes('--foreground')) " + ownerWatchdog());
+  const watchdog = write(path.join(home, 'collector-watch.cjs'), ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith('GIT_') && !key.startsWith('CLAUDE_') && !key.startsWith('ANTIGRAVITY_') && key !== 'CODEX_THREAD_ID'));
   const env = { ...clean, HOME: home, TMPDIR: fs.mkdtempSync(path.join(home, 'tmp-')),
     ...(inCodex ? { CODEX_THREAD_ID: session } : { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session }),
-    NODE_OPTIONS: '--import=' + pathToFileURL(stub).href };
-  if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
+    NODE_OPTIONS: '--import=' + pathToFileURL(stub).href + ' --require=' + JSON.stringify(watchdog) };
   const run = (args, input) => spawnSync(process.execPath, args,
     { cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 120_000 });
   return { home, cwd, root, shared, file, binding: bound, agyPack, metaFile, pointer, ready, env, run, version, sha };

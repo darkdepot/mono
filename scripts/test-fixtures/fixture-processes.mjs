@@ -16,9 +16,9 @@ import { execFileSync, spawn } from 'node:child_process';
 // worker launches pass the stub an allowlisted environment.
 export function ownerWatchdog(ownerPid = process.pid, lifetimeMs = 15 * 60_000) {
   if (!Number.isInteger(ownerPid) || ownerPid <= 1) throw new Error(`invalid owner pid: ${ownerPid}`);
-  return `{const __fs=require('node:fs'),__end=Date.now()+${lifetimeMs};` +
+  return `{const __fs=require('node:fs'),__end=Date.now()+${lifetimeMs},__f=typeof __filename==='string'&&__fs.existsSync(__filename)?__filename:null;` +
     `setInterval(()=>{let gone=false;try{process.kill(${ownerPid},0);}catch(e){gone=e.code==='ESRCH';}` +
-    `if(gone||!__fs.existsSync(__filename)||Date.now()>__end)process.exit(0);},200).unref();}`;
+    `if(gone||(__f&&!__fs.existsSync(__f))||Date.now()>__end)process.exit(0);},200).unref();}`;
 }
 
 const variants = dir => {

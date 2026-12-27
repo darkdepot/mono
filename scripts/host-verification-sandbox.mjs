@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { atomicJson, canonical, readJson, samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
+import { atomicJson, canonical, currentBootUuid, processStart, readJson, samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
 import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount, verificationTemp } from "./decision-storage.mjs";
 import { monoHome } from "./mono-home.mjs";
 
@@ -56,6 +56,19 @@ function reserveShortTempChild(parent) {
     catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
   throw new Error('no short verification temporary directory available');
+}
+
+export const VERIFICATION_OWNER_FILE = ".mono-owner.json";
+
+export function markVerificationTempOwner(dir) {
+  if (verificationTemp(dir) !== dir) return;
+  try {
+    fs.writeFileSync(path.join(dir, VERIFICATION_OWNER_FILE), JSON.stringify({
+      pid: process.pid,
+      procStart: processStart(process.pid),
+      bootUuid: currentBootUuid(),
+    }), { flag: "wx", mode: 0o600 });
+  } catch {}
 }
 
 export function createHostVerificationTemp() {

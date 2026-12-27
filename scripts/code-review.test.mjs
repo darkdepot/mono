@@ -15,7 +15,7 @@ import { processTable, readJson, requiredPairings, validateModels, digest, REVIE
 import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
 import { stopAttempt } from './orchestrator/retire.mjs';
-import { processTableAvailable } from './test-fixtures/fixture-processes.mjs';
+import { ownerWatchdog, processTableAvailable } from './test-fixtures/fixture-processes.mjs';
 const packRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 let catalogBin, originalPath;
 before(()=>{
@@ -1182,7 +1182,7 @@ test('manual requests cannot silently use the caller repository when worktree is
 test('interrupting manual review kills the running role and never retries it as a fresh paid call',async t=>{
  const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-role-interrupt-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
  const requestFile=path.join(bin,'request.json'),pidFile=path.join(bin,'role.pid');fs.writeFileSync(requestFile,JSON.stringify(f.request));
- fs.writeFileSync(path.join(bin,'claude'),`#!/usr/bin/env node\nif(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}\nconst fs=require('node:fs'),f=${JSON.stringify(pidFile)},t=f+'.tmp';fs.writeFileSync(t,String(process.pid));fs.renameSync(t,f);setInterval(()=>{},1000);\n`,{mode:0o700});
+ fs.writeFileSync(path.join(bin,'claude'),`#!/usr/bin/env node\n${ownerWatchdog()}\nif(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}\nconst fs=require('node:fs'),f=${JSON.stringify(pidFile)},t=f+'.tmp';fs.writeFileSync(t,String(process.pid));fs.renameSync(t,f);setInterval(()=>{},1000);\n`,{mode:0o700});
  const child=spawn(process.execPath,[path.join(packRoot,'scripts/code-review.mjs'),'--request',requestFile,'--json'],{cwd:bin,env:{...process.env,PATH:bin+path.delimiter+process.env.PATH},stdio:['ignore','pipe','pipe']});
  let stdout='';child.stdout.on('data',chunk=>stdout+=chunk);const finished=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>resolve(code));});
  t.after(()=>{try{child.kill('SIGKILL');}catch{}if(fs.existsSync(pidFile)){try{process.kill(Number(fs.readFileSync(pidFile,'utf8')),'SIGKILL');}catch{}}});

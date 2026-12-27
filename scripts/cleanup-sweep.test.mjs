@@ -1,3 +1,4 @@
+import "./test-fixtures/orphan-guard.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -5,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { askMergedHeads, summaryLine, sweep } from "./cleanup-sweep.mjs";
+import { VERIFICATION_OWNER_FILE } from "./host-verification-sandbox.mjs";
+import { processStart } from "./runtime.mjs";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
 import { activateRelease, computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from "./pack-releases.mjs";
 
@@ -47,7 +51,7 @@ function makeFixture(t) {
   return { scratch, state, root, repo, task, journal };
 }
 const waiter = async (t, cwd) => {
-  const child = spawn(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], { cwd, stdio: ["ignore", "pipe", "ignore"] });
+  const child = spawn(process.execPath, ["-e", `${ownerWatchdog()} console.log('ready'); setInterval(() => {}, 1000);`], { cwd, stdio: ["ignore", "pipe", "ignore"] });
   t.after(() => child.kill("SIGKILL"));
   await new Promise(resolve => child.stdout.once("data", resolve));
   return child;
@@ -134,7 +138,10 @@ test("MONO-1180 the rest of an interrupted removal goes on the next pass, but no
 test("MONO-1197 a removal killed while it held the task lock is finished by the next pass, a live holder is left alone", async t => {
   const f = makeFixture(t), task = f.task("MONO-1"), trash = `${task.worktree}.mono-trash.noindex`, lock = path.join(f.root, "locks/MONO-1.lock");
   git(f.repo, "worktree", "move", task.worktree, trash);
-  const code = `import { withLock } from ${JSON.stringify(new URL("./runtime.mjs", import.meta.url).href)};
+  const code = `import { createRequire } from "node:module";
+    import { withLock } from ${JSON.stringify(new URL("./runtime.mjs", import.meta.url).href)};
+    const require = createRequire(import.meta.url);
+    ${ownerWatchdog()}
     await withLock(${JSON.stringify(lock)}, () => { console.log("held"); return new Promise(() => setInterval(() => {}, 1000)); });`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", code], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => child.kill("SIGKILL"));
@@ -261,4 +268,94 @@ test("MONO-1180 the background command cleans the named attempt, then sweeps, an
   assert.equal(fs.existsSync(named.worktree) || fs.existsSync(other.worktree), false);
   assert.match(run("--summary").stdout, /^Уборка: убрано файлов [1-9]/u);
   assert.equal(run("--wrong").status, 1);
+});
+
+test("MONO-1371 sweep removes abandoned verification .mt* and empty unmounted .mv* folders and preserves live, mounted and foreign ones", async t => {
+  const f = makeFixture(t), shared = path.join(f.scratch, "shared"), outside = path.join(f.scratch, "outside");
+  fs.mkdirSync(shared, { recursive: true });
+  writeFile(path.join(outside, "keep.txt"), "safe\n");
+  const mkPrivate = name => { const dir = path.join(shared, name); fs.mkdirSync(dir, { mode: 0o700 }); fs.chmodSync(dir, 0o700); return dir; };
+
+  // 1. Dead owner (.mono-owner.json): removed immediately (even when fresh), including read-only subdirs.
+  const deadOwned = mkPrivate(".mtDead01");
+  writeJson(path.join(deadOwned, VERIFICATION_OWNER_FILE), { pid: 999_999_999, procStart: "Mon Jan  1 00:00:00 1999", bootUuid: "00000000-0000-4000-8000-000000000000" });
+  const roSub = path.join(deadOwned, "locked");
+  writeFile(path.join(roSub, "data.txt"), "old\n");
+  if (process.getuid?.() !== 0) fs.chmodSync(roSub, 0o500);
+  t.after(() => { try { fs.chmodSync(roSub, 0o700); } catch {} });
+
+  // 2. Live owner (.mono-owner.json): kept even when aged >24h; reused PID (different procStart): removed immediately.
+  const liveOwned = mkPrivate(".mtLive01");
+  writeJson(path.join(liveOwned, VERIFICATION_OWNER_FILE), { pid: process.pid, procStart: processStart(process.pid), bootUuid: null });
+  writeFile(path.join(liveOwned, "active.txt"), "live\n");
+  const reusedPid = mkPrivate(".mtReus01");
+  writeJson(path.join(reusedPid, VERIFICATION_OWNER_FILE), { pid: process.pid, procStart: "Mon Jan  1 00:00:00 1999", bootUuid: null });
+  writeFile(path.join(reusedPid, "stale.txt"), "reused\n");
+
+  // 3. Unowned legacy .mt* and empty unmounted .mv*: kept when <24h, removed when >=24h and free.
+  const legacyTemp = mkPrivate(".mtOld001");
+  writeFile(path.join(legacyTemp, "sub/file.txt"), "legacy\n");
+  const emptyMount = mkPrivate(".mvOld001");
+
+  // 4. Busy abandoned .mt*: kept while a process has cwd inside it, removed once the process exits.
+  const busyTemp = mkPrivate(".mtBusy01");
+  writeJson(path.join(busyTemp, VERIFICATION_OWNER_FILE), { pid: 999_999_998, procStart: "Mon Jan  1 00:00:00 1999" });
+  const holder = await waiter(t, busyTemp);
+  try {
+
+  // 5. Protected cases: mounted .mv*, non-empty .mv*, non-0700 dir, symlink, foreign entries.
+  const mounted = mkPrivate(".mvMnt001");
+  const nonEmptyMount = mkPrivate(".mvFull01");
+  writeFile(path.join(nonEmptyMount, "user.txt"), "keep\n");
+  const sharedMode = path.join(shared, ".mtOpen01");
+  fs.mkdirSync(sharedMode, { mode: 0o755 });
+  fs.chmodSync(sharedMode, 0o755);
+  const linkEntry = path.join(shared, ".mtLink01");
+  fs.symlinkSync(outside, linkEntry);
+  const foreignDir = path.join(shared, "SharedProject");
+  writeFile(path.join(foreignDir, "doc.txt"), "foreign\n");
+  const foreignDot = path.join(shared, ".other123");
+  fs.mkdirSync(foreignDot, { mode: 0o700 });
+
+  const isMounted = target => target === mounted;
+  const nowMs = Date.now();
+  const sweepShared = (extra = {}) => sweep(f.root, { askMerged: none, verificationParent: shared, isMounted, ...extra });
+
+  // Fresh pass: only deadOwned and reusedPid are eligible (busyTemp is kept as busy); legacyTemp and emptyMount wait for 24h.
+  const dry = await sweepShared({ dryRun: true, now: () => nowMs });
+  assert.equal(actionOf(dry, deadOwned), "remove");
+  assert.equal(actionOf(dry, reusedPid), "remove");
+  assert.equal(actionOf(dry, busyTemp), "keep");
+  assert.equal(actionOf(dry, legacyTemp), undefined);
+  assert.equal(actionOf(dry, emptyMount), undefined);
+  assert.equal(fs.existsSync(deadOwned), true);
+
+  const first = await sweepShared({ now: () => nowMs });
+  assert.equal(actionOf(first, deadOwned), "remove");
+  assert.equal(actionOf(first, reusedPid), "remove");
+  assert.equal(actionOf(first, busyTemp), "keep");
+  assert.equal(fs.existsSync(deadOwned), false);
+  assert.equal(fs.existsSync(reusedPid), false);
+  for (const kept of [liveOwned, legacyTemp, emptyMount, busyTemp, mounted, nonEmptyMount, sharedMode, linkEntry, foreignDir, foreignDot]) {
+    assert.equal(fs.existsSync(kept), true, kept);
+  }
+
+  // After 25h and after the busy process exits: legacyTemp, emptyMount and busyTemp are removed; liveOwned and all protected entries stay.
+  holder.kill("SIGKILL");
+  await new Promise(resolve => holder.once("exit", resolve));
+  const future = nowMs + 25 * 60 * 60 * 1000;
+  const second = await sweepShared({ now: () => future });
+  for (const gone of [legacyTemp, emptyMount, busyTemp]) {
+    assert.equal(actionOf(second, gone), "remove", gone);
+    assert.equal(fs.existsSync(gone), false, gone);
+  }
+  for (const kept of [liveOwned, mounted, nonEmptyMount, sharedMode, linkEntry, foreignDir, foreignDot]) {
+    assert.equal(fs.existsSync(kept), true, kept);
+  }
+  assert.equal(fs.lstatSync(linkEntry).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(path.join(outside, "keep.txt"), "utf8"), "safe\n");
+  } finally {
+    try { holder.kill("SIGKILL"); } catch {}
+    try { fs.chmodSync(roSub, 0o700); } catch {}
+  }
 });

@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
