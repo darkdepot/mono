@@ -5592,3 +5592,86 @@ test('MONO-1360 review 1 #3: command refreshes baseline before first own install
   assert.equal(f.read().local.processCommit, OLD);
   assert.equal((await f.call('outcome')).outcome, 'откатили');
 });
+
+test('MONO-1360 review 2: command repair with descendant N skips install, proves N, closes rollback on green scenario, and never rolls back foreign N on red', async t => {
+  const N = '9'.repeat(40);
+  const setupDescendantRepair = async (healthOnN = 0) => {
+    const f = fixture(t, [commandTarget]);
+    await f.call('merge');
+    f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 0 }; });
+    assert.equal((await f.call('local', { repairIssue: 'MONO-424' })).state, 'rolled-back');
+    assert.equal((await f.call('outcome')).outcome, 'откатили');
+
+    f.request.head = F;
+    f.request.issue = 'MONO-424';
+    f.request.certificate = cert(F, 'MONO-424');
+    f.mutate(s => {
+      s.head = F; s.merge = FM; s.main = FM; s.merged = false;
+      s.checks[0].checkSuite.commit.oid = F;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+      s.local = { copyCommit: FM, processCommit: FM, startedAt: s.clock - 1000, installing: false, restoring: false };
+      s.healthByCommit = { [FM]: 0, [N]: healthOnN, [OLD]: 0 };
+      s.calls = [];
+    });
+    assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+    assert.equal((await f.call('local')).state, 'awaiting-local-scenario');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+
+    // Machine B releases descendant N containing FM before A checks scenario.
+    f.mutate(s => {
+      s.clock += 1000;
+      s.local = { copyCommit: N, processCommit: N, startedAt: s.clock, installing: false, restoring: false };
+      s.commitConfigs[N] = {};
+      s.comparisons[`${FM}...${N}`] = { status: 'ahead', files: [] };
+    });
+    return f;
+  };
+
+  // 1. Green health + green scenario on N: no downgrade install, rollback archived, outcome proven on N.
+  {
+    const f = await setupDescendantRepair(0);
+    const awaiting = await f.call('local');
+    assert.equal(awaiting.state, 'awaiting-local-scenario', awaiting.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().local.processCommit, N);
+    assert.equal(fs.existsSync(f.rbFile()), true);
+
+    assert.equal((await f.check('scenario', 'green', N, 'local')).state, 'recorded');
+    const proven = await f.call('local');
+    assert.equal(proven.state, 'proven', proven.reason);
+    assert.equal(proven.supersededBy, N);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(fs.existsSync(f.rbFile()), false);
+
+    const out = await f.call('outcome');
+    assert.equal(out.outcome, 'выкатили и проверили');
+    assert.equal(out.targets[0].versionProven, true);
+    assert.equal(out.targets[0].proof, N);
+  }
+
+  // 2. Red health twice on foreign N: stops without installing FM or rolling back N.
+  {
+    const f = await setupDescendantRepair(1);
+    const stopped = await f.call('local');
+    assert.equal(stopped.state, 'stopped');
+    assert.match(stopped.reason, /вышедшая версия/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])).length, 0);
+    assert.equal(f.read().local.processCommit, N);
+    assert.equal(fs.existsSync(f.rbFile()), true);
+  }
+
+  // 3. Red scenario twice on foreign N: stops without installing FM or rolling back N.
+  {
+    const f = await setupDescendantRepair(0);
+    assert.equal((await f.call('local')).state, 'awaiting-local-scenario');
+    assert.equal((await f.check('scenario', 'red', N, 'local', 1)).state, 'recorded');
+    assert.equal((await f.call('local')).state, 'awaiting-local-scenario-repeat');
+    assert.equal((await f.check('scenario', 'red', N, 'local', 2)).state, 'recorded');
+    const stopped = await f.call('local');
+    assert.equal(stopped.state, 'stopped');
+    assert.match(stopped.reason, /вышедшей версии/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])).length, 0);
+    assert.equal(f.read().local.processCommit, N);
+    assert.equal(fs.existsSync(f.rbFile()), true);
+  }
+});

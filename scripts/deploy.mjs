@@ -1553,9 +1553,10 @@ export async function runDeploy(command, request, clock = {}) {
         const liveClean = !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit;
         let alreadySatisfied = false;
         let supersededBy = null;
-        if (!pendingInstall && !repairRun && !rb) {
+        const commandRepair = Boolean(repairRun && target.recipe.kind === 'command');
+        if (!pendingInstall && ((!repairRun && !rb) || commandRepair)) {
           if (liveClean) {
-            if (corrected) {
+            if (corrected && !repairRun) {
               alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit);
             } else if (liveBeforeInstall.copyCommit === desired) {
               alreadySatisfied = target.recipe.kind === 'command';
@@ -1566,7 +1567,7 @@ export async function runDeploy(command, request, clock = {}) {
               supersededBy = liveBeforeInstall.copyCommit;
             }
           }
-          if (!alreadySatisfied) {
+          if (!alreadySatisfied && !repairRun && !rb) {
             const provenDesc = provenDescendantOnTarget(target.key, target.recipe.kind, desired);
             if (provenDesc) {
               target.proof = provenDesc.proof;
@@ -1576,8 +1577,6 @@ export async function runDeploy(command, request, clock = {}) {
               return { state: 'proven', supersededBy: provenDesc.sha };
             }
           }
-        } else if (!pendingInstall && repairRun && target.recipe.kind === 'command' && liveClean && liveBeforeInstall.copyCommit === desired) {
-          alreadySatisfied = true;
         }
         let installed;
         if (alreadySatisfied) {
