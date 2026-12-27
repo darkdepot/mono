@@ -1637,6 +1637,8 @@ export function verificationEnvironment(env = process.env) {
     "TERM_PROGRAM",
     "SSH_TTY",
   ]) delete isolated[key];
+  // Point away from both an inherited MONO_MODEL_PROFILES_FILE and ~/.mono/model-profiles.json (MONO-1345).
+  isolated.MONO_MODEL_PROFILES_FILE = "/nonexistent/mono-model-profiles.json";
   return isolated;
 }
 export const isMain = (url) => process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(url));
