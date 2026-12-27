@@ -2321,3 +2321,56 @@ test('MONO-1121: workbench after closes 0.83.0 legacy role names and reports unc
   assert.equal(missing.effort, null);
   assert.equal(missing.modelVerified, false);
 });
+
+test('MONO-1354: pack mismatch refusal names the working pack path for both bound and unbound sessions and handles missing path or non-work mode cleanly', t => {
+  const depotWb = path.join(depot, 'scripts/workbench.mjs');
+
+  // 1. Claude session: unbound branch names ready.packRoots[profile], bound branch names MONO_BOUND_PACK_ROOT.
+  const f = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo');
+  delete f.env.MONO_BOUND_PACK_ROOT;
+  const unboundRefusal = f.run([depotWb, 'product']);
+  refused(unboundRefusal, /не совпадает пакет/, 1);
+  assert.ok(unboundRefusal.stderr.includes(`не совпадает пакет: запускайте команду из ${pack}`), unboundRefusal.stderr);
+  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
+
+  f.env.MONO_BOUND_PACK_ROOT = depot;
+  const boundRefusal = f.run([wb, 'product']);
+  refused(boundRefusal, /не совпадает пакет/, 1);
+  assert.ok(boundRefusal.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}.`), boundRefusal.stderr);
+  assert.equal(ok(f.run([depotWb, 'product'])).product, 'demo');
+
+  // 2. Non-work mode: neither bound nor unbound branch advises a path or prints undefined.
+  f.installed(f.pointer, { ...f.ready, mode: 'setup' });
+  const nonWorkBound = f.run([wb, 'product']);
+  refused(nonWorkBound, /не совпадает пакет: комплект не в рабочем режиме/, 1);
+  assert.doesNotMatch(nonWorkBound.stderr, /undefined|запускайте команду из/);
+
+  delete f.env.MONO_BOUND_PACK_ROOT;
+  const nonWorkUnbound = f.run([wb, 'product']);
+  refused(nonWorkUnbound, /не совпадает пакет: комплект не в рабочем режиме/, 1);
+  assert.doesNotMatch(nonWorkUnbound.stderr, /undefined|запускайте команду из/);
+
+  // 3. Missing packRoots entry in work mode: clear reason without undefined or a wrong path.
+  f.installed(f.pointer, { ...f.ready, mode: 'work', packRoots: { ...f.ready.packRoots, 'claude-third': '' } });
+  const emptyPath = f.run([wb, 'product']);
+  refused(emptyPath, /не совпадает пакет: путь рабочего пакета не задан/, 1);
+  assert.doesNotMatch(emptyPath.stderr, /undefined|null|запускайте команду из/);
+
+  // 4. Non-Claude sessions (Antigravity unbound + bound, Codex bound).
+  const agy = agyFixture(t);
+  delete agy.env.MONO_BOUND_PACK_ROOT;
+  const agyUnbound = agy.run([depotWb, 'product']);
+  refused(agyUnbound, /не совпадает пакет/, 1);
+  assert.ok(agyUnbound.stderr.includes(`не совпадает пакет: запускайте команду из ${agy.agyPack}`), agyUnbound.stderr);
+
+  agy.env.MONO_BOUND_PACK_ROOT = depot;
+  const agyBound = agy.run([path.join(agy.agyPack, 'scripts/workbench.mjs'), 'product']);
+  refused(agyBound, /не совпадает пакет/, 1);
+  assert.ok(agyBound.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}`), agyBound.stderr);
+
+  const codex = agyFixture(t, { comm: codexApp, parentComm: codexApp, codex: true, includeAgyInReady: false });
+  codex.env.MONO_BOUND_PACK_ROOT = depot;
+  const codexBound = codex.run([path.join(codex.agyPack, 'scripts/workbench.mjs'), 'product']);
+  refused(codexBound, /не совпадает пакет/, 1);
+  assert.ok(codexBound.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}`), codexBound.stderr);
+});
