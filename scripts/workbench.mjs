@@ -287,6 +287,31 @@ function resolveProfileWithFallback(ready, realHome, configDir) {
   }
 }
 
+function packMismatchReason(ready, expected, bound) {
+  if (ready.mode !== 'work') return 'не совпадает пакет: комплект не в рабочем режиме';
+  if (typeof expected === 'string' && expected.trim()) return `не совпадает пакет: запускайте команду из ${expected}`;
+  return bound
+    ? 'не совпадает пакет: привязанный пакет сессии недоступен'
+    : 'не совпадает пакет: путь рабочего пакета не задан';
+}
+
+function verifyPackRoot(ready, profile, bound) {
+  const realPack = fs.realpathSync(pack);
+  if (bound) {
+    const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
+    if (boundReal !== realPack || ready.mode !== 'work') {
+      need(false, packMismatchReason(ready, boundReal, true));
+    }
+    return realPack;
+  }
+  const expected = ready.packRoots?.[profile];
+  if (expected !== pack || ready.mode !== 'work') {
+    need(false, packMismatchReason(ready, expected, false));
+  }
+  need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
+  return realPack;
+}
+
 function sessionContext(requested, budget) {
   const cwd = fs.realpathSync('.');
   const root = installerRoot();
@@ -302,14 +327,7 @@ function sessionContext(requested, budget) {
     const codex = client === CODEX_PROFILE;
     const profile = codex ? client : antigravityProfile(ready, fs.realpathSync(home));
     const bound = codex ? inheritedPack()?.packRoot ?? pack : boundPackRoot(process.env);
-    const realPack = fs.realpathSync(pack);
-    if (bound) {
-      const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
-      need(boundReal === realPack && ready.mode === 'work', 'не совпадает пакет');
-    } else {
-      need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
-      need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
-    }
+    const realPack = verifyPackRoot(ready, profile, bound);
     const bundle = verifyWorkPair(cwd, ready, profile, started, bound ? { boundPack: realPack } : {});
     const { binding } = bundle;
     const state = productFolder(path.dirname(root), binding.product);
@@ -335,14 +353,7 @@ function sessionContext(requested, budget) {
   const allowedOwners = resolvedProfiles.map(p => p.dir);
   const profileDir = resolvedProfiles.find(p => p.name === profile)?.dir ?? null;
   const bound = boundPackRoot(process.env);
-  const realPack = fs.realpathSync(pack);
-  if (bound) {
-    const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
-    need(boundReal === realPack && ready.mode === 'work', 'не совпадает пакет');
-  } else {
-    need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
-    need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
-  }
+  const realPack = verifyPackRoot(ready, profile, bound);
   const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, bound ? { boundPack: realPack } : {});
   const { binding } = bundle;
   const state = productFolder(path.dirname(root), binding.product);
