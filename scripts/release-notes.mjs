@@ -5,113 +5,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const nonIssuePrefix = new Set(["UTF", "SHA", "MD", "ISO", "RFC", "HTTP", "HTTPS", "TLS", "SSL", "AES", "RSA", "ARM", "AMD", "IEEE", "ES", "ECMA", "PR"]);
-const abbreviationBeforeDot = /(?:^|[\s(«"])(?:т\.е|см|напр|гл|стр|рис|табл|e\.g|i\.e|vs|cf|fig|no|mr|mrs|ms|dr|st)$/i;
-const sentenceStarter = /^(?:[\p{Lu}\d`«"“(\[]|\*\*?[\p{Lu}\d`«"“(])/u;
+const maskPattern = /`[^`]+`|\[[^\[\]]*\]\([^()\s]+\)|<https?:\/\/[^>\s]+>|https?:\/\/[^\s<>()]+|«[^»]*»|\([^()]*\)/gi;
+const sentenceEnd = /(?<!\.)[.!?](?!\.)[ \t]+(?=[\p{Lu}\d`«\[])/u;
+const issueKey = "`?[A-Z][A-Z0-9]*-[1-9]\\d*`?";
+const leadingIssueKey = new RegExp(`^(?:\\*\\*)?(?:[A-Z]\\d+[ \\t]+\\()?${issueKey}\\)?(?:\\*\\*)?[ \\t]*[:—–-](?:\\*\\*)?[ \\t]+`);
+const trailingIssueKeys = new RegExp(`[ \\t]*(?:\\(closes[ \\t]+${issueKey}\\)[ \\t]+)?\\((?:closes[ \\t]+)?${issueKey}(?:[ \\t]*,[ \\t]*(?:closes[ \\t]+)?${issueKey})*\\)(?:[ \\t]*([.!?]))?[ \\t]*$`);
 
 function isFragmentLine(line) {
   const trimmed = line.trim();
   return /^<!--\s*fragment:/i.test(trimmed) && trimmed.endsWith("-->") && trimmed.indexOf("-->") === trimmed.length - 3;
 }
 
-function skipInlineCode(text, start) {
-  let end = start;
-  while (text[end] === "`") end++;
-  const ticks = end - start;
-  for (let i = end; i < text.length; i++) {
-    if (text[i] !== "`") continue;
-    let close = i;
-    while (text[close] === "`") close++;
-    if (close - i === ticks) return close;
-    i = close - 1;
-  }
-  return -1;
-}
-
-function skipMarkdownLink(text, start) {
-  let i = start + 1, brackets = 1;
-  while (i < text.length && brackets > 0) {
-    if (text[i] === "\\") { i += 2; continue; }
-    if (text[i] === "`") { const next = skipInlineCode(text, i); if (next > 0) { i = next; continue; } }
-    if (text[i] === "[") brackets++;
-    else if (text[i] === "]") brackets--;
-    i++;
-  }
-  if (brackets !== 0 || i >= text.length) return -1;
-  if (text[i] === "(") {
-    let parens = 1;
-    for (i++; i < text.length && parens > 0; i++) {
-      if (text[i] === "\\") { i++; continue; }
-      if (text[i] === "(") parens++;
-      else if (text[i] === ")") parens--;
-    }
-    return parens === 0 ? i : -1;
-  }
-  if (text[i] === "[") { const close = text.indexOf("]", i + 1); return close > 0 ? close + 1 : -1; }
-  return -1;
-}
-
-function skipUrl(text, start) {
-  if (text[start] === "<") {
-    const close = text.indexOf(">", start + 1);
-    return close > start + 1 && /^<https?:\/\/[^\s<>]+>$/i.test(text.slice(start, close + 1)) ? close + 1 : -1;
-  }
-  const head = text.slice(start, start + 8).toLowerCase();
-  if (!head.startsWith("https://") && !head.startsWith("http://")) return -1;
-  let end = start;
-  while (end < text.length && !/[\s<>()]/.test(text[end])) end++;
-  while (end > start && /[.,!?;:]/.test(text[end - 1])) end--;
-  return end > start ? end : -1;
-}
-
 function firstSentence(text) {
-  let paren = 0, guil = 0, curly = 0, dquote = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "`") { const next = skipInlineCode(text, i); if (next > 0) { i = next - 1; continue; } }
-    if (ch === "[") { const next = skipMarkdownLink(text, i); if (next > 0) { i = next - 1; continue; } }
-    if ((ch === "<" || ch === "h" || ch === "H") && (i === 0 || /[\s(«":]/.test(text[i - 1]))) {
-      const next = skipUrl(text, i); if (next > 0) { i = next - 1; continue; }
-    }
-    if (ch === "(") paren++;
-    else if (ch === ")" && paren > 0) paren--;
-    else if (ch === "«") guil++;
-    else if (ch === "»" && guil > 0) guil--;
-    else if (ch === "“") curly++;
-    else if (ch === "”" && curly > 0) curly--;
-    else if (ch === "\"" && text[i - 1] !== "\\") dquote = !dquote;
-    else if ((ch === "." || ch === "!" || ch === "?") && paren === 0 && guil === 0 && curly === 0 && !dquote) {
-      if (ch === "." && (text[i - 1] === "." || text[i + 1] === ".")) continue;
-      if (i + 1 === text.length) return text.trim();
-      if (!/\s/.test(text[i + 1])) continue;
-      let j = i + 1;
-      while (j < text.length && /\s/.test(text[j])) j++;
-      if (j >= text.length) return text.slice(0, i + 1).trim();
-      if (!sentenceStarter.test(text.slice(j))) continue;
-      if (ch === "." && abbreviationBeforeDot.test(text.slice(0, i))) continue;
-      return text.slice(0, i + 1).trim();
-    }
-  }
-  return text.trim();
-}
-
-function isIssueKeyGroup(inner) {
-  const parts = inner.split(/\s*[,;/]\s*|\s+(?:and|и)\s+/i).map(part => part.trim()).filter(Boolean);
-  return parts.length > 0 && parts.every(part => {
-    const cleaned = part.replace(/^(?:closes|fixes|refs?)\s+/i, "").trim();
-    const link = /^\[([^\]]+)\]\([^()\s]+\)$/.exec(cleaned);
-    const match = /^([A-Z][A-Z0-9]*)-([1-9]\d*)$/.exec((link ? link[1] : cleaned).replace(/^`(.+)`$/, "$1"));
-    return Boolean(match && !nonIssuePrefix.has(match[1]));
+  const masked = text.replace(maskPattern, match => {
+    const body = /^https?:/i.test(match) ? match.replace(/[.,!?;:]+$/, "") : match;
+    return body[0] + "_".repeat(body.length - 1) + match.slice(body.length);
   });
+  const match = sentenceEnd.exec(masked);
+  return (match ? text.slice(0, match.index + 1) : text).trim();
 }
 
 function stripIssueKeys(text) {
-  let out = text.trim();
-  const lead = /^(`?[A-Z][A-Z0-9]*-[1-9]\d*`?(?:\s*[,/]\s*`?[A-Z][A-Z0-9]*-[1-9]\d*`?)*)\s*[:—–-]\s+/.exec(out);
-  if (lead && isIssueKeyGroup(lead[1])) out = out.slice(lead[0].length);
-  for (let tail; (tail = /\s*\(([^()]+)\)([ \t]*[.!?]?)[ \t]*$/.exec(out)) && isIssueKeyGroup(tail[1]); ) {
-    out = out.slice(0, tail.index).trimEnd() + tail[2].trim();
-  }
+  const out = text.trim()
+    .replace(leadingIssueKey, "")
+    .replace(trailingIssueKeys, (_, punct = "") => punct);
   return out.trim() || text.trim();
 }
 
