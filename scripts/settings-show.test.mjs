@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
+import { agentRoute, launchView } from './agent-launch.mjs';
 import { packDefaults } from './settings.mjs';
 import { settingsView, renderText } from './settings-show.mjs';
 
@@ -337,4 +338,87 @@ test('MONO-1338: a broken role in product config is isolated in settings-show an
     assert.equal(aliasView.roles.qa.codex.model.alias, 'claude-latest');
     assert.equal(aliasView.roles.qa.codex.model.resolved, model('qa', 'claude'));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('MONO-1339: incompatible model reports modelMismatch error in text and --json, with and without profile', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-mismatch-'));
+  const profileFile = path.join(dir, 'model-profiles.json');
+  const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
+  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args],
+    { cwd: own, env: { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile }, encoding: 'utf8' });
+  try {
+    const base = { schemaVersion: 1, projectName: 'Fixture Mismatch', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+    const file = scratchFile(dir, base);
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'astra', previous: null,
+      profiles: { astra: { roles: { 'stage-design': { engine: 'antigravity', model: 'sonnet' } } } },
+    }));
+    process.env.MONO_MODEL_PROFILES_FILE = profileFile;
+    const { problem } = await launchView({ role: 'stage-design', host: 'claude-code', file, workbench: false });
+    assert.equal(problem, 'stage-design (sonnet): модель другой семьи, выбран Antigravity');
+
+    const withProfText = run('--config', file);
+    assert.equal(withProfText.status, 0, withProfText.stderr);
+    assert.ok(withProfText.stdout.includes(`Этап Design: ошибка: ${problem}`), withProfText.stdout);
+    const withProfJson = JSON.parse(run('--config', file, '--json').stdout);
+    for (const h of ['claude-code', 'codex', 'antigravity']) assert.deepEqual(withProfJson.roles['stage-design'][h], { error: problem });
+    assert.equal(withProfJson.roles['stage-idea'].codex.error, undefined);
+
+    // Without personal profile, the same mismatch in product config reports the same error.
+    fs.rmSync(profileFile, { force: true });
+    scratchFile(dir, { ...base, models: { roles: { 'stage-design': { engine: 'antigravity', model: 'sonnet' } } } });
+    const prodText = run('--config', file);
+    assert.equal(prodText.status, 0, prodText.stderr);
+    assert.ok(prodText.stdout.includes(`Этап Design: ошибка: ${problem}`), prodText.stdout);
+    const prodJson = JSON.parse(run('--config', file, '--json').stdout);
+    for (const h of ['claude-code', 'codex', 'antigravity']) assert.deepEqual(prodJson.roles['stage-design'][h], { error: problem });
+  } finally {
+    if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+    else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MONO-1339: Antigravity fused model effort shows low without effort field, with and without profile, and keeps explicit effort', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-agy-effort-'));
+  const profileFile = path.join(dir, 'model-profiles.json');
+  const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
+  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args],
+    { cwd: own, env: { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile }, encoding: 'utf8' });
+  try {
+    process.env.MONO_MODEL_PROFILES_FILE = profileFile;
+    const base = { schemaVersion: 1, projectName: 'Fixture Agy Effort', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+    const file = scratchFile(dir, { ...base, models: { roles: { 'stage-idea': { engine: 'antigravity', model: 'gemini-4-neon-low' } } } });
+    assert.equal(agentRoute({ role: 'stage-idea', host: 'codex', file }).effort, 'low');
+
+    const prodText = run('--config', file);
+    assert.equal(prodText.status, 0, prodText.stderr);
+    assert.ok(prodText.stdout.includes('Этап Idea: семья Antigravity закреплена продуктом, модель gemini-4-neon-low закреплена продуктом, глубина low закреплена продуктом'), prodText.stdout);
+    const prodJson = JSON.parse(run('--config', file, '--json').stdout);
+    assert.deepEqual(prodJson.roles['stage-idea'].codex.effort, { value: null, resolved: 'low', source: 'product' });
+
+    // Same via personal profile.
+    scratchFile(dir, base);
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'astra', previous: null,
+      profiles: { astra: { roles: { 'stage-idea': { engine: 'antigravity', model: 'gemini-4-neon-low' } } } },
+    }));
+    const profText = run('--config', file);
+    assert.equal(profText.status, 0, profText.stderr);
+    assert.ok(profText.stdout.includes('Этап Idea: семья Antigravity из личного профиля, модель gemini-4-neon-low из личного профиля, глубина low из личного профиля'), profText.stdout);
+    const profJson = JSON.parse(run('--config', file, '--json').stdout);
+    assert.deepEqual(profJson.roles['stage-idea'].codex.effort, { value: null, resolved: 'low', source: 'profile' });
+
+    // Explicit effort overrides the suffix.
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'astra', previous: null,
+      profiles: { astra: { roles: { 'stage-idea': { engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high' } } } },
+    }));
+    const explicitJson = JSON.parse(run('--config', file, '--json').stdout);
+    assert.deepEqual(explicitJson.roles['stage-idea'].codex.effort, { value: 'high', resolved: 'high', source: 'profile' });
+  } finally {
+    if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+    else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

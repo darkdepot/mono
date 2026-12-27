@@ -250,15 +250,10 @@ function problemHint(role, route, problem, entry) {
       ? `укажите короткое имя (\`set --role ${role} --model opus|sonnet|haiku|fable\`) или уберите переопределение (\`${unset}\`)`
       : `в настройках продукта укажите для \`${role}\` короткое имя (\`opus\`, \`sonnet\`, \`haiku\`, \`fable\`) или уберите переопределение`;
   }
-  if (/только по подписке/u.test(problem)) {
+  if (/только по подписке|requires the native subscription|requires a native .* route/u.test(problem)) {
     return fromProfile
       ? `уберите поле \`provider\` для \`${role}\` в личном профиле (${profilesFile()}) или сбросьте роль (\`${unset}\`)`
-      : `уберите поле \`provider\` для \`${role}\` в настройках продукта или запускайте вне Workbench`;
-  }
-  if (/requires the native subscription|requires a native .* route/u.test(problem)) {
-    return fromProfile
-      ? `уберите поле \`provider\` для \`${role}\` в личном профиле (${profilesFile()}) или сбросьте роль (\`${unset}\`)`
-      : `уберите поле \`provider\` для \`${role}\` в настройках продукта`;
+      : `уберите поле \`provider\` для \`${role}\` в настройках продукта${/только по подписке/u.test(problem) ? ' или запускайте вне Workbench' : ''}`;
   }
   if (/противоречит orchestration\.transport/u.test(problem)) {
     return `в настройках продукта согласуйте \`orchestration.transport\` с семьёй \`${role}\` или уберите \`orchestration.transport\`, чтобы транспорт выбирался по роли`;
@@ -306,7 +301,15 @@ async function report(roles, options, active, { show = false } = {}) {
   const workbench = hostKind() === 'workbench';
   const local = path.resolve(options.config ?? configFile('.')), file = options.config || fs.existsSync(local) ? local : undefined;
   if (show) console.log(`Среда: ${workbench ? `Workbench (${HOST_LABELS[host] ?? host})` : (HOST_LABELS[host] ?? host)}`);
-  const view = roles.some(takesProfile) ? settingsView({ ...(file ? { file } : { config: {}, choices: null }), profile: active }) : null;
+  let view = null;
+  if (roles.some(takesProfile)) {
+    try { view = settingsView({ ...(file ? { file } : { config: {}, choices: null }), profile: active }); }
+    catch (error) {
+      if (show) throw error;
+      console.log(`Предупреждение: показать модели не удалось — не прочитались настройки продукта${file ? ` (${file})` : ''}: ${error.message}`);
+      return;
+    }
+  }
   const label = role => ROLE_LABELS[role] ?? role;
   const lines = [], blocked = [];
   for (const role of roles.filter(takesProfile)) {

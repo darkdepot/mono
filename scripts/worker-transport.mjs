@@ -57,6 +57,11 @@ export function sessionModel(engine, model, effort) {
   const resolved = resolveAgyModel(model, effort);
   return { target: engine, model: resolved.baseModel, effort: resolved.effort };
 }
+// `gemini-4-neon-low` without its own effort field means low, not the role's default.
+export function namedModelEffort(route, explicitEffort) {
+  return route?.engine === "antigravity" && explicitEffort === undefined
+    ? sessionModel(route.engine, route.model).effort : null;
+}
 export const sessionName = text => [...text].slice(0, 64).join("").trim();
 // The ready parameters of the Workbench spawn_agent tool. The orchestrator calls it; scripts never do.
 export function spawnAgentParams(entry, { title, timing }) {
