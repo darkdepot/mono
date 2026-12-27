@@ -214,6 +214,7 @@ node scripts/verify.mjs
 ```
 
 Об уязвимостях сообщайте закрыто, как описано в [SECURITY.md](SECURITY.md).
+В обсуждениях действует [кодекс поведения](CODE_OF_CONDUCT.md).
 
 ## Лицензия
 
