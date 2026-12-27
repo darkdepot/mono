@@ -1550,10 +1550,11 @@ export async function runDeploy(command, request, clock = {}) {
         const verifyRequired = releaseVerificationOn(desired) || releaseVerificationOn(run.merge);
         const pendingInstall = run.intents[`${target.key}:install`];
         const liveBeforeInstall = current();
+        const liveClean = !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit;
         let alreadySatisfied = false;
         let supersededBy = null;
         if (!pendingInstall && !repairRun && !rb) {
-          if (!liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
+          if (liveClean) {
             if (corrected) {
               alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit);
             } else if (liveBeforeInstall.copyCommit === desired) {
@@ -1575,11 +1576,21 @@ export async function runDeploy(command, request, clock = {}) {
               return { state: 'proven', supersededBy: provenDesc.sha };
             }
           }
+        } else if (!pendingInstall && repairRun && target.recipe.kind === 'command' && liveClean && liveBeforeInstall.copyCommit === desired) {
+          alreadySatisfied = true;
         }
         let installed;
         if (alreadySatisfied) {
+          if (verifyRequired && target.recipe.kind === 'command' && liveBeforeInstall.copyCommit === desired) {
+            await ensureLocalReleaseRecord(desired);
+          }
           installed = liveBeforeInstall;
         } else {
+          if (!pendingInstall && target.recipe.kind === 'command' && !liveBeforeInstall.installing && !liveBeforeInstall.restoring && !sameLiveState(target.baseline, liveBeforeInstall)) {
+            target.baseline = { ...liveBeforeInstall, id: liveBeforeInstall.processCommit };
+            delete target.proof;
+            persist();
+          }
           if (verifyRequired && !pendingInstall) {
             const beforeVerify = liveBeforeInstall;
             await ensureLocalReleaseRecord(desired);

@@ -26,13 +26,15 @@ export function ciVerificationTargetRefusal(deploy) {
 export function validateDeployConfig(deploy) {
   need(object(deploy) && Object.keys(deploy).every(key => key === 'targets'), 'expected {targets}, unknown field');
   need(Array.isArray(deploy.targets) && deploy.targets.length, 'targets must be nonempty');
+  const fields = { vercel: ['paths', 'domain', 'team', 'check'], local: ['paths', 'command', 'check'], pack: [], none: ['paths', 'reason'] };
+  const required = { vercel: ['domain', 'team', 'check'], local: ['command', 'check'], none: ['reason'], pack: [] };
   for (const target of deploy.targets) {
-    const fields = { vercel: ['paths', 'domain', 'team', 'check'], local: ['paths', 'command', 'check'], command: ['paths', 'command', 'check'], pack: [], none: ['paths', 'reason'] };
-    need(object(target) && Object.hasOwn(fields, target.kind), 'unknown target kind');
-    need(Object.keys(target).every(key => key === 'kind' || fields[target.kind].includes(key)), 'unknown target field (at most five)');
+    const schemaKind = isCommandDeployKind(target?.kind) ? 'local' : target?.kind;
+    need(object(target) && Object.hasOwn(fields, schemaKind), 'unknown target kind');
+    need(Object.keys(target).every(key => key === 'kind' || fields[schemaKind].includes(key)), 'unknown target field (at most five)');
     if ('paths' in target) need(Array.isArray(target.paths) && target.paths.length && target.paths.every(pattern => text(pattern)
       && !pattern.startsWith('/') && !pattern.split('/').some(part => ['..', '.'].includes(part)) && !/[\\?\[\]{}]/.test(pattern)), 'paths require root-relative patterns with * or **');
-    for (const field of { vercel: ['domain', 'team', 'check'], local: ['command', 'check'], command: ['command', 'check'], none: ['reason'], pack: [] }[target.kind])
+    for (const field of required[schemaKind])
       need(text(target[field]), `${target.kind}.${field} required`);
     if (target.kind === 'vercel') {
       need(/^[a-z0-9.-]+(?::\d+)?$/i.test(target.domain), 'domain must be bare name');

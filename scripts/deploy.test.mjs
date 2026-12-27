@@ -5487,3 +5487,108 @@ test('MONO-1360: validateDeployConfig and ciVerificationTargetRefusal validate c
   assert.throws(() => validateDeployConfig({ targets: [{ kind: 'command', command: 'node rel.mjs' }] }), /command\.check required/);
   assert.match(ciVerificationTargetRefusal({ targets: [{ kind: 'none', reason: 'manual' }] }), /pack, local или command/);
 });
+
+test('MONO-1360 review 1 #1: command already at desired commit on fresh machine with releaseVerification creates record without calling install', async t => {
+  const target = { kind: 'command', command: 'node local.mjs', check: 'node health.mjs' };
+  const f = fixture(t, [target]);
+  const g = setupLocalReleaseGit(f);
+  const cfg = readJson(f.config);
+  cfg.deploy = { targets: [target] };
+  atomicJson(f.config, cfg);
+  await f.call('merge');
+  f.mutate(s => {
+    s.local = { copyCommit: g.merged.sha, processCommit: g.merged.sha, startedAt: T - 5000, installing: false, restoring: false };
+  });
+  let verifyCalls = 0;
+  const res = await runDeploy('local', { ...f.request, target: 0 }, {
+    now: () => f.read().clock,
+    sleep: async ms => f.mutate(s => { s.clock += ms; }),
+    verifyRelease: async ({ commit }) => {
+      verifyCalls++;
+      assert.equal(commit, g.merged.sha);
+      g.writeGreen(g.merged);
+      return { ok: true };
+    },
+  });
+  assert.equal(res.state, 'proven', res.reason);
+  assert.equal(verifyCalls, 1);
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  assert.ok(f.read().calls.some(c => c[0] === 'health'));
+  assert.equal((await f.check('scenario', 'green', g.merged.sha, 'local')).state, 'recorded');
+  assert.equal((await f.call('outcome')).outcome, 'выкатили и проверили');
+});
+
+test('MONO-1360 review 1 #2: command repair when another machine already released fix skips install, keeps awaiting scenario, and never rolls back foreign release on red', async t => {
+  const startCommandRepair = async (t, healthOnFix = 0) => {
+    const f = fixture(t, [commandTarget]);
+    await f.call('merge');
+    f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 0 }; });
+    assert.equal((await f.call('local', { repairIssue: 'MONO-424' })).state, 'rolled-back');
+    assert.equal((await f.call('outcome')).outcome, 'откатили');
+
+    f.request.head = F;
+    f.request.issue = 'MONO-424';
+    f.request.certificate = cert(F, 'MONO-424');
+    f.mutate(s => {
+      s.head = F; s.merge = FM; s.main = FM; s.merged = false;
+      s.checks[0].checkSuite.commit.oid = F;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+      s.local = { copyCommit: FM, processCommit: FM, startedAt: s.clock - 1000, installing: false, restoring: false };
+      s.healthByCommit = { [FM]: healthOnFix, [OLD]: 0 };
+      s.calls = [];
+    });
+    assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+    return f;
+  };
+
+  // Green health waits for scenario without second install, then closes rollback after green scenario.
+  {
+    const f = await startCommandRepair(t, 0);
+    const first = await f.call('local');
+    assert.equal(first.state, 'awaiting-local-scenario', first.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(fs.existsSync(f.rbFile()), true);
+    assert.equal((await f.check('scenario', 'green', FM, 'local')).state, 'recorded');
+    const second = await f.call('local');
+    assert.equal(second.state, 'proven', second.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(fs.existsSync(f.rbFile()), false);
+    assert.equal((await f.call('outcome')).outcome, 'выкатили и проверили');
+  }
+
+  // Red health twice on already-released fix stops without second install or rollback of foreign release.
+  {
+    const f = await startCommandRepair(t, 1);
+    const stopped = await f.call('local');
+    assert.equal(stopped.state, 'stopped');
+    assert.match(stopped.reason, /вышедшая версия/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])).length, 0);
+    assert.equal(f.read().local.processCommit, FM);
+    assert.equal(fs.existsSync(f.rbFile()), true);
+  }
+});
+
+test('MONO-1360 review 1 #3: command refreshes baseline before first own install after manual restore so later rollback returns to OLD, not M', async t => {
+  const f = fixture(t, [commandTarget]);
+  await f.call('merge');
+  f.mutate(s => {
+    s.local = { copyCommit: M, processCommit: M, startedAt: T - 5000, installing: false, restoring: false };
+    s.healthByCommit = { [M]: 1, [OLD]: 0 };
+  });
+  const firstStop = await f.call('local');
+  assert.equal(firstStop.state, 'stopped');
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])).length, 0);
+
+  // Operator manually restores OLD per docs, then reruns deploy.mjs local on this machine.
+  f.mutate(s => {
+    s.clock += 1000;
+    s.local = { copyCommit: OLD, processCommit: OLD, startedAt: s.clock, installing: false, restoring: false };
+  });
+  const rb = await f.call('local');
+  assert.equal(rb.state, 'rolled-back', rb.reason);
+  assert.equal(rb.outcome, 'откатили');
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+  assert.deepEqual(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore'), [['local', 'restore', OLD]]);
+  assert.equal(f.read().local.processCommit, OLD);
+  assert.equal((await f.call('outcome')).outcome, 'откатили');
+});
