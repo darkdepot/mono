@@ -372,7 +372,7 @@ test('MONO-1089 PR1: running tasks keep bound version across publish and reversi
   const legacyDir = path.join(f.tmp, 'legacy-pack-0.75.9');
   fs.mkdirSync(legacyDir, { recursive: true });
   fs.writeFileSync(path.join(legacyDir, 'VERSION'), '0.75.9\n');
-  const legacyKey = { host: 'claude-code', profile: 'claude-depot', product: 'mono-agent-workflow', sessionId: 'legacy-chat' };
+  const legacyKey = { host: 'claude-code', profile: 'claude-second', product: 'mono-agent-workflow', sessionId: 'legacy-chat' };
   const bindLegacy = resolveOrBindPackRoot({
     releasesRoot: f.releasesRoot,
     ...legacyKey,

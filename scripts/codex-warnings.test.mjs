@@ -8,7 +8,7 @@ import { codexResponse } from './code-review.mjs';
 const chronicleWarning = { type: 'item.completed', item: { id: 'item_0', type: 'error', severity: 'warning',
   message: 'Under-development features enabled: chronicle. Under-development features are incomplete and may behave unpredictably. To suppress this warning, set `suppress_unstable_features_warning = true` in /tmp/codex-home-code-review/config.toml.' } };
 const marketplaceWarning = { type: 'item.completed', item: { id: 'item_2', type: 'error', severity: 'warning',
-  message: 'Codex could not update marketplace `zeni`: git ls-remote marketplace source failed with status exit status: 128: git@github.com: Permission denied (publickey).\r\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.' } };
+  message: 'Codex could not update marketplace `shop`: git ls-remote marketplace source failed with status exit status: 128: git@github.com: Permission denied (publickey).\r\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.' } };
 const answer = '{"completed":true,"reviewedFiles":["scripts/greptile-ship.mjs"],"findings":[],"separateIssues":[],"simplifications":[]}';
 const stream = (...events) => ({ stdout: events.map(event => JSON.stringify(event)).join('\n') + '\n' });
 const started = { type: 'thread.started', thread_id: '01a2a119-c65d-7bc0-ab84-bd25633ce574' };

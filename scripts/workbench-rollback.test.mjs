@@ -78,7 +78,7 @@ function makeFakeEnv(t, prefix = 'mono-t4-') {
   const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const product = path.join(home, 'Mono');
   const claude = path.join(home, '.claude');
-  const depot = path.join(home, '.claude-depot');
+  const depot = path.join(home, '.claude-second');
   const codex = path.join(home, '.codex');
   for (const d of [home, repo, bin, root, path.join(product, '.agents'), claude, depot, codex]) {
     fs.mkdirSync(d, { recursive: true });
@@ -195,7 +195,7 @@ test('T4.1: Single machine operation record (linkSync), concurrent refusal in ev
     tag: 'v1.2.0',
     version: '1.2.0',
     sha: 'a'.repeat(40),
-    profiles: ['claude', 'claude-depot'],
+    profiles: ['claude', 'claude-second'],
     installer: { pid: process.pid, procStart: 'now', processGroup: process.pid },
     bootUuid: BOOT_A,
     isPidAlive: () => true,
@@ -396,8 +396,8 @@ test('T4.4: Probe 41 (pub 0 RENAME_SWAP intact reserve, missing/tampered fallbac
   const v12RoleMtimeBefore = fs.lstatSync(v12ClaudeRole).mtimeMs;
   assert.deepEqual(fs.readdirSync(path.join(f.claude, 'agents')), ['mono-legacy-wb-aaaaaaaaaaaaaaaaaaaa-handoff.md']);
 
-  // Fail ONLY the second profile (.claude-depot) on v1.3.0 -> triggers unified rollback of BOTH profiles to v1.2.0 under NEW publication #3!
-  atomicJson(path.join(f.tmp, 'fault.json'), { failRef: 'v1.3.0', failProfile: '.claude-depot' });
+  // Fail ONLY the second profile (.claude-second) on v1.3.0 -> triggers unified rollback of BOTH profiles to v1.2.0 under NEW publication #3!
+  atomicJson(path.join(f.tmp, 'fault.json'), { failRef: 'v1.3.0', failProfile: '.claude-second' });
   const r3 = await f.runInstall('v1.3.0');
   assert.equal(r3.outcome, 'rolled-back', JSON.stringify(r3));
   assert.ok(r3.places.every(p => p.actual === '1.2.0' && p.verified), 'both Claude profiles & Codex restored to 1.2.0');

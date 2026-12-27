@@ -220,15 +220,15 @@ test("MONO-849: 01.12.2026 case (lid closed at 100% AC Power, nothing crashed) e
   const battFile = path.join(root, "batt-100.txt");
   fs.writeFileSync(battFile, "Now drawing from 'AC Power'\n -InternalBattery-0 (id=23265379)\t100%; charged; 0:00 remaining present: true\n");
 
-  const log = path.join(root, "logs", "ZENI-1-mono-deliver-a1.jsonl");
+  const log = path.join(root, "logs", "SHOP-1-mono-deliver-a1.jsonl");
   writeJsonl(log, [
-    { type: "thread.started", thread_id: "t-zeni" },
+    { type: "thread.started", thread_id: "t-shop" },
     { type: "turn.started" },
   ], beforeSleep);
   atomicJson(path.join(root, "workers.json"), {
-    "ZENI-1": {
-      issue: "ZENI-1", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
-      pid: process.pid, procStart: processStart(process.pid), thread_id: "t-zeni",
+    "SHOP-1": {
+      issue: "SHOP-1", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
+      pid: process.pid, procStart: processStart(process.pid), thread_id: "t-shop",
       log, spawned_at: new Date(beforeSleep - 10_000).toISOString(),
     },
   });

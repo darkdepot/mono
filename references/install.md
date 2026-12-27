@@ -78,7 +78,7 @@ reading their existing format during transition.
 
 For side-by-side releases (`~/.mono/releases/current.json`),
 `scripts/host-entry.mjs` connects all Claude profiles (`~/.claude`,
-`~/.claude-depot`, custom profiles — preserving both `user` and `project`
+`~/.claude-second`, custom profiles — preserving both `user` and `project`
 scopes) and Antigravity (`~/.gemini/config/plugins/mono-entry`) without
 rewriting plugins or running mandatory model `fresh` calls (`claude -p`,
 `codex exec`, `agy -p --no-server`) during normal release updates:

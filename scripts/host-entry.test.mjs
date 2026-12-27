@@ -43,7 +43,7 @@ function makeIsolatedHostFixture(t, prefix = 'mono-host-entry-') {
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const home = path.join(tmp, 'home');
   const claudeMain = path.join(home, '.claude');
-  const claudeDepot = path.join(home, '.claude-depot');
+  const claudeDepot = path.join(home, '.claude-second');
   const projectA = path.join(home, 'Projects/AppA');
   const projectB = path.join(home, 'Projects/AppB');
   for (const d of [home, claudeMain, claudeDepot, projectA, projectB]) fs.mkdirSync(d, { recursive: true });

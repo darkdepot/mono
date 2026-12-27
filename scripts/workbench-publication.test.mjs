@@ -43,7 +43,7 @@ function makeTempHome(t) {
   fs.mkdirSync(path.join(monoRoot, 'landing/install'), { recursive: true });
   fs.mkdirSync(path.join(monoRoot, 'hooks'), { recursive: true });
   const claude = path.join(dir, '.claude');
-  const depot = path.join(dir, '.claude-depot');
+  const depot = path.join(dir, '.claude-second');
   for (const prof of [claude, depot]) {
     fs.mkdirSync(path.join(prof, 'plugins/marketplaces/mono-marketplace'), { recursive: true });
     fs.mkdirSync(path.join(prof, 'sessions'), { recursive: true });
@@ -91,7 +91,7 @@ function writePub0Install(monoRoot, claudeDir, depotDir, version = '0.75.1') {
   const ready = {
     productRoot: null,
     packRoot: packC,
-    packRoots: { claude: packC, 'claude-depot': packD },
+    packRoots: { claude: packC, 'claude-second': packD },
     mode: 'work',
     version,
     products: [],
@@ -137,7 +137,7 @@ test('Publication 0 recognition over 0.75.1, unified publication across profiles
   // 2. Prepare publication 1 over pub 0: shared number across both profiles, not ready yet.
   const packC2 = writeFakePack(path.join(claude, 'plugins/cache/mono-marketplace/mono', '0.76.0'), '0.76.0');
   const packD2 = writeFakePack(path.join(depot, 'plugins/cache/mono-marketplace/mono', '0.76.0'), '0.76.0');
-  const ready2 = { ...ready, version: '0.76.0', packRoot: packC2, packRoots: { claude: packC2, 'claude-depot': packD2 } };
+  const ready2 = { ...ready, version: '0.76.0', packRoot: packC2, packRoots: { claude: packC2, 'claude-second': packD2 } };
   atomicJson(readyFile, ready2);
   const ready2Bytes = fs.readFileSync(readyFile, 'utf8');
   const pub1 = preparePublication({
@@ -155,7 +155,7 @@ test('Publication 0 recognition over 0.75.1, unified publication across profiles
   assert.equal(pub1.previousNumber, 0);
   assert.equal(pub1.ready, false);
   assert.equal(pub1.readyAt, null);
-  assert.deepEqual(pub1.profiles, ['claude', 'claude-depot']);
+  assert.deepEqual(pub1.profiles, ['claude', 'claude-second']);
   assert.deepEqual(pub1.testIds, []);
   assert.equal(pub1.previous.legacyPub0, true);
 

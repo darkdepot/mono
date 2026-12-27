@@ -68,7 +68,7 @@ function makeFakeInstallEnv(t, prefix = 'mono-t5-') {
   const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const product = path.join(home, 'Mono');
   const claude = path.join(home, '.claude');
-  const depot = path.join(home, '.claude-depot');
+  const depot = path.join(home, '.claude-second');
   const codex = path.join(home, '.codex');
   for (const d of [home, repo, binDir, root, path.join(product, '.agents'), claude, depot, codex]) {
     fs.mkdirSync(d, { recursive: true });

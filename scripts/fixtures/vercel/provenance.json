@@ -69,7 +69,7 @@
     }
   ],
   "notes": [
-    "Probe uses *.vercel.app aliases only; custom-domain behaviour (as on Zeni) is not covered."
+    "Probe uses *.vercel.app aliases only; custom-domain behaviour (as on a custom-domain product) is not covered."
   ],
   "notReplaced": [
     "deployment ids (dpl_*), commit shas, alias uids, Vercel CLI OAuth client id (cl_*): not account identifiers"

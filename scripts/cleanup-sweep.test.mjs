@@ -241,7 +241,7 @@ test("MONO-1180 old Mono versions go, but not the current, previous, newer or us
   const pointer = (version, packRoot) => ({ version, packRoot, commit: path.basename(packRoot) });
   writeJson(path.join(releases, "current.json"), { schema: 1, ...pointer("0.87.0", current), previous: pointer("0.86.0", previous) });
   writeJson(path.join(releases, "bindings/x.json"), { packRoot: bound });
-  writeJson(path.join(f.state, "orchestrator/other/workers.json"), { "ZENI-1": { packRoot: worker } });
+  writeJson(path.join(f.state, "orchestrator/other/workers.json"), { "SHOP-1": { packRoot: worker } });
   await sweep(f.root, { askMerged: none });
   assert.equal(fs.existsSync(old), false);
   for (const kept of [worker, bound, previous, current, staged]) assert.equal(fs.existsSync(kept), true, kept);

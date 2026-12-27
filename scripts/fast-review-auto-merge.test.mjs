@@ -2253,8 +2253,8 @@ test('MONO-1165 addendum: unresolved threads stop with PR link without retry loo
   assert.match(ghRefused.reason, /unresolved review thread.*https:\/\/github\.com\/darkdepot\/mono\/pull\/963/);
 });
 
-test('MONO-1165 Whispr: transient CLEAN re-read and UNSTABLE optional check wait and merge, while conflict and open thread stop with clear reason', async t => {
-  const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-whispr-', 1168);
+test('MONO-1165 Notes: transient CLEAN re-read and UNSTABLE optional check wait and merge, while conflict and open thread stop with clear reason', async t => {
+  const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1165-notes-', 1168);
   let clockMs = baseClockMs, callsA = 0, callsB = 0;
 
   setupIssue('MONO-1182', 970);

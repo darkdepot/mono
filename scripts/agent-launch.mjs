@@ -358,7 +358,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const { engine, model, effort } = route;
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
   const session = sessionModel(engine, model, effort);
-  // `claude-depot` is another Claude account of the same program.
+  // `claude-second` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
   // The owner's personal choice is exact; a product's `opus` and any exact Opus are one model.
   const sameModel = openModel === session.model || (!sources.model &&

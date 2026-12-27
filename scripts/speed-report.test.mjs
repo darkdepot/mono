@@ -31,7 +31,7 @@ test("extractIssueKey, formatDuration, and parseLedger (incl. timezone offsets)"
   assert.equal(extractIssueKey("I-30"), null);
   assert.equal(extractIssueKey("P-MONO-434 MONO-1143 fix"), "MONO-1143");
   assert.equal(extractIssueKey("owner/MONO-1141-agent-time-report"), "MONO-1141");
-  assert.equal(extractIssueKey("owner/fix-W-240-check"), "W-240");
+  assert.equal(extractIssueKey("owner/fix-N-240-check"), "N-240");
 
   assert.equal(formatDuration(null), "нет данных");
   assert.equal(formatDuration(-5), "нет данных");
@@ -200,7 +200,7 @@ test("GraphQL response without identifier works with --project P-KEY (via projec
     path.join(root, "workbench", "products.json"),
     JSON.stringify([
       { product: "mono-agent-workflow", repository: "darkdepot/mono", teamName: "Mono", teamKey: "MONO", teamId: "5042d156-099a-4bcd-8880-447b1dea2ebe" },
-      { product: "zeni", repository: "darkdepot/zeni", teamName: "Zeni", teamKey: "ZENI", teamId: "fccd623f-04d1-413f-a10e-41e92c713d90" },
+      { product: "shop", repository: "owner/shop", teamName: "Shop", teamKey: "SHOP", teamId: "22222222-2222-4222-8222-222222222222" },
     ]),
   );
   assert.equal(resolveProductTeam(root, "darkdepot/mono")?.teamKey, "MONO");
@@ -226,9 +226,9 @@ test("GraphQL response without identifier works with --project P-KEY (via projec
       ],
     },
   };
-  const zeniNode = {
-    id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", slugId: "zeni-slow", name: "Foreign Zeni",
-    teams: { nodes: [{ id: "fccd623f-04d1-413f-a10e-41e92c713d90", key: "ZENI", name: "Zeni" }] },
+  const shopNode = {
+    id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", slugId: "shop-slow", name: "Foreign Shop",
+    teams: { nodes: [{ id: "22222222-2222-4222-8222-222222222222", key: "SHOP", name: "Shop" }] },
     comments: { nodes: [{ id: "z0", createdAt: "2026-12-23T01:00:00Z", body: "mono-idea: approved project=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb sha256=bbb consent=start" }, { id: "z1", createdAt: "2026-12-23T09:20:00Z", body: "mono-package: ready project=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }] },
     issues: { nodes: [] },
   };
@@ -244,7 +244,7 @@ test("GraphQL response without identifier works with --project P-KEY (via projec
     if (lastReq.query.includes("project(id:")) {
       return { ok: true, json: async () => ({ data: { project: p434Node } }) };
     }
-    return { ok: true, json: async () => ({ data: { projects: { nodes: [p434Node, zeniNode] } } }) };
+    return { ok: true, json: async () => ({ data: { projects: { nodes: [p434Node, shopNode] } } }) };
   };
   const byKey = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", project: "P-MONO-434", env: { LINEAR_API_KEY: "  lin_api_ok_123\n" }, ghJson: () => prs, fetchImpl: mockFetch });
   assert.equal(lastReq.variables.id, "P-MONO-434");
@@ -255,7 +255,7 @@ test("GraphQL response without identifier works with --project P-KEY (via projec
 
   // 2. Saved GraphQL JSON without identifier matches by slugId and URL slug, and filters foreign team
   const gqlFile = path.join(root, "gql.json");
-  fs.writeFileSync(gqlFile, JSON.stringify({ data: { projects: { nodes: [p434Node, zeniNode] } } }));
+  fs.writeFileSync(gqlFile, JSON.stringify({ data: { projects: { nodes: [p434Node, shopNode] } } }));
   const byUrlSlug = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2026-12-23", until: "2026-12-24", project: "prostye-resheniya-po-umolchaniyu-4dd6786b546d", linearJson: gqlFile, env: {}, ghJson: () => prs });
   assert.equal(byUrlSlug.preparation.summary.n, 1);
   assert.equal(byUrlSlug.tasks.summary.n, 2);

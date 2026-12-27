@@ -29,8 +29,8 @@ const base = name => ({
 const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
   .map(pair => ({ ...pair, linearDecision: decision, by: 'fixture', date: '2026-11-27' }));
 const productShapes = {
-  // Zeni shape: delivery windows from before MONO-505, a QA recipe, deploy targets, role overrides and a pairing record.
-  zeniShape: {
+  // Shop shape: delivery windows from before MONO-505, a QA recipe, deploy targets, role overrides and a pairing record.
+  shopShape: {
     ...base('Fixture Mobile'), workflows: { ...base('x').workflows, deploy: 'fixture deploy text' }, deployApproval: 'risky-only',
     issueOnlyLane: { enabled: true, ownerPrincipal: owner }, landing: { serialPaths: ['VERSION', 'CHANGELOG.md'] },
     qa: { mode: 'mobile', install: ['node fixture install'], start: 'FIXTURE_PORT=$QA_PORT node fixture start', ready: { command: 'node fixture ready', identity: 'node fixture identity' },
@@ -47,8 +47,8 @@ const productShapes = {
   },
   // Red shape: the smallest old file.
   redShape: { ...base('Fixture Skills'), workflows: { ...base('x').workflows, ship: null, reviewFeedback: null, deploy: 'fixture merge text' }, deployApproval: 'always' },
-  // CallCatch shape: transport, attempt cap, landing with fragments, deploy command and workflows.qa text.
-  callcatchShape: {
+  // Calls shape: transport, attempt cap, landing with fragments, deploy command and workflows.qa text.
+  callsShape: {
     ...base('Fixture Desktop'), artifactRoots: ['docs/fixture'], workflows: { ...base('x').workflows, deploy: 'fixture install text', qa: 'fixture qa text' }, deployApproval: 'risky-only',
     orchestration: { transport: 'codex-cli', maxParallelWorkers: 2, delivery: { attemptCap: 4 } },
     landing: { serialPaths: ['CHANGELOG.md'], changelog: { fragmentDir: 'changelog.d', target: 'CHANGELOG.md', heading: '## [Unreleased]' }, validation: { check: 'build-test', timeoutSec: 1800 }, install: 'per-merge' },
@@ -64,7 +64,7 @@ const productShapes = {
       forbiddenActions: ['No publication'], beforeMerge: false },
   },
 };
-for (const name of ['zeniShape', 'monoShape']) productShapes[name].models.pairingAccepted = pairings(productShapes[name]);
+for (const name of ['shopShape', 'monoShape']) productShapes[name].models.pairingAccepted = pairings(productShapes[name]);
 
 test('MONO-580 keeps the byte representation of existing Mono routes, fingerprints and attempt pins', t => {
   const baseline = JSON.parse(fs.readFileSync(new URL('./test-fixtures/mono-580-model-routes.json', import.meta.url)));
@@ -234,18 +234,18 @@ test('BASE reads keep the raw main file: baseModelConfig, pins and fingerprints 
     const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
     git('init', '-q', '-b', 'main');
     fs.mkdirSync(path.join(repo, '.agents'));
-    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(productShapes.zeniShape, null, 2) + '\n');
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(productShapes.shopShape, null, 2) + '\n');
     git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'main');
     const before = git('rev-parse', 'HEAD'), pinsBefore = runtime.resolveModelRoutes(repo, before, 'worker-default');
     const choice = { models: { roles: { 'worker-default': { model: 'gpt-latest' } } }, design: { tool: 'figma' } };
     fs.writeFileSync(path.join(repo, CHOICES_FILE), JSON.stringify(choice));
     git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'choices');
     const after = git('rev-parse', 'HEAD');
-    assert.deepEqual(runtime.baseModelConfig(repo, after), productShapes.zeniShape);
+    assert.deepEqual(runtime.baseModelConfig(repo, after), productShapes.shopShape);
     assert.deepEqual(runtime.resolveModelRoutes(repo, after, 'worker-default'), { ...pinsBefore, base: after });
     // The reader at the same base overlays the choices; the raw stays the main file.
     const settings = readSettings({ worktree: repo, base: after });
-    assert.deepEqual(settings.raw, productShapes.zeniShape);
+    assert.deepEqual(settings.raw, productShapes.shopShape);
     assert.equal(settings.effective.design.tool, 'figma');
     assert.equal(settings.sources['design.tool'], 'product');
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }

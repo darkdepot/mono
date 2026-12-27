@@ -261,7 +261,7 @@ export function atomicInstallEntryDir(entryDir, files, { ownExisting }) {
   return { backupDir };
 }
 
-// Connect a Claude profile (~/.claude, ~/.claude-depot, or custom) without touching
+// Connect a Claude profile (~/.claude, ~/.claude-second, or custom) without touching
 // settings.json, known_marketplaces.json, installed_plugins.json, or any user/project scope cache!
 export function installClaudeStableEntry({
   home = os.homedir(),
