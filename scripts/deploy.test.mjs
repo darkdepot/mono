@@ -6512,3 +6512,55 @@ test('MONO-1392 deploy outcome reports qa.tester: none when mono:qa did not run,
     assert.equal(f.read().merged, false);
   }
 });
+
+test('MONO-1401: local rollback to the same new version explains missing baseline; normal rollback keeps old message', async t => {
+  const local = { kind: 'local', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. First run of local when the new version M is already installed: baseline equals M, restore hits M, stop reason explains how to restore.
+  {
+    const f = fixture(t, [local]);
+    await f.call('merge');
+    f.mutate(s => {
+      s.local = { copyCommit: M, processCommit: M, startedAt: T - 1000, installing: false, restoring: false };
+      s.healthByCommit = { [M]: 1, [OLD]: 0 };
+    });
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+    });
+    assert.equal(res.state, 'stopped');
+    assert.equal(res.outcome, null);
+    assert.equal(res.open, true);
+    assert.equal(
+      res.reason,
+      'deploy: быстрая проверка после отката красная: прежняя версия не записана, потому что local впервые запущен после выхода новой; верни её командой restore с прежней версией из задачи',
+    );
+    assert.deepEqual(
+      f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])),
+      [['local', 'install', M], ['local', 'restore', M]],
+    );
+    assert.equal(f.savedRun().targets[0].baseline.processCommit, M);
+    assert.equal(fs.existsSync(f.rbFile()), false);
+  }
+
+  // 2. Normal rollback to an actual previous version OLD that also fails quick check keeps the existing stop message.
+  {
+    const f = fixture(t, [local]);
+    await f.call('merge');
+    f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 1 }; });
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+    });
+    assert.equal(res.state, 'stopped');
+    assert.equal(res.outcome, null);
+    assert.equal(res.open, true);
+    assert.equal(res.reason, 'deploy: restored production quick check failed; Stop');
+    assert.deepEqual(
+      f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])),
+      [['local', 'install', M], ['local', 'restore', OLD]],
+    );
+    assert.equal(f.read().local.processCommit, OLD);
+    assert.equal(fs.existsSync(f.rbFile()), false);
+  }
+});
