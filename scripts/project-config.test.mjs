@@ -587,6 +587,33 @@ test('qa role inherits pack policy and permits compatible product override', () 
   assert.throws(() => runtime.resolveRole('qa', { models: { roles: { qa: { engine: 'pi' } } } }), /unsupported engine/);
 });
 
+test('MONO-1338: engine "gpt" preserves unsupported engine/transport and hints codex across runtime and CLI checks', t => {
+  assert.throws(
+    () => runtime.resolveRole('stage-idea', { models: { roles: { 'stage-idea': { engine: 'gpt' } } } }),
+    /stage-idea: unsupported engine\/transport.*engine: "codex"/,
+  );
+  // A Claude-only legacy role keeps the generic error without a misleading codex hint.
+  assert.throws(
+    () => runtime.resolveRole('worker-claude', { models: { roles: { 'worker-claude': { engine: 'gpt' } } } }),
+    /worker-claude: unsupported engine\/transport$/,
+  );
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-engine-gpt-hint-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, '.agents'));
+  const base = JSON.parse(fs.readFileSync('.agents/mono.config.json', 'utf8'));
+  fs.writeFileSync(path.join(root, '.agents/mono.config.json'), JSON.stringify({
+    ...base,
+    models: { roles: { 'stage-idea': { engine: 'gpt' } } },
+  }));
+  const cfgCheck = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+  assert.equal(cfgCheck.status, 1);
+  assert.match(cfgCheck.stderr, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
+
+  const settingsCheck = spawnSync(process.execPath, ['scripts/settings-check.mjs', '--repo', root, '--host', 'claude-code'], { encoding: 'utf8' });
+  assert.equal(settingsCheck.status, 0, settingsCheck.stderr);
+  assert.match(settingsCheck.stdout, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
+});
+
 test('project config validates the Greptile choice and its mode-specific fields', async () => {
   const { validateConfig } = await import('./project-config.mjs');
   const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));

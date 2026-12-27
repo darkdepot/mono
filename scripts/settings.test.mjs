@@ -808,3 +808,32 @@ test('MONO-1253: the product of Mono is mono under every spelling', () => {
   assert.deepEqual([dispatch('mono'), dispatch('mono-agent-workflow'), { projectName: 'Mono Agent Workflow' }].map(productId), ['mono', 'mono', 'mono']);
   assert.equal(productId({ projectName: 'Mono Wiki' }), 'mono-wiki');
 });
+
+test('MONO-1338: readSettings includes antigravity by hostFamilies and isolates per-role errors', t => {
+  const settings = readSettings({
+    config: { models: { roles: { 'stage-idea': { engine: 'gpt' }, qa: { effort: 'low' }, bogus: { effort: 'high' } } } },
+    overlay: false,
+  });
+  assert.deepEqual(Object.keys(settings.effective.models), ['claude-code', 'codex', 'antigravity']);
+  assert.equal(settings.effective.models.antigravity.scout.model, model('scout', 'antigravity'));
+  assert.equal(settings.effective.models.antigravity.qa.effort, 'low');
+  assert.equal(settings.sources['models.antigravity.qa.effort'], 'product');
+  assert.equal(settings.effective.models.antigravity['stage-handoff'].model, model('stage-handoff', 'claude'));
+  assert.match(settings.effective.models.antigravity['stage-idea'].error, /unsupported engine\/transport.*codex/);
+  assert.ok(settings.errors.some(err => err.includes('unknown role bogus')));
+
+  // engine: "gpt" paired with gpt-latest also yields the codex hint.
+  const aliasGpt = readSettings({ config: { models: { roles: { 'stage-idea': { engine: 'gpt', model: 'gpt-latest' } } } }, overlay: false });
+  assert.match(aliasGpt.effective.models.codex['stage-idea'].error, /unsupported engine\/transport.*codex/);
+
+  // Older pack defaults without antigravity in hostFamilies only populate claude-code and codex.
+  const older = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-no-agy-'));
+  t.after(() => fs.rmSync(older, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(older, 'scripts'));
+  const legacyDefaults = structuredClone(defaults);
+  delete legacyDefaults.models.hostFamilies.antigravity;
+  fs.writeFileSync(path.join(older, 'scripts/settings-defaults.json'), JSON.stringify(legacyDefaults));
+  const legacyRead = readSettings({ config: {}, overlay: false, packRoot: older });
+  assert.deepEqual(legacyRead.errors, []);
+  assert.deepEqual(Object.keys(legacyRead.effective.models), ['claude-code', 'codex']);
+});

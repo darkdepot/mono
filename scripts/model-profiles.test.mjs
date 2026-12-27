@@ -341,3 +341,117 @@ test('MONO-1246: roles leave exhausted engines, the worker away from review and 
   assert.throws(() => exhaustedEngines('gpt'), /--exhausted takes claude, codex, antigravity/);
   assert.deepEqual([allExhausted(exhaustedEngines('antigravity, codex,claude')), allExhausted([C, X])], [true, false]);
 });
+
+test('MONO-1338: show lists all 14 launchable roles in pack order with sources across all three hosts; mutations keep changed-only output', t => {
+  const f = workspace(t);
+  const file = f.product('one', { qa: { effort: 'low' }, 'worker-default': { model: 'gpt-latest' } });
+  const expectedOrder = [
+    'Второй голос', 'Основной исполнитель', 'Сложный исполнитель', 'Помощник идей', 'Разведчик',
+    'Тестировщик (модель)', 'Ревьюер кода', 'Проверяющий находок ревью',
+    'Этап Idea', 'Этап Research', 'Этап Discovery', 'Этап Design', 'Этап Tech Evaluation', 'Этап Handoff',
+  ];
+  const roleLines = out => out.split('\n').filter(line => line.startsWith('- '));
+
+  for (const [target, label, scoutModel, helperModel, voiceModel] of [
+    ['claude-code', 'Claude Code', defaults.scout.claude.model, defaults['idea-helper'].claude.model, defaults['second-voice'].gpt.model],
+    ['codex', 'Codex', defaults.scout.gpt.model, defaults['idea-helper'].gpt.model, defaults['second-voice'].claude.model],
+    ['antigravity', 'Antigravity', defaults.scout.antigravity.model, defaults['idea-helper'].antigravity.model, defaults['second-voice'].gpt.model],
+  ]) {
+    const out = ok(f.node('model-profiles.mjs', 'show', '--host', target, '--config', file));
+    assert.match(out, new RegExp(`^Среда: ${label}$`, 'm'));
+    const lines = roleLines(out);
+    assert.equal(lines.length, 14, `${target}:\n${out}`);
+    assert.deepEqual(lines.map(line => line.slice(2, line.indexOf(':'))), expectedOrder, target);
+    assert.match(out, new RegExp(`^- Помощник идей: ${helperModel}.*, глубина high, следует за паком$`, 'm'));
+    assert.match(out, new RegExp(`^- Разведчик: ${scoutModel}, глубина (?:medium|high), следует за паком$`, 'm'));
+    assert.match(out, new RegExp(`^- Второй голос: ${voiceModel}.*, глубина high, следует за паком$`, 'm'));
+    assert.match(out, new RegExp(`^- Тестировщик \\(модель\\): ${defaults.qa.claude.model} в Claude, глубина low, закреплено продуктом$`, 'm'));
+    assert.match(out, new RegExp(`^- Основной исполнитель: ${defaults['worker-default'].gpt.model}, глубина high, закреплено продуктом$`, 'm'));
+    assert.doesNotMatch(out, /Оркестратор|Прежний ревьюер|Исполнитель Claude|для оркестратора GPT/);
+  }
+
+  // With an active profile: show still lists all 14 roles with profile, mixed, product, and pack sources.
+  f.profile({ 'stage-idea': { engine: 'antigravity' }, qa: { model: 'opus' } });
+  const withProf = ok(f.node('model-profiles.mjs', 'show', '--host', 'antigravity', '--config', file));
+  assert.equal(roleLines(withProf).length, 14, withProf);
+  assert.match(withProf, /^- Этап Idea: gemini-4-neon, глубина high, из личного профиля$/m);
+  assert.match(withProf, /^- Тестировщик \(модель\): opus, глубина low, из личного профиля и настроек продукта$/m);
+  assert.match(withProf, /^- Основной исполнитель: .*, закреплено продуктом$/m);
+  assert.match(withProf, /^- Этап Handoff: .*, следует за паком$/m);
+
+  // Mutations (set, unset, off, on, back) still print only changed roles, not all 14.
+  const setOut = ok(f.cli('set', '--role', 'scout', '--effort', 'high', '--config', file));
+  assert.deepEqual(roleLines(setOut).map(line => line.slice(2, line.indexOf(':'))), ['Разведчик']);
+  const unsetOut = ok(f.cli('unset', '--role', 'scout', '--config', file));
+  assert.deepEqual(roleLines(unsetOut).map(line => line.slice(2, line.indexOf(':'))), ['Разведчик']);
+  const offOut = ok(f.cli('off', '--config', file));
+  assert.deepEqual(roleLines(offOut).map(line => line.slice(2, line.indexOf(':'))).sort(), ['Тестировщик (модель)', 'Этап Idea']);
+  const backOut = ok(f.cli('back', '--config', file));
+  assert.deepEqual(roleLines(backOut).map(line => line.slice(2, line.indexOf(':'))).sort(), ['Тестировщик (модель)', 'Этап Idea']);
+});
+
+test('MONO-1338: incompatible roles report cause and source-aware fix hint while isolating broken roles', t => {
+  const f = workspace(t);
+  const external = { id: 'anthropic', endpoint: 'https://proxy.example.invalid/v1', credentialEnv: 'PROXY_KEY' };
+  const run = (hostKind, target, file) => ok(spawnSync(process.execPath,
+    [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', target, '--config', file],
+    { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+
+  // Profile incompatibilities: full Claude name for qa in claude-code, short Claude in antigravity,
+  // external provider in Workbench, cross-family review and worker.
+  const cleanFile = f.product('clean');
+  f.profile({
+    qa: { engine: 'claude', model: claude(9) },
+    'stage-design': { engine: 'antigravity', model: 'sonnet' },
+    'stage-idea': { engine: 'claude', model: claude(8), provider: external },
+    'code-review': { engine: 'claude', model: 'gpt-fixture' },
+    'worker-default': { engine: 'codex', model: 'sonnet' },
+  });
+  const cliOut = run('cli', 'claude-code', cleanFile);
+  assert.match(cliOut, new RegExp(`- Тестировщик \\(модель\\): ${claude(9)}: .*короткое имя.*Что исправить:.*set --role qa.*unset --role qa`));
+  assert.match(cliOut, /- Этап Design: stage-design \(sonnet\): модель другой семьи, выбран Antigravity\. Что исправить: Antigravity не принимает короткие имена Claude.*unset --role stage-design/);
+  assert.match(cliOut, /- Ревьюер кода: .*does not run on engine claude.*Что исправить:.*set --role code-review.*unset --role code-review/);
+  assert.match(cliOut, /- Основной исполнитель: worker-default \(sonnet\): модель другой семьи, выбран Codex\. Что исправить:.*set --role worker-default.*unset --role worker-default/);
+  // Healthy roles (including stage-idea outside Workbench and code-review-checker) remain listed.
+  assert.match(cliOut, /^- Этап Idea: .*, из личного профиля$/m);
+  assert.match(cliOut, /^- Проверяющий находок ревью: .*, следует за паком$/m);
+
+  const wbOut = run('workbench', 'claude-code', cleanFile);
+  assert.match(wbOut, /^Среда: Workbench \(Claude Code\)$/m);
+  assert.match(wbOut, /- Этап Idea: .*Workbench открывает этап только по подписке\. Что исправить: уберите поле `provider` для `stage-idea` в личном профиле.*unset --role stage-idea/);
+
+  // Product incompatibilities: engine "gpt" on stage-idea, transport conflict on worker-default,
+  // broken code-review, and profile effort-only on broken product stage-idea still points to product settings.
+  fs.rmSync(f.file, { force: true });
+  const brokenProduct = f.write(path.join(f.dir, 'broken', CONFIG_FILE), {
+    projectName: 'broken',
+    orchestration: { transport: 'codex-cli', ship: { greptile: { mode: 'none' } } },
+    models: {
+      roles: {
+        'stage-idea': { engine: 'gpt' },
+        'worker-default': { model: 'claude-latest' },
+        'stage-design': { engine: 'antigravity', model: 'opus' },
+        'stage-research': { engine: 'claude', model: claude(7), provider: external },
+        'code-review': { engine: 'claude', model: 'gpt-fixture' },
+        qa: { effort: 'low' },
+      },
+    },
+  });
+  const prodCli = run('cli', 'codex', brokenProduct);
+  assert.match(prodCli, /- Этап Idea: .*unsupported engine\/transport.*engine: "codex".*Что исправить: замените в настройках продукта `"engine": "gpt"` на `"engine": "codex"` для роли `stage-idea`/);
+  assert.match(prodCli, /- Основной исполнитель: .*противоречит orchestration\.transport=codex-cli.*Что исправить: в настройках продукта согласуйте `orchestration\.transport`/);
+  assert.match(prodCli, /- Этап Design: stage-design \(opus\): модель другой семьи, выбран Antigravity\. Что исправить: Antigravity не принимает короткие имена Claude; в настройках продукта/);
+  assert.match(prodCli, /- Ревьюер кода: .*does not run on engine claude.*Что исправить: в настройках продукта/);
+  // All 10 remaining healthy roles (including code-review-checker and qa) stay intact.
+  assert.match(prodCli, /^- Проверяющий находок ревью: .*, следует за паком$/m);
+  assert.match(prodCli, /^- Тестировщик \(модель\): .*, глубина low, закреплено продуктом$/m);
+  assert.match(prodCli, /^- Этап Handoff: .*, следует за паком$/m);
+
+  const prodWb = run('workbench', 'claude-code', brokenProduct);
+  assert.match(prodWb, /- Этап Research: .*Workbench открывает этап только по подписке\. Что исправить: уберите поле `provider` для `stage-research` в настройках продукта/);
+
+  // Effort-only profile override on a role whose engine is broken in product config blames product, not profile.
+  f.profile({ 'stage-idea': { effort: 'low' } });
+  const mixedOut = run('cli', 'codex', brokenProduct);
+  assert.match(mixedOut, /- Этап Idea: .*unsupported engine\/transport.*Что исправить: замените в настройках продукта `"engine": "gpt"` на `"engine": "codex"`/);
+});

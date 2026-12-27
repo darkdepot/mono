@@ -11,7 +11,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { CHAT_HOSTS, choicesFileOf, packDefaults, readSettings, roleRoute, settingsFile } from './settings.mjs';
+import { CHAT_HOSTS, choicesFileOf, packDefaults, readMergedConfig, roleRoute, roleScope, settingsFile } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
@@ -198,7 +198,9 @@ export function agentRoute({ role, host, file, profile }, settings) {
   }
   let config, route;
   try {
-    config = settings ?? launchConfig(file ? readSettings({ file }).merged : {}, role, { host, packRoot, active: profile });
+    const base = settings ?? (file ? readMergedConfig(file).merged : {});
+    const scoped = roleScope(base, role, defaults);
+    config = settings ? scoped : launchConfig(scoped, role, { host, packRoot, active: profile });
     route = roleRoute(role, config, { host, packRoot });
   } catch (error) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
@@ -269,9 +271,11 @@ function pluginRoleOverrides(pluginRole, route) {
 
 // A worker or review role as a new attempt resolves it, from the settings file here.
 function workerRoute(role, file) {
-  const settings = file ? readSettings({ file }) : { raw: {}, merged: {} };
-  return role.startsWith('worker-') ? workerLaunch(settings, role, launchProfile(), packRoot).route
-    : roleRoute(role, launchConfig(settings.merged, role, { packRoot }), { packRoot });
+  const defaults = packDefaults(packRoot).models;
+  const settings = file ? readMergedConfig(file) : { raw: {}, merged: {} };
+  const scoped = roleScope(settings.merged, role, defaults);
+  return role.startsWith('worker-') ? workerLaunch({ ...settings, merged: scoped }, role, launchProfile(), packRoot).route
+    : roleRoute(role, launchConfig(scoped, role, { packRoot }), { packRoot });
 }
 
 // The role's route here and, for the personal profile's answer, why it cannot run; `problem` is null when it can.
@@ -340,7 +344,8 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const host = 'claude-code';
   let config, route, sources;
   try {
-    ({ config, sources } = withProfile(readSettings({ file }).merged, role, { host, packRoot, active: launchProfile() }));
+    const scoped = roleScope(readMergedConfig(file).merged, role, packDefaults(packRoot).models);
+    ({ config, sources } = withProfile(scoped, role, { host, packRoot, active: launchProfile() }));
     route = agentRoute({ role, host }, config);
     const mismatch = modelMismatch(role, route);
     if (mismatch) throw new Error(mismatch);

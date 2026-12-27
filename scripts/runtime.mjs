@@ -1811,7 +1811,10 @@ function modelState(config, skillsRoot, host = 'codex') {
     // Before family defaults were introduced, review roles accepted an explicit model of the other family.
     const legacyEngines = spec.defaultFamily !== undefined ? [] : role === 'autoreview' ? ['kimi', 'pi', 'codex']
       : ['code-review', 'code-review-checker'].includes(role) ? Object.values(models.families) : [];
-    need(pack || (spec.extraEngines ?? legacyEngines).includes(engine), `${role}: unsupported engine/transport`);
+    const gptEngineHint = override.transport === undefined && typeof override.engine === 'string' &&
+      override.engine.toLowerCase() === 'gpt' && (spec.gpt || (spec.extraEngines ?? legacyEngines).includes('codex'))
+      ? ' (для моделей GPT вместо "gpt" укажите engine: "codex")' : '';
+    need(pack || (spec.extraEngines ?? legacyEngines).includes(engine), `${role}: unsupported engine/transport${gptEngineHint}`);
     if (!Object.hasOwn(overrides, role) && family !== 'claude') continue;
     const modelRole = modelChoiceRole(models, overrides, role, engine);
     if (!Object.hasOwn(overrides, role) && modelRole === role) continue;

@@ -47,8 +47,10 @@ export const choicesFileOf = file => {
 };
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const SETTINGS_HOSTS = ['claude-code', 'codex'];
-// Every program a lead chat may be open in. Settings files are compared and shown on the two above.
+// Every program a lead chat may be open in.
 export const CHAT_HOSTS = [...SETTINGS_HOSTS, 'antigravity'];
+export const settingsHosts = (defaults = packDefaults()) =>
+  CHAT_HOSTS.filter(host => Object.hasOwn(defaults.models?.hostFamilies ?? {}, host));
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
@@ -402,6 +404,18 @@ export function modelChoiceRole(models, overrides, role, engine) {
   const legacy = Object.keys(models.roles).find(name => models.roles[name].legacyFor === role);
   return legacy && overrides?.[legacy]?.model !== undefined ? legacy : role;
 }
+export function roleScope(config, role, defaults = packDefaults().models) {
+  const overrides = config?.models?.roles;
+  if (!object(overrides)) return config;
+  const scoped = Object.fromEntries(Object.entries(overrides)
+    .filter(([name]) => name === role || defaults.roles[name]?.legacyFor === role));
+  return { ...config, models: { ...config.models, roles: scoped } };
+}
+export function readMergedConfig(file) {
+  const raw = readConfigFile(file);
+  const choices = choicesBeside(file);
+  return { raw, choices, merged: overlayChoices(raw, choices) };
+}
 // U3: `gpt-latest` / `claude-latest` follow the pack's model for that role and family. The alias names the family
 // (pinned by the product); an explicit engine of another family is a config error; without one the alias sets it.
 export function resolveAliases(config, packRoot = OWN_ROOT) {
@@ -414,6 +428,8 @@ export function resolveAliases(config, packRoot = OWN_ROOT) {
     if (!object(route) || !Object.hasOwn(defaults.models.aliases, route.model)) continue;
     const family = defaults.models.aliases[route.model], engine = defaults.models.families[family];
     const named = route.transport !== undefined ? TRANSPORT_ENGINES[route.transport] : route.engine;
+    if (route.transport === undefined && typeof route.engine === 'string' && route.engine.toLowerCase() === 'gpt' && defaults.models.roles[role]?.gpt)
+      throw new Error(`models: ${role}: unsupported engine/transport (для моделей GPT вместо "gpt" укажите engine: "codex")`);
     if (named !== undefined && named !== engine) throw new Error(`models: ${role}: ${route.model} names the ${family} family; engine ${named} is another family`);
     const pack = defaults.models.roles[role]?.[family];
     if (!pack) throw new Error(`models: ${role}: the pack has no ${family} model for this role`);
@@ -473,27 +489,47 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   const section = (name, compute) => { try { effective[name] = compute(); } catch (error) { errors.push(error.message.startsWith(`${name}:`) ? error.message : `${name}: ${error.message}`); } };
   let aliases = [];
   section('models', () => {
-    const result = resolveAliases(merged, packRoot);
-    aliases = result.aliases;
-    const out = {};
-    for (const host of SETTINGS_HOSTS) {
-      // Each role as resolveRole checks it (the review round roles with their family rule); one refused role
-      // is an error of its own and leaves the other routes.
-      const routes = {};
-      for (const role of Object.keys(defaults.models.roles)) {
-        try { routes[role] = roleRoute(role, result.config, { host, packRoot }); }
-        catch (error) { routes[role] = { error: error.message }; errors.push(`models: ${host} ${role}: ${error.message.replace(/^models: /, '')}`); }
-      }
-      out[host] = routes;
-      for (const role of Object.keys(routes)) for (const field of ['engine', 'model', 'effort']) {
-        const choiceRole = field === 'model' ? modelChoiceRole(defaults.models, merged.models?.roles, role, routes[role].engine) : role;
-        const alias = aliases.find(entry => entry.role === choiceRole);
-        sources[`models.${host}.${role}.${field}`] = alias && field !== 'effort'
-          ? (field === 'engine' ? 'product' : 'pack')
-          : field === 'engine' && has(merged, `models.roles.${role}.transport`) ? 'product'
-            : source(`models.roles.${choiceRole}.${field === 'effort' && role === 'autoreview' ? 'effortByRisk' : field}`);
+    const hosts = settingsHosts(defaults);
+    if (merged.models !== undefined) {
+      const shape = object(merged.models?.roles) ? { models: { ...merged.models, roles: {} } } : { models: merged.models };
+      validateModels(shape, { packRoot, host: hosts[0] ?? 'codex' });
+      if (object(merged.models?.roles)) {
+        for (const name of Object.keys(merged.models.roles)) {
+          if (!Object.hasOwn(defaults.models.roles, name)) errors.push(`models: unknown role ${name}`);
+        }
       }
     }
+    const aliasByRole = new Map();
+    const out = {};
+    for (const host of hosts) {
+      // Each role is resolved from its own slice (plus its legacyFor role), so one broken role
+      // is an error of its own and leaves the other routes intact.
+      const routes = {};
+      for (const role of Object.keys(defaults.models.roles)) {
+        const scoped = roleScope(merged, role, defaults.models);
+        try {
+          const resolved = resolveAliases(scoped, packRoot);
+          for (const entry of resolved.aliases) aliasByRole.set(entry.role, entry);
+          routes[role] = roleRoute(role, resolved.config, { host, packRoot });
+        } catch (error) {
+          routes[role] = { error: error.message };
+          errors.push(`models: ${host} ${role}: ${error.message.replace(/^models: /, '')}`);
+        }
+      }
+      out[host] = routes;
+      for (const role of Object.keys(routes)) {
+        if (routes[role].error) continue;
+        for (const field of ['engine', 'model', 'effort']) {
+          const choiceRole = field === 'model' ? modelChoiceRole(defaults.models, merged.models?.roles, role, routes[role].engine) : role;
+          const alias = aliasByRole.get(choiceRole);
+          sources[`models.${host}.${role}.${field}`] = alias && field !== 'effort'
+            ? (field === 'engine' ? 'product' : 'pack')
+            : field === 'engine' && has(merged, `models.roles.${role}.transport`) ? 'product'
+              : source(`models.roles.${choiceRole}.${field === 'effort' && role === 'autoreview' ? 'effortByRisk' : field}`);
+        }
+      }
+    }
+    aliases = [...aliasByRole.values()];
     return out;
   });
   section('delivery', () => {
