@@ -27,6 +27,7 @@ const PACK_IDENTITY = packLayout(PACK_ROOT).identity();
 const VERIFY_CMD = { command: "node", args: ["scripts/verify.mjs"] };
 const CI_OPT = { check: "validate", waitSec: 900 };
 const LOCAL_TARGET = { kind: "local", command: "node local.mjs", check: "node health.mjs" };
+const COMMAND_TARGET = { kind: "command", command: "node release.mjs", check: "node health.mjs" };
 const VERCEL_TARGET = { kind: "vercel", domain: "app.example.com", team: "team_demo", check: "node health.mjs" };
 const NONE_TARGET = { kind: "none", reason: "mobile app released via store" };
 
@@ -148,8 +149,10 @@ test("MONO-883 U6: ciVerification accepts pack/local (+none) with releaseVerific
   for (const [label, targets] of [
     ["pack", [{ kind: "pack" }]],
     ["local", [LOCAL_TARGET]],
+    ["command", [COMMAND_TARGET]],
     ["pack + none", [{ kind: "pack" }, NONE_TARGET]],
     ["local + none", [LOCAL_TARGET, NONE_TARGET]],
+    ["command + none", [COMMAND_TARGET, NONE_TARGET]],
   ]) {
     const cfg = baseProductConfig({ targets });
     assert.deepEqual(deliveryConfig(cfg).ciVerification, CI_OPT, label);
@@ -164,6 +167,7 @@ test("MONO-883 U6: ciVerification accepts pack/local (+none) with releaseVerific
     ["vercel only", baseProductConfig({ targets: [VERCEL_TARGET] }), /vercel/],
     ["pack + vercel", baseProductConfig({ targets: [{ kind: "pack" }, VERCEL_TARGET] }), /vercel/],
     ["local + vercel", baseProductConfig({ targets: [LOCAL_TARGET, VERCEL_TARGET] }), /vercel/],
+    ["command + vercel", baseProductConfig({ targets: [COMMAND_TARGET, VERCEL_TARGET] }), /vercel/],
     ["none only", baseProductConfig({ targets: [NONE_TARGET] }), /none недостаточно|хотя бы одну/],
     ["missing deploy", baseProductConfig({ targets: undefined }), /deploy\.targets/],
     ["extra field", baseProductConfig({ targets: [{ kind: "pack" }], ciVerification: { check: "validate", waitSec: 900, extra: 1 } }), /may only contain/],
