@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { configFile, packDefaults, roleRoute, roleScope, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, wholeConfigRole, withLockSync } from './runtime.mjs';
+import { providerFor, redactError, SHORT_CLAUDE_MODEL, stateRoot, wholeConfigRole, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -230,16 +230,20 @@ function roleSource(view) {
 
 function problemFromProfile(entry, problem) {
   if (!entry) return false;
-  if (/противоречит orchestration\.transport/u.test(problem)) return false;
+  if (/противоречит orchestration\.transport|unsupported managed worker role\/transport/u.test(problem)) return false;
   if (/только по подписке|native subscription|native .* route|\bprovider\b/u.test(problem)) return entry.provider !== undefined;
   if (/unsupported effort/u.test(problem)) return entry.effort !== undefined;
   if (/unsupported engine\/transport/u.test(problem)) return entry.engine !== undefined || entry.transport !== undefined;
   return entry.model !== undefined || entry.engine !== undefined || entry.transport !== undefined;
 }
 
-function problemRole(problem) {
-  const match = /(?:^|:\s)models:\s(?:role\s+)?([a-z0-9-]+)(?::|\.| )/u.exec(problem) ?? /^([a-z0-9-]+)\s\(/u.exec(problem);
-  return match && Object.hasOwn(packDefaults().models.roles, match[1]) ? match[1] : null;
+function problemRole(problem, unknownRoles = []) {
+  const unknown = /(?:^|:\s)models:\sunknown roles?:?\s+(.+)$/u.exec(problem);
+  if (unknown) return unknown[1];
+  const match = /(?:^|:\s)models:\s(?:role\s+)?([^\s:]+):/u.exec(problem)
+    ?? /(?:^|:\s)models:\s(?:role\s+)?([^\s:.]+)(?:\.| )/u.exec(problem)
+    ?? /^([a-z0-9-]+)\s\(/u.exec(problem);
+  return match && (Object.hasOwn(packDefaults().models.roles, match[1]) || unknownRoles.includes(match[1])) ? match[1] : null;
 }
 
 function problemHint(role, route, problem, entry) {
@@ -263,6 +267,9 @@ function problemHint(role, route, problem, entry) {
   }
   if (/противоречит orchestration\.transport/u.test(problem)) {
     return `в настройках продукта согласуйте \`orchestration.transport\` с семьёй \`${role}\` или уберите \`orchestration.transport\`, чтобы транспорт выбирался по роли`;
+  }
+  if (/unsupported managed worker role\/transport/u.test(problem)) {
+    return 'в настройках продукта укажите для `orchestration.transport` один из поддерживаемых транспортов (`codex-cli`, `claude-cli`, `agy-cli`) или уберите это поле';
   }
   if (/unsupported engine\/transport/u.test(problem)) {
     if (/engine: "codex"/u.test(problem)) {
@@ -325,15 +332,15 @@ async function report(roles, options, active, { show = false } = {}) {
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) {
-      const named = problemRole(problem);
-      const unknown = !named && /roles has unsupported fields/u.test(problem) && unknownRoles.length;
-      const target = named ?? (unknown ? unknownRoles.join(', ') : role);
-      const entry = !named && productBroken(role) ? undefined
+      const named = problemRole(problem, unknownRoles);
+      const target = named ?? role;
+      const fromUnknown = unknownRoles.includes(target) || /(?:^|:\s)models:\sunknown roles?\b/u.test(problem);
+      const entry = fromUnknown || (!named && productBroken(role)) ? undefined
         : wholeConfigRole(role)
           ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
           : (target === role ? active.roles[target] : undefined);
       const hint = problemHint(target, route, problem, entry);
-      blocked.push(`- ${label(role)}: ${problem.replace(/\.+$/u, '')}. Что исправить: ${hint}`);
+      blocked.push(`- ${label(role)}: ${redactError(problem.replace(/\.+$/u, ''))}. Что исправить: ${hint}`);
     } else {
       const source = roleSource(view?.roles?.[role]?.[host]);
       // Claude and Antigravity both run Claude models, so the name alone does not say where.
@@ -380,4 +387,4 @@ async function main([command, ...args]) {
 
 // runtime.mjs imports this module, so its isMain is not ready here; the command runs after this top level, as in settings.mjs.
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)))
-  setImmediate(() => main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; }));
+  setImmediate(() => main(process.argv.slice(2)).catch(error => { console.error(redactError(error.message)); process.exitCode = 1; }));

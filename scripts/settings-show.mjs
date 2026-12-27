@@ -10,10 +10,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
-import { REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
+import { redactError, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
-import { namedModelEffort, workerLaunch, workerTransport } from './worker-transport.mjs';
+import { namedModelEffort, workerLaunch } from './worker-transport.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -70,7 +70,7 @@ function profileSettings(settings, role, host, packRoot, active) {
   if (merged === base) return settings;
   let route, aliases = [];
   try { route = roleRoute(role, merged, { host, packRoot, ...(whole ? { reviewerRole: 'code-review' } : {}) }); aliases = resolveAliases(merged, packRoot).aliases; }
-  catch (error) { route = { error: error.message }; }
+  catch (error) { route = { error: redactError(error.message) }; }
   return { merged, aliases, effective: { models: { [host]: { [role]: route } } },
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries(sources).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
@@ -78,7 +78,6 @@ function profileSettings(settings, role, host, packRoot, active) {
 // A worker or review role as a new attempt runs it: the whole product config counts, then the profile.
 function workerSettings(settings, role, host, packRoot, active) {
   const transport = settings.raw.orchestration?.transport;
-  if (transport != null && !workerTransport(transport)) return profileSettings(settings, role, host, packRoot, active);
   const isWorker = WORKER_ROLES.includes(role);
   const defaults = packDefaults(packRoot);
   const own = settings.merged.models?.roles?.[role] ?? {};
@@ -87,7 +86,7 @@ function workerSettings(settings, role, host, packRoot, active) {
   const inherited = isWorker && product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
   let launch;
   try { launch = workerLaunch(settings, role, active, packRoot); }
-  catch (error) { launch = { config: settings.merged, sources: {}, route: { error: error.message } }; }
+  catch (error) { launch = { config: settings.merged, sources: {}, route: { error: redactError(error.message) } }; }
   const { models } = launch.config;
   const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
   let aliases = [];
@@ -305,6 +304,6 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       // Errors on either side (this pack or the compared one) fail the command.
       process.exitCode = view.errors.length || view.comparison?.errors?.length ? 1 : 0;
     }
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) { console.error(redactError(error.message)); process.exitCode = 1; }
   finally { if (extracted) fs.rmSync(extracted, { recursive: true, force: true }); }
 }

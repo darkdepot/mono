@@ -16,7 +16,7 @@ import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { namedModelEffort, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
@@ -210,7 +210,7 @@ export function agentRoute({ role, host, file, profile }, settings) {
   return named ? { ...route, effort: named } : route;
 }
 
-const reject = (role, route, reason) => { throw new Error(`${role} (${route.model}): ${reason}`); };
+const reject = (role, route, reason) => { throw new Error(redactError(`${role} (${route.model}): ${reason}`)); };
 
 const isStage = role => /^stage-/u.test(role);
 
